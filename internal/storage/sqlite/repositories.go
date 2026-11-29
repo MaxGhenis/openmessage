@@ -138,7 +138,7 @@ func (s *Store) EnsureAccount(account Account) (Account, error) {
 		account.Enabled,
 		account.ConfigJSON,
 		account.CreatedAtMS,
-		account.UpdatedAtMS,
+		max(account.UpdatedAtMS, account.CreatedAtMS),
 	)
 	if err != nil {
 		return Account{}, fmt.Errorf("ensure account %q: %w", account.AccountID, mapConstraintError(err))
@@ -309,7 +309,7 @@ func (s *Store) EnsureLocalInstallationDevice(ctx context.Context, device Device
 		device.IsCurrent,
 		device.LastSeenAtMS,
 		device.CreatedAtMS,
-		device.UpdatedAtMS,
+		max(device.UpdatedAtMS, device.CreatedAtMS),
 		device.AccountID,
 	)
 	if err != nil {
