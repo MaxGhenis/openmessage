@@ -86,11 +86,16 @@ per-platform freshness cannot see; on 2026-10-07 it was the phone's IMS stack
 `google_unreachable`; `/api/status` is the authority.
 
 "Read-only" here means no startup repair sweeps (`repairStartupArtifacts`) and
-no transports. The v2 store is opened with `sqlite.OpenWithoutMigrating`, which
-never migrates: a binary at a different schema version than the store refuses
-it (an older one reports the store as newer than supported; a newer one asks
-you to reopen the app). So on a macOS app install, `/usr/local/bin/openmessage`
-should be a symlink to the app bundle's binary (see the runbook's "MCP config").
+no transports. The v2 store is attached with `sqlite.OpenReadOnly` (SQLite
+`mode=ro` plus `query_only`), which never migrates or writes it and never takes
+its write lock. It serves a store at any schema version from
+`sqlite.MinClientReadSchemaVersion` (10) through the binary's own, so a newer
+binary reads an older store as it is. A binary older than the store refuses it
+and names itself ("update this openmessage binary to match the running app
+(this binary: <path>)"); a store below version 10 is refused with "start the
+OpenMessage app, which migrates the store on startup". So on a macOS app
+install, `/usr/local/bin/openmessage` should be a symlink to the app bundle's
+binary (see the runbook's "MCP config").
 Opening the legacy store still writes: `db.New` runs `migrate()` on every open,
 which drops and recreates three `contact_avatars` indexes. It also keeps one
 row of each group of Signal rows that share a conversation, sender and
@@ -130,7 +135,9 @@ running daemon's HTTP API (`internal/localapi`) with the CLI's daemon-truth
 semantics.
 The client opens the store via `app.NewClient`, which skips the startup repair
 sweeps — those stay daemon-owned, so N concurrent sessions don't each burst
-repair writes into the live `messages.db`.
+repair writes into the live `messages.db`. It attaches the v2 store read-only
+(`sqlite.OpenReadOnly`, as in "Local CLI"), so only the daemon migrates it and
+client startup never waits on the daemon's write lock.
 `--transports` / `--no-transports` override the default per shape. See
 [docs/agent-runbook.md](docs/agent-runbook.md) ("MCP serving") for the failure
 mode this prevents and the `~/.mcp.json` recipe.
@@ -170,17 +177,33 @@ A send result's `transport_state` is `queued` (has NOT left the machine),
 `settled`/`transmitted` are true only on transport acknowledgment, and the
 result names the `platform` used and `conversation_id` written to. Sends
 default to a 10-minute send window (`ttl_seconds`, env
-`OPENMESSAGES_SEND_TTL_SECONDS`; 0 = never expire) — a message still queued
-when the window closes cancels as expired instead of transmitting stale.
-Near-identical resends to the same conversation within ~10 minutes are
-blocked unless `force=true`. `wait_for_transmit=true` holds the call (up to
+`OPENMESSAGES_SEND_TTL_SECONDS`; 0 = never expire, otherwise 0.001 to 86,400
+seconds). The window holds up to the moment the message is handed to the
+transport: a message not handed over when it closes (still queued, retrying,
+or leased behind an earlier send in its batch) cancels as expired and is
+never handed over late. MCP sends (in process and in client mode) and
+`openmessage send` refuse a near-identical new send (new idempotency key) to
+the same conversation within 10 minutes unless `force=true` / `--force`. Web
+UI sends are not guarded; other HTTP clients opt in with
+`guard_near_duplicates: true`. Replaying a stored idempotency key always
+returns the original send, and of concurrent near-duplicates only one is
+accepted. `wait_for_transmit=true` holds the call (up to
 `wait_seconds`, max 120) until the transport acknowledges. The requested
 platform is a hard contract: an unsendable platform fails with the reason
 and queues nothing — there is never a silent fallback to another channel.
 `get_status` and `/api/status` publish per-platform send capability
-(`send.{sms,whatsapp,signal}`), which is what `resolve_contact_routes`
-sendability and send-time enforcement both read; `connected`/`v2_send` alone
-never imply a platform can send.
+(`send.{sms,whatsapp,signal}`: `available`, `queueable`, `reason` and a typed
+`condition`), which is what `resolve_contact_routes` sendability and
+send-time enforcement both read; `connected`/`v2_send` alone never imply a
+platform can send. Queueable conditions (`disconnected`,
+`phone_not_responding`, and Signal's `account_recheck` park, which the app
+re-tests every 15 minutes) accept a send that waits in the outbox until the
+platform recovers or the send window closes; the others (`not_paired`,
+`adapter_missing`, `auth_expired`, `needs_repair`, `relink_required`,
+`upgrade_required`, `no_transports`) refuse it. `resolve_contact_routes`
+reports each route's `send_capability` (`available`, `queueable`,
+`unavailable`, `unknown` against an app that predates capability reporting,
+or `read_only`).
 
 On a v2-primary install the message-read tools (including `get_person_messages`
 and `get_person_messages_range`) serve the v2 store through the canonical read

@@ -1016,17 +1016,29 @@ running app:
   `TestNewClientPerformsNoStoreWrites` (internal/app),
   `TestRunServeMCPClientDoesNotRepairStore` and
   `TestOpenCommandReadSourceLegacyDoesNotRepairStore` (cmd).
-- **The v2 store opens without migrating** (`sqlite.OpenWithoutMigrating`):
-  only the store's owner applies schema migrations, i.e. the daemon as the
-  first step of building its v2 stack, plus `repair` and cutover. A migration
+- **The v2 store attaches read-only** (`sqlite.OpenReadOnly`): only the
+  store's owner applies schema migrations, i.e. the daemon as the first step
+  of building its v2 stack, plus `repair --apply` and cutover. A migration
   holds SQLite's write lock for its whole run (index builds take seconds on a
   large store) and the daemon's writers give up after the 5 s busy timeout,
-  so a client migrating under the running app would drop inbox appends. A
-  client binary newer than the store refuses it with "quit and reopen the
-  OpenMessage app"; one older than the store refuses it as "newer than
-  supported". Regression tests: `TestOpenWithoutMigrating*`
-  (internal/storage/sqlite), `TestOpenCommandReadSourceNeverMigratesTheV2Store`
-  and `TestRunServeMCPClientNeverMigratesTheV2Store` (cmd).
+  so a client migrating under the running app would drop inbox appends. The
+  client attach uses SQLite's `mode=ro` plus `query_only` and never begins a
+  write transaction, so it neither waits for nor blocks the daemon's writes.
+  It serves any schema version from 10 (`sqlite.MinClientReadSchemaVersion`)
+  through the binary's own and leaves the store as it is, so a client binary
+  newer than the store reads it. One older than the store refuses it: "...
+  a newer OpenMessage build migrated this store; update this openmessage
+  binary to match the running app (this binary: <path>)". A store below
+  version 10 is refused with "start the OpenMessage app, which migrates the
+  store on startup, then retry". `repair` without `--apply` still opens with
+  `sqlite.OpenWithoutMigrating`, which refuses a store with pending
+  migrations. Regression tests: `TestOpenReadOnly*` (internal/storage/sqlite),
+  `TestOpenCommandReadSourceNeverMigratesTheV2Store`,
+  `TestOpenCommandReadSourceV2DoesNotMigrate`,
+  `TestRunServeMCPClientNeverMigratesTheV2Store`,
+  `TestMCPClientOpeningOlderV2DoesNotMigrate`,
+  `TestRunServeMCPClientRefusesNewerV2Store` and
+  `TestMCPClientStartsWhileDaemonHoldsWriteLock` (cmd).
 - **Sends/reactions route through the daemon** (sends: `/api/v1/outbox` on
   v2, `/api/send` on legacy; reactions: `/api/v1/outbox/reactions` on a
   v2-primary app, `/api/react` otherwise), like the CLI has done since PR
@@ -1073,8 +1085,9 @@ isn't running or predates the `auth.data_dir` status field (drop the line on
 a non-migrated install).
 
 **Run the app's own binary, not a copy.** The MCP client opens the same SQLite
-stores as the app, and a binary at a different schema version than the store
-refuses it when it starts. The backend inside the app bundle matches the store
+stores as the app, and a binary older than the store's schema refuses it when
+it starts (a newer one reads an older store, from version 10, without
+migrating it). The backend inside the app bundle matches the store
 once the deployed app has started, so a client started after that can't drift.
 On 2026-10-21 a deploy added
 migration 0011, and the July copy at `/usr/local/bin/openmessage` failed with
@@ -1089,9 +1102,10 @@ sudo ln -sf /Applications/OpenMessage.app/Contents/Resources/openmessage /usr/lo
 An MCP server checks the schema only when it starts. One started before a
 deploy keeps running the old build against the new store, so after a deploy
 that adds a migration, restart the MCP servers of open sessions. One started
-during a deploy fails: during a full deploy (`rm -rf` then `cp -R`) the bundle
-is briefly absent, and if the deploy adds a migration, the new binary is ahead
-of the store until the new app's first start (`ErrMigrationPending`, "quit and reopen the OpenMessage app").
+during a deploy can fail: during a full deploy (`rm -rf` then `cp -R`) the
+bundle is briefly absent. If the deploy adds a migration, the new binary is
+ahead of the store until the new app's first start; a client started then reads
+the older store read-only, and the app migrates it when it starts.
 
 **Because sessions now run the bundle's binary, never overwrite it in place.**
 On macOS, `cp` over an executable that a process is running makes every later
@@ -1121,27 +1135,49 @@ and gives agents custody of queued sends:
   and the `conversation_id` written to.
 - **Send window (TTL).** MCP sends default to a 10-minute window
   (`ttl_seconds` per call; installation default via
-  `OPENMESSAGES_SEND_TTL_SECONDS`; 0 disables). A send still queued when the
-  window closes is canceled (`expired: true`) instead of transmitting stale.
-  The daemon HTTP API takes `ttl_ms` on the outbox submit routes.
-- **Near-duplicate guard.** A text nearly identical to one submitted to the
-  same conversation within ~10 minutes is refused (HTTP 409 /
-  `near_duplicate_blocked`) naming the prior outbox item; pass `force=true`
-  for a deliberate repeat. Same-key replays (the documented lost-response
-  retry) bypass the guard and hit idempotent dedup instead.
+  `OPENMESSAGES_SEND_TTL_SECONDS`; 0 disables, otherwise 0.001 to 86,400
+  seconds, rounded to the millisecond). The window holds up to the moment the
+  message is handed to the transport: a send not handed over when it closes
+  is canceled (`expired: true`), whether it was still queued, retrying, or
+  leased and waiting behind an earlier send in its batch, and it is never
+  handed over late. The transport-call marker commits only while the window
+  is open, so a send that expired a millisecond earlier makes no transport
+  call. The daemon HTTP API takes `ttl_ms` on the outbox submit routes
+  (0 to 86,400,000; anything else is a 400).
+- **Near-duplicate guard.** A new text (new idempotency key) nearly
+  identical to one submitted to the same conversation within 10 minutes is
+  refused, naming the prior outbox item; pass `force=true` (`--force` on
+  `openmessage send`) for a deliberate repeat. Scope: MCP sends (in process
+  and in client mode) and `openmessage send` are guarded; web UI sends are
+  not; other HTTP clients opt in with `guard_near_duplicates: true` on
+  `POST /api/v1/outbox/messages`. A refused HTTP submission gets a 409 with
+  `error` (keeps the "near-duplicate" wording), `error_kind:
+  near_duplicate_blocked`, `duplicate_of_outbox_id`, `duplicate_state` and
+  `duplicate_age_ms`. Replaying an existing idempotency key always returns
+  the original intent: the key is resolved before the guard runs. The check
+  runs inside the enqueue's `BEGIN IMMEDIATE` transaction, so of simultaneous
+  near-duplicates only one is accepted. A refusal writes nothing, so the same
+  key can be resent with `force`.
 - **`wait_for_transmit: true`** holds the tool call (bounded by
   `wait_seconds`, default 25, max 120) through auto-retrying states until
   the transport acknowledges, so an agent can report truthfully in one call.
 - **`list_outbox` / `cancel_outbox`** show and stop queued sends. Cancel
-  only works before the transport boundary (queued/not_dispatched).
+  only works before the transport boundary (queued/not_dispatched). Expiry
+  can also cancel a leased (`dispatching`) send that has not reached the
+  transport yet, so a listed dispatching row can turn canceled/expired.
 - **Per-platform send capability** is published at `/api/status` under
-  `send.{sms,whatsapp,signal}` (`available` / `queueable` / `reason`) and
-  rendered by `get_status`. `connected: true` and `v2_send: true` do NOT
-  mean a platform can send — the WhatsApp connection can be up for receiving
-  while sends fail. Hard-down platforms (unpaired, adapter unregistered,
-  auth revoked) are refused at send time with the same reason
-  `resolve_contact_routes` shows; transient disconnects (`queueable`) still
-  queue, truthfully reported and bounded by the TTL.
+  `send.{sms,whatsapp,signal}` (`available` / `queueable` / `reason` /
+  `condition`) and rendered by `get_status`, which prints each condition in
+  brackets. `connected: true` and `v2_send: true` do NOT mean a platform can
+  send — the WhatsApp connection can be up for receiving while sends fail.
+  Hard-down conditions (`not_paired`, `adapter_missing`, `auth_expired`,
+  `needs_repair`, `relink_required`, `upgrade_required`, `no_transports`)
+  are refused at send time with the same reason `resolve_contact_routes`
+  shows. Queueable ones (`disconnected`, `phone_not_responding`,
+  `account_recheck`) still queue, truthfully reported and bounded by the
+  TTL. Each `resolve_contact_routes` route carries `send_capability`, which
+  is `unknown` for every send platform against an app that predates the
+  send block.
 - **No silent channel substitution.** The requested platform is a hard
   contract; `send_to_conversation` accepts a `platform` argument that fails
   on mismatch instead of sending. A 404 on a send now says the daemon could
@@ -2447,7 +2483,10 @@ The bridge classifies with corroboration instead of trusting one probe:
 - Only 3 **consecutive generations** of that disagreement park, under
   `signal_account_unreadable` — and that park **self-retests every 15 min**
   (one `RetryBlocked`; log line "Signal reauth park retest"), so a lingering
-  transient park heals without manual intervention. While signal-cli still
+  transient park heals without manual intervention. The cadence is
+  `signallive.ParkRetestInterval`, and `signallive.ParkRetestedAutomatically`
+  decides which parks retest; `sendcap` uses the same predicate, so during
+  this park Signal sends are queueable (`account_recheck`), not refused. While signal-cli still
   considers the account registered each retest costs one light server check;
   after a persisted `"registered": false` the retests fail locally with zero
   network traffic, so a genuinely deregistered account is never hammered. The
@@ -2461,15 +2500,24 @@ The bridge classifies with corroboration instead of trusting one probe:
 
 Debugging a parked Signal — check, in order:
 
-1. `/api/status` fingerprint/error. `signal_account_invalid` from `receive` →
-   server-confirmed unlink; re-pair is real.
+1. `/api/status` fingerprint/error: read `signal.park_fingerprint` (with
+   `needs_reauth` / `upgrade_required`), or the `park_fingerprint=` field in
+   `get_status`. `signal_account_invalid` from `receive` → server-confirmed
+   unlink; re-pair is real (sends refused as `relink_required`).
+   `signal_account_unreadable` → queueable `account_recheck`. An upgrade
+   gate → refused as `upgrade_required`.
 2. Contention: `pgrep -fl signal-cli`, `lsof` on the config dir (see the MCP
    fratricide section above).
 3. The persisted server verdict:
    `jq .registered "$DATADIR/signal-cli/data/<account-file>"` — **`false`
    means the server rejected the device** (genuine; only a re-link fixes it);
    `true` with an `signal_account_unreadable` park means transient check
-   failures — wait for the retest or fire `POST /api/signal/connect`.
+   failures — wait for the retest or fire `POST /api/signal/connect`. This
+   check stays manual: a genuinely deregistered account parked under
+   `signal_account_unreadable` still reports queueable `account_recheck`, so
+   agent sends queue and expire at their window (10 minutes by default for
+   MCP) and sends with no window wait until canceled or the account is
+   re-linked.
 4. To see the verdict live (only while the app's Signal supervisor is parked
    and no signal-cli process is running):
    `signal-cli --verbose --verbose --config "$DATADIR/signal-cli" listAccounts`
@@ -3098,12 +3146,12 @@ open -a OpenMessage
 ```
 
 A build with a new schema migration applies it when the new app starts,
-before its v2 stack (and so v2 ingest) exists. Any other copy of the binary
-must then match it: until it does, `openmessage read`/`status` and the MCP
-client refuse the store (a newer binary asks you to reopen the app; an older
-one reports the store as newer than supported). With the MCP config and
-`/usr/local/bin/openmessage` pointing at the bundle's binary (see "MCP config"),
-there is no other copy to update.
+before its v2 stack (and so v2 ingest) exists. Any older copy of the binary
+must then be updated: until it is, `openmessage read`/`status` and the MCP
+client run from it refuse the store and ask to be updated to match the running
+app. (A copy newer than the store reads it without migrating it.) With the MCP
+config and `/usr/local/bin/openmessage` pointing at the bundle's binary (see
+"MCP config"), there is no other copy to update.
 
 **Backend-only swap.** When the Swift app is unchanged since the installed
 build, only the Go binary needs replacing. That skips the Swift build, the DMG,
