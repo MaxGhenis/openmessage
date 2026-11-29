@@ -69,11 +69,14 @@ type PendingDelivery struct {
 	ScheduledFor   time.Time
 	NextAttemptAt  time.Time
 	ExpiresAt      time.Time // zero means the intent never expires
-	AttemptCount   int64
-	CreatedAt      time.Time
-	Summary        string
-	ErrorClass     string
-	ErrorCode      string
+	// TransportCalledAt has Delivery.TransportCalledAt's meaning: non-zero
+	// only for a dispatching row whose transport call has started.
+	TransportCalledAt time.Time
+	AttemptCount      int64
+	CreatedAt         time.Time
+	Summary           string
+	ErrorClass        string
+	ErrorCode         string
 }
 
 // MessageService owns message intent submission and durable dispatch. Concrete
@@ -687,6 +690,7 @@ func (s *MessageService) ListPending(
 		if row.ExpiresAtMS != nil {
 			delivery.ExpiresAt = time.UnixMilli(*row.ExpiresAtMS)
 		}
+		delivery.TransportCalledAt = transportCalledAt(row.TransportCalledAtMS)
 		deliveries = append(deliveries, delivery)
 	}
 	return deliveries, nil
@@ -732,16 +736,27 @@ func (s *MessageService) nextPollDelay(ctx context.Context) time.Duration {
 	return delay
 }
 
-// Wait blocks until the intent reaches a user-actionable or terminal state.
+// Wait blocks until the intent leaves queued and dispatching: it is done,
+// failed, uncertain, or retrying (deliveryWaitDone). That is a poll-stop
+// rule, not the agent-facing "settled" contract (which excludes uncertain
+// and not_dispatched); callers report the returned state through that
+// contract. When ctx ends or a read fails, Wait returns the last delivery it
+// read successfully (zero if none) together with the error, so a caller
+// never loses a state it already observed.
 func (s *MessageService) Wait(ctx context.Context, outboxID string) (Delivery, error) {
 	if ctx == nil {
 		return Delivery{}, fmt.Errorf("wait for delivery: context is nil")
 	}
+	var last Delivery
 	for {
 		changed := s.changeChannel()
 		delivery, err := s.Get(ctx, outboxID)
-		if err != nil || deliverySettled(delivery.State) {
-			return delivery, err
+		if err != nil {
+			return last, err
+		}
+		last = delivery
+		if deliveryWaitDone(delivery.State) {
+			return delivery, nil
 		}
 
 		timer := s.clock.NewTimer(s.pollDelay)
@@ -1512,7 +1527,17 @@ func submissionFromItem(item sqlite.OutboxItem, disposition sqlite.EnqueueDispos
 	if item.ExpiresAtMS != nil {
 		submission.ExpiresAt = time.UnixMilli(*item.ExpiresAtMS)
 	}
+	submission.TransportCalledAt = transportCalledAt(item.TransportCalledAtMS)
 	return submission
+}
+
+// transportCalledAt converts the nullable transport-call marker. NULL (the
+// call has not started, or the row is not dispatching) is the zero time.
+func transportCalledAt(ms *int64) time.Time {
+	if ms == nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(*ms)
 }
 
 func deliveryFromItem(item sqlite.OutboxItem) Delivery {
@@ -1529,6 +1554,7 @@ func deliveryFromItem(item sqlite.OutboxItem) Delivery {
 	if item.ExpiresAtMS != nil {
 		delivery.ExpiresAt = time.UnixMilli(*item.ExpiresAtMS)
 	}
+	delivery.TransportCalledAt = transportCalledAt(item.TransportCalledAtMS)
 	if item.State == sqlite.OutboxUncertain {
 		delivery.Warning = "delivery outcome is unknown"
 	}
@@ -1538,7 +1564,10 @@ func deliveryFromItem(item sqlite.OutboxItem) Delivery {
 	return delivery
 }
 
-func deliverySettled(state OutboxState) bool {
+// deliveryWaitDone is Wait's poll-stop rule: every state except queued and
+// dispatching, the two the dispatcher is still working through. It is not
+// the agent "settled" contract (see internal/tools/send_result.go).
+func deliveryWaitDone(state OutboxState) bool {
 	switch state {
 	case OutboxNotDispatched, OutboxUncertain, OutboxConfirmed,
 		OutboxStoreFailed, OutboxRejected, OutboxCanceled:

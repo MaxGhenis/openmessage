@@ -205,57 +205,77 @@ type ReactionSubmission struct {
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
+// Transport-call fields (Submission, Delivery, PendingDelivery, ReactResult):
+// TransportCalled is the daemon's transport_called. True means the current
+// dispatch attempt has started its transport call, so a dispatching intent
+// is in flight: it may already have reached the recipient and can no longer
+// be canceled. False means the call has not started (a dispatching intent was
+// leased but not yet handed to the transport). Nil means the daemon predates
+// the field and cannot say; a dispatching intent must then be treated as
+// possibly in flight. TransportCalledAtMS is when the call started, set only
+// with TransportCalled true.
+
 // Submission mirrors the daemon's v1 submission response.
 type Submission struct {
-	OutboxID       string `json:"outbox_id"`
-	LocalMessageID string `json:"local_message_id"`
-	State          string `json:"state"`
-	ScheduledForMS int64  `json:"scheduled_for_ms"`
-	ExpiresAtMS    int64  `json:"expires_at_ms,omitempty"`
-	Deduplicated   bool   `json:"deduplicated"`
+	OutboxID            string `json:"outbox_id"`
+	LocalMessageID      string `json:"local_message_id"`
+	State               string `json:"state"`
+	ScheduledForMS      int64  `json:"scheduled_for_ms"`
+	ExpiresAtMS         int64  `json:"expires_at_ms,omitempty"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
+	Deduplicated        bool   `json:"deduplicated"`
 }
 
 // Delivery mirrors the daemon's v1 delivery response. AccountID,
 // ConversationID, Platform, ExpiresAtMS, and Expired are empty against
-// daemons older than the truthful-send-states change.
+// daemons older than the truthful-send-states change; TransportCalled is nil
+// against daemons older than the in-flight reporting change.
 type Delivery struct {
-	OutboxID        string `json:"outbox_id"`
-	AccountID       string `json:"account_id"`
-	ConversationID  string `json:"conversation_id"`
-	Platform        string `json:"platform"`
-	State           string `json:"state"`
-	LocalMessageID  string `json:"local_message_id"`
-	RemoteMessageID string `json:"remote_message_id"`
-	ErrorClass      string `json:"error_class"`
-	ErrorCode       string `json:"error_code"`
-	Warning         string `json:"warning"`
-	ExpiresAtMS     int64  `json:"expires_at_ms"`
-	Expired         bool   `json:"expired"`
+	OutboxID            string `json:"outbox_id"`
+	AccountID           string `json:"account_id"`
+	ConversationID      string `json:"conversation_id"`
+	Platform            string `json:"platform"`
+	State               string `json:"state"`
+	LocalMessageID      string `json:"local_message_id"`
+	RemoteMessageID     string `json:"remote_message_id"`
+	ErrorClass          string `json:"error_class"`
+	ErrorCode           string `json:"error_code"`
+	Warning             string `json:"warning"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	Expired             bool   `json:"expired"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
 }
 
 // PendingDelivery mirrors one row of the daemon's GET /api/v1/outbox response.
 type PendingDelivery struct {
-	OutboxID       string `json:"outbox_id"`
-	AccountID      string `json:"account_id"`
-	ConversationID string `json:"conversation_id"`
-	Kind           string `json:"kind"`
-	State          string `json:"state"`
-	ScheduledForMS int64  `json:"scheduled_for_ms"`
-	NextAttemptMS  *int64 `json:"next_attempt_at_ms"`
-	ExpiresAtMS    int64  `json:"expires_at_ms"`
-	AttemptCount   int64  `json:"attempt_count"`
-	CreatedAtMS    int64  `json:"created_at_ms"`
-	Summary        string `json:"summary"`
-	ErrorClass     string `json:"error_class"`
-	ErrorCode      string `json:"error_code"`
+	OutboxID            string `json:"outbox_id"`
+	AccountID           string `json:"account_id"`
+	ConversationID      string `json:"conversation_id"`
+	Kind                string `json:"kind"`
+	State               string `json:"state"`
+	ScheduledForMS      int64  `json:"scheduled_for_ms"`
+	NextAttemptMS       *int64 `json:"next_attempt_at_ms"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
+	AttemptCount        int64  `json:"attempt_count"`
+	CreatedAtMS         int64  `json:"created_at_ms"`
+	Summary             string `json:"summary"`
+	ErrorClass          string `json:"error_class"`
+	ErrorCode           string `json:"error_code"`
 }
 
-// Settled reports whether the delivery reached a state the dispatcher will
-// not advance on its own without new information: everything except the
-// in-flight queued/dispatching states. not_dispatched counts as settled here
-// because the daemon schedules its own retries; callers report it as an
-// auto-retrying outcome rather than polling forever.
-func (d Delivery) Settled() bool {
+// PollStop is WaitDeliveryStop's poll-stop rule: true for every state except
+// queued and dispatching, the two the daemon's dispatcher is still working
+// through. It mirrors messaging.Service.Wait. It is NOT the agent-facing
+// "settled" contract (internal/tools/send_result.go: settled means the
+// outcome is final and known, which excludes uncertain and not_dispatched);
+// callers report the delivery they stopped on through that contract.
+// not_dispatched stops the poll because the daemon schedules its own
+// retries, and uncertain because no further transport call will resolve it.
+func (d Delivery) PollStop() bool {
 	switch d.State {
 	case "", "queued", "dispatching":
 		return false
@@ -292,7 +312,7 @@ func (c *Client) SubmitText(ctx context.Context, submission TextSubmission) (Sub
 
 // SubmitReaction enqueues a reaction on a v2-primary daemon's durable outbox.
 // Like SubmitText it returns once the intent is stored; Delivery and
-// WaitDelivery report what became of it.
+// WaitDeliveryStop report what became of it.
 func (c *Client) SubmitReaction(ctx context.Context, submission ReactionSubmission) (Submission, error) {
 	var result Submission
 	if err := c.postJSON(ctx, "/api/v1/outbox/reactions", submission, &result); err != nil {
@@ -425,45 +445,40 @@ func (c *Client) CancelDelivery(ctx context.Context, outboxID string) (Delivery,
 	return delivery, nil
 }
 
-// WaitDelivery polls the outbox item until it settles, ctx ends, or
-// settleTimeout elapses. It returns the last observed delivery; the bool
-// reports whether that delivery settled. A non-nil error means the state
-// could never be read — the send itself remains durably queued on the daemon.
-func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeout time.Duration) (Delivery, bool, error) {
-	deadline := time.Now().Add(settleTimeout)
+// WaitDeliveryStop polls the outbox item until it reaches a PollStop state,
+// ctx ends, or timeout elapses. The timeout bounds the whole wait, each
+// status read included, so a stalled daemon cannot hold the caller past it
+// (the HTTP client's own timeout is only the outer cap). It returns the last
+// delivery it read; the bool reports whether that delivery met PollStop
+// (not whether it is settled in the agent contract's sense). A non-nil error
+// means the state could never be read, and the intent itself remains durably
+// stored on the daemon.
+func (c *Client) WaitDeliveryStop(ctx context.Context, outboxID string, timeout time.Duration) (Delivery, bool, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var last Delivery
 	var lastErr error
 	observed := false
 	for {
-		delivery, err := c.Delivery(ctx, outboxID)
+		delivery, err := c.Delivery(waitCtx, outboxID)
 		if err == nil {
 			observed = true
 			last = delivery
-			lastErr = nil
-			if delivery.Settled() {
+			if delivery.PollStop() {
 				return delivery, true, nil
 			}
 		} else {
 			lastErr = err
-			if ctx.Err() != nil || !time.Now().Before(deadline) {
-				if observed {
-					return last, false, nil
-				}
-				return Delivery{}, false, lastErr
-			}
-		}
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			if observed {
-				return last, false, nil
-			}
-			return Delivery{}, false, lastErr
 		}
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			if observed {
 				return last, false, nil
 			}
-			return Delivery{}, false, ctx.Err()
+			if lastErr == nil {
+				lastErr = waitCtx.Err()
+			}
+			return Delivery{}, false, lastErr
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -532,6 +547,10 @@ type ReactResult struct {
 	State      string `json:"state"`
 	ErrorClass string `json:"error_class"`
 	ErrorCode  string `json:"error_code"`
+	// TransportCalled and TransportCalledAtMS: see the transport-call note
+	// above Submission. A legacy-primary daemon never sets them.
+	TransportCalled     *bool `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64 `json:"transport_called_at_ms,omitempty"`
 }
 
 // React routes a reaction through the daemon's /api/react surface, which

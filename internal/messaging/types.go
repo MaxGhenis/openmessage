@@ -155,7 +155,11 @@ type Submission struct {
 	State          OutboxState
 	ScheduledFor   time.Time
 	ExpiresAt      time.Time // zero means the intent never expires
-	Deduplicated   bool
+	// TransportCalledAt has Delivery.TransportCalledAt's meaning. It is
+	// non-zero on a submission only when an idempotent replay returned a row
+	// that is mid-dispatch.
+	TransportCalledAt time.Time
+	Deduplicated      bool
 }
 
 type Delivery struct {
@@ -169,12 +173,35 @@ type Delivery struct {
 	ErrorCode       string
 	Warning         string
 	ExpiresAt       time.Time // zero means the intent never expires
+	// TransportCalledAt is when the current dispatch attempt committed its
+	// transport-call marker, just before handing the intent to the
+	// transport. It is zero unless that call has started: the 0005 schema
+	// CHECK keeps transport_called_at_ms NULL outside dispatching and every
+	// exit from dispatching clears it, so a non-zero value implies State is
+	// OutboxDispatching. A dispatching row with a zero value was leased but
+	// not yet handed over (and can still be canceled as expired at the send
+	// window gate).
+	TransportCalledAt time.Time
 }
 
 // Expired reports whether the delivery was canceled by its send window
 // closing rather than by an explicit cancel.
 func (d Delivery) Expired() bool {
 	return d.State == OutboxCanceled && d.ErrorClass == sqlite.TTLErrorClass
+}
+
+// TransportCalled reports whether the current dispatch attempt has started
+// its transport call.
+func (d Delivery) TransportCalled() bool {
+	return !d.TransportCalledAt.IsZero()
+}
+
+// InFlight reports a delivery whose transport call has started and whose
+// outcome is not yet recorded: the message may already have reached the
+// recipient, it will not be resent automatically, and it can no longer be
+// canceled.
+func (d Delivery) InFlight() bool {
+	return d.State == OutboxDispatching && d.TransportCalled()
 }
 
 // TransportEcho is the transport-neutral correlation shape reserved for M5.

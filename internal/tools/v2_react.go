@@ -107,7 +107,7 @@ func daemonSubmitReactionAndWait(
 		// intent.
 		return ambiguousReactionResult(key, err)
 	}
-	delivery, settled, err := daemon.WaitDelivery(ctx, submission.OutboxID, reactionSettleTimeout)
+	delivery, settled, err := daemon.WaitDeliveryStop(ctx, submission.OutboxID, reactionSettleTimeout)
 	if err != nil {
 		// The intent is durably queued on the daemon; only our view failed.
 		return v2ReactionResult(

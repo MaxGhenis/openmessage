@@ -141,6 +141,71 @@ func TestDeliveryDecodesTransportFields(t *testing.T) {
 	}
 }
 
+// transport_called decodes as a tri-state on every outbox DTO: present true,
+// present false, and absent (an older daemon) must stay distinguishable,
+// because absent plus dispatching has to be reported as possibly in flight.
+func TestTransportCalledDecodesAsTriState(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		fields   map[string]any
+		want     *bool
+		wantAtMS int64
+	}{
+		{"present true", map[string]any{"transport_called": true, "transport_called_at_ms": int64(1_700_000_000_123)}, boolPointer(true), 1_700_000_000_123},
+		{"present false", map[string]any{"transport_called": false}, boolPointer(false), 0},
+		{"absent (older daemon)", map[string]any{}, nil, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := map[string]any{"outbox_id": "outbox-tri", "state": "dispatching", "kind": "text"}
+			for key, value := range test.fields {
+				body[key] = value
+			}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, err := json.Marshal([]map[string]any{body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var delivery Delivery
+			var submission Submission
+			var pending []PendingDelivery
+			var react ReactResult
+			for target, data := range map[any][]byte{&delivery: raw, &submission: raw, &pending: list, &react: raw} {
+				if err := json.Unmarshal(data, target); err != nil {
+					t.Fatalf("decode %T: %v", target, err)
+				}
+			}
+			for name, got := range map[string]struct {
+				called *bool
+				atMS   int64
+			}{
+				"Delivery":        {delivery.TransportCalled, delivery.TransportCalledAtMS},
+				"Submission":      {submission.TransportCalled, submission.TransportCalledAtMS},
+				"PendingDelivery": {pending[0].TransportCalled, pending[0].TransportCalledAtMS},
+				"ReactResult":     {react.TransportCalled, react.TransportCalledAtMS},
+			} {
+				if (got.called == nil) != (test.want == nil) || (got.called != nil && *got.called != *test.want) {
+					t.Errorf("%s.TransportCalled = %v, want %v", name, describeBool(got.called), describeBool(test.want))
+				}
+				if got.atMS != test.wantAtMS {
+					t.Errorf("%s.TransportCalledAtMS = %d, want %d", name, got.atMS, test.wantAtMS)
+				}
+			}
+		})
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
+
+func describeBool(value *bool) string {
+	if value == nil {
+		return "absent"
+	}
+	return fmt.Sprint(*value)
+}
+
 func TestListPendingAndCancelDelivery(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

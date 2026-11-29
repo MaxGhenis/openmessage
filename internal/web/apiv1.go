@@ -56,13 +56,26 @@ type v1API struct {
 // app not running.
 const reactSettleTimeout = 8 * time.Second
 
+// transport_called / transport_called_at_ms on the outbox responses below:
+// transport_called is true once the current dispatch attempt has started its
+// transport call (the message may already have reached the recipient; it can
+// no longer be canceled). It is false outside that window, including for a
+// dispatching row that was leased but not yet handed over. It is always
+// present (no omitempty), so its presence tells a client that this app
+// reports the call; daemons that predate it omit the field, and clients must
+// then treat a dispatching row as possibly in flight.
+// transport_called_at_ms is when the call started, present only while
+// transport_called is true.
+
 type v1SubmissionResponse struct {
-	OutboxID       string                `json:"outbox_id"`
-	LocalMessageID string                `json:"local_message_id"`
-	State          messaging.OutboxState `json:"state"`
-	ScheduledForMS int64                 `json:"scheduled_for_ms"`
-	ExpiresAtMS    int64                 `json:"expires_at_ms,omitempty"`
-	Deduplicated   bool                  `json:"deduplicated"`
+	OutboxID            string                `json:"outbox_id"`
+	LocalMessageID      string                `json:"local_message_id"`
+	State               messaging.OutboxState `json:"state"`
+	ScheduledForMS      int64                 `json:"scheduled_for_ms"`
+	ExpiresAtMS         int64                 `json:"expires_at_ms,omitempty"`
+	TransportCalled     bool                  `json:"transport_called"`
+	TransportCalledAtMS int64                 `json:"transport_called_at_ms,omitempty"`
+	Deduplicated        bool                  `json:"deduplicated"`
 }
 
 type v1DeliveryResponse struct {
@@ -78,6 +91,10 @@ type v1DeliveryResponse struct {
 	Warning         string                `json:"warning,omitempty"`
 	ExpiresAtMS     int64                 `json:"expires_at_ms,omitempty"`
 	Expired         bool                  `json:"expired,omitempty"`
+	// TransportCalled and TransportCalledAtMS: see the note above
+	// v1SubmissionResponse.
+	TransportCalled     bool  `json:"transport_called"`
+	TransportCalledAtMS int64 `json:"transport_called_at_ms,omitempty"`
 }
 
 type v1PendingResponse struct {
@@ -89,11 +106,15 @@ type v1PendingResponse struct {
 	ScheduledForMS int64                 `json:"scheduled_for_ms"`
 	NextAttemptMS  *int64                `json:"next_attempt_at_ms,omitempty"`
 	ExpiresAtMS    int64                 `json:"expires_at_ms,omitempty"`
-	AttemptCount   int64                 `json:"attempt_count"`
-	CreatedAtMS    int64                 `json:"created_at_ms"`
-	Summary        string                `json:"summary"`
-	ErrorClass     string                `json:"error_class,omitempty"`
-	ErrorCode      string                `json:"error_code,omitempty"`
+	// TransportCalled and TransportCalledAtMS: see the note above
+	// v1SubmissionResponse.
+	TransportCalled     bool   `json:"transport_called"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
+	AttemptCount        int64  `json:"attempt_count"`
+	CreatedAtMS         int64  `json:"created_at_ms"`
+	Summary             string `json:"summary"`
+	ErrorClass          string `json:"error_class,omitempty"`
+	ErrorCode           string `json:"error_code,omitempty"`
 }
 
 func registerV1Routes(mux *http.ServeMux, legacy *db.Store, logger zerolog.Logger, v2 *V2Options, primary bool) *v1API {
@@ -379,8 +400,9 @@ func (a *v1API) react(w http.ResponseWriter, r *http.Request, request reactionRe
 //   - 200, success true: the transport accepted the reaction, and it is in
 //     the read model as this account's own.
 //   - 202, success true, queued true: the reaction is stored on the outbox
-//     and has not been delivered yet. The app keeps retrying it until it goes
-//     out or is canceled, so the caller must not repeat it.
+//     and has not been delivered yet. The app keeps working on it until it
+//     goes out or is canceled, so the caller must not repeat it; with
+//     transport_called true its transport call has already started.
 //   - 409, 502, with error: the reaction will not be delivered by this
 //     intent. It was canceled (409), the transport refused it (502, state
 //     rejected), or the transport call ended without an answer and the
@@ -392,6 +414,14 @@ func reactOutcome(delivery messaging.Delivery) (int, map[string]any) {
 	body := map[string]any{
 		"outbox_id": delivery.OutboxID,
 		"state":     delivery.State,
+	}
+	// As on the outbox routes, transport_called is always present so a
+	// client can tell a reaction still waiting for the transport from one
+	// whose transport call already started (see v1SubmissionResponse).
+	called, calledAtMS := transportCalledFields(delivery.TransportCalledAt)
+	body["transport_called"] = called
+	if called {
+		body["transport_called_at_ms"] = calledAtMS
 	}
 	if delivery.ErrorClass != "" {
 		body["error_class"] = delivery.ErrorClass
@@ -426,7 +456,9 @@ func reactOutcome(delivery messaging.Delivery) (int, map[string]any) {
 		return fail(http.StatusConflict, "the reaction was canceled before it was sent")
 	default:
 		// queued, dispatching, not_dispatched, and any state added later:
-		// stored, not delivered, still the app's to send.
+		// stored, not delivered, still the app's to finish. A dispatching
+		// reaction whose transport call started (transport_called) may
+		// already be applied and can no longer be canceled.
 		body["success"] = true
 		body["queued"] = true
 		return http.StatusAccepted, body
@@ -957,7 +989,17 @@ func submissionResponse(submission messaging.Submission) v1SubmissionResponse {
 	if !submission.ExpiresAt.IsZero() {
 		response.ExpiresAtMS = submission.ExpiresAt.UnixMilli()
 	}
+	response.TransportCalled, response.TransportCalledAtMS = transportCalledFields(submission.TransportCalledAt)
 	return response
+}
+
+// transportCalledFields renders a transport-call marker as the wire's
+// transport_called / transport_called_at_ms pair.
+func transportCalledFields(calledAt time.Time) (bool, int64) {
+	if calledAt.IsZero() {
+		return false, 0
+	}
+	return true, calledAt.UnixMilli()
 }
 
 func (a *v1API) deliveryResponse(delivery messaging.Delivery) v1DeliveryResponse {
@@ -977,6 +1019,7 @@ func (a *v1API) deliveryResponse(delivery messaging.Delivery) v1DeliveryResponse
 	if !delivery.ExpiresAt.IsZero() {
 		response.ExpiresAtMS = delivery.ExpiresAt.UnixMilli()
 	}
+	response.TransportCalled, response.TransportCalledAtMS = transportCalledFields(delivery.TransportCalledAt)
 	return response
 }
 
@@ -1022,6 +1065,7 @@ func pendingResponse(delivery messaging.PendingDelivery) v1PendingResponse {
 	if !delivery.ExpiresAt.IsZero() {
 		response.ExpiresAtMS = delivery.ExpiresAt.UnixMilli()
 	}
+	response.TransportCalled, response.TransportCalledAtMS = transportCalledFields(delivery.TransportCalledAt)
 	return response
 }
 
