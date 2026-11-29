@@ -383,9 +383,20 @@ var clientReadInventory = []clientRead{
 		rows, err := store.ListAccounts()
 		return len(rows), err
 	}},
-	{name: "store.ListConversationsByRecency", run: func(_ context.Context, store *Store, fixture clientFixture) (int, error) {
-		rows, err := store.ListConversationsByRecency(firstOr(fixture.accountIDs, "missing-account"))
-		return len(rows), err
+	{name: "store.CountConversations", run: func(_ context.Context, store *Store, fixture clientFixture) (int, error) {
+		count, err := store.CountConversations(firstOr(fixture.accountIDs, "missing-account"))
+		return int(count), err
+	}},
+	{name: "store.CountMessages", run: func(_ context.Context, store *Store, fixture clientFixture) (int, error) {
+		count, err := store.CountMessages(firstOr(fixture.accountIDs, "missing-account"))
+		return int(count), err
+	}},
+	{name: "store.LatestMessageTimes", run: func(_ context.Context, store *Store, fixture clientFixture) (int, error) {
+		latestMS, _, err := store.LatestMessageTimes(firstOr(fixture.accountIDs, "missing-account"))
+		if latestMS > 0 {
+			return 1, err
+		}
+		return 0, err
 	}},
 	{name: "store.ListConversationsByRecencyAllAccounts", run: func(_ context.Context, store *Store, _ clientFixture) (int, error) {
 		rows, err := store.ListConversationsByRecencyAllAccounts(50)

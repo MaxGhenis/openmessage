@@ -12,6 +12,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/localapi"
 	"github.com/maxghenis/openmessage/internal/messaging"
@@ -342,6 +343,8 @@ func sendResultText(o sendOutcome) string {
 		)
 	case delivery.State == messaging.OutboxCanceled:
 		return fmt.Sprintf("NOT SENT: the send was canceled before reaching the transport (outbox %s).", delivery.OutboxID)
+	case delivery.State == messaging.OutboxRejected && delivery.ErrorClass == string(bridge.FailureRecipientMismatch):
+		return fmt.Sprintf("Message NOT sent (outbox %s): the phone's Google thread for this conversation now names other people, so the app refused to send to it. A phone swap or restore reuses Google's thread numbers, and the app moves a conversation to its new thread only on live traffic from the phone, never on a catch-up: for a direct conversation, usually the person's next message; for a group, a live update from the phone naming a thread with exactly its members. Until then, do not resend to this conversation; send from the phone instead.", delivery.OutboxID)
 	case delivery.State == messaging.OutboxRejected:
 		return fmt.Sprintf(
 			"NOT SENT: the send was rejected (outbox %s, error class %s). The app will not retry it; sending again creates a new message and may fail the same way.",

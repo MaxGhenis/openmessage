@@ -502,6 +502,13 @@ func TestOpenReadOnlyReadOnlyDirWithoutSHM(t *testing.T) {
 		t.Fatalf("reopen owner: %v", err)
 	}
 	t.Cleanup(func() { _ = owner.Close() })
+	// Open discards its migration connection, so an owner that has only
+	// opened may hold no SQLite connection, and the last connection to close
+	// removes the sidecars. A running daemon always holds a pooled
+	// connection; one read models that.
+	if _, err := owner.ListAccounts(); err != nil {
+		t.Fatalf("owner ListAccounts(): %v", err)
+	}
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatalf("Chmod(0500): %v", err)
 	}

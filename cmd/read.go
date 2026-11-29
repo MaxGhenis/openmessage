@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/readsource"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2read"
 )
 
@@ -22,7 +24,9 @@ type commandReadSession struct {
 	Reads     readsource.ReadSource
 	DataDir   string
 	StorePath string
-	close     func()
+	// V2Store is the v2 store behind Reads in v2-primary mode, nil otherwise.
+	V2Store *sqlite.Store
+	close   func()
 }
 
 func (s *commandReadSession) Close() {
@@ -56,6 +60,7 @@ func openCommandReadSource(
 			Reads:     v2read.New(store),
 			DataDir:   dataDir,
 			StorePath: storePath,
+			V2Store:   store,
 			close: func() {
 				_ = store.Close()
 			},
@@ -173,4 +178,13 @@ func firstNonEmpty(vals ...string) string {
 // accepts the same date forms as the CLI.
 func parseDayBound(s string, endOfDay bool) (int64, error) {
 	return db.ParseDayBound(s, endOfDay)
+}
+
+// clientStoreOpenError explains the refusal a read client gets when this
+// binary is newer than the store the app last upgraded.
+func clientStoreOpenError(err error) error {
+	if errors.Is(err, sqlite.ErrMigrationPending) {
+		return fmt.Errorf("%w (quit and reopen the OpenMessage app so it upgrades the store, then retry)", err)
+	}
+	return err
 }
