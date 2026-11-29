@@ -3006,7 +3006,7 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
-	if cli == nil || !clientIsConnected(cli) {
+	if !cli.IsConnected() {
 		return
 	}
 	info, err := cli.GetGroupInfo(context.Background(), chatJID)
