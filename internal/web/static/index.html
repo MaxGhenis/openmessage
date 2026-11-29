@@ -1371,7 +1371,8 @@ html, body {
   font-size: 10px;
 }
 
-.msg-retry-send {
+.msg-retry-send,
+.msg-send-anyway {
   margin-left: 6px;
   border: 0;
   background: transparent;
@@ -1383,7 +1384,8 @@ html, body {
   padding: 0;
 }
 
-.msg-retry-send:hover {
+.msg-retry-send:hover,
+.msg-send-anyway:hover {
   text-decoration: underline;
 }
 
@@ -6026,6 +6028,9 @@ body::after {
   let outboxRequestID = 0;
   let outboxRows = [];
   const scheduledV2IntentKeys = new Map();
+  // Fingerprints of scheduled texts refused as near-duplicates; scheduling
+  // the same text for the same time again schedules it anyway.
+  const scheduledV2RepeatOverrides = new Set();
   const sendAgainKeys = new Map();
   let eventSource = null;
   let threadFeedbackTimer = null;
@@ -6163,6 +6168,11 @@ body::after {
   const PENDING_SEND_MAX_ITEMS = 50;
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
+  // error_kind of the 409 the server returns when it refuses a text as a
+  // near-duplicate of one sent to the same conversation minutes earlier
+  // (web.NearDuplicateErrorKind). The refusal writes nothing, so the same
+  // idempotency key can be resubmitted with force.
+  const NEAR_DUPLICATE_ERROR_KIND = 'near_duplicate_blocked';
   let pendingSendQueue = [];
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
@@ -6254,6 +6264,9 @@ body::after {
   let forwardMessage = null;
   let forwarding = false;
   const forwardSendKeys = new Map();
+  // The target the open forward dialog's text was refused for as a
+  // near-duplicate; choosing that target again forwards it anyway.
+  let forwardRepeatTarget = '';
   // Unsent compose text per conversation. localStorage holds it, so a
   // reload, a relaunch and other tabs all see it (see "Compose Input").
   const COMPOSE_DRAFTS_STORAGE_KEY = 'openmessage:compose-drafts:v1';
@@ -9217,11 +9230,15 @@ body::after {
   function messageContextMenuItems(message) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const nearDuplicateQueuedSend = failedQueuedSend && !!message._pendingSendItem.near_duplicate;
     return [
-      failedQueuedSend ? {
+      failedQueuedSend ? (nearDuplicateQueuedSend ? {
+        label: 'Send anyway',
+        action: 'send-anyway-queued-send',
+      } : {
         label: 'Retry send',
         action: 'retry-queued-send',
-      } : null,
+      }) : null,
       failedQueuedSend ? { type: 'divider' } : null,
       {
         label: 'Reply',
@@ -9254,6 +9271,7 @@ body::after {
     forwardMessage = null;
     forwarding = false;
     forwardSendKeys.clear();
+    forwardRepeatTarget = '';
     if (!$forwardOverlay) return;
     $forwardOverlay.hidden = true;
     if ($forwardSearch) {
@@ -9354,7 +9372,14 @@ body::after {
         const selectedMessage = forwardMessage;
         forwardMessageToConversation(selectedMessage, convo).catch(err => {
           console.error('Forward failed:', err);
-          setForwardStatus(userFacingErrorMessage(err, 'send') || 'Forward failed.', true);
+          if (err && err.nearDuplicate) {
+            // Choosing the same target again is the person's "send anyway"
+            // (an in-page step: the macOS app's web view shows no confirm()).
+            forwardRepeatTarget = convo.ConversationID;
+            setForwardStatus(`Not forwarded: ${err.repeatSummary}. Choose ${convo.Name || 'that conversation'} again to forward it anyway.`, true);
+          } else {
+            setForwardStatus(userFacingErrorMessage(err, 'send') || 'Forward failed.', true);
+          }
           setForwardBusy(false);
         });
       });
@@ -9369,6 +9394,7 @@ body::after {
       return;
     }
     forwardSendKeys.clear();
+    forwardRepeatTarget = '';
     forwardMessage = message;
     if ($forwardPreview) $forwardPreview.textContent = forwardPreviewText(message);
     if ($forwardOverlay) $forwardOverlay.hidden = false;
@@ -9419,6 +9445,10 @@ body::after {
     const targetID = targetConvo.ConversationID;
     const targetPlatform = sourcePlatformOf(targetConvo);
     const targetName = targetConvo.Name || 'conversation';
+    // The text was refused as a near-duplicate here and the person chose
+    // this target again: force it under the same key, which the refusal
+    // left unused. (Media is never refused, and its key replays.)
+    const textOptions = { force: forwardRepeatTarget === targetID };
     setForwardBusy(true);
     setForwardStatus(`Forwarding to ${targetName}...`);
 
@@ -9444,7 +9474,7 @@ body::after {
         }
         if (body && !captionedMedia) {
           if (state.v2Primary) {
-            await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'));
+            await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'), 0, textOptions);
           } else {
             await postJSON('/api/send', {
               conversation_id: targetID,
@@ -9454,7 +9484,7 @@ body::after {
         }
       } else if (body) {
         if (state.v2Primary) {
-          await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'));
+          await submitV2Text(targetID, body, '', forwardSendKey(targetID, 'text'), 0, textOptions);
         } else {
           await postJSON('/api/send', {
             conversation_id: targetID,
@@ -9630,7 +9660,36 @@ body::after {
     }
   }
 
+  function nearDuplicateSummary(ageMS) {
+    const minutes = Math.round(Number(ageMS || 0) / 60000);
+    const when = minutes >= 1 ? `${minutes} min ago` : 'moments ago';
+    return `this looks like a repeat of a message sent ${when}`;
+  }
+
+  // nearDuplicateRefusal reads a 409's body and returns the error for a
+  // near-duplicate refusal (err.nearDuplicate set; err.repeatSummary lets a
+  // caller word its own guidance), or null for any other conflict.
+  async function nearDuplicateRefusal(response) {
+    let body = null;
+    try {
+      body = JSON.parse(await response.text());
+    } catch {
+      return null;
+    }
+    if (!body || body.error_kind !== NEAR_DUPLICATE_ERROR_KIND) return null;
+    const summary = nearDuplicateSummary(body.duplicate_age_ms);
+    const error = new Error(`Not sent: ${summary}.`);
+    error.nearDuplicate = true;
+    error.repeatSummary = summary;
+    error.priorOutboxID = String(body.duplicate_of_outbox_id || '');
+    return error;
+  }
+
   async function v2SubmissionError(response, media = false) {
+    if (response.status === 409) {
+      const refusal = await nearDuplicateRefusal(response);
+      if (refusal) return refusal;
+    }
     let message = '';
     if (response.status === 409) message = 'That message conflicts with another send.';
     if (response.status === 501) message = "This conversation can't send right now.";
@@ -9647,7 +9706,9 @@ body::after {
     return error;
   }
 
-  async function submitV2Text(convId, body, replyToId, key, notBeforeMS = 0) {
+  // force overrides the server's near-duplicate guard: pass it only once the
+  // person has chosen to send a refused repeat anyway, under the refused key.
+  async function submitV2Text(convId, body, replyToId, key, notBeforeMS = 0, { force = false } = {}) {
     const payload = {
       conversation_id: convId,
       body,
@@ -9656,6 +9717,9 @@ body::after {
     };
     if (Number.isFinite(notBeforeMS) && notBeforeMS > 0) {
       payload.not_before_ms = notBeforeMS;
+    }
+    if (force) {
+      payload.force = true;
     }
     const response = await fetch(API + '/api/v1/outbox/messages', {
       method: 'POST',
@@ -9745,6 +9809,11 @@ body::after {
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
+      // near_duplicate: the server refused this text as a repeat and it
+      // waits for the person to choose "Send anyway". force: they did, so
+      // every later attempt overrides the guard.
+      near_duplicate: rawStatus === 'failed' && !!raw.near_duplicate,
+      force: !!raw.force,
     };
   }
 
@@ -9911,6 +9980,10 @@ body::after {
 
   function queuedTextConfirmedByMessage(item, message) {
     if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
+    // A refused or forced repeat has an identical twin by design: the echo
+    // of the earlier message it repeats would match it and hide an unsent
+    // bubble as sent. Retrying a forced one is safe, since it reuses its key.
+    if (item.near_duplicate || item.force) return false;
     if (!message.IsFromMe) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
@@ -10113,7 +10186,7 @@ body::after {
       return;
     }
     if (state.v2Primary && item.type === 'text') {
-      await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id);
+      await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id, 0, { force: !!item.force });
       return;
     }
     if (item.type === 'gif') {
@@ -10172,7 +10245,10 @@ body::after {
           await removeQueuedSend(item.id);
           sentAny = true;
         } catch (err) {
-          const retryable = queuedSendErrorIsRetryable(err);
+          // A near-duplicate refusal would only be refused again, so it waits
+          // for the person to choose "Send anyway" instead of retrying.
+          const nearDuplicate = !!(err && err.nearDuplicate);
+          const retryable = !nearDuplicate && queuedSendErrorIsRetryable(err);
           const attempts = Number(item.attempts || 0) + 1;
           const message = retryable
             ? queuedSendWaitingMessage(item)
@@ -10183,6 +10259,7 @@ body::after {
             wait_for_reconnect: retryable,
             next_attempt_at: 0,
             last_error: message,
+            near_duplicate: nearDuplicate,
           });
           if (!retryable && activeConvoId === item.conversation_id) {
             showThreadFeedback(message, 'send');
@@ -10206,24 +10283,38 @@ body::after {
     }
   }
 
-  async function retryQueuedSend(id) {
+  async function retryQueuedSend(id, { force = false } = {}) {
     const item = findQueuedSend(id);
     if (!item) {
       showThreadFeedback('Queued message is no longer available.', 'send');
       return;
     }
-    const updated = updateQueuedSend(id, {
+    const patch = {
       status: 'pending',
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
-    }) || item;
+    };
+    if (force) {
+      patch.force = true;
+      patch.near_duplicate = false;
+    }
+    const updated = updateQueuedSend(id, patch) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
       return;
     }
-    showThreadFeedback('Retrying message...', 'send');
+    showThreadFeedback(force ? 'Sending anyway...' : 'Retrying message...', 'send');
     await flushQueuedSends();
+  }
+
+  // sendAnywayQueuedSend resubmits a text the server refused as a
+  // near-duplicate, with force and under the same idempotency key (its queue
+  // id): the refusal wrote nothing, so the key is still unused, and if the
+  // forced attempt's response is lost, a retry replays the key instead of
+  // sending twice.
+  function sendAnywayQueuedSend(id) {
+    return retryQueuedSend(id, { force: true });
   }
 
   function clearThreadFeedback() {
@@ -11223,10 +11314,19 @@ body::after {
     }
 
     const failedQueuedSend = message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
-    html += `<div class="msg-time">${formatMessageTime(message.TimestampMS)}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}</div>`;
+    // A text refused as a near-duplicate offers "Send anyway" instead of a
+    // retry, which the server would refuse the same way.
+    const nearDuplicateQueuedSend = failedQueuedSend && !!message._pendingSendItem.near_duplicate;
+    let failedSendAction = '';
+    if (nearDuplicateQueuedSend) {
+      failedSendAction = `<button type="button" class="msg-send-anyway" title="${escapeHtml(message._pendingSendItem.last_error || '')}">Send anyway</button>`;
+    } else if (failedQueuedSend) {
+      failedSendAction = '<button type="button" class="msg-retry-send">Retry</button>';
+    }
+    html += `<div class="msg-time">${formatMessageTime(message.TimestampMS)}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedSendAction}</div>`;
     const pendingActionDisabled = message._pendingSend ? 'disabled' : '';
     html += `<div class="msg-actions">`;
-    if (failedQueuedSend) {
+    if (failedQueuedSend && !nearDuplicateQueuedSend) {
       html += `<button class="action-retry-send" title="Retry send" aria-label="Retry send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg></button>`;
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
@@ -11253,6 +11353,15 @@ body::after {
         retryQueuedSend(message.MessageID).catch(err => {
           console.error('Failed to retry queued send:', err);
           showThreadFeedback(err.message || 'Failed to retry message.', 'send');
+        });
+      });
+    });
+    el.querySelectorAll('.msg-send-anyway').forEach(button => {
+      button.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sendAnywayQueuedSend(message.MessageID).catch(err => {
+          console.error('Failed to send queued message anyway:', err);
+          showThreadFeedback(err.message || 'Failed to send message.', 'send');
         });
       });
     });
@@ -12125,13 +12234,18 @@ body::after {
       const scheduledFile = pendingFile ? pendingFile.file : null;
       const scheduledReply = replyToMsg;
       const replyId = scheduledReply ? scheduledReply.MessageID : '';
+      const intent = scheduledV2Intent(sendConvoId, sendAt, text, scheduledFile, replyId);
       try {
-        const intent = scheduledV2Intent(sendConvoId, sendAt, text, scheduledFile, replyId);
         if (hasMedia) {
           await submitV2Media(sendConvoId, scheduledFile, text, replyId, intent.key, sendAt);
         } else {
-          await submitV2Text(sendConvoId, text, replyId, intent.key, sendAt);
+          // Scheduling a text refused as a near-duplicate again, for the same
+          // time, is the person's "send anyway": force it under the same key,
+          // which the refusal left unused.
+          const force = scheduledV2RepeatOverrides.has(intent.fingerprint);
+          await submitV2Text(sendConvoId, text, replyId, intent.key, sendAt, { force });
         }
+        scheduledV2RepeatOverrides.delete(intent.fingerprint);
         if (scheduledV2IntentKeys.get(intent.fingerprint) === intent.key) {
           scheduledV2IntentKeys.delete(intent.fingerprint);
         }
@@ -12140,6 +12254,13 @@ body::after {
         loadOutboxRows();
         return;
       } catch (err) {
+        if (err && err.nearDuplicate) {
+          // An in-page step, not confirm(): the macOS app's web view shows no
+          // confirm dialog and would answer every one with Cancel.
+          scheduledV2RepeatOverrides.add(intent.fingerprint);
+          showThreadFeedback(`Not scheduled: ${err.repeatSummary}. Schedule it again to schedule it anyway.`);
+          return;
+        }
         showThreadFeedback(err.message || 'Failed to schedule message.');
         return;
       }
@@ -14714,6 +14835,10 @@ body::after {
           const urls = extractMessageURLs(message.Body || '');
           if (action === 'retry-queued-send') {
             await retryQueuedSend(message.MessageID);
+            return;
+          }
+          if (action === 'send-anyway-queued-send') {
+            await sendAnywayQueuedSend(message.MessageID);
             return;
           }
           if (action === 'reply-message') {

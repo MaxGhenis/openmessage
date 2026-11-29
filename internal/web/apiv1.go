@@ -148,11 +148,15 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey string `json:"idempotency_key"`
 		NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
 		TTLMS          *int64 `json:"ttl_ms,omitempty"`
-		// GuardNearDuplicates opts this submission into the near-duplicate
-		// guard (see httpDuplicateGuard). Agent clients (MCP daemon mode,
-		// the CLI) send true; the web UI omits it.
+		// GuardNearDuplicates is what agent clients (MCP daemon mode, the
+		// CLI) send to ask for the near-duplicate guard. Every text
+		// submission is guarded regardless (see httpDuplicateGuard), so it
+		// changes nothing here. Clients keep sending it so that a daemon
+		// that guards only on request (a Variant A build) still guards them.
 		GuardNearDuplicates bool `json:"guard_near_duplicates,omitempty"`
-		Force               bool `json:"force,omitempty"`
+		// Force overrides the guard for a deliberate repeat: the MCP force
+		// argument, the CLI's --force, and the web UI's "Send anyway".
+		Force bool `json:"force,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -738,14 +742,16 @@ func (a *v1API) internalUnavailable(w http.ResponseWriter, detail string) {
 }
 
 // httpDuplicateGuard is the single place that decides whether an HTTP text
-// submission runs the near-duplicate guard. Scope (d472 Variant A): only
-// submissions that ask for it are guarded. Agent clients (MCP daemon mode and
-// the CLI) send guard_near_duplicates:true; the web UI omits it, so a person
-// typing "ok" twice, or correcting "there at 7" to "there at 8", is never
-// blocked. Guarding every HTTP submission (Variant B) would change only this
-// function, plus a UI override for the structured 409.
+// submission runs the near-duplicate guard. Scope (d472 Variant B): every
+// text submission is guarded, whoever sends it, so a person's accidental
+// repeat is caught as well as an agent's. Whether the request carried
+// guard_near_duplicates makes no difference (guarding only requests that ask
+// for it, Variant A, would return requested). force is the per-request
+// override: the web UI answers the structured 409 with a "Send anyway" that
+// resubmits the refused text with force under the same idempotency key,
+// which the refusal left unused. SendAgain and media are never guarded.
 func httpDuplicateGuard(requested bool) bool {
-	return requested
+	return true
 }
 
 // NearDuplicateErrorKind is the error_kind of the HTTP 409 a guarded text

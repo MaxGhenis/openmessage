@@ -2464,6 +2464,123 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
     .toBe(0);
 });
 
+// The server guards every text send against near-duplicates (d472 Variant
+// B) and answers a refusal with a structured 409. The refusal wrote nothing,
+// so "Send anyway" resubmits the same idempotency key with force.
+const nearDuplicateRefusal = {
+  error: 'messaging: near-duplicate send blocked: a very similar message was submitted to this conversation 4s ago (outbox e2e-prior-outbox, state queued); if this is intentional, resubmit with force',
+  error_kind: 'near_duplicate_blocked',
+  duplicate_of_outbox_id: 'e2e-prior-outbox',
+  duplicate_state: 'queued',
+  duplicate_age_ms: 4000,
+};
+
+test('offers Send anyway when a send is refused as a near-duplicate', async ({ page }) => {
+  const outbound = `Repeat check ${Date.now()}`;
+  const submissions = [];
+
+  await openConversation(page, 'Sarah Chen');
+  await page.route('**/api/v1/outbox/messages', route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    submissions.push(route.request().postDataJSON());
+    if (submissions.length === 1) {
+      return route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify(nearDuplicateRefusal),
+      });
+    }
+    return route.continue();
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('looks like a repeat of a message sent moments ago');
+  const refusedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
+  await expect(refusedMessage.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(refusedMessage.locator('.msg-send-anyway')).toBeVisible();
+  // A plain retry would only be refused again, so it is not offered.
+  await expect(refusedMessage.locator('.msg-retry-send')).toHaveCount(0);
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]')
+      .map(item => ({ status: item.status, near_duplicate: item.near_duplicate }))))
+    .toEqual([{ status: 'failed', near_duplicate: true }]);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0].force).toBeUndefined();
+  expect(submissions[0].guard_near_duplicates).toBeUndefined();
+
+  await refusedMessage.click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="send-anyway-queued-send"]')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="retry-queued-send"]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#context-menu')).toBeHidden();
+
+  await refusedMessage.locator('.msg-send-anyway').click();
+
+  await expect.poll(() => submissions.length).toBe(2);
+  expect(submissions[1].force).toBe(true);
+  expect(submissions[1].idempotency_key).toBe(submissions[0].idempotency_key);
+  expect(submissions[1].body).toBe(outbound);
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(page.locator('#messages-area .msg').filter({ hasText: outbound })).toHaveCount(1);
+  const sentMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
+  await expect(sentMessage.locator('.msg-status.status-failed')).toHaveCount(0);
+  await expect(sentMessage.locator('.msg-send-anyway')).toHaveCount(0);
+});
+
+test('keeps a near-duplicate bubble that the earlier identical message matches', async ({ page, request }) => {
+  const outbound = `Repeat kept ${Date.now()}`;
+  const now = Date.now();
+
+  // The earlier message the refused one repeats lands after the refused
+  // bubble's timestamp (it was still queued when the repeat was typed). It
+  // must not pass for the refused bubble's own echo.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: outbound,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+15551234567',
+      timestamp_ms: now,
+      status: 'OUTGOING_DELIVERED',
+    },
+  });
+  const sarahConversationID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  });
+  await page.evaluate(({ body, timestamp, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_repeat_${timestamp}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      timestamp_ms: timestamp - 1000,
+      status: 'failed',
+      near_duplicate: true,
+      last_error: 'Not sent: this looks like a repeat of a message sent moments ago.',
+    }]));
+  }, { body: outbound, timestamp: now, conversationID: sarahConversationID });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await expect(page.locator('#messages-area .msg').filter({ hasText: outbound })).toHaveCount(2);
+  const refusedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound })
+    .filter({ has: page.locator('.msg-send-anyway') });
+  await expect(refusedMessage).toHaveCount(1);
+  await expect(refusedMessage.locator('.msg-status.status-failed')).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(1);
+});
+
 test('refreshes the active thread from SSE invalidations', async ({ page, request }) => {
   const inbound = `SSE inbound ${Date.now()}`;
 

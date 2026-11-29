@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -26,8 +25,9 @@ func postA3JSON(t *testing.T, h *a3Harness, payload map[string]any) a3HTTPRespon
 	return h.request(t, http.MethodPost, "/api/v1/outbox/messages", "application/json", body)
 }
 
-// uiTextPayload is exactly what the web UI's submitV2Text posts: no
-// guard_near_duplicates and no force.
+// uiTextPayload is exactly what the web UI's submitV2Text posts for a send:
+// no guard_near_duplicates, and no force until the person chooses "Send
+// anyway".
 func uiTextPayload(key, body string) map[string]any {
 	return map[string]any{
 		"conversation_id": a3GoogleConversationID,
@@ -52,44 +52,62 @@ func a3PendingCount(t *testing.T, h *a3Harness) int {
 	return len(pending)
 }
 
-func TestHTTPDuplicateGuardIsOptIn(t *testing.T) {
-	if httpDuplicateGuard(false) {
-		t.Fatal("an HTTP submission without guard_near_duplicates is guarded (Variant A guards only opt-in submissions)")
-	}
-	if !httpDuplicateGuard(true) {
-		t.Fatal("an HTTP submission with guard_near_duplicates is not guarded")
+func TestHTTPDuplicateGuardGuardsEverySubmission(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		if !httpDuplicateGuard(requested) {
+			t.Fatalf("httpDuplicateGuard(%v) = false; Variant B guards every HTTP text submission", requested)
+		}
 	}
 }
 
-// Variant A scope over HTTP: UI-shaped submissions are never blocked;
-// submissions that ask for the guard are, with force as the override.
+// Variant B scope over HTTP: every text submission is guarded, the web UI's
+// request shape included, with force as the override. The forced
+// resubmission reuses the refused idempotency key, as the UI's "Send anyway"
+// does.
 func TestV1SubmitGuardScope(t *testing.T) {
 	h := newA3Harness(t, false)
 
+	accepted := 0
 	for pairIndex, pair := range [][2]string{{"ok", "ok"}, {"there at 7", "there at 8"}, {"on my way", "On my way"}} {
-		for index, body := range pair {
-			response := postA3JSON(t, h, uiTextPayload(fmt.Sprintf("ui-%d-%d", pairIndex, index), body))
-			assertA3Status(t, response, http.StatusOK)
+		first := postA3JSON(t, h, uiTextPayload(fmt.Sprintf("ui-%d-0", pairIndex), pair[0]))
+		assertA3Status(t, first, http.StatusOK)
+		prior := decodeA3JSON[v1SubmissionResponse](t, first.body)
+		accepted++
+
+		repeatKey := fmt.Sprintf("ui-%d-1", pairIndex)
+		blocked := postA3JSON(t, h, uiTextPayload(repeatKey, pair[1]))
+		assertA3Status(t, blocked, http.StatusConflict)
+		refusal := decodeA3JSON[v1DuplicateConflictResponse](t, blocked.body)
+		if refusal.ErrorKind != NearDuplicateErrorKind || refusal.DuplicateOfOutboxID != prior.OutboxID {
+			t.Fatalf("UI repeat %q after %q refused with %+v, want error_kind %q naming %q",
+				pair[1], pair[0], refusal, NearDuplicateErrorKind, prior.OutboxID)
+		}
+		if got := a3PendingCount(t, h); got != accepted {
+			t.Fatalf("pending after refusing %q = %d, want %d (a refusal writes nothing)", pair[1], got, accepted)
+		}
+
+		// "Send anyway": the same key, now with force.
+		forced := uiTextPayload(repeatKey, pair[1])
+		forced["force"] = true
+		response := postA3JSON(t, h, forced)
+		assertA3Status(t, response, http.StatusOK)
+		if got := decodeA3JSON[v1SubmissionResponse](t, response.body); got.Deduplicated || got.OutboxID == prior.OutboxID {
+			t.Fatalf("forced resubmission = %+v, want a new intent beside %q", got, prior.OutboxID)
+		}
+		accepted++
+		if got := a3PendingCount(t, h); got != accepted {
+			t.Fatalf("pending after forced %q = %d, want %d", pair[1], got, accepted)
 		}
 	}
-	accepted := a3PendingCount(t, h)
-	if accepted != 6 {
-		t.Fatalf("pending after UI repeats = %d, want 6", accepted)
-	}
 
-	// A guarded submission sees every recent intent, including the unguarded
-	// UI ones, as a candidate.
-	blocked := postA3JSON(t, h, guardedTextPayload("agent-ok", "ok"))
-	assertA3Status(t, blocked, http.StatusConflict)
-	if got := a3PendingCount(t, h); got != accepted {
-		t.Fatalf("pending after refusal = %d, want %d", got, accepted)
-	}
-
-	forced := guardedTextPayload("agent-ok", "ok")
-	forced["force"] = true
-	assertA3Status(t, postA3JSON(t, h, forced), http.StatusOK)
-	if got := a3PendingCount(t, h); got != accepted+1 {
-		t.Fatalf("pending after forced resubmission = %d, want %d", got, accepted+1)
+	// guard_near_duplicates no longer changes anything: an agent-shaped
+	// repeat is refused exactly like a UI-shaped one, and a body that is not
+	// a near-duplicate is accepted whichever shape carries it.
+	assertA3Status(t, postA3JSON(t, h, guardedTextPayload("agent-ok", "ok")), http.StatusConflict)
+	assertA3Status(t, postA3JSON(t, h, uiTextPayload("ui-new", "see you Thursday")), http.StatusOK)
+	assertA3Status(t, postA3JSON(t, h, guardedTextPayload("agent-new", "the gate code is 4412")), http.StatusOK)
+	if got := a3PendingCount(t, h); got != accepted+2 {
+		t.Fatalf("pending = %d, want %d", got, accepted+2)
 	}
 }
 
@@ -194,18 +212,28 @@ func TestV1MediaNotGuarded(t *testing.T) {
 	assertA3Status(t, response, http.StatusOK)
 }
 
-// Variant A pin: the web UI never opts into the guard and never forces, so a
-// person's sends are never refused as near-duplicates. Variant B would flip
-// this together with httpDuplicateGuard and add a "Send anyway" override.
-func TestWebUINeverRequestsNearDuplicateGuard(t *testing.T) {
+// Variant B pin: the web UI recognizes the structured near-duplicate 409 by
+// the error_kind the server writes, and answers it with a "Send anyway" that
+// forces the refused text. e2e/ui.spec.js drives the flow in a browser; this
+// keeps the UI's copy of the error_kind in lockstep with the server's in the
+// Go suite.
+func TestWebUIOffersSendAnywayForNearDuplicates(t *testing.T) {
 	page, err := staticFS.ReadFile("static/index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(page, []byte("guard_near_duplicates")) {
-		t.Fatal("index.html sends guard_near_duplicates; under Variant A the UI must stay unguarded")
+	for _, want := range []string{
+		"'" + NearDuplicateErrorKind + "'",
+		"msg-send-anyway",
+		"send-anyway-queued-send",
+		"payload.force = true",
+	} {
+		if !bytes.Contains(page, []byte(want)) {
+			t.Errorf("index.html lacks %q, part of the near-duplicate Send anyway flow", want)
+		}
 	}
-	if match := regexp.MustCompile(`\bforce\s*:|\.force\b|['"]force['"]`).Find(page); match != nil {
-		t.Fatalf("index.html sets a force field (%q); the UI has no near-duplicate override under Variant A", match)
+	// The server guards every text submission, so the UI never needs to ask.
+	if bytes.Contains(page, []byte("guard_near_duplicates")) {
+		t.Error("index.html sends guard_near_duplicates; the server already guards every UI text submission")
 	}
 }
