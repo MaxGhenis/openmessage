@@ -123,7 +123,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromTimedOutReceive(t *testing.T) {
 	unregister := bridge.ObserveIngress(func(string, []byte, string, string) { observed.Add(1) })
 	defer unregister()
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
 	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 3 })
 
 	if got := signalBodies(t, store, sender); !slices.Equal(got, []string{"sent just before the deadline"}) {
@@ -154,7 +154,7 @@ func TestStartReceiveLoopTreatsDeadlineHitsThatDeliveredAsBatches(t *testing.T) 
 		return []byte{}, nil
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
 	waitForCondition(t, 3*time.Second, func() bool { return calls.Load() > hits+1 })
 
 	if status := bridge.Status(); !status.Connected || status.LastError != "" {
@@ -181,7 +181,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromFailedReceiveAndStillCountsFailure(t 
 		return []byte(out), errSignalCLIExit
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
 	waitForCondition(t, 2*time.Second, func() bool {
 		status := bridge.Status()
 		return !status.Connected && !status.Connecting && strings.Contains(status.LastError, "connection reset")
@@ -262,7 +262,7 @@ func TestStartReceiveLoopStoresEveryPrintedEnvelopeProperty(t *testing.T) {
 				}
 				return []byte(out), nil
 			})
-			go bridge.startReceiveLoop(failedReceiveAccount, false)
+			bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
 			// The loop either runs past the end of the script or gives up
 			// after receiveFailureLimit consecutive failures and disconnects.
 			waitForCondition(t, 5*time.Second, func() bool {
