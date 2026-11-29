@@ -10,15 +10,19 @@
 //     (--no-transports, or the MCP-stdio client shape), and in the stdio-only
 //     shape with --transports, which returns before the heartbeat.
 //   - No message content, contact info, or anything that could identify a user.
-//   - serve calls MaybeSend once per launch and never again, so each launch
-//     that reaches that call tries to send one heartbeat, and a daemon that
-//     runs for days sends no more. MaybeSend's own 24-hour guard (lastSent)
-//     lives in memory, so it matters only to a caller that reuses a Client;
-//     it doesn't survive a relaunch.
-//   - Stable anonymous install ID: random, cached at $dataDir/telemetry-id and
-//     read back on every later telemetry-enabled launch that uses the same
-//     data dir (a different data dir gets a different ID). No IP-based
-//     identity.
+//   - serve calls MaybeSend once per launch and never again, so each opted-in
+//     launch that reaches that call makes one best-effort attempt (none if the
+//     install ID can't be saved), and a daemon that runs for days sends no
+//     more. MaybeSend's own 24-hour guard (lastSent) lives in memory, so it
+//     matters only to a caller that reuses a Client; it doesn't survive a
+//     relaunch.
+//   - Anonymous install ID: random, saved at $dataDir/telemetry-id. Each
+//     telemetry-enabled launch reuses the ID in that file when the file is
+//     readable and holds 32 bytes after trimming whitespace; otherwise it
+//     generates and saves a new one. So the ID follows the file: it stays the
+//     same across launches while the file is intact, deleting or corrupting
+//     the file rotates it, and copying the file to another data dir carries
+//     it along. No IP-based identity.
 //   - Failure is silent — telemetry must never block app startup.
 package telemetry
 
@@ -139,8 +143,9 @@ func (c *Client) MaybeSend(ctx context.Context, status PlatformStatus) {
 	c.mu.Unlock()
 }
 
-// installID returns this install's anonymous ID, which stays the same across
-// launches. The first call generates 16 random bytes, hex-encodes them and
+// installID returns this data dir's anonymous ID, which stays the same across
+// launches while $dataDir/telemetry-id is intact. The first call generates 16
+// random bytes, hex-encodes them and
 // writes them to $dataDir/telemetry-id; later calls, in this process or a
 // later launch, read that file back. If the file can't be read, or doesn't
 // hold 32 bytes after trimming whitespace, it generates a fresh ID and
