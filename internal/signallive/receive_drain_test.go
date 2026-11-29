@@ -273,11 +273,11 @@ func TestDownloadWatchCountsOnlyTheCallsOwnDownloadFiles(t *testing.T) {
 // nothing. Each step is 50 ms.
 const drainStubSignalCLI = `#!/bin/sh
 trap 'echo "INFO  Shutdown - Received SIGTERM signal, shutting down ..." >&2' TERM
-: > "$STUB_READY"
 f="$TMPDIR/signal-cli_tmp_1.tmp"
 case "$STUB_MODE" in
 grow)
 	: > "$f"
+	: > "$STUB_READY"
 	i=0
 	while [ "$i" -lt "$STUB_STEPS" ]; do
 		printf 'ciphertext' >> "$f"
@@ -288,16 +288,18 @@ grow)
 	printf '%s\n' "$STUB_ENVELOPE"
 	exit 0 ;;
 stall) : > "$f" ;;
-store) mkdir -p "$STUB_CONFIG/attachments" && : > "$STUB_CONFIG/attachments/photo.jpg.42.tmp" ;;
+store)
+	mkdir -p "$STUB_CONFIG/attachments" &&
+		touch -t "$STUB_STORE_TIME" "$STUB_CONFIG/attachments/photo.jpg.42.tmp" || exit 1 ;;
 esac
+: > "$STUB_READY"
 while :; do sleep 0.05; done
 `
 
 const drainStubEnvelope = `{"envelope":{"source":"+15551234567","timestamp":1700000000123}}`
 
-// stubDeadline is a context that ends deadline after the stub has set its
-// SIGTERM trap (STUB_READY appears), so a loaded host can't deliver the
-// SIGTERM to a shell that would still die of it.
+// stubDeadline starts the countdown after the ready marker confirms that the
+// stub installed its SIGTERM trap and prepared the fixture for its mode.
 func stubDeadline(t *testing.T, deadline time.Duration) context.Context {
 	t.Helper()
 	ready := filepath.Join(t.TempDir(), "ready")
@@ -343,6 +345,11 @@ func runDrained(t *testing.T, policy receiveDrainPolicy, mode string, deadline, 
 	t.Setenv("STUB_MODE", mode)
 	t.Setenv("STUB_CONFIG", configDir)
 	t.Setenv("STUB_ENVELOPE", drainStubEnvelope)
+	if mode == "store" {
+		// A filesystem can round the creation time down to before the call
+		// started. Give the fixture an explicitly fresh timestamp.
+		t.Setenv("STUB_STORE_TIME", time.Now().Add(time.Minute).Format("200601021504.05"))
+	}
 	if os.Getenv("STUB_STEPS") == "" {
 		t.Setenv("STUB_STEPS", "1")
 	}
@@ -531,7 +538,7 @@ func TestStartReceiveLoopDrainsReceiveCallsUntilTheLoopStops(t *testing.T) {
 		}
 		return []byte{}, nil
 	})
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
 	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 2 })
 
 	first := <-requests
