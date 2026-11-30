@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -68,23 +70,11 @@ func AccountForConversation(legacy *db.Store, legacyConversationID string) (stri
 	}
 }
 
-// MirrorConversation idempotently resolves the v2 account, local device, and
-// conversation needed by the outbox, creating only what is missing.
-//
-// A thread's v2 identity is its natural key (account_id,
-// remote_conversation_id), with the legacy conversation ID as the remote ID.
-// The dispatcher addresses the transport through remote_conversation_id alone,
-// and the legacy visibility projector maps a v2 conversation back to its
-// legacy thread through the same column, so the v2 conversation_id itself is
-// free to differ from the legacy ID. When no v2 row holds the natural key, the
-// mirror creates one keyed by the legacy ID. When a row already holds it under
-// another ID (a migrated store keys conversations by v2keys.DeriveID hashes,
-// and v2 ingest mints the same hashes), the mirror adopts that row and returns
-// its ID.
-//
-// Rows the mirror did not create are never rewritten. An existing account
-// keeps its metadata, the account's existing local installation device is
-// reused whatever its ID, and an adopted conversation is returned as stored.
+// MirrorConversation resolves the v2 account, local device and conversation
+// needed by the outbox. It adopts an existing row at the routed account's
+// normalized remote ID when there is no conflicting binding. Only the row
+// keyed by the legacy ID can be inserted or refreshed by the mirror.
+// The ownership checks run before account and device bootstrapping.
 func MirrorConversation(
 	legacy *db.Store,
 	v2 *sqlite.Store,
@@ -124,6 +114,10 @@ func mirrorConversation(
 	if err != nil {
 		return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
+	remoteID, ownerID, err := mirrorNaturalKey(v2, accountID, legacyConversationID)
+	if err != nil {
+		return mirroredConversation{}, err
+	}
 
 	bridgeKey, displayName := accountBootstrap(accountID)
 	nowMS := time.Now().UnixMilli()
@@ -144,21 +138,15 @@ func mirrorConversation(
 		return mirroredConversation{}, err
 	}
 
-	resolved := func(row sqlite.Conversation) mirroredConversation {
+	resolved := func(conversationID string) mirroredConversation {
 		return mirroredConversation{
 			accountID:      accountID,
-			conversationID: row.ConversationID,
+			conversationID: conversationID,
 			deviceID:       deviceID,
 		}
 	}
-	// Look before upserting so that adopting a row, the common case on a
-	// migrated store, takes no SQLite write lock.
-	owner, err := v2.GetConversationByRemote(accountID, legacyConversationID)
-	switch {
-	case err == nil && owner.ConversationID != legacyConversationID:
-		return resolved(owner), nil
-	case err != nil && !errors.Is(err, sqlite.ErrNotFound):
-		return mirroredConversation{}, fmt.Errorf("load v2 conversation for %q: %w", legacyConversationID, err)
+	if ownerID != "" {
+		return resolved(ownerID), nil
 	}
 	beforeOwnedConversationUpsert()
 
@@ -169,7 +157,7 @@ func mirrorConversation(
 	if err := v2.UpsertOwnedConversation(sqlite.Conversation{
 		ConversationID:       legacyConversationID,
 		AccountID:            accountID,
-		RemoteConversationID: legacyConversationID,
+		RemoteConversationID: remoteID,
 		Kind:                 kind,
 		Title:                conversation.Name,
 		NotificationMode:     sqlite.NotificationModeAll,
@@ -179,22 +167,92 @@ func mirrorConversation(
 		CreatedAtMS:          nowMS,
 		UpdatedAtMS:          nowMS,
 	}); err != nil {
-		// Another writer (v2 ingest) can take the natural key between the
-		// lookup and the upsert, which then writes nothing. Adopt its row.
+		// Ingest may claim the key between the lookup and the guarded upsert.
 		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
-			if owner, lookupErr := v2.GetConversationByRemote(accountID, legacyConversationID); lookupErr == nil &&
-				owner.ConversationID != legacyConversationID {
-				return resolved(owner), nil
+			_, ownerID, lookupErr := mirrorNaturalKey(v2, accountID, legacyConversationID)
+			if lookupErr != nil {
+				return mirroredConversation{}, lookupErr
+			}
+			if ownerID != "" {
+				return resolved(ownerID), nil
 			}
 		}
 		return mirroredConversation{}, fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
 	}
 
-	mirrored, err := v2.GetConversationByRemote(accountID, legacyConversationID)
+	mirrored, err := v2.GetConversationByRemote(accountID, remoteID)
 	if err != nil {
 		return mirroredConversation{}, fmt.Errorf("load mirrored conversation %q: %w", legacyConversationID, err)
 	}
-	return resolved(mirrored), nil
+	if mirrored.ConversationID != legacyConversationID {
+		return mirroredConversation{}, naturalKeyOwnedElsewhere(legacyConversationID, mirrored.ConversationID, sqlite.ErrConversationIdentityConflict)
+	}
+	return resolved(mirrored.ConversationID), nil
+}
+
+// mirrorNaturalKey returns the remote ID and, when one can be adopted, the ID
+// of the row that owns it. A different migration placement or a competing
+// row under the legacy ID makes adoption ambiguous. The migration routed by
+// the original stored platform, which the legacy receiver may since have
+// corrected, so check every placement the migration could have used.
+func mirrorNaturalKey(v2 *sqlite.Store, accountID, legacyConversationID string) (string, string, error) {
+	normalized := v2keys.NormalizeRemoteConversationID(accountPlatform(accountID), legacyConversationID)
+	routed := migration.Placement{AccountID: accountID, RemoteConversationID: normalized}
+	keys := []migration.Placement{routed}
+	for _, placement := range migration.ConversationPlacements(legacyConversationID) {
+		if placement != routed {
+			keys = append(keys, placement)
+		}
+	}
+	var ownerID string
+	for _, key := range keys {
+		owner, err := v2.GetConversationByRemote(key.AccountID, key.RemoteConversationID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
+		}
+		if owner.ConversationID == legacyConversationID {
+			continue
+		}
+		if key != routed {
+			return "", "", naturalKeyOwnedElsewhere(legacyConversationID, owner.ConversationID, sqlite.ErrConversationIdentityConflict)
+		}
+		ownerID = owner.ConversationID
+	}
+
+	existing, err := v2.GetConversation(legacyConversationID)
+	switch {
+	case errors.Is(err, sqlite.ErrNotFound):
+		return normalized, ownerID, nil
+	case err != nil:
+		return "", "", fmt.Errorf("mirror conversation %q: %w", legacyConversationID, err)
+	case ownerID != "":
+		return "", "", naturalKeyOwnedElsewhere(legacyConversationID, ownerID, sqlite.ErrConversationIdentityConflict)
+	case existing.AccountID == accountID && existing.RemoteConversationID == normalized:
+		return normalized, "", nil
+	case existing.AccountID == accountID && existing.RemoteConversationID == legacyConversationID:
+		return legacyConversationID, "", nil
+	default:
+		return "", "", fmt.Errorf(
+			"mirror conversation %q: v2 conversation %q is keyed by (%q, %q): %w",
+			legacyConversationID,
+			existing.ConversationID,
+			existing.AccountID,
+			existing.RemoteConversationID,
+			sqlite.ErrConversationIdentityConflict,
+		)
+	}
+}
+
+func naturalKeyOwnedElsewhere(legacyConversationID, ownerConversationID string, cause error) error {
+	return fmt.Errorf(
+		"mirror conversation %q: natural key belongs to v2 conversation %q: %w",
+		legacyConversationID,
+		ownerConversationID,
+		cause,
+	)
 }
 
 // MirrorReplyTarget returns the v2 message a reply submission quotes. It reuses
@@ -287,7 +345,7 @@ func MirrorReplyTarget(
 
 	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
 	key := fmt.Sprintf("%x", digest[:])
-	messageID := "legacy-reply:" + key
+	messageID := v2keys.LegacyReplyMessageIDPrefix + key
 	inboxID := "legacy-reply-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{
 		InboxID:      inboxID,
@@ -438,10 +496,25 @@ func accountBootstrap(accountID string) (bridgeKey string, displayName string) {
 	}
 }
 
+// accountPlatform names the migration's platform for a live account, the
+// vocabulary v2keys.NormalizeRemoteConversationID keys on.
+func accountPlatform(accountID string) string {
+	switch accountID {
+	case whatsappAccountID:
+		return "whatsapp"
+	case signalAccountID:
+		return "signal"
+	default:
+		return "sms"
+	}
+}
+
 // localDeviceID names the local device the mirror creates for an account that
 // has none. It is account-scoped because devices.device_id is a global primary
-// key. A constant ID lets mirroring a second account steal the first account's
-// device row and invalidates that account's read-cursor foreign key.
+// key, so one shared ID would collide across accounts. Before UpsertDevice
+// refused cross-account writes, a shared ID let mirroring a second account take
+// over the first account's device row whenever that row had no read cursors
+// (with cursors, the read_cursors foreign key failed the write).
 func localDeviceID(accountID string) string {
 	return "local-primary:" + accountID
 }

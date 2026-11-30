@@ -178,6 +178,42 @@ func TestR5RollbackLegacyPrimarySendsIntoMigratedThreads(t *testing.T) {
 		}
 	})
 
+	t.Run("signal reply to a legacy-only target", func(t *testing.T) {
+		const timestamp = "1700000007000"
+		target := &db.Message{
+			MessageID: "signal:" + timestamp, SourceID: timestamp, ConversationID: r5SignalConversation,
+			SourcePlatform: "signal", SenderNumber: "+15550003333", Body: "arrived after migration",
+			TimestampMS: 1_700_000_007_000,
+		}
+		if err := legacy.UpsertMessage(target); err != nil {
+			t.Fatal(err)
+		}
+		adapter := adapters[r5SignalAccountID]
+		before := len(adapter.TextRequests())
+		adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: "1752800000010", AcceptedAt: time.Now()})
+		submission, err := v2wire.SubmitText(context.Background(), deps, v2wire.TextInput{
+			ConversationID: r5SignalConversation,
+			Body:           "reply to the legacy-only target",
+			ReplyToID:      target.MessageID,
+			IdempotencyKey: "rollback-signal-legacy-only-target",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitR5(t, "signal legacy-only target send confirmation", func() bool {
+			delivery, err := stack.Service.Get(context.Background(), submission.OutboxID)
+			return err == nil && delivery.State == messaging.OutboxConfirmed
+		})
+		requests := adapter.TextRequests()
+		if len(requests) != before+1 {
+			t.Fatalf("Signal text requests = %d, want %d", len(requests), before+1)
+		}
+		reply := requests[before].ReplyTo
+		if reply == nil || reply.RemoteID != timestamp || !reply.SentAt.IsZero() {
+			t.Fatalf("Signal reply = %+v, want a bare ref for legacy lookup of %q", reply, timestamp)
+		}
+	})
+
 	t.Run("mark read", func(t *testing.T) {
 		v2ID := conversationByLegacyID[r5SignalConversation].V2ID()
 		device, err := stack.Store.GetLocalInstallationDevice(context.Background(), r5SignalAccountID)
