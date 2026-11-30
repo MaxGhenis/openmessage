@@ -360,6 +360,33 @@ func TestEnsureAccountInsertsOnceAndPreservesExistingRow(t *testing.T) {
 	}
 }
 
+// TestEnsureInsertsNeverStampUpdatedAtBelowCreatedAt covers the two
+// insert-only bootstraps, which TestStoreWritesNeverStampUpdatedAtBelowCreatedAt
+// leaves out because they never change a stored row. A caller whose clock read
+// for updated_at_ms falls before its created_at_ms (issue #169) must still get
+// its row, stamped updated_at_ms = created_at_ms, not a CHECK failure.
+func TestEnsureInsertsNeverStampUpdatedAtBelowCreatedAt(t *testing.T) {
+	store := openRepositoryTestStore(t)
+	account := repositoryTestAccount("account-a")
+	account.CreatedAtMS = repositoryTestTimeMS + 50
+	account.UpdatedAtMS = repositoryTestTimeMS
+	gotAccount, err := store.EnsureAccount(account)
+	mustRepositoryWrite(t, "EnsureAccount", err)
+	if gotAccount.UpdatedAtMS != account.CreatedAtMS {
+		t.Fatalf("EnsureAccount updated_at_ms = %d, want created_at_ms %d", gotAccount.UpdatedAtMS, account.CreatedAtMS)
+	}
+
+	device := localTestDevice("device-a", "account-a", true)
+	device.CreatedAtMS = repositoryTestTimeMS + 50
+	device.UpdatedAtMS = repositoryTestTimeMS
+	gotDevice, err := store.EnsureLocalInstallationDevice(context.Background(), device)
+	mustRepositoryWrite(t, "EnsureLocalInstallationDevice", err)
+	if gotDevice.DeviceID != device.DeviceID || gotDevice.UpdatedAtMS != device.CreatedAtMS {
+		t.Fatalf("EnsureLocalInstallationDevice = %q updated_at_ms %d, want %q stamped %d",
+			gotDevice.DeviceID, gotDevice.UpdatedAtMS, device.DeviceID, device.CreatedAtMS)
+	}
+}
+
 func TestUpsertOwnedConversationRefusesAnotherConversationsNaturalKey(t *testing.T) {
 	store := openRepositoryTestStore(t)
 	mustRepositoryWrite(t, "UpsertAccount", store.UpsertAccount(repositoryTestAccount("account-a")))

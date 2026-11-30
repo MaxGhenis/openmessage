@@ -2,6 +2,7 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -225,11 +227,6 @@ func (p *Projector) projectMessageRow(
 		)
 	}
 
-	// The legacy thread is the conversation's remote ID, not its v2 ID: a
-	// migrated store and v2 ingest key conversations by derived hash, and the
-	// legacy upsert would move an existing message into a hash-named thread
-	// the legacy UI never lists. For a conversation the mirror created the
-	// two are equal.
 	conversation, err := p.V2Store.GetConversation(row.ConversationID)
 	if err != nil {
 		return fmt.Errorf("project confirmed outbox item %q: load v2 conversation: %w", row.OutboxID, err)
@@ -249,6 +246,13 @@ func (p *Projector) projectMessageRow(
 			row.OutboxID,
 			conversation.ConversationID,
 		)
+	}
+
+	if row.AccountID == signalAccountID {
+		legacyConversationID, err = p.signalLegacyConversationID(conversation, legacyConversationID)
+		if err != nil {
+			return fmt.Errorf("project confirmed outbox item %q: %w", row.OutboxID, err)
+		}
 	}
 
 	legacyMessage, err := legacyProjection(row, message, legacyConversationID)
@@ -279,6 +283,47 @@ func (p *Projector) projectMessageRow(
 		p.Events.PublishConversations()
 	}
 	return nil
+}
+
+// signalLegacyConversationID recovers a legacy ID whose address the migration
+// normalized. The original ID participates in the migrated conversation hash.
+func (p *Projector) signalLegacyConversationID(conversation sqlite.Conversation, remoteID string) (string, error) {
+	if v2keys.NormalizeRemoteConversationID("signal", conversation.ConversationID) == remoteID {
+		return conversation.ConversationID, nil
+	}
+	_, err := p.Legacy.GetConversation(remoteID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	exactMatch := err == nil
+	if exactMatch && v2keys.DeriveID("conversation", conversation.AccountID, remoteID) == conversation.ConversationID {
+		return remoteID, nil
+	}
+
+	conversations, err := p.Legacy.ListConversationsByPlatform("signal", -1)
+	if err != nil {
+		return "", err
+	}
+	var aliasID string
+	ambiguous := false
+	for _, legacy := range conversations {
+		id := legacy.ConversationID
+		if id == remoteID || v2keys.NormalizeRemoteConversationID("signal", id) != remoteID {
+			continue
+		}
+		if v2keys.DeriveID("conversation", conversation.AccountID, id) == conversation.ConversationID {
+			return id, nil
+		}
+		ambiguous = aliasID != ""
+		aliasID = id
+	}
+	if exactMatch || aliasID == "" {
+		return remoteID, nil
+	}
+	if ambiguous {
+		return "", fmt.Errorf("multiple legacy Signal conversations normalize to %q", remoteID)
+	}
+	return aliasID, nil
 }
 
 func legacyProjection(
