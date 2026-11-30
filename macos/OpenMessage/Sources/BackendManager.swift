@@ -33,6 +33,7 @@ final class BackendManager: ObservableObject {
     /// so stop()/quit can still terminate it — otherwise an orphan adopted on a
     /// later launch would be unkillable by the app.
     private var reusedBackendPID: pid_t?
+    private var stoppingBackend = false
     private let logger = Logger(subsystem: "com.openmessage.app", category: "Backend")
     private var healthCheckTask: Task<Void, Never>?
     private var connectionMonitorTask: Task<Void, Never>?
@@ -147,6 +148,28 @@ final class BackendManager: ObservableObject {
     /// the auto-restart path, so a restart doesn't trip `start()`'s running/
     /// starting guard.
     private func launchBackend() {
+        if !backendProcessIsDead() {
+            guard stoppingBackend else { return }
+            state = .starting
+            pendingRestartTask = Task { @MainActor [weak self] in
+                for _ in 0..<20 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let self, !Task.isCancelled else { return }
+                    if self.backendProcessIsDead() {
+                        self.pendingRestartTask = nil
+                        self.launchBackend()
+                        return
+                    }
+                }
+                self?.pendingRestartTask = nil
+                self?.state = .error("Previous backend is still shutting down. Try again after it exits.")
+            }
+            return
+        }
+        stoppingBackend = false
+        launcher = nil
+        reusedBackendPID = nil
+
         migrateOldDataIfNeeded()
 
         state = .starting
@@ -207,8 +230,9 @@ final class BackendManager: ObservableObject {
                         guard manager.launcher?.process === proc else { return }
                         manager.launcher = nil
                         // Only react to crashes while we believed the backend was up. A
-                        // deliberate stop()/quit clears ownership first, so this won't
-                        // fight an intentional shutdown.
+                        // deliberate stop keeps ownership until exit, so a retry
+                        // can wait without racing the still-running process.
+                        guard !manager.stoppingBackend else { return }
                         if manager.state == .running || manager.state == .starting {
                             manager.handleUnexpectedTermination(code: code)
                         }
@@ -342,6 +366,7 @@ final class BackendManager: ObservableObject {
         healthCheckTask = nil
         connectionMonitorTask?.cancel()
         connectionMonitorTask = nil
+        stoppingBackend = true
         if let launcher {
             launcher.terminate()
         } else if let pid = reusedBackendPID {
@@ -349,8 +374,6 @@ final class BackendManager: ObservableObject {
             // Process handle — signal it by PID so it can still be stopped.
             _ = Darwin.kill(pid, SIGTERM)
         }
-        launcher = nil
-        reusedBackendPID = nil
         state = .stopped
     }
 
@@ -495,8 +518,11 @@ final class BackendManager: ObservableObject {
         if let process = launcher?.process {
             return !process.isRunning
         }
-        // Adopted backend (no Process handle): dead if nothing is listening.
-        return listeningPIDs(on: port).isEmpty
+        if let pid = reusedBackendPID {
+            // Stop may close the listener before the process releases its lock.
+            return Darwin.kill(pid, 0) != 0 && errno == ESRCH
+        }
+        return true
     }
 
     /// Inspect the /api/status body for a paired platform that has silently

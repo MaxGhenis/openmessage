@@ -192,7 +192,29 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 	transports := opts.transportsEnabled()
 
-	v2Mode, err := resolveV2RuntimeMode(isDemo, app.DefaultDataDir())
+	dataDir := app.DefaultDataDir()
+	// Demo gets a private temporary store. Every shared-store daemon must
+	// hold the instance lock before opening either database and through cleanup.
+	if !isDemo {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+		lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+			PID:       os.Getpid(),
+			Process:   "openmessage serve",
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
+			BuildID:   buildVersion,
+		})
+		if errors.Is(err, errInstanceLockHeld) {
+			return fmt.Errorf("OpenMessage state is in use. Stop the other backend or wait for maintenance to finish: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("acquire OpenMessage instance lock: %w", err)
+		}
+		defer lock.Close()
+	}
+
+	v2Mode, err := resolveV2RuntimeMode(isDemo, dataDir)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -38,6 +40,82 @@ func TestInitializeWhatsAppForServeSkipsSupervisorOnInitializationError(t *testi
 	logOutput := logs.String()
 	if !strings.Contains(logOutput, "WhatsApp live bridge unavailable") || !strings.Contains(logOutput, initErr.Error()) {
 		t.Fatalf("warning log = %q, want unavailable message and initialization error", logOutput)
+	}
+}
+
+func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
+	// Keep the HTTP daemon shapes from blocking if the lock check regresses.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"web", []string{"--web"}},
+		{"sse", []string{"--mcp-sse"}},
+		{"standalone stdio", []string{"--mcp-stdio", "--transports"}},
+		{"web without transports", []string{"--web", "--no-transports"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			setClientModeTestEnv(t, dataDir)
+			t.Setenv("OPENMESSAGES_HOST", "127.0.0.1")
+			t.Setenv("OPENMESSAGES_PORT", port)
+			t.Setenv("OPENMESSAGES_V2_INGEST", "1")
+			v2Dir := filepath.Join(dataDir, "v2")
+			if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			storePath := filepath.Join(v2Dir, "store.sqlite3")
+			store, err := sqlite.Open(storePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Undo the v11 index migration so this store can be upgraded from v10.
+			database, err := sql.Open("sqlite", storePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = database.Exec(`
+				DROP INDEX messages_account_direction_time_idx;
+				DROP INDEX messages_time_idx;
+				DROP INDEX outbox_local_message_idx;
+				DELETE FROM schema_migrations WHERE version > 10;
+				PRAGMA user_version = 10;
+			`)
+			if err := errors.Join(err, database.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+				PID: os.Getpid(), Process: "test daemon",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			if err := RunServe(zerolog.Nop(), tt.args...); !errors.Is(err, errInstanceLockHeld) {
+				t.Errorf("RunServe(%v) = %v, want held instance lock", tt.args, err)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "messages.db")); !os.IsNotExist(err) {
+				t.Errorf("refused startup touched the legacy store (stat error: %v)", err)
+			}
+			if got := ledgerVersionCount(t, storePath); got != 10 {
+				t.Errorf("migration ledger has %d rows after refusal, want 10", got)
+			}
+		})
 	}
 }
 
