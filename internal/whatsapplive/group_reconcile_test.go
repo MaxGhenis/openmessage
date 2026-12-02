@@ -3,7 +3,6 @@ package whatsapplive
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
 	wastore "go.mau.fi/whatsmeow/store"
 	watypes "go.mau.fi/whatsmeow/types"
@@ -19,6 +19,33 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/db"
 )
+
+type groupTestContacts struct {
+	wastore.NoopStore
+	byJID map[string]watypes.ContactInfo
+}
+
+func (c *groupTestContacts) GetContact(_ context.Context, jid watypes.JID) (watypes.ContactInfo, error) {
+	if c == nil {
+		return watypes.ContactInfo{}, nil
+	}
+	if info, ok := c.byJID[jid.ToNonAD().String()]; ok {
+		return info, nil
+	}
+	return watypes.ContactInfo{}, nil
+}
+
+type groupTestLIDs struct {
+	wastore.NoopStore
+	lidToPN map[string]watypes.JID
+}
+
+func (l *groupTestLIDs) GetPNForLID(_ context.Context, lid watypes.JID) (watypes.JID, error) {
+	if l == nil {
+		return watypes.EmptyJID, nil
+	}
+	return l.lidToPN[lid.ToNonAD().String()], nil
+}
 
 func newGroupTestBridge(t *testing.T, ownPhone string) (*Bridge, *db.Store) {
 	t.Helper()
@@ -31,9 +58,13 @@ func newGroupTestBridge(t *testing.T, ownPhone string) (*Bridge, *db.Store) {
 	})
 	ownJID := watypes.NewJID(ownPhone, watypes.DefaultUserServer)
 	bridge := &Bridge{
-		store:     store,
-		logger:    zerolog.Nop(),
-		connected: true,
+		store:                    store,
+		logger:                   zerolog.Nop(),
+		connected:                true,
+		recentlyLeftGroups:       make(map[string]time.Time),
+		groupEnrichInFlight:      make(map[string]bool),
+		groupEnrichCooldownUntil: make(map[string]time.Time),
+		joinedGroupsCache:        make(map[string]joinedGroupCacheEntry),
 		client: &whatsmeow.Client{
 			Store: &wastore.Device{
 				ID:       &ownJID,
@@ -50,22 +81,25 @@ func stubGroupTestSeams(t *testing.T) {
 	origGetGroupInfo := getGroupInfo
 	origGetJoinedGroups := getJoinedGroups
 	origCooldown := groupEnrichCooldown
+	origPermanentCooldown := permanentGroupEnrichCooldown
 	origSpacing := groupEnrichMinSpacing
 	t.Cleanup(func() {
 		clientIsConnected = origIsConnected
 		getGroupInfo = origGetGroupInfo
 		getJoinedGroups = origGetJoinedGroups
 		groupEnrichCooldown = origCooldown
+		permanentGroupEnrichCooldown = origPermanentCooldown
 		groupEnrichMinSpacing = origSpacing
 	})
 	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
 	groupEnrichMinSpacing = 0
 }
 
-func TestEnrichGroupConversationDeduplicatesAndAppliesCooldown(t *testing.T) {
+func TestEnrichGroupConversationDeduplicatesAppliesCooldownAndGlobal429Backoff(t *testing.T) {
 	stubGroupTestSeams(t)
 	bridge, _ := newGroupTestBridge(t, "12268088753")
 	groupJID := watypes.NewJID("120363421977423583", watypes.GroupServer)
+	otherGroupJID := watypes.NewJID("120363421977423599", watypes.GroupServer)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -76,7 +110,7 @@ func TestEnrichGroupConversationDeduplicatesAndAppliesCooldown(t *testing.T) {
 			close(entered)
 			<-release
 		}
-		return nil, errors.New("info query returned status 429: rate-overlimit")
+		return nil, whatsmeow.ErrIQRateOverLimit
 	}
 
 	var wg sync.WaitGroup
@@ -87,6 +121,10 @@ func TestEnrichGroupConversationDeduplicatesAndAppliesCooldown(t *testing.T) {
 	}()
 
 	<-entered
+	// While the first call is in flight, a synchronous acquire for the same group must be rejected.
+	if _, ok := bridge.tryAcquireGroupEnrich(waConversationID(groupJID)); ok {
+		t.Fatal("expected in-flight group enrichment to reject concurrent acquire")
+	}
 	for range 12 {
 		wg.Add(1)
 		go func() {
@@ -94,16 +132,78 @@ func TestEnrichGroupConversationDeduplicatesAndAppliesCooldown(t *testing.T) {
 			bridge.enrichGroupConversation(groupJID)
 		}()
 	}
-	// Let concurrent waiters attempt acquisition while the first call is in flight.
-	time.Sleep(15 * time.Millisecond)
 	close(release)
 	wg.Wait()
 
-	// Subsequent call within cooldown after a 429 must also be skipped.
+	// Subsequent calls within cooldown — including to OTHER groups after a 429 — must be skipped.
 	bridge.enrichGroupConversation(groupJID)
+	bridge.enrichGroupConversation(otherGroupJID)
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("getGroupInfo calls = %d, want 1", got)
+	}
+}
+
+func TestEnrichGroupConversationDisconnectedDuringWaitDoesNotStampCooldown(t *testing.T) {
+	stubGroupTestSeams(t)
+	groupEnrichMinSpacing = 10 * time.Millisecond
+	bridge, store := newGroupTestBridge(t, "12268088753")
+	groupJID := watypes.NewJID("120363421977423583", watypes.GroupServer)
+
+	// Force a spacing wait, and simulate disconnecting before the RPC executes.
+	bridge.groupEnrichMu.Lock()
+	bridge.groupEnrichNextAt = time.Now().Add(15 * time.Millisecond)
+	bridge.groupEnrichMu.Unlock()
+
+	var calls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		calls.Add(1)
+		return &watypes.GroupInfo{
+			JID:       jid,
+			GroupName: watypes.GroupName{Name: "Reconnected Group"},
+		}, nil
+	}
+
+	var checkCalls atomic.Int32
+	clientIsConnected = func(_ *whatsmeow.Client) bool {
+		return checkCalls.Add(1) == 1
+	}
+	bridge.enrichGroupConversation(groupJID)
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 RPC calls when disconnected before RPC, got %d", calls.Load())
+	}
+
+	// Reconnect immediately: must not be suppressed by cooldown from the unattempted call.
+	clientIsConnected = func(_ *whatsmeow.Client) bool { return true }
+	bridge.enrichGroupConversation(groupJID)
+	if calls.Load() != 1 {
+		t.Fatalf("expected immediate retry after reconnect to call getGroupInfo once, got %d", calls.Load())
+	}
+	convo, err := store.GetConversation(waConversationID(groupJID))
+	if err != nil || convo == nil || convo.Name != "Reconnected Group" {
+		t.Fatalf("conversation = %+v, %v; want Reconnected Group", convo, err)
+	}
+}
+
+func TestEnrichGroupConversationPermanentErrorUsesLongerCooldown(t *testing.T) {
+	stubGroupTestSeams(t)
+	groupEnrichCooldown = 1 * time.Millisecond
+	permanentGroupEnrichCooldown = 1 * time.Hour
+	bridge, _ := newGroupTestBridge(t, "12268088753")
+	groupJID := watypes.NewJID("120363421977423500", watypes.GroupServer)
+
+	var calls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
+		calls.Add(1)
+		return nil, whatsmeow.ErrNotInGroup
+	}
+
+	bridge.enrichGroupConversation(groupJID)
+	time.Sleep(5 * time.Millisecond)
+	bridge.enrichGroupConversation(groupJID)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("getGroupInfo calls = %d, want 1 after ErrNotInGroup permanent cooldown", got)
 	}
 }
 
@@ -118,6 +218,7 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 	namedGroupID := "whatsapp:120363400000000001@g.us"
 	unnamedGroupID := "whatsapp:120363421977423583@g.us"
 	fallbackGroupID := "whatsapp:120363400000000002@g.us"
+	broadcastID := "whatsapp:status@broadcast"
 
 	for _, c := range []*db.Conversation{
 		{
@@ -125,6 +226,8 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 			Name:           "120363400000000001@g.us",
 			IsGroup:        true,
 			Participants:   "[]",
+			LastMessageTS:  5000,
+			UnreadCount:    2,
 			SourcePlatform: "whatsapp",
 		},
 		{
@@ -137,6 +240,13 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 		{
 			ConversationID: fallbackGroupID,
 			Name:           "120363400000000002@g.us",
+			IsGroup:        true,
+			Participants:   "[]",
+			SourcePlatform: "whatsapp",
+		},
+		{
+			ConversationID: broadcastID,
+			Name:           "status@broadcast",
 			IsGroup:        true,
 			Participants:   "[]",
 			SourcePlatform: "whatsapp",
@@ -160,10 +270,11 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 			},
 			{
 				JID: watypes.NewJID("120363421977423583", watypes.GroupServer),
+				// Realistic WhatsApp groups leave DisplayName empty and preserve prior resolved names.
 				Participants: []watypes.GroupParticipant{
-					{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer), DisplayName: "Robyn Gaudet"},
-					{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer), DisplayName: "Jody Campeau"},
-					{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer), DisplayName: "Lex Crane"},
+					{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer)},
+					{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer)},
+					{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
 				},
 			},
 		}, nil
@@ -184,8 +295,9 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 
 	bridge.reconcileStoredGroupChats()
 
-	// Cached joined groups must also avoid triggering per-group GetGroupInfo IQs.
+	// Cached joined groups and @broadcast chats must never trigger per-group GetGroupInfo IQs.
 	bridge.enrichGroupConversation(watypes.NewJID("120363400000000001", watypes.GroupServer))
+	bridge.enrichGroupConversation(watypes.NewJID("status", watypes.BroadcastServer))
 
 	if got := joinedCalls.Load(); got != 1 {
 		t.Fatalf("getJoinedGroups calls = %d, want 1", got)
@@ -200,6 +312,9 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 	named, err := store.GetConversation(namedGroupID)
 	if err != nil || named == nil || named.Name != "Project Alpha" {
 		t.Fatalf("named group = %+v, %v; want Project Alpha", named, err)
+	}
+	if named.LastMessageTS != 5000 || named.UnreadCount != 2 {
+		t.Fatalf("named group timestamps/unread clobbered: %+v", named)
 	}
 
 	unnamed, err := store.GetConversation(unnamedGroupID)
@@ -226,20 +341,39 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 	}
 }
 
-func TestHandleHistorySyncAppliesGroupMetadataAndPreservesParticipants(t *testing.T) {
+func TestHandleHistorySyncAppliesGroupMetadataWithoutGhostRows(t *testing.T) {
 	stubGroupTestSeams(t)
 	bridge, store := newGroupTestBridge(t, "12268088753")
+	var convChanges atomic.Int32
+	bridge.callbacks.OnConversationsChange = func() {
+		convChanges.Add(1)
+	}
 
-	groupID := "whatsapp:120363400000000099@g.us"
+	existingGroupID := "whatsapp:120363400000000099@g.us"
+	nativeDerivedGroupID := "whatsapp:120363400000000098@g.us"
+	emptyGhostGroupID := "whatsapp:120363400000000097@g.us"
 	origParticipants := `[{"name":"Alice","number":"+15550001111"}]`
-	if err := store.UpsertConversation(&db.Conversation{
-		ConversationID: groupID,
-		Name:           "120363400000000099@g.us",
-		IsGroup:        true,
-		Participants:   origParticipants,
-		SourcePlatform: "whatsapp",
-	}); err != nil {
-		t.Fatalf("seed group: %v", err)
+	nativeParticipants := `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`
+
+	for _, c := range []*db.Conversation{
+		{
+			ConversationID: existingGroupID,
+			Name:           "120363400000000099@g.us",
+			IsGroup:        true,
+			Participants:   origParticipants,
+			SourcePlatform: "whatsapp",
+		},
+		{
+			ConversationID: nativeDerivedGroupID,
+			Name:           "Alice, Bob",
+			IsGroup:        true,
+			Participants:   nativeParticipants,
+			SourcePlatform: "whatsapp",
+		},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed group: %v", err)
+		}
 	}
 
 	bridge.handleHistorySync(&waevents.HistorySync{
@@ -247,57 +381,231 @@ func TestHandleHistorySyncAppliesGroupMetadataAndPreservesParticipants(t *testin
 			Conversations: []*waHistorySync.Conversation{
 				{
 					ID:   proto.String("120363400000000099@g.us"),
-					Name: proto.String("Saturday Coffee"),
+					Name: proto.String("Saturday Coffee @ Joe's"),
+				},
+				{
+					ID:   proto.String("120363400000000098@g.us"),
+					Name: proto.String("+1 Coffee Club"),
+				},
+				{
+					// No existing row and no messages: must NOT create a LastMessageTS=0 ghost row.
+					ID:   proto.String("120363400000000097@g.us"),
+					Name: proto.String("Archived Empty Group"),
 				},
 			},
 		},
 	})
 
-	convo, err := store.GetConversation(groupID)
+	convo, err := store.GetConversation(existingGroupID)
 	if err != nil || convo == nil {
 		t.Fatalf("GetConversation(): %+v, %v", convo, err)
 	}
-	if convo.Name != "Saturday Coffee" {
-		t.Fatalf("Name = %q, want Saturday Coffee", convo.Name)
+	if convo.Name != "Saturday Coffee @ Joe's" {
+		t.Fatalf("Name = %q, want Saturday Coffee @ Joe's", convo.Name)
 	}
 	if convo.Participants != origParticipants {
 		t.Fatalf("Participants = %q, want preserved %q", convo.Participants, origParticipants)
 	}
+
+	nativeConvo, err := store.GetConversation(nativeDerivedGroupID)
+	if err != nil || nativeConvo == nil || nativeConvo.Name != "+1 Coffee Club" {
+		t.Fatalf("native-derived group = %+v, %v; want +1 Coffee Club", nativeConvo, err)
+	}
+
+	if ghost, err := store.GetConversation(emptyGhostGroupID); err == nil && ghost != nil {
+		t.Fatalf("expected no ghost row for empty HistorySync conversation, got %+v", ghost)
+	}
+	if convChanges.Load() == 0 {
+		t.Fatal("expected OnConversationsChange callback when HistorySync updates existing group metadata")
+	}
 }
 
-func TestUpsertGroupConversationPromotesSubjectAndUpdatesDerivedMembers(t *testing.T) {
+func TestSubjectWithAtOrPlusAndGroupInfoEvents(t *testing.T) {
 	stubGroupTestSeams(t)
 	bridge, store := newGroupTestBridge(t, "12268088753")
-	groupJID := watypes.NewJID("120363400000000077", watypes.GroupServer)
+	groupJID := watypes.NewJID("120363400000000088", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
 
+	// Seed joinedGroupsCache with an old name to verify live GroupInfo invalidates cache.
+	oldInfo := &watypes.GroupInfo{
+		JID:       groupJID,
+		GroupName: watypes.GroupName{Name: "Old Cached Name"},
+	}
+	bridge.cacheJoinedGroups([]*watypes.GroupInfo{oldInfo})
+
+	// Explicit subject containing '@' must be applied and never overwritten by derived member names.
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Name: &watypes.GroupName{Name: "Dinner @ Joe's"},
+	})
+	convo, _ := store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Dinner @ Joe's" {
+		t.Fatalf("after rename with @ = %+v, want Dinner @ Joe's", convo)
+	}
+
+	// Cache must have been invalidated so enrichGroupConversation does NOT revert to Old Cached Name.
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		return &watypes.GroupInfo{
+			JID:       jid,
+			GroupName: watypes.GroupName{Name: "Dinner @ Joe's"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+			},
+		}, nil
+	}
+	bridge.enrichGroupConversation(groupJID)
+	convo, _ = store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Dinner @ Joe's" {
+		t.Fatalf("after enrich = %+v, want Dinner @ Joe's preserved", convo)
+	}
+
+	// Non-name/non-member GroupInfo update must keep "Dinner @ Joe's" and not overwrite with derived names.
+	var convChanges atomic.Int32
+	bridge.callbacks.OnConversationsChange = func() {
+		convChanges.Add(1)
+	}
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:    groupJID,
+		Locked: &watypes.GroupLocked{IsLocked: true},
+	})
+	if convChanges.Load() != 0 {
+		t.Fatalf("expected 0 OnConversationsChange calls for no-op lock update, got %d", convChanges.Load())
+	}
+	convo, _ = store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Dinner @ Joe's" {
+		t.Fatalf("after lock event = %+v, want Dinner @ Joe's preserved", convo)
+	}
+
+	// Explicitly clearing the subject (evt.Name != nil, Name == "") falls back to participant-derived title.
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Name: &watypes.GroupName{Name: ""},
+	})
+	convo, _ = store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Alice & Bob" {
+		t.Fatalf("after subject cleared = %+v, want Alice & Bob", convo)
+	}
+}
+
+func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+	groupJID := watypes.NewJID("120363400000000066", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+	bridge.markLeftGroup(conversationID)
+
+	var getInfoCalls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		getInfoCalls.Add(1)
+		return &watypes.GroupInfo{
+			JID: jid,
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("15550003333", watypes.DefaultUserServer), DisplayName: "Charlie"},
+			},
+		}, nil
+	}
+
+	ok := bridge.applyEvent(&waevents.JoinedGroup{
+		GroupInfo: watypes.GroupInfo{
+			JID:       groupJID,
+			GroupName: watypes.GroupName{Name: ""},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+			},
+		},
+	})
+	if !ok {
+		t.Fatal("applyEvent(JoinedGroup) returned false")
+	}
+	if bridge.shouldSuppressLeftGroup(conversationID) {
+		t.Fatal("expected JoinedGroup to clear left-group suppression")
+	}
+	convo, _ := store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Alice & Bob" {
+		t.Fatalf("after JoinedGroup = %+v, want Alice & Bob", convo)
+	}
+
+	// Subsequent enrichGroupConversation hits cache from JoinedGroup (0 GetGroupInfo calls).
+	bridge.enrichGroupConversation(groupJID)
+	if getInfoCalls.Load() != 0 {
+		t.Fatalf("expected 0 GetGroupInfo calls via JoinedGroup cache, got %d", getInfoCalls.Load())
+	}
+
+	// Member Join invalidates cache and refreshes participants asynchronously.
+	done := make(chan struct{})
+	bridge.callbacks.OnConversationsChange = func() {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	}
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Join: []watypes.JID{watypes.NewJID("15550003333", watypes.DefaultUserServer)},
+	})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for member join refresh")
+	}
+	waitGroupEnrichIdle(bridge, conversationID)
+	convo, _ = store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Alice, Bob, Charlie" {
+		t.Fatalf("after member join = %+v, want Alice, Bob, Charlie", convo)
+	}
+}
+
+func TestUpsertGroupConversationPromotesSubjectMixedNamesAndNumberOnlyGroups(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+
+	lidUser := watypes.NewJID("98765432109876", watypes.HiddenUserServer)
+	pnUser := watypes.NewJID("15550001111", watypes.DefaultUserServer)
+	bridge.client.Store.LIDs = &groupTestLIDs{
+		lidToPN: map[string]watypes.JID{lidUser.String(): pnUser},
+	}
+	bridge.client.Store.Contacts = &groupTestContacts{
+		byJID: map[string]watypes.ContactInfo{
+			lidUser.String(): {Found: true, PushName: "Alice"},
+		},
+	}
+
+	groupJID := watypes.NewJID("120363400000000077", watypes.GroupServer)
 	if err := bridge.upsertGroupConversation(groupJID, "", []watypes.GroupParticipant{
-		{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer), DisplayName: "Robyn Gaudet"},
-		{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer), DisplayName: "Jody Campeau"},
-		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer), DisplayName: "Lex Crane"},
+		{JID: lidUser, PhoneNumber: pnUser, LID: lidUser},
+		{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("15550003333", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
 	}); err != nil {
-		t.Fatalf("initial unnamed upsert: %v", err)
+		t.Fatalf("mixed unnamed upsert: %v", err)
 	}
 	convo, _ := store.GetConversation(waConversationID(groupJID))
-	if convo == nil || convo.Name != "Jody Campeau & Robyn Gaudet" {
-		t.Fatalf("after initial unnamed upsert = %+v, want Jody Campeau & Robyn Gaudet", convo)
+	if convo == nil || convo.Name != "Alice, +15550002222, +15550003333" {
+		t.Fatalf("mixed unnamed group = %+v, want Alice, +15550002222, +15550003333", convo)
 	}
 
-	// Adding a third non-self participant updates the participant-derived title.
-	if err := bridge.upsertGroupConversation(groupJID, "", []watypes.GroupParticipant{
-		{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer), DisplayName: "Robyn Gaudet"},
-		{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer), DisplayName: "Jody Campeau"},
-		{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
-		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer), DisplayName: "Lex Crane"},
+	// A 1-other-member number-only unnamed group must not continuously trigger GetGroupInfo.
+	numOnlyGroup := watypes.NewJID("120363400000000078", watypes.GroupServer)
+	if err := bridge.upsertGroupConversation(numOnlyGroup, "", []watypes.GroupParticipant{
+		{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
 	}); err != nil {
-		t.Fatalf("member add upsert: %v", err)
+		t.Fatalf("number-only unnamed upsert: %v", err)
 	}
-	convo, _ = store.GetConversation(waConversationID(groupJID))
-	if convo == nil || convo.Name != "Alice, Jody Campeau, Robyn Gaudet" {
-		t.Fatalf("after member add = %+v, want Alice, Jody Campeau, Robyn Gaudet", convo)
+	numOnlyConvo, _ := store.GetConversation(waConversationID(numOnlyGroup))
+	if numOnlyConvo == nil || numOnlyConvo.Name != "+15550002222" {
+		t.Fatalf("number-only group = %+v, want +15550002222", numOnlyConvo)
+	}
+	if needsGroupEnrichment(numOnlyGroup, numOnlyConvo) {
+		t.Fatal("number-only group with participants should not trigger repeated GetGroupInfo enrichment")
 	}
 
-	// Setting an explicit group subject promotes it over the derived title and
-	// prevents later empty-subject calls from reverting it.
+	// Explicit subject promotes cleanly over derived names and sticks across empty-subject calls.
 	if err := bridge.upsertGroupConversation(groupJID, "Weekend Trip", nil); err != nil {
 		t.Fatalf("explicit subject upsert: %v", err)
 	}
@@ -310,5 +618,162 @@ func TestUpsertGroupConversationPromotesSubjectAndUpdatesDerivedMembers(t *testi
 	convo, _ = store.GetConversation(waConversationID(groupJID))
 	if convo == nil || convo.Name != "Weekend Trip" {
 		t.Fatalf("after explicit subject = %+v, want Weekend Trip", convo)
+	}
+}
+
+func TestBroadcastChatsNeverTriggerGroupEnrichment(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, _ := newGroupTestBridge(t, "12268088753")
+
+	var groupInfoCalls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
+		groupInfoCalls.Add(1)
+		return &watypes.GroupInfo{}, nil
+	}
+
+	statusChat := watypes.NewJID("status", watypes.BroadcastServer)
+	sender := watypes.NewJID("15550001111", watypes.DefaultUserServer)
+	_, err := bridge.upsertConversationForMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: statusChat, Sender: sender, IsGroup: true},
+			ID:            "status-1",
+			Timestamp:     time.UnixMilli(1700000000000),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi")},
+	})
+	if err != nil {
+		t.Fatalf("upsertConversationForMessage(status@broadcast): %v", err)
+	}
+	bridge.enrichGroupConversation(statusChat)
+
+	if got := groupInfoCalls.Load(); got != 0 {
+		t.Fatalf("getGroupInfo calls for broadcast = %d, want 0", got)
+	}
+}
+
+func waitGroupEnrichIdle(bridge *Bridge, conversationID string) {
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		bridge.groupEnrichMu.Lock()
+		inFlight := bridge.groupEnrichInFlight[conversationID]
+		bridge.groupEnrichMu.Unlock()
+		if !inFlight {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestConcurrentMessageAndGroupMetadataUpdatesPreserveBoth(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+	groupJID := watypes.NewJID("120363400000000055", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		return &watypes.GroupInfo{
+			JID:       jid,
+			GroupName: watypes.GroupName{Name: "Concurrent Crew"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+			},
+		}, nil
+	}
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "120363400000000055@g.us",
+		IsGroup:        true,
+		Participants:   "[]",
+		LastMessageTS:  1000,
+		UnreadCount:    1,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		ts := int64(2000 + i)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = bridge.upsertConversationForMessage(&waevents.Message{
+				Info: watypes.MessageInfo{
+					MessageSource: watypes.MessageSource{
+						Chat:    groupJID,
+						Sender:  watypes.NewJID("15550001111", watypes.DefaultUserServer),
+						IsGroup: true,
+					},
+					ID:        watypes.MessageID("m-" + string(rune('a'+i))),
+					Timestamp: time.UnixMilli(ts),
+				},
+				Message: &waE2E.Message{Conversation: proto.String("hello")},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = bridge.upsertGroupConversationState(groupJID, "Concurrent Crew", true, []watypes.GroupParticipant{
+				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+			}, true)
+		}()
+	}
+	wg.Wait()
+	waitGroupEnrichIdle(bridge, conversationID)
+
+	convo, err := store.GetConversation(conversationID)
+	if err != nil || convo == nil {
+		t.Fatalf("GetConversation(): %+v, %v", convo, err)
+	}
+	if convo.Name != "Concurrent Crew" {
+		t.Fatalf("Name = %q, want Concurrent Crew", convo.Name)
+	}
+	if convo.LastMessageTS != 2019 {
+		t.Fatalf("LastMessageTS = %d, want 2019", convo.LastMessageTS)
+	}
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount = %d, want preserved 1", convo.UnreadCount)
+	}
+}
+
+func TestUnpairClearsGroupCacheAndEnrichCooldownState(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge := newPairedBridgeForUnpairTest(t)
+	groupJID := watypes.NewJID("120363400000000044", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+
+	bridge.cacheJoinedGroups([]*watypes.GroupInfo{{
+		JID:       groupJID,
+		GroupName: watypes.GroupName{Name: "Stale Account Group"},
+	}})
+	bridge.groupEnrichMu.Lock()
+	bridge.groupEnrichCooldownUntil[conversationID] = time.Now().Add(time.Hour)
+	bridge.groupEnrichBlockedUntil = time.Now().Add(time.Hour)
+	bridge.groupEnrichMu.Unlock()
+	bridge.markLeftGroup(conversationID)
+
+	origLogout := logoutClient
+	origDeleteStore := deleteClientStore
+	t.Cleanup(func() {
+		logoutClient = origLogout
+		deleteClientStore = origDeleteStore
+	})
+	logoutClient = func(_ context.Context, cli *whatsmeow.Client) error {
+		cli.Store.ID = nil
+		return nil
+	}
+	deleteClientStore = func(_ context.Context, _ *whatsmeow.Client) error { return nil }
+
+	if err := bridge.Unpair(); err != nil {
+		t.Fatalf("Unpair(): %v", err)
+	}
+
+	if cached := bridge.cachedJoinedGroup(conversationID); cached != nil {
+		t.Fatalf("expected joinedGroupsCache cleared on Unpair, got %+v", cached)
+	}
+	if bridge.isGroupEnrichGloballyBlocked() {
+		t.Fatal("expected groupEnrichBlockedUntil cleared on Unpair")
+	}
+	if bridge.shouldSuppressLeftGroup(conversationID) {
+		t.Fatal("expected recentlyLeftGroups cleared on Unpair")
 	}
 }

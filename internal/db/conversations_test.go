@@ -790,3 +790,52 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 		t.Fatalf("display protocol after empty update = %q, want RCS", got.DisplayProtocol)
 	}
 }
+
+func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:   "whatsapp:120363000000000001@g.us",
+		Name:             "120363000000000001@g.us",
+		IsGroup:          true,
+		Participants:     "[]",
+		LastMessageTS:    987654321,
+		UnreadCount:      4,
+		SourcePlatform:   "whatsapp",
+		DisplayProtocol:  "WHATSAPP",
+		IsFavorite:       true,
+		NotificationMode: NotificationModeMentions,
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	if err := store.UpdateConversationMetadata(
+		"whatsapp:120363000000000001@g.us",
+		"Weekend Crew",
+		true,
+		`[{"name":"Alice","number":"+15550001111"}]`,
+		"whatsapp",
+	); err != nil {
+		t.Fatalf("UpdateConversationMetadata(): %v", err)
+	}
+
+	got, err := store.GetConversation("whatsapp:120363000000000001@g.us")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.Name != "Weekend Crew" {
+		t.Fatalf("Name = %q, want Weekend Crew", got.Name)
+	}
+	if got.Participants != `[{"name":"Alice","number":"+15550001111"}]` {
+		t.Fatalf("Participants = %q", got.Participants)
+	}
+	if got.LastMessageTS != 987654321 {
+		t.Fatalf("LastMessageTS = %d, want preserved 987654321", got.LastMessageTS)
+	}
+	if got.UnreadCount != 4 {
+		t.Fatalf("UnreadCount = %d, want preserved 4", got.UnreadCount)
+	}
+	if !got.IsFavorite || got.NotificationMode != NotificationModeMentions {
+		t.Fatalf("user preferences lost: %+v", got)
+	}
+}

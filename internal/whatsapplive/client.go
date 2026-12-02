@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
@@ -45,6 +46,7 @@ const unpairStoreTimeout = 10 * time.Second
 const joinedGroupsSyncTimeout = 20 * time.Second
 
 var groupEnrichCooldown = 2 * time.Minute
+var permanentGroupEnrichCooldown = 30 * time.Minute
 var groupEnrichMinSpacing = 250 * time.Millisecond
 
 // IngressCodec is the durable WhatsApp capture codec consumed by the v2
@@ -415,24 +417,26 @@ type Bridge struct {
 	avatars                   map[string]avatarCacheEntry
 	unavailableRepairRequests map[string]time.Time
 	recentlyLeftGroups        map[string]time.Time
+	convWriteMu               sync.Mutex
 	groupReconcileMu          sync.Mutex
 	groupEnrichMu             sync.Mutex
 	groupEnrichInFlight       map[string]bool
-	groupEnrichLast           map[string]time.Time
+	groupEnrichCooldownUntil  map[string]time.Time
+	groupEnrichBlockedUntil   time.Time
 	groupEnrichNextAt         time.Time
 	joinedGroupsCache         map[string]joinedGroupCacheEntry
 }
 
 func New(sessionPath string, store *db.Store, logger zerolog.Logger, callbacks Callbacks) (*Bridge, error) {
 	bridge := &Bridge{
-		store:               store,
-		logger:              logger,
-		sessionPath:         sessionPath,
-		callbacks:           callbacks,
-		recentlyLeftGroups:  make(map[string]time.Time),
-		groupEnrichInFlight: make(map[string]bool),
-		groupEnrichLast:     make(map[string]time.Time),
-		joinedGroupsCache:   make(map[string]joinedGroupCacheEntry),
+		store:                    store,
+		logger:                   logger,
+		sessionPath:              sessionPath,
+		callbacks:                callbacks,
+		recentlyLeftGroups:       make(map[string]time.Time),
+		groupEnrichInFlight:      make(map[string]bool),
+		groupEnrichCooldownUntil: make(map[string]time.Time),
+		joinedGroupsCache:        make(map[string]joinedGroupCacheEntry),
 	}
 	if err := bridge.initClientLocked(); err != nil {
 		return nil, err
@@ -1240,8 +1244,10 @@ func (b *Bridge) Unpair() error {
 	b.pairing = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
+	b.recentlyLeftGroups = make(map[string]time.Time)
 	err := b.resetClientLocked()
 	b.mu.Unlock()
+	b.resetGroupEnrichState()
 	b.emitStatusChange()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
@@ -1863,8 +1869,9 @@ func (b *Bridge) LeaveGroup(conversationID string) error {
 	}
 
 	b.markLeftGroup(conversationID)
-	if err := b.store.DeleteConversation(conversationID); err != nil {
-		return fmt.Errorf("remove local WhatsApp group thread: %w", err)
+	b.invalidateGroupCache(conversationID)
+	if delErr := b.deleteConversationLocked(conversationID); delErr != nil {
+		return fmt.Errorf("remove local WhatsApp group thread: %w", delErr)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)
@@ -2435,6 +2442,8 @@ func (b *Bridge) applyEvent(raw any) bool {
 		b.handleChatPresence(evt)
 	case *waevents.GroupInfo:
 		b.handleGroupInfo(evt)
+	case *waevents.JoinedGroup:
+		b.handleJoinedGroup(evt)
 	case *waevents.HistorySync:
 		b.captureHistorySyncIngress(evt)
 		b.handleHistorySync(evt)
@@ -2904,24 +2913,53 @@ func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 	b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (b *Bridge) handleGroupInfo(evt *waevents.GroupInfo) {
-	if evt == nil {
+func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
+	if evt == nil || evt.JID.IsEmpty() {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.JID)
+	if chatJID.Server != watypes.GroupServer {
+		return
+	}
 	conversationID := waConversationID(chatJID)
-	if b.didOwnAccountJoinGroup(evt) {
+	b.clearLeftGroup(conversationID)
+	info := evt.GroupInfo
+	info.JID = chatJID
+	b.cacheJoinedGroups([]*watypes.GroupInfo{&info})
+	changed, err := b.upsertGroupConversationState(chatJID, evt.Name, true, evt.Participants, true)
+	if err != nil {
+		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store joined WhatsApp group")
+		return
+	}
+	if changed && b.callbacks.OnConversationsChange != nil {
+		b.callbacks.OnConversationsChange()
+	}
+}
+
+func (b *Bridge) handleGroupInfo(evt *waevents.GroupInfo) {
+	if evt == nil || evt.JID.IsEmpty() {
+		return
+	}
+	chatJID := b.normalizeConversationJID(evt.JID)
+	if chatJID.Server != watypes.GroupServer {
+		return
+	}
+	conversationID := waConversationID(chatJID)
+	ownJoined := b.didOwnAccountJoinGroup(evt)
+	if ownJoined {
 		b.clearLeftGroup(conversationID)
 	} else if b.shouldSuppressLeftGroup(conversationID) {
-		if err := b.store.DeleteConversation(conversationID); err != nil {
-			b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to delete suppressed WhatsApp group")
+		b.invalidateGroupCache(conversationID)
+		if delErr := b.deleteConversationLocked(conversationID); delErr != nil {
+			b.logger.Debug().Err(delErr).Str("chat", chatJID.String()).Msg("Failed to delete suppressed WhatsApp group")
 		}
 		return
 	}
 	if b.didOwnAccountLeaveGroup(evt) {
 		b.markLeftGroup(conversationID)
-		if err := b.store.DeleteConversation(conversationID); err != nil {
-			b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to delete WhatsApp group after leave event")
+		b.invalidateGroupCache(conversationID)
+		if delErr := b.deleteConversationLocked(conversationID); delErr != nil {
+			b.logger.Debug().Err(delErr).Str("chat", chatJID.String()).Msg("Failed to delete WhatsApp group after leave event")
 			return
 		}
 		if b.callbacks.OnMessagesChange != nil {
@@ -2932,16 +2970,27 @@ func (b *Bridge) handleGroupInfo(evt *waevents.GroupInfo) {
 		}
 		return
 	}
-	name := ""
-	if evt.Name != nil {
-		name = evt.Name.Name
-	}
-	if err := b.upsertGroupConversation(chatJID, name, nil); err != nil {
-		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to update WhatsApp group metadata")
+	hasSubject := evt.Name != nil
+	membershipChanged := len(evt.Join) > 0 || len(evt.Leave) > 0
+	if !hasSubject && !membershipChanged {
 		return
 	}
-	if b.callbacks.OnConversationsChange != nil {
-		b.callbacks.OnConversationsChange()
+	b.invalidateGroupCache(conversationID)
+	if hasSubject || ownJoined {
+		name := ""
+		if evt.Name != nil {
+			name = evt.Name.Name
+		}
+		createIfMissing := ownJoined || strings.TrimSpace(name) != ""
+		changed, err := b.upsertGroupConversationState(chatJID, name, hasSubject, nil, createIfMissing)
+		if err != nil {
+			b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to update WhatsApp group metadata")
+		} else if changed && b.callbacks.OnConversationsChange != nil {
+			b.callbacks.OnConversationsChange()
+		}
+	}
+	if membershipChanged && b.canStartAsyncGroupEnrich() {
+		go b.enrichGroupConversation(chatJID)
 	}
 }
 
@@ -2955,8 +3004,18 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 	if cli == nil {
 		return
 	}
+	anyMetadataChanged := false
 	for _, conversation := range evt.Data.GetConversations() {
-		b.applyHistorySyncConversationMetadata(conversation.GetID(), conversation.GetName(), conversation.GetDisplayName())
+		if conversation == nil {
+			continue
+		}
+		rawID := conversation.GetID()
+		rawName := conversation.GetName()
+		rawDisplayName := conversation.GetDisplayName()
+		if b.applyHistorySyncConversationMetadata(rawID, rawName, rawDisplayName, true) {
+			anyMetadataChanged = true
+		}
+		hadParsedMessage := false
 		for _, item := range conversation.GetMessages() {
 			webMsg := item.GetMessage()
 			if webMsg == nil {
@@ -2968,15 +3027,37 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 				continue
 			}
 			b.handleMessageWithoutIngress(msgEvt)
+			hadParsedMessage = true
 		}
+		if hadParsedMessage && b.applyHistorySyncConversationMetadata(rawID, rawName, rawDisplayName, true) {
+			anyMetadataChanged = true
+		}
+	}
+	if anyMetadataChanged && b.callbacks.OnConversationsChange != nil {
+		b.callbacks.OnConversationsChange()
 	}
 }
 
 func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conversation, error) {
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
 	conversationID := waConversationID(chatJID)
-	existing, _ := b.store.GetConversation(conversationID)
 	lastTS := evt.Info.Timestamp.UnixMilli()
+
+	convo, needsEnrich, err := b.upsertConversationForMessageLocked(evt, chatJID, conversationID, lastTS)
+	if err != nil {
+		return nil, err
+	}
+	if needsEnrich && b.canStartAsyncGroupEnrich() {
+		go b.enrichGroupConversation(chatJID)
+	}
+	return convo, nil
+}
+
+func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJID watypes.JID, conversationID string, lastTS int64) (*db.Conversation, bool, error) {
+	b.convWriteMu.Lock()
+	defer b.convWriteMu.Unlock()
+
+	existing, _ := b.store.GetConversation(conversationID)
 
 	convo := &db.Conversation{
 		ConversationID: conversationID,
@@ -3000,12 +3081,10 @@ func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conver
 			convo.Participants = "[]"
 		}
 		if err := b.store.UpsertConversation(convo); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if existing == nil || looksLikeRawIdentifier(existing.Name) || existing.Participants == "" || existing.Participants == "[]" {
-			go b.enrichGroupConversation(chatJID)
-		}
-		return convo, nil
+		needsEnrich := chatJID.Server == watypes.GroupServer && (existing == nil || needsGroupEnrichment(chatJID, convo))
+		return convo, needsEnrich, nil
 	}
 
 	name := b.contactDisplayName(chatJID, evt.Info.PushName)
@@ -3025,42 +3104,68 @@ func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conver
 		convo.Participants = participants
 	}
 	if err := b.store.UpsertConversation(convo); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return convo, nil
+	return convo, false, nil
 }
 
-func (b *Bridge) applyHistorySyncConversationMetadata(rawID, rawName, rawDisplayName string) {
+func (b *Bridge) canStartAsyncGroupEnrich() bool {
+	b.mu.RLock()
+	cli := b.client
+	connected := b.connected
+	b.mu.RUnlock()
+	return connected && cli != nil && clientIsConnected(cli)
+}
+
+func (b *Bridge) getConversationLocked(conversationID string) (*db.Conversation, error) {
+	b.convWriteMu.Lock()
+	defer b.convWriteMu.Unlock()
+	return b.store.GetConversation(conversationID)
+}
+
+func (b *Bridge) deleteConversationLocked(conversationID string) error {
+	b.convWriteMu.Lock()
+	defer b.convWriteMu.Unlock()
+	return b.store.DeleteConversation(conversationID)
+}
+
+func (b *Bridge) applyHistorySyncConversationMetadata(rawID, rawName, rawDisplayName string, onlyIfExists bool) bool {
 	if b == nil || b.store == nil {
-		return
+		return false
 	}
 	rawID = strings.TrimSpace(rawID)
 	if rawID == "" {
-		return
+		return false
 	}
 	chatJID, err := watypes.ParseJID(rawID)
 	if err != nil {
-		return
+		return false
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
 	if chatJID.Server != watypes.GroupServer {
-		return
+		return false
 	}
 	conversationID := waConversationID(chatJID)
 	if b.shouldSuppressLeftGroup(conversationID) {
-		return
+		return false
 	}
 	name := strings.TrimSpace(firstNonEmpty(rawName, rawDisplayName))
-	if name == "" || looksLikeRawIdentifier(name) {
-		return
+	if name == "" || isRawGroupJIDTitle(chatJID, name) {
+		return false
 	}
-	existing, _ := b.store.GetConversation(conversationID)
-	if existing != nil && !looksLikeRawIdentifier(existing.Name) && existing.Name != b.deriveGroupNameFromParticipantsJSON(existing.Participants) {
-		return
+	existing, _ := b.getConversationLocked(conversationID)
+	if existing == nil && onlyIfExists {
+		return false
 	}
-	if _, err := b.upsertGroupConversationChanged(chatJID, name, nil); err != nil {
+	if existing != nil && !isRawGroupJIDTitle(chatJID, existing.Name) && !b.isDerivedGroupTitle(existing.Name, existing.Participants) && !(looksLikeRawIdentifier(existing.Name) && !looksLikeRawIdentifier(name)) {
+		return false
+	}
+	changed, err := b.upsertGroupConversationState(chatJID, name, false, nil, !onlyIfExists)
+	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to apply WhatsApp history sync group name")
+		return false
 	}
+	return changed
 }
 
 // reconcileStoredGroupChats refreshes stored WhatsApp group subjects and
@@ -3095,6 +3200,9 @@ func (b *Bridge) reconcileStoredGroupChats() {
 			continue
 		}
 		chatJID := b.normalizeConversationJID(group.JID)
+		if chatJID.Server != watypes.GroupServer {
+			continue
+		}
 		joinedByID[waConversationID(chatJID)] = group
 	}
 
@@ -3105,11 +3213,9 @@ func (b *Bridge) reconcileStoredGroupChats() {
 	}
 
 	anyChanged := false
+	var fallbackTargets []watypes.JID
 	for _, convo := range conversations {
 		if convo == nil || b.shouldSuppressLeftGroup(convo.ConversationID) {
-			continue
-		}
-		if !convo.IsGroup && !strings.HasSuffix(convo.ConversationID, "@"+watypes.GroupServer) {
 			continue
 		}
 		chatJID, parseErr := parseConversationJID(convo.ConversationID)
@@ -3117,8 +3223,11 @@ func (b *Bridge) reconcileStoredGroupChats() {
 			continue
 		}
 		chatJID = b.normalizeConversationJID(chatJID)
+		if chatJID.Server != watypes.GroupServer {
+			continue
+		}
 		if group, ok := joinedByID[waConversationID(chatJID)]; ok {
-			changed, upsertErr := b.upsertGroupConversationChanged(chatJID, group.Name, group.Participants)
+			changed, upsertErr := b.upsertGroupConversationState(chatJID, group.Name, true, group.Participants, true)
 			if upsertErr != nil {
 				b.logger.Debug().Err(upsertErr).Str("chat", chatJID.String()).Msg("Failed to reconcile WhatsApp group metadata")
 				continue
@@ -3128,19 +3237,26 @@ func (b *Bridge) reconcileStoredGroupChats() {
 			}
 			continue
 		}
-		if looksLikeRawIdentifier(convo.Name) && convo.Participants != "" && convo.Participants != "[]" {
-			if changed, upsertErr := b.upsertGroupConversationChanged(chatJID, "", nil); upsertErr == nil && changed {
+		if isRawGroupJIDTitle(chatJID, convo.Name) && convo.Participants != "" && convo.Participants != "[]" {
+			if changed, upsertErr := b.upsertGroupConversationState(chatJID, "", false, nil, false); upsertErr == nil && changed {
 				anyChanged = true
-				convo, _ = b.store.GetConversation(convo.ConversationID)
+				convo, _ = b.getConversationLocked(convo.ConversationID)
 			}
 		}
-		if err == nil && convo != nil && (looksLikeRawIdentifier(convo.Name) || convo.Participants == "" || convo.Participants == "[]") {
-			b.enrichGroupConversation(chatJID)
+		if err == nil && convo != nil && needsGroupEnrichment(chatJID, convo) {
+			fallbackTargets = append(fallbackTargets, chatJID)
 		}
 	}
 
 	if anyChanged && b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
+	}
+
+	for _, chatJID := range fallbackTargets {
+		if b.isGroupEnrichGloballyBlocked() {
+			break
+		}
+		b.enrichGroupConversation(chatJID)
 	}
 }
 
@@ -3149,7 +3265,7 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 		return
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
-	if chatJID.IsEmpty() {
+	if chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
 		return
 	}
 	conversationID := waConversationID(chatJID)
@@ -3157,7 +3273,7 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 		return
 	}
 	if cached := b.cachedJoinedGroup(conversationID); cached != nil {
-		changed, err := b.upsertGroupConversationChanged(chatJID, cached.Name, cached.Participants)
+		changed, err := b.upsertGroupConversationState(chatJID, cached.Name, true, cached.Participants, true)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store cached WhatsApp group info")
 			return
@@ -3179,11 +3295,19 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 	if !ok {
 		return
 	}
-	defer b.finishGroupEnrich(conversationID)
+	attempted := false
+	var rpcErr error
+	defer func() {
+		b.finishGroupEnrich(conversationID, attempted, rpcErr)
+	}()
 	if wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		<-timer.C
+	}
+
+	if b.isGroupEnrichGloballyBlocked() {
+		return
 	}
 
 	b.mu.RLock()
@@ -3193,9 +3317,11 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 		return
 	}
 
+	attempted = true
 	ctx, cancel := context.WithTimeout(context.Background(), joinedGroupsSyncTimeout)
 	defer cancel()
 	info, err := getGroupInfo(cli, ctx, chatJID)
+	rpcErr = err
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to fetch WhatsApp group info")
 		return
@@ -3203,7 +3329,7 @@ func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
 	if info == nil {
 		return
 	}
-	changed, err := b.upsertGroupConversationChanged(chatJID, info.Name, info.Participants)
+	changed, err := b.upsertGroupConversationState(chatJID, info.Name, true, info.Participants, true)
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store WhatsApp group info")
 		return
@@ -3220,13 +3346,16 @@ func (b *Bridge) tryAcquireGroupEnrich(conversationID string) (time.Duration, bo
 	if b.groupEnrichInFlight == nil {
 		b.groupEnrichInFlight = make(map[string]bool)
 	}
-	if b.groupEnrichLast == nil {
-		b.groupEnrichLast = make(map[string]time.Time)
+	if b.groupEnrichCooldownUntil == nil {
+		b.groupEnrichCooldownUntil = make(map[string]time.Time)
+	}
+	if now.Before(b.groupEnrichBlockedUntil) {
+		return 0, false
 	}
 	if b.groupEnrichInFlight[conversationID] {
 		return 0, false
 	}
-	if last, ok := b.groupEnrichLast[conversationID]; ok && now.Sub(last) < groupEnrichCooldown {
+	if until, ok := b.groupEnrichCooldownUntil[conversationID]; ok && now.Before(until) {
 		return 0, false
 	}
 	b.groupEnrichInFlight[conversationID] = true
@@ -3240,16 +3369,77 @@ func (b *Bridge) tryAcquireGroupEnrich(conversationID string) (time.Duration, bo
 	return wait, true
 }
 
-func (b *Bridge) finishGroupEnrich(conversationID string) {
+func (b *Bridge) finishGroupEnrich(conversationID string, attempted bool, rpcErr error) {
+	now := time.Now()
 	b.groupEnrichMu.Lock()
 	if b.groupEnrichInFlight != nil {
 		delete(b.groupEnrichInFlight, conversationID)
 	}
-	if b.groupEnrichLast == nil {
-		b.groupEnrichLast = make(map[string]time.Time)
+	if attempted {
+		if b.groupEnrichCooldownUntil == nil {
+			b.groupEnrichCooldownUntil = make(map[string]time.Time)
+		}
+		cooldown := groupEnrichCooldown
+		if isGroupRateLimitError(rpcErr) {
+			b.groupEnrichBlockedUntil = now.Add(groupEnrichCooldown)
+		} else if isPermanentGroupInfoError(rpcErr) {
+			cooldown = permanentGroupEnrichCooldown
+		}
+		b.groupEnrichCooldownUntil[conversationID] = now.Add(cooldown)
 	}
-	b.groupEnrichLast[conversationID] = time.Now()
 	b.groupEnrichMu.Unlock()
+}
+
+func (b *Bridge) isGroupEnrichGloballyBlocked() bool {
+	b.groupEnrichMu.Lock()
+	blocked := time.Now().Before(b.groupEnrichBlockedUntil)
+	b.groupEnrichMu.Unlock()
+	return blocked
+}
+
+func (b *Bridge) invalidateGroupCache(conversationID string) {
+	b.groupEnrichMu.Lock()
+	delete(b.joinedGroupsCache, conversationID)
+	delete(b.groupEnrichCooldownUntil, conversationID)
+	b.groupEnrichMu.Unlock()
+}
+
+func (b *Bridge) resetGroupEnrichState() {
+	b.groupEnrichMu.Lock()
+	b.joinedGroupsCache = make(map[string]joinedGroupCacheEntry)
+	b.groupEnrichCooldownUntil = make(map[string]time.Time)
+	b.groupEnrichBlockedUntil = time.Time{}
+	b.groupEnrichNextAt = time.Time{}
+	b.groupEnrichMu.Unlock()
+}
+
+func isGroupRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, whatsmeow.ErrIQRateOverLimit) {
+		return true
+	}
+	var iqErr *whatsmeow.IQError
+	if errors.As(err, &iqErr) && iqErr.Code == 429 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "rate-overlimit") || strings.Contains(msg, "status 429")
+}
+
+func isPermanentGroupInfoError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, whatsmeow.ErrNotInGroup) || errors.Is(err, whatsmeow.ErrGroupNotFound) || errors.Is(err, whatsmeow.ErrGroupInviteLinkUnauthorized) {
+		return true
+	}
+	var iqErr *whatsmeow.IQError
+	if errors.As(err, &iqErr) {
+		return iqErr.Code == 401 || iqErr.Code == 403 || iqErr.Code == 404
+	}
+	return false
 }
 
 func (b *Bridge) cacheJoinedGroups(groups []*watypes.GroupInfo) {
@@ -3270,6 +3460,9 @@ func (b *Bridge) cacheJoinedGroups(groups []*watypes.GroupInfo) {
 			continue
 		}
 		chatJID := b.normalizeConversationJID(group.JID)
+		if chatJID.Server != watypes.GroupServer {
+			continue
+		}
 		b.joinedGroupsCache[waConversationID(chatJID)] = joinedGroupCacheEntry{
 			info:      group,
 			expiresAt: expiresAt,
@@ -3289,13 +3482,34 @@ func (b *Bridge) cachedJoinedGroup(conversationID string) *watypes.GroupInfo {
 }
 
 func (b *Bridge) upsertGroupConversation(chatJID watypes.JID, groupName string, participants []watypes.GroupParticipant) error {
-	_, err := b.upsertGroupConversationChanged(chatJID, groupName, participants)
+	_, err := b.upsertGroupConversationState(chatJID, groupName, false, participants, true)
 	return err
 }
 
 func (b *Bridge) upsertGroupConversationChanged(chatJID watypes.JID, groupName string, participants []watypes.GroupParticipant) (bool, error) {
+	return b.upsertGroupConversationState(chatJID, groupName, false, participants, true)
+}
+
+func (b *Bridge) upsertGroupConversationState(chatJID watypes.JID, groupName string, hasSubject bool, participants []watypes.GroupParticipant, createIfMissing bool) (bool, error) {
+	if chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
+		return false, nil
+	}
 	conversationID := waConversationID(chatJID)
-	existing, _ := b.store.GetConversation(conversationID)
+
+	b.convWriteMu.Lock()
+	defer b.convWriteMu.Unlock()
+
+	existing, err := b.store.GetConversation(conversationID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		existing = nil
+	}
+	if existing == nil && !createIfMissing {
+		return false, nil
+	}
+
 	convo := &db.Conversation{
 		ConversationID: conversationID,
 		Name:           fallbackChatName(chatJID),
@@ -3308,17 +3522,22 @@ func (b *Bridge) upsertGroupConversationChanged(chatJID watypes.JID, groupName s
 		convo.IsGroup = true
 		convo.SourcePlatform = "whatsapp"
 	}
-	oldDerived := b.deriveGroupNameFromParticipantsJSON(convo.Participants)
-	wasDerived := existing != nil && oldDerived != "" && existing.Name == oldDerived
+	wasDerived := existing != nil && b.isDerivedGroupTitle(existing.Name, existing.Participants)
 	if len(participants) > 0 {
-		if serialized, err := b.groupParticipantsJSON(participants); err == nil && serialized != "" {
+		if serialized, err := b.groupParticipantsJSONWithExisting(participants, convo.Participants); err == nil && serialized != "" {
 			convo.Participants = serialized
 		}
 	}
 	subject := strings.TrimSpace(groupName)
-	if subject != "" && !looksLikeRawIdentifier(subject) {
+	if subject != "" && !isRawGroupJIDTitle(chatJID, subject) {
 		convo.Name = subject
-	} else if derived := b.deriveGroupNameFromParticipantsJSON(convo.Participants); shouldReplaceUnnamedGroupTitle(convo.Name, derived, wasDerived) {
+	} else if hasSubject && subject == "" {
+		if derived := b.deriveGroupNameFromParticipantsJSON(convo.Participants); derived != "" {
+			convo.Name = derived
+		} else {
+			convo.Name = fallbackChatName(chatJID)
+		}
+	} else if derived := b.deriveGroupNameFromParticipantsJSON(convo.Participants); shouldReplaceUnnamedGroupTitle(chatJID, convo.Name, derived, wasDerived) {
 		convo.Name = derived
 	}
 	changed := existing == nil ||
@@ -3329,30 +3548,41 @@ func (b *Bridge) upsertGroupConversationChanged(chatJID watypes.JID, groupName s
 	if !changed {
 		return false, nil
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
+	if existing == nil {
+		if err := b.store.UpsertConversation(convo); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := b.store.UpdateConversationMetadata(conversationID, convo.Name, true, convo.Participants, "whatsapp"); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (b *Bridge) deriveGroupNameFromParticipantsJSON(rawJSON string) string {
+func (b *Bridge) isDerivedGroupTitle(existingName, rawParticipantsJSON string) bool {
+	existingName = strings.TrimSpace(existingName)
+	if existingName == "" {
+		return false
+	}
+	if existingName == b.deriveGroupNameFromParticipantsJSON(rawParticipantsJSON) {
+		return true
+	}
+	return existingName == deriveNativeImporterGroupName(rawParticipantsJSON)
+}
+
+func deriveNativeImporterGroupName(rawJSON string) string {
 	var participants []participantJSON
 	if err := json.Unmarshal([]byte(rawJSON), &participants); err != nil || len(participants) == 0 {
 		return ""
 	}
-	ownIDs := b.ownIdentityJIDs()
+	const maxNames = 5
 	seenNamed := make(map[string]bool)
 	seenAny := make(map[string]bool)
 	var displayNames []string
 	var fallbackNames []string
 	for _, p := range participants {
-		if p.IsMe {
-			continue
-		}
-		if jid, ok := storedSenderJID(p.Number); ok && b.matchesAnyJID(ownIDs, jid) {
-			continue
-		}
-		name := firstNonEmpty(strings.TrimSpace(p.Name), strings.TrimSpace(p.Number))
+		name := strings.TrimSpace(p.Name)
 		if name == "" {
 			continue
 		}
@@ -3373,6 +3603,49 @@ func (b *Bridge) deriveGroupNameFromParticipantsJSON(rawJSON string) string {
 		return ""
 	}
 	sort.Strings(names)
+	if len(names) <= maxNames {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:maxNames], ", ") + fmt.Sprintf(", +%d more", len(names)-maxNames)
+}
+
+func (b *Bridge) deriveGroupNameFromParticipantsJSON(rawJSON string) string {
+	var participants []participantJSON
+	if err := json.Unmarshal([]byte(rawJSON), &participants); err != nil || len(participants) == 0 {
+		return ""
+	}
+	ownIDs := b.ownIdentityJIDs()
+	seenNamed := make(map[string]bool)
+	seenRaw := make(map[string]bool)
+	var displayNames []string
+	var rawNames []string
+	for _, p := range participants {
+		if p.IsMe {
+			continue
+		}
+		if jid, ok := storedSenderJID(p.Number); ok && b.matchesAnyJID(ownIDs, jid) {
+			continue
+		}
+		name := firstNonEmpty(strings.TrimSpace(p.Name), strings.TrimSpace(p.Number))
+		if name == "" {
+			continue
+		}
+		if !looksLikeRawIdentifier(name) {
+			if !seenNamed[name] {
+				seenNamed[name] = true
+				displayNames = append(displayNames, name)
+			}
+		} else if !seenRaw[name] {
+			seenRaw[name] = true
+			rawNames = append(rawNames, name)
+		}
+	}
+	sort.Strings(displayNames)
+	sort.Strings(rawNames)
+	names := append(displayNames, rawNames...)
+	if len(names) == 0 {
+		return ""
+	}
 	return formatParticipantGroupNames(names)
 }
 
@@ -3393,19 +3666,45 @@ func formatParticipantGroupNames(names []string) string {
 	}
 }
 
-func shouldReplaceUnnamedGroupTitle(existing, candidate string, wasDerived bool) bool {
+func shouldReplaceUnnamedGroupTitle(chatJID watypes.JID, existing, candidate string, wasDerived bool) bool {
 	existing = strings.TrimSpace(existing)
 	candidate = strings.TrimSpace(candidate)
 	if candidate == "" {
 		return false
 	}
-	if existing == "" || strings.Contains(existing, "@") {
+	if isRawGroupJIDTitle(chatJID, existing) {
 		return true
 	}
 	if wasDerived {
 		return candidate != existing
 	}
 	return looksLikeRawIdentifier(existing) && !looksLikeRawIdentifier(candidate)
+}
+
+func needsGroupEnrichment(chatJID watypes.JID, convo *db.Conversation) bool {
+	if convo == nil {
+		return true
+	}
+	if convo.Participants == "" || convo.Participants == "[]" {
+		return true
+	}
+	return isRawGroupJIDTitle(chatJID, convo.Name)
+}
+
+func isRawGroupJIDTitle(chatJID watypes.JID, value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return true
+	}
+	if !chatJID.IsEmpty() && (value == chatJID.User || value == chatJID.ToNonAD().String()) {
+		return true
+	}
+	if !strings.ContainsAny(value, " \t\r\n") && strings.Count(value, "@") == 1 {
+		if jid, err := watypes.ParseJID(value); err == nil && jid.User != "" && jid.Server == watypes.GroupServer {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bridge) resolveSender(evt *waevents.Message, convo *db.Conversation) (string, string) {
@@ -3893,24 +4192,128 @@ func (b *Bridge) storeAvatarCache(key string, entry avatarCacheEntry) {
 }
 
 func (b *Bridge) groupParticipantsJSON(participants []watypes.GroupParticipant) (string, error) {
+	return b.groupParticipantsJSONWithExisting(participants, "")
+}
+
+func (b *Bridge) groupParticipantsJSONWithExisting(participants []watypes.GroupParticipant, existingJSON string) (string, error) {
 	if len(participants) == 0 {
 		return "[]", nil
 	}
 	ownIDs := b.ownIdentityJIDs()
+	existingNames := parseExistingParticipantNames(existingJSON)
 	items := make([]participantJSON, 0, len(participants))
 	for _, participant := range participants {
 		jid := participant.JID
 		if participant.PhoneNumber.User != "" {
 			jid = participant.PhoneNumber
 		}
-		name := firstNonEmpty(strings.TrimSpace(participant.DisplayName), b.contactDisplayName(jid, ""))
+		addr := b.addressForJID(jid)
+		name := b.resolveGroupParticipantName(participant, jid, addr, existingNames)
 		items = append(items, participantJSON{
-			Name:   firstNonEmpty(name, fallbackChatName(jid)),
-			Number: b.addressForJID(jid),
+			Name:   name,
+			Number: addr,
 			IsMe:   b.matchesAnyJID(ownIDs, participant.JID, participant.PhoneNumber, participant.LID),
 		})
 	}
 	return marshalParticipants(items)
+}
+
+func (b *Bridge) resolveGroupParticipantName(participant watypes.GroupParticipant, primaryJID watypes.JID, primaryAddr string, existingNames map[string]string) string {
+	displayName := strings.TrimSpace(participant.DisplayName)
+	if displayName != "" && !looksLikeRawIdentifier(displayName) {
+		return displayName
+	}
+	contactNamed, contactRedacted := b.groupParticipantContactName(participant)
+	if contactNamed != "" {
+		return contactNamed
+	}
+	if len(existingNames) > 0 {
+		for _, candidate := range []string{
+			primaryAddr,
+			b.addressForJID(participant.PhoneNumber),
+			b.addressForJID(participant.JID),
+			b.addressForJID(participant.LID),
+			StoredAddress(participant.PhoneNumber),
+			StoredAddress(participant.JID),
+			StoredAddress(participant.LID),
+		} {
+			if candidate == "" {
+				continue
+			}
+			if preserved := existingNames[candidate]; preserved != "" {
+				return preserved
+			}
+		}
+	}
+	return firstNonEmpty(displayName, contactRedacted, fallbackChatName(primaryJID))
+}
+
+func (b *Bridge) groupParticipantContactName(participant watypes.GroupParticipant) (named string, redacted string) {
+	b.mu.RLock()
+	cli := b.client
+	b.mu.RUnlock()
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return "", ""
+	}
+	seen := make(map[string]struct{}, 6)
+	candidates := make([]watypes.JID, 0, 6)
+	addCandidate := func(jid watypes.JID) {
+		jid = jid.ToNonAD()
+		if jid.IsEmpty() {
+			return
+		}
+		key := jid.String()
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, jid)
+	}
+	for _, base := range []watypes.JID{participant.PhoneNumber, participant.JID, participant.LID} {
+		addCandidate(base)
+		if !base.IsEmpty() {
+			addCandidate(b.canonicalJID(base))
+		}
+	}
+	for _, candidate := range candidates {
+		contact, err := cli.Store.Contacts.GetContact(context.Background(), candidate)
+		if err != nil || !contact.Found {
+			continue
+		}
+		primary := firstNonEmpty(
+			strings.TrimSpace(contact.FullName),
+			strings.TrimSpace(contact.FirstName),
+			strings.TrimSpace(contact.PushName),
+			strings.TrimSpace(contact.BusinessName),
+		)
+		if primary != "" && !looksLikeRawIdentifier(primary) {
+			return primary, ""
+		}
+		if redacted == "" {
+			redacted = firstNonEmpty(primary, strings.TrimSpace(contact.RedactedPhone))
+		}
+	}
+	return "", redacted
+}
+
+func parseExistingParticipantNames(rawJSON string) map[string]string {
+	if strings.TrimSpace(rawJSON) == "" || rawJSON == "[]" {
+		return nil
+	}
+	var participants []participantJSON
+	if err := json.Unmarshal([]byte(rawJSON), &participants); err != nil || len(participants) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(participants))
+	for _, p := range participants {
+		name := strings.TrimSpace(p.Name)
+		number := strings.TrimSpace(p.Number)
+		if number == "" || name == "" || looksLikeRawIdentifier(name) {
+			continue
+		}
+		names[number] = name
+	}
+	return names
 }
 
 func (b *Bridge) RepairUnavailableMediaPlaceholders(limit int) error {
@@ -4919,7 +5322,56 @@ func shouldReplaceConversationName(existing, candidate string) bool {
 
 func looksLikeRawIdentifier(value string) bool {
 	value = strings.TrimSpace(value)
-	return value == "" || strings.Contains(value, "@") || strings.HasPrefix(value, "+")
+	if value == "" {
+		return true
+	}
+	if isRawPhoneIdentifier(value) {
+		return true
+	}
+	return isRawWhatsAppJID(value)
+}
+
+func isRawPhoneIdentifier(value string) bool {
+	if !strings.HasPrefix(value, "+") {
+		return false
+	}
+	hasDigit := false
+	for _, r := range value[1:] {
+		if unicode.IsLetter(r) {
+			return false
+		}
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.' || r == '•':
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
+
+func isRawWhatsAppJID(value string) bool {
+	if strings.ContainsAny(value, " \t\r\n") || strings.Count(value, "@") != 1 {
+		return false
+	}
+	jid, err := watypes.ParseJID(value)
+	if err != nil || strings.TrimSpace(jid.User) == "" {
+		return false
+	}
+	switch jid.Server {
+	case watypes.DefaultUserServer,
+		watypes.HiddenUserServer,
+		watypes.GroupServer,
+		watypes.BroadcastServer,
+		watypes.NewsletterServer,
+		watypes.HostedServer,
+		watypes.HostedLIDServer,
+		watypes.BotServer:
+		return true
+	default:
+		return false
+	}
 }
 
 func convoName(convo *db.Conversation) string {

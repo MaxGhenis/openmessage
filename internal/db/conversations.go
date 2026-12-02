@@ -94,6 +94,20 @@ func (s *Store) UpdateConversationTimestamp(id string, ts int64) error {
 	return err
 }
 
+// UpdateConversationMetadata updates conversation display metadata without
+// overwriting message recency timestamps, unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadata(id, name string, isGroup bool, participants, sourcePlatform string) error {
+	if sourcePlatform == "" {
+		sourcePlatform = "sms"
+	}
+	_, err := s.db.Exec(`
+		UPDATE conversations
+		SET name = ?, is_group = ?, participants = ?, source_platform = ?
+		WHERE conversation_id = ?
+	`, name, isGroup, participants, sourcePlatform, id)
+	return err
+}
+
 func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	_, err := s.db.Exec(`
 		UPDATE conversations
