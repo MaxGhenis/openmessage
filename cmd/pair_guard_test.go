@@ -438,10 +438,10 @@ func TestPairProbeHostIsLocal(t *testing.T) {
 }
 
 func TestResolvePairModeGoogleChrome(t *testing.T) {
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		_, _, err := resolvePairMode([]string{"--google-chrome"})
-		if err == nil || !strings.Contains(err.Error(), "only on macOS") {
-			t.Fatalf("err = %v, want a macOS-only refusal", err)
+		if err == nil || !strings.Contains(err.Error(), "macOS and Linux only") {
+			t.Fatalf("err = %v, want a macOS/Linux-only refusal", err)
 		}
 		return
 	}
@@ -716,8 +716,8 @@ func TestRunPairStopsBeforeThePhoneWhenTheSessionCannotBeBackedUp(t *testing.T) 
 }
 
 func TestRunPairGoogleChromeHandsTheCookiesToThePairing(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("--google-chrome is macOS-only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("--google-chrome is macOS/Linux-only")
 	}
 	h := newRunPairHarness(t)
 	h.cookies = map[string]string{"SID": "sid-SECRET", "SAPISID": "sapisid-SECRET"}
@@ -796,8 +796,8 @@ func TestWithGaiaConfirmTimeout(t *testing.T) {
 // A pairing that stops before the phone is asked (here: Chrome's cookies
 // cannot be read) leaves no backup behind.
 func TestRunPairBacksUpOnlyWhenThePhoneWillBeAsked(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("--google-chrome is macOS-only")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("--google-chrome is macOS/Linux-only")
 	}
 	h := newRunPairHarness(t)
 	h.loadErr = errors.New("missing required cookies: .google.com:SID")

@@ -125,19 +125,19 @@ func sessionCookies(sessionPath string) map[string]string {
 	return data.AuthData.Cookies
 }
 
-// Load reads and decrypts the Google cookies of a Chrome profile with the
-// Chrome Safe Storage secret from the login keychain. It is what Refresh
-// writes into session.json and what `pair --google-chrome` pairs with.
+// Load reads and decrypts the Google cookies of a Chrome profile using the
+// platform's Chrome Safe Storage secret(s). It is what Refresh writes into
+// session.json and what `pair --google-chrome` pairs with.
 // Callers must never log the returned values.
 func Load(ctx context.Context, profile string) (map[string]string, error) {
 	if profile == "" {
 		return nil, fmt.Errorf("no Chrome profile directory")
 	}
-	secret, err := chromeSafeStorageSecret(ctx)
+	secrets, err := chromeSafeStorageSecrets(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("chrome safe storage secret: %w", err)
 	}
-	return LoadChromeCookies(profile, secret)
+	return loadChromeCookiesWithSecrets(profile, secrets)
 }
 
 // DeriveKey derives the AES-128 key Chrome uses for cookie encryption.
@@ -190,6 +190,13 @@ func DecryptCookie(encrypted []byte, host string, key []byte) (string, error) {
 // best-scoring result. The five .google.com account cookies are required;
 // messages.google.com cookies such as OSID are carried only when present.
 func LoadChromeCookies(profile string, secret []byte) (map[string]string, error) {
+	return loadChromeCookiesWithSecrets(profile, [][]byte{secret})
+}
+
+func loadChromeCookiesWithSecrets(profile string, secrets [][]byte) (map[string]string, error) {
+	if len(secrets) == 0 {
+		return nil, fmt.Errorf("no Chrome Safe Storage secrets provided")
+	}
 	dbCopy, cleanup, err := snapshotCookieDB(profile)
 	if err != nil {
 		return nil, err
@@ -201,37 +208,40 @@ func LoadChromeCookies(profile string, secret []byte) (map[string]string, error)
 		return nil, err
 	}
 
+	uniqueSecrets := deduplicateSecrets(secrets)
 	var best *attempt
 	// 1003 is macOS, 1 is Linux/basic; trying both keeps the loader portable.
-	for _, iterations := range []int{1003, 1} {
-		key := DeriveKey(secret, iterations)
-		att := &attempt{values: map[string]hostValue{}}
-		for _, row := range rows {
-			value := row.plainValue
-			if value == "" && len(row.encrypted) > 0 {
-				decrypted, err := DecryptCookie(row.encrypted, row.host, key)
-				if err != nil {
-					att.failed++
+	for _, secret := range uniqueSecrets {
+		for _, iterations := range []int{1003, 1} {
+			key := DeriveKey(secret, iterations)
+			att := &attempt{values: map[string]hostValue{}}
+			for _, row := range rows {
+				value := row.plainValue
+				if value == "" && len(row.encrypted) > 0 {
+					decrypted, err := DecryptCookie(row.encrypted, row.host, key)
+					if err != nil {
+						att.failed++
+						continue
+					}
+					value = decrypted
+				}
+				if value == "" {
 					continue
 				}
-				value = decrypted
+				att.ok++
+				prev, exists := att.values[row.name]
+				if !exists || priorityOf(row.host) < priorityOf(prev.host) {
+					att.values[row.name] = hostValue{host: row.host, value: value}
+				}
 			}
-			if value == "" {
-				continue
+			for _, req := range requiredCookies {
+				if hv, ok := att.values[req.name]; ok && hv.host == req.host {
+					att.present++
+				}
 			}
-			att.ok++
-			prev, exists := att.values[row.name]
-			if !exists || priorityOf(row.host) < priorityOf(prev.host) {
-				att.values[row.name] = hostValue{host: row.host, value: value}
+			if best == nil || betterAttempt(att, best) {
+				best = att
 			}
-		}
-		for _, req := range requiredCookies {
-			if hv, ok := att.values[req.name]; ok && hv.host == req.host {
-				att.present++
-			}
-		}
-		if best == nil || betterAttempt(att, best) {
-			best = att
 		}
 	}
 
@@ -250,6 +260,20 @@ func LoadChromeCookies(profile string, secret []byte) (map[string]string, error)
 		out[name] = hv.value
 	}
 	return out, nil
+}
+
+func deduplicateSecrets(secrets [][]byte) [][]byte {
+	seen := make(map[string]struct{}, len(secrets))
+	out := make([][]byte, 0, len(secrets))
+	for _, secret := range secrets {
+		key := string(secret)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, secret)
+	}
+	return out
 }
 
 type hostValue struct {
@@ -288,21 +312,26 @@ func betterAttempt(a, b *attempt) bool {
 	return a.failed < b.failed
 }
 
-// snapshotCookieDB copies the profile's cookie DB (with WAL/SHM sidecars) to
-// a temp dir so we read the freshest values even while Chrome holds the live
-// file — Google session cookies rotate ~30 minutes, so staleness matters.
-func snapshotCookieDB(profile string) (string, func(), error) {
-	candidates := []string{
+func cookieDBPath(profile string) string {
+	if profile == "" {
+		return ""
+	}
+	for _, c := range []string{
 		filepath.Join(profile, "Network", "Cookies"),
 		filepath.Join(profile, "Cookies"),
-	}
-	var src string
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			src = c
-			break
+	} {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
 		}
 	}
+	return ""
+}
+
+// snapshotCookieDB copies the profile's cookie DB (with WAL/SHM/journal sidecars)
+// to a temp dir so we read the freshest values even while Chrome holds the live
+// file — Google session cookies rotate ~30 minutes, so staleness matters.
+func snapshotCookieDB(profile string) (string, func(), error) {
+	src := cookieDBPath(profile)
 	if src == "" {
 		return "", nil, fmt.Errorf("chrome cookie DB not found under %s", profile)
 	}
@@ -317,7 +346,7 @@ func snapshotCookieDB(profile string) (string, func(), error) {
 		cleanup()
 		return "", nil, err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		side := src + suffix
 		if _, err := os.Stat(side); err == nil {
 			if err := copyFile(side, dst+suffix); err != nil {

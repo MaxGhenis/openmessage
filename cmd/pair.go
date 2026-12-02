@@ -322,7 +322,7 @@ func backupReplacedSession(sessionPath string, now time.Time) (string, error) {
 
 func resolvePairMode(args []string) (pairMode, string, error) {
 	if len(args) == 0 || args[0] == "--qr" || args[0] == "qr" {
-		return "", "", fmt.Errorf("OpenMessage no longer supports Google Messages QR pairing; use Google Account pairing instead: run openmessage pair --google, paste cookies or a cURL request from Messages for web, then confirm the emoji on your phone (macOS: openmessage pair --google-chrome can read a signed-in Chrome profile)")
+		return "", "", fmt.Errorf("OpenMessage no longer supports Google Messages QR pairing; use Google Account pairing instead: run openmessage pair --google, paste cookies or a cURL request from Messages for web, then confirm the emoji on your phone (macOS/Linux: openmessage pair --google-chrome can read a signed-in Chrome profile)")
 	}
 	switch args[0] {
 	case "--google", "google":
@@ -350,8 +350,8 @@ func resolvePairMode(args []string) (pairMode, string, error) {
 		}
 		return pairModeGoogle, string(b), nil
 	case "--google-chrome":
-		if runtime.GOOS != "darwin" {
-			return "", "", fmt.Errorf("--google-chrome reads Chrome's cookies through the macOS keychain and works only on macOS; use --google-file or --google-stdin")
+		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+			return "", "", fmt.Errorf("--google-chrome reads Chrome's cookies on macOS and Linux only; use --google-file or --google-stdin")
 		}
 		if _, err := googlecookies.SelectedBrowser(); err != nil {
 			return "", "", fmt.Errorf("--google-chrome: %w", err)

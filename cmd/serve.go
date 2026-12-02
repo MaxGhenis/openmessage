@@ -1052,9 +1052,10 @@ const googleCookieRefreshTimeout = 20 * time.Second
 
 // canRefreshGoogleCookies reports whether an expired Google session can be
 // recovered automatically — either via a configured external refresh script or
-// the built-in native refresh (macOS with a Chrome profile). When neither is
-// available, the adapter classifies auth expiry as a blocked condition and the
-// existing needs_repair status prompts a manual re-pair instead of spinning.
+// the built-in native refresh (macOS or Linux with a Chrome profile). When
+// neither is available, the adapter classifies auth expiry as a blocked
+// condition and the existing needs_repair status prompts a manual re-pair
+// instead of spinning.
 func canRefreshGoogleCookies() bool {
 	if strings.TrimSpace(os.Getenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT")) != "" {
 		return true

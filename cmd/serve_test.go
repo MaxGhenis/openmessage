@@ -310,6 +310,20 @@ func TestRefreshGoogleSessionCookiesSkipsWhenUnconfigured(t *testing.T) {
 	}
 }
 
+func TestCanRefreshGoogleCookies(t *testing.T) {
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", "")
+	emptyProfile := t.TempDir()
+	t.Setenv("OPENMESSAGE_CHROME_PROFILE", emptyProfile)
+	if canRefreshGoogleCookies() {
+		t.Fatal("canRefreshGoogleCookies() = true with no script and empty Chrome profile, want false")
+	}
+
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", "/tmp/some-refresh-script")
+	if !canRefreshGoogleCookies() {
+		t.Fatal("canRefreshGoogleCookies() = false when OPENMESSAGE_COOKIE_REFRESH_SCRIPT is set")
+	}
+}
+
 func TestRefreshGoogleSessionCookiesUsesEnvScript(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "refresh.sh")

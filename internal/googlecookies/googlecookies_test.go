@@ -366,3 +366,83 @@ func TestLoadChromeCookiesSelectsLinuxPBKDF2Iterations(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadChromeCookiesWithSecretsSelectsBestCandidate(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "Default")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatalf("mkdir profile: %v", err)
+	}
+	peanuts := []byte("peanuts")
+	key := DeriveKey(peanuts, 1)
+	rows := make([]dbCookie, 0, len(requiredCookies))
+	for _, req := range requiredCookies {
+		rows = append(rows, dbCookie{req.host, req.name, encryptCookie(t, "val-"+req.name, req.host, key, true)})
+	}
+	// Put the DB directly at <profile>/Cookies (legacy/alternate Chromium path)
+	// to verify both Network/Cookies and Cookies are supported.
+	writeCookieDB(t, filepath.Join(profile, "Cookies"), rows)
+
+	got, err := loadChromeCookiesWithSecrets(profile, [][]byte{
+		[]byte("wrong-keyring-secret"),
+		peanuts,
+		peanuts, // duplicate should be skipped cleanly
+	})
+	if err != nil {
+		t.Fatalf("loadChromeCookiesWithSecrets(): %v", err)
+	}
+	for _, req := range requiredCookies {
+		want := "val-" + req.name
+		if got[req.name] != want {
+			t.Fatalf("%s = %q, want %q", req.name, got[req.name], want)
+		}
+	}
+}
+
+func TestLoadChromeCookiesReplaysWALChanges(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "Default")
+	if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+		t.Fatalf("mkdir profile: %v", err)
+	}
+	dbPath := filepath.Join(profile, "Network", "Cookies")
+	secret := []byte("peanuts")
+	key := DeriveKey(secret, 1)
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`pragma journal_mode=WAL`); err != nil {
+		t.Fatalf("enable WAL: %v", err)
+	}
+	if _, err := db.Exec(`create table cookies (host_key text, name text, encrypted_value blob, value text)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for _, req := range requiredCookies {
+		val := "old-" + req.name
+		if _, err := db.Exec(
+			`insert into cookies (host_key, name, encrypted_value, value) values (?, ?, ?, '')`,
+			req.host, req.name, encryptCookie(t, val, req.host, key, true),
+		); err != nil {
+			t.Fatalf("insert cookie: %v", err)
+		}
+	}
+	if _, err := db.Exec(`pragma wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	// Update SID in the WAL without checkpointing while the live connection remains open.
+	if _, err := db.Exec(
+		`update cookies set encrypted_value = ? where host_key = '.google.com' and name = 'SID'`,
+		encryptCookie(t, "fresh-wal-SID", ".google.com", key, true),
+	); err != nil {
+		t.Fatalf("update SID in WAL: %v", err)
+	}
+
+	got, err := LoadChromeCookies(profile, secret)
+	if err != nil {
+		t.Fatalf("LoadChromeCookies(): %v", err)
+	}
+	if got["SID"] != "fresh-wal-SID" {
+		t.Fatalf("SID = %q, want %q from uncheckpointed WAL", got["SID"], "fresh-wal-SID")
+	}
+}
