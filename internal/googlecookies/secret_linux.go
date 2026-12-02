@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const linuxKeyringLookupTimeout = 3 * time.Second
+const (
+	linuxKeyringLookupTimeout = 3 * time.Second
+	linuxKeyringWaitDelay     = 500 * time.Millisecond
+)
 
 // NativeSupported reports whether this build can refresh cookies without an
 // external script: Linux with a readable Chrome or Chromium profile present.
@@ -20,19 +23,84 @@ func NativeSupported() bool {
 	return cookieDBPath(DefaultChromeProfile()) != ""
 }
 
-func defaultChromeProfileDir(home string) string {
-	candidates := []string{
-		filepath.Join(home, ".config", "google-chrome", "Default"),
-		filepath.Join(home, ".config", "chromium", "Default"),
-		filepath.Join(home, ".config", "google-chrome-beta", "Default"),
-		filepath.Join(home, ".config", "google-chrome-unstable", "Default"),
-	}
-	for _, dir := range candidates {
-		if cookieDBPath(dir) != "" {
-			return dir
+func linuxBrowserUserDataDirs(home string) []string {
+	var dirs []string
+	configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+	if configDir == "" || !filepath.IsAbs(configDir) {
+		if home != "" {
+			configDir = filepath.Join(home, ".config")
+		} else {
+			configDir = ""
 		}
 	}
-	return candidates[0]
+	if configDir != "" {
+		dirs = append(dirs,
+			filepath.Join(configDir, "google-chrome"),
+			filepath.Join(configDir, "chromium"),
+			filepath.Join(configDir, "google-chrome-beta"),
+			filepath.Join(configDir, "google-chrome-unstable"),
+		)
+	}
+	if home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, "snap", "chromium", "common", "chromium"),
+			filepath.Join(home, ".var", "app", "com.google.Chrome", "config", "google-chrome"),
+			filepath.Join(home, ".var", "app", "org.chromium.Chromium", "config", "chromium"),
+		)
+	}
+	return dirs
+}
+
+func defaultChromeProfileDir(home string) string {
+	bases := linuxBrowserUserDataDirs(home)
+	if len(bases) == 0 {
+		return ""
+	}
+	for _, base := range bases {
+		def := filepath.Join(base, "Default")
+		if cookieDBPath(def) != "" {
+			return def
+		}
+	}
+	for _, base := range bases {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "Profile ") {
+				continue
+			}
+			candidate := filepath.Join(base, entry.Name())
+			if cookieDBPath(candidate) != "" {
+				return candidate
+			}
+		}
+	}
+	for _, base := range bases {
+		if info, err := os.Stat(base); err == nil && info.IsDir() {
+			return filepath.Join(base, "Default")
+		}
+	}
+	return filepath.Join(bases[0], "Default")
+}
+
+func resolvePlatformProfileDir(arg, defaultProfile string) string {
+	direct := filepath.Join(filepath.Dir(filepath.Clean(defaultProfile)), arg)
+	if cookieDBPath(direct) != "" {
+		return direct
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	for _, base := range linuxBrowserUserDataDirs(home) {
+		candidate := filepath.Join(base, arg)
+		if cookieDBPath(candidate) != "" {
+			return candidate
+		}
+	}
+	return direct
 }
 
 type linuxSecretReaderDeps struct {
@@ -46,7 +114,9 @@ func defaultLinuxSecretReaderDeps() linuxSecretReaderDeps {
 		runCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			lookupCtx, cancel := context.WithTimeout(ctx, linuxKeyringLookupTimeout)
 			defer cancel()
-			return exec.CommandContext(lookupCtx, name, args...).Output()
+			cmd := exec.CommandContext(lookupCtx, name, args...)
+			cmd.WaitDelay = linuxKeyringWaitDelay
+			return cmd.Output()
 		},
 	}
 }
@@ -55,10 +125,33 @@ func chromeSafeStorageSecrets(ctx context.Context) ([][]byte, error) {
 	return collectLinuxChromeSecrets(ctx, defaultLinuxSecretReaderDeps())
 }
 
+type kwalletTarget struct {
+	folder string
+	entry  string
+}
+
+func kwalletTargets() []kwalletTarget {
+	folder := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET_FOLDER"))
+	entry := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET_ENTRY"))
+	if folder != "" || entry != "" {
+		if folder == "" {
+			folder = "Chrome Keys"
+		}
+		if entry == "" {
+			entry = "Chrome Safe Storage"
+		}
+		return []kwalletTarget{{folder: folder, entry: entry}}
+	}
+	return []kwalletTarget{
+		{folder: "Chrome Keys", entry: "Chrome Safe Storage"},
+		{folder: "Chromium Keys", entry: "Chromium Safe Storage"},
+	}
+}
+
 // collectLinuxChromeSecrets gathers candidate Chrome Safe Storage secrets on
 // Linux without logging values: GNOME Keyring / libsecret (chrome & chromium),
-// KWallet (kwallet-query), and Chrome's built-in v10 "peanuts" fallback for
-// headless/XFCE/no-keyring environments.
+// KWallet (kwallet-query for Chrome & Chromium), and Chrome's built-in v10
+// "peanuts" fallback for headless/XFCE/no-keyring environments.
 func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -90,18 +183,21 @@ func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) 
 	}
 	if path, err := deps.lookPath("kwallet-query"); err == nil && path != "" {
 		wallet := envOrDefault("OPENMESSAGE_KWALLET", "kdewallet")
-		folder := envOrDefault("OPENMESSAGE_KWALLET_FOLDER", "Chrome Keys")
-		entry := envOrDefault("OPENMESSAGE_KWALLET_ENTRY", "Chrome Safe Storage")
-		out, err := deps.runCommand(
-			ctx,
-			path,
-			"--folder", folder,
-			"--read-password", entry,
-			wallet,
-		)
-		if err == nil {
-			if secret := bytes.TrimRight(out, "\r\n"); len(secret) > 0 {
-				secrets = append(secrets, secret)
+		for _, target := range kwalletTargets() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			out, err := deps.runCommand(
+				ctx,
+				path,
+				"--folder", target.folder,
+				"--read-password", target.entry,
+				wallet,
+			)
+			if err == nil {
+				if secret := bytes.TrimRight(out, "\r\n"); len(secret) > 0 {
+					secrets = append(secrets, secret)
+				}
 			}
 		}
 	}

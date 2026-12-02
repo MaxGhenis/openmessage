@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 try:
     from cryptography.hazmat.backends import default_backend
@@ -44,20 +45,49 @@ HOST_PRIORITY = {
     "accounts.google.com": 2,
 }
 KEYRING_LOOKUP_TIMEOUT_SECS = 3
+OPENSSL_TIMEOUT_SECS = 5
+
+
+def linux_browser_user_data_dirs(home: Path | None = None) -> list[Path]:
+    base = home if home is not None else Path.home()
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    config_dir = Path(xdg_config) if xdg_config and Path(xdg_config).is_absolute() else (base / ".config")
+    return [
+        config_dir / "google-chrome",
+        config_dir / "chromium",
+        config_dir / "google-chrome-beta",
+        config_dir / "google-chrome-unstable",
+        base / "snap" / "chromium" / "common" / "chromium",
+        base / ".var" / "app" / "com.google.Chrome" / "config" / "google-chrome",
+        base / ".var" / "app" / "org.chromium.Chromium" / "config" / "chromium",
+    ]
 
 
 def default_chrome_profile(home: Path | None = None) -> Path:
-    base = home if home is not None else Path.home()
-    candidates = [
-        base / ".config" / "google-chrome" / "Default",
-        base / ".config" / "chromium" / "Default",
-        base / ".config" / "google-chrome-beta" / "Default",
-        base / ".config" / "google-chrome-unstable" / "Default",
-    ]
-    for candidate in candidates:
+    bases = linux_browser_user_data_dirs(home)
+    for base in bases:
+        candidate = base / "Default"
         if find_cookie_db(candidate) is not None:
             return candidate
-    return candidates[0]
+    for base in bases:
+        if not base.is_dir():
+            continue
+        for candidate in sorted(base.glob("Profile *")):
+            if find_cookie_db(candidate) is not None:
+                return candidate
+    for base in bases:
+        if base.is_dir():
+            return base / "Default"
+    return bases[0] / "Default"
+
+
+def default_session_path(home: Path | None = None) -> Path:
+    if session_env := os.environ.get("OPENMESSAGE_SESSION_PATH", "").strip():
+        return Path(session_env)
+    if data_dir := os.environ.get("OPENMESSAGES_DATA_DIR", "").strip():
+        return Path(data_dir) / "session.json"
+    base = home if home is not None else Path.home()
+    return base / ".local" / "share" / "openmessage" / "session.json"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -74,26 +104,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--session",
-        default=os.environ.get(
-            "OPENMESSAGE_SESSION_PATH",
-            str(home / ".local/share/openmessage/session.json"),
-        ),
+        default=str(default_session_path(home)),
         help="OpenMessage session.json path",
     )
     parser.add_argument(
         "--wallet",
-        default=os.environ.get("OPENMESSAGE_KWALLET", "kdewallet"),
+        default=os.environ.get("OPENMESSAGE_KWALLET", "").strip() or "kdewallet",
         help="KWallet wallet name",
     )
     parser.add_argument(
         "--wallet-folder",
-        default=os.environ.get("OPENMESSAGE_KWALLET_FOLDER", "Chrome Keys"),
-        help="KWallet folder containing Chrome Safe Storage",
+        default=None,
+        help="KWallet folder containing Chrome Safe Storage (default tries Chrome and Chromium)",
     )
     parser.add_argument(
         "--wallet-entry",
-        default=os.environ.get("OPENMESSAGE_KWALLET_ENTRY", "Chrome Safe Storage"),
-        help="KWallet password entry name",
+        default=None,
+        help="KWallet password entry name (default tries Chrome and Chromium)",
     )
     parser.add_argument("--quiet", action="store_true", help="only print errors")
     parser.add_argument("--no-backup", action="store_true", help="do not write a session backup")
@@ -123,6 +150,17 @@ def _run_secret_lookup(cmd: list[str]) -> bytes | None:
     return val if val else None
 
 
+def kwallet_targets(args: argparse.Namespace) -> list[tuple[str, str]]:
+    folder = (args.wallet_folder or "").strip() or os.environ.get("OPENMESSAGE_KWALLET_FOLDER", "").strip()
+    entry = (args.wallet_entry or "").strip() or os.environ.get("OPENMESSAGE_KWALLET_ENTRY", "").strip()
+    if folder or entry:
+        return [(folder or "Chrome Keys", entry or "Chrome Safe Storage")]
+    return [
+        ("Chrome Keys", "Chrome Safe Storage"),
+        ("Chromium Keys", "Chromium Safe Storage"),
+    ]
+
+
 def candidate_secrets(args: argparse.Namespace) -> list[tuple[str, bytes]]:
     candidates: list[tuple[str, bytes]] = []
     if shutil.which("secret-tool"):
@@ -141,18 +179,20 @@ def candidate_secrets(args: argparse.Namespace) -> list[tuple[str, bytes]]:
                 candidates.append((f"libsecret:{app}", val))
 
     if shutil.which("kwallet-query"):
-        val = _run_secret_lookup(
-            [
-                "kwallet-query",
-                "--folder",
-                args.wallet_folder,
-                "--read-password",
-                args.wallet_entry,
-                args.wallet,
-            ]
-        )
-        if val:
-            candidates.append(("kwallet", val))
+        wallet = (args.wallet or "").strip() or "kdewallet"
+        for folder, entry in kwallet_targets(args):
+            val = _run_secret_lookup(
+                [
+                    "kwallet-query",
+                    "--folder",
+                    folder,
+                    "--read-password",
+                    entry,
+                    wallet,
+                ]
+            )
+            if val:
+                candidates.append(("kwallet", val))
 
     candidates.append(("peanuts", b"peanuts"))
 
@@ -179,23 +219,28 @@ def aes_cbc_decrypt(ciphertext: bytes, key: bytes) -> bytes:
         ).decryptor()
         return decryptor.update(ciphertext) + decryptor.finalize()
 
-    result = subprocess.run(
-        [
-            "openssl",
-            "enc",
-            "-d",
-            "-aes-128-cbc",
-            "-nopad",
-            "-K",
-            key.hex(),
-            "-iv",
-            (b" " * 16).hex(),
-        ],
-        input=ciphertext,
-        capture_output=True,
-        check=True,
-    )
-    return result.stdout
+    try:
+        result = subprocess.run(
+            [
+                "openssl",
+                "enc",
+                "-d",
+                "-aes-128-cbc",
+                "-nopad",
+                "-K",
+                key.hex(),
+                "-iv",
+                (b" " * 16).hex(),
+            ],
+            input=ciphertext,
+            capture_output=True,
+            timeout=OPENSSL_TIMEOUT_SECS,
+            check=True,
+        )
+        return result.stdout
+    except subprocess.SubprocessError:
+        # Never propagate subprocess exceptions directly: cmd contains key.hex().
+        raise ValueError("openssl decryption failed") from None
 
 
 def decrypt_cookie(encrypted_value: bytes, host: str, key: bytes) -> str | None:
@@ -205,11 +250,17 @@ def decrypt_cookie(encrypted_value: bytes, host: str, key: bytes) -> str | None:
     if not (encrypted_value.startswith(b"v10") or encrypted_value.startswith(b"v11")):
         return None
 
-    padded = aes_cbc_decrypt(encrypted_value[3:], key)
+    ciphertext = encrypted_value[3:]
+    if not ciphertext or len(ciphertext) % 16 != 0:
+        raise ValueError("invalid ciphertext block length")
+
+    padded = aes_cbc_decrypt(ciphertext, key)
     if not padded:
         raise ValueError("empty decryption result")
     pad_len = padded[-1]
     if pad_len < 1 or pad_len > 16 or pad_len > len(padded):
+        raise ValueError("invalid cookie padding")
+    if any(b != pad_len for b in padded[-pad_len:]):
         raise ValueError("invalid cookie padding")
 
     plain = padded[:-pad_len]
@@ -219,6 +270,14 @@ def decrypt_cookie(encrypted_value: bytes, host: str, key: bytes) -> str | None:
     return plain.decode("utf-8")
 
 
+def _file_stamp(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return (False, 0, 0)
+    return (True, st.st_size, st.st_mtime_ns)
+
+
 def snapshot_cookie_db(profile: Path) -> tuple[Path, tempfile.TemporaryDirectory]:
     """Copy the cookie DB (+WAL/SHM/journal) so we read the freshest values
     even while Chrome holds the live file."""
@@ -226,21 +285,33 @@ def snapshot_cookie_db(profile: Path) -> tuple[Path, tempfile.TemporaryDirectory
     if src is None:
         raise FileNotFoundError(f"Chrome cookie DB not found under: {profile}")
 
-    tmpdir = tempfile.TemporaryDirectory(prefix="om-cookie-refresh-")
-    try:
-        dst = Path(tmpdir.name) / "Cookies"
-        shutil.copy2(src, dst)
-        os.chmod(dst, 0o600)
-        for suffix in ("-wal", "-shm", "-journal"):
-            side = Path(str(src) + suffix)
-            if side.is_file():
+    wal_src = Path(str(src) + "-wal")
+    for _ in range(3):
+        before_db = _file_stamp(src)
+        before_wal = _file_stamp(wal_src)
+
+        tmpdir = tempfile.TemporaryDirectory(prefix="om-cookie-refresh-")
+        try:
+            dst = Path(tmpdir.name) / "Cookies"
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o600)
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = Path(str(src) + suffix)
                 side_dst = Path(str(dst) + suffix)
-                shutil.copy2(side, side_dst)
+                try:
+                    shutil.copy2(side, side_dst)
+                except FileNotFoundError:
+                    continue
                 os.chmod(side_dst, 0o600)
-    except Exception:
+        except Exception:
+            tmpdir.cleanup()
+            raise
+
+        if _file_stamp(src) == before_db and _file_stamp(wal_src) == before_wal:
+            return dst, tmpdir
         tmpdir.cleanup()
-        raise
-    return dst, tmpdir
+
+    raise RuntimeError(f"Chrome cookie DB changed repeatedly during snapshot: {src}")
 
 
 def read_cookie_rows(profile: Path) -> list[tuple[str, str, bytes, str]]:
@@ -250,7 +321,7 @@ def read_cookie_rows(profile: Path) -> list[tuple[str, str, bytes, str]]:
         try:
             return conn.execute(
                 """
-                select host_key, name, encrypted_value, value
+                select coalesce(host_key, ''), coalesce(name, ''), encrypted_value, coalesce(value, '')
                 from cookies
                 where host_key in ('.google.com','messages.google.com','accounts.google.com')
                    or host_key like '%.google.com'
@@ -263,6 +334,38 @@ def read_cookie_rows(profile: Path) -> list[tuple[str, str, bytes, str]]:
         tmpdir.cleanup()
 
 
+def _evaluate_rows(
+    rows: list[tuple[str, str, bytes, str]],
+    key_for_prefix: Callable[[bytes], bytes],
+) -> tuple[tuple[int, int, int], dict[str, tuple[str, str]], int, int, set[tuple[str, str]]]:
+    values: dict[str, tuple[str, str]] = {}
+    ok = 0
+    failed = 0
+    for host, name, encrypted_value, plain_value in rows:
+        value = plain_value or None
+        if not value and encrypted_value:
+            raw = bytes(encrypted_value)
+            try:
+                value = decrypt_cookie(raw, host, key_for_prefix(raw[:3]))
+            except (ValueError, UnicodeDecodeError):
+                failed += 1
+                continue
+        if not value:
+            continue
+        ok += 1
+        previous = values.get(name)
+        if previous is None or HOST_PRIORITY.get(host, 10) < HOST_PRIORITY.get(previous[0], 10):
+            values[name] = (host, value)
+
+    present = {
+        (host, name)
+        for name, (host, _value) in values.items()
+        if (host, name) in REQUIRED_COOKIES
+    }
+    score = (len(present), ok, -failed)
+    return score, values, ok, failed, present
+
+
 def load_chrome_cookies(
     profile: Path,
     secrets: list[tuple[str, bytes]],
@@ -273,39 +376,39 @@ def load_chrome_cookies(
     if not rows:
         raise RuntimeError(f"no Google cookies found in Chrome profile: {profile}")
 
+    deduped: list[tuple[str, bytes]] = []
+    seen: set[bytes] = set()
+    for label, secret in secrets:
+        if secret in seen:
+            continue
+        seen.add(secret)
+        deduped.append((label, secret))
+
     best: (
         tuple[tuple[int, int, int], str, int, dict[str, tuple[str, str]], int, int, set[tuple[str, str]]]
         | None
     ) = None
-    for label, secret in secrets:
+    for label, secret in deduped:
         for iterations in (1, 1003):
             key = derive_key(secret, iterations)
-            values: dict[str, tuple[str, str]] = {}
-            ok = 0
-            failed = 0
-            for host, name, encrypted_value, plain_value in rows:
-                value = plain_value or None
-                if not value and encrypted_value:
-                    try:
-                        value = decrypt_cookie(encrypted_value, host, key)
-                    except Exception:
-                        failed += 1
-                        continue
-                if not value:
-                    continue
-                ok += 1
-                previous = values.get(name)
-                if previous is None or HOST_PRIORITY.get(host, 10) < HOST_PRIORITY.get(previous[0], 10):
-                    values[name] = (host, value)
-
-            present = {
-                (host, name)
-                for name, (host, _value) in values.items()
-                if (host, name) in REQUIRED_COOKIES
-            }
-            score = (len(present), ok, -failed)
+            score, values, ok, failed, present = _evaluate_rows(rows, lambda _prefix, k=key: k)
             if best is None or score > best[0]:
                 best = (score, label, iterations, values, ok, failed, present)
+
+    # On Linux, a single Chrome profile can mix legacy/no-keyring v10 cookies
+    # ("peanuts", 1 iter) with keyring-backed v11 cookies (1 iter).
+    if any(secret == b"peanuts" for _label, secret in deduped) and len(deduped) > 1:
+        peanuts_key = derive_key(b"peanuts", 1)
+        for label, secret in deduped:
+            if secret == b"peanuts":
+                continue
+            keyring_key = derive_key(secret, 1)
+            score, values, ok, failed, present = _evaluate_rows(
+                rows,
+                lambda prefix, pk=peanuts_key, kk=keyring_key: pk if prefix == b"v10" else kk,
+            )
+            if best is None or score > best[0]:
+                best = (score, f"{label}+peanuts", 1, values, ok, failed, present)
 
     assert best is not None
     _score, label, iterations, values, ok, failed, present = best
@@ -317,23 +420,66 @@ def load_chrome_cookies(
     return {name: value for name, (_host, value) in values.items()}, label, iterations, ok, failed
 
 
+def _write_backup(session_path: Path, raw_bytes: bytes) -> Path:
+    base = f"{session_path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    for idx in range(1, 101):
+        name = base if idx == 1 else f"{base}-{idx}"
+        candidate = session_path.with_name(name)
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            return candidate
+        except Exception:
+            candidate.unlink(missing_ok=True)
+            raise
+    raise RuntimeError(f"no free backup name for {session_path.with_name(base)}")
+
+
 def update_session(session_path: Path, cookies: dict[str, str], backup: bool) -> Path | None:
     if not session_path.exists():
         raise FileNotFoundError(f"OpenMessage session not found: {session_path}")
 
-    backup_path = None
-    if backup:
-        backup_path = session_path.with_name(f"session.json.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-        shutil.copy2(session_path, backup_path)
-        os.chmod(backup_path, 0o600)
+    raw_bytes = session_path.read_bytes()
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid session JSON object in {session_path}")
+    auth_data = data.get("auth_data")
+    if auth_data is None:
+        auth_data = {}
+        data["auth_data"] = auth_data
+    elif not isinstance(auth_data, dict):
+        raise ValueError(f"invalid auth_data JSON object in {session_path}")
+    auth_data["cookies"] = cookies
 
-    data = json.loads(session_path.read_text())
-    data.setdefault("auth_data", {})["cookies"] = cookies
+    backup_path = _write_backup(session_path, raw_bytes) if backup else None
 
-    tmp = session_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n")
-    os.chmod(tmp, 0o600)
-    tmp.replace(session_path)
+    encoded = json.dumps(data, separators=(",", ":")) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=session_path.parent,
+            prefix=f".{session_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            os.chmod(tmp_path, 0o600)
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, session_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return backup_path
 
 

@@ -204,3 +204,13 @@ jobs:
             echo "::error::Stale OpenMessage-dev.dmg survived the RELEASE=1 rebuild."
             exit 1
           fi
+
+  scripts-test:
+    name: Helper Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Python script unit tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v

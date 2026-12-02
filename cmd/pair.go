@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -391,10 +390,7 @@ func pairSignalContext() (context.Context, context.CancelFunc) {
 // such as "Profile 1" names a directory beside the default profile; anything
 // with a path separator is a path.
 func chromeProfileDir(arg, defaultProfile string) string {
-	if strings.ContainsRune(arg, filepath.Separator) || defaultProfile == "" {
-		return arg
-	}
-	return filepath.Join(filepath.Dir(defaultProfile), arg)
+	return googlecookies.ResolveChromeProfile(arg, defaultProfile)
 }
 
 func runGoogleAccountPairing(cli *client.Client, sessionPath string, cookies map[string]string) error {

@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -445,4 +447,307 @@ func TestLoadChromeCookiesReplaysWALChanges(t *testing.T) {
 	if got["SID"] != "fresh-wal-SID" {
 		t.Fatalf("SID = %q, want %q from uncheckpointed WAL", got["SID"], "fresh-wal-SID")
 	}
+}
+
+func TestLoadChromeCookiesMixedV10PeanutsAndV11Keyring(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "Default")
+	if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+		t.Fatalf("mkdir profile: %v", err)
+	}
+	peanutsKey := DeriveKey([]byte("peanuts"), 1)
+	keyringSecret := []byte("gnome-keyring-secret")
+	keyringKey := DeriveKey(keyringSecret, 1)
+
+	v11SID := encryptCookie(t, "v11-SID", ".google.com", keyringKey, true)
+	copy(v11SID[:3], "v11")
+	v11HSID := encryptCookie(t, "v11-HSID", ".google.com", keyringKey, true)
+	copy(v11HSID[:3], "v11")
+	v11SAPISID := encryptCookie(t, "v11-SAPISID", ".google.com", keyringKey, true)
+	copy(v11SAPISID[:3], "v11")
+
+	rows := []dbCookie{
+		{".google.com", "SID", v11SID},
+		{".google.com", "HSID", v11HSID},
+		{".google.com", "SSID", encryptCookie(t, "v10-SSID", ".google.com", peanutsKey, true)},
+		{".google.com", "APISID", encryptCookie(t, "v10-APISID", ".google.com", peanutsKey, true)},
+		{".google.com", "SAPISID", v11SAPISID},
+		{"messages.google.com", "OSID", encryptCookie(t, "v10-OSID", "messages.google.com", peanutsKey, true)},
+	}
+	writeCookieDB(t, filepath.Join(profile, "Network", "Cookies"), rows)
+
+	got, err := loadChromeCookiesWithSecrets(profile, [][]byte{keyringSecret, []byte("peanuts")})
+	if err != nil {
+		t.Fatalf("loadChromeCookiesWithSecrets(): %v", err)
+	}
+	want := map[string]string{
+		"SID": "v11-SID", "HSID": "v11-HSID", "SSID": "v10-SSID",
+		"APISID": "v10-APISID", "SAPISID": "v11-SAPISID", "OSID": "v10-OSID",
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Fatalf("%s = %q, want %q", k, got[k], w)
+		}
+	}
+}
+
+func TestDecryptCookieRejectsMalformedPKCS7Padding(t *testing.T) {
+	key := DeriveKey([]byte("peanuts"), 1)
+	plain := make([]byte, 16)
+	copy(plain, "abc")
+	// Malformed PKCS7: ends with 0x04, but preceding pad bytes are 0x00.
+	plain[15] = 4
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatalf("new cipher: %v", err)
+	}
+	ct := make([]byte, len(plain))
+	cipher.NewCBCEncrypter(block, []byte("                ")).CryptBlocks(ct, plain)
+	if _, err := DecryptCookie(append([]byte("v10"), ct...), ".google.com", key); err == nil {
+		t.Fatal("DecryptCookie() succeeded on malformed PKCS7 padding, want error")
+	}
+}
+
+func TestUpdateSessionCookiesNullGuards(t *testing.T) {
+	dir := t.TempDir()
+	nullAuth := filepath.Join(dir, "null-auth.json")
+	if err := os.WriteFile(nullAuth, []byte(`{"phone_id":"p1","auth_data":null}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionCookies(nullAuth, map[string]string{"SID": "s1"}); err != nil {
+		t.Fatalf("UpdateSessionCookies(null auth_data): %v", err)
+	}
+	raw, _ := os.ReadFile(nullAuth)
+	if !strings.Contains(string(raw), `"SID":"s1"`) {
+		t.Fatalf("updated session missing SID: %s", raw)
+	}
+
+	topNull := filepath.Join(dir, "top-null.json")
+	if err := os.WriteFile(topNull, []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionCookies(topNull, map[string]string{"SID": "s1"}); err == nil {
+		t.Fatal("UpdateSessionCookies(top-level null) = nil, want error")
+	}
+}
+
+func TestUpdateSessionCookiesPreservesLargeInt64(t *testing.T) {
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	const hugeID = "9007199254740993" // 2^53 + 1; float64 would round to ...992
+	original := `{"auth_data":{"browser":{"userID":` + hugeID + `},"cookies":{"SID":"old"}}}`
+	if err := os.WriteFile(sessionPath, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateSessionCookies(sessionPath, map[string]string{"SID": "new"}); err != nil {
+		t.Fatalf("UpdateSessionCookies(): %v", err)
+	}
+	updated, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), `"userID":`+hugeID) {
+		t.Fatalf("userID lost precision during refresh: %s", updated)
+	}
+}
+
+func TestLoadChromeCookiesHandlesSQLNullValueColumn(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "Default")
+	if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(profile, "Network", "Cookies")
+	secret := []byte("peanuts")
+	key := DeriveKey(secret, 1)
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`create table cookies (host_key text, name text, encrypted_value blob, value text)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range requiredCookies {
+		if _, err := db.Exec(
+			`insert into cookies (host_key, name, encrypted_value, value) values (?, ?, ?, NULL)`,
+			req.host, req.name, encryptCookie(t, "nullcol-"+req.name, req.host, key, true),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := LoadChromeCookies(profile, secret)
+	if err != nil {
+		t.Fatalf("LoadChromeCookies(): %v", err)
+	}
+	if got["SID"] != "nullcol-SID" {
+		t.Fatalf("SID = %q, want %q", got["SID"], "nullcol-SID")
+	}
+}
+
+func TestSnapshotCookieDBRetryAndErrors(t *testing.T) {
+	t.Run("recovers when WAL mutates once mid-copy", func(t *testing.T) {
+		profile := filepath.Join(t.TempDir(), "Default")
+		if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(profile, "Network", "Cookies")
+		walPath := dbPath + "-wal"
+		if err := os.WriteFile(dbPath, []byte("db-v1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(walPath, []byte("wal-v1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origCopy := snapshotCopyFile
+		t.Cleanup(func() { snapshotCopyFile = origCopy })
+		mutated := false
+		snapshotCopyFile = func(src, dst string) error {
+			if err := origCopy(src, dst); err != nil {
+				return err
+			}
+			if !mutated && src == walPath {
+				mutated = true
+				if err := os.WriteFile(walPath, []byte("wal-v2-changed-size"), 0o600); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		snap, cleanup, err := snapshotCookieDB(profile)
+		if err != nil {
+			t.Fatalf("snapshotCookieDB(): %v", err)
+		}
+		defer cleanup()
+		gotWAL, err := os.ReadFile(snap + "-wal")
+		if err != nil {
+			t.Fatalf("read snapshot wal: %v", err)
+		}
+		if string(gotWAL) != "wal-v2-changed-size" {
+			t.Fatalf("snapshot wal = %q, want updated contents after retry", gotWAL)
+		}
+	})
+
+	t.Run("fails after repeated mutations", func(t *testing.T) {
+		profile := filepath.Join(t.TempDir(), "Default")
+		if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(profile, "Network", "Cookies")
+		if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origCopy := snapshotCopyFile
+		t.Cleanup(func() { snapshotCopyFile = origCopy })
+		n := 0
+		snapshotCopyFile = func(src, dst string) error {
+			if err := origCopy(src, dst); err != nil {
+				return err
+			}
+			if src == dbPath {
+				n++
+				return os.WriteFile(dbPath, []byte(strings.Repeat("x", n+2)), 0o600)
+			}
+			return nil
+		}
+
+		if _, _, err := snapshotCookieDB(profile); err == nil || !strings.Contains(err.Error(), "changed repeatedly") {
+			t.Fatalf("snapshotCookieDB() err = %v, want repeated change error", err)
+		}
+	})
+
+	t.Run("ignores disappearing sidecar but propagates real copy errors", func(t *testing.T) {
+		profile := filepath.Join(t.TempDir(), "Default")
+		if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(profile, "Network", "Cookies")
+		if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origCopy := snapshotCopyFile
+		t.Cleanup(func() { snapshotCopyFile = origCopy })
+		snapshotCopyFile = func(src, dst string) error {
+			if strings.HasSuffix(src, "-journal") {
+				return os.ErrNotExist
+			}
+			if strings.HasSuffix(src, "-shm") {
+				return errors.New("disk I/O error")
+			}
+			return origCopy(src, dst)
+		}
+
+		if _, _, err := snapshotCookieDB(profile); err == nil || !strings.Contains(err.Error(), "disk I/O error") {
+			t.Fatalf("snapshotCookieDB() err = %v, want disk I/O error", err)
+		}
+	})
+}
+
+func TestUpdateSessionCookiesValidationErrors(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "trailing data", content: `{"auth_data":{}}{"extra":1}`},
+		{name: "non-object auth_data array", content: `{"auth_data":[]}`},
+		{name: "non-object auth_data string", content: `{"auth_data":"bad"}`},
+		{name: "top-level array", content: `[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := UpdateSessionCookies(path, map[string]string{"SID": "x"}); err == nil {
+				t.Fatalf("UpdateSessionCookies(%s) = nil, want error", tc.name)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != tc.content {
+				t.Fatalf("file modified on error: got %q (%v), want %q", got, err, tc.content)
+			}
+		})
+	}
+
+	if err := UpdateSessionCookies(filepath.Join(dir, "missing.json"), map[string]string{"SID": "x"}); err == nil {
+		t.Fatal("UpdateSessionCookies(missing) = nil, want error")
+	}
+}
+
+func TestResolveChromeProfileBranches(t *testing.T) {
+	t.Run("returns explicit path with separator verbatim", func(t *testing.T) {
+		got := ResolveChromeProfile("/custom/path/Profile 9", "/ignored/Default")
+		if got != "/custom/path/Profile 9" {
+			t.Fatalf("ResolveChromeProfile() = %q, want /custom/path/Profile 9", got)
+		}
+	})
+
+	t.Run("returns bare arg when defaultProfile is empty", func(t *testing.T) {
+		got := ResolveChromeProfile("Profile 9", "")
+		if got != "Profile 9" {
+			t.Fatalf("ResolveChromeProfile() = %q, want Profile 9", got)
+		}
+	})
+
+	t.Run("uses direct sibling when OPENMESSAGE_CHROME_PROFILE is set", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_CHROME_PROFILE", "/env/Default")
+		got := ResolveChromeProfile("Profile 2", "/env/Default")
+		if got != "/env/Profile 2" {
+			t.Fatalf("ResolveChromeProfile() = %q, want /env/Profile 2", got)
+		}
+	})
+
+	t.Run("falls back to direct sibling when profile exists nowhere", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_CHROME_PROFILE", "")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_CONFIG_HOME", "")
+		got := ResolveChromeProfile("Profile 99", "/fallback/Default")
+		if got != "/fallback/Profile 99" {
+			t.Fatalf("ResolveChromeProfile() = %q, want /fallback/Profile 99", got)
+		}
+	})
 }

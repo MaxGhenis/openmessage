@@ -18,6 +18,7 @@
 package googlecookies
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -25,7 +26,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,9 +66,22 @@ func DefaultChromeProfile() string {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		home = ""
 	}
 	return defaultChromeProfileDir(home)
+}
+
+// ResolveChromeProfile resolves a user-supplied --google-chrome profile
+// argument relative to defaultProfile (or across installed browser data dirs
+// when OPENMESSAGE_CHROME_PROFILE is unset).
+func ResolveChromeProfile(arg, defaultProfile string) string {
+	if strings.ContainsRune(arg, filepath.Separator) || defaultProfile == "" {
+		return arg
+	}
+	if strings.TrimSpace(os.Getenv("OPENMESSAGE_CHROME_PROFILE")) != "" {
+		return filepath.Join(filepath.Dir(filepath.Clean(defaultProfile)), arg)
+	}
+	return resolvePlatformProfileDir(arg, defaultProfile)
 }
 
 // Refresh reads Google cookies from the Chrome profile and rewrites
@@ -172,6 +188,11 @@ func DecryptCookie(encrypted []byte, host string, key []byte) (string, error) {
 	if padLen < 1 || padLen > aes.BlockSize || padLen > len(padded) {
 		return "", fmt.Errorf("invalid cookie padding")
 	}
+	for i := len(padded) - padLen; i < len(padded); i++ {
+		if int(padded[i]) != padLen {
+			return "", fmt.Errorf("invalid cookie padding")
+		}
+	}
 	plain := padded[:len(padded)-padLen]
 
 	// Chrome 130+ prepends SHA256(host_key) to the plaintext.
@@ -214,31 +235,30 @@ func loadChromeCookiesWithSecrets(profile string, secrets [][]byte) (map[string]
 	for _, secret := range uniqueSecrets {
 		for _, iterations := range []int{1003, 1} {
 			key := DeriveKey(secret, iterations)
-			att := &attempt{values: map[string]hostValue{}}
-			for _, row := range rows {
-				value := row.plainValue
-				if value == "" && len(row.encrypted) > 0 {
-					decrypted, err := DecryptCookie(row.encrypted, row.host, key)
-					if err != nil {
-						att.failed++
-						continue
-					}
-					value = decrypted
-				}
-				if value == "" {
-					continue
-				}
-				att.ok++
-				prev, exists := att.values[row.name]
-				if !exists || priorityOf(row.host) < priorityOf(prev.host) {
-					att.values[row.name] = hostValue{host: row.host, value: value}
-				}
+			att := evaluateRows(rows, func(_ string) []byte { return key })
+			if best == nil || betterAttempt(att, best) {
+				best = att
 			}
-			for _, req := range requiredCookies {
-				if hv, ok := att.values[req.name]; ok && hv.host == req.host {
-					att.present++
-				}
+		}
+	}
+
+	// On Linux, a single Chrome profile can contain both legacy/no-keyring v10
+	// cookies ("peanuts", 1 iteration) and keyring-backed v11 cookies (1
+	// iteration). When "peanuts" is present alongside other candidate secrets,
+	// also score a prefix-dispatch pass so mixed profiles decrypt cleanly.
+	if hasPeanutsSecret(uniqueSecrets) && len(uniqueSecrets) > 1 {
+		peanutsKey := DeriveKey([]byte("peanuts"), 1)
+		for _, secret := range uniqueSecrets {
+			if bytes.Equal(secret, []byte("peanuts")) {
+				continue
 			}
+			keyringKey := DeriveKey(secret, 1)
+			att := evaluateRows(rows, func(prefix string) []byte {
+				if prefix == "v10" {
+					return peanutsKey
+				}
+				return keyringKey
+			})
 			if best == nil || betterAttempt(att, best) {
 				best = att
 			}
@@ -274,6 +294,48 @@ func deduplicateSecrets(secrets [][]byte) [][]byte {
 		out = append(out, secret)
 	}
 	return out
+}
+
+func hasPeanutsSecret(secrets [][]byte) bool {
+	for _, secret := range secrets {
+		if bytes.Equal(secret, []byte("peanuts")) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateRows(rows []cookieRow, keyForPrefix func(prefix string) []byte) *attempt {
+	att := &attempt{values: map[string]hostValue{}}
+	for _, row := range rows {
+		value := row.plainValue
+		if value == "" && len(row.encrypted) > 0 {
+			prefix := ""
+			if len(row.encrypted) >= 3 {
+				prefix = string(row.encrypted[:3])
+			}
+			decrypted, err := DecryptCookie(row.encrypted, row.host, keyForPrefix(prefix))
+			if err != nil {
+				att.failed++
+				continue
+			}
+			value = decrypted
+		}
+		if value == "" {
+			continue
+		}
+		att.ok++
+		prev, exists := att.values[row.name]
+		if !exists || priorityOf(row.host) < priorityOf(prev.host) {
+			att.values[row.name] = hostValue{host: row.host, value: value}
+		}
+	}
+	for _, req := range requiredCookies {
+		if hv, ok := att.values[req.name]; ok && hv.host == req.host {
+			att.present++
+		}
+	}
+	return att
 }
 
 type hostValue struct {
@@ -327,6 +389,8 @@ func cookieDBPath(profile string) string {
 	return ""
 }
 
+var snapshotCopyFile = copyFile
+
 // snapshotCookieDB copies the profile's cookie DB (with WAL/SHM/journal sidecars)
 // to a temp dir so we read the freshest values even while Chrome holds the live
 // file — Google session cookies rotate ~30 minutes, so staleness matters.
@@ -336,26 +400,54 @@ func snapshotCookieDB(profile string) (string, func(), error) {
 		return "", nil, fmt.Errorf("chrome cookie DB not found under %s", profile)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "om-cookie-refresh-")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup := func() { os.RemoveAll(tmpDir) }
-	dst := filepath.Join(tmpDir, "Cookies")
-	if err := copyFile(src, dst); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		side := src + suffix
-		if _, err := os.Stat(side); err == nil {
-			if err := copyFile(side, dst+suffix); err != nil {
-				cleanup()
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		beforeDB := fileFingerprint(src)
+		beforeWAL := fileFingerprint(src + "-wal")
+
+		tmpDir, err := os.MkdirTemp("", "om-cookie-refresh-")
+		if err != nil {
+			return "", nil, err
+		}
+		dst := filepath.Join(tmpDir, "Cookies")
+		if err := snapshotCopyFile(src, dst); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, err
+		}
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			side := src + suffix
+			if err := snapshotCopyFile(side, dst+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				_ = os.RemoveAll(tmpDir)
 				return "", nil, err
 			}
 		}
+
+		afterDB := fileFingerprint(src)
+		afterWAL := fileFingerprint(src + "-wal")
+		if beforeDB == afterDB && beforeWAL == afterWAL {
+			return dst, func() { _ = os.RemoveAll(tmpDir) }, nil
+		}
+		_ = os.RemoveAll(tmpDir)
 	}
-	return dst, cleanup, nil
+	return "", nil, fmt.Errorf("chrome cookie DB changed repeatedly during snapshot")
+}
+
+type fileStamp struct {
+	exists  bool
+	size    int64
+	modTime int64
+}
+
+func fileFingerprint(path string) fileStamp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{
+		exists:  true,
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+	}
 }
 
 func copyFile(src, dst string) error {
@@ -376,7 +468,7 @@ func readCookieRows(dbPath string) ([]cookieRow, error) {
 	defer db.Close()
 
 	rows, err := db.Query(`
-		select host_key, name, encrypted_value, value
+		select coalesce(host_key, ''), coalesce(name, ''), encrypted_value, coalesce(value, '')
 		from cookies
 		where host_key in ('.google.com','messages.google.com','accounts.google.com')
 		   or host_key like '%.google.com'
@@ -405,11 +497,25 @@ func UpdateSessionCookies(sessionPath string, cookies map[string]string) error {
 		return fmt.Errorf("read session: %w", err)
 	}
 	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&data); err != nil {
 		return fmt.Errorf("parse session: %w", err)
 	}
-	authData, ok := data["auth_data"].(map[string]any)
-	if !ok {
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("parse session: unexpected trailing data")
+	}
+	if data == nil {
+		return fmt.Errorf("parse session: expected JSON object")
+	}
+	var authData map[string]any
+	if rawAuth, exists := data["auth_data"]; exists && rawAuth != nil {
+		var ok bool
+		authData, ok = rawAuth.(map[string]any)
+		if !ok {
+			return fmt.Errorf("parse session: auth_data must be a JSON object")
+		}
+	} else {
 		authData = map[string]any{}
 		data["auth_data"] = authData
 	}
@@ -419,12 +525,30 @@ func UpdateSessionCookies(sessionPath string, cookies map[string]string) error {
 	if err != nil {
 		return fmt.Errorf("encode session: %w", err)
 	}
-	tmp := sessionPath + ".tmp"
-	if err := os.WriteFile(tmp, append(updated, '\n'), 0o600); err != nil {
-		return fmt.Errorf("write session: %w", err)
+	tmpFile, err := os.CreateTemp(filepath.Dir(sessionPath), ".session-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp session: %w", err)
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
 		return fmt.Errorf("secure session: %w", err)
 	}
-	return os.Rename(tmp, sessionPath)
+	_, writeErr := tmpFile.Write(append(updated, '\n'))
+	syncErr := tmpFile.Sync()
+	closeErr := tmpFile.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return fmt.Errorf("write session: %w", err)
+	}
+	if err := os.Rename(tmp, sessionPath); err != nil {
+		return fmt.Errorf("replace session: %w", err)
+	}
+	cleanup = false
+	return nil
 }

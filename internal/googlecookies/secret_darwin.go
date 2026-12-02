@@ -35,12 +35,19 @@ func NativeSupported() bool {
 }
 
 func defaultChromeProfileDir(home string) string {
+	if home == "" {
+		return ""
+	}
 	b, err := SelectedBrowser()
 	if err != nil || len(b.DarwinProfileParts) == 0 {
 		return ""
 	}
 	parts := append([]string{home}, b.DarwinProfileParts...)
 	return filepath.Join(parts...)
+}
+
+func resolvePlatformProfileDir(arg, defaultProfile string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(defaultProfile)), arg)
 }
 
 func chromeSafeStorageSecrets(ctx context.Context) ([][]byte, error) {

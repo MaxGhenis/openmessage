@@ -460,6 +460,11 @@ func TestResolvePairModeGoogleChrome(t *testing.T) {
 			t.Fatalf("resolvePairMode(%q) = (%q, %q, %v), want profile %q", tc.args, mode, profile, err, tc.want)
 		}
 	}
+	t.Setenv("OPENMESSAGE_CHROME_PROFILE", "/profiles/Default/")
+	mode, profile, err := resolvePairMode([]string{"--google-chrome", "Profile 1"})
+	if err != nil || mode != pairModeGoogleChrome || profile != "/profiles/Profile 1" {
+		t.Fatalf("trailing-slash resolvePairMode = (%q, %q, %v), want /profiles/Profile 1", mode, profile, err)
+	}
 }
 
 func TestLoadChromeCookiesForPairingNeverPrintsValues(t *testing.T) {
