@@ -1261,10 +1261,16 @@ func (b *Bridge) Unpair() error {
 	b.qr = QRSnapshot{}
 	b.recentlyLeftGroups = make(map[string]time.Time)
 	b.stopGroupSyncLocked()
-	err := b.resetClientLocked()
+	if b.client != nil {
+		b.client.Disconnect()
+		b.client = nil
+	}
 	b.mu.Unlock()
 	b.groupSyncWG.Wait()
 	b.resetGroupEnrichState()
+	b.mu.Lock()
+	err := b.resetClientLocked()
+	b.mu.Unlock()
 	b.emitStatusChange()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
@@ -2955,7 +2961,7 @@ func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
 	b.mu.RUnlock()
 	info := evt.GroupInfo
 	info.JID = chatJID
-	b.cacheJoinedGroupsForGen([]*watypes.GroupInfo{&info}, gen)
+	b.cacheJoinedGroupsForGen([]*watypes.GroupInfo{&info}, gen, false)
 	changed, err := b.applySyncedGroupInfo(chatJID, &info, true)
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store joined WhatsApp group")
@@ -3078,7 +3084,7 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 				conversationID := waConversationID(chatJID)
 				if !b.shouldSuppressLeftGroup(conversationID) {
 					if cached := b.cachedJoinedGroupForGen(conversationID, gen); cached != nil {
-						if changed, err := b.upsertGroupConversationState(chatJID, cached.Name, true, cached.Participants, false); err == nil && changed {
+						if changed, err := b.applySyncedGroupInfo(chatJID, cached, false); err == nil && changed {
 							anyMetadataChanged = true
 						}
 					} else {
@@ -3208,7 +3214,7 @@ func (b *Bridge) canStartAsyncGroupEnrich() bool {
 func (b *Bridge) ensureGroupSyncContext() (context.Context, *whatsmeow.Client, uint64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || b.client == nil {
+	if b.closed || !b.connected || b.client == nil {
 		return nil, nil, 0, false
 	}
 	if b.groupSyncCtx == nil {
@@ -3230,36 +3236,30 @@ func (b *Bridge) isActiveGroupSync(ctx context.Context, cli *whatsmeow.Client, g
 		return false
 	}
 	b.mu.RLock()
-	active := !b.closed && b.client != nil && b.client == cli && b.clientGeneration == gen
+	active := !b.closed && b.connected && b.client != nil && b.client == cli && b.clientGeneration == gen
 	b.mu.RUnlock()
 	return active && clientIsConnected(cli)
 }
 
 func (b *Bridge) spawnReconcileStoredGroupChats() {
+	b.mu.Lock()
+	if b.closed || !b.connected || b.client == nil || !clientIsConnected(b.client) {
+		b.mu.Unlock()
+		return
+	}
 	b.groupEnrichMu.Lock()
 	if b.groupReconcileQueued {
 		b.groupEnrichMu.Unlock()
+		b.mu.Unlock()
 		return
 	}
 	b.groupReconcileQueued = true
 	b.groupEnrichMu.Unlock()
-
-	b.mu.Lock()
-	if b.closed || !b.connected || b.client == nil || !clientIsConnected(b.client) {
-		b.mu.Unlock()
-		b.groupEnrichMu.Lock()
-		b.groupReconcileQueued = false
-		b.groupEnrichMu.Unlock()
-		return
-	}
 	b.groupSyncWG.Add(1)
 	b.mu.Unlock()
 
 	go func() {
 		defer b.groupSyncWG.Done()
-		b.groupEnrichMu.Lock()
-		b.groupReconcileQueued = false
-		b.groupEnrichMu.Unlock()
 		b.reconcileStoredGroupChats()
 	}()
 }
@@ -3314,14 +3314,10 @@ func (b *Bridge) applyHistorySyncConversationMetadata(rawID, rawName, rawDisplay
 	if name == "" {
 		return false
 	}
-	existing, _ := b.getConversationLocked(conversationID)
-	if existing == nil && onlyIfExists {
-		return false
-	}
-	if existing != nil && !isRawGroupJIDTitle(chatJID, existing.Name) && !b.isDerivedGroupTitle(existing.Name, existing.Participants) && !(looksLikeRawIdentifier(existing.Name) && !looksLikeRawIdentifier(name)) {
-		return false
-	}
-	changed, err := b.upsertGroupConversationState(chatJID, name, false, nil, !onlyIfExists)
+	changed, err := b.upsertGroupConversationOptions(chatJID, name, groupUpsertOptions{
+		createIfMissing:         !onlyIfExists,
+		preserveExistingSubject: true,
+	})
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to apply WhatsApp history sync group name")
 		return false
@@ -3338,6 +3334,10 @@ func (b *Bridge) reconcileStoredGroupChats() {
 	}
 	b.groupReconcileMu.Lock()
 	defer b.groupReconcileMu.Unlock()
+
+	b.groupEnrichMu.Lock()
+	b.groupReconcileQueued = false
+	b.groupEnrichMu.Unlock()
 
 	ctx, cli, gen, ok := b.ensureGroupSyncContext()
 	if !ok || !b.isActiveGroupSync(ctx, cli, gen) {
@@ -3364,7 +3364,7 @@ func (b *Bridge) reconcileStoredGroupChats() {
 				b.recordGroupRateLimitBackoff()
 			}
 		} else {
-			b.cacheJoinedGroupsForGen(groups, gen)
+			b.cacheJoinedGroupsForGen(groups, gen, true)
 		}
 	}
 
@@ -3404,7 +3404,7 @@ func (b *Bridge) reconcileStoredGroupChats() {
 			continue
 		}
 		if group, ok := joinedByID[waConversationID(chatJID)]; ok {
-			changed, upsertErr := b.applySyncedGroupInfo(chatJID, group, true)
+			changed, upsertErr := b.applySyncedGroupInfo(chatJID, group, false)
 			if upsertErr != nil {
 				b.logger.Debug().Err(upsertErr).Str("chat", chatJID.String()).Msg("Failed to reconcile WhatsApp group metadata")
 				continue
@@ -3594,7 +3594,7 @@ func (b *Bridge) finishGroupEnrich(conversationID string, attempted bool, rpcErr
 	if b.groupEnrichInFlight != nil {
 		delete(b.groupEnrichInFlight, conversationID)
 	}
-	if attempted {
+	if attempted && !errors.Is(rpcErr, context.Canceled) {
 		if b.groupEnrichCooldownUntil == nil {
 			b.groupEnrichCooldownUntil = make(map[string]time.Time)
 		}
@@ -3708,10 +3708,10 @@ func (b *Bridge) cacheJoinedGroups(groups []*watypes.GroupInfo) {
 	b.mu.RLock()
 	gen := b.clientGeneration
 	b.mu.RUnlock()
-	b.cacheJoinedGroupsForGen(groups, gen)
+	b.cacheJoinedGroupsForGen(groups, gen, false)
 }
 
-func (b *Bridge) cacheJoinedGroupsForGen(groups []*watypes.GroupInfo, gen uint64) {
+func (b *Bridge) cacheJoinedGroupsForGen(groups []*watypes.GroupInfo, gen uint64, fullSync bool) {
 	normalized := make(map[string]*watypes.GroupInfo, len(groups))
 	for _, group := range groups {
 		if group == nil || group.JID.IsEmpty() {
@@ -3728,13 +3728,14 @@ func (b *Bridge) cacheJoinedGroupsForGen(groups []*watypes.GroupInfo, gen uint64
 	expiresAt := now.Add(groupEnrichCooldown)
 	b.groupEnrichMu.Lock()
 	defer b.groupEnrichMu.Unlock()
-	if b.joinedGroupsCache == nil || b.joinedGroupsCacheGen != gen {
+	if fullSync || b.joinedGroupsCache == nil || b.joinedGroupsCacheGen != gen {
 		b.joinedGroupsCache = make(map[string]joinedGroupCacheEntry, len(normalized))
 		b.joinedGroupsCacheGen = gen
-	}
-	for k, entry := range b.joinedGroupsCache {
-		if now.After(entry.expiresAt) {
-			delete(b.joinedGroupsCache, k)
+	} else {
+		for k, entry := range b.joinedGroupsCache {
+			if now.After(entry.expiresAt) {
+				delete(b.joinedGroupsCache, k)
+			}
 		}
 	}
 	for convID, group := range normalized {
@@ -3743,8 +3744,10 @@ func (b *Bridge) cacheJoinedGroupsForGen(groups []*watypes.GroupInfo, gen uint64
 			expiresAt: expiresAt,
 		}
 	}
-	b.lastJoinedGroupsSyncAt = now
-	b.lastJoinedGroupsSyncGen = gen
+	if fullSync {
+		b.lastJoinedGroupsSyncAt = now
+		b.lastJoinedGroupsSyncGen = gen
+	}
 }
 
 func (b *Bridge) reusableJoinedGroupsSnapshot(gen uint64) (map[string]*watypes.GroupInfo, bool) {
@@ -3787,12 +3790,30 @@ func (b *Bridge) cachedJoinedGroupForGen(conversationID string, gen uint64) *wat
 	return entry.info
 }
 
+type groupUpsertOptions struct {
+	hasSubject              bool
+	participants            []watypes.GroupParticipant
+	createIfMissing         bool
+	preserveExistingSubject bool
+}
+
 func (b *Bridge) upsertGroupConversation(chatJID watypes.JID, groupName string, participants []watypes.GroupParticipant) error {
-	_, err := b.upsertGroupConversationState(chatJID, groupName, false, participants, true)
+	_, err := b.upsertGroupConversationOptions(chatJID, groupName, groupUpsertOptions{
+		participants:    participants,
+		createIfMissing: true,
+	})
 	return err
 }
 
 func (b *Bridge) upsertGroupConversationState(chatJID watypes.JID, groupName string, hasSubject bool, participants []watypes.GroupParticipant, createIfMissing bool) (bool, error) {
+	return b.upsertGroupConversationOptions(chatJID, groupName, groupUpsertOptions{
+		hasSubject:      hasSubject,
+		participants:    participants,
+		createIfMissing: createIfMissing,
+	})
+}
+
+func (b *Bridge) upsertGroupConversationOptions(chatJID watypes.JID, groupName string, opts groupUpsertOptions) (bool, error) {
 	if chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
 		return false, nil
 	}
@@ -3812,7 +3833,7 @@ func (b *Bridge) upsertGroupConversationState(chatJID watypes.JID, groupName str
 	if errors.Is(err, sql.ErrNoRows) {
 		existing = nil
 	}
-	if existing == nil && !createIfMissing {
+	if existing == nil && !opts.createIfMissing {
 		return false, nil
 	}
 
@@ -3829,15 +3850,20 @@ func (b *Bridge) upsertGroupConversationState(chatJID watypes.JID, groupName str
 		convo.SourcePlatform = "whatsapp"
 	}
 	wasDerived := existing != nil && b.isDerivedGroupTitle(existing.Name, existing.Participants)
-	if len(participants) > 0 {
-		if serialized, err := b.groupParticipantsJSONWithExisting(participants, convo.Participants); err == nil && serialized != "" {
+	if len(opts.participants) > 0 {
+		if serialized, err := b.groupParticipantsJSONWithExisting(opts.participants, convo.Participants); err == nil && serialized != "" {
 			convo.Participants = serialized
 		}
 	}
 	subject := strings.TrimSpace(groupName)
-	if subject != "" && !isRawGroupJIDTitle(chatJID, subject) {
+	canPromoteSubject := !opts.preserveExistingSubject ||
+		existing == nil ||
+		isRawGroupJIDTitle(chatJID, existing.Name) ||
+		b.isDerivedGroupTitle(existing.Name, existing.Participants) ||
+		(looksLikeRawIdentifier(existing.Name) && !looksLikeRawIdentifier(subject))
+	if subject != "" && !isRawGroupJIDTitle(chatJID, subject) && canPromoteSubject {
 		convo.Name = subject
-	} else if hasSubject && subject == "" {
+	} else if opts.hasSubject && subject == "" {
 		if derived := b.deriveGroupNameFromParticipantsJSON(convo.Participants); derived != "" {
 			convo.Name = derived
 		} else {

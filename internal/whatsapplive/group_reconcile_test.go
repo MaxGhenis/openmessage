@@ -778,6 +778,12 @@ func TestUnpairClearsGroupCacheAndEnrichCooldownState(t *testing.T) {
 	if bridge.shouldSuppressLeftGroup(conversationID) {
 		t.Fatal("expected recentlyLeftGroups cleared on Unpair")
 	}
+	bridge.groupEnrichMu.Lock()
+	remainingCooldowns := len(bridge.groupEnrichCooldownUntil)
+	bridge.groupEnrichMu.Unlock()
+	if remainingCooldowns != 0 {
+		t.Fatalf("expected groupEnrichCooldownUntil cleared on Unpair, got %d entries", remainingCooldowns)
+	}
 }
 
 func TestHistorySyncWithMessagesCoalescesThroughGetJoinedGroupsAndFallsBackToDisplayName(t *testing.T) {
@@ -877,9 +883,25 @@ func TestHistorySyncWithMessagesCoalescesThroughGetJoinedGroupsAndFallsBackToDis
 	}
 }
 
+func waitUntilGroupEnrichInFlight(t *testing.T, bridge *Bridge, groupJID watypes.JID) {
+	t.Helper()
+	conversationID := waConversationID(groupJID)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		bridge.groupEnrichMu.Lock()
+		inFlight := bridge.groupEnrichInFlight[conversationID]
+		bridge.groupEnrichMu.Unlock()
+		if inFlight {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s to enter groupEnrichInFlight", conversationID)
+}
+
 func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testing.T) {
 	stubGroupTestSeams(t)
-	groupEnrichMinSpacing = 20 * time.Millisecond
+	groupEnrichMinSpacing = 150 * time.Millisecond
 	bridge, store := newGroupTestBridge(t, "12268088753")
 
 	// Case 1: Cache populated while waiting in spacing queue skips GetGroupInfo.
@@ -894,7 +916,7 @@ func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testi
 	}
 
 	bridge.groupEnrichMu.Lock()
-	bridge.groupEnrichNextAt = time.Now().Add(30 * time.Millisecond)
+	bridge.groupEnrichNextAt = time.Now().Add(150 * time.Millisecond)
 	bridge.groupEnrichMu.Unlock()
 
 	var wg sync.WaitGroup
@@ -903,8 +925,7 @@ func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testi
 		defer wg.Done()
 		bridge.enrichGroupConversation(cachedGroup)
 	}()
-	// Populate cache and mark leftGroup while goroutines are waiting or before next call.
-	time.Sleep(5 * time.Millisecond)
+	waitUntilGroupEnrichInFlight(t, bridge, cachedGroup)
 	bridge.cacheJoinedGroups([]*watypes.GroupInfo{{
 		JID:       cachedGroup,
 		GroupName: watypes.GroupName{Name: "Cached While Waiting"},
@@ -921,14 +942,14 @@ func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testi
 
 	// Case 2: Group marked left while waiting in spacing queue must not be resurrected.
 	bridge.groupEnrichMu.Lock()
-	bridge.groupEnrichNextAt = time.Now().Add(25 * time.Millisecond)
+	bridge.groupEnrichNextAt = time.Now().Add(150 * time.Millisecond)
 	bridge.groupEnrichMu.Unlock()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		bridge.enrichGroupConversation(leftGroup)
 	}()
-	time.Sleep(5 * time.Millisecond)
+	waitUntilGroupEnrichInFlight(t, bridge, leftGroup)
 	bridge.markLeftGroup(waConversationID(leftGroup))
 	_ = bridge.deleteConversationLocked(waConversationID(leftGroup))
 	wg.Wait()
@@ -942,14 +963,14 @@ func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testi
 
 	// Case 3: Client generation bump during wait aborts enrichment without touching new generation.
 	bridge.groupEnrichMu.Lock()
-	bridge.groupEnrichNextAt = time.Now().Add(40 * time.Millisecond)
+	bridge.groupEnrichNextAt = time.Now().Add(150 * time.Millisecond)
 	bridge.groupEnrichMu.Unlock()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		bridge.enrichGroupConversation(staleGenGroup)
 	}()
-	time.Sleep(5 * time.Millisecond)
+	waitUntilGroupEnrichInFlight(t, bridge, staleGenGroup)
 	bridge.mu.Lock()
 	bridge.clientGeneration++
 	bridge.mu.Unlock()
@@ -1115,5 +1136,98 @@ func TestCloseWaitsForInFlightGroupSync(t *testing.T) {
 	case <-cancelled:
 	default:
 		t.Fatal("expected Close() to cancel and wait for in-flight reconcileStoredGroupChats")
+	}
+}
+
+func TestJoinedGroupDoesNotBypassFullReconcileAndHistoryPreservesLiveSubject(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+
+	joinedJID := watypes.NewJID("120363400000000005", watypes.GroupServer)
+	existingJID := watypes.NewJID("120363400000000006", watypes.GroupServer)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: waConversationID(existingJID),
+		Name:           waConversationID(existingJID)[len("whatsapp:"):],
+		IsGroup:        true,
+		Participants:   "[]",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed existingJID: %v", err)
+	}
+
+	// Receiving a single JoinedGroup event must NOT satisfy joinedGroupsReconcileCooldown
+	// or cause reconcileStoredGroupChats to skip GetJoinedGroups and hit GetGroupInfo.
+	bridge.applyEvent(&waevents.JoinedGroup{
+		GroupInfo: watypes.GroupInfo{
+			JID:       joinedJID,
+			GroupName: watypes.GroupName{Name: "Single Join"},
+		},
+	})
+
+	var joinedCalls, infoCalls atomic.Int32
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		joinedCalls.Add(1)
+		return []*watypes.GroupInfo{
+			{
+				JID:       joinedJID,
+				GroupName: watypes.GroupName{Name: "Single Join"},
+			},
+			{
+				JID:       existingJID,
+				GroupName: watypes.GroupName{Name: "Live Subject"},
+				Participants: []watypes.GroupParticipant{
+					{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				},
+			},
+		}, nil
+	}
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
+		infoCalls.Add(1)
+		return &watypes.GroupInfo{}, nil
+	}
+
+	bridge.reconcileStoredGroupChats()
+	if got := joinedCalls.Load(); got != 1 {
+		t.Fatalf("getJoinedGroups calls = %d, want 1", got)
+	}
+	if got := infoCalls.Load(); got != 0 {
+		t.Fatalf("getGroupInfo calls = %d, want 0", got)
+	}
+
+	// Stale HistorySync name must not overwrite Live Subject.
+	if bridge.applyHistorySyncConversationMetadata(existingJID.String(), "Stale Subject", "", true) {
+		t.Fatal("expected HistorySync not to overwrite existing live subject")
+	}
+	got, _ := store.GetConversation(waConversationID(existingJID))
+	if got == nil || got.Name != "Live Subject" {
+		t.Fatalf("existingJID = %+v, want Live Subject", got)
+	}
+}
+
+func TestCancelledGroupInfoDoesNotStampCooldown(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+	groupJID := watypes.NewJID("120363400000000009", watypes.GroupServer)
+
+	var calls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		if calls.Add(1) == 1 {
+			return nil, context.Canceled
+		}
+		return &watypes.GroupInfo{
+			JID:       jid,
+			GroupName: watypes.GroupName{Name: "Recovered After Cancel"},
+		}, nil
+	}
+
+	bridge.enrichGroupConversation(groupJID)
+	bridge.enrichGroupConversation(groupJID)
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("getGroupInfo calls = %d, want 2 (context.Canceled must not stamp cooldown)", got)
+	}
+	convo, _ := store.GetConversation(waConversationID(groupJID))
+	if convo == nil || convo.Name != "Recovered After Cancel" {
+		t.Fatalf("convo = %+v, want Recovered After Cancel", convo)
 	}
 }
