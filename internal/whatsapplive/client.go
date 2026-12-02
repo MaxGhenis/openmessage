@@ -722,11 +722,13 @@ func (b *Bridge) resetClientLocked() error {
 		}
 		b.container = nil
 	}
-	if err := b.initClientLocked(); err != nil {
+	err := b.initClientLocked()
+	if err != nil {
 		b.clientGeneration++
-		return err
 	}
-	return nil
+	b.recentlyLeftGroups = make(map[string]time.Time)
+	b.resetGroupEnrichStateLocked(b.clientGeneration)
+	return err
 }
 
 func (b *Bridge) recoverPersistedSessionLocked() error {
@@ -1295,9 +1297,7 @@ func (b *Bridge) Unpair() error {
 	b.pairing = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
-	b.recentlyLeftGroups = make(map[string]time.Time)
 	err := b.resetClientLocked()
-	b.resetGroupEnrichStateLocked(b.clientGeneration)
 	pending := b.snapshotGroupSyncTasks()
 	b.mu.Unlock()
 	waitGroupSyncTasks(pending)
@@ -2979,7 +2979,7 @@ func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 }
 
 func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
-	if evt == nil || evt.JID.IsEmpty() {
+	if b == nil || evt == nil || evt.JID.IsEmpty() {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.JID)
@@ -3006,7 +3006,7 @@ func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
 }
 
 func (b *Bridge) handleGroupInfo(evt *waevents.GroupInfo) {
-	if evt == nil || evt.JID.IsEmpty() {
+	if b == nil || evt == nil || evt.JID.IsEmpty() {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.JID)
@@ -3362,12 +3362,18 @@ func (b *Bridge) spawnGroupEnrich(chatJID watypes.JID, createIfMissing, forceRef
 }
 
 func (b *Bridge) getConversationLocked(conversationID string) (*db.Conversation, error) {
+	if b == nil || b.store == nil {
+		return nil, sql.ErrNoRows
+	}
 	b.convWriteMu.Lock()
 	defer b.convWriteMu.Unlock()
 	return b.store.GetConversation(conversationID)
 }
 
 func (b *Bridge) deleteConversationLocked(conversationID string) error {
+	if b == nil || b.store == nil {
+		return nil
+	}
 	b.convWriteMu.Lock()
 	defer b.convWriteMu.Unlock()
 	return b.store.DeleteConversation(conversationID)
@@ -3433,6 +3439,8 @@ func (b *Bridge) reconcileStoredGroupChats() {
 		for _, g := range cachedMap {
 			groups = append(groups, g)
 		}
+	} else if b.isGroupEnrichGloballyBlocked() {
+		err = whatsmeow.ErrIQRateOverLimit
 	} else {
 		rpcCtx, cancel := context.WithTimeout(ctx, joinedGroupsSyncTimeout)
 		groups, err = getJoinedGroups(cli, rpcCtx)
@@ -3919,7 +3927,7 @@ func (b *Bridge) upsertGroupConversationState(chatJID watypes.JID, groupName str
 }
 
 func (b *Bridge) upsertGroupConversationOptions(chatJID watypes.JID, groupName string, opts groupUpsertOptions) (bool, error) {
-	if chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
+	if b == nil || b.store == nil || chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
 		return false, nil
 	}
 	conversationID := waConversationID(chatJID)
@@ -4705,7 +4713,7 @@ func (b *Bridge) resolveGroupParticipantName(participant watypes.GroupParticipan
 			}
 		}
 	}
-	return firstNonEmpty(displayName, contactRedacted, fallbackChatName(primaryJID))
+	return firstNonEmpty(displayName, contactRedacted, primaryAddr, fallbackChatName(primaryJID))
 }
 
 func (b *Bridge) groupParticipantContactName(participant watypes.GroupParticipant) (named string, redacted string) {

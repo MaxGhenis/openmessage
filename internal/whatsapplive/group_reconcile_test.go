@@ -1447,4 +1447,151 @@ func TestSpawnReconcileWithNilStoreDoesNotStickQueuedFlag(t *testing.T) {
 	if queued {
 		t.Fatal("expected groupReconcileQueued to remain false when store is nil")
 	}
+
+	// Nil store in live event handlers must also be safe without panicking.
+	group := &watypes.GroupInfo{
+		JID:       groupJID,
+		GroupName: watypes.GroupName{Name: "Nil Store Safe"},
+	}
+	bridge.handleJoinedGroup(&waevents.JoinedGroup{GroupInfo: *group})
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Name: &watypes.GroupName{Name: "Nil Store Safe"},
+	})
+}
+
+func TestRecoverDeletedSessionResetsGroupEnrichStateAndCooldowns(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge := newPairedBridgeForUnpairTest(t)
+	groupJID := watypes.NewJID("120363400000000070", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+
+	bridge.cacheJoinedGroups([]*watypes.GroupInfo{{
+		JID:       groupJID,
+		GroupName: watypes.GroupName{Name: "Old Account Group"},
+	}})
+	bridge.groupEnrichMu.Lock()
+	bridge.groupEnrichCooldownUntil[conversationID] = time.Now().Add(time.Hour)
+	bridge.groupEnrichBlockedUntil = time.Now().Add(time.Hour)
+	bridge.emptyParticipantsSynced[conversationID] = true
+	oldGen := bridge.clientGeneration
+	bridge.groupEnrichMu.Unlock()
+	bridge.markLeftGroup(conversationID)
+
+	bridge.mu.Lock()
+	bridge.client.Store.Deleted = true
+	err := bridge.recoverPersistedSessionLocked()
+	newGen := bridge.clientGeneration
+	leftCount := len(bridge.recentlyLeftGroups)
+	bridge.mu.Unlock()
+	if err != nil {
+		t.Fatalf("recoverPersistedSessionLocked(): %v", err)
+	}
+	if newGen <= oldGen {
+		t.Fatalf("clientGeneration did not advance: %d -> %d", oldGen, newGen)
+	}
+	if leftCount != 0 {
+		t.Fatalf("expected recentlyLeftGroups cleared, got %d", leftCount)
+	}
+
+	// Retired generation updates must not pollute the fresh generation.
+	bridge.recordGroupRateLimitBackoffForGen(oldGen)
+	bridge.finishGroupEnrich(conversationID, oldGen, true, whatsmeow.ErrIQRateOverLimit)
+
+	if bridge.isGroupEnrichGloballyBlocked() {
+		t.Fatal("expected groupEnrichBlockedUntil cleared and immune to stale generation")
+	}
+	if bridge.cachedJoinedGroup(conversationID) != nil {
+		t.Fatal("expected joinedGroupsCache cleared on deleted-session reset")
+	}
+	if bridge.hasEmptyParticipantsSynced(conversationID) {
+		t.Fatal("expected emptyParticipantsSynced cleared on deleted-session reset")
+	}
+	bridge.groupEnrichMu.Lock()
+	enrichGen := bridge.groupEnrichGen
+	cooldowns := len(bridge.groupEnrichCooldownUntil)
+	bridge.groupEnrichMu.Unlock()
+	if enrichGen != newGen || cooldowns != 0 {
+		t.Fatalf("enrichGen=%d (want %d), cooldowns=%d (want 0)", enrichGen, newGen, cooldowns)
+	}
+}
+
+func TestReconcileStoredGroupChatsRespectsGlobalRateLimitAndStillRepairsLocally(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+
+	repairableJID := watypes.NewJID("120363400000000071", watypes.GroupServer)
+	pendingJID := watypes.NewJID("120363400000000072", watypes.GroupServer)
+	for _, seed := range []struct {
+		jid          watypes.JID
+		participants string
+	}{
+		{repairableJID, `[{"name":"Alice","number":"+15550001111"}]`},
+		{pendingJID, `[]`},
+	} {
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: waConversationID(seed.jid),
+			Name:           seed.jid.String(),
+			IsGroup:        true,
+			Participants:   seed.participants,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("seed %s: %v", seed.jid, err)
+		}
+	}
+
+	var joinedCalls, infoCalls atomic.Int32
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		joinedCalls.Add(1)
+		return nil, whatsmeow.ErrIQRateOverLimit
+	}
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
+		infoCalls.Add(1)
+		return &watypes.GroupInfo{}, nil
+	}
+
+	// First reconcile hits 429 on GetJoinedGroups, arms global backoff, and still repairs local title.
+	bridge.reconcileStoredGroupChats()
+	// Second reconcile (e.g. from follow-up HistorySync chunk) must skip GetJoinedGroups while globally blocked.
+	bridge.reconcileStoredGroupChats()
+
+	if got := joinedCalls.Load(); got != 1 {
+		t.Fatalf("getJoinedGroups calls = %d, want 1 (2nd call must honor global 429 backoff)", got)
+	}
+	if got := infoCalls.Load(); got != 0 {
+		t.Fatalf("getGroupInfo calls = %d, want 0", got)
+	}
+	repaired, _ := store.GetConversation(waConversationID(repairableJID))
+	if repaired == nil || repaired.Name != "Alice" {
+		t.Fatalf("repairable group = %+v, want local repair to Alice", repaired)
+	}
+}
+
+func TestResolveGroupParticipantNameUsesMappedLIDPhoneFallback(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "12268088753")
+	mappedLID := watypes.NewJID("778899", watypes.HiddenUserServer)
+	unmappedLID := watypes.NewJID("991122", watypes.HiddenUserServer)
+	mappedPN := watypes.NewJID("15550004444", watypes.DefaultUserServer)
+	bridge.client.Store.LIDs = &groupTestLIDs{
+		lidToPN: map[string]watypes.JID{
+			mappedLID.String(): mappedPN,
+		},
+	}
+
+	groupJID := watypes.NewJID("120363400000000073", watypes.GroupServer)
+	changed, err := bridge.upsertGroupConversationState(groupJID, "", true, []watypes.GroupParticipant{
+		{JID: mappedLID},
+		{JID: unmappedLID},
+	}, true)
+	if err != nil || !changed {
+		t.Fatalf("upsertGroupConversationState = (%v, %v), want (true, nil)", changed, err)
+	}
+	convo, _ := store.GetConversation(waConversationID(groupJID))
+	if convo == nil {
+		t.Fatal("expected group conversation created")
+	}
+	if convo.Name != "+15550004444 & 991122@lid" {
+		t.Fatalf("derived Name = %q, want %q", convo.Name, "+15550004444 & 991122@lid")
+	}
 }
