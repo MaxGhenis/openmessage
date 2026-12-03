@@ -322,7 +322,7 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
-Two more cutover artifacts worth knowing:
+Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
   WhatsApp conversations are minted from message frames, which carry no kind and
@@ -345,6 +345,28 @@ Two more cutover artifacts worth knowing:
 
 ```bash
 curl -s http://127.0.0.1:7007/api/status | jq '.freshness'
+```
+
+- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+  daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
+  v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
+  into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
+  reuses the account's migrated local device, whose id is a derived hash
+  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
+  account row alone. A thread the migration already keyed by hash fails with
+  `natural key belongs to v2 conversation <id>`, and the migrated row is left
+  unchanged. Before
+  2026-10-09 every mirror call on a migrated store failed with
+  `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
+  account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a
+  thread's platform from that key, so Google threads would then read as
+  `google` instead of `sms`. A v2-primary daemon no longer runs the mirror on
+  `/api/mark-read`. The keys should read `google_messages`, `whatsmeow` and
+  `signal_cli` (the live store was clean on 2026-10-09):
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite3" \
+  "SELECT account_id, bridge_key, display_name FROM accounts"
 ```
 
 ### The legacy store keeps taking writes on v2-primary
@@ -408,13 +430,11 @@ up there. On a v2-primary daemon:
   matches a v2 one, so favorite answers 404, notification mode and tab answer
   500, and move and mark-read answer 200 and change nothing. The UI never
   posts mark-read there anyway, since v2 reads always report an unread count
-  of 0. Don't post mark-read with a legacy ID there either. Its copy into v2
-  (`v2wire.MirrorReadCursor`) rewrites the v2 account's bridge key and
-  display name before it fails. Google's `google_messages` becomes `google`,
-  so v2 reads then report `google` instead of `sms` as each Google thread's
-  platform, and the Google echo-duplicate repair
-  (`RepairUncorrelatedEchoDuplicates`) skips the account. PR #217 proposes
-  the fix.
+  of 0. On v2-primary, `/api/mark-read` writes only to the legacy store.
+  Before PR #217, the v2 mirror rewrote the account's bridge key and display
+  name before failing. That made Google threads read as `google` instead of
+  `sms` and caused the Google echo-duplicate repair
+  (`RepairUncorrelatedEchoDuplicates`) to skip the account.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo
