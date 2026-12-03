@@ -3584,3 +3584,332 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+test('promotes tmp_ send to real ID and patches status/reactions in place without metric shift', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const outbound = `In-place promo ${Date.now()}`;
+  const realID = `srv-promo-${Date.now()}`;
+  let capturedKey = '';
+  let phase = 'tmp';
+
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    capturedKey = body.idempotency_key;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-promo', local_message_id: capturedKey, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async (route) => {
+    const rows = seeded.slice();
+    if (capturedKey) {
+      if (phase === 'tmp') {
+        rows.unshift({
+          MessageID: capturedKey,
+          ConversationID: conversationID,
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: 'OUTGOING_SENDING',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        });
+      } else {
+        rows.unshift({
+          MessageID: realID,
+          ConversationID: conversationID,
+          SenderName: 'Jonathan Backer',
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: phase,
+          Reactions: phase === 'OUTGOING_READ' ? JSON.stringify([{ emoji: '🔥', count: 2 }]) : '',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        });
+      }
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  await page.evaluate(() => {
+    window.__promoRemovals = 0;
+    const area = document.getElementById('messages-area');
+    const obs = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.removedNodes) {
+          if (n === window.__promoNode) window.__promoRemovals += 1;
+        }
+      }
+    });
+    obs.observe(area, { childList: true });
+    window.__promoObs = obs;
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(msg).toHaveCount(1);
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
+
+  const tmpMetrics = await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__promoNode = node;
+    return {
+      timeHeight: node.querySelector('.msg-time').getBoundingClientRect().height,
+    };
+  }, outbound);
+
+  for (const nextPhase of ['OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_READ']) {
+    phase = nextPhase;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    if (nextPhase === 'OUTGOING_COMPLETE') {
+      await expect(msg).toHaveAttribute('data-msg-id', realID);
+      await expect(msg.locator('.msg-status')).toHaveText('✓');
+    } else if (nextPhase === 'OUTGOING_DELIVERED') {
+      await expect(msg.locator('.msg-status')).toHaveClass(/status-delivered/);
+    } else {
+      await expect(msg.locator('.msg-status')).toHaveClass(/status-read/);
+      await expect(msg.locator('.msg-reactions')).toContainText('🔥2');
+    }
+  }
+
+  // Clear reactions in place
+  phase = 'OUTGOING_COMPLETE';
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(msg.locator('.msg-reactions')).toHaveCount(0);
+
+  const finalCheck = await page.evaluate((id) => {
+    window.__promoObs.disconnect();
+    const current = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return {
+      sameNode: current === window.__promoNode && !!current?.isConnected,
+      removals: window.__promoRemovals,
+      realTimeHeight: current?.querySelector('.msg-time')?.getBoundingClientRect().height || -1,
+      hasEmojiPicker: !!document.getElementById(`emoji-${id}`),
+      hasFullEmojiPanel: !!document.getElementById(`emoji-full-${id}`),
+    };
+  }, realID);
+
+  expect(finalCheck.sameNode).toBe(true);
+  expect(finalCheck.removals).toBe(0);
+  expect(Math.abs(finalCheck.realTimeHeight - tmpMetrics.timeHeight)).toBeLessThanOrEqual(0.5);
+  expect(finalCheck.hasEmojiPicker).toBe(true);
+  expect(finalCheck.hasFullEmojiPanel).toBe(true);
+});
+
+test('keeps failed queued send mounted across retry and ignores stale pre-send fetch', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const outbound = `Retry stale fetch ${Date.now()}`;
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  let sendAttempts = 0;
+  let releaseStaleFetch;
+  const staleFetchGate = new Promise(resolve => { releaseStaleFetch = resolve; });
+  let firstMessagesGet = true;
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    sendAttempts += 1;
+    if (sendAttempts === 1) {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'local persistence failed' }),
+      });
+      return;
+    }
+    const body = JSON.parse(route.request().postData() || '{}');
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-retry', local_message_id: body.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async (route) => {
+    if (firstMessagesGet) {
+      firstMessagesGet = false;
+      await staleFetchGate;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(seeded) });
+      return;
+    }
+    const rows = [{
+      MessageID: `srv-retry-${Date.now()}`,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: outbound,
+      TimestampMS: Date.now(),
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    }, ...seeded];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(msg.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(msg.locator('.msg-retry-send')).toBeVisible();
+
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__retryNode = node;
+  }, outbound);
+
+  // Trigger an older fetch before retrying, then release it after retry completes
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await msg.locator('.msg-retry-send').click();
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(msg.locator('.action-react')).toBeEnabled();
+
+  releaseStaleFetch();
+  await page.waitForTimeout(100);
+  await expect(msg).toHaveCount(1);
+  await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
+  const sameNode = await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    return node === window.__retryNode && !!node?.isConnected;
+  }, outbound);
+  expect(sameNode).toBe(true);
+});
+
+test('keeps sidebar rows, avatars, favorites rail, tabs, and header chrome mounted across refreshes', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seededConvos = await page.evaluate(async () => {
+    const resp = await fetch('/api/conversations?limit=200');
+    return resp.json();
+  });
+
+  let favorited = false;
+  let previewOverride = '';
+  let tsOverride = 0;
+
+  await page.route('**/api/conversations/*/favorite', async (route) => {
+    favorited = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ IsFavorite: true, is_favorite: true }),
+    });
+  });
+
+  await page.route('**/api/conversations?*', async (route) => {
+    const updated = seededConvos.map(c => c.ConversationID === conversationID
+      ? {
+          ...c,
+          ...(favorited ? { IsFavorite: true, is_favorite: true } : {}),
+          ...(previewOverride ? { LastMessagePreview: previewOverride, LastMessageTS: tsOverride } : {}),
+        }
+      : c);
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(updated) });
+  });
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-chrome', local_message_id: body.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.evaluate(() => {
+    const svg = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="#4a9"/></svg>');
+    window.__openMessageTestHooks.installAvatarFetchOverride(async () => svg);
+  });
+
+  const favBtn = page.locator('#chat-header-favorite-btn');
+  if ((await favBtn.getAttribute('aria-pressed')) !== 'true') {
+    await favBtn.click();
+  }
+  const sarahChip = page.locator(`#favorites-rail .favorite-chip[data-conversation-id="${conversationID}"]`);
+  await expect(sarahChip).toBeVisible();
+
+  await page.evaluate(() => {
+    document.querySelectorAll('#conversation-list .convo-avatar, #favorites-rail .favorite-avatar').forEach(el => {
+      delete el.dataset.avatarHydrated;
+    });
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect(sarahChip.locator('.favorite-avatar.has-photo img')).toBeVisible();
+  const sarahRow = page.locator(`#conversation-list .convo-item[data-id="${conversationID}"]`);
+  await expect(sarahRow.locator('.convo-avatar.has-photo img')).toBeVisible();
+
+  await page.evaluate((id) => {
+    window.__chromeRefs = {
+      row: document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`),
+      chip: document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`),
+      tabBtn: document.querySelector('#sidebar-tabs .sidebar-tab'),
+      notifBtn: document.getElementById('chat-header-notification-btn'),
+    };
+    const targets = [
+      ['convoList', document.getElementById('conversation-list')],
+      ['favoritesRail', document.getElementById('favorites-rail')],
+      ['sidebarTabs', document.getElementById('sidebar-tabs')],
+      ['sourceFilters', document.getElementById('source-filters')],
+      ['chatHeaderActions', document.getElementById('chat-header-actions')],
+      ['chatHeaderSource', document.getElementById('chat-header-source')],
+    ];
+    window.__chromeRemovals = Object.fromEntries(targets.map(([k]) => [k, 0]));
+    window.__chromeObs = targets.map(([k, el]) => {
+      const obs = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const n of r.removedNodes) {
+            if (n.nodeType === 1) window.__chromeRemovals[k] += 1;
+          }
+        }
+      });
+      if (el) obs.observe(el, { childList: true, subtree: true });
+      return obs;
+    });
+  }, conversationID);
+
+  previewOverride = `Sidebar stable ${Date.now()}`;
+  tsOverride = Date.now() + 1000;
+  await page.locator('#compose-input').fill(previewOverride);
+  await page.locator('#send-btn').click();
+  await expect(sarahRow.locator('.convo-preview')).toContainText(previewOverride);
+
+  const stability = await page.evaluate((id) => {
+    window.__chromeObs.forEach(o => o.disconnect());
+    const row = document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`);
+    const chip = document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`);
+    return {
+      removals: window.__chromeRemovals,
+      sameRow: row === window.__chromeRefs.row,
+      sameChip: chip === window.__chromeRefs.chip,
+      sameTabBtn: document.querySelector('#sidebar-tabs .sidebar-tab') === window.__chromeRefs.tabBtn,
+      sameNotifBtn: document.getElementById('chat-header-notification-btn') === window.__chromeRefs.notifBtn,
+      rowHasPhoto: !!row?.querySelector('.convo-avatar.has-photo img'),
+      chipHasPhoto: !!chip?.querySelector('.favorite-avatar.has-photo img'),
+    };
+  }, conversationID);
+
+  expect(Object.values(stability.removals).every(v => v === 0)).toBe(true);
+  expect(stability.sameRow).toBe(true);
+  expect(stability.sameChip).toBe(true);
+  expect(stability.sameTabBtn).toBe(true);
+  expect(stability.sameNotifBtn).toBe(true);
+  expect(stability.rowHasPhoto).toBe(true);
+  expect(stability.chipHasPhoto).toBe(true);
+});
