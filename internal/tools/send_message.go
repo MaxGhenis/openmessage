@@ -13,6 +13,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 var (
@@ -86,10 +87,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				return errorResult(err.Error()), nil
 			}
 			if v2 != nil {
-				if err := ensureDirectConversationExists(a, conversationID, "whatsapp", name, number, isGroup, time.Now().UnixMilli()); err != nil {
+				targetID := conversationID
+				if v2.V2Primary {
+					var participants []v2wire.ParticipantSeed
+					if !isGroup {
+						peerRaw := strings.TrimPrefix(conversationID, "whatsapp:")
+						if peerRaw != "" {
+							participants = append(participants, v2wire.ParticipantSeed{Raw: peerRaw, Name: name})
+						}
+					}
+					ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+						Platform:             "whatsapp",
+						RemoteConversationID: conversationID,
+						Title:                name,
+						IsGroup:              isGroup,
+						Participants:         participants,
+					})
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured.ConversationID
+				} else if err := ensureDirectConversationExists(a, conversationID, "whatsapp", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, conversationID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			msg, err := sendWhatsAppText(a, conversationID, message, "")
 			if err != nil {
@@ -117,10 +138,27 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				return errorResult(err.Error()), nil
 			}
 			if v2 != nil {
-				if err := ensureDirectConversationExists(a, conversationID, "signal", name, number, isGroup, time.Now().UnixMilli()); err != nil {
+				targetID := conversationID
+				if v2.V2Primary {
+					var participants []v2wire.ParticipantSeed
+					if !isGroup && number != "" {
+						participants = append(participants, v2wire.ParticipantSeed{Raw: number, Name: name})
+					}
+					ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+						Platform:             "signal",
+						RemoteConversationID: conversationID,
+						Title:                name,
+						IsGroup:              isGroup,
+						Participants:         participants,
+					})
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured.ConversationID
+				} else if err := ensureDirectConversationExists(a, conversationID, "signal", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, conversationID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			msg, err := sendSignalText(a, conversationID, message, "")
 			if err != nil {
@@ -157,14 +195,24 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				}
 				return errorResult(fmt.Sprintf("failed to get/create conversation: %v", err)), nil
 			}
-			if conv == nil {
-				return errorResult("no conversation returned"), nil
+			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+				return errorResult("no conversation ID returned by Google Messages"), nil
+			}
+			if v2 != nil {
+				targetID := conv.GetConversationID()
+				if v2.V2Primary {
+					ensured, err := ensureV2GoogleConversation(v2, conv, recipient)
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured
+				} else if err := upsertGoogleConversation(a, conv); err != nil {
+					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				}
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			if err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
-			}
-			if v2 != nil {
-				return submitV2Text(ctx, a, v2, args, conv.GetConversationID(), message), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 			payload := app.BuildSendPayload(conv.GetConversationID(), message, "", myParticipantID, simPayload)
@@ -338,6 +386,66 @@ func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
 		LastMessageTS:  lastTS,
 		SourcePlatform: "sms",
 	})
+}
+
+func ensureV2GoogleConversation(v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
+	if v2 == nil || v2.V2Store == nil {
+		return "", fmt.Errorf("v2 store is unavailable")
+	}
+	title := strings.TrimSpace(conv.GetName())
+	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
+	hasPeer := false
+	for _, p := range conv.GetParticipants() {
+		if p == nil {
+			continue
+		}
+		number := ""
+		if id := p.GetID(); id != nil {
+			number = id.GetNumber()
+		}
+		if number == "" {
+			number = p.GetFormattedNumber()
+		}
+		if !p.GetIsMe() {
+			if title == "" {
+				title = firstNonEmpty(p.GetFullName(), p.GetFormattedNumber(), number)
+			}
+			if number != "" {
+				hasPeer = true
+			}
+		}
+		if number != "" {
+			participants = append(participants, v2wire.ParticipantSeed{
+				Raw:    number,
+				Name:   p.GetFullName(),
+				IsSelf: p.GetIsMe(),
+			})
+		}
+	}
+	if !hasPeer {
+		for _, phone := range fallbackPhones {
+			if trimmed := strings.TrimSpace(phone); trimmed != "" {
+				if title == "" {
+					title = trimmed
+				}
+				participants = append(participants, v2wire.ParticipantSeed{
+					Raw:  trimmed,
+					Name: title,
+				})
+			}
+		}
+	}
+	ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: conv.GetConversationID(),
+		Title:                title,
+		IsGroup:              conv.GetIsGroupChat() || len(fallbackPhones) > 1,
+		Participants:         participants,
+	})
+	if err != nil {
+		return "", err
+	}
+	return ensured.ConversationID, nil
 }
 
 func firstNonEmpty(values ...string) string {

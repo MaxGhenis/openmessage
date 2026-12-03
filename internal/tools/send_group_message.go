@@ -76,13 +76,20 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 				}
 				return errorResult(fmt.Sprintf("failed to get/create group conversation: %v", err)), nil
 			}
-			if conv == nil {
-				return errorResult("no conversation returned"), nil
+			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
-			if err := upsertGoogleConversation(a, conv); err != nil {
+			targetID := conv.GetConversationID()
+			if v2.V2Primary {
+				ensured, err := ensureV2GoogleConversation(v2, conv, phones...)
+				if err != nil {
+					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				}
+				targetID = ensured
+			} else if err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 			}
-			return submitV2Text(ctx, a, v2, args, conv.GetConversationID(), message), nil
+			return submitV2Text(ctx, a, v2, args, targetID, message), nil
 		}
 
 		cli := a.GetClient()
@@ -101,8 +108,8 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		}
 
 		conv := convResp.GetConversation()
-		if conv == nil {
-			return errorResult("no conversation returned"), nil
+		if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+			return errorResult("no conversation ID returned by Google Messages"), nil
 		}
 
 		payload := app.BuildSendPayload(conv.GetConversationID(), message, "", "", nil)

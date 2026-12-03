@@ -31,6 +31,20 @@ func v2DaemonHandler(t *testing.T, deliveryState string) http.Handler {
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
 	})
+	mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode new-conversation: %v", err)
+		}
+		if request["phone_number"] == "" {
+			http.Error(w, `{"error":"phone_number is required"}`, http.StatusBadRequest)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"conversation_id": "v2-" + request["platform"] + "-" + request["phone_number"],
+			"name":            request["phone_number"],
+		})
+	})
 	mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -224,15 +238,42 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 		}
 	})
 
-	t.Run("sms without existing conversation", func(t *testing.T) {
+	t.Run("sms without existing conversation creates via daemon", func(t *testing.T) {
 		store, err := db.New(":memory:")
 		if err != nil {
 			t.Fatalf("create db: %v", err)
 		}
 		t.Cleanup(func() { store.Close() })
-		withReads := options
-		withReads.Reads = store
-		handler := daemonSendMessageHandler(withReads)
+		var submittedConvID string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode new-conversation: %v", err)
+			}
+			if req["phone_number"] != "+16505550100" || req["platform"] != "sms" {
+				t.Errorf("new-conversation payload = %v", req)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": "v2-new-sms-conv", "name": "New Contact"})
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode submission: %v", err)
+			}
+			submittedConvID, _ = req["conversation_id"].(string)
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+		})
+		mux.HandleFunc("/api/v1/outbox/out-1", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "confirmed"})
+		})
+		handler := daemonSendMessageHandler(Options{
+			Daemon: daemonClientFor(t, mux),
+			Reads:  store,
+		})
 
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{
@@ -243,13 +284,11 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handler: %v", err)
 		}
-		if !result.IsError {
-			t.Fatal("expected error result for a brand-new SMS thread in client mode")
+		if result.IsError {
+			t.Fatalf("expected brand-new SMS send to succeed via daemon /api/new-conversation, got %+v", result)
 		}
-		payload := structuredMap(t, result)
-		message, _ := payload["error"].(string)
-		if !strings.Contains(message, "no existing SMS conversation") {
-			t.Fatalf("sms error = %q", message)
+		if submittedConvID != "v2-new-sms-conv" {
+			t.Fatalf("submitted conversation_id = %q, want v2-new-sms-conv", submittedConvID)
 		}
 	})
 
@@ -271,9 +310,21 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seed conversation: %v", err)
 		}
-		withReads := options
-		withReads.Reads = store
-		handler := daemonSendMessageHandler(withReads)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"error":"not connected"}`, http.StatusServiceUnavailable)
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("must not send to straddling conversation")
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		})
+		handler := daemonSendMessageHandler(Options{
+			Daemon: daemonClientFor(t, mux),
+			Reads:  store,
+		})
 
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{

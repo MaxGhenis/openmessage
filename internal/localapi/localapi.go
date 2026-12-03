@@ -363,6 +363,34 @@ func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeou
 	}
 }
 
+// ConversationTarget mirrors the daemon's /api/new-conversation response.
+type ConversationTarget struct {
+	ConversationID string `json:"conversation_id"`
+	Name           string `json:"name"`
+}
+
+// EnsureConversation resolves or creates a direct conversation on the running
+// daemon via POST /api/new-conversation.
+func (c *Client) EnsureConversation(
+	ctx context.Context,
+	phoneNumber string,
+	platform string,
+) (ConversationTarget, error) {
+	payload := map[string]string{
+		"phone_number": phoneNumber,
+		"platform":     platform,
+	}
+	var result ConversationTarget
+	if err := c.postJSON(ctx, "/api/new-conversation", payload, &result); err != nil {
+		return ConversationTarget{}, err
+	}
+	result.ConversationID = strings.TrimSpace(result.ConversationID)
+	if result.ConversationID == "" {
+		return ConversationTarget{}, fmt.Errorf("new conversation response omitted conversation_id")
+	}
+	return result, nil
+}
+
 // LegacySendResult is the daemon's legacy /api/send response.
 type LegacySendResult struct {
 	MessageID string `json:"message_id"`

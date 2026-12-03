@@ -35,8 +35,15 @@ import (
 	"github.com/maxghenis/openmessage/internal/readsource"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
+
+var getOrCreateGoogleConversationWeb = func(cli *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
+	return cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+		Numbers: app.NewContactNumbers([]string{phone}),
+	})
+}
 
 //go:embed static/*
 var staticFS embed.FS
@@ -2291,8 +2298,44 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 			convoID := "signal:" + number
+			peerRaw := number
 			if platform == "whatsapp" {
-				convoID = "whatsapp:" + strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+				jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+				convoID = "whatsapp:" + jid
+				peerRaw = jid
+			}
+			if opts.V2Primary {
+				if opts.V2 == nil || opts.V2.V2Store == nil {
+					httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				name := contactNameForNumber(store, number)
+				if name == "" {
+					name = number
+				}
+				ensured, err := v2wire.EnsureConversation(opts.V2.V2Store, v2wire.ConversationSeed{
+					Platform:             platform,
+					RemoteConversationID: convoID,
+					Title:                name,
+					Participants: []v2wire.ParticipantSeed{{
+						Raw:  peerRaw,
+						Name: name,
+					}},
+				})
+				if err != nil {
+					httpError(w, "create conversation: "+err.Error(), 500)
+					return
+				}
+				publishConversations()
+				displayName := ensured.Title
+				if displayName == "" {
+					displayName = name
+				}
+				writeJSON(w, map[string]any{
+					"conversation_id": ensured.ConversationID,
+					"name":            displayName,
+				})
+				return
 			}
 			if existing, err := store.GetConversation(convoID); err == nil && existing != nil {
 				writeJSON(w, map[string]any{
@@ -2338,9 +2381,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convResp, err := cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
-			Numbers: app.NewContactNumbers([]string{req.PhoneNumber}),
-		})
+		convResp, err := getOrCreateGoogleConversationWeb(cli, req.PhoneNumber)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2354,10 +2395,26 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convoID := conv.GetConversationID()
+		convoID := strings.TrimSpace(conv.GetConversationID())
+		if convoID == "" {
+			httpError(w, fmt.Sprintf("Google Messages returned no conversation ID (status: %s)", convResp.GetStatus().String()), 502)
+			return
+		}
 		name := req.PhoneNumber
-		// Try to get a name from participants
+		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
+		hasPeerParticipant := false
+		// Try to get a name and participant roster from Google's response
 		for _, p := range conv.GetParticipants() {
+			if p == nil {
+				continue
+			}
+			number := ""
+			if id := p.GetID(); id != nil {
+				number = id.GetNumber()
+			}
+			if number == "" {
+				number = p.GetFormattedNumber()
+			}
 			if !p.GetIsMe() {
 				if fn := p.GetFormattedNumber(); fn != "" {
 					name = fn
@@ -2365,7 +2422,51 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if cn := p.GetFullName(); cn != "" {
 					name = cn
 				}
+				if number != "" {
+					hasPeerParticipant = true
+				}
 			}
+			if number != "" {
+				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+					Raw:    number,
+					Name:   p.GetFullName(),
+					IsSelf: p.GetIsMe(),
+				})
+			}
+		}
+		if !hasPeerParticipant {
+			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+				Raw:  req.PhoneNumber,
+				Name: name,
+			})
+		}
+
+		if opts.V2Primary {
+			if opts.V2 == nil || opts.V2.V2Store == nil {
+				httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			ensured, err := v2wire.EnsureConversation(opts.V2.V2Store, v2wire.ConversationSeed{
+				Platform:             "sms",
+				RemoteConversationID: convoID,
+				Title:                name,
+				IsGroup:              conv.GetIsGroupChat(),
+				Participants:         seedParticipants,
+			})
+			if err != nil {
+				httpError(w, "create conversation: "+err.Error(), 500)
+				return
+			}
+			publishConversations()
+			displayName := ensured.Title
+			if displayName == "" {
+				displayName = name
+			}
+			writeJSON(w, map[string]any{
+				"conversation_id": ensured.ConversationID,
+				"name":            displayName,
+			})
+			return
 		}
 
 		// Upsert into local DB so it shows in the sidebar

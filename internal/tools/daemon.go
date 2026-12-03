@@ -253,20 +253,29 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			return errorResult("message is required"), nil
 		}
 
-		var conversationID string
+		var (
+			conversationID string
+			ensurePhone    string
+		)
 		switch platform {
 		case "whatsapp":
-			id, _, _, _, err := canonicalWhatsAppDirectConversation(recipient)
+			id, _, number, isGroup, err := canonicalWhatsAppDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			if !isGroup {
+				ensurePhone = number
+			}
 		case "signal":
-			id, _, _, _, err := canonicalSignalDirectConversation(recipient)
+			id, _, number, isGroup, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			if !isGroup {
+				ensurePhone = number
+			}
 		case "sms":
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
@@ -275,12 +284,11 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			if err != nil {
 				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
 			}
-			if conversation == nil {
-				return errorResult(fmt.Sprintf(
-					"no existing SMS conversation with %s. In transportless client mode, starting a brand-new SMS thread requires the OpenMessage app (send the first message there); replies to existing threads work here — use resolve_contact_routes to find the conversation, then send_to_conversation.", recipient,
-				)), nil
+			if conversation != nil {
+				conversationID = conversation.ConversationID
+			} else {
+				ensurePhone = recipient
 			}
-			conversationID = conversation.ConversationID
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
@@ -288,6 +296,13 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
+		}
+		if ensurePhone != "" && (conversationID == "" || status.V2Primary) {
+			target, err := daemon.EnsureConversation(ctx, ensurePhone, platform)
+			if err != nil {
+				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
+			}
+			conversationID = target.ConversationID
 		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
