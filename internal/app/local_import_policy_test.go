@@ -1,6 +1,13 @@
 package app
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/rs/zerolog"
+
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/importer"
+)
 
 func TestParseLocalImportPolicy(t *testing.T) {
 	tests := []struct {
@@ -98,5 +105,43 @@ func TestLocalImportEnabledReadsEnv(t *testing.T) {
 	}
 	if !LocalImportEnabled("imessage") {
 		t.Fatal("imessage should remain enabled")
+	}
+}
+
+func TestStartupWhatsAppMediaRepairRespectsDisableLocalImport(t *testing.T) {
+	orig := repairLegacyWhatsAppMedia
+	t.Cleanup(func() { repairLegacyWhatsAppMedia = orig })
+
+	tests := []struct {
+		name      string
+		envValue  string
+		wantCalls int
+	}{
+		{name: "unset runs repair", envValue: "", wantCalls: 1},
+		{name: "signal leaves whatsapp repair enabled", envValue: "signal", wantCalls: 1},
+		{name: "whatsapp skips repair", envValue: "whatsapp", wantCalls: 0},
+		{name: "all skips repair", envValue: "all", wantCalls: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OPENMESSAGES_APP_SANDBOX", "")
+			t.Setenv(DisableLocalImportEnv, tt.envValue)
+			calls := 0
+			repairLegacyWhatsAppMedia = func(*db.Store) (*importer.MediaRepairResult, error) {
+				calls++
+				return &importer.MediaRepairResult{}, nil
+			}
+			store, err := db.New(":memory:")
+			if err != nil {
+				t.Fatalf("db.New: %v", err)
+			}
+			t.Cleanup(func() { store.Close() })
+
+			repairStartupArtifacts(zerolog.Nop(), store)
+			if calls != tt.wantCalls {
+				t.Fatalf("repairLegacyWhatsAppMedia calls = %d, want %d", calls, tt.wantCalls)
+			}
+		})
 	}
 }

@@ -30,7 +30,7 @@ func (r *localImportRunner) shouldStartIncremental() bool {
 }
 
 func (r *localImportRunner) shouldStartSignalFull() bool {
-	return !r.sandboxed && !r.isDemo && r.policy.Enabled("signal")
+	return !r.isDemo && r.policy.Enabled("signal")
 }
 
 func (r *localImportRunner) syncIncremental() {
@@ -96,7 +96,7 @@ func (r *localImportRunner) safeSyncIncremental() {
 }
 
 func (r *localImportRunner) syncSignalFull() {
-	if r.sandboxed || r.isDemo || !r.policy.Enabled("signal") {
+	if r.isDemo || !r.policy.Enabled("signal") {
 		return
 	}
 	if r.signalAccount == nil || r.importSignalFull == nil {

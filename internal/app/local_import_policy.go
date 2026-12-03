@@ -3,7 +3,17 @@ package app
 import (
 	"os"
 	"strings"
+
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/importer"
 )
+
+// repairLegacyWhatsAppMedia runs startup legacy WhatsApp media placeholder
+// repair from the local desktop store. Overridden in unit tests so startup
+// gating can be verified without touching a real desktop database.
+var repairLegacyWhatsAppMedia = func(store *db.Store) (*importer.MediaRepairResult, error) {
+	return (&importer.WhatsAppNative{}).RepairLegacyMediaPlaceholders(store)
+}
 
 // DisableLocalImportEnv disables periodic imports from local desktop app
 // databases. It accepts a comma-separated list of platforms ("whatsapp",
