@@ -17,11 +17,12 @@ func (l *terminalProbeLifecycle) Start(context.Context, StartRequest, Connection
 }
 
 type terminalProbeRun struct {
-	ready     chan struct{}
-	done      chan error
-	probeErr  error
-	probeHit  chan struct{}
-	releaseCh chan struct{}
+	ready       chan struct{}
+	done        chan error
+	probeErr    error
+	probeHit    chan struct{}
+	probeCancel chan struct{}
+	releaseCh   chan struct{}
 }
 
 func (r *terminalProbeRun) Ready() <-chan struct{} { return r.ready }
@@ -33,9 +34,15 @@ func (r *terminalProbeRun) Stop(context.Context) error {
 	}
 	return nil
 }
-func (r *terminalProbeRun) Probe(context.Context) (Liveness, error) {
+func (r *terminalProbeRun) Probe(ctx context.Context) (Liveness, error) {
 	select {
 	case r.probeHit <- struct{}{}:
+	default:
+	}
+	// Wait until the supervisor actually fires ProbeTimeout and cancels ctx.
+	<-ctx.Done()
+	select {
+	case r.probeCancel <- struct{}{}:
 	default:
 	}
 	<-r.releaseCh
@@ -50,10 +57,11 @@ func (r *terminalProbeRun) Probe(context.Context) (Liveness, error) {
 func TestSupervisorPreservesDeliveredCredentialFailureAtProbeDeadline(t *testing.T) {
 	clock := newSupervisorManualClock(supervisorTestEpoch)
 	run := &terminalProbeRun{
-		ready:     make(chan struct{}),
-		done:      make(chan error, 1),
-		probeHit:  make(chan struct{}, 1),
-		releaseCh: make(chan struct{}),
+		ready:       make(chan struct{}),
+		done:        make(chan error, 1),
+		probeHit:    make(chan struct{}, 1),
+		probeCancel: make(chan struct{}, 1),
+		releaseCh:   make(chan struct{}),
 		probeErr: OpError{
 			Class:       FailureCredentialsExpired,
 			Operation:   "probe",
@@ -97,12 +105,14 @@ func TestSupervisorPreservesDeliveredCredentialFailureAtProbeDeadline(t *testing
 		t.Fatal("supervisor never started liveness probe")
 	}
 
-	// Advance past ProbeTimeout so l.probeTimedOut becomes true BEFORE the
-	// probe goroutine delivers its already-completed 401 failure.
+	// Advance past ProbeTimeout and wait until the supervisor cancels the
+	// probe's context (which happens only after l.probeTimedOut = true).
 	clock.Advance(policy.ProbeTimeout)
-	awaitSupervisorSnapshot(t, sup, "probe timed out waiting for result", func(s Snapshot) bool {
-		return s.State == StateDegraded
-	})
+	select {
+	case <-run.probeCancel:
+	case <-time.After(supervisorTestTimeout):
+		t.Fatal("supervisor never canceled probe context at ProbeTimeout")
+	}
 	close(run.releaseCh)
 
 	select {

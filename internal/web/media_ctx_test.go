@@ -259,3 +259,249 @@ func TestAPIDraftSendCompletesAndDeletesDraftAfterClientDisconnect(t *testing.T)
 		t.Fatalf("draft-1 still present after committed send; a retry would send it twice")
 	}
 }
+
+// Regression for Sol round-3 P1 (internal/web/api.go:2555): while a detached
+// draft send is awaiting the phone after client disconnect, a retry of the same
+// draft must hit 409 Conflict instead of starting a second SendMessage RPC, and
+// an ambiguous timeout must retain the claim so a subsequent retry also gets 409.
+func TestAPIDraftSendRetryWhileBlockedReturns409AndRetainsClaimOnAmbiguousTimeout(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-draft-dup",
+		Name:           "Alice",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	for _, id := range []string{"draft-inflight", "draft-timeout"} {
+		if err := store.UpsertDraft(&db.Draft{
+			DraftID:        id,
+			ConversationID: "conv-draft-dup",
+			Body:           "body-" + id,
+			CreatedAt:      time.Now().UnixMilli(),
+		}); err != nil {
+			t.Fatalf("UpsertDraft(%s): %v", id, err)
+		}
+	}
+
+	var sendCount atomic.Int32
+	sendEntered := make(chan struct{})
+	releaseReply := make(chan struct{})
+
+	var gmCli *libgm.Client
+	var mu sync.Mutex
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	encodeReply := func(c *libgm.Client, reqID string, action gmproto.ActionType, payload proto.Message) *gmproto.IncomingRPCMessage {
+		plain, err := proto.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		enc, err := c.AuthData.RequestCrypto.Encrypt(plain)
+		if err != nil {
+			t.Fatalf("encrypt payload: %v", err)
+		}
+		raw, err := proto.Marshal(&gmproto.RPCMessageData{
+			SessionID:     reqID,
+			Action:        action,
+			EncryptedData: enc,
+		})
+		if err != nil {
+			t.Fatalf("marshal RPCMessageData: %v", err)
+		}
+		return &gmproto.IncomingRPCMessage{
+			ResponseID:  "resp-" + reqID,
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+			MessageData: raw,
+		}
+	}
+
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := out.GetData().GetRequestID()
+				mu.Lock()
+				c := gmCli
+				mu.Unlock()
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+						Conversation: &gmproto.Conversation{
+							ConversationID: "conv-draft-dup",
+							Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+						},
+					}))
+				case gmproto.ActionType_SEND_MESSAGE:
+					n := sendCount.Add(1)
+					if n == 1 {
+						close(sendEntered)
+						go func() {
+							<-releaseReply
+							c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_MESSAGE, &gmproto.SendMessageResponse{
+								Status: gmproto.SendMessageResponse_SUCCESS,
+							}))
+						}()
+					}
+					// n == 2 (draft-timeout) gets no phone reply and hits ResponseHardTimeout.
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	// 1. Start first send and disconnect client while awaiting phone reply.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-inflight","body":"body-draft-inflight"}`)).WithContext(ctx1)
+	req1.Header.Set("Content-Type", "application/json")
+	req1.RemoteAddr = "127.0.0.1:12345"
+	rec1 := httptest.NewRecorder()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		handler.ServeHTTP(rec1, req1)
+	}()
+
+	<-sendEntered
+	cancel1()
+
+	// Retry while the first send's phone reply is still blocked: must get 409 Conflict!
+	reqRetry := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-inflight","body":"body-draft-inflight"}`))
+	reqRetry.Header.Set("Content-Type", "application/json")
+	reqRetry.RemoteAddr = "127.0.0.1:12345"
+	recRetry := httptest.NewRecorder()
+	handler.ServeHTTP(recRetry, reqRetry)
+	if recRetry.Code != http.StatusConflict {
+		t.Fatalf("retry while first send blocked: status = %d (%s), want 409 Conflict", recRetry.Code, recRetry.Body.String())
+	}
+	if got := sendCount.Load(); got != 1 {
+		t.Fatalf("SEND_MESSAGE RPC count = %d, want 1 (retry must not dispatch second send)", got)
+	}
+	close(releaseReply)
+	<-done1
+
+	// 2. Ambiguous phone timeout on draft-timeout must retain the claim so a retry gets 409.
+	gmCli.SetResponseHardTimeout(40 * time.Millisecond)
+	reqTimeout := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-timeout","body":"body-draft-timeout"}`))
+	reqTimeout.Header.Set("Content-Type", "application/json")
+	reqTimeout.RemoteAddr = "127.0.0.1:12345"
+	recTimeout := httptest.NewRecorder()
+	handler.ServeHTTP(recTimeout, reqTimeout)
+	if recTimeout.Code != http.StatusBadGateway {
+		t.Fatalf("ambiguous timeout status = %d, want 502", recTimeout.Code)
+	}
+	reqTimeoutRetry := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"draft-timeout","body":"body-draft-timeout"}`))
+	reqTimeoutRetry.Header.Set("Content-Type", "application/json")
+	reqTimeoutRetry.RemoteAddr = "127.0.0.1:12345"
+	recTimeoutRetry := httptest.NewRecorder()
+	handler.ServeHTTP(recTimeoutRetry, reqTimeoutRetry)
+	if recTimeoutRetry.Code != http.StatusConflict {
+		t.Fatalf("retry after ambiguous timeout status = %d (%s), want 409 Conflict", recTimeoutRetry.Code, recTimeoutRetry.Body.String())
+	}
+	if got := sendCount.Load(); got != 2 {
+		t.Fatalf("SEND_MESSAGE RPC count after timeout retry = %d, want 2", got)
+	}
+}
+
+// Regression for Sol round-3 P1 (internal/web/api.go:2211): canceling /api/react
+// during SIM lookup must NOT detach and start a fresh SEND_REACTION POST.
+func TestAPIReactCanceledDuringLookupSendsZeroReactions(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	var reactionCalls atomic.Int32
+	lookupStarted := make(chan struct{})
+
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+	gmCli := libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					close(lookupStarted)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				case gmproto.ActionType_SEND_REACTION:
+					reactionCalls.Add(1)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-1","message_id":"msg-1","emoji":"👍","action":"add"}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(rec, req)
+	}()
+
+	<-lookupStarted
+	cancel()
+	<-done
+
+	if got := reactionCalls.Load(); got != 0 {
+		t.Fatalf("SEND_REACTION RPC count = %d, want 0 when request canceled during SIM lookup", got)
+	}
+}

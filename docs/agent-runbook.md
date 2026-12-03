@@ -2020,7 +2020,7 @@ Always Allow persists it.
 **Current contract (rebased onto `v0.2611.0`):** `go.mod` requires
 `go.mau.fi/mautrix-gmessages v0.2611.0` and replaces it with
 `github.com/MaxGhenis/gmessages` commit
-[`35dc407a70cb`](https://github.com/MaxGhenis/gmessages/commit/35dc407a70cb23ba5f1d0786778ebda96b1f655e)
+[`9c778cf24298`](https://github.com/MaxGhenis/gmessages/commit/9c778cf242982a5abad9035ec99f2eabd346005e)
 on branch `v0.2611-openmessage`, based on upstream `mautrix/gmessages`
 `v0.2611.0` ([`3c3a87849d0a`](https://github.com/mautrix/gmessages/commit/3c3a87849d0a1bebc415493927be0314ec7e245b),
 also pushed as tag `v0.2611.0` on `MaxGhenis/gmessages` so Go's module fetcher
@@ -2030,7 +2030,7 @@ historical `ListConversationsWithCursor` patch (now upstream via
 `ListConversations(ctx, *ListConversationsRequest)`), and builds on upstream's
 hard timeout, disconnect waiter cancellation, and context-first API.
 
-The fork carries **four linear commits** over `v0.2611.0`:
+The fork carries **five linear commits** over `v0.2611.0`:
 
 1. `libgm: don't complete data requests with payload-less frames`. A read
    (list/get conversations, messages, contacts, thumbnails, full-size images)
@@ -2060,6 +2060,10 @@ The fork carries **four linear commits** over `v0.2611.0`:
 4. `libgm: update random-sequence oracle for post-account bare headers`. Aligns
    the randomized frame-sequence invariant test with the post-account-container
    bare-header rejection rule.
+5. `libgm: centralize wait result precedence and surface 401 before body read`.
+   Ensures timer/deadline ties never discard buffered `*ResponsePayloadError`,
+   explicit cancellation takes deterministic precedence over grace errors, and
+   HTTP 401 surfaces immediately before reading an optional error body.
 
 **Keep the fork rebased on upstream.** The weekly `gmessages-fork-drift.yml`
 workflow records the upstream base (`3c3a87849d0a`), tag `v0.2611.0` on the

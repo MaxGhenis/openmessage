@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -521,7 +522,7 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			fmt.Errorf("mark Google conversation read: %w", err),
 			"google_mark_read_failed",
 		)
-		if errors.Is(err, libgm.ErrPhoneNotResponding) {
+		if errors.Is(err, libgm.ErrPhoneNotResponding) || isPhoneWaitCanceled(err) {
 			// The receipt may have reached the phone, and retrying it would
 			// hold the dispatch loop for another full timeout, so it is not
 			// retried (the same call the dispatcher's own bound makes).
@@ -643,13 +644,14 @@ func (a *Adapter) SendMedia(
 
 	// Look the conversation up before uploading: a phone that doesn't answer
 	// the lookup then costs no upload, however often the intent probes it.
-	// Bound the complete send operation strictly inside the dispatcher's 60 s
-	// transport bound so post-lookup sends also return a phone-wait outcome
-	// instead of tripping the dispatcher's abandon timer.
-	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
-	defer cancelCall()
-
-	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+	// Unlike SendText/SendReaction, SendMedia has a 5-minute upload budget in
+	// the dispatcher, so we bound each phone RPC (GetConversation, SendMessage,
+	// optional caption) individually to WholeCallTimeout (45 s) while letting
+	// UploadMedia use the full upload budget (reserving WholeCallTimeout at
+	// the tail of ctx's deadline when enough headroom exists).
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, a.lookupTimeout())
+	conversation, err := a.getConversationBounded(lookupCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
+	cancelLookup()
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -670,10 +672,20 @@ func (a *Adapter) SendMedia(
 	if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
-	if err := callCtx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
-	media, err := transport.UploadMedia(callCtx, data, req.Filename, req.MIME)
+	uploadCtx := ctx
+	var cancelUpload context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		if reserve := deadline.Add(-a.lookupTimeout()); time.Until(reserve) > 0 {
+			uploadCtx, cancelUpload = context.WithDeadline(ctx, reserve)
+		}
+	}
+	media, err := transport.UploadMedia(uploadCtx, data, req.Filename, req.MIME)
+	if cancelUpload != nil {
+		cancelUpload()
+	}
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("upload Google media: %w", err),
@@ -690,9 +702,9 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, failure
 	}
-	if err := callCtx.Err(); err != nil {
-		// The dispatcher or whole-call bound expired during the lookup or
-		// upload: nothing has been sent, so don't send now.
+	if err := ctx.Err(); err != nil {
+		// The dispatcher gave up on this call during the lookup or upload:
+		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
@@ -703,7 +715,9 @@ func (a *Adapter) SendMedia(
 		sim,
 		req.RequestID,
 	)
-	response, err := transport.SendMessage(callCtx, payload)
+	sendCtx, cancelSend := context.WithTimeout(ctx, a.lookupTimeout())
+	response, err := transport.SendMessage(sendCtx, payload)
+	cancelSend()
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("send Google media: %w", err),
@@ -749,7 +763,9 @@ func (a *Adapter) SendMedia(
 			sim,
 			req.RequestID+":caption",
 		)
-		captionResponse, err := transport.SendMessage(callCtx, captionPayload)
+		captionCtx, cancelCaption := context.WithTimeout(ctx, a.lookupTimeout())
+		captionResponse, err := transport.SendMessage(captionCtx, captionPayload)
+		cancelCaption()
 		if err != nil {
 			failure := a.classifyMediaTransportError(
 				fmt.Errorf("send Google media caption: %w", err),

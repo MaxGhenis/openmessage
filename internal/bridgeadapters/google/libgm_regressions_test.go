@@ -605,9 +605,11 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 		}
 	})
 
-	t.Run("boundary_401_deterministically_triggers_credential_repair", func(t *testing.T) {
+	t.Run("activity_before_relay_acceptance_does_not_suppress_401", func(t *testing.T) {
+		postEntered := make(chan struct{})
 		release401 := make(chan struct{})
 		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(postEntered)
 			<-release401
 			return &http.Response{
 				StatusCode: http.StatusUnauthorized,
@@ -642,8 +644,9 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 			errCh <- err
 		}()
 
-		// Even if a NoDataReceived event fires BEFORE relay acceptance, it must
-		// NOT shortcut the probe or mask the impending HTTP 401.
+		// Wait until Probe has subscribed AND entered the relay HTTP POST
+		// before emitting NoDataReceived.
+		<-postEntered
 		r.recordActivity(&events.NoDataReceived{}, time.Now(), "no_data_received")
 		close(release401)
 
@@ -654,13 +657,58 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 		}
 	})
 
-	t.Run("stalled_401_body_triggers_credential_repair", func(t *testing.T) {
+	t.Run("buffered_401_with_canceled_ctx_preserves_credential_repair", func(t *testing.T) {
+		authErr := events.HTTPError{
+			Resp: &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
+			Body: []byte("SESSION_COOKIE_INVALID"),
+		}
+		delivered := make(chan struct{})
+		host := newTestApp(t)
+		adapter := New("google-primary", host, func() bool { return true })
+		r := &run{
+			adapter:            adapter,
+			request:            bridge.StartRequest{AccountID: "google-primary", Generation: 1},
+			transport:          &signalProbeTransport{err: authErr, delivered: delivered},
+			ready:              make(chan struct{}),
+			done:               make(chan error, 1),
+			stopped:            make(chan struct{}),
+			finish:             make(chan error, 1),
+			activity:           make(chan struct{}),
+			admitting:          true,
+			phoneNotResponding: true,
+		}
+
+		// Cancel ctx right after Probe returns 401; Probe must never mask a
+		// delivered 401 as phone_not_responding or context.Canceled.
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := r.Probe(ctx)
+			errCh <- err
+		}()
+		<-delivered
+		cancel()
+
+		err := <-errCh
+		failure, ok := asOpError(err)
+		if !ok || failure.Class != bridge.FailureCredentialsExpired {
+			t.Fatalf("Probe() err = %v, want FailureCredentialsExpired even when ctx cancels concurrently", err)
+		}
+	})
+
+	t.Run("stalled_401_body_blocking_until_cancel_triggers_credential_repair_immediately", func(t *testing.T) {
+		var body *stallCloseBody
+		var mu sync.Mutex
 		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			b := &stallCloseBody{ctx: req.Context()}
+			mu.Lock()
+			body = b
+			mu.Unlock()
 			return &http.Response{
 				StatusCode: http.StatusUnauthorized,
 				Status:     "401 Unauthorized",
 				Header:     http.Header{"Content-Type": []string{"text/plain"}},
-				Body:       io.NopCloser(&truncatedReader{err: io.ErrUnexpectedEOF}),
+				Body:       b,
 				Request:    req,
 			}, nil
 		}))
@@ -681,10 +729,22 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 			phoneNotResponding: true,
 		}
 
-		_, err := r.Probe(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := r.Probe(ctx)
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("Probe() blocked for %v on 401 with body blocking until cancel", elapsed)
+		}
 		failure, ok := asOpError(err)
 		if !ok || failure.Class != bridge.FailureCredentialsExpired {
-			t.Fatalf("Probe() err = %v, want FailureCredentialsExpired for 401 with truncated body", err)
+			t.Fatalf("Probe() err = %v, want FailureCredentialsExpired for 401 with blocking body", err)
+		}
+		mu.Lock()
+		b := body
+		mu.Unlock()
+		if b == nil || !b.closed.Load() {
+			t.Fatal("stalled 401 response body was not closed")
 		}
 	})
 }
@@ -743,11 +803,140 @@ func TestMarkReadTimeoutSetsUncertainAndClosesPhoneSilence(t *testing.T) {
 	}
 }
 
-type truncatedReader struct {
-	err error
+type signalProbeTransport struct {
+	err       error
+	delivered chan struct{}
 }
 
-func (r *truncatedReader) Read([]byte) (int, error) { return 0, r.err }
+func (s *signalProbeTransport) SetEventHandler(libgm.EventHandler) {}
+func (s *signalProbeTransport) Connect(context.Context) error      { return nil }
+func (s *signalProbeTransport) Disconnect()                        {}
+func (s *signalProbeTransport) Probe(context.Context) error {
+	defer close(s.delivered)
+	return s.err
+}
+
+// Regression for Sol round-3 P1 (send.go:524): if Google's relay accepts
+// MarkRead and the parent context is canceled or expires before the phone
+// answers, MarkRead receives *libgm.PhoneWaitCanceledError and must set
+// DispatchUncertain and close phoneSilence.
+func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(t *testing.T) {
+	relayAccepted := make(chan struct{})
+	gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		close(relayAccepted)
+		return okOutgoingRPCResponse(req), nil
+	}))
+	gmCli.SetResponseHardTimeout(5 * time.Second)
+	t.Cleanup(gmCli.Disconnect)
+
+	host := newTestApp(t)
+	legacy := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	gen := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(gen.Release)
+	host.Connected.Store(true)
+
+	adapter := New("google-primary", host, func() bool { return true })
+	adapter.lookupTimeoutOverride = 5 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- adapter.MarkRead(ctx, bridge.ReadReceiptRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Messages:     []bridge.MessageRef{{RemoteID: "msg-1"}},
+		})
+	}()
+
+	<-relayAccepted
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+
+	err := <-errCh
+	failure, ok := asOpError(err)
+	if !ok {
+		t.Fatalf("MarkRead() err = %v, want bridge.OpError", err)
+	}
+	if failure.Dispatch != bridge.DispatchUncertain {
+		t.Fatalf("MarkRead() Dispatch = %q, want DispatchUncertain after post-relay parent cancel", failure.Dispatch)
+	}
+	if held := adapter.holdIfPhoneSilent("send_text"); held == nil {
+		t.Fatal("phoneSilence gate did not close on post-relay MarkRead parent cancel")
+	}
+}
+
+type slowUploadMediaClient struct {
+	conversation *gmproto.Conversation
+	uploadFn     func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
+}
+
+func (c *slowUploadMediaClient) GetConversation(context.Context, string) (*gmproto.Conversation, error) {
+	return c.conversation, nil
+}
+
+func (c *slowUploadMediaClient) UploadMedia(ctx context.Context, data []byte, filename, mime string) (*gmproto.MediaContent, error) {
+	return c.uploadFn(ctx, data, filename, mime)
+}
+
+func (c *slowUploadMediaClient) SendMessage(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+}
+
+// Regression for Sol round-3 P1 (send.go:676): SendMedia must NOT cap
+// UploadMedia to the 45 s phone-RPC WholeCallTimeout; an attachment upload
+// longer than lookupTimeoutOverride must succeed inside the media dispatcher's
+// upload budget while leaving a full bounded phone-RPC budget for SendMessage.
+func TestSendMediaPreservesUploadBudgetBeyondLookupTimeout(t *testing.T) {
+	host := newTestApp(t)
+	legacy := &client.Client{GM: newRealTestGMClient(t, nil), Logger: zerolog.Nop()}
+	t.Cleanup(legacy.GM.Disconnect)
+	gen := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(gen.Release)
+	host.Connected.Store(true)
+
+	adapter := New("google-primary", host, func() bool { return true })
+	adapter.lookupTimeoutOverride = 40 * time.Millisecond
+
+	var uploadDeadlineRemaining time.Duration
+	fake := &slowUploadMediaClient{
+		conversation: &gmproto.Conversation{
+			ConversationID: "conv-1",
+			Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+		},
+		uploadFn: func(ctx context.Context, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+			if d, ok := ctx.Deadline(); ok {
+				uploadDeadlineRemaining = time.Until(d)
+			}
+			// Sleep strictly longer than lookupTimeoutOverride (40ms) to prove
+			// UploadMedia is NOT cut off by the phone-RPC bound.
+			select {
+			case <-time.After(70 * time.Millisecond):
+				return &gmproto.MediaContent{MediaID: "m1"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	installMediaSendClient(t, legacy, fake)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	if _, err := adapter.SendMedia(ctx, bridge.MediaRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+		Reader:       strings.NewReader("image-bytes"),
+		Size:         int64(len("image-bytes")),
+		Filename:     "photo.jpg",
+		MIME:         "image/jpeg",
+		RequestID:    "req-media-upload-budget",
+	}); err != nil {
+		t.Fatalf("SendMedia() failed when upload exceeded lookupTimeoutOverride: %v", err)
+	}
+	// With 300ms parent deadline and 40ms reserved for SendMessage, upload
+	// should have received ~260ms (well over 40ms, and reserving ~40ms at tail).
+	if uploadDeadlineRemaining < 150*time.Millisecond || uploadDeadlineRemaining > 280*time.Millisecond {
+		t.Fatalf("upload deadline remaining = %v, want ~260ms (parent 300ms minus 40ms reserved phone-RPC budget)", uploadDeadlineRemaining)
+	}
+}
 
 // Regression for Sol round-2 P1 (phone_silence.go:329): unanswered post-lookup
 // SendMessage/SendReaction returning *libgm.PhoneWaitCanceledError (deadline

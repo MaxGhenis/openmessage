@@ -17,15 +17,16 @@ env:
   FORK_REPOSITORY: MaxGhenis/gmessages
   FORK_MODULE: github.com/MaxGhenis/gmessages
   FORK_BRANCH: v0.2611-openmessage
-  FORK_VERSION: v0.2611.1-0.20261203200633-35dc407a70cb
-  FORK_COMMIT: 35dc407a70cb23ba5f1d0786778ebda96b1f655e
-  EXPECTED_PATCH_COUNT: "4"
+  FORK_VERSION: v0.2611.1-0.20261203202610-9c778cf24298
+  FORK_COMMIT: 9c778cf242982a5abad9035ec99f2eabd346005e
+  EXPECTED_PATCH_COUNT: "5"
   # Subjects of the carried patches, oldest first, one per line.
   EXPECTED_PATCHES: |-
     libgm: don't complete data requests with payload-less frames
     libgm: allow configuring ResponseHardTimeout per client
     libgm: preserve relay/phone-wait outcomes, ping/gaia cleanup, and response handoff
     libgm: update random-sequence oracle for post-account bare headers
+    libgm: centralize wait result precedence and surface 401 before body read
 
 jobs:
   drift:
