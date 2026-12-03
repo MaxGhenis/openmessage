@@ -9,9 +9,12 @@ import (
 	"image"
 	"image/color"
 	"image/gif"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,7 +336,103 @@ func TestTranscodeGIFToMP4ProducesWhatsAppCompatibleVideo(t *testing.T) {
 		}
 	})
 
-	t.Run("animated webp returns ErrMediaUnsupported", func(t *testing.T) {
+	t.Run("real animated webp transcodes to WhatsApp MP4", func(t *testing.T) {
+		ffmpegPath, err := exec.LookPath("ffmpeg")
+		if err != nil {
+			t.Skip("ffmpeg not installed")
+		}
+		tmpDir := t.TempDir()
+		// Assemble a 3-frame animated WebP exercising mixed codecs/dimensions,
+		// semi-transparent alpha blending, background disposal, and doNotBlend.
+		f0Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "f0.webp"), "color=c=red:s=32x24:d=0.1", true))
+		f1Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "f1.webp"), "color=c=blue@0.5:s=16x12:d=0.1,format=rgba", false))
+		if !bytes.Contains(f1Sub, []byte("ALPH")) {
+			t.Fatalf("expected ALPH subchunk in semi-transparent lossy WebP frame")
+		}
+		f2Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "f2.webp"), "color=c=white:s=8x8:d=0.1", true))
+
+		var vp8x [10]byte
+		vp8x[0] = 0x12 // animation + alpha
+		putUint24LE(vp8x[4:7], 32-1)
+		putUint24LE(vp8x[7:10], 24-1)
+		// ANIM background: opaque green (BGRA = [0, 255, 0, 255]) so disposeBG is distinguishable from red and black.
+		animBGRA := []byte{0, 255, 0, 255, 0, 0}
+		animWebP := buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x[:]},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: animBGRA},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 40, 0x00, f0Sub)},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: makeTestANMFPayload(8, 6, 16, 12, 60, 0x01, f1Sub)},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 8, 8, 100, 0x02, f2Sub)},
+		)
+
+		prepared, err := transcodeGIFToMP4(context.Background(), animWebP, "image/webp")
+		if err != nil {
+			t.Fatalf("transcodeGIFToMP4(animated webp): %v", err)
+		}
+		if prepared.width != 32 || prepared.height != 24 {
+			t.Fatalf("animated WebP MP4 dimensions = %dx%d, want 32x24", prepared.width, prepared.height)
+		}
+		if prepared.seconds != 1 {
+			t.Fatalf("animated WebP MP4 duration = %ds, want 1s (200ms rounded)", prepared.seconds)
+		}
+		if len(prepared.jpegThumbnail) < 2 || prepared.jpegThumbnail[0] != 0xFF || prepared.jpegThumbnail[1] != 0xD8 {
+			t.Fatalf("expected JPEG thumbnail for animated WebP")
+		}
+
+		mp4Path := filepath.Join(tmpDir, "anim_out.mp4")
+		if err := os.WriteFile(mp4Path, prepared.mp4Data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rgb, err := exec.Command(ffmpegPath, "-v", "error", "-i", mp4Path, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1").Output()
+		if err != nil {
+			t.Fatalf("decode animated WebP MP4 frames: %v", err)
+		}
+		frameStride := 32 * 24 * 3
+		if len(rgb) != 3*frameStride {
+			t.Fatalf("decoded MP4 bytes = %d, want %d (3 frames)", len(rgb), 3*frameStride)
+		}
+		pixelAt := func(frameIdx, x, y int) (r, g, b byte) {
+			off := frameIdx*frameStride + (y*32+x)*3
+			return rgb[off], rgb[off+1], rgb[off+2]
+		}
+		// Frame 0 at (12,10): solid red.
+		r0, g0, b0 := pixelAt(0, 12, 10)
+		if r0 < 200 || g0 > 40 || b0 > 40 {
+			t.Fatalf("frame 0 pixel (12,10) = (%d,%d,%d), want red", r0, g0, b0)
+		}
+		// Frame 1 at (12,10): 50% blue linear-blended over red -> bright purple (R>140, B>140).
+		r1, g1, b1 := pixelAt(1, 12, 10)
+		if r1 < 140 || b1 < 140 || g1 > 60 {
+			t.Fatalf("frame 1 linear-blended pixel (12,10) = (%d,%d,%d), want bright red+blue blend", r1, g1, b1)
+		}
+		// Frame 2 at (12,10): frame 1 disposed back to green ANIM background.
+		r2, g2, b2 := pixelAt(2, 12, 10)
+		if g2 < 180 || r2 > 40 || b2 > 40 {
+			t.Fatalf("frame 2 disposed pixel (12,10) = (%d,%d,%d), want green ANIM bg", r2, g2, b2)
+		}
+		// Frame 2 at (2,2): white 8x8 patch with doNotBlend.
+		rw, gw, bw := pixelAt(2, 2, 2)
+		if rw < 200 || gw < 200 || bw < 200 {
+			t.Fatalf("frame 2 pixel (2,2) = (%d,%d,%d), want white", rw, gw, bw)
+		}
+	})
+
+	t.Run("malformed animated webp without frames returns ErrMediaUnsupported", func(t *testing.T) {
 		animWebP := buildTestWebP(
 			struct {
 				id      string
@@ -835,4 +934,545 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 			})
 		}
 	})
+}
+
+func encodeTestSingleFrameWebP(t *testing.T, ffmpegPath, outPath, lavfiExpr string, lossless bool) []byte {
+	t.Helper()
+	losslessFlag := "0"
+	args := []string{"-y", "-v", "error", "-f", "lavfi", "-i", lavfiExpr, "-frames:v", "1"}
+	if lossless {
+		losslessFlag = "1"
+	} else {
+		args = append(args, "-vf", "format=rgba")
+	}
+	args = append(args, "-c:v", "libwebp", "-lossless", losslessFlag, outPath)
+	if out, err := exec.Command(ffmpegPath, args...).CombinedOutput(); err != nil {
+		t.Skipf("libwebp encoder unavailable in test ffmpeg: %v (%s)", err, string(out))
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func extractTestWebPSubchunks(t *testing.T, webpBytes []byte) []byte {
+	t.Helper()
+	var sub bytes.Buffer
+	for pos := 12; pos+8 <= len(webpBytes); {
+		cid := string(webpBytes[pos : pos+4])
+		csz := int(binary.LittleEndian.Uint32(webpBytes[pos+4 : pos+8]))
+		end := pos + 8 + csz + (csz & 1)
+		if end > len(webpBytes) {
+			t.Fatalf("truncated test WebP chunk %q", cid)
+		}
+		if cid == "ALPH" || cid == "VP8 " || cid == "VP8L" {
+			sub.Write(webpBytes[pos:end])
+		}
+		pos = end
+	}
+	if sub.Len() == 0 {
+		t.Fatal("failed to extract WebP frame subchunk")
+	}
+	return sub.Bytes()
+}
+
+func makeTestVP8KeyframeSubchunk(w, h int) []byte {
+	var p [10]byte
+	// Keyframe tag (bit 0 = 0), RFC 6386 start code 0x9d 0x01 0x2a, LE 14-bit w/h.
+	p[3], p[4], p[5] = 0x9d, 0x01, 0x2a
+	binary.LittleEndian.PutUint16(p[6:8], uint16(w))
+	binary.LittleEndian.PutUint16(p[8:10], uint16(h))
+	var out bytes.Buffer
+	appendRIFFChunk(&out, "VP8 ", p[:])
+	return out.Bytes()
+}
+
+func makeTestVP8LSubchunk(w, h int) []byte {
+	var p [5]byte
+	p[0] = 0x2f
+	bits := uint32(w-1) | (uint32(h-1) << 14)
+	binary.LittleEndian.PutUint32(p[1:5], bits)
+	var out bytes.Buffer
+	appendRIFFChunk(&out, "VP8L", p[:])
+	return out.Bytes()
+}
+
+func makeTestANMFPayload(x, y, w, h, durMS int, flags byte, sub []byte) []byte {
+	var p bytes.Buffer
+	var hdr [16]byte
+	putUint24LE(hdr[0:3], x/2)
+	putUint24LE(hdr[3:6], y/2)
+	putUint24LE(hdr[6:9], w-1)
+	putUint24LE(hdr[9:12], h-1)
+	putUint24LE(hdr[12:15], durMS)
+	hdr[15] = flags
+	p.Write(hdr[:])
+	p.Write(sub)
+	return p.Bytes()
+}
+
+func makeTestAnimWebPVP8X(w, h int) []byte {
+	var vp8x [10]byte
+	vp8x[0] = 0x02 // animation
+	putUint24LE(vp8x[4:7], w-1)
+	putUint24LE(vp8x[7:10], h-1)
+	return vp8x[:]
+}
+
+func TestParseAnimatedWebPRejectsCumulativeDecodedPixels(t *testing.T) {
+	vp8x := makeTestAnimWebPVP8X(4096, 4096)
+	anmfPayload := makeTestANMFPayload(0, 0, 4096, 4096, 100, 0, makeTestVP8KeyframeSubchunk(4096, 4096))
+
+	chunks := []struct {
+		id      string
+		payload []byte
+	}{
+		{id: "VP8X", payload: vp8x},
+		{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+	}
+	// 9 * (4096 * 4096) = 150,994,944 > maxWebPTotalDecodedPixels (134,217,728).
+	for range 9 {
+		chunks = append(chunks, struct {
+			id      string
+			payload []byte
+		}{id: "ANMF", payload: anmfPayload})
+	}
+	_, err := parseAnimatedWebP(buildTestWebP(chunks...))
+	if !errors.Is(err, ErrMediaUnsupported) || !strings.Contains(err.Error(), "total decoded pixel count") {
+		t.Fatalf("parseAnimatedWebP() error = %v, want ErrMediaUnsupported (total decoded pixel count)", err)
+	}
+}
+
+func TestParseAnimatedWebPRejectsCumulativeCanvasPixels(t *testing.T) {
+	vp8x := makeTestAnimWebPVP8X(4096, 4096)
+	// Tiny 1x1 frames easily fit within maxWebPTotalDecodedPixels (total = 9),
+	// but 9 composited 4096x4096 canvas frames exceed the compositing pixel budget.
+	anmfPayload := makeTestANMFPayload(0, 0, 1, 1, 100, 0, makeTestVP8KeyframeSubchunk(1, 1))
+
+	chunks := []struct {
+		id      string
+		payload []byte
+	}{
+		{id: "VP8X", payload: vp8x},
+		{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+	}
+	for range 9 {
+		chunks = append(chunks, struct {
+			id      string
+			payload []byte
+		}{id: "ANMF", payload: anmfPayload})
+	}
+	_, err := parseAnimatedWebP(buildTestWebP(chunks...))
+	if !errors.Is(err, ErrMediaUnsupported) || !strings.Contains(err.Error(), "total composited pixel count") {
+		t.Fatalf("parseAnimatedWebP() with large canvas + tiny frames = %v, want ErrMediaUnsupported (total composited pixel count)", err)
+	}
+}
+
+func TestParseAnimatedWebPValidation(t *testing.T) {
+	vp8x32x24 := makeTestAnimWebPVP8X(32, 24)
+	validSub32x24 := makeTestVP8KeyframeSubchunk(32, 24)
+	validANMF := makeTestANMFPayload(0, 0, 32, 24, 100, 0, validSub32x24)
+
+	t.Run("rejects VP8 bitstream dimension mismatch against ANMF", func(t *testing.T) {
+		anmf := makeTestANMFPayload(0, 0, 32, 24, 100, 0, makeTestVP8KeyframeSubchunk(4096, 4096))
+		_, err := parseAnimatedWebP(buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x32x24},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: anmf},
+		))
+		if !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("error = %v, want ErrMediaUnsupported", err)
+		}
+	})
+
+	t.Run("rejects VP8L bitstream dimension mismatch against ANMF", func(t *testing.T) {
+		anmf := makeTestANMFPayload(0, 0, 32, 24, 100, 0, makeTestVP8LSubchunk(4096, 4096))
+		_, err := parseAnimatedWebP(buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x32x24},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: anmf},
+		))
+		if !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("error = %v, want ErrMediaUnsupported", err)
+		}
+	})
+
+	t.Run("rejects RIFF extent mismatch and trailing incomplete headers or missing padding", func(t *testing.T) {
+		valid := buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x32x24},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: validANMF},
+		)
+
+		// Truncated declared RIFF extent.
+		truncatedRIFF := append([]byte(nil), valid...)
+		binary.LittleEndian.PutUint32(truncatedRIFF[4:8], uint32(len(truncatedRIFF)))
+		if _, err := parseAnimatedWebP(truncatedRIFF); !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("truncated RIFF error = %v, want ErrMediaUnsupported", err)
+		}
+
+		// Extra trailing bytes outside declared RIFF size.
+		trailing := append(append([]byte(nil), valid...), 0x00, 0x00)
+		if _, err := parseAnimatedWebP(trailing); !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("trailing bytes error = %v, want ErrMediaUnsupported", err)
+		}
+
+		// Incomplete trailing chunk header inside RIFF.
+		incompleteHdr := append(append([]byte(nil), valid...), 'J', 'U', 'N')
+		binary.LittleEndian.PutUint32(incompleteHdr[4:8], uint32(len(incompleteHdr)-8))
+		if _, err := parseAnimatedWebP(incompleteHdr); !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("incomplete chunk header error = %v, want ErrMediaUnsupported", err)
+		}
+
+		// Missing odd-chunk padding byte inside ANMF subchunks.
+		var oddSub bytes.Buffer
+		oddSub.WriteString("VP8 ")
+		var sz [4]byte
+		binary.LittleEndian.PutUint32(sz[:], 11) // odd length, 10-byte VP8 header + 1 byte, missing pad
+		oddSub.Write(sz[:])
+		oddSub.Write(makeTestVP8KeyframeSubchunk(32, 24)[8:18])
+		oddSub.WriteByte(0)
+		oddANMF := makeTestANMFPayload(0, 0, 32, 24, 100, 0, oddSub.Bytes())
+		if _, err := parseAnimatedWebP(buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x32x24},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: oddANMF},
+		)); !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("missing odd-chunk padding inside ANMF error = %v, want ErrMediaUnsupported", err)
+		}
+	})
+
+	t.Run("rejects missing or out-of-order VP8X/ANIM and invalid frame subchunks", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			chunks []struct {
+				id      string
+				payload []byte
+			}
+		}{
+			{
+				name: "missing VP8X",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: validANMF},
+				},
+			},
+			{
+				name: "missing ANIM",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANMF", payload: validANMF},
+				},
+			},
+			{
+				name: "ANIM before VP8X",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANMF", payload: validANMF},
+				},
+			},
+			{
+				name: "duplicate ANIM",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: validANMF},
+				},
+			},
+			{
+				name: "frame outside declared canvas",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(16, 0, 32, 24, 100, 0, validSub32x24)},
+				},
+			},
+			{
+				name: "duplicate bitstream inside ANMF",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append(append([]byte(nil), validSub32x24...), validSub32x24...))},
+				},
+			},
+			{
+				name: "ALPH after VP8 inside ANMF",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append(append([]byte(nil), validSub32x24...), []byte("ALPH\x02\x00\x00\x00\x00\x00")...))},
+				},
+			},
+			{
+				name: "ALPH paired with VP8L inside ANMF",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append([]byte("ALPH\x02\x00\x00\x00\x00\x00"), makeTestVP8LSubchunk(32, 24)...))},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parseAnimatedWebP(buildTestWebP(tc.chunks...))
+				if !errors.Is(err, ErrMediaUnsupported) {
+					t.Fatalf("parseAnimatedWebP(%s) error = %v, want ErrMediaUnsupported", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestTranscodeAnimatedWebPPreservesMillisecondTiming(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobePath, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+
+	tmpDir := t.TempDir()
+	f0Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t0.webp"), "color=c=red:s=16x16:d=0.1", true))
+	f1Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t1.webp"), "color=c=green:s=16x16:d=0.1", true))
+	f2Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t2.webp"), "color=c=blue:s=16x16:d=0.1", true))
+
+	for _, tc := range []struct {
+		name         string
+		durationsMS  [3]int
+		wantDuration float64
+	}{
+		{name: "three 20ms frames", durationsMS: [3]int{20, 20, 20}, wantDuration: 0.060},
+		{name: "variable ms frames", durationsMS: [3]int{20, 50, 30}, wantDuration: 0.100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			animWebP := buildTestWebP(
+				struct {
+					id      string
+					payload []byte
+				}{id: "VP8X", payload: makeTestAnimWebPVP8X(16, 16)},
+				struct {
+					id      string
+					payload []byte
+				}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+				struct {
+					id      string
+					payload []byte
+				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[0], 0, f0Sub)},
+				struct {
+					id      string
+					payload []byte
+				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[1], 0, f1Sub)},
+				struct {
+					id      string
+					payload []byte
+				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[2], 0, f2Sub)},
+			)
+			prepared, err := transcodeGIFToMP4(context.Background(), animWebP, "image/webp")
+			if err != nil {
+				t.Fatalf("transcodeGIFToMP4(%s): %v", tc.name, err)
+			}
+			outPath := filepath.Join(tmpDir, strings.ReplaceAll(tc.name, " ", "_")+".mp4")
+			if err := os.WriteFile(outPath, prepared.mp4Data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command(ffprobePath, "-v", "error", "-print_format", "json", "-show_format", "-show_packets", "-select_streams", "v:0", outPath).Output()
+			if err != nil {
+				t.Fatalf("ffprobe: %v", err)
+			}
+			var probed struct {
+				Format struct {
+					Duration string `json:"duration"`
+				} `json:"format"`
+				Packets []struct {
+					DurationTime string `json:"duration_time"`
+				} `json:"packets"`
+			}
+			if err := json.Unmarshal(out, &probed); err != nil {
+				t.Fatalf("unmarshal ffprobe output: %v", err)
+			}
+			if len(probed.Packets) != 3 {
+				t.Fatalf("packet count = %d, want 3 (no extra repeated sample)", len(probed.Packets))
+			}
+			totalDur, err := strconv.ParseFloat(probed.Format.Duration, 64)
+			if err != nil {
+				t.Fatalf("parse duration %q: %v", probed.Format.Duration, err)
+			}
+			if math.Abs(totalDur-tc.wantDuration) > 0.002 {
+				t.Fatalf("format duration = %.6fs, want %.6fs", totalDur, tc.wantDuration)
+			}
+			for i, pkt := range probed.Packets {
+				gotPktDur, err := strconv.ParseFloat(pkt.DurationTime, 64)
+				if err != nil {
+					t.Fatalf("parse packet[%d] duration %q: %v", i, pkt.DurationTime, err)
+				}
+				wantPktDur := float64(tc.durationsMS[i]) / 1000.0
+				if math.Abs(gotPktDur-wantPktDur) > 0.002 {
+					t.Fatalf("packet[%d] duration = %.6fs, want %.6fs", i, gotPktDur, wantPktDur)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamDecodeWebPRunEnforcesMaxPixelsAndContextCancellation(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	t.Run("pre-cancelled context returns context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := streamDecodeWebPRun(ctx, ffmpegPath, []webpAnimFrame{{w: 16, h: 16, singleWebP: []byte("RIFF")}}, nil, func(int, []byte) error {
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("decoder-side -max_pixels rejects oversized bitstream and preserves stderr", func(t *testing.T) {
+		bigWebP := encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(t.TempDir(), "big.webp"), "color=c=red:s=128x128:d=0.1", false)
+		// Bypass parseAnimatedWebP to exercise FFmpeg's -max_pixels guard directly:
+		// claim 32x24 (max_pixels=4096) while feeding a real 128x128 (16384px) WebP.
+		_, err := streamDecodeWebPRun(context.Background(), ffmpegPath, []webpAnimFrame{{
+			w:          32,
+			h:          24,
+			singleWebP: bigWebP,
+		}}, nil, func(int, []byte) error {
+			t.Fatal("onFrame must not be called when -max_pixels rejects decode")
+			return nil
+		})
+		if !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("error = %v, want ErrMediaUnsupported", err)
+		}
+		if !strings.Contains(err.Error(), "max pixel") && !strings.Contains(err.Error(), "exit status") {
+			t.Fatalf("expected decoder stderr/exit status in error, got: %v", err)
+		}
+	})
+}
+
+func TestTranscodeAnimatedWebPWithQuotedTMPDIRAndNoFFprobeFallback(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed on test host")
+	}
+
+	tmpWork := t.TempDir()
+	sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpWork, "frame.webp"), "color=c=green:s=32x24:d=0.1", true))
+
+	animWebP := buildTestWebP(
+		struct {
+			id      string
+			payload []byte
+		}{id: "VP8X", payload: makeTestAnimWebPVP8X(32, 24)},
+		struct {
+			id      string
+			payload []byte
+		}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+		struct {
+			id      string
+			payload []byte
+		}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 600, 0, sub)},
+		struct {
+			id      string
+			payload []byte
+		}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 500, 0, sub)},
+	)
+
+	quotedTMPDIR := filepath.Join(t.TempDir(), "tmp'quote dir")
+	if err := os.MkdirAll(quotedTMPDIR, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", quotedTMPDIR)
+
+	// Expose only ffmpeg (without ffprobe) on PATH so probeMP4Metadata must use
+	// the WebP fallback dimensions and duration.
+	binOnlyFFmpeg := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binOnlyFFmpeg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ffmpegPath, filepath.Join(binOnlyFFmpeg, "ffmpeg")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binOnlyFFmpeg)
+
+	prepared, err := transcodeGIFToMP4(context.Background(), animWebP, "image/webp")
+	if err != nil {
+		t.Fatalf("transcodeGIFToMP4(animated WebP with quoted TMPDIR, no ffprobe): %v", err)
+	}
+	if prepared.width != 32 || prepared.height != 24 {
+		t.Fatalf("fallback dimensions = %dx%d, want 32x24", prepared.width, prepared.height)
+	}
+	if prepared.seconds != 1 {
+		t.Fatalf("fallback seconds = %d, want 1 (1100ms rounded)", prepared.seconds)
+	}
+	if !bytes.Contains(prepared.mp4Data[:min(64, len(prepared.mp4Data))], []byte("ftyp")) {
+		t.Fatalf("expected MP4 output bytes")
+	}
 }
