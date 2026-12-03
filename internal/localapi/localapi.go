@@ -74,12 +74,31 @@ func NewClient(baseURL, token string) *Client {
 	}
 }
 
+// PlatformSendCapability mirrors one entry of the daemon's /api/status "send"
+// block (internal/sendcap.Capability; a test pins the two JSON shapes
+// together): whether a send on that platform is expected to dispatch
+// promptly, with the daemon's reason when it is not. Queueable marks a
+// self-healing outage where a durable send is still accepted and waits.
+// Condition is the daemon's typed cause (for example "account_recheck" or
+// "upgrade_required"); it is advisory — the tier always derives from
+// Available/Queueable — and absent on daemons older than it.
+type PlatformSendCapability struct {
+	Available bool   `json:"available"`
+	Queueable bool   `json:"queueable"`
+	Reason    string `json:"reason,omitempty"`
+	Condition string `json:"condition,omitempty"`
+}
+
 // DaemonStatus is the subset of /api/status used for daemon-truth decisions.
 type DaemonStatus struct {
 	Connected bool `json:"connected"`
 	V2Send    bool `json:"v2_send"`
 	V2Primary bool `json:"v2_primary"`
-	Auth      struct {
+	// Send is keyed by send platform ("sms", "whatsapp", "signal"). Nil on
+	// daemons older than the send-capability block; callers must treat a
+	// missing map as "unknown", not as "available".
+	Send map[string]PlatformSendCapability `json:"send"`
+	Auth struct {
 		DataDir string `json:"data_dir"`
 	} `json:"auth"`
 	// Freshness is the daemon's freshness block, kept raw: an object of
@@ -89,6 +108,17 @@ type DaemonStatus struct {
 	// truth. It stays undecoded here so a malformed block can only affect
 	// that command, never the send and MCP callers of Status.
 	Freshness json.RawMessage `json:"freshness"`
+}
+
+// SendCapabilityFor reports the daemon's send capability for a platform. The
+// second result is false when the daemon did not publish a send block (older
+// daemon) or does not know the platform — unknown, not unavailable.
+func (s DaemonStatus) SendCapabilityFor(platform string) (PlatformSendCapability, bool) {
+	if s.Send == nil {
+		return PlatformSendCapability{}, false
+	}
+	capability, ok := s.Send[platform]
+	return capability, ok
 }
 
 // SendsViaOutbox reports whether the daemon expects sends on the durable
@@ -132,6 +162,21 @@ type TextSubmission struct {
 	ReplyToID      string `json:"reply_to_id,omitempty"`
 	IdempotencyKey string `json:"idempotency_key"`
 	NotBeforeMS    *int64 `json:"not_before_ms,omitempty"`
+	// TTLMS bounds how long the daemon may hold the send before handing it
+	// to the transport; a send not handed over when the window closes is
+	// canceled as expired instead of transmitting stale. Nil or 0 means no
+	// expiry; otherwise 1..86,400,000 (24 hours). The daemon rejects
+	// out-of-range values with 400 (daemons before that check validated only
+	// the sign, so callers must not rely on the daemon to bound the value).
+	TTLMS *int64 `json:"ttl_ms,omitempty"`
+	// GuardNearDuplicates asks the daemon to refuse this submission (HTTP 409,
+	// error_kind near_duplicate_blocked) when a near-identical text was
+	// submitted to the same conversation within the daemon's duplicate window.
+	// Agent entry points (MCP, the CLI) set it; the web UI does not. A daemon
+	// that predates the field ignores it and applies its own default.
+	GuardNearDuplicates bool `json:"guard_near_duplicates,omitempty"`
+	// Force bypasses the near-duplicate guard for a deliberate resend.
+	Force bool `json:"force,omitempty"`
 }
 
 // MediaSubmission is a durable media send routed at POST /api/v1/outbox/media.
@@ -144,6 +189,7 @@ type MediaSubmission struct {
 	ReplyToID      string
 	IdempotencyKey string
 	NotBeforeMS    *int64
+	TTLMS          *int64 // same contract as TextSubmission.TTLMS
 	Content        io.Reader
 }
 
@@ -159,32 +205,77 @@ type ReactionSubmission struct {
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
+// Transport-call fields (Submission, Delivery, PendingDelivery, ReactResult):
+// TransportCalled is the daemon's transport_called. True means the current
+// dispatch attempt has started its transport call, so a dispatching intent
+// is in flight: it may already have reached the recipient and can no longer
+// be canceled. False means the call has not started (a dispatching intent was
+// leased but not yet handed to the transport). Nil means the daemon predates
+// the field and cannot say; a dispatching intent must then be treated as
+// possibly in flight. TransportCalledAtMS is when the call started, set only
+// with TransportCalled true.
+
 // Submission mirrors the daemon's v1 submission response.
 type Submission struct {
-	OutboxID       string `json:"outbox_id"`
-	LocalMessageID string `json:"local_message_id"`
-	State          string `json:"state"`
-	ScheduledForMS int64  `json:"scheduled_for_ms"`
-	Deduplicated   bool   `json:"deduplicated"`
+	OutboxID            string `json:"outbox_id"`
+	LocalMessageID      string `json:"local_message_id"`
+	State               string `json:"state"`
+	ScheduledForMS      int64  `json:"scheduled_for_ms"`
+	ExpiresAtMS         int64  `json:"expires_at_ms,omitempty"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
+	Deduplicated        bool   `json:"deduplicated"`
 }
 
-// Delivery mirrors the daemon's v1 delivery response.
+// Delivery mirrors the daemon's v1 delivery response. AccountID,
+// ConversationID, Platform, ExpiresAtMS, and Expired are empty against
+// daemons older than the truthful-send-states change; TransportCalled is nil
+// against daemons older than the in-flight reporting change.
 type Delivery struct {
-	OutboxID        string `json:"outbox_id"`
-	State           string `json:"state"`
-	LocalMessageID  string `json:"local_message_id"`
-	RemoteMessageID string `json:"remote_message_id"`
-	ErrorClass      string `json:"error_class"`
-	ErrorCode       string `json:"error_code"`
-	Warning         string `json:"warning"`
+	OutboxID            string `json:"outbox_id"`
+	AccountID           string `json:"account_id"`
+	ConversationID      string `json:"conversation_id"`
+	Platform            string `json:"platform"`
+	State               string `json:"state"`
+	LocalMessageID      string `json:"local_message_id"`
+	RemoteMessageID     string `json:"remote_message_id"`
+	ErrorClass          string `json:"error_class"`
+	ErrorCode           string `json:"error_code"`
+	Warning             string `json:"warning"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	Expired             bool   `json:"expired"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
 }
 
-// Settled reports whether the delivery reached a state the dispatcher will
-// not advance on its own without new information: everything except the
-// in-flight queued/dispatching states. not_dispatched counts as settled here
-// because the daemon schedules its own retries; callers report it as an
-// auto-retrying outcome rather than polling forever.
-func (d Delivery) Settled() bool {
+// PendingDelivery mirrors one row of the daemon's GET /api/v1/outbox response.
+type PendingDelivery struct {
+	OutboxID            string `json:"outbox_id"`
+	AccountID           string `json:"account_id"`
+	ConversationID      string `json:"conversation_id"`
+	Kind                string `json:"kind"`
+	State               string `json:"state"`
+	ScheduledForMS      int64  `json:"scheduled_for_ms"`
+	NextAttemptMS       *int64 `json:"next_attempt_at_ms"`
+	ExpiresAtMS         int64  `json:"expires_at_ms"`
+	TransportCalled     *bool  `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64  `json:"transport_called_at_ms,omitempty"`
+	AttemptCount        int64  `json:"attempt_count"`
+	CreatedAtMS         int64  `json:"created_at_ms"`
+	Summary             string `json:"summary"`
+	ErrorClass          string `json:"error_class"`
+	ErrorCode           string `json:"error_code"`
+}
+
+// PollStop is WaitDeliveryStop's poll-stop rule: true for every state except
+// queued and dispatching, the two the daemon's dispatcher is still working
+// through. It mirrors messaging.Service.Wait. It is NOT the agent-facing
+// "settled" contract (internal/tools/send_result.go: settled means the
+// outcome is final and known, which excludes uncertain and not_dispatched);
+// callers report the delivery they stopped on through that contract.
+// not_dispatched stops the poll because the daemon schedules its own
+// retries, and uncertain because no further transport call will resolve it.
+func (d Delivery) PollStop() bool {
 	switch d.State {
 	case "", "queued", "dispatching":
 		return false
@@ -221,7 +312,7 @@ func (c *Client) SubmitText(ctx context.Context, submission TextSubmission) (Sub
 
 // SubmitReaction enqueues a reaction on a v2-primary daemon's durable outbox.
 // Like SubmitText it returns once the intent is stored; Delivery and
-// WaitDelivery report what became of it.
+// WaitDeliveryStop report what became of it.
 func (c *Client) SubmitReaction(ctx context.Context, submission ReactionSubmission) (Submission, error) {
 	var result Submission
 	if err := c.postJSON(ctx, "/api/v1/outbox/reactions", submission, &result); err != nil {
@@ -274,6 +365,9 @@ func multipartMediaBody(submission MediaSubmission) (io.ReadCloser, string) {
 		if submission.NotBeforeMS != nil {
 			fields["not_before_ms"] = fmt.Sprintf("%d", *submission.NotBeforeMS)
 		}
+		if submission.TTLMS != nil {
+			fields["ttl_ms"] = fmt.Sprintf("%d", *submission.TTLMS)
+		}
 		for name, value := range fields {
 			if value == "" {
 				continue
@@ -319,45 +413,72 @@ func (c *Client) Delivery(ctx context.Context, outboxID string) (Delivery, error
 	return delivery, nil
 }
 
-// WaitDelivery polls the outbox item until it settles, ctx ends, or
-// settleTimeout elapses. It returns the last observed delivery; the bool
-// reports whether that delivery settled. A non-nil error means the state
-// could never be read — the send itself remains durably queued on the daemon.
-func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeout time.Duration) (Delivery, bool, error) {
-	deadline := time.Now().Add(settleTimeout)
+// ListPending fetches the daemon's outbox tray, optionally scoped to one
+// conversation.
+func (c *Client) ListPending(ctx context.Context, conversationID string, limit int) ([]PendingDelivery, error) {
+	query := url.Values{}
+	if strings.TrimSpace(conversationID) != "" {
+		query.Set("conversation_id", strings.TrimSpace(conversationID))
+	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/api/v1/outbox"
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var pending []PendingDelivery
+	if _, err := c.getJSON(ctx, path, &pending); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
+// CancelDelivery cancels one queued or retrying outbox item on the daemon.
+// The daemon refuses (HTTP 409) once the intent crossed the transport
+// boundary; the returned delivery reflects the post-cancel state.
+func (c *Client) CancelDelivery(ctx context.Context, outboxID string) (Delivery, error) {
+	var delivery Delivery
+	if err := c.postJSON(ctx, "/api/v1/outbox/"+url.PathEscape(outboxID)+"/cancel", struct{}{}, &delivery); err != nil {
+		return Delivery{}, err
+	}
+	return delivery, nil
+}
+
+// WaitDeliveryStop polls the outbox item until it reaches a PollStop state,
+// ctx ends, or timeout elapses. The timeout bounds the whole wait, each
+// status read included, so a stalled daemon cannot hold the caller past it
+// (the HTTP client's own timeout is only the outer cap). It returns the last
+// delivery it read; the bool reports whether that delivery met PollStop
+// (not whether it is settled in the agent contract's sense). A non-nil error
+// means the state could never be read, and the intent itself remains durably
+// stored on the daemon.
+func (c *Client) WaitDeliveryStop(ctx context.Context, outboxID string, timeout time.Duration) (Delivery, bool, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var last Delivery
 	var lastErr error
 	observed := false
 	for {
-		delivery, err := c.Delivery(ctx, outboxID)
+		delivery, err := c.Delivery(waitCtx, outboxID)
 		if err == nil {
 			observed = true
 			last = delivery
-			lastErr = nil
-			if delivery.Settled() {
+			if delivery.PollStop() {
 				return delivery, true, nil
 			}
 		} else {
 			lastErr = err
-			if ctx.Err() != nil || !time.Now().Before(deadline) {
-				if observed {
-					return last, false, nil
-				}
-				return Delivery{}, false, lastErr
-			}
-		}
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			if observed {
-				return last, false, nil
-			}
-			return Delivery{}, false, lastErr
 		}
 		select {
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			if observed {
 				return last, false, nil
 			}
-			return Delivery{}, false, ctx.Err()
+			if lastErr == nil {
+				lastErr = waitCtx.Err()
+			}
+			return Delivery{}, false, lastErr
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -426,6 +547,10 @@ type ReactResult struct {
 	State      string `json:"state"`
 	ErrorClass string `json:"error_class"`
 	ErrorCode  string `json:"error_code"`
+	// TransportCalled and TransportCalledAtMS: see the transport-call note
+	// above Submission. A legacy-primary daemon never sets them.
+	TransportCalled     *bool `json:"transport_called,omitempty"`
+	TransportCalledAtMS int64 `json:"transport_called_at_ms,omitempty"`
 }
 
 // React routes a reaction through the daemon's /api/react surface, which
@@ -668,6 +793,67 @@ func decodeResponse(response *http.Response, target any) error {
 		return fmt.Errorf("decode local API response: %w", err)
 	}
 	return nil
+}
+
+// NearDuplicateErrorKind is the error_kind the daemon's v1 API stamps on the
+// HTTP 409 for a submission refused by the near-duplicate guard. It mirrors
+// web.NearDuplicateErrorKind; cmd tests assert the two are equal.
+const NearDuplicateErrorKind = "near_duplicate_blocked"
+
+// NearDuplicateRejection is the daemon refusing a text submission as a
+// near-duplicate of a recent send. Nothing was queued.
+type NearDuplicateRejection struct {
+	// Message is the daemon's error text.
+	Message string
+	// Structured reports whether the daemon sent the structured 409 body; the
+	// fields below are empty from daemons that predate it.
+	Structured          bool
+	DuplicateOfOutboxID string
+	DuplicateState      string
+	DuplicateAgeMS      int64
+}
+
+// AsNearDuplicateRejection reports whether err is the daemon's near-duplicate
+// refusal. It trusts the structured error_kind when the 409 body carries one,
+// and otherwise falls back to the "near-duplicate" wording older daemons put
+// in their plain {"error": ...} body.
+func AsNearDuplicateRejection(err error) (NearDuplicateRejection, bool) {
+	responseErr, ok := AsResponseError(err)
+	if !ok || responseErr.StatusCode != http.StatusConflict {
+		return NearDuplicateRejection{}, false
+	}
+	var body struct {
+		Error               string `json:"error"`
+		ErrorKind           string `json:"error_kind"`
+		DuplicateOfOutboxID string `json:"duplicate_of_outbox_id"`
+		DuplicateState      string `json:"duplicate_state"`
+		DuplicateAgeMS      int64  `json:"duplicate_age_ms"`
+	}
+	if json.Unmarshal([]byte(responseErr.Body), &body) == nil && body.ErrorKind != "" {
+		if body.ErrorKind != NearDuplicateErrorKind {
+			return NearDuplicateRejection{}, false
+		}
+		return NearDuplicateRejection{
+			Message:             firstNonEmptyString(body.Error, responseErr.Body),
+			Structured:          true,
+			DuplicateOfOutboxID: body.DuplicateOfOutboxID,
+			DuplicateState:      body.DuplicateState,
+			DuplicateAgeMS:      body.DuplicateAgeMS,
+		}, true
+	}
+	if !strings.Contains(responseErr.Body, "near-duplicate") {
+		return NearDuplicateRejection{}, false
+	}
+	return NearDuplicateRejection{Message: firstNonEmptyString(body.Error, responseErr.Body)}, true
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // ResponseError is a non-2xx local API response.

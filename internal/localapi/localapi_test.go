@@ -194,7 +194,7 @@ func TestSubmitMediaStreamsMultipart(t *testing.T) {
 	}
 }
 
-func TestWaitDeliveryPollsUntilSettled(t *testing.T) {
+func TestWaitDeliveryStopPollsUntilStopState(t *testing.T) {
 	var calls atomic.Int64
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		state := "queued"
@@ -204,9 +204,9 @@ func TestWaitDeliveryPollsUntilSettled(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out", "state": state})
 	}))
 
-	delivery, settled, err := client.WaitDelivery(context.Background(), "out", 5*time.Second)
+	delivery, settled, err := client.WaitDeliveryStop(context.Background(), "out", 5*time.Second)
 	if err != nil {
-		t.Fatalf("WaitDelivery: %v", err)
+		t.Fatalf("WaitDeliveryStop: %v", err)
 	}
 	if !settled || delivery.State != "confirmed" {
 		t.Fatalf("delivery = %+v settled = %v", delivery, settled)
@@ -216,14 +216,14 @@ func TestWaitDeliveryPollsUntilSettled(t *testing.T) {
 	}
 }
 
-func TestWaitDeliveryTimeoutReturnsLastObserved(t *testing.T) {
+func TestWaitDeliveryStopTimeoutReturnsLastObserved(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out", "state": "dispatching"})
 	}))
 
-	delivery, settled, err := client.WaitDelivery(context.Background(), "out", 300*time.Millisecond)
+	delivery, settled, err := client.WaitDeliveryStop(context.Background(), "out", 300*time.Millisecond)
 	if err != nil {
-		t.Fatalf("WaitDelivery: %v", err)
+		t.Fatalf("WaitDeliveryStop: %v", err)
 	}
 	if settled {
 		t.Fatal("expected unsettled result at timeout")
@@ -233,10 +233,10 @@ func TestWaitDeliveryTimeoutReturnsLastObserved(t *testing.T) {
 	}
 }
 
-func TestWaitDeliveryNeverObservedReturnsError(t *testing.T) {
+func TestWaitDeliveryStopNeverObservedReturnsError(t *testing.T) {
 	client := NewClient("http://127.0.0.1:1", "")
 	client.HTTP.Timeout = 100 * time.Millisecond
-	_, settled, err := client.WaitDelivery(context.Background(), "out", 250*time.Millisecond)
+	_, settled, err := client.WaitDeliveryStop(context.Background(), "out", 250*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected error when the delivery state was never readable")
 	}
@@ -245,7 +245,31 @@ func TestWaitDeliveryNeverObservedReturnsError(t *testing.T) {
 	}
 }
 
-func TestDeliverySettled(t *testing.T) {
+// A stalled status read must not hold WaitDeliveryStop past its timeout: the
+// timeout bounds each read, not only the gaps between reads (the HTTP
+// client's 10s timeout is only the outer cap).
+func TestWaitDeliveryStopBoundsAStalledRead(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	started := time.Now()
+	_, stopped, err := client.WaitDeliveryStop(context.Background(), "out", 200*time.Millisecond)
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("WaitDeliveryStop took %v with a 200ms timeout and a stalled read", elapsed)
+	}
+	if err == nil || stopped {
+		t.Fatalf("stalled read: stopped=%v err=%v, want an error and no stop state", stopped, err)
+	}
+}
+
+// PollStop is the poll-stop rule, not the agent "settled" contract: uncertain
+// and not_dispatched stop the poll although neither is settled.
+func TestDeliveryPollStop(t *testing.T) {
 	for state, want := range map[string]bool{
 		"":               false,
 		"queued":         false,
@@ -257,8 +281,8 @@ func TestDeliverySettled(t *testing.T) {
 		"store_failed":   true,
 		"not_dispatched": true,
 	} {
-		if got := (Delivery{State: state}).Settled(); got != want {
-			t.Errorf("Settled(%q) = %v, want %v", state, got, want)
+		if got := (Delivery{State: state}).PollStop(); got != want {
+			t.Errorf("PollStop(%q) = %v, want %v", state, got, want)
 		}
 	}
 }

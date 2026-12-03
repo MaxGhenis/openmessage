@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 
@@ -11,6 +12,11 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
+
+// reactionSettleTimeout bounds how long a reaction waits for its outcome
+// before reporting the durable queued state. Text and media sends take their
+// bound from wait_seconds instead (parseSendWaitOptions).
+const reactionSettleTimeout = 25 * time.Second
 
 const v2ReactionDescription = " On a v2 install the reaction goes through the app's durable outbox, and this waits for it to settle. Use the conversation and message IDs the read tools return. The result carries outbox_id, state and idempotency_key; ok is true once the platform accepted the reaction. If settled is false the reaction is still queued and the app keeps retrying it in the background: do not react again (it is listed in the app's outbox, where it can be canceled). An uncertain result means the platform may have applied it; read the message's reactions before reacting again."
 
@@ -45,7 +51,7 @@ func submitV2Reaction(
 	// Bounded like the client-mode wait: a reaction the dispatcher keeps
 	// putting back (its platform has no lease to give) never settles, and the
 	// caller still needs an answer.
-	waitCtx, cancel := context.WithTimeout(ctx, daemonSettleTimeout)
+	waitCtx, cancel := context.WithTimeout(ctx, reactionSettleTimeout)
 	defer cancel()
 	delivery, err := v2.Service.Wait(waitCtx, submission.OutboxID)
 	if delivery.OutboxID == "" {
@@ -101,7 +107,7 @@ func daemonSubmitReactionAndWait(
 		// intent.
 		return ambiguousReactionResult(key, err)
 	}
-	delivery, settled, err := daemon.WaitDelivery(ctx, submission.OutboxID, daemonSettleTimeout)
+	delivery, settled, err := daemon.WaitDeliveryStop(ctx, submission.OutboxID, reactionSettleTimeout)
 	if err != nil {
 		// The intent is durably queued on the daemon; only our view failed.
 		return v2ReactionResult(
@@ -133,7 +139,7 @@ func v2ReactionResult(
 	}
 	settled := v2ReactionSettled(state)
 	payload := map[string]any{
-		"ok":           v2DeliveryOK(state),
+		"ok":           sendTransmitted(state),
 		"settled":      settled,
 		"outbox_id":    delivery.OutboxID,
 		"state":        state,

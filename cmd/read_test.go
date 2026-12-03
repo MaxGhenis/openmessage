@@ -3,12 +3,10 @@ package cmd
 import (
 	"bytes"
 	"database/sql"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -218,9 +216,10 @@ func TestOpenCommandReadSourceLegacyDoesNotRepairStore(t *testing.T) {
 
 // TestOpenCommandReadSourceNeverMigratesTheV2Store pins the other half of the
 // read-only contract: `read` and `status` from a binary newer than the app's
-// store refuse it instead of migrating it. A migration holds SQLite's write
-// lock for its whole run, so applying one under the running app would stall
-// (and, past busy_timeout, fail) the daemon's inbox appends.
+// store serve it read-only (sqlite.OpenReadOnly) and never migrate it. A
+// migration holds SQLite's write lock for its whole run, so applying one under
+// the running app would stall (and, past busy_timeout, fail) the daemon's
+// inbox appends.
 func TestOpenCommandReadSourceNeverMigratesTheV2Store(t *testing.T) {
 	dataDir := t.TempDir()
 	t.Setenv("OPENMESSAGES_DATA_DIR", dataDir)
@@ -245,15 +244,16 @@ func TestOpenCommandReadSourceNeverMigratesTheV2Store(t *testing.T) {
 	latest := rollBackLedgerOneVersion(t, storePath)
 
 	session, err := openCommandReadSource(zerolog.Nop(), io.Discard)
-	if err == nil {
+	if err != nil {
+		t.Fatalf("openCommandReadSource() on a store one version behind = %v, want a read-only attach", err)
+	}
+	if _, err := session.Reads.ListConversations(10); err != nil {
 		session.Close()
-		t.Fatal("openCommandReadSource() opened a store with a pending migration; want a refusal")
+		t.Fatalf("ListConversations() through the read-only session: %v", err)
 	}
-	if !errors.Is(err, sqlite.ErrMigrationPending) || !strings.Contains(err.Error(), "reopen the OpenMessage app") {
-		t.Fatalf("openCommandReadSource() error = %v, want ErrMigrationPending telling the user to reopen the app", err)
-	}
+	session.Close()
 	if got := ledgerVersionCount(t, storePath); got != latest-1 {
-		t.Fatalf("ledger rows = %d after the refused read, want %d: the reader applied a migration", got, latest-1)
+		t.Fatalf("ledger rows = %d after the read, want %d: the reader applied a migration", got, latest-1)
 	}
 }
 

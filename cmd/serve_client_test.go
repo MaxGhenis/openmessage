@@ -3,7 +3,7 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -206,8 +206,9 @@ func TestRunServeMCPClientAdoptsDaemonTruth(t *testing.T) {
 }
 
 // TestRunServeMCPClientNeverMigratesTheV2Store pins that the per-session MCP
-// client refuses a store the running app has not upgraded instead of
-// migrating it: the migration's write lock would stall the daemon's writes.
+// client attaches read-only to a store the running app has not upgraded and
+// never migrates it: the migration's write lock would stall the daemon's
+// writes.
 func TestRunServeMCPClientNeverMigratesTheV2Store(t *testing.T) {
 	dataDir := t.TempDir()
 	v2Dir := filepath.Join(dataDir, "v2")
@@ -246,11 +247,15 @@ func TestRunServeMCPClientNeverMigratesTheV2Store(t *testing.T) {
 
 	var logs syncBuffer
 	err = RunServe(zerolog.New(&logs), "--mcp-stdio")
-	if !errors.Is(err, sqlite.ErrMigrationPending) || !strings.Contains(err.Error(), "reopen the OpenMessage app") {
-		t.Fatalf("RunServe(--mcp-stdio) error = %v, want ErrMigrationPending telling the user to reopen the app\n%s", err, logs.String())
+	if err != nil {
+		t.Fatalf("RunServe(--mcp-stdio) on a store one version behind = %v, want a read-only attach\n%s", err, logs.String())
+	}
+	attached := fmt.Sprintf(`"store_schema_version":%d`, latest-1)
+	if !strings.Contains(logs.String(), "attached to the v2 store read-only") || !strings.Contains(logs.String(), attached) {
+		t.Fatalf("client did not attach read-only at schema %d:\n%s", latest-1, logs.String())
 	}
 	if got := ledgerVersionCount(t, storePath); got != latest-1 {
-		t.Fatalf("ledger rows = %d after the refused client start, want %d: the client applied a migration", got, latest-1)
+		t.Fatalf("ledger rows = %d after the client session, want %d: the client applied a migration", got, latest-1)
 	}
 }
 
