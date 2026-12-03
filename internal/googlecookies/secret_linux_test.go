@@ -28,6 +28,16 @@ func TestLinuxNativeSupported(t *testing.T) {
 	if !NativeSupported() {
 		t.Fatal("NativeSupported() = false when Cookies exists, want true")
 	}
+
+	// Unsupported browser must report unsupported even when OPENMESSAGE_CHROME_PROFILE points to a real DB.
+	t.Setenv(ChromeBrowserEnv, "untrusted-service")
+	if NativeSupported() {
+		t.Fatal("NativeSupported() = true for unsupported browser")
+	}
+	t.Setenv(ChromeBrowserEnv, "arc")
+	if NativeSupported() {
+		t.Fatal("NativeSupported() = true for macOS-only browser arc on linux")
+	}
 }
 
 func TestLinuxDefaultChromeProfileDir(t *testing.T) {
@@ -215,6 +225,29 @@ func TestLinuxDefaultChromeProfileDir(t *testing.T) {
 			t.Fatalf("defaultChromeProfileDir() = %q, want %q", got, want)
 		}
 	})
+
+	t.Run("respects allowlisted OPENMESSAGE_CHROME_BROWSER on linux", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", "")
+		home := t.TempDir()
+		for _, tc := range []struct {
+			browser string
+			wantRel string
+		}{
+			{browser: "brave", wantRel: filepath.Join(".config", "BraveSoftware", "Brave-Browser", "Default")},
+			{browser: "edge", wantRel: filepath.Join(".config", "microsoft-edge", "Default")},
+			{browser: "vivaldi", wantRel: filepath.Join(".config", "vivaldi", "Default")},
+		} {
+			t.Setenv(ChromeBrowserEnv, tc.browser)
+			want := filepath.Join(home, tc.wantRel)
+			if got := defaultChromeProfileDir(home); got != want {
+				t.Fatalf("%s defaultChromeProfileDir() = %q, want %q", tc.browser, got, want)
+			}
+		}
+		t.Setenv(ChromeBrowserEnv, "arc")
+		if got := defaultChromeProfileDir(home); got != "" {
+			t.Fatalf("arc defaultChromeProfileDir() = %q, want empty on linux", got)
+		}
+	})
 }
 
 func TestCollectLinuxChromeSecrets(t *testing.T) {
@@ -360,6 +393,40 @@ func TestCollectLinuxChromeSecrets(t *testing.T) {
 		want := [][]byte{[]byte("entry-secret"), []byte("peanuts")}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("secrets = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("scopes keyring lookup to allowlisted OPENMESSAGE_CHROME_BROWSER and rejects unsupported", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_KWALLET_FOLDER", "")
+		t.Setenv("OPENMESSAGE_KWALLET_ENTRY", "")
+		t.Setenv(ChromeBrowserEnv, "brave")
+		var calls []string
+		deps := linuxSecretReaderDeps{
+			lookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+			runCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				calls = append(calls, name+" "+strings.Join(args, " "))
+				return []byte("brave-secret\n"), nil
+			},
+		}
+		got, err := collectLinuxChromeSecrets(context.Background(), deps)
+		if err != nil {
+			t.Fatalf("collectLinuxChromeSecrets(brave): %v", err)
+		}
+		want := [][]byte{[]byte("brave-secret"), []byte("peanuts")}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("secrets = %q, want %q", got, want)
+		}
+		if len(calls) != 2 || !strings.Contains(calls[0], "application brave") || !strings.Contains(calls[1], "Brave Keys") {
+			t.Fatalf("unexpected brave keyring calls: %q", calls)
+		}
+
+		t.Setenv(ChromeBrowserEnv, "untrusted")
+		if _, err := collectLinuxChromeSecrets(context.Background(), deps); err == nil || !strings.Contains(err.Error(), "unsupported "+ChromeBrowserEnv) {
+			t.Fatalf("collectLinuxChromeSecrets(untrusted) err = %v, want unsupported error", err)
+		}
+		t.Setenv(ChromeBrowserEnv, "arc")
+		if _, err := collectLinuxChromeSecrets(context.Background(), deps); err == nil || !strings.Contains(err.Error(), "not supported on linux") {
+			t.Fatalf("collectLinuxChromeSecrets(arc) err = %v, want not supported on linux", err)
 		}
 	})
 

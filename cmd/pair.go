@@ -352,8 +352,12 @@ func resolvePairMode(args []string) (pairMode, string, error) {
 		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 			return "", "", fmt.Errorf("--google-chrome reads Chrome's cookies on macOS and Linux only; use --google-file or --google-stdin")
 		}
-		if _, err := googlecookies.SelectedBrowser(); err != nil {
+		b, err := googlecookies.SelectedBrowser()
+		if err != nil {
 			return "", "", fmt.Errorf("--google-chrome: %w", err)
+		}
+		if runtime.GOOS == "linux" && len(b.LinuxProfileParts) == 0 {
+			return "", "", fmt.Errorf("--google-chrome: browser %q is not supported on linux", b.ID)
 		}
 		profile := googlecookies.DefaultChromeProfile()
 		if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {

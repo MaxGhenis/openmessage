@@ -5,6 +5,7 @@ package googlecookies
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,14 +18,53 @@ const (
 	linuxKeyringWaitDelay     = 500 * time.Millisecond
 )
 
+func linuxBrowserSelected() (ChromiumBrowser, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(ChromeBrowserEnv))
+	b, err := ResolveBrowser(raw)
+	if err != nil {
+		return ChromiumBrowser{}, false, err
+	}
+	explicit := raw != ""
+	if explicit && len(b.LinuxProfileParts) == 0 {
+		return ChromiumBrowser{}, true, fmt.Errorf("browser %q is not supported on linux", b.ID)
+	}
+	return b, explicit, nil
+}
+
 // NativeSupported reports whether this build can refresh cookies without an
-// external script: Linux with a readable Chrome or Chromium profile present.
+// external script: Linux with a valid browser selection and a readable
+// Chrome/Chromium-family profile present.
 func NativeSupported() bool {
+	if _, _, err := linuxBrowserSelected(); err != nil {
+		return false
+	}
 	return cookieDBPath(DefaultChromeProfile()) != ""
 }
 
+func linuxUserDataDirFromParts(home, configDir string, parts []string) string {
+	if len(parts) < 2 {
+		return ""
+	}
+	if parts[0] == ".config" {
+		if configDir == "" {
+			return ""
+		}
+		elems := append([]string{configDir}, parts[1:len(parts)-1]...)
+		return filepath.Join(elems...)
+	}
+	if home == "" {
+		return ""
+	}
+	elems := append([]string{home}, parts[:len(parts)-1]...)
+	return filepath.Join(elems...)
+}
+
 func linuxBrowserUserDataDirs(home string) []string {
-	var dirs []string
+	b, explicit, err := linuxBrowserSelected()
+	if err != nil {
+		return nil
+	}
+
 	configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
 	if configDir == "" || !filepath.IsAbs(configDir) {
 		if home != "" {
@@ -33,6 +73,34 @@ func linuxBrowserUserDataDirs(home string) []string {
 			configDir = ""
 		}
 	}
+
+	var dirs []string
+	if explicit {
+		if dir := linuxUserDataDirFromParts(home, configDir, b.LinuxProfileParts); dir != "" {
+			dirs = append(dirs, dir)
+		}
+		switch b.ID {
+		case "chrome":
+			if configDir != "" {
+				dirs = append(dirs,
+					filepath.Join(configDir, "google-chrome-beta"),
+					filepath.Join(configDir, "google-chrome-unstable"),
+				)
+			}
+			if home != "" {
+				dirs = append(dirs, filepath.Join(home, ".var", "app", "com.google.Chrome", "config", "google-chrome"))
+			}
+		case "chromium":
+			if home != "" {
+				dirs = append(dirs,
+					filepath.Join(home, "snap", "chromium", "common", "chromium"),
+					filepath.Join(home, ".var", "app", "org.chromium.Chromium", "config", "chromium"),
+				)
+			}
+		}
+		return dirs
+	}
+
 	if configDir != "" {
 		dirs = append(dirs,
 			filepath.Join(configDir, "google-chrome"),
@@ -130,7 +198,21 @@ type kwalletTarget struct {
 	entry  string
 }
 
-func kwalletTargets() []kwalletTarget {
+func libsecretApps(b ChromiumBrowser, explicit bool) []string {
+	if !explicit {
+		return []string{"chrome", "chromium"}
+	}
+	switch b.ID {
+	case "edge":
+		return []string{"msedge", "microsoft-edge"}
+	case "vivaldi":
+		return []string{"vivaldi", "chromium"}
+	default:
+		return []string{b.ID}
+	}
+}
+
+func kwalletTargetsForBrowser(b ChromiumBrowser, explicit bool) []kwalletTarget {
 	folder := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET_FOLDER"))
 	entry := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET_ENTRY"))
 	if folder != "" || entry != "" {
@@ -142,6 +224,12 @@ func kwalletTargets() []kwalletTarget {
 		}
 		return []kwalletTarget{{folder: folder, entry: entry}}
 	}
+	if explicit && b.KeychainService != "" {
+		return []kwalletTarget{{
+			folder: strings.TrimSuffix(b.KeychainService, " Safe Storage") + " Keys",
+			entry:  b.KeychainService,
+		}}
+	}
 	return []kwalletTarget{
 		{folder: "Chrome Keys", entry: "Chrome Safe Storage"},
 		{folder: "Chromium Keys", entry: "Chromium Safe Storage"},
@@ -149,17 +237,21 @@ func kwalletTargets() []kwalletTarget {
 }
 
 // collectLinuxChromeSecrets gathers candidate Chrome Safe Storage secrets on
-// Linux without logging values: GNOME Keyring / libsecret (chrome & chromium),
-// KWallet (kwallet-query for Chrome & Chromium), and Chrome's built-in v10
-// "peanuts" fallback for headless/XFCE/no-keyring environments.
+// Linux without logging values: GNOME Keyring / libsecret, KWallet
+// (kwallet-query), and Chromium's built-in v10 "peanuts" fallback for
+// headless/XFCE/no-keyring environments.
 func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b, explicit, err := linuxBrowserSelected()
+	if err != nil {
 		return nil, err
 	}
 
 	var secrets [][]byte
 	if path, err := deps.lookPath("secret-tool"); err == nil && path != "" {
-		for _, app := range []string{"chrome", "chromium"} {
+		for _, app := range libsecretApps(b, explicit) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -183,7 +275,7 @@ func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) 
 	}
 	if path, err := deps.lookPath("kwallet-query"); err == nil && path != "" {
 		wallet := envOrDefault("OPENMESSAGE_KWALLET", "kdewallet")
-		for _, target := range kwalletTargets() {
+		for _, target := range kwalletTargetsForBrowser(b, explicit) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

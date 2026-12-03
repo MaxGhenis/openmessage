@@ -465,6 +465,17 @@ func TestResolvePairModeGoogleChrome(t *testing.T) {
 	if err != nil || mode != pairModeGoogleChrome || profile != "/profiles/Profile 1" {
 		t.Fatalf("trailing-slash resolvePairMode = (%q, %q, %v), want /profiles/Profile 1", mode, profile, err)
 	}
+
+	t.Setenv("OPENMESSAGE_CHROME_BROWSER", "untrusted")
+	if _, _, err := resolvePairMode([]string{"--google-chrome"}); err == nil || !strings.Contains(err.Error(), "unsupported") {
+		t.Fatalf("resolvePairMode(untrusted browser) err = %v, want unsupported error", err)
+	}
+	if runtime.GOOS == "linux" {
+		t.Setenv("OPENMESSAGE_CHROME_BROWSER", "arc")
+		if _, _, err := resolvePairMode([]string{"--google-chrome"}); err == nil || !strings.Contains(err.Error(), "not supported on linux") {
+			t.Fatalf("resolvePairMode(arc on linux) err = %v, want not supported on linux", err)
+		}
+	}
 }
 
 func TestLoadChromeCookiesForPairingNeverPrintsValues(t *testing.T) {
