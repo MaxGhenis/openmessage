@@ -15,7 +15,6 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
-	"github.com/maxghenis/openmessage/internal/importer"
 	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -552,8 +551,8 @@ func repairStartupArtifacts(logger zerolog.Logger, store *db.Store) {
 	} else if removed > 0 {
 		logger.Info().Int("removed", removed).Msg("Removed empty stub messages")
 	}
-	if !Sandboxed() {
-		if mediaRepair, err := (&importer.WhatsAppNative{}).RepairLegacyMediaPlaceholders(store); err != nil {
+	if !Sandboxed() && LocalImportEnabled("whatsapp") {
+		if mediaRepair, err := repairLegacyWhatsAppMedia(store); err != nil {
 			logger.Warn().Err(err).Msg("Failed to repair legacy WhatsApp media placeholders")
 		} else if mediaRepair.MessagesRepaired > 0 {
 			logger.Info().

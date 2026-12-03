@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -512,77 +511,57 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			Msg("V2 stack enabled")
 	}
 
-	// Sync WhatsApp and iMessage periodically (every 30s, incremental)
-	lastImportErr := map[string]string{}
-	syncLocalPlatforms := func() {
-		if app.Sandboxed() || isDemo {
-			return
-		}
-		changed := false
-		syncPlatform := func(platform, successMsg string, importFromDB func(*db.Store) (*importer.ImportResult, error)) {
-			result, err := importFromDB(a.Store)
-			if err != nil {
-				logSyncError(logger, lastImportErr, platform, err)
-				return
-			}
-			if result.MessagesImported == 0 {
-				return
-			}
-
-			lastImportErr[platform] = ""
-			changed = true
-			logger.Info().
-				Int("messages", result.MessagesImported).
-				Int("conversations", result.ConversationsCreated).
-				Msg(successMsg)
-		}
-
-		if !a.UsesWhatsAppLiveBridge() {
-			syncPlatform("whatsapp", "WhatsApp sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(store)
-			})
-		}
-		if signalStatus := a.SignalStatus(); signalStatus.Paired {
-			syncPlatform("signal", "Signal desktop sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.SignalDesktop{
-					MyName:    identityName,
-					MyAddress: signalStatus.Account,
-				}).ImportFromDB(store)
-			})
-		}
-		if iMessageSyncSupported() {
-			syncPlatform("imessage", "iMessage sync complete", func(store *db.Store) (*importer.ImportResult, error) {
-				return (&importer.IMessage{MyName: identityName}).ImportFromDB(store)
-			})
-		}
-		if changed {
+	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
+	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
+	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
+	localImports := &localImportRunner{
+		policy:           app.LocalImportPolicyFromEnv(),
+		sandboxed:        app.Sandboxed(),
+		isDemo:           isDemo,
+		logger:           logger,
+		lastImportErr:    map[string]string{},
+		usesWhatsAppLive: a.UsesWhatsAppLiveBridge,
+		signalAccount: func() (string, bool) {
+			status := a.SignalStatus()
+			return status.Account, status.Paired
+		},
+		iMessageSupported: iMessageSyncSupported,
+		importWhatsApp: func() (*importer.ImportResult, error) {
+			return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(a.Store)
+		},
+		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    identityName,
+				MyAddress: account,
+			}).ImportFromDB(a.Store)
+		},
+		importSignalFull: func(account string) (*importer.ImportResult, error) {
+			return (&importer.SignalDesktop{
+				MyName:    strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+				MyAddress: account,
+				SinceMS:   -1, // explicit full scan, ignore incremental window
+			}).ImportFromDB(a.Store)
+		},
+		importIMessage: func() (*importer.ImportResult, error) {
+			return (&importer.IMessage{MyName: identityName}).ImportFromDB(a.Store)
+		},
+		publish: func() {
 			events.PublishConversations()
 			events.PublishMessages("")
-		}
+		},
 	}
 
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
 	// recover() so a panic from one bad row (corrupt iMessage chat.db entry,
 	// nil map in an importer, etc.) can't take down the entire backend — we
 	// just log, skip this tick, and try again next interval.
-	safeSync := func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error().
-					Interface("panic", r).
-					Bytes("stack", debug.Stack()).
-					Msg("local platform sync panicked; skipping this tick")
-			}
-		}()
-		syncLocalPlatforms()
-	}
-	if transports {
+	if transports && localImports.shouldStartIncremental() {
 		go func() {
-			safeSync()
+			localImports.safeSyncIncremental()
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				safeSync()
+				localImports.safeSyncIncremental()
 			}
 		}()
 	}
@@ -594,47 +573,16 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// out-of-window losses depend on this wider sweep. 30 minutes balances
 	// recovery lag against the cost of a full scan (~1–2s on a typical
 	// archive of a few thousand rows).
-	safeFullSignalSync := func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logger.Error().
-					Interface("panic", r).
-					Bytes("stack", debug.Stack()).
-					Msg("periodic Signal full rescan panicked; will retry next interval")
-			}
-		}()
-		if !a.SignalStatus().Paired {
-			return
-		}
-		identityName := strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME"))
-		imp := &importer.SignalDesktop{
-			MyName:    identityName,
-			MyAddress: a.SignalStatus().Account,
-			SinceMS:   -1, // explicit full scan, ignore incremental window
-		}
-		result, err := imp.ImportFromDB(a.Store)
-		if err != nil {
-			logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")
-			return
-		}
-		if result.MessagesImported > 0 {
-			logger.Info().
-				Int("recovered", result.MessagesImported).
-				Msg("Periodic Signal full rescan recovered drifted messages")
-			events.PublishConversations()
-			events.PublishMessages("")
-		}
-	}
-	if transports {
+	if transports && localImports.shouldStartSignalFull() {
 		go func() {
 			// First full rescan 2 minutes after startup so a crash-restart
 			// cycle doesn't hammer the DB immediately, then every 30 minutes.
 			time.Sleep(2 * time.Minute)
-			safeFullSignalSync()
+			localImports.safeSyncSignalFull()
 			ticker := time.NewTicker(30 * time.Minute)
 			defer ticker.Stop()
 			for range ticker.C {
-				safeFullSignalSync()
+				localImports.safeSyncSignalFull()
 			}
 		}()
 	}
