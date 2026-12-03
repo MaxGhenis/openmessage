@@ -10402,11 +10402,22 @@ body::after {
     });
   }
 
+  function deleteSettlingQueuedSend(id) {
+    if (!settlingQueuedSends.delete(id)) return false;
+    deletePendingSendFile(id).catch(err => {
+      console.warn('Failed to delete settled queued send attachment:', err);
+    });
+    return true;
+  }
+
   function clearSettlingQueuedSends(conversationID, fetchGeneration) {
     for (const [id, entry] of settlingQueuedSends.entries()) {
-      if (!entry || !entry.item || entry.item.conversation_id !== conversationID) continue;
-      if (entry.minFetchGeneration <= fetchGeneration) {
+      if (!entry || !entry.item) {
         settlingQueuedSends.delete(id);
+        continue;
+      }
+      if (entry.item.conversation_id !== conversationID || entry.minFetchGeneration <= fetchGeneration) {
+        deleteSettlingQueuedSend(id);
       }
     }
   }
@@ -10649,9 +10660,12 @@ body::after {
     pendingSendFlushInProgress = true;
     let sentAny = false;
     const settledIDs = [];
+    const attemptedIDs = new Set();
     try {
-      for (const item of pendingSendQueue.slice()) {
-        if (!queuedSendCanFlush(item)) continue;
+      while (true) {
+        const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
+        if (!item) break;
+        attemptedIDs.add(item.id);
         updateQueuedSend(item.id, { status: 'sending', last_error: '' });
         try {
           await sendQueuedItem(item);
@@ -10680,36 +10694,32 @@ body::after {
       pendingSendFlushInProgress = false;
     }
     if (sentAny) {
-      let threadFetchThrew = false;
       try {
         if (activeConvoId && threadSearchMode !== 'centered') {
           await loadMessages(activeConvoId, {poll: true, forceBottom: true});
         }
         await loadConversations();
-      } catch (err) {
-        threadFetchThrew = true;
-        throw err;
       } finally {
         let clearedAny = false;
         settledIDs.forEach(id => {
           const entry = settlingQueuedSends.get(id);
           if (!entry) return;
-          const canClear = threadFetchThrew
+          const canClear = !activeConvoId
             || activeConvoId !== entry.item.conversation_id
+            || threadSearchMode === 'centered'
             || lastCompletedThreadFetchGeneration >= entry.minFetchGeneration;
-          if (canClear && settlingQueuedSends.delete(id)) {
+          if (canClear && deleteSettlingQueuedSend(id)) {
             clearedAny = true;
           }
         });
         if (clearedAny && activeConvoId && threadSearchMode !== 'centered') {
           syncQueuedSendsForActiveConversation();
         }
-        await Promise.all(settledIDs.map(id => deletePendingSendFile(id).catch(err => {
-          console.warn('Failed to delete flushed queued send attachment:', err);
-        })));
       }
     }
-    if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
+    if (pendingSendQueue.some(queuedSendCanFlush)) {
+      scheduleQueuedSendFlush(0);
+    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
       const nextAttempt = Math.min(...pendingSendQueue
         .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
         .map(item => item.next_attempt_at));
@@ -10889,7 +10899,7 @@ body::after {
       const emptySig = `empty::${emptyMsg}`;
       if ($convoList.dataset.emptySignature !== emptySig) {
         $convoList.dataset.emptySignature = emptySig;
-        $convoList.innerHTML = `<div style="padding:40px 20px;text-align:center;color:var(--text-muted);font-size:13px">${emptyMsg}</div>`;
+        $convoList.innerHTML = `<div style="padding:40px 20px;text-align:center;color:var(--text-muted);font-size:13px">${escapeHtml(emptyMsg)}</div>`;
       }
       return;
     }
@@ -11477,6 +11487,8 @@ body::after {
       msg.MimeType || '',
       msg.media_version || '',
       msg.media_unavailable || '',
+      msg.Transcript || msg.transcript || '',
+      msg.TranscriptModel || msg.transcript_model || '',
       msg.Body || '',
       sourcePlatformOf(msg),
       state.v2Primary === true && String(msg.Status || '').toUpperCase() === 'SENT' ? 'v2-sent' : '',
@@ -11657,6 +11669,7 @@ body::after {
 
   function threadMessageStructureSignature(message, context) {
     const mediaPreviewURL = message && message._pendingSend ? (message._pendingFileURL || '') : '';
+    const hasAttachment = !!(message && (message.MediaID || message.MimeType));
     return [
       message.MessageID || '',
       threadMessageContentSignature(message, context),
@@ -11665,6 +11678,9 @@ body::after {
       message.media_version || '',
       message.media_unavailable || '',
       mediaPreviewURL,
+      hasAttachment && message._pendingSend ? '1' : '0',
+      hasAttachment ? (message._pendingFileName || '') : '',
+      hasAttachment && message._pendingSendItem ? (message._pendingSendItem.file_size || 0) : '',
     ].join('::');
   }
 
@@ -11732,6 +11748,24 @@ body::after {
     if (!timeEl || !actionsEl) return null;
 
     msgEl._renderedMessage = message;
+
+    const attachmentCopyEl = msgEl.querySelector('.msg-attachment-card:not(.msg-attachment-unavailable) .msg-attachment-copy');
+    if (attachmentCopyEl) {
+      const nextMeta = attachmentMeta(message);
+      let metaEl = attachmentCopyEl.querySelector(':scope > .msg-attachment-meta');
+      if (nextMeta) {
+        if (!metaEl) {
+          metaEl = document.createElement('span');
+          metaEl.className = 'msg-attachment-meta';
+          attachmentCopyEl.appendChild(metaEl);
+        }
+        if (metaEl.textContent !== nextMeta) {
+          metaEl.textContent = nextMeta;
+        }
+      } else if (metaEl) {
+        metaEl.remove();
+      }
+    }
 
     const reactionsHTML = messageReactionsInnerHTML(message);
     if (reactionsHTML !== (msgEl.dataset.lastReactionsHtml || '')) {
@@ -12058,6 +12092,7 @@ body::after {
     const oldID = msgEl.dataset.msgId || '';
     const realID = String(realMsg.MessageID || '');
     if (!oldID || !realID) return false;
+    child.classList.add('no-anim');
     child.dataset.renderKey = item.key;
     child.dataset.msgStructureSignature = item.structureSignature;
     child.dataset.msgContentSignature = item.contentSignature;
@@ -12069,7 +12104,10 @@ body::after {
     const fullPanel = msgEl.querySelector(':scope > .emoji-full-panel');
     if (fullPanel) {
       fullPanel.id = 'emoji-full-' + realID;
-      if (fullPanel.dataset.hydrated === 'true') {
+      if (fullPanel.classList.contains('show')) {
+        fullPanel.innerHTML = buildEmojiFullPanelHTML(realID);
+        fullPanel.dataset.hydrated = 'true';
+      } else if (fullPanel.dataset.hydrated === 'true') {
         delete fullPanel.dataset.hydrated;
         fullPanel.innerHTML = '';
       }
@@ -15646,6 +15684,11 @@ body::after {
   function deselectConversation() {
     const previousConvoId = activeConvoId;
     rememberEditedComposeText(previousConvoId);
+    for (const [id, entry] of settlingQueuedSends.entries()) {
+      if (!entry || !entry.item || entry.item.conversation_id === previousConvoId) {
+        deleteSettlingQueuedSend(id);
+      }
+    }
     activeConvoId = null;
     activeConvoIsGroup = false;
     activeConversation = null;
