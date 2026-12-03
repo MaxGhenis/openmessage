@@ -273,7 +273,7 @@ type stubbornLookups struct {
 	stuck string
 }
 
-func (s *stubbornLookups) GetConversation(conversationID string) (*gmproto.Conversation, error) {
+func (s *stubbornLookups) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
 	s.conversationCalls++
 	if conversationID == s.stuck {
 		return nil, unanswered(gmproto.ActionType_GET_CONVERSATION)

@@ -12,37 +12,43 @@ import (
 	"go.mau.fi/util/exhttp"
 )
 
-// RequestTimeout is how long a libgm request waits for the phone's answer
-// before failing with libgm.ErrPhoneNotResponding. libgm's own default is
-// 60 s. The wait starts once the request has been sent, and the fork's HTTP
-// client allows 20 s for the server's response headers (ResponseHeaderTimeout),
-// so 35 s keeps a lookup the phone never answers inside the outbox's 60 s bound
-// on a transport call (internal/messaging). The Google adapter, which knows
-// whether anything was sent, then classifies it, rather than the dispatcher,
-// which must assume it was. A send that runs past the bound anyway (a fresh
-// connection's dial and TLS on top, or a slow lookup followed by an unanswered
-// send) is abandoned as uncertain, which never sends it twice. A phone that
-// answers after the timeout costs a retried lookup, or an uncertain send that
-// its echo later confirms.
+// RequestTimeout bounds how long libgm waits for the phone to answer after
+// Google's relay accepts a request (configured via gm.SetResponseHardTimeout).
+// It stays well inside the outbox dispatcher's 60 s transport call bound
+// (internal/messaging) and the Google supervisor's 75 s probe timeout so an
+// unanswered GetConversation, MarkRead, SendMessage, SendReaction, or probe
+// returns libgm.ErrPhoneNotResponding before the outer bound expires.
 const RequestTimeout = 35 * time.Second
+
+// WholeCallTimeout bounds a single adapter-managed libgm RPC (HTTP relay POST
+// plus phone wait) via context.WithTimeout so even a slow relay POST followed
+// by a silent phone still finishes strictly inside the outbox dispatcher's
+// 60 s transport call bound with margin. Because WholeCallTimeout exceeds
+// RequestTimeout, normal silent-phone calls hit libgm.ErrPhoneNotResponding
+// naturally at RequestTimeout first.
+const WholeCallTimeout = RequestTimeout + 10*time.Second
 
 type Client struct {
 	GM     *libgm.Client
 	Logger zerolog.Logger
 }
 
-// httpSettings mirrors the old fork's HTTP client: 20 s for response headers.
-// Upstream libgm (v0.2611) fixes the phone-response timeout at 60 s and no
-// longer exposes SetRequestTimeout, so RequestTimeout is not applied here.
+// httpSettings mirrors the fork's HTTP client timeouts: 2-minute whole-request
+// timeout (GlobalTimeout, covering stalled response bodies), 10 s TCP dialer
+// installed via WithDialTimeout, 10 s TLS handshake, 20 s response-header
+// timeout, and 90 s idle connection timeout. libgm's NewClient derives its
+// long-poll client with WithGlobalTimeout(30 * time.Minute).
 var httpSettings = exhttp.ClientSettings{
-	DialTimeout:           10 * time.Second,
+	GlobalTimeout:         2 * time.Minute,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ResponseHeaderTimeout: 20 * time.Second,
 	IdleConnTimeout:       90 * time.Second,
-}
+}.WithDialTimeout(10 * time.Second)
 
 func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
-	return libgm.NewClient(authData, pushKeys, logger, httpSettings)
+	cli := libgm.NewClient(authData, pushKeys, logger, httpSettings)
+	cli.SetResponseHardTimeout(RequestTimeout)
+	return cli
 }
 
 func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, error) {

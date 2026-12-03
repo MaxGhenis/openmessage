@@ -46,3 +46,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+replace go.mau.fi/mautrix-gmessages => github.com/MaxGhenis/gmessages v0.2611.1-0.20261203194415-bbaccecf5597

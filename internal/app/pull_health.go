@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/maxghenis/openmessage/internal/client"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -30,7 +30,7 @@ const (
 	// GooglePullEmpty: the phone answered with an empty result.
 	GooglePullEmpty GooglePullOutcome = "empty"
 	// GooglePullNoPayload: the phone answered only with frames that carry no
-	// response payload (client.ErrNoResponsePayload).
+	// response payload (libgm.ErrNoResponsePayload).
 	GooglePullNoPayload GooglePullOutcome = "no_payload"
 	// GooglePullError: the pull failed for another reason (transport, auth).
 	GooglePullError GooglePullOutcome = "error"
@@ -130,13 +130,13 @@ func (a *App) GooglePullHealth() *GooglePullHealthSnapshot {
 // answered with its Google-account switch notice instead of data (the phone
 // switched to Google-account pairing; this session is a QR pairing).
 func IsGoogleAccountSwitchError(err error) bool {
-	var payloadErr *client.ResponsePayloadError
+	var payloadErr *libgm.ResponsePayloadError
 	return errors.As(err, &payloadErr) && payloadErr.AccountSwitch
 }
 
 func classifyGooglePull(count int, err error) GooglePullOutcome {
 	switch {
-	case errors.Is(err, client.ErrNoResponsePayload):
+	case errors.Is(err, libgm.ErrNoResponsePayload):
 		return GooglePullNoPayload
 	case err != nil:
 		return GooglePullError

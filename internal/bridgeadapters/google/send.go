@@ -22,50 +22,51 @@ import (
 )
 
 type textSendClient interface {
-	GetConversation(conversationID string) (*gmproto.Conversation, error)
-	SendMessage(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+	GetConversation(ctx context.Context, conversationID string) (*gmproto.Conversation, error)
+	SendMessage(ctx context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 }
 
 var textSendClientFor = func(cli *client.Client) textSendClient {
-	return gmCompat{cli.GM}
+	return cli.GM
 }
 
 type reactionSendClient interface {
-	GetConversation(conversationID string) (*gmproto.Conversation, error)
-	SendReaction(payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
+	GetConversation(ctx context.Context, conversationID string) (*gmproto.Conversation, error)
+	SendReaction(ctx context.Context, payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
 }
 
 var reactionSendClientFor = func(cli *client.Client) reactionSendClient {
-	return gmCompat{cli.GM}
+	return cli.GM
 }
 
 type readSendClient interface {
-	MarkRead(conversationID, messageID string) error
+	MarkRead(ctx context.Context, conversationID, messageID string) error
 }
 
 var readSendClientFor = func(cli *client.Client) readSendClient {
-	return gmCompat{cli.GM}
+	return cli.GM
 }
 
 type downloadClient interface {
-	DownloadMedia(mediaID string, key []byte) ([]byte, string, error)
+	DownloadMedia(ctx context.Context, mediaID string, key []byte) ([]byte, string, error)
 }
 
-type downloadClientFunc func(mediaID string, key []byte) ([]byte, string, error)
+type downloadClientFunc func(ctx context.Context, mediaID string, key []byte) ([]byte, string, error)
 
-func (f downloadClientFunc) DownloadMedia(mediaID string, key []byte) ([]byte, string, error) {
-	return f(mediaID, key)
+func (f downloadClientFunc) DownloadMedia(ctx context.Context, mediaID string, key []byte) ([]byte, string, error) {
+	return f(ctx, mediaID, key)
 }
 
 var downloadClientFor = func(cli *client.Client) downloadClient {
 	if cli == nil || cli.GM == nil {
 		return nil
 	}
-	// The pinned libgm fork exposes DownloadMedia(string, []byte)
-	// ([]byte, error), with no MIME result. Adapt that actual return shape to
-	// the lifecycle seam; the shim consequently falls back to MediaRef.MIME.
-	return downloadClientFunc(func(mediaID string, key []byte) ([]byte, string, error) {
-		rc, err := cli.GM.DownloadMedia(context.Background(), mediaID, key)
+	// libgm's DownloadMedia returns a decrypted io.ReadCloser with no MIME
+	// result. Forward the operation context so cancellation aborts stalled
+	// response body reads and closes the reader; the shim falls back to
+	// MediaRef.MIME.
+	return downloadClientFunc(func(ctx context.Context, mediaID string, key []byte) ([]byte, string, error) {
+		rc, err := cli.GM.DownloadMedia(ctx, mediaID, key)
 		if err != nil {
 			return nil, "", err
 		}
@@ -160,13 +161,35 @@ func unsupportedGoogleOpaqueError(fingerprint string, cause error) bridge.OpErro
 }
 
 type mediaSendClient interface {
-	UploadMedia(data []byte, filename, mime string) (*gmproto.MediaContent, error)
-	GetConversation(conversationID string) (*gmproto.Conversation, error)
-	SendMessage(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+	UploadMedia(ctx context.Context, data []byte, filename, mime string) (*gmproto.MediaContent, error)
+	GetConversation(ctx context.Context, conversationID string) (*gmproto.Conversation, error)
+	SendMessage(ctx context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 }
 
 var mediaSendClientFor = func(cli *client.Client) mediaSendClient {
-	return gmCompat{cli.GM}
+	return cli.GM
+}
+
+// getConversationBounded enforces a whole-lookup deadline (default
+// client.WholeCallTimeout = 45 s) inside the outbox dispatcher's 60 s transport
+// call bound. Normal silent-phone calls hit libgm's 35 s ResponseHardTimeout
+// first and return libgm.ErrPhoneNotResponding directly; this outer deadline
+// ensures even a slow relay HTTP POST plus a silent phone still finishes
+// inside 60 s so the dispatcher preserves DispatchNotCalled and safe retry.
+// Boundary auth errors, payload errors, and HTTP relay timeouts (*url.Error or
+// response body read errors) are never misclassified as ErrPhoneNotResponding.
+func (a *Adapter) getConversationBounded(
+	ctx context.Context,
+	getConv func(context.Context, string) (*gmproto.Conversation, error),
+	conversationID string,
+) (*gmproto.Conversation, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancel()
+	conversation, err := getConv(lookupCtx, conversationID)
+	if isPhoneWaitDeadline(lookupCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
+		return nil, fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
+	}
+	return conversation, err
 }
 
 // refuseMovedThread refuses an operation whose Google thread now names other
@@ -252,7 +275,7 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, *held
 	}
 
-	conversation, err := transport.GetConversation(req.Conversation.RemoteID)
+	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -291,7 +314,7 @@ func (a *Adapter) SendText(
 		sim,
 		req.RequestID,
 	)
-	response, err := transport.SendMessage(payload)
+	response, err := transport.SendMessage(ctx, payload)
 	if err != nil {
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("send Google text: %w", err),
@@ -360,7 +383,7 @@ func (a *Adapter) SendReaction(
 		return bridge.SendResult{}, *held
 	}
 
-	conversation, err := transport.GetConversation(req.Conversation.RemoteID)
+	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -393,7 +416,7 @@ func (a *Adapter) SendReaction(
 		string(req.Action),
 		sim,
 	)
-	response, err := transport.SendReaction(payload)
+	response, err := transport.SendReaction(ctx, payload)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
 			fmt.Errorf("send Google reaction: %w", err),
@@ -482,7 +505,12 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 	}
 
 	messageID := req.Messages[len(req.Messages)-1].RemoteID
-	if err := transport.MarkRead(req.Conversation.RemoteID, messageID); err != nil {
+	readCtx, cancelRead := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancelRead()
+	if err := transport.MarkRead(readCtx, req.Conversation.RemoteID, messageID); err != nil {
+		if isPhoneWaitDeadline(readCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
+			err = fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
+		}
 		failure := a.classifyReadTransportError(
 			fmt.Errorf("mark Google conversation read: %w", err),
 			"google_mark_read_failed",
@@ -532,7 +560,7 @@ func (a *Adapter) DownloadMedia(
 	if err != nil {
 		return bridge.MediaStream{}, err
 	}
-	data, transportMIME, err := transport.DownloadMedia(decoded.mediaID, decoded.key)
+	data, transportMIME, err := transport.DownloadMedia(ctx, decoded.mediaID, decoded.key)
 	if err != nil {
 		return bridge.MediaStream{}, a.classifyDownloadTransportError(
 			fmt.Errorf("download Google media: %w", err),
@@ -609,7 +637,7 @@ func (a *Adapter) SendMedia(
 
 	// Look the conversation up before uploading: a phone that doesn't answer
 	// the lookup then costs no upload, however often the intent probes it.
-	conversation, err := transport.GetConversation(req.Conversation.RemoteID)
+	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -633,7 +661,7 @@ func (a *Adapter) SendMedia(
 	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
-	media, err := transport.UploadMedia(data, req.Filename, req.MIME)
+	media, err := transport.UploadMedia(ctx, data, req.Filename, req.MIME)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("upload Google media: %w", err),
@@ -663,7 +691,7 @@ func (a *Adapter) SendMedia(
 		sim,
 		req.RequestID,
 	)
-	response, err := transport.SendMessage(payload)
+	response, err := transport.SendMessage(ctx, payload)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("send Google media: %w", err),
@@ -709,7 +737,7 @@ func (a *Adapter) SendMedia(
 			sim,
 			req.RequestID+":caption",
 		)
-		captionResponse, err := transport.SendMessage(captionPayload)
+		captionResponse, err := transport.SendMessage(ctx, captionPayload)
 		if err != nil {
 			failure := a.classifyMediaTransportError(
 				fmt.Errorf("send Google media caption: %w", err),

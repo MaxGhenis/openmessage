@@ -136,12 +136,12 @@ func TestFailFastStopsAfterFirstUnansweredRequest(t *testing.T) {
 }
 
 func TestFailFastLetsOtherErrorsThrough(t *testing.T) {
-	payloadErr := errors.New("response had no payload")
+	payloadErr := &libgm.ResponsePayloadError{Action: gmproto.ActionType_LIST_CONVERSATIONS, AccountSwitch: true}
 	authErr := errors.New("HTTP 401: invalid authentication credentials")
 	inner := &scriptedGMClient{errs: []error{payloadErr, authErr, errors.New("network down")}}
 	gm := newFailFastGMClient(inner)
 	errs := callAll(gm)
-	if errs[0] != payloadErr {
+	if !errors.Is(errs[0], libgm.ErrNoResponsePayload) || !IsGoogleAccountSwitchError(errs[0]) {
 		t.Fatalf("payload error changed: %v", errs[0])
 	}
 	if errs[1] != authErr {
@@ -166,7 +166,7 @@ func TestFailFastPropertyOverRandomScripts(t *testing.T) {
 	outcomes := []func() error{
 		func() error { return nil },
 		func() error { return errors.New("transient") },
-		func() error { return errors.New("response had no payload") },
+		func() error { return &libgm.ResponsePayloadError{Action: gmproto.ActionType_LIST_MESSAGES} },
 		func() error { return unanswered(libgm.ErrPhoneNotResponding) },
 		func() error { return unanswered(libgm.ErrConnectionClosed) },
 		// Wrapped, as a caller might wrap it before it reaches the client.

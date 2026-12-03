@@ -20,7 +20,7 @@ import (
 )
 
 func noPayloadErr(accountSwitch bool) error {
-	return &client.ResponsePayloadError{
+	return &libgm.ResponsePayloadError{
 		Action:        gmproto.ActionType_LIST_CONVERSATIONS,
 		Frames:        1,
 		AccountSwitch: accountSwitch,
@@ -179,7 +179,7 @@ func referenceSignal(events []pullEvent) (signal bool, consecutive int) {
 		if !counted {
 			continue
 		}
-		var payloadErr *client.ResponsePayloadError
+		var payloadErr *libgm.ResponsePayloadError
 		isNoPayload := errors.As(e.err, &payloadErr)
 		switch {
 		case e.err == nil && e.count > 0:
@@ -291,7 +291,7 @@ func TestBackfillAndReconcileRecordPulls(t *testing.T) {
 	mock.listConvErrors = map[gmproto.ListConversationsRequest_Folder]error{
 		gmproto.ListConversationsRequest_INBOX: noPayloadErr(false),
 	}
-	if err := a.Backfill(); !errors.Is(err, client.ErrNoResponsePayload) {
+	if err := a.Backfill(); !errors.Is(err, libgm.ErrNoResponsePayload) {
 		t.Fatalf("Backfill err = %v, want ErrNoResponsePayload", err)
 	}
 	if h := a.GooglePullHealth(); h.LastOutcome != GooglePullNoPayload || h.ConsecutiveDataless != 2 {
@@ -303,7 +303,7 @@ func TestTargetedBackfillRecordsLookup(t *testing.T) {
 	mock := &mockGMClient{getOrCreateErrs: map[string]error{"+15550000000": noPayloadErr(true)}}
 	a := newTestApp(t, mock)
 	a.SetGoogleConversationCounter(func() (int, error) { return 1044, nil })
-	if err := a.BackfillConversationByPhone("+15550000000"); !errors.Is(err, client.ErrNoResponsePayload) {
+	if err := a.BackfillConversationByPhone("+15550000000"); !errors.Is(err, libgm.ErrNoResponsePayload) {
 		t.Fatalf("err = %v", err)
 	}
 	if h := a.GooglePullHealth(); h.LastTrigger != "targeted" || !h.EmptyWithLocalHistory || !h.AccountSwitch {

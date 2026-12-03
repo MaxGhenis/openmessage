@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -27,9 +28,9 @@ import (
 
 type transportClient interface {
 	SetEventHandler(libgm.EventHandler)
-	Connect() error
+	Connect(ctx context.Context) error
 	Disconnect()
-	NotifyDittoActivity() (<-chan *libgm.IncomingRPCMessage, error)
+	Probe(ctx context.Context) error
 }
 
 type clientFactory func() (*client.Client, transportClient, error)
@@ -51,6 +52,50 @@ type Adapter struct {
 	// silence holds Google intents while the phone is not answering them
 	// (phone_silence.go).
 	silence phoneSilence
+
+	// Test seam for deterministic whole-call deadline tests without sleeping.
+	lookupTimeoutOverride time.Duration
+}
+
+func (a *Adapter) lookupTimeout() time.Duration {
+	if a != nil && a.lookupTimeoutOverride > 0 {
+		return a.lookupTimeoutOverride
+	}
+	return client.WholeCallTimeout
+}
+
+// isHTTPTransportError reports whether err came from the HTTP relay leg
+// (TCP/TLS/header/body failure or an HTTP error status) rather than from
+// waiting for the phone after Google's relay accepted the request.
+func isHTTPTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) {
+		return true
+	}
+	var reqErr events.RequestError
+	if errors.As(err, &reqErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "failed to read response body")
+}
+
+// isPhoneWaitDeadline reports whether a child context timeout expired while
+// waiting for the phone after Google's relay accepted the HTTP POST (rather
+// than failing during the HTTP POST itself or racing a non-timeout error such
+// as HTTP 401 or a payload-less response error).
+func isPhoneWaitDeadline(callCtx, parentCtx context.Context, err error) bool {
+	return err != nil &&
+		callCtx.Err() == context.DeadlineExceeded &&
+		parentCtx.Err() == nil &&
+		errors.Is(err, context.DeadlineExceeded) &&
+		!isHTTPTransportError(err)
 }
 
 func New(accountID string, host *app.App, canRepair func() bool) *Adapter {
@@ -93,7 +138,7 @@ func (a *Adapter) loadClient() (*client.Client, transportClient, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("create Google client: %w", err)
 	}
-	return legacy, gmCompat{legacy.GM}, nil
+	return legacy, gmTransport{legacy.GM}, nil
 }
 
 func (a *Adapter) Start(
@@ -198,7 +243,7 @@ func (a *Adapter) Start(
 	// its first sends for the rest of the old probe window.
 	a.phoneRecovered("new_generation")
 
-	if err := transport.Connect(); err != nil {
+	if err := transport.Connect(ctx); err != nil {
 		failure := a.classifyTransportError(err, "connect", "connect_failed")
 		r.applyFailureStatus(failure)
 		r.closeAdmission()
@@ -368,44 +413,55 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if ctx == nil {
 		return bridge.Liveness{}, errors.New("google probe: nil context")
 	}
-	response, err := r.transport.NotifyDittoActivity()
-	if err != nil {
-		failure := r.adapter.classifyTransportError(err, "probe", "google_probe_send_failed")
-		return bridge.Liveness{}, failure
-	}
-	if liveness, activity := r.probeActivity(); liveness.Detail == "phone_not_responding" {
-		// NotifyDittoActivity is answered by the Android phone, not by the
-		// Google long-poll service. Once libgm's own pinger has established
-		// that the phone is offline, an absent response is expected and must
-		// not turn a healthy linked-device generation into reconnect churn.
-		return liveness, nil
-	} else {
-		select {
-		case _, ok := <-response:
-			if !ok {
-				return bridge.Liveness{}, bridge.OpError{
-					Class:       bridge.FailureTransient,
-					Operation:   "probe",
-					Fingerprint: "google_probe_response_closed",
-					Cause:       errors.New("Google liveness response closed"),
-				}
-			}
-			return bridge.Liveness{AliveAt: time.Now(), Detail: "notify_ditto_activity"}, nil
-		case <-activity:
-			// A pinger or long-poll event racing the probe is direct evidence
-			// that the client machinery is still running. In particular, a
-			// PhoneNotResponding event proves the missing probe response is a
-			// phone-reachability condition rather than a dead Google link.
-			liveness, _ := r.probeActivity()
-			return liveness, nil
-		case <-r.stopped:
-			return bridge.Liveness{}, errors.New("Google generation ended during liveness probe")
-		case <-ctx.Done():
-			if liveness, _ := r.probeActivity(); liveness.Detail == "phone_not_responding" {
-				return liveness, nil
+	_, activity := r.probeActivity()
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	probeDone := make(chan error, 1)
+	go func() {
+		probeDone <- r.transport.Probe(probeCtx)
+	}()
+
+	select {
+	case err := <-probeDone:
+		if err == nil {
+			return bridge.Liveness{AliveAt: time.Now(), Detail: "is_bugle_default"}, nil
+		}
+		if errors.Is(err, libgm.ErrPhoneNotResponding) {
+			// libgm only returns ErrPhoneNotResponding after Google's relay
+			// accepted the probe HTTP POST (200 OK) and the phone failed to
+			// answer within ResponseHardTimeout (35 s). Keep the healthy
+			// linked-device generation alive even if libgm's 4-minute pinger
+			// has not emitted PhoneNotResponding yet.
+			return bridge.Liveness{AliveAt: time.Now(), Detail: "phone_not_responding"}, nil
+		}
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && !isHTTPTransportError(err) {
+			if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+				return cur, nil
 			}
 			return bridge.Liveness{}, ctx.Err()
 		}
+		// Surface underlying RPC errors (including HTTP 401 and stalled relay
+		// HTTP dial/TLS/header timeouts) intact so classifyTransportError
+		// routes expired cookies to credential repair and retires dead relay
+		// connections.
+		failure := r.adapter.classifyTransportError(err, "probe", "google_probe_send_failed")
+		return bridge.Liveness{}, failure
+	case <-activity:
+		// A pinger or long-poll event racing the probe is direct evidence
+		// that the client machinery is still running. In particular, a
+		// PhoneNotResponding event proves the missing probe response is a
+		// phone-reachability condition rather than a dead Google link.
+		cur, _ := r.probeActivity()
+		return cur, nil
+	case <-r.stopped:
+		return bridge.Liveness{}, errors.New("Google generation ended during liveness probe")
+	case <-ctx.Done():
+		if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+			return cur, nil
+		}
+		return bridge.Liveness{}, ctx.Err()
 	}
 }
 
