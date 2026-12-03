@@ -20,7 +20,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const failureRecordTimeout = 5 * time.Second
+const (
+	failureRecordTimeout = 5 * time.Second
+	mediaDownloadTimeout = 5 * time.Minute
+)
 
 // NotReadyGrace is how long after an attachment's row is created its
 // transport may go on naming no media (bridge.ErrMediaNotReady) before a
@@ -167,8 +170,14 @@ func (s *Service) Resolve(ctx context.Context, command DownloadCommand) (Descrip
 	}
 
 	key := row.MessageID + "\x00" + strconv.FormatInt(row.Ordinal, 10)
+	// Detach the shared download from any single HTTP caller's cancelable
+	// context so an aborted Range/HEAD probe does not cancel a peer request
+	// coalesced onto the same singleflight download.
+	downloadBase := context.WithoutCancel(ctx)
 	_, err, _ = s.group.Do(key, func() (any, error) {
-		return s.download(ctx, row)
+		downloadCtx, cancel := context.WithTimeout(downloadBase, mediaDownloadTimeout)
+		defer cancel()
+		return s.download(downloadCtx, row)
 	})
 	if err != nil {
 		return Descriptor{}, err
@@ -344,6 +353,9 @@ func (s *Service) recordFailure(
 	row sqlite.MessageAttachment,
 	failure error,
 ) error {
+	if errors.Is(failure, context.Canceled) {
+		return failure
+	}
 	if row.LastError != nil && strings.HasPrefix(*row.LastError, sqlite.ReceiveAttachmentErrorPrefix) {
 		// A transient failure (the transport offline, say) says nothing new
 		// about this attachment; keep the transport's receive-time report.

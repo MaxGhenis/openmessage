@@ -2059,6 +2059,140 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
 
+test('shows Video unavailable and stays hidden if a video errors after loadedmetadata', async ({ page }) => {
+  const state = {
+    version: '0123456789ab',
+    answer: () => ({ status: 200 }),
+  };
+  const thread = await lateVideoThread(page, state);
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+
+  // Simulate a post-metadata decode/seek failure (readyState >= 1 with el.error set).
+  state.answer = () => ({ status: 404, error: 'gone during seek' });
+  await video.evaluate(el => {
+    Object.defineProperty(el, 'error', { configurable: true, get: () => ({ code: 3, message: 'MEDIA_ERR_DECODE' }) });
+    el.dispatchEvent(new Event('error'));
+  });
+
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(video).toBeHidden();
+
+  // Trigger a thread re-render and verify hydrateMediaElements does not unhide the errored video.
+  state.neighbourBody = 'Still broken after re-render?';
+  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?', { timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(video).toBeHidden();
+});
+
+test('stops retrying and shows Video unavailable on post-metadata decode error when HEAD stays 200', async ({ page }) => {
+  const state = {
+    version: '0123456789ab',
+    answer: () => ({ status: 200 }),
+  };
+  const thread = await lateVideoThread(page, state);
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+
+  // Trigger decode failure after loadedmetadata while server HEAD continues returning 200.
+  await video.evaluate(el => {
+    let fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+    Object.defineProperty(el, 'error', { configurable: true, get: () => fakeError });
+    const origLoad = el.load.bind(el);
+    el.load = () => {
+      fakeError = null;
+      return origLoad();
+    };
+    el.__triggerDecodeError = () => {
+      fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+      el.dispatchEvent(new Event('error'));
+    };
+    el.dispatchEvent(new Event('error'));
+  });
+  await expect(thread.message.locator('.msg-media-loading.show-label')).toContainText('Waiting for video...');
+  // Wait for ?retry=1 load (which re-fires loadedmetadata), then fail decoding a second time.
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/, { timeout: 10_000 });
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await video.evaluate(el => el.__triggerDecodeError());
+
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable', { timeout: 10_000 });
+  await expect(video).toBeHidden();
+  await page.waitForTimeout(3_000);
+  expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD']);
+});
+
+test('hydrates a queued pending video preview after page reload', async ({ page }) => {
+  const pageErrors = [];
+  const blobFailures = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('requestfailed', req => {
+    if (req.url().startsWith('blob:')) {
+      blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);
+    }
+  });
+  page.on('console', msg => {
+    if (msg.type() === 'error' && /ERR_FILE_NOT_FOUND|blob:|MEDIA_ERR|Failed to flush/i.test(msg.text())) {
+      blobFailures.push(msg.text());
+    }
+  });
+
+  let needsRepair = true;
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: true,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: needsRepair },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    }),
+  }));
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#file-input').setInputFiles({
+    name: 'queued-clip.webm',
+    mimeType: 'video/webm',
+    buffer: tinyWebM,
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').last().locator('video[src^="blob:"]')).toBeVisible();
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  const latestMessage = page.locator('#messages-area .msg').last();
+  const video = latestMessage.locator('video[src^="blob:"]');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(latestMessage.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({ readyState: el.readyState, width: el.videoWidth })))
+    .toEqual({ readyState: expect.any(Number), width: 16 });
+  expect(await video.evaluate(el => el.readyState)).toBeGreaterThanOrEqual(1);
+
+  // Recover status so flushQueuedSends executes removeQueuedSend cleanly without blob: errors.
+  needsRepair = false;
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), {
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  });
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(page.locator('#messages-area .msg').last().locator('video[src^="/api/media/"]')).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('#messages-area .msg .msg-media-loading.is-error')).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+  expect(blobFailures).toEqual([]);
+});
+
 test('ignores duplicate composer submissions while media send is in flight', async ({ page }) => {
   let sendMediaRequests = 0;
   let releaseSend;

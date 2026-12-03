@@ -467,6 +467,29 @@ func TestResolveCanceledTransportStillRecordsFailure(t *testing.T) {
 	}
 }
 
+func TestResolveTransportContextCanceledDoesNotRecordFailure(t *testing.T) {
+	env := newMediaTestEnvironment(t)
+	seedMediaMessage(t, env, "message-ctx-canceled", []sqlite.MessageAttachment{{
+		Ordinal: 0, RemoteID: "remote-ctx-canceled", Filename: "canceled.bin", MIME: "application/octet-stream",
+	}})
+	downloader := &scriptedDownloader{steps: []downloadStep{{
+		err: fmt.Errorf("transport aborted: %w", context.Canceled),
+	}}}
+	service := newMediaTestService(t, env, availableDownloadRegistry(downloader))
+
+	_, err := service.Resolve(context.Background(), DownloadCommand{
+		AccountID: "account-1", MessageID: "message-ctx-canceled", Ordinal: 0,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resolve() error = %v, want context.Canceled", err)
+	}
+	assertPendingWithoutBlob(t, env, "message-ctx-canceled", 0)
+	lastError := attachmentLastError(t, env.dbPath, "message-ctx-canceled", 0)
+	if lastError.Valid {
+		t.Fatalf("context.Canceled recorded last_error = %q, want NULL", lastError.String)
+	}
+}
+
 func TestResolveAccountFenceDoesNotLeakOrFetch(t *testing.T) {
 	env := newMediaTestEnvironment(t)
 	seedMediaMessage(t, env, "message-fenced", []sqlite.MessageAttachment{{

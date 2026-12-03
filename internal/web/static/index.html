@@ -6961,6 +6961,28 @@ body::after {
     return loader && loader.classList && loader.classList.contains('msg-media-loading') ? loader : null;
   }
 
+  function ensureMediaLoader(el, kind) {
+    const existing = mediaLoaderFor(el);
+    if (existing) return existing;
+    const parent = el && el.parentElement;
+    if (!parent) return null;
+    const loader = document.createElement('div');
+    loader.className = 'msg-media-loading';
+    const msgNode = el.closest('[data-msg-id]');
+    if (msgNode && msgNode.dataset.msgId) {
+      loader.dataset.msgId = msgNode.dataset.msgId;
+    }
+    loader.dataset.kind = kind;
+    const spinner = document.createElement('div');
+    spinner.className = 'spinner';
+    const text = document.createElement('span');
+    text.className = 'msg-media-loading-text';
+    text.textContent = kind === 'video' ? 'Fetching video...' : 'Fetching image...';
+    loader.append(spinner, text);
+    parent.insertBefore(loader, el);
+    return loader;
+  }
+
   function clearMediaLoaderTimer(loader) {
     if (!loader) return;
     const timer = pendingMediaLoaderTimers.get(loader);
@@ -6986,8 +7008,13 @@ body::after {
 
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
-    delete el.dataset.mediaRetries;
-    delete el.dataset.mediaHeadOk;
+    if (el.tagName !== 'VIDEO') {
+      // Keep video retry/HEAD budget on the node so post-metadata decode errors
+      // (where headers re-parse on ?retry=1) still hit the retry cap instead of
+      // resetting and looping every 2s.
+      delete el.dataset.mediaRetries;
+      delete el.dataset.mediaHeadOk;
+    }
     el.style.display = '';
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
@@ -7016,9 +7043,10 @@ body::after {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
+    delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.style.display = 'none';
-    const loader = mediaLoaderFor(el);
+    const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
     loader.classList.remove('show-label');
@@ -7071,8 +7099,9 @@ body::after {
       return;
     }
     mediaRetriesInFlight.add(el);
+    delete el.dataset.mediaLoaded;
     el.style.display = 'none';
-    const loader = mediaLoaderFor(el);
+    const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (loader) {
       loader.classList.remove('is-error');
@@ -7101,14 +7130,16 @@ body::after {
       const kind = el.tagName === 'VIDEO' ? 'video' : 'image';
       if (el.dataset.mediaHydrated !== 'true') {
         el.dataset.mediaHydrated = 'true';
-        el.addEventListener('load', () => handleMediaLoad(el));
+        el.addEventListener('load', () => {
+          if (!el.error) handleMediaLoad(el);
+        });
         el.addEventListener('loadedmetadata', () => {
-          if (el.tagName === 'VIDEO') {
+          if (el.tagName === 'VIDEO' && !el.error) {
             handleMediaLoad(el);
           }
         });
         el.addEventListener('loadeddata', () => {
-          handleMediaLoad(el);
+          if (!el.error) handleMediaLoad(el);
         });
         el.addEventListener('error', () => handleMediaError(el, kind));
       }
@@ -7119,9 +7150,9 @@ body::after {
         // with no intrinsic size is complete with naturalWidth 0 too, so this
         // runs once for it at most: the reload's load event marks it loaded.
         handleMediaError(el, kind);
-      } else if (el.tagName === 'VIDEO' && el.readyState >= 1) {
+      } else if (el.tagName === 'VIDEO' && el.readyState >= 1 && !el.error && el.dataset.mediaLoaded !== 'true' && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
         handleMediaLoad(el);
-      } else if (el.tagName === 'VIDEO' && el.error && el.dataset.mediaLoaded !== 'true' && el.dataset.mediaFailed !== 'true') {
+      } else if (el.tagName === 'VIDEO' && el.error && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
         handleMediaError(el, kind);
       }
     });
@@ -9976,13 +10007,13 @@ body::after {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
     saveQueuedSends();
-    await deletePendingSendFile(id);
     if (item && activeConvoId === item.conversation_id) {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
       updateLoadedMessageBounds();
       lastThreadSignature = null;
       renderLoadedMessages({stickToBottom: true});
     }
+    await deletePendingSendFile(id);
   }
 
   async function enqueueQueuedSend(item, file = null) {
@@ -10957,6 +10988,8 @@ body::after {
       msg.MediaID || '',
       msg.MimeType || '',
       msg.media_version || '',
+      msg.media_unavailable || '',
+      msg._pendingFileURL || '',
       msg.Body || '',
       sourcePlatformOf(msg),
       state.v2Primary === true && String(msg.Status || '').toUpperCase() === 'SENT' ? 'v2-sent' : '',

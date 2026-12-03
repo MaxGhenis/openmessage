@@ -794,6 +794,10 @@ func v1ErrorResponse(err error) (int, string) {
 		errors.Is(err, media.ErrNotFound),
 		errors.Is(err, fs.ErrNotExist):
 		return http.StatusNotFound, "not found"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "request timed out"
+	case errors.Is(err, context.Canceled):
+		return 499, "request canceled"
 	case errors.Is(err, messaging.ErrInvalidCommand):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, messaging.ErrTooLarge), errors.Is(err, media.ErrTooLarge):
@@ -897,18 +901,27 @@ func writeV2BlobMediaResponse(w http.ResponseWriter, r *http.Request, blobs *blo
 }
 
 func writeMediaReaderResponse(w http.ResponseWriter, r *http.Request, reader io.Reader, filename, declaredMIME string) error {
+	if reader == nil {
+		return fmt.Errorf("media reader is nil")
+	}
 	if rs, ok := reader.(io.ReadSeeker); ok {
 		sniff := make([]byte, 512)
 		n, err := io.ReadFull(rs, sniff)
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			return err
 		}
+		var size int64 = -1
+		if r == nil {
+			if end, seekErr := rs.Seek(0, io.SeekEnd); seekErr == nil {
+				size = end
+			}
+		}
 		if _, err := rs.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
 		contentType, disposition := resolveMediaServing(declaredMIME, sniff[:n])
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
-		serveMediaReadSeeker(w, r, rs, -1)
+		serveMediaReadSeeker(w, r, rs, size)
 		return nil
 	}
 	data, err := io.ReadAll(reader)
@@ -937,20 +950,29 @@ func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
 	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	var etag string
 	if descriptor.Ref.Hash != "" {
-		etag := `"` + descriptor.Ref.Hash + `"`
+		etag = `"` + descriptor.Ref.Hash + `"`
 		w.Header().Set("ETag", etag)
 		w.Header().Set(importSHA256Header, descriptor.Ref.Hash)
-		if r != nil && etagMatches(r.Header.Get("If-None-Match"), etag) {
+	}
+	if reader == nil {
+		return
+	}
+	if rs, ok := reader.(io.ReadSeeker); ok {
+		serveMediaReadSeeker(w, r, rs, descriptor.Size)
+		return
+	}
+	if etag != "" && r != nil && etagMatches(r.Header.Get("If-None-Match"), etag) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Del("Content-Type")
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-	}
-	if rs, ok := reader.(io.ReadSeeker); ok && r != nil {
-		http.ServeContent(w, r, "", time.Time{}, rs)
+		w.WriteHeader(http.StatusPreconditionFailed)
 		return
 	}
-	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Accept-Ranges", "none")
 	if descriptor.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(descriptor.Size, 10))
 	}
