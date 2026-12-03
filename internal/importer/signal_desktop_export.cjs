@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert');
 
@@ -160,9 +161,13 @@ class Database {
 }
 
 function main() {
-  const [dbPath, sqlKey, addonPath, sinceArg] = process.argv.slice(2);
-  if (!dbPath || !sqlKey || !addonPath) {
-    throw new Error('usage: signal_desktop_export.cjs <db-path> <sql-key> <addon-path> [since-ms]');
+  const [dbPath, keyArg, addonPath, sinceArg] = process.argv.slice(2);
+  if (!dbPath || !keyArg || !addonPath) {
+    throw new Error('usage: signal_desktop_export.cjs <db-path> <--key-stdin|sql-key> <addon-path> [since-ms]');
+  }
+  const sqlKey = keyArg === '--key-stdin' ? fs.readFileSync(0, 'utf8').trim() : keyArg.trim();
+  if (!/^[0-9a-fA-F]+$/.test(sqlKey)) {
+    throw new Error('missing or invalid SQLCipher hex key');
   }
   const addon = loadAddon(addonPath);
   global.__signalSqlAddon = addon;
@@ -171,10 +176,28 @@ function main() {
   const db = new Database(addon, dbPath);
   try {
     db.pragma(`key = "x'${sqlKey}'"`);
-    db.pragma('journal_mode = WAL');
-    db.pragma('synchronous = FULL');
-    db.pragma('foreign_keys = ON');
+    db.pragma('busy_timeout = 2000');
+    db.pragma('query_only = ON');
     db.initTokenizer();
+
+    let selfNumber = '';
+    let selfServiceId = '';
+    const itemsTable = db.prepare(`SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'items'`).get();
+    if (itemsTable) {
+      const itemRows = db.prepare(`
+        SELECT id, COALESCE(json_extract(json, '$.value'), '') AS val
+        FROM items
+        WHERE id IN ('number_id', 'uuid_id')
+      `).all();
+      for (const row of itemRows) {
+        const val = typeof row.val === 'string' ? row.val.trim() : '';
+        if (row.id === 'number_id' && val) {
+          selfNumber = val;
+        } else if (row.id === 'uuid_id' && val) {
+          selfServiceId = val;
+        }
+      }
+    }
 
     const conversations = db.prepare(`
       SELECT
@@ -266,7 +289,12 @@ function main() {
             `
         ).all();
 
-    process.stdout.write(JSON.stringify({ conversations, messages }));
+    process.stdout.write(JSON.stringify({
+      self_number: selfNumber,
+      self_service_id: selfServiceId,
+      conversations,
+      messages,
+    }));
   } finally {
     db.close();
   }

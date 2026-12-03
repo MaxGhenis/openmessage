@@ -109,15 +109,18 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 		writeSignalDesktopHelperFn = originalWriteHelper
 	}()
 
-	runSignalDesktopHelper = func(_ context.Context, helperPath, nodePath string, args ...string) ([]byte, error) {
+	runSignalDesktopHelper = func(_ context.Context, helperPath, nodePath, sqlKey string, args ...string) ([]byte, error) {
 		if helperPath != "/tmp/helper.cjs" {
 			t.Fatalf("helperPath = %q", helperPath)
 		}
 		if nodePath != "/usr/bin/node" {
 			t.Fatalf("nodePath = %q", nodePath)
 		}
-		if len(args) < 4 {
-			t.Fatalf("expected helper args, got %v", args)
+		if sqlKey != "deadbeef" {
+			t.Fatalf("sqlKey = %q, want deadbeef", sqlKey)
+		}
+		if len(args) < 4 || args[1] != "--key-stdin" {
+			t.Fatalf("expected helper args with --key-stdin, got %v", args)
 		}
 		return raw, nil
 	}
