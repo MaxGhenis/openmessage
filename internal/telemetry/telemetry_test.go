@@ -149,6 +149,10 @@ func TestEachLaunchSendsSavedInstallID(t *testing.T) {
 	var mu sync.Mutex
 	var sent []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("heartbeat method = %q; want %q", r.Method, http.MethodPost)
+			return
+		}
 		var p payload
 		body, _ := io.ReadAll(r.Body)
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -192,8 +196,9 @@ func TestEachLaunchSendsSavedInstallID(t *testing.T) {
 }
 
 // TestInstallIDFollowsTheFile pins the package comment's account of where the
-// ID comes from: a copied file carries the ID to another data dir, and a
-// corrupted or deleted file gets a new one.
+// ID comes from: a copied file carries the ID to another data dir (trimming
+// surrounding whitespace), and a file whose trimmed contents aren't 32 bytes
+// or a deleted file gets a new one.
 func TestInstallIDFollowsTheFile(t *testing.T) {
 	t.Parallel()
 
@@ -204,20 +209,22 @@ func TestInstallIDFollowsTheFile(t *testing.T) {
 	}
 	idPathA := filepath.Join(dirA, "telemetry-id")
 
-	// Copied to another data dir, the file carries the ID along.
+	// Copied to another data dir (even with surrounding whitespace), the file
+	// carries the ID along.
 	dirB := t.TempDir()
 	data, err := os.ReadFile(idPathA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dirB, "telemetry-id"), data, 0o600); err != nil {
+	padded := append(append([]byte(" \t"), data...), '\n')
+	if err := os.WriteFile(filepath.Join(dirB, "telemetry-id"), padded, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := New(dirB, "test", true).installID(); err != nil || got != original {
 		t.Fatalf("install id in a copied data dir = %q (err %v); want %q", got, err, original)
 	}
 
-	// A corrupted file (not 32 bytes after trimming) gets a fresh ID, saved.
+	// A file whose trimmed contents aren't 32 bytes gets a fresh ID, saved.
 	if err := os.WriteFile(idPathA, []byte("too-short\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

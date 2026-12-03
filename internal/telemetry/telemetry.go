@@ -17,12 +17,11 @@
 //     matters only to a caller that reuses a Client; it doesn't survive a
 //     relaunch.
 //   - Anonymous install ID: random, saved at $dataDir/telemetry-id. Each
-//     telemetry-enabled launch reuses the ID in that file when the file is
-//     readable and holds 32 bytes after trimming whitespace; otherwise it
-//     generates and saves a new one. So the ID follows the file: it stays the
-//     same across launches while the file is intact, deleting or corrupting
-//     the file rotates it, and copying the file to another data dir carries
-//     it along. No IP-based identity.
+//     telemetry-enabled launch reuses readable contents that trim to 32 bytes;
+//     otherwise it tries to generate and save a new one. So the ID follows the
+//     file: deleting the file or replacing it with contents that don't trim to
+//     32 bytes rotates it, and copying the file to another data dir carries it
+//     along. No IP-based identity.
 //   - Failure is silent — telemetry must never block app startup.
 package telemetry
 
@@ -143,16 +142,15 @@ func (c *Client) MaybeSend(ctx context.Context, status PlatformStatus) {
 	c.mu.Unlock()
 }
 
-// installID returns this data dir's anonymous ID, which stays the same across
-// launches while $dataDir/telemetry-id is intact. The first call generates 16
-// random bytes, hex-encodes them and
-// writes them to $dataDir/telemetry-id; later calls, in this process or a
-// later launch, read that file back. If the file can't be read, or doesn't
-// hold 32 bytes after trimming whitespace, it generates a fresh ID and
-// overwrites the file. If it can't save the ID (create the data dir or write
-// the file) it returns an error and MaybeSend sends nothing, so no heartbeat
-// carries an ID this process couldn't save. Never tied to any user
-// identifier.
+// installID returns this data dir's anonymous ID, which is reused across
+// launches whenever $dataDir/telemetry-id is readable and trims to 32 bytes.
+// The first call generates 16 random bytes, hex-encodes them, and writes them
+// to $dataDir/telemetry-id; later calls, in this process or a later launch,
+// read that file back. If the file can't be read, or its trimmed contents
+// aren't 32 bytes, it tries to generate a fresh ID and overwrite the file. If
+// it can't save the ID (create the data dir or write the file) it returns an
+// error and MaybeSend sends nothing, so no heartbeat carries an ID this
+// process couldn't save. Never tied to any user identifier.
 func (c *Client) installID() (string, error) {
 	path := filepath.Join(c.dataDir, "telemetry-id")
 	if data, err := os.ReadFile(path); err == nil {

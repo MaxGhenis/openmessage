@@ -25,8 +25,8 @@ services:
       # heartbeats (off by default): each start that gets through serve's
       # startup makes one best-effort attempt. Only "1" enables it; note the
       # singular OPENMESSAGE_ prefix. The install ID is saved in
-      # /data/telemetry-id on the volume, and later starts reuse it while that
-      # file is intact.
+      # /data/telemetry-id on the volume; later starts reuse readable contents
+      # that trim to 32 bytes and otherwise try to generate and save a new one.
       # OPENMESSAGE_TELEMETRY: "1"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:7007/api/status >/dev/null || exit 1"]
