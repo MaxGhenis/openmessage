@@ -24,9 +24,10 @@ var runKeychainLookup = func(ctx context.Context, service, account string) ([]by
 
 // NativeSupported reports whether this build can refresh cookies without an
 // external script: macOS with an allowlisted Chromium browser selected and a
-// readable profile present. The first keychain read may show a one-time
-// "OpenMessage wants to access <Browser> Safe Storage" prompt; Always Allow
-// persists it.
+// readable profile present. Keychain reads execute /usr/bin/security, so
+// macOS may prompt for access to "<Browser> Safe Storage"; prefer one-time
+// "Allow" over "Always Allow" because granting Always Allow to /usr/bin/security
+// applies to that system tool across processes running as the same user.
 func NativeSupported() bool {
 	if _, err := SelectedBrowser(); err != nil {
 		return false

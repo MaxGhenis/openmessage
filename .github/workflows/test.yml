@@ -148,6 +148,9 @@ jobs:
       - name: Build Go backend for Swift smoke
         run: GOWORK=off go build -o "$RUNNER_TEMP/openmessage" .
 
+      - name: Run Darwin-only Go tests
+        run: GOWORK=off go test -count=1 ./internal/googlecookies
+
       - name: Test Swift package
         env:
           OPENMESSAGE_BINARY: ${{ runner.temp }}/openmessage

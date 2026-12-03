@@ -353,6 +353,9 @@ func resolvePairMode(args []string) (pairMode, string, error) {
 		if runtime.GOOS != "darwin" {
 			return "", "", fmt.Errorf("--google-chrome reads Chrome's cookies through the macOS keychain and works only on macOS; use --google-file or --google-stdin")
 		}
+		if _, err := googlecookies.SelectedBrowser(); err != nil {
+			return "", "", fmt.Errorf("--google-chrome: %w", err)
+		}
 		profile := googlecookies.DefaultChromeProfile()
 		if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
 			profile = chromeProfileDir(strings.TrimSpace(args[1]), profile)
