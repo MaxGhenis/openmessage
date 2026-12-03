@@ -730,6 +730,20 @@ func TestSendMediaTransportErrorClassification(t *testing.T) {
 			wantDispatch:    "",
 			wantFingerprint: "whatsapp_send_media_failed",
 		},
+		{
+			name:            "unsupported media before dispatch is terminal",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaUnsupported),
+			wantClass:       bridge.FailureUnsupported,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_unsupported",
+		},
+		{
+			name:            "missing transcoder before dispatch is misconfigured",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscoderUnavailable),
+			wantClass:       bridge.FailureMisconfigured,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcoder_unavailable",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -810,4 +824,56 @@ type errorReader struct {
 
 func (r errorReader) Read([]byte) (int, error) {
 	return 0, r.err
+}
+
+func TestNewWiresSendMediaRequestContextAndPropagatesContext(t *testing.T) {
+	wired := New("whatsapp-primary", &whatsapplive.Bridge{})
+	if wired.sendMediaRequestContext == nil {
+		t.Fatal("New() did not wire the retained SendMediaRequestContext method")
+	}
+
+	type ctxKey string
+	const testKey ctxKey = "trace-id"
+	wantCtx := context.WithValue(context.Background(), testKey, "media-ctx-42")
+	acceptedAt := time.Date(2026, time.July, 13, 15, 4, 5, 0, time.UTC)
+
+	var gotCtxVal any
+	legacyCalled := false
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		sendMediaRequest: func(string, []byte, string, string, string, string, string) (string, time.Time, error) {
+			legacyCalled = true
+			return "", time.Time{}, errors.New("legacy seam must not be called when context seam is wired")
+		},
+		sendMediaRequestContext: func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (string, time.Time, error) {
+			gotCtxVal = ctx.Value(testKey)
+			if conversationID != "whatsapp:15551234567@s.whatsapp.net" || string(data) != "gif-data" || mime != "image/gif" || requestID != "req-ctx-1" {
+				return "", time.Time{}, fmt.Errorf("unexpected args: conv=%q data=%q mime=%q req=%q", conversationID, data, mime, requestID)
+			}
+			return "wa-ctx-id", acceptedAt, nil
+		},
+	}
+
+	res, err := a.SendMedia(wantCtx, bridge.MediaRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Reader:       strings.NewReader("gif-data"),
+		Size:         8,
+		Filename:     "anim.gif",
+		MIME:         "image/gif",
+		RequestID:    "req-ctx-1",
+	})
+	if err != nil {
+		t.Fatalf("SendMedia(): %v", err)
+	}
+	if legacyCalled {
+		t.Fatal("legacy sendMediaRequest was called instead of sendMediaRequestContext")
+	}
+	if gotCtxVal != "media-ctx-42" {
+		t.Fatalf("ctx value = %v, want media-ctx-42", gotCtxVal)
+	}
+	if res.RemoteMessageID != "wa-ctx-id" {
+		t.Fatalf("RemoteMessageID = %q, want wa-ctx-id", res.RemoteMessageID)
+	}
 }

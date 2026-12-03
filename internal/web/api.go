@@ -693,6 +693,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), 501)
 				return
+			case errors.Is(err, whatsapplive.ErrMediaTranscoderUnavailable):
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, err.Error(), 501)
+				return
+			case errors.Is(err, whatsapplive.ErrMediaUnsupported):
+				completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusFailed)
+				httpError(w, err.Error(), http.StatusUnprocessableEntity)
+				return
 			case errors.Is(err, errWhatsAppLocalStore):
 				messageID := ""
 				if msg != nil {
@@ -1976,6 +1984,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		_, _ = w.Write(data)
 	})
 
@@ -1991,6 +2002,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		var req struct {
 			ConversationID string `json:"conversation_id"`
 			URL            string `json:"url"`
+			FallbackGIFURL string `json:"fallback_gif_url"`
+			GIFURL         string `json:"gif_url"`
 			Caption        string `json:"caption"`
 			ReplyToID      string `json:"reply_to_id"`
 			IdempotencyKey string `json:"idempotency_key"`
@@ -2009,7 +2022,24 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		data, filename, mimeType, err := downloadGIFMedia(r.Context(), req.URL, maxGIFSendBytes)
+		fallbackGIFURL := strings.TrimSpace(req.FallbackGIFURL)
+		if fallbackGIFURL == "" {
+			fallbackGIFURL = strings.TrimSpace(req.GIFURL)
+		}
+		targetURL := req.URL
+		if isWhatsAppConversation(convID) && fallbackGIFURL != "" {
+			if parsed, parseErr := validateKlipyMediaURL(targetURL); parseErr == nil && strings.HasSuffix(strings.ToLower(parsed.Path), ".webp") {
+				targetURL = fallbackGIFURL
+			}
+		}
+		data, filename, mimeType, err := downloadGIFMedia(r.Context(), targetURL, maxGIFSendBytes)
+		if err != nil && targetURL != req.URL {
+			data, filename, mimeType, err = downloadGIFMedia(r.Context(), req.URL, maxGIFSendBytes)
+		} else if err == nil && isWhatsAppConversation(convID) && fallbackGIFURL != "" && targetURL != fallbackGIFURL && strings.EqualFold(mimeType, "image/webp") {
+			if fbData, fbFilename, fbMIME, fbErr := downloadGIFMedia(r.Context(), fallbackGIFURL, maxGIFSendBytes); fbErr == nil {
+				data, filename, mimeType = fbData, fbFilename, fbMIME
+			}
+		}
 		if err != nil {
 			httpError(w, err.Error(), 400)
 			return

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +35,7 @@ type gifSearchResult struct {
 	Title      string `json:"title,omitempty"`
 	PreviewURL string `json:"preview_url"`
 	URL        string `json:"url"`
+	GIFURL     string `json:"gif_url,omitempty"`
 	Width      int    `json:"width,omitempty"`
 	Height     int    `json:"height,omitempty"`
 	MimeType   string `json:"mime_type"`
@@ -127,30 +127,51 @@ func parseKlipyGIFResult(item klipyResult) (gifSearchResult, bool) {
 		return gifSearchResult{}, false
 	}
 
-	preview, ok := firstKlipyFormat(formats, "tinygif", "nanogif", "mediumgif", "gif", "webp")
+	preview, ok := firstKlipyFormatMatching(formats, func(f klipyMediaFormat) bool {
+		return withinGIFSizeLimit(f, maxGIFPreviewBytes)
+	}, "tinygif", "nanogif", "mediumgif", "gif", "webp")
+	if !ok {
+		preview, ok = firstKlipyFormatMatching(formats, func(f klipyMediaFormat) bool {
+			return strings.TrimSpace(f.URL) != ""
+		}, "tinygif", "nanogif", "mediumgif", "gif", "webp")
+	}
 	if !ok || strings.TrimSpace(preview.URL) == "" {
 		return gifSearchResult{}, false
 	}
 
-	full, ok := formats["gif"]
+	gifFormat, hasGIF := selectKlipyGIFFormat(formats)
+	webpFormat, hasWebP := selectKlipyWebPFormat(formats, hasGIF)
+
+	var full klipyMediaFormat
 	mimeType := "image/gif"
-	if !ok || strings.TrimSpace(full.URL) == "" {
-		full, ok = firstKlipyFormat(formats, "mediumgif", "webp", "tinygif", "nanogif")
-		if !ok || strings.TrimSpace(full.URL) == "" {
-			return gifSearchResult{}, false
-		}
-		if strings.Contains(strings.ToLower(full.URL), ".webp") {
+	switch {
+	case hasGIF && !hasWebP:
+		full = gifFormat
+	case !hasGIF && hasWebP:
+		full = webpFormat
+		mimeType = "image/webp"
+	case hasGIF && hasWebP:
+		hasHighResGIF := isSendableKlipyGIFFormat(formats["gif"]) || isSendableKlipyGIFFormat(formats["mediumgif"])
+		if webpFormat.Size == 0 || gifFormat.Size == 0 || webpFormat.Size < gifFormat.Size || !hasHighResGIF {
+			full = webpFormat
 			mimeType = "image/webp"
+		} else {
+			full = gifFormat
 		}
+	default:
+		return gifSearchResult{}, false
 	}
 
-	if medium, ok := formats["mediumgif"]; ok && strings.TrimSpace(medium.URL) != "" && full.Size > klipyPreferredSizeLimit {
-		full = medium
-		mimeType = "image/gif"
-	}
-	if webp, ok := formats["webp"]; ok && strings.TrimSpace(webp.URL) != "" && (full.Size == 0 || webp.Size == 0 || webp.Size < full.Size) {
-		full = webp
+	if isKlipyWebPURL(full.URL) {
 		mimeType = "image/webp"
+	}
+
+	gifFallbackURL := ""
+	if hasGIF && mimeType != "image/gif" {
+		candidateURL := strings.TrimSpace(gifFormat.URL)
+		if candidateURL != strings.TrimSpace(full.URL) {
+			gifFallbackURL = candidateURL
+		}
 	}
 
 	width, height := klipyDimensions(full)
@@ -168,16 +189,59 @@ func parseKlipyGIFResult(item klipyResult) (gifSearchResult, bool) {
 		Title:      title,
 		PreviewURL: strings.TrimSpace(preview.URL),
 		URL:        strings.TrimSpace(full.URL),
+		GIFURL:     gifFallbackURL,
 		Width:      width,
 		Height:     height,
 		MimeType:   mimeType,
 	}, true
 }
 
-func firstKlipyFormat(formats map[string]klipyMediaFormat, names ...string) (klipyMediaFormat, bool) {
+func selectKlipyGIFFormat(formats map[string]klipyMediaFormat) (klipyMediaFormat, bool) {
+	if full, ok := formats["gif"]; ok && isSendableKlipyGIFFormat(full) {
+		if full.Size <= klipyPreferredSizeLimit {
+			return full, true
+		}
+		if medium, ok := formats["mediumgif"]; ok && isSendableKlipyGIFFormat(medium) {
+			return medium, true
+		}
+		return full, true
+	}
+	return firstKlipyFormatMatching(formats, isSendableKlipyGIFFormat, "mediumgif", "tinygif", "nanogif")
+}
+
+func selectKlipyWebPFormat(formats map[string]klipyMediaFormat, hasGIF bool) (klipyMediaFormat, bool) {
+	if webp, ok := formats["webp"]; ok && withinGIFSendLimit(webp) {
+		return webp, true
+	}
+	keys := []string{"gif", "mediumgif"}
+	if !hasGIF {
+		keys = append(keys, "tinygif", "nanogif")
+	}
+	return firstKlipyFormatMatching(formats, func(candidate klipyMediaFormat) bool {
+		return withinGIFSendLimit(candidate) && isKlipyWebPURL(candidate.URL)
+	}, keys...)
+}
+
+func isKlipyWebPURL(rawURL string) bool {
+	return strings.Contains(strings.ToLower(rawURL), ".webp")
+}
+
+func isSendableKlipyGIFFormat(format klipyMediaFormat) bool {
+	return withinGIFSendLimit(format) && !isKlipyWebPURL(format.URL)
+}
+
+func withinGIFSendLimit(format klipyMediaFormat) bool {
+	return withinGIFSizeLimit(format, maxGIFSendBytes)
+}
+
+func withinGIFSizeLimit(format klipyMediaFormat, maxBytes int64) bool {
+	return strings.TrimSpace(format.URL) != "" && (format.Size == 0 || format.Size <= maxBytes)
+}
+
+func firstKlipyFormatMatching(formats map[string]klipyMediaFormat, match func(klipyMediaFormat) bool, names ...string) (klipyMediaFormat, bool) {
 	for _, name := range names {
 		format, ok := formats[name]
-		if ok && strings.TrimSpace(format.URL) != "" {
+		if ok && match(format) {
 			return format, true
 		}
 	}
@@ -232,23 +296,50 @@ func downloadGIFMedia(ctx context.Context, rawURL string, limit int64) ([]byte, 
 	if int64(len(data)) > limit {
 		return nil, "", "", fmt.Errorf("GIF too large (limit %d MB)", limit>>20)
 	}
+	if len(data) == 0 {
+		return nil, "", "", errors.New("GIF provider returned empty content")
+	}
 
-	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
-	if idx := strings.Index(contentType, ";"); idx >= 0 {
-		contentType = strings.TrimSpace(contentType[:idx])
-	}
+	contentType := normalizeGIFMIME(resp.Header.Get("Content-Type"))
+	sniffedType := sniffGIFResponseMIME(data)
 	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = mime.TypeByExtension(path.Ext(parsed.Path))
+		contentType = sniffedType
 	}
-	if contentType == "" {
-		contentType = "image/gif"
-	}
-	if !strings.HasPrefix(strings.ToLower(contentType), "image/") {
+	if !isAllowedGIFDownloadMIME(contentType) || !isAllowedGIFDownloadMIME(sniffedType) {
 		return nil, "", "", errors.New("GIF provider returned non-image content")
 	}
 
 	filename := gifFilename(parsed, contentType)
 	return data, filename, contentType, nil
+}
+
+func normalizeGIFMIME(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.Index(trimmed, ";"); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	return strings.ToLower(trimmed)
+}
+
+func isAllowedGIFDownloadMIME(mimeType string) bool {
+	switch normalizeGIFMIME(mimeType) {
+	case "image/gif", "image/webp", "image/png", "image/jpeg":
+		return true
+	default:
+		return false
+	}
+}
+
+func sniffGIFResponseMIME(data []byte) string {
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	if len(data) > 0 {
+		if detected := normalizeGIFMIME(http.DetectContentType(data[:min(512, len(data))])); detected != "" {
+			return detected
+		}
+	}
+	return "application/octet-stream"
 }
 
 func validateKlipyMediaURL(rawURL string) (*url.URL, error) {

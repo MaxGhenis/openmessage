@@ -3,6 +3,8 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -89,6 +92,9 @@ func TestGIFSearchEndpointReturnsProxiedKlipyResults(t *testing.T) {
 	result := payload.Results[0]
 	if result.URL != "https://media.klipy.com/full.webp" {
 		t.Fatalf("selected URL = %q, want smaller webp", result.URL)
+	}
+	if result.GIFURL != "https://media.klipy.com/medium.gif" {
+		t.Fatalf("fallback GIF URL = %q, want medium.gif", result.GIFURL)
 	}
 	if result.MimeType != "image/webp" {
 		t.Fatalf("mime = %q, want image/webp", result.MimeType)
@@ -207,5 +213,619 @@ func TestSendGIFUsesSignalMediaSender(t *testing.T) {
 	}
 	if string(gotData) != "GIF89a" {
 		t.Fatalf("data = %q, want GIF89a", string(gotData))
+	}
+}
+
+func TestSendGIFToWhatsAppPrefersFallbackGIFOverWebP(t *testing.T) {
+	oldClient := gifHTTPClient
+	var requestedURLs []string
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requestedURLs = append(requestedURLs, r.URL.String())
+		switch r.URL.String() {
+		case "https://media.klipy.com/fake/openmessage.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/gif"}},
+				Body:       io.NopCloser(strings.NewReader("GIF89a-fallback")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/fake/opaque-webp":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/webp"}},
+				Body:       io.NopCloser(strings.NewReader("RIFF\x00\x00\x00\x00WEBP")),
+				Request:    r,
+			}, nil
+		default:
+			t.Fatalf("unexpected download URL = %s", r.URL.String())
+			return nil, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	var gotMIME string
+	var gotData []byte
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			gotMIME = mime
+			gotData = append([]byte(nil), data...)
+			return &db.Message{
+				MessageID:      "whatsapp:gif-1",
+				ConversationID: conversationID,
+				Body:           caption,
+				IsFromMe:       true,
+				TimestampMS:    1234,
+				Status:         "sent",
+				MediaID:        "wa:gif",
+				MimeType:       "video/mp4",
+				ReplyToID:      replyToID,
+				SourcePlatform: "whatsapp",
+			}, nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "whatsapp:120363421977423583@g.us",
+		Name:           "Family",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: .webp URL skips directly to fallback_gif_url.
+	resp, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/openmessage.webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/openmessage.gif",
+		"caption": "gif caption"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if gotMIME != "image/gif" || string(gotData) != "GIF89a-fallback" {
+		t.Fatalf("got mime=%q data=%q, want image/gif GIF89a-fallback", gotMIME, gotData)
+	}
+	if len(requestedURLs) != 1 || requestedURLs[0] != "https://media.klipy.com/fake/openmessage.gif" {
+		t.Fatalf("requested URLs = %v, want only fallback GIF URL", requestedURLs)
+	}
+
+	// Case 2: extensionless URL returning image/webp falls back to fallback_gif_url.
+	requestedURLs = nil
+	gotMIME = ""
+	gotData = nil
+	resp2, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/opaque-webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/openmessage.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp2.StatusCode)
+	}
+	if gotMIME != "image/gif" || string(gotData) != "GIF89a-fallback" {
+		t.Fatalf("got mime=%q data=%q, want image/gif GIF89a-fallback", gotMIME, gotData)
+	}
+}
+
+func TestParseKlipyGIFResultExtensionlessWebPFallsBackToTinyGIF(t *testing.T) {
+	result, ok := parseKlipyGIFResult(klipyResult{
+		ID:    "extless-1",
+		Title: "Extensionless",
+		MediaFormats: map[string]klipyMediaFormat{
+			"tinygif": {URL: "https://media.klipy.com/media/tiny", Size: 12000, Dims: []int{120, 90}},
+			"webp":    {URL: "https://media.klipy.com/media/123", Size: 90000, Dims: []int{320, 240}},
+		},
+	})
+	if !ok {
+		t.Fatal("parseKlipyGIFResult returned false")
+	}
+	if result.URL != "https://media.klipy.com/media/123" {
+		t.Fatalf("URL = %q, want extensionless webp URL", result.URL)
+	}
+	if result.MimeType != "image/webp" {
+		t.Fatalf("MimeType = %q, want image/webp", result.MimeType)
+	}
+	if result.GIFURL != "https://media.klipy.com/media/tiny" {
+		t.Fatalf("GIFURL = %q, want tinygif fallback URL", result.GIFURL)
+	}
+}
+
+func TestSendGIFToWhatsAppSniffsOctetStreamWebPAndMapsRejectionStatus(t *testing.T) {
+	oldClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://media.klipy.com/fake/octet-webp":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("RIFF\x00\x00\x00\x00WEBPVP8 ")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/fake/fallback.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("GIF89a")),
+				Request:    r,
+			}, nil
+		default:
+			t.Fatalf("unexpected download URL = %s", r.URL.String())
+			return nil, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	var nextErr error
+	var gotMIME string
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			gotMIME = mime
+			if nextErr != nil {
+				return nil, nextErr
+			}
+			return &db.Message{
+				MessageID:      "whatsapp:gif-2",
+				ConversationID: conversationID,
+				IsFromMe:       true,
+				TimestampMS:    1234,
+				Status:         "sent",
+				MediaID:        "wa:gif2",
+				MimeType:       "video/mp4",
+				SourcePlatform: "whatsapp",
+			}, nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "whatsapp:120363421977423583@g.us",
+		Name:           "Family",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/octet-webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/fallback.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if gotMIME != "image/gif" {
+		t.Fatalf("gotMIME = %q, want image/gif after sniffing octet-stream WebP and falling back", gotMIME)
+	}
+
+	nextErr = fmt.Errorf("%w: bad gif", whatsapplive.ErrMediaUnsupported)
+	resp422, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/fallback.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp422.Body.Close()
+	if resp422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("ErrMediaUnsupported status = %d, want 422", resp422.StatusCode)
+	}
+
+	nextErr = errors.Join(whatsapplive.ErrMediaTranscoderUnavailable, errors.New("not in PATH"))
+	resp501, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/fallback.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp501.Body.Close()
+	if resp501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("ErrMediaTranscoderUnavailable status = %d, want 501", resp501.StatusCode)
+	}
+}
+
+func TestSelectKlipyGIFFormatAvoidsOversizeGIF(t *testing.T) {
+	t.Run("prefers mediumgif when gif exceeds preferred size", func(t *testing.T) {
+		got, ok := selectKlipyGIFFormat(map[string]klipyMediaFormat{
+			"gif":       {URL: "https://media.klipy.com/big.gif", Size: klipyPreferredSizeLimit + 100},
+			"mediumgif": {URL: "https://media.klipy.com/med.gif", Size: 2_000_000},
+			"tinygif":   {URL: "https://media.klipy.com/tiny.gif", Size: 500_000},
+		})
+		if !ok || got.URL != "https://media.klipy.com/med.gif" {
+			t.Fatalf("got = (%+v, %v), want mediumgif", got, ok)
+		}
+	})
+
+	t.Run("picks tinygif when both gif and mediumgif exceed maxGIFSendBytes", func(t *testing.T) {
+		got, ok := selectKlipyGIFFormat(map[string]klipyMediaFormat{
+			"gif":       {URL: "https://media.klipy.com/huge.gif", Size: maxGIFSendBytes + 10},
+			"mediumgif": {URL: "https://media.klipy.com/huge-med.gif", Size: maxGIFSendBytes + 5},
+			"tinygif":   {URL: "https://media.klipy.com/tiny.gif", Size: 1_500_000},
+		})
+		if !ok || got.URL != "https://media.klipy.com/tiny.gif" {
+			t.Fatalf("got = (%+v, %v), want tinygif", got, ok)
+		}
+	})
+
+	t.Run("avoids oversize mediumgif when gif is still under maxGIFSendBytes", func(t *testing.T) {
+		got, ok := selectKlipyGIFFormat(map[string]klipyMediaFormat{
+			"gif":       {URL: "https://media.klipy.com/ok.gif", Size: klipyPreferredSizeLimit + 500_000},
+			"mediumgif": {URL: "https://media.klipy.com/too-big-med.gif", Size: maxGIFSendBytes + 1},
+		})
+		if !ok || got.URL != "https://media.klipy.com/ok.gif" {
+			t.Fatalf("got = (%+v, %v), want gif under maxGIFSendBytes", got, ok)
+		}
+	})
+}
+
+func TestParseKlipyGIFResultEnforcesMaxGIFSendBytesOnPrimaryAndFallback(t *testing.T) {
+	t.Run("uses tinygif for both URL and avoids oversize gif/mediumgif/webp", func(t *testing.T) {
+		result, ok := parseKlipyGIFResult(klipyResult{
+			ID:    "oversize-1",
+			Title: "Too Big",
+			MediaFormats: map[string]klipyMediaFormat{
+				"gif":       {URL: "https://media.klipy.com/huge.gif", Size: maxGIFSendBytes + 10_000_000},
+				"mediumgif": {URL: "https://media.klipy.com/huge-med.gif", Size: maxGIFSendBytes + 5_000_000},
+				"webp":      {URL: "https://media.klipy.com/huge.webp", Size: maxGIFSendBytes + 6_000_000},
+				"tinygif":   {URL: "https://media.klipy.com/tiny.gif", Size: 1_500_000, Dims: []int{220, 180}},
+			},
+		})
+		if !ok {
+			t.Fatal("parseKlipyGIFResult returned false")
+		}
+		if result.URL != "https://media.klipy.com/tiny.gif" {
+			t.Fatalf("URL = %q, want tinygif within maxGIFSendBytes", result.URL)
+		}
+		if result.MimeType != "image/gif" {
+			t.Fatalf("MimeType = %q, want image/gif", result.MimeType)
+		}
+		if result.GIFURL != "" {
+			t.Fatalf("GIFURL = %q, want empty when URL is already tinygif", result.GIFURL)
+		}
+	})
+
+	t.Run("prefers in-limit webp and sets in-limit tinygif as GIFURL fallback", func(t *testing.T) {
+		result, ok := parseKlipyGIFResult(klipyResult{
+			ID:    "oversize-2",
+			Title: "Big GIF small WebP",
+			MediaFormats: map[string]klipyMediaFormat{
+				"gif":       {URL: "https://media.klipy.com/huge.gif", Size: maxGIFSendBytes + 10_000_000},
+				"mediumgif": {URL: "https://media.klipy.com/huge-med.gif", Size: maxGIFSendBytes + 5_000_000},
+				"webp":      {URL: "https://media.klipy.com/good.webp", Size: 900_000, Dims: []int{480, 360}},
+				"tinygif":   {URL: "https://media.klipy.com/tiny.gif", Size: 1_500_000, Dims: []int{220, 180}},
+			},
+		})
+		if !ok {
+			t.Fatal("parseKlipyGIFResult returned false")
+		}
+		if result.URL != "https://media.klipy.com/good.webp" || result.MimeType != "image/webp" {
+			t.Fatalf("URL/MIME = (%q, %q), want good.webp image/webp", result.URL, result.MimeType)
+		}
+		if result.GIFURL != "https://media.klipy.com/tiny.gif" {
+			t.Fatalf("GIFURL = %q, want tinygif within maxGIFSendBytes", result.GIFURL)
+		}
+	})
+
+	t.Run("omits oversize GIFURL fallback when only webp is within maxGIFSendBytes", func(t *testing.T) {
+		result, ok := parseKlipyGIFResult(klipyResult{
+			ID:    "oversize-3",
+			Title: "Only WebP under limit",
+			MediaFormats: map[string]klipyMediaFormat{
+				"gif":  {URL: "https://media.klipy.com/huge.gif", Size: maxGIFSendBytes + 6_000_000},
+				"webp": {URL: "https://media.klipy.com/good.webp", Size: 900_000, Dims: []int{480, 360}},
+			},
+		})
+		if !ok {
+			t.Fatal("parseKlipyGIFResult returned false")
+		}
+		if result.URL != "https://media.klipy.com/good.webp" || result.MimeType != "image/webp" {
+			t.Fatalf("URL/MIME = (%q, %q), want good.webp image/webp", result.URL, result.MimeType)
+		}
+		if result.GIFURL != "" {
+			t.Fatalf("GIFURL = %q, want empty rather than oversize gif", result.GIFURL)
+		}
+	})
+
+	t.Run("rejects item when all downloadable formats exceed maxGIFSendBytes", func(t *testing.T) {
+		_, ok := parseKlipyGIFResult(klipyResult{
+			ID:    "oversize-4",
+			Title: "All formats oversize",
+			MediaFormats: map[string]klipyMediaFormat{
+				"gif":  {URL: "https://media.klipy.com/huge.gif", Size: maxGIFSendBytes + 6_000_000},
+				"webp": {URL: "https://media.klipy.com/huge.webp", Size: maxGIFSendBytes + 1_000_000},
+			},
+		})
+		if ok {
+			t.Fatal("parseKlipyGIFResult() = true, want false when all formats exceed maxGIFSendBytes")
+		}
+	})
+
+	t.Run("skips webp URL inside gif key so genuine mediumgif becomes GIFURL fallback", func(t *testing.T) {
+		result, ok := parseKlipyGIFResult(klipyResult{
+			ID:    "mislabelled-webp-1",
+			Title: "WebP under gif key",
+			MediaFormats: map[string]klipyMediaFormat{
+				"gif":       {URL: "https://media.klipy.com/highres.webp", Size: 800_000, Dims: []int{480, 360}},
+				"mediumgif": {URL: "https://media.klipy.com/medium.gif", Size: 1_200_000, Dims: []int{320, 240}},
+			},
+		})
+		if !ok {
+			t.Fatal("parseKlipyGIFResult returned false")
+		}
+		if result.URL != "https://media.klipy.com/highres.webp" || result.MimeType != "image/webp" {
+			t.Fatalf("URL/MIME = (%q, %q), want highres.webp image/webp", result.URL, result.MimeType)
+		}
+		if result.GIFURL != "https://media.klipy.com/medium.gif" {
+			t.Fatalf("GIFURL = %q, want genuine mediumgif URL", result.GIFURL)
+		}
+	})
+}
+
+func TestDownloadGIFMediaRejectsEmptyDisallowedAndMaskedPayloadsAndPreviewSetsSecurityHeaders(t *testing.T) {
+	oldClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://media.klipy.com/empty.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/gif"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/masked-html.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("<!doctype html><html><script>alert(1)</script></html>")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/masked-mp4.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/spoofed-html.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/gif"}},
+				Body:       io.NopCloser(strings.NewReader("<!doctype html><html><script>alert(1)</script></html>")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/vector.svg":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/svg+xml"}},
+				Body:       io.NopCloser(strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/valid.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/gif"}},
+				Body:       io.NopCloser(strings.NewReader("GIF89a\x01\x00\x01\x00")),
+				Request:    r,
+			}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("nope")), Request: r}, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	for _, rawURL := range []string{
+		"https://media.klipy.com/empty.gif",
+		"https://media.klipy.com/masked-html.gif",
+		"https://media.klipy.com/masked-mp4.gif",
+		"https://media.klipy.com/spoofed-html.gif",
+		"https://media.klipy.com/vector.svg",
+	} {
+		if _, _, _, err := downloadGIFMedia(context.Background(), rawURL, maxGIFSendBytes); err == nil {
+			t.Fatalf("downloadGIFMedia(%s) = nil error, want rejection", rawURL)
+		}
+	}
+
+	ts := newTestServerWithOptions(t, APIOptions{})
+	resp, err := http.Get(ts.server.URL + "/api/gifs/preview?url=https://media.klipy.com/valid.gif")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != "sandbox; default-src 'none'" {
+		t.Fatalf("Content-Security-Policy = %q, want sandbox; default-src 'none'", got)
+	}
+	if got := resp.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("Cross-Origin-Resource-Policy = %q, want same-origin", got)
+	}
+}
+
+func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
+	oldClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"image/gif"}},
+			Body:       io.NopCloser(strings.NewReader("GIF89a\x01\x00\x01\x00")),
+			Request:    r,
+		}, nil
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	var nextErr error = errors.Join(whatsapplive.ErrMediaTranscoderUnavailable, errors.New("ffmpeg missing"))
+	var calls int
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			calls++
+			if nextErr != nil {
+				return nil, nextErr
+			}
+			return &db.Message{
+				MessageID:      "whatsapp:gif-retry-ok",
+				ConversationID: conversationID,
+				IsFromMe:       true,
+				TimestampMS:    1234,
+				Status:         "sent",
+				MediaID:        "wa:retry",
+				MimeType:       "video/mp4",
+				SourcePlatform: "whatsapp",
+			}, nil
+		},
+	})
+
+	doPost := func(key string) *http.Response {
+		payload := fmt.Sprintf(`{
+			"conversation_id": "whatsapp:120363421977423583@g.us",
+			"url": "https://media.klipy.com/fake/retry.gif",
+			"idempotency_key": %q
+		}`, key)
+		resp, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 501 ErrMediaTranscoderUnavailable releases the idempotency key so the same
+	// idempotency_key can be retried and succeed with 200 OK.
+	resp1 := doPost("gif-idem-501-retry")
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("first send status = %d, want 501", resp1.StatusCode)
+	}
+
+	nextErr = nil
+	resp2 := doPost("gif-idem-501-retry")
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("retry status after 501 = %d, want 200 (idempotency key should have been released)", resp2.StatusCode)
+	}
+	if calls != 2 {
+		t.Fatalf("SendWhatsAppMedia calls = %d, want 2", calls)
+	}
+
+	// 422 ErrMediaUnsupported marks the idempotency key failed so replaying the
+	// same idempotency_key returns 409 Conflict without invoking the sender again.
+	nextErr = fmt.Errorf("%w: invalid gif", whatsapplive.ErrMediaUnsupported)
+	resp422 := doPost("gif-idem-422-lock")
+	resp422.Body.Close()
+	if resp422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("422 send status = %d, want 422", resp422.StatusCode)
+	}
+	nextErr = nil
+	resp409 := doPost("gif-idem-422-lock")
+	resp409.Body.Close()
+	if resp409.StatusCode != http.StatusConflict {
+		t.Fatalf("replay status after 422 = %d, want 409 Conflict (failed idempotency key must remain locked)", resp409.StatusCode)
+	}
+	if calls != 3 {
+		t.Fatalf("SendWhatsAppMedia calls after 422 replay = %d, want 3", calls)
+	}
+}
+
+func TestSendGIFToWhatsAppFallsBackToWebPWhenFallbackGIFFails(t *testing.T) {
+	oldClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://media.klipy.com/fake/anim.webp":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/webp"}},
+				Body:       io.NopCloser(strings.NewReader("RIFF\x00\x00\x00\x00WEBPVP8Xext")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/fake/extensionless-webp":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+				Body:       io.NopCloser(strings.NewReader("RIFF\x00\x00\x00\x00WEBPVP8Xnoext")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/fake/missing.gif":
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader("not found")),
+				Request:    r,
+			}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("unexpected")), Request: r}, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	var gotMIME string
+	var gotData []byte
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			gotMIME = mime
+			gotData = append([]byte(nil), data...)
+			return &db.Message{
+				MessageID:      "whatsapp:gif-fb",
+				ConversationID: conversationID,
+				IsFromMe:       true,
+				TimestampMS:    1234,
+				Status:         "sent",
+				MediaID:        "wa:fb",
+				MimeType:       "video/mp4",
+				SourcePlatform: "whatsapp",
+			}, nil
+		},
+	})
+
+	// Case A: .webp URL where fallback_gif_url 404s -> falls back to downloading .webp URL.
+	respA, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/anim.webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/missing.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respA.Body.Close()
+	if respA.StatusCode != http.StatusOK {
+		t.Fatalf("case A status = %d, want 200", respA.StatusCode)
+	}
+	if gotMIME != "image/webp" || string(gotData) != "RIFF\x00\x00\x00\x00WEBPVP8Xext" {
+		t.Fatalf("case A sent (%q, %q), want original WebP", gotMIME, gotData)
+	}
+
+	// Case B: extensionless WebP where fallback_gif_url 404s -> keeps already-downloaded WebP.
+	respB, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:120363421977423583@g.us",
+		"url": "https://media.klipy.com/fake/extensionless-webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/missing.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB.Body.Close()
+	if respB.StatusCode != http.StatusOK {
+		t.Fatalf("case B status = %d, want 200", respB.StatusCode)
+	}
+	if gotMIME != "image/webp" || string(gotData) != "RIFF\x00\x00\x00\x00WEBPVP8Xnoext" {
+		t.Fatalf("case B sent (%q, %q), want already-downloaded WebP", gotMIME, gotData)
 	}
 }

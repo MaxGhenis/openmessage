@@ -25,25 +25,26 @@ type Adapter struct {
 	accountID string
 	host      *whatsapplive.Bridge
 
-	connect             func(context.Context) error
-	disconnect          func()
-	probe               func(context.Context) error
-	accountInfo         func() whatsapplive.AccountInfo
-	cooldown            func() time.Time
-	prepareQR           func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
-	connectPairing      func(context.Context) error
-	applyQR             func(whatsmeow.QRChannelItem) whatsapplive.QRSnapshot
-	pairPhone           func(context.Context, string) (string, error)
-	unpair              func() error
-	now                 func() time.Time
-	mediaReady          func() bool // Shared connection gate; it does no media-specific work.
-	sendTextRequest     func(string, string, string, string) (string, time.Time, error)
-	sendReactionRequest func(string, string, string, bool, string, string, string) (time.Time, error)
-	markReadRequest     func(string, []string, string, time.Time) error
-	sendMediaRequest    func(string, []byte, string, string, string, string, string) (string, time.Time, error)
-	downloadMediaRef    func(string, whatsapplive.StoredMediaRef, string, string, string) ([]byte, string, error)
-	observeIngress      func(func(whatsapplive.IngressFrame) error, bool) func()
-	logIngressError     func(error, string, uint64)
+	connect                 func(context.Context) error
+	disconnect              func()
+	probe                   func(context.Context) error
+	accountInfo             func() whatsapplive.AccountInfo
+	cooldown                func() time.Time
+	prepareQR               func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
+	connectPairing          func(context.Context) error
+	applyQR                 func(whatsmeow.QRChannelItem) whatsapplive.QRSnapshot
+	pairPhone               func(context.Context, string) (string, error)
+	unpair                  func() error
+	now                     func() time.Time
+	mediaReady              func() bool // Shared connection gate; it does no media-specific work.
+	sendTextRequest         func(string, string, string, string) (string, time.Time, error)
+	sendReactionRequest     func(string, string, string, bool, string, string, string) (time.Time, error)
+	markReadRequest         func(string, []string, string, time.Time) error
+	sendMediaRequest        func(string, []byte, string, string, string, string, string) (string, time.Time, error)
+	sendMediaRequestContext func(context.Context, string, []byte, string, string, string, string, string) (string, time.Time, error)
+	downloadMediaRef        func(string, whatsapplive.StoredMediaRef, string, string, string) ([]byte, string, error)
+	observeIngress          func(func(whatsapplive.IngressFrame) error, bool) func()
+	logIngressError         func(error, string, uint64)
 
 	mu       sync.Mutex
 	current  *run
@@ -73,6 +74,7 @@ func New(accountID string, host *whatsapplive.Bridge) *Adapter {
 		a.sendReactionRequest = host.SendReactionRequest
 		a.markReadRequest = host.MarkReadRequest
 		a.sendMediaRequest = host.SendMediaRequest
+		a.sendMediaRequestContext = host.SendMediaRequestContext
 		a.downloadMediaRef = host.DownloadMediaRef
 		a.observeIngress = host.ObserveIngress
 		a.logIngressError = host.LogIngressError
@@ -338,7 +340,7 @@ var _ bridge.ReadReceiptSender = (*Adapter)(nil)
 // SendMedia bridges the v2 request contract to the already-owned whatsmeow
 // transport. Readiness is checked without constructing or connecting a client.
 func (a *Adapter) SendMedia(ctx context.Context, req bridge.MediaRequest) (bridge.SendResult, error) {
-	if a == nil || a.mediaReady == nil || !a.mediaReady() || a.sendMediaRequest == nil {
+	if a == nil || a.mediaReady == nil || !a.mediaReady() || (a.sendMediaRequestContext == nil && a.sendMediaRequest == nil) {
 		return bridge.SendResult{}, whatsappMediaPreCallFailure(
 			"whatsapp_not_connected",
 			whatsmeow.ErrNotConnected,
@@ -387,7 +389,8 @@ func (a *Adapter) SendMedia(ctx context.Context, req bridge.MediaRequest) (bridg
 	if req.ReplyTo != nil {
 		replyToID = req.ReplyTo.RemoteID
 	}
-	remoteID, acceptedAt, err := a.sendMediaRequest(
+	remoteID, acceptedAt, err := a.dispatchMediaRequest(
+		ctx,
 		req.Conversation.RemoteID,
 		data,
 		req.Filename,
@@ -417,6 +420,13 @@ func (a *Adapter) SendMedia(ctx context.Context, req bridge.MediaRequest) (bridg
 		AcceptedAt:      acceptedAt,
 		EchoExpected:    false,
 	}, nil
+}
+
+func (a *Adapter) dispatchMediaRequest(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (string, time.Time, error) {
+	if a.sendMediaRequestContext != nil {
+		return a.sendMediaRequestContext(ctx, conversationID, data, filename, mime, caption, replyToID, requestID)
+	}
+	return a.sendMediaRequest(conversationID, data, filename, mime, caption, replyToID, requestID)
 }
 
 func whatsappMediaPreCallFailure(fingerprint string, cause error) bridge.OpError {
@@ -598,6 +608,24 @@ func (a *Adapter) classifyError(err error, operation, fingerprint string) bridge
 			Operation:   operation,
 			RetryAt:     ban.RetryAt,
 			Fingerprint: "whatsapp_temporary_ban",
+			Cause:       err,
+		}
+	}
+	if errors.Is(err, whatsapplive.ErrMediaUnsupported) {
+		return bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   operation,
+			Fingerprint: "whatsapp_media_unsupported",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if errors.Is(err, whatsapplive.ErrMediaTranscoderUnavailable) {
+		return bridge.OpError{
+			Class:       bridge.FailureMisconfigured,
+			Operation:   operation,
+			Fingerprint: "whatsapp_media_transcoder_unavailable",
+			Dispatch:    bridge.DispatchNotCalled,
 			Cause:       err,
 		}
 	}
