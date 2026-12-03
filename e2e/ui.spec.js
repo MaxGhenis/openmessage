@@ -4373,6 +4373,9 @@ test('does not wipe rendered thread or leak aria-busy when a concurrent poll fai
   }
 });
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 test('promotes tmp_ send to real ID and patches status/reactions in place without metric shift', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
   const outbound = `In-place promo ${Date.now()}`;
@@ -4396,7 +4399,7 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
     });
   });
 
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async (route) => {
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
     const rows = seeded.slice();
     if (capturedKey) {
       if (phase === 'tmp') {
@@ -4458,12 +4461,20 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
     };
   }, outbound);
 
+  // Open full emoji panel while still tmp_ and verify promotion re-hydrates it under realID
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  await expect(msg.locator('.emoji-full-panel.show .emoji-grid button').first()).toBeVisible();
+
   for (const nextPhase of ['OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_READ']) {
     phase = nextPhase;
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     if (nextPhase === 'OUTGOING_COMPLETE') {
       await expect(msg).toHaveAttribute('data-msg-id', realID);
       await expect(msg.locator('.msg-status')).toHaveText('✓');
+      await expect(page.locator(`#emoji-full-${realID}.show .emoji-grid button`).first()).toBeVisible();
+      await page.locator('#messages-area').click({ position: { x: 10, y: 10 } });
     } else if (nextPhase === 'OUTGOING_DELIVERED') {
       await expect(msg.locator('.msg-status')).toHaveClass(/status-delivered/);
     } else {
@@ -4499,6 +4510,7 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
 test('keeps failed queued send mounted across retry and ignores stale pre-send fetch', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
   const outbound = `Retry stale fetch ${Date.now()}`;
+  const realID = `srv-retry-${Date.now()}`;
   const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
   const seeded = await page.evaluate(async (id) => {
     const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
@@ -4506,9 +4518,12 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   }, conversationID);
 
   let sendAttempts = 0;
+  let retryAccepted = false;
+  let holdNextFetch = false;
   let releaseStaleFetch;
   const staleFetchGate = new Promise(resolve => { releaseStaleFetch = resolve; });
-  let firstMessagesGet = true;
+  let markStaleFetchStarted;
+  const staleFetchStarted = new Promise(resolve => { markStaleFetchStarted = resolve; });
 
   await page.route('**/api/v1/outbox/messages', async (route) => {
     sendAttempts += 1;
@@ -4520,6 +4535,7 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
       });
       return;
     }
+    retryAccepted = true;
     const body = JSON.parse(route.request().postData() || '{}');
     await route.fulfill({
       status: 200,
@@ -4528,23 +4544,26 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
     });
   });
 
-  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async (route) => {
-    if (firstMessagesGet) {
-      firstMessagesGet = false;
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    if (holdNextFetch) {
+      holdNextFetch = false;
+      markStaleFetchStarted();
       await staleFetchGate;
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(seeded) });
       return;
     }
-    const rows = [{
-      MessageID: `srv-retry-${Date.now()}`,
-      ConversationID: conversationID,
-      SenderName: 'Jonathan Backer',
-      Body: outbound,
-      TimestampMS: Date.now(),
-      Status: 'OUTGOING_COMPLETE',
-      IsFromMe: true,
-      SourcePlatform: 'sms',
-    }, ...seeded];
+    const rows = retryAccepted
+      ? [{
+          MessageID: realID,
+          ConversationID: conversationID,
+          SenderName: 'Jonathan Backer',
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: 'OUTGOING_COMPLETE',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        }, ...seeded]
+      : seeded;
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
   });
 
@@ -4560,18 +4579,25 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
     window.__retryNode = node;
   }, outbound);
 
-  // Trigger an older fetch before retrying, then release it after retry completes
+  // Start a stale pre-retry fetch, wait until it is in flight, then click Retry
+  holdNextFetch = true;
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await staleFetchStarted;
   await msg.locator('.msg-retry-send').click();
   await expect
     .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
     .toBe(0);
+  await expect(msg).toHaveAttribute('data-msg-id', realID);
   await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
   await expect(msg.locator('.action-react')).toBeEnabled();
 
+  const staleResponsePromise = page.waitForResponse(
+    resp => resp.url().includes(`/api/conversations/${encodeURIComponent(conversationID)}/messages?`) && resp.request().method() === 'GET'
+  );
   releaseStaleFetch();
-  await page.waitForTimeout(100);
+  await staleResponsePromise;
   await expect(msg).toHaveCount(1);
+  await expect(msg).toHaveAttribute('data-msg-id', realID);
   await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
   const sameNode = await page.evaluate((text) => {
     const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
