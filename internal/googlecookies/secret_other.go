@@ -15,7 +15,12 @@ func NativeSupported() bool {
 }
 
 func defaultChromeProfileDir(home string) string {
-	return filepath.Join(home, ".config", "google-chrome", "Default")
+	b, err := SelectedBrowser()
+	if err != nil || len(b.LinuxProfileParts) == 0 {
+		return ""
+	}
+	parts := append([]string{home}, b.LinuxProfileParts...)
+	return filepath.Join(parts...)
 }
 
 func chromeSafeStorageSecret(ctx context.Context) ([]byte, error) {
