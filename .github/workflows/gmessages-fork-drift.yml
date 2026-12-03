@@ -17,13 +17,15 @@ env:
   FORK_REPOSITORY: MaxGhenis/gmessages
   FORK_MODULE: github.com/MaxGhenis/gmessages
   FORK_BRANCH: v0.2611-openmessage
-  FORK_VERSION: v0.2611.1-0.20261203194415-bbaccecf5597
-  FORK_COMMIT: bbaccecf5597a19f4fde7039936735bf842d4f0a
-  EXPECTED_PATCH_COUNT: "2"
+  FORK_VERSION: v0.2611.1-0.20261203200633-35dc407a70cb
+  FORK_COMMIT: 35dc407a70cb23ba5f1d0786778ebda96b1f655e
+  EXPECTED_PATCH_COUNT: "4"
   # Subjects of the carried patches, oldest first, one per line.
   EXPECTED_PATCHES: |-
     libgm: don't complete data requests with payload-less frames
     libgm: allow configuring ResponseHardTimeout per client
+    libgm: preserve relay/phone-wait outcomes, ping/gaia cleanup, and response handoff
+    libgm: update random-sequence oracle for post-account bare headers
 
 jobs:
   drift:
@@ -62,7 +64,12 @@ jobs:
 
           # Go's module fetcher validates the pseudo-version's preceding tag
           # (e.g. v0.2611.0 for v0.2611.1-0.*) against tags on the fork repo.
-          fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}^{}" "refs/tags/${UPSTREAM_TAG}" | awk 'NR==1{print $1}')"
+          # Prefer the peeled commit SHA for annotated tags; fall back to the
+          # direct ref for lightweight tags.
+          fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}^{}" | awk 'NR==1{print $1}')"
+          if [ -z "${fork_tag_target}" ]; then
+            fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}" | awk 'NR==1{print $1}')"
+          fi
           if [ "${fork_tag_target}" != "${UPSTREAM_BASE}" ]; then
             echo "::error::Fork ${FORK_REPOSITORY} tag ${UPSTREAM_TAG} resolved to '${fork_tag_target:-<missing>}', want ${UPSTREAM_BASE}."
             exit 1

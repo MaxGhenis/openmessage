@@ -47,4 +47,4 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-replace go.mau.fi/mautrix-gmessages => github.com/MaxGhenis/gmessages v0.2611.1-0.20261203194415-bbaccecf5597
+replace go.mau.fi/mautrix-gmessages => github.com/MaxGhenis/gmessages v0.2611.1-0.20261203200633-35dc407a70cb

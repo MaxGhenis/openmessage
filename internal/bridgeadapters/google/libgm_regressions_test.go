@@ -392,6 +392,11 @@ func TestProbeCancelsUnderlyingRPCOnExit(t *testing.T) {
 			rpcStarted := make(chan struct{})
 			rpcCanceled := make(chan struct{})
 			gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if exitBy == "activity" {
+					// Relay accepts POST so activity may safely shortcut phone wait.
+					close(rpcStarted)
+					return okOutgoingRPCResponse(req), nil
+				}
 				close(rpcStarted)
 				<-req.Context().Done()
 				close(rpcCanceled)
@@ -424,6 +429,8 @@ func TestProbeCancelsUnderlyingRPCOnExit(t *testing.T) {
 			<-rpcStarted
 			switch exitBy {
 			case "activity":
+				// Give WithRelayAcceptedHook a brief moment to close relayAcceptedCh.
+				time.Sleep(15 * time.Millisecond)
 				r.recordActivity(&gmproto.Conversation{ConversationID: "c1"}, time.Now(), "event:conv")
 			case "ctx_cancel":
 				cancel()
@@ -431,10 +438,12 @@ func TestProbeCancelsUnderlyingRPCOnExit(t *testing.T) {
 				close(r.stopped)
 			}
 
-			select {
-			case <-rpcCanceled:
-			case <-time.After(time.Second):
-				t.Fatalf("underlying IsBugleDefault RPC was not canceled on %s exit", exitBy)
+			if exitBy != "activity" {
+				select {
+				case <-rpcCanceled:
+				case <-time.After(time.Second):
+					t.Fatalf("underlying IsBugleDefault RPC was not canceled on %s exit", exitBy)
+				}
 			}
 			select {
 			case <-probeDone:
@@ -596,18 +605,26 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 		}
 	})
 
-	t.Run("boundary_401_not_swallowed_by_expired_ctx", func(t *testing.T) {
+	t.Run("boundary_401_deterministically_triggers_credential_repair", func(t *testing.T) {
+		release401 := make(chan struct{})
+		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			<-release401
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("SESSION_COOKIE_INVALID")),
+				Request:    req,
+			}, nil
+		}))
+		t.Cleanup(gmCli.Disconnect)
+
 		host := newTestApp(t)
 		adapter := New("google-primary", host, func() bool { return true })
-		authErr := events.HTTPError{
-			Resp: &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
-			Body: []byte("SESSION_COOKIE_INVALID"),
-		}
-		fake := &fakeTransport{probeErr: authErr}
 		r := &run{
 			adapter:            adapter,
 			request:            bridge.StartRequest{AccountID: "google-primary", Generation: 1},
-			transport:          fake,
+			transport:          gmTransport{gmCli},
 			ready:              make(chan struct{}),
 			done:               make(chan error, 1),
 			stopped:            make(chan struct{}),
@@ -617,22 +634,57 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 			phoneNotResponding: true,
 		}
 
-		// Use a context that expires immediately after Probe starts returning 401.
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		// Probe goroutine returns authErr immediately; when probeDone wins over
-		// ctx.Done, HTTP 401 must never be swallowed as phone_not_responding.
-		for i := 0; i < 20; i++ {
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
 			_, err := r.Probe(ctx)
-			if err == nil {
-				// ctx.Done won the select before probeDone produced authErr; retry
-				continue
-			}
-			failure, ok := asOpError(err)
-			if !ok || failure.Class != bridge.FailureCredentialsExpired {
-				t.Fatalf("Probe() err = %v, want FailureCredentialsExpired", err)
-			}
-			return
+			errCh <- err
+		}()
+
+		// Even if a NoDataReceived event fires BEFORE relay acceptance, it must
+		// NOT shortcut the probe or mask the impending HTTP 401.
+		r.recordActivity(&events.NoDataReceived{}, time.Now(), "no_data_received")
+		close(release401)
+
+		err := <-errCh
+		failure, ok := asOpError(err)
+		if !ok || failure.Class != bridge.FailureCredentialsExpired {
+			t.Fatalf("Probe() err = %v, want deterministic FailureCredentialsExpired", err)
+		}
+	})
+
+	t.Run("stalled_401_body_triggers_credential_repair", func(t *testing.T) {
+		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Status:     "401 Unauthorized",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(&truncatedReader{err: io.ErrUnexpectedEOF}),
+				Request:    req,
+			}, nil
+		}))
+		t.Cleanup(gmCli.Disconnect)
+
+		host := newTestApp(t)
+		adapter := New("google-primary", host, func() bool { return true })
+		r := &run{
+			adapter:            adapter,
+			request:            bridge.StartRequest{AccountID: "google-primary", Generation: 1},
+			transport:          gmTransport{gmCli},
+			ready:              make(chan struct{}),
+			done:               make(chan error, 1),
+			stopped:            make(chan struct{}),
+			finish:             make(chan error, 1),
+			activity:           make(chan struct{}),
+			admitting:          true,
+			phoneNotResponding: true,
+		}
+
+		_, err := r.Probe(context.Background())
+		failure, ok := asOpError(err)
+		if !ok || failure.Class != bridge.FailureCredentialsExpired {
+			t.Fatalf("Probe() err = %v, want FailureCredentialsExpired for 401 with truncated body", err)
 		}
 	})
 }
@@ -691,22 +743,32 @@ func TestMarkReadTimeoutSetsUncertainAndClosesPhoneSilence(t *testing.T) {
 	}
 }
 
-// Regression for Carbon P1 #3b: unanswered post-lookup SendMessage/SendReaction
-// hitting bare context.DeadlineExceeded closes phoneSilence and marks
-// DispatchUncertain, while an HTTP relay *url.Error does not falsely blame the
-// phone.
+type truncatedReader struct {
+	err error
+}
+
+func (r *truncatedReader) Read([]byte) (int, error) { return 0, r.err }
+
+// Regression for Sol round-2 P1 (phone_silence.go:329): unanswered post-lookup
+// SendMessage/SendReaction returning *libgm.PhoneWaitCanceledError (deadline
+// or cancellation after relay acceptance) closes phoneSilence and marks
+// DispatchUncertain, while an HTTP relay *url.Error or 5xx retry timeout does
+// not falsely blame the phone.
 func TestClassifyUnansweredSendDistinguishesPhoneDeadlineFromHTTPError(t *testing.T) {
-	t.Run("bare_deadline_closes_silence", func(t *testing.T) {
-		adapter := New("google-primary", newTestApp(t), func() bool { return true })
-		base := bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Cause: context.DeadlineExceeded}
-		got := adapter.classifyUnansweredSend(base, context.DeadlineExceeded)
-		if got.Dispatch != bridge.DispatchUncertain {
-			t.Fatalf("Dispatch = %q, want DispatchUncertain", got.Dispatch)
-		}
-		if held := adapter.holdIfPhoneSilent("send_text"); held == nil {
-			t.Fatal("phoneSilence gate did not close on bare waitForResponse deadline")
-		}
-	})
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run("phone_wait_"+cause.Error(), func(t *testing.T) {
+			adapter := New("google-primary", newTestApp(t), func() bool { return true })
+			waitErr := &libgm.PhoneWaitCanceledError{Err: cause}
+			base := bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Cause: waitErr}
+			got := adapter.classifyUnansweredSend(base, waitErr)
+			if got.Dispatch != bridge.DispatchUncertain {
+				t.Fatalf("Dispatch = %q, want DispatchUncertain", got.Dispatch)
+			}
+			if held := adapter.holdIfPhoneSilent("send_text"); held == nil {
+				t.Fatal("phoneSilence gate did not close on PhoneWaitCanceledError")
+			}
+		})
+	}
 
 	t.Run("http_url_error_does_not_close_silence", func(t *testing.T) {
 		adapter := New("google-primary", newTestApp(t), func() bool { return true })
@@ -720,6 +782,100 @@ func TestClassifyUnansweredSendDistinguishesPhoneDeadlineFromHTTPError(t *testin
 			t.Fatalf("phoneSilence gate falsely closed on HTTP relay *url.Error: %+v", held)
 		}
 	})
+}
+
+// Regression for Sol round-2 P1 (pkg/libgm/http.go:81): a relay HTTP 503
+// expiring during retry backoff at WholeCallTimeout must NOT be classified as
+// phone silence and must NOT mark MarkRead uncertain.
+func TestRelay503RetryExpiryDoesNotClosePhoneSilence(t *testing.T) {
+	gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("unavailable")),
+			Request:    req,
+		}, nil
+	}))
+	t.Cleanup(gmCli.Disconnect)
+
+	host := newTestApp(t)
+	legacy := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	gen := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(gen.Release)
+	host.Connected.Store(true)
+
+	adapter := New("google-primary", host, func() bool { return true })
+	adapter.lookupTimeoutOverride = 50 * time.Millisecond
+
+	err := adapter.MarkRead(context.Background(), bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+		Messages:     []bridge.MessageRef{{RemoteID: "msg-1"}},
+	})
+	failure, ok := asOpError(err)
+	if !ok {
+		t.Fatalf("MarkRead() err = %v, want bridge.OpError", err)
+	}
+	if failure.Dispatch != bridge.DispatchNotCalled {
+		t.Fatalf("MarkRead() Dispatch = %q, want DispatchNotCalled for relay 503 retry expiry", failure.Dispatch)
+	}
+	if held := adapter.holdIfPhoneSilent("send_text"); held != nil {
+		t.Fatalf("phoneSilence falsely closed on relay 503 retry expiry: %+v", held)
+	}
+}
+
+// Regression for Sol round-2 P1 (phone_silence.go:329): a slow lookup followed
+// by a silent-phone SendMessage hits the whole-call deadline inside the 60 s
+// dispatcher bound, returning *libgm.PhoneWaitCanceledError, marking
+// DispatchUncertain, and closing phoneSilence.
+func TestWholeCallSendDeadlineAfterSlowLookupClosesPhoneSilence(t *testing.T) {
+	var gmCli *libgm.Client
+	var mu sync.Mutex
+	gmCli = newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reqID, action := decodeOutgoingRPC(t, req)
+		if action == gmproto.ActionType_GET_CONVERSATION {
+			go func() {
+				time.Sleep(35 * time.Millisecond)
+				mu.Lock()
+				c := gmCli
+				mu.Unlock()
+				c.HandleRPCMsg(encodeIncomingRPCFrame(t, c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+					Conversation: &gmproto.Conversation{
+						ConversationID: "conv-1",
+						Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+					},
+				}))
+			}()
+		}
+		return okOutgoingRPCResponse(req), nil
+	}))
+	gmCli.SetResponseHardTimeout(5 * time.Second)
+	t.Cleanup(gmCli.Disconnect)
+
+	host := newTestApp(t)
+	legacy := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	gen := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(gen.Release)
+	host.Connected.Store(true)
+
+	adapter := New("google-primary", host, func() bool { return true })
+	adapter.lookupTimeoutOverride = 75 * time.Millisecond
+
+	_, err := adapter.SendText(context.Background(), bridge.TextRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+		Body:         "hello",
+		RequestID:    "req-slow-lookup-send",
+	})
+	failure, ok := asOpError(err)
+	if !ok {
+		t.Fatalf("SendText() err = %v, want bridge.OpError", err)
+	}
+	if failure.Dispatch != bridge.DispatchUncertain {
+		t.Fatalf("SendText() Dispatch = %q, want DispatchUncertain", failure.Dispatch)
+	}
+	if held := adapter.holdIfPhoneSilent("send_text"); held == nil {
+		t.Fatal("phoneSilence gate did not close when post-lookup SendMessage hit whole-call deadline")
+	}
 }
 
 // Regression for Carbon P1 #4: getConversationBounded must never wrap boundary
@@ -751,9 +907,11 @@ func TestGetConversationBoundedDoesNotMisclassifyBoundaryAuthOrHTTPError(t *test
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := New("google-primary", newTestApp(t), func() bool { return true })
-			adapter.lookupTimeoutOverride = 15 * time.Millisecond
+			parentCtx := context.Background()
+			callCtx, cancel := context.WithTimeout(parentCtx, 15*time.Millisecond)
+			defer cancel()
 
-			_, err := adapter.getConversationBounded(context.Background(), func(ctx context.Context, _ string) (*gmproto.Conversation, error) {
+			_, err := adapter.getConversationBounded(callCtx, parentCtx, func(ctx context.Context, _ string) (*gmproto.Conversation, error) {
 				<-ctx.Done()
 				return nil, tc.err
 			}, "conv-1")

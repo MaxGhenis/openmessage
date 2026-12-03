@@ -170,23 +170,23 @@ var mediaSendClientFor = func(cli *client.Client) mediaSendClient {
 	return cli.GM
 }
 
-// getConversationBounded enforces a whole-lookup deadline (default
-// client.WholeCallTimeout = 45 s) inside the outbox dispatcher's 60 s transport
-// call bound. Normal silent-phone calls hit libgm's 35 s ResponseHardTimeout
-// first and return libgm.ErrPhoneNotResponding directly; this outer deadline
-// ensures even a slow relay HTTP POST plus a silent phone still finishes
-// inside 60 s so the dispatcher preserves DispatchNotCalled and safe retry.
-// Boundary auth errors, payload errors, and HTTP relay timeouts (*url.Error or
-// response body read errors) are never misclassified as ErrPhoneNotResponding.
+// getConversationBounded runs GetConversation under the caller's bounded
+// whole-call context (default client.WholeCallTimeout = 45 s, inside the
+// outbox dispatcher's 60 s transport call bound). Normal silent-phone calls
+// hit libgm's 35 s ResponseHardTimeout first and return ErrPhoneNotResponding
+// directly. If the outer deadline expires while waiting for the phone AFTER
+// Google's relay accepted the HTTP POST (*libgm.PhoneWaitCanceledError), it is
+// wrapped as ErrPhoneNotResponding so lookups stay DispatchNotCalled and close
+// phoneSilence; HTTP 401, 5xx retry timeouts, stalled bodies, *url.Error, and
+// *libgm.ResponsePayloadError are never misclassified as ErrPhoneNotResponding.
 func (a *Adapter) getConversationBounded(
-	ctx context.Context,
+	callCtx context.Context,
+	parentCtx context.Context,
 	getConv func(context.Context, string) (*gmproto.Conversation, error),
 	conversationID string,
 ) (*gmproto.Conversation, error) {
-	lookupCtx, cancel := context.WithTimeout(ctx, a.lookupTimeout())
-	defer cancel()
-	conversation, err := getConv(lookupCtx, conversationID)
-	if isPhoneWaitDeadline(lookupCtx, ctx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
+	conversation, err := getConv(callCtx, conversationID)
+	if isPhoneWaitDeadline(callCtx, parentCtx, err) && !errors.Is(err, libgm.ErrPhoneNotResponding) {
 		return nil, fmt.Errorf("%w: %w", libgm.ErrPhoneNotResponding, err)
 	}
 	return conversation, err
@@ -275,7 +275,10 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, *held
 	}
 
-	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
+	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancelCall()
+
+	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -285,9 +288,9 @@ func (a *Adapter) SendText(
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
 	a.phoneAnswered(req.RequestID)
-	if err := ctx.Err(); err != nil {
-		// The dispatcher gave up on this call while the lookup ran: nothing
-		// has been sent, so don't send now.
+	if err := callCtx.Err(); err != nil {
+		// The dispatcher or whole-call bound expired while the lookup ran:
+		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchTextError("google_text_context_done", err)
 	}
 	if conversation == nil {
@@ -314,7 +317,7 @@ func (a *Adapter) SendText(
 		sim,
 		req.RequestID,
 	)
-	response, err := transport.SendMessage(ctx, payload)
+	response, err := transport.SendMessage(callCtx, payload)
 	if err != nil {
 		failure := a.classifyTextTransportError(
 			fmt.Errorf("send Google text: %w", err),
@@ -383,7 +386,10 @@ func (a *Adapter) SendReaction(
 		return bridge.SendResult{}, *held
 	}
 
-	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
+	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancelCall()
+
+	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -393,9 +399,9 @@ func (a *Adapter) SendReaction(
 		return bridge.SendResult{}, a.classifyLookup(failure, err, req.RequestID)
 	}
 	a.phoneAnswered(req.RequestID)
-	if err := ctx.Err(); err != nil {
-		// The dispatcher gave up on this call while the lookup ran: nothing
-		// has been sent, so don't send now.
+	if err := callCtx.Err(); err != nil {
+		// The dispatcher or whole-call bound expired while the lookup ran:
+		// nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchReactionError("google_reaction_context_done", err)
 	}
 	if conversation == nil {
@@ -416,7 +422,7 @@ func (a *Adapter) SendReaction(
 		string(req.Action),
 		sim,
 	)
-	response, err := transport.SendReaction(ctx, payload)
+	response, err := transport.SendReaction(callCtx, payload)
 	if err != nil {
 		failure := a.classifyReactionTransportError(
 			fmt.Errorf("send Google reaction: %w", err),
@@ -637,7 +643,13 @@ func (a *Adapter) SendMedia(
 
 	// Look the conversation up before uploading: a phone that doesn't answer
 	// the lookup then costs no upload, however often the intent probes it.
-	conversation, err := a.getConversationBounded(ctx, transport.GetConversation, req.Conversation.RemoteID)
+	// Bound the complete send operation strictly inside the dispatcher's 60 s
+	// transport bound so post-lookup sends also return a phone-wait outcome
+	// instead of tripping the dispatcher's abandon timer.
+	callCtx, cancelCall := context.WithTimeout(ctx, a.lookupTimeout())
+	defer cancelCall()
+
+	conversation, err := a.getConversationBounded(callCtx, ctx, transport.GetConversation, req.Conversation.RemoteID)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("get Google conversation: %w", err),
@@ -658,10 +670,10 @@ func (a *Adapter) SendMedia(
 	if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
-	if err := ctx.Err(); err != nil {
+	if err := callCtx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
-	media, err := transport.UploadMedia(ctx, data, req.Filename, req.MIME)
+	media, err := transport.UploadMedia(callCtx, data, req.Filename, req.MIME)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("upload Google media: %w", err),
@@ -678,9 +690,9 @@ func (a *Adapter) SendMedia(
 		)
 		return bridge.SendResult{}, failure
 	}
-	if err := ctx.Err(); err != nil {
-		// The dispatcher gave up on this call during the lookup or upload:
-		// nothing has been sent, so don't send now.
+	if err := callCtx.Err(); err != nil {
+		// The dispatcher or whole-call bound expired during the lookup or
+		// upload: nothing has been sent, so don't send now.
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
@@ -691,7 +703,7 @@ func (a *Adapter) SendMedia(
 		sim,
 		req.RequestID,
 	)
-	response, err := transport.SendMessage(ctx, payload)
+	response, err := transport.SendMessage(callCtx, payload)
 	if err != nil {
 		failure := a.classifyMediaTransportError(
 			fmt.Errorf("send Google media: %w", err),
@@ -737,7 +749,7 @@ func (a *Adapter) SendMedia(
 			sim,
 			req.RequestID+":caption",
 		)
-		captionResponse, err := transport.SendMessage(ctx, captionPayload)
+		captionResponse, err := transport.SendMessage(callCtx, captionPayload)
 		if err != nil {
 			failure := a.classifyMediaTransportError(
 				fmt.Errorf("send Google media caption: %w", err),

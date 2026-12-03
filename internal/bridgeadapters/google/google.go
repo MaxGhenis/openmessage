@@ -33,6 +33,10 @@ type transportClient interface {
 	Probe(ctx context.Context) error
 }
 
+type relayAwareTransport interface {
+	ProbeWithRelayHook(ctx context.Context, onRelayAccepted func()) error
+}
+
 type clientFactory func() (*client.Client, transportClient, error)
 
 // Adapter owns Google connection generations while leaving the legacy
@@ -86,14 +90,23 @@ func isHTTPTransportError(err error) bool {
 	return strings.Contains(err.Error(), "failed to read response body")
 }
 
-// isPhoneWaitDeadline reports whether a child context timeout expired while
-// waiting for the phone after Google's relay accepted the HTTP POST (rather
-// than failing during the HTTP POST itself or racing a non-timeout error such
-// as HTTP 401 or a payload-less response error).
+// isPhoneWaitCanceled reports whether err came from libgm's explicit
+// post-relay phone wait exiting via context cancellation or deadline (after
+// Google's relay already returned 200 OK).
+func isPhoneWaitCanceled(err error) bool {
+	var waitErr *libgm.PhoneWaitCanceledError
+	return errors.As(err, &waitErr)
+}
+
+// isPhoneWaitDeadline reports whether a child context deadline expired while
+// waiting for the phone after Google's relay accepted the HTTP POST (never
+// firing on HTTP 401, 5xx retry backoff, stalled bodies, *url.Error, or
+// payload-less response errors).
 func isPhoneWaitDeadline(callCtx, parentCtx context.Context, err error) bool {
 	return err != nil &&
 		callCtx.Err() == context.DeadlineExceeded &&
 		parentCtx.Err() == nil &&
+		isPhoneWaitCanceled(err) &&
 		errors.Is(err, context.DeadlineExceeded) &&
 		!isHTTPTransportError(err)
 }
@@ -413,18 +426,38 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if ctx == nil {
 		return bridge.Liveness{}, errors.New("google probe: nil context")
 	}
-	_, activity := r.probeActivity()
+	_, initialActivity := r.probeActivity()
 
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	relayAware, hasRelayHook := r.transport.(relayAwareTransport)
+	relayAcceptedCh := make(chan struct{})
+	var relayAccepted atomic.Bool
+	var activityCh <-chan struct{}
+	if !hasRelayHook {
+		// Non-relay-aware test fakes do not run a real HTTP relay leg.
+		relayAccepted.Store(true)
+		close(relayAcceptedCh)
+		activityCh = initialActivity
+	}
+
 	probeDone := make(chan error, 1)
 	go func() {
+		if hasRelayHook {
+			var once sync.Once
+			probeDone <- relayAware.ProbeWithRelayHook(probeCtx, func() {
+				once.Do(func() {
+					relayAccepted.Store(true)
+					close(relayAcceptedCh)
+				})
+			})
+			return
+		}
 		probeDone <- r.transport.Probe(probeCtx)
 	}()
 
-	select {
-	case err := <-probeDone:
+	handleProbeResult := func(err error) (bridge.Liveness, error) {
 		if err == nil {
 			return bridge.Liveness{AliveAt: time.Now(), Detail: "is_bugle_default"}, nil
 		}
@@ -436,32 +469,55 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 			// has not emitted PhoneNotResponding yet.
 			return bridge.Liveness{AliveAt: time.Now(), Detail: "phone_not_responding"}, nil
 		}
-		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && !isHTTPTransportError(err) {
+		if ctx.Err() != nil && (isPhoneWaitCanceled(err) || (!hasRelayHook && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)))) && !isHTTPTransportError(err) {
 			if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
 				return cur, nil
 			}
 			return bridge.Liveness{}, ctx.Err()
 		}
-		// Surface underlying RPC errors (including HTTP 401 and stalled relay
-		// HTTP dial/TLS/header timeouts) intact so classifyTransportError
-		// routes expired cookies to credential repair and retires dead relay
-		// connections.
+		// Surface underlying RPC errors (including HTTP 401, stalled 401
+		// bodies, 5xx retry timeouts, and stalled relay dial/TLS/header
+		// timeouts) intact so classifyTransportError routes expired cookies
+		// to credential repair and retires dead relay connections.
 		failure := r.adapter.classifyTransportError(err, "probe", "google_probe_send_failed")
 		return bridge.Liveness{}, failure
-	case <-activity:
-		// A pinger or long-poll event racing the probe is direct evidence
-		// that the client machinery is still running. In particular, a
-		// PhoneNotResponding event proves the missing probe response is a
-		// phone-reachability condition rather than a dead Google link.
-		cur, _ := r.probeActivity()
-		return cur, nil
-	case <-r.stopped:
-		return bridge.Liveness{}, errors.New("Google generation ended during liveness probe")
-	case <-ctx.Done():
-		if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+	}
+
+	var waitRelay <-chan struct{}
+	if hasRelayHook {
+		waitRelay = relayAcceptedCh
+	}
+
+	for {
+		select {
+		case err := <-probeDone:
+			return handleProbeResult(err)
+		case <-waitRelay:
+			// Google's relay returned 200 OK for our probe POST, so auth and
+			// the relay link are verified; concurrent pinger or long-poll
+			// activity may now safely shortcut waiting for the phone.
+			waitRelay = nil
+			activityCh = initialActivity
+		case <-activityCh:
+			cur, _ := r.probeActivity()
 			return cur, nil
+		case <-r.stopped:
+			return bridge.Liveness{}, errors.New("Google generation ended during liveness probe")
+		case <-ctx.Done():
+			// Prefer any already-delivered terminal probe error (e.g. HTTP 401)
+			// over context expiry.
+			select {
+			case err := <-probeDone:
+				return handleProbeResult(err)
+			default:
+			}
+			if relayAccepted.Load() {
+				if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
+					return cur, nil
+				}
+			}
+			return bridge.Liveness{}, ctx.Err()
 		}
-		return bridge.Liveness{}, ctx.Err()
 	}
 }
 

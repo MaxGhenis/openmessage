@@ -17,9 +17,9 @@ import (
 const (
 	gmessagesModule            = "go.mau.fi/mautrix-gmessages"
 	gmessagesFork              = "github.com/MaxGhenis/gmessages"
-	minimumGMessagesFork       = "v0.2611.1-0.20261203194415-bbaccecf5597"
-	minimumGMessagesForkTime   = "20261203194415"
-	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, and configurable ResponseHardTimeout"
+	minimumGMessagesFork       = "v0.2611.1-0.20261203200633-35dc407a70cb"
+	minimumGMessagesForkTime   = "20261203200633"
+	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
 )
 
 var pseudoVersionSuffix = regexp.MustCompile(`[.-]([0-9]{14})-[0-9a-f]{12}$`)
@@ -124,9 +124,19 @@ var gmessagesAcceptanceTests = []string{
 	"TestEncryptedEmptyPayloadIsALegitimateEmptyAnswer",
 	"TestNonDataActionsKeepFirstFrameSemantics",
 	"TestAcceptanceInvariantOverRandomFrameSequences",
+	"TestGraceSetterIsSafeDuringReceipt",
 	"TestDisconnectStopsPayloadGraceTimers",
 	"TestContextCancelDuringPayloadGrace",
+	"TestTerminalRacesCompleteExactlyOnce",
 	"TestResponseHardTimeoutDefaultAndOverride",
+	"TestAccountContainerThenBareHeaderThenRealPage",
+	"TestDeadlineDuringPayloadGracePreservesPayloadError",
+	"TestClaimedResponseDeliversBeforeCallback",
+	"TestRelayRetryExpiryReturnsTypedHTTPError",
+	"TestStalled401BodyRetainsHTTPErrorStatus",
+	"TestRelayAcceptedHookAndPhoneWaitCanceledError",
+	"TestDisconnectClosesPingWithoutCallingOnRespond",
+	"TestGaiaPairingCancelUnregistersWaiter",
 }
 
 // TestGMessagesForkRejectsPayloadlessResponses pins the fork's carried patch.
@@ -165,7 +175,7 @@ func TestGMessagesForkRejectsPayloadlessResponses(t *testing.T) {
 // stay green if a rebase kept the exported names but lost the behaviour.
 func runPinnedForkTests(t *testing.T, names []string, patch string) {
 	t.Helper()
-	args := []string{"test", "-count=1", "-v", "-run", "^(" + strings.Join(names, "|") + ")$"}
+	args := []string{"test", "-race", "-count=1", "-v", "-run", "^(" + strings.Join(names, "|") + ")$"}
 	if modfile := os.Getenv("OPENMESSAGE_CONTRACT_MODFILE"); modfile != "" {
 		// Lets a mutation check point the contract at a modified fork copy.
 		// Run the outer test with -count=1: Go's test cache does not see

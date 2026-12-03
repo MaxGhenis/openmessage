@@ -19,8 +19,15 @@ type gmTransport struct{ *libgm.Client }
 // because libgm briefly clears longPollingConn while reopening the stream; if
 // the poll reopens within ctx's window, the response still completes normally.
 func (c gmTransport) Probe(ctx context.Context) error {
+	return c.ProbeWithRelayHook(ctx, nil)
+}
+
+func (c gmTransport) ProbeWithRelayHook(ctx context.Context, onRelayAccepted func()) error {
 	if c.Client == nil {
 		return libgm.ErrClientIsNil
+	}
+	if onRelayAccepted != nil {
+		ctx = libgm.WithRelayAcceptedHook(ctx, onRelayAccepted)
 	}
 	_, err := c.Client.IsBugleDefault(ctx)
 	return err

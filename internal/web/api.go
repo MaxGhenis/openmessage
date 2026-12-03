@@ -752,7 +752,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Int("size", len(data)).
 			Msg("Sending media message")
 
-		resp, err := cli.GM.SendMessage(ctx, payload)
+		if err := ctx.Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		// Finish a committed send under a bounded detached context so a client
+		// disconnect after Google's relay accepts the POST does not abort
+		// recording the outgoing message or finalizing the idempotency claim.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -1824,7 +1834,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Bool("has_sim", simPayload != nil).
 			Msg("Sending message")
 
-		resp, err := cli.GM.SendMessage(r.Context(), payload)
+		if err := r.Context().Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -2191,7 +2208,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
-		resp, err := cli.GM.SendReaction(r.Context(), payload)
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendReaction(sendCtx, payload)
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -2540,7 +2559,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
-		resp, err := cli.GM.SendMessage(r.Context(), payload)
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		// Finish a committed draft send under a bounded detached context so a
+		// browser disconnect after relay acceptance still deletes the draft and
+		// records the outgoing message instead of leaving the draft retryable.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)

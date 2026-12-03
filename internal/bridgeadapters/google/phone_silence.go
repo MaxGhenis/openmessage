@@ -1,7 +1,6 @@
 package google
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -327,8 +326,7 @@ func (a *Adapter) classifyLookup(failure bridge.OpError, err error, requestID st
 // accepted the request, so the phone may still act on it, and it must not be
 // sent again. A send the phone did not answer also closes the gate.
 func (a *Adapter) classifyUnansweredSend(failure bridge.OpError, err error) bridge.OpError {
-	if errors.Is(err, libgm.ErrPhoneNotResponding) ||
-		(errors.Is(err, context.DeadlineExceeded) && !isHTTPTransportError(err)) {
+	if errors.Is(err, libgm.ErrPhoneNotResponding) || isPhoneWaitCanceled(err) {
 		a.phoneUnanswered(failure.Operation, "")
 		failure.Dispatch = bridge.DispatchUncertain
 	} else if errors.Is(err, libgm.ErrConnectionClosed) {

@@ -138,13 +138,13 @@ blocked.
 
 **Fix, in two layers.**
 
-1. **Bounded Google requests.** `NewGMClient` sets libgm's per-request phone
+1. **Bounded Google requests.** `newGMClient` sets libgm's per-request phone
    wait timeout (`SetResponseHardTimeout`) to `client.RequestTimeout` (35 s)
    over upstream's 60 s default, and the Google send/read adapter enforces an
-   outer `client.WholeCallTimeout` (45 s) context deadline over the combined
-   relay HTTP POST plus phone wait — both strictly inside the dispatcher's 60 s
-   bound on a transport call. The Google adapter, which knows whether anything
-   was sent, then classifies the failure:
+   outer `client.WholeCallTimeout` (45 s) context deadline over the complete
+   adapter operation (relay HTTP POST plus phone wait) — both strictly inside
+   the dispatcher's 60 s bound on a transport call. The Google adapter, which
+   knows whether anything was sent, then classifies the failure:
    - The conversation lookup that every Google send, reaction and media send
      makes first (media looks up before it uploads): nothing was sent, so an
      unanswered lookup wraps `libgm.ErrPhoneNotResponding` and stays retryable
@@ -790,24 +790,25 @@ Upstream libgm (`v0.2611.0`) gives up on a request the phone hasn't answered
 within its 60 s default hard timeout (`responseHardTimeout`) once the relay
 POST completes, honors caller `context.Context` deadlines, and fails every
 waiting request on disconnect (unpair, reconnect replacing the client, or
-shutdown). OpenMessage's fork adds `SetResponseHardTimeout`, which `NewGMClient`
+shutdown). OpenMessage's fork adds `SetResponseHardTimeout`, which `newGMClient`
 sets to `client.RequestTimeout` (35 s) so normal silent-phone calls (lookups,
 sends, reactions, read receipts, and liveness probes) return
 `libgm.ErrPhoneNotResponding` well inside the outbox's 60 s transport bound and
 the Google supervisor's 75 s probe timeout. The Google send/read adapter also
-enforces `client.WholeCallTimeout` (45 s) via `context.WithTimeout` so even a
-slow relay POST plus silent phone stays inside 60 s and keeps unanswered
-lookups retryable (`not_dispatched`) while marking unanswered sends and read
-receipts `uncertain` and closing `phoneSilence`. Disconnected requests fail
-with `libgm.ErrConnectionClosed`. Before hard timeouts were added, an
-unanswered request waited forever and held the backfill guard until the process
-restarted.
+enforces `client.WholeCallTimeout` (45 s) over the complete adapter operation
+via `context.WithTimeout` so even a slow relay POST or slow lookup followed by
+a silent phone stays inside 60 s and keeps unanswered lookups retryable
+(`not_dispatched`) while marking unanswered sends and read receipts `uncertain`
+and closing `phoneSilence`. Disconnected requests fail with
+`libgm.ErrConnectionClosed`. Before hard timeouts were added, an unanswered
+request waited forever and held the backfill guard until the process restarted.
 
 - **A catch-up stops after its first unanswered request.** Every later
   request in the same run fails at once without reaching the phone, with
   `skipped: an earlier request in this Google catch-up got no answer`
   wrapping the first error. A run against a silent phone therefore ends about
-  60 s after its first unanswered request and releases the guard.
+  35 s after relay completion for its first unanswered request and releases the
+  guard.
   - Startup, deep and window backfills count each skipped fetch in
     `/api/backfill/status` `errors` / `error_details`.
   - The recent reconcile and the pending-media refresh log it.
@@ -815,24 +816,26 @@ restarted.
     the phone respond again, it starts a recent reconcile on its own
     (`phone_responding_again`).
 - **Sends.** A pre-dispatch conversation lookup the phone never answers times
-  out after 35 s (`client.RequestTimeout`) inside the Google adapter, stays
-  `not_dispatched`, and remains safely retryable (with phone-silence backoff).
-  A `SendMessage` or `SendReaction` call the phone never answers is bounded by
-  the dispatcher's 60 s transport call timeout (which cancels the forwarded
-  context) and upstream libgm's 60 s `responseHardTimeout`. Because the server
-  may already have accepted the send, the outbox records it as `uncertain` and
-  never sends it again. The legacy HTTP send keeps its idempotency claim, so a
-  retry with the same key gets 409. The legacy scheduler (legacy-primary
-  daemons) treats a scheduled SMS the same way: any SendMessage error other
-  than an auth rejection or no client (an unanswered request, a disconnect, a
-  network or server error) marks it `failed`, noting it may have gone out,
-  instead of re-sending it with a new TmpID. While the phone stays silent,
-  outbox intents are held, so the dispatch loop waits on the phone at most once
-  per window (see "Every send stuck behind one that never returned").
+  out after 35 s (`client.RequestTimeout`) once the relay POST completes (or at
+  45 s `client.WholeCallTimeout` overall), stays `not_dispatched`, and remains
+  safely retryable (with phone-silence backoff). A `SendMessage` or
+  `SendReaction` call the phone never answers is bounded by the same 35 s
+  per-request phone timeout and 45 s whole-operation deadline inside the
+  dispatcher's 60 s transport call timeout. Because the server may already have
+  accepted the send, the outbox records it as `uncertain`, closes
+  `phoneSilence`, and never sends it again. The legacy HTTP send keeps its
+  idempotency claim, so a retry with the same key gets 409. The legacy
+  scheduler (legacy-primary daemons) treats a scheduled SMS the same way: any
+  SendMessage error other than an auth rejection or no client (an unanswered
+  request, a disconnect, a network or server error) marks it `failed`, noting
+  it may have gone out, instead of re-sending it with a new TmpID. While the
+  phone stays silent, outbox intents are held, so the dispatch loop waits on
+  the phone at most once per window (see "Every send stuck behind one that
+  never returned").
 - **What you see.**
   - A timed-out INBOX listing shows in `google.pull_health` as
     `last_outcome: error` with `last_error` containing
-    `phone did not respond to request in 1m0s`.
+    `phone did not respond to request in 35s`.
   - A request the phone answered only with the Google-account notice still
     fails as `no_payload` (see "Pulls that return nothing"), even when the
     hard timeout cuts it off.
@@ -2017,7 +2020,7 @@ Always Allow persists it.
 **Current contract (rebased onto `v0.2611.0`):** `go.mod` requires
 `go.mau.fi/mautrix-gmessages v0.2611.0` and replaces it with
 `github.com/MaxGhenis/gmessages` commit
-[`bbaccecf5597`](https://github.com/MaxGhenis/gmessages/commit/bbaccecf5597a19f4fde7039936735bf842d4f0a)
+[`35dc407a70cb`](https://github.com/MaxGhenis/gmessages/commit/35dc407a70cb23ba5f1d0786778ebda96b1f655e)
 on branch `v0.2611-openmessage`, based on upstream `mautrix/gmessages`
 `v0.2611.0` ([`3c3a87849d0a`](https://github.com/mautrix/gmessages/commit/3c3a87849d0a1bebc415493927be0314ec7e245b),
 also pushed as tag `v0.2611.0` on `MaxGhenis/gmessages` so Go's module fetcher
@@ -2027,7 +2030,7 @@ historical `ListConversationsWithCursor` patch (now upstream via
 `ListConversations(ctx, *ListConversationsRequest)`), and builds on upstream's
 hard timeout, disconnect waiter cancellation, and context-first API.
 
-The fork carries **two linear patches** over `v0.2611.0`:
+The fork carries **four linear commits** over `v0.2611.0`:
 
 1. `libgm: don't complete data requests with payload-less frames`. A read
    (list/get conversations, messages, contacts, thumbnails, full-size images)
@@ -2036,30 +2039,41 @@ The fork carries **two linear patches** over `v0.2611.0`:
    keeps its waiter open for up to 10 s (`DefaultResponsePayloadGrace`) so a
    real response arriving afterward is delivered, and otherwise fails with
    `*libgm.ResponsePayloadError` (matching `libgm.ErrNoResponsePayload`)
-   instead of returning a silent empty success. A bare header answering a
-   listing, or an encrypted empty payload, remains a legitimate empty result.
-   See "Pulls that return nothing" below.
+   instead of returning a silent empty success. Once an account-container frame
+   arrives for a waiter, follow-up bare headers are also rejected until a real
+   encrypted payload arrives; standalone bare headers on listings and encrypted
+   empty payloads remain legitimate empty results. See "Pulls that return
+   nothing" below.
 2. `libgm: allow configuring ResponseHardTimeout per client`. Adds
    `SetResponseHardTimeout` / `ResponseHardTimeout` (defaulting to upstream's
-   60 s when unset) so `NewGMClient` configures 35 s (`client.RequestTimeout`),
+   60 s when unset) so `newGMClient` configures 35 s (`client.RequestTimeout`),
    letting unanswered lookups, sends, reactions, read receipts, and liveness
    probes return `libgm.ErrPhoneNotResponding` well inside OpenMessage's 60 s
    dispatcher bound and 75 s probe timeout.
+3. `libgm: preserve relay/phone-wait outcomes, ping/gaia cleanup, and response handoff`.
+   Delivers claimed responses before liveness callbacks, preserves
+   `*ResponsePayloadError` on whole-call deadline expiry during payload grace,
+   returns typed `*PhoneWaitCanceledError` + `WithRelayAcceptedHook` to
+   separate post-relay phone waits from HTTP relay failures, retains HTTP
+   status on 5xx retry expiry and stalled 401 bodies, ignores closed ping
+   channels on disconnect, and unregisters canceled Gaia pairing waiters.
+4. `libgm: update random-sequence oracle for post-account bare headers`. Aligns
+   the randomized frame-sequence invariant test with the post-account-container
+   bare-header rejection rule.
 
 **Keep the fork rebased on upstream.** The weekly `gmessages-fork-drift.yml`
 workflow records the upstream base (`3c3a87849d0a`), tag `v0.2611.0` on the
-fork, fork branch (`v0.2611-openmessage`), and both carried patch subjects, and
-fails when upstream `main` advances. When rebasing, replay both carried
-patches, push the matching upstream base tag on `MaxGhenis/gmessages`, verify
-the auth-refresh retry (`0b54a8fe6520`) is still present, and update the fork
-pin, `EXPECTED_PATCHES`, and recorded SHAs together.
+fork (supporting annotated or lightweight tags), fork branch
+(`v0.2611-openmessage`), and all carried commit subjects, and fails when
+upstream `main` advances. When rebasing, replay the carried patches, push the
+matching upstream base tag on `MaxGhenis/gmessages`, verify the auth-refresh
+retry (`0b54a8fe6520`) is still present, and update the fork pin,
+`EXPECTED_PATCHES`, and recorded SHAs together.
 `TestGMessagesForkContract` and `TestGMessagesForkRejectsPayloadlessResponses`
 in `gmessages_fork_contract_test.go` pin the `go.mod` replacement and run the
-fork's behavioural acceptance and timeout tests by name (the older
-`TestGMessagesForkTimesOutUnansweredRequests` test was superseded by
-`TestResponseHardTimeoutDefaultAndOverride` once upstream adopted hard timeouts
-and disconnect cancellation). The durable architectural fix (move SMS/RCS onto
-an Android companion) is issue #75.
+fork's behavioural, race, timeout, and relay-outcome tests under `-race` by
+name. The durable architectural fix (move SMS/RCS onto an Android companion) is
+issue #75.
 
 **Historical note (pre-`v0.2611.0` fork era):** earlier builds pinned
 `MaxGhenis/gmessages` at `6495a585293d` over upstream base `3433cc07d5ea`

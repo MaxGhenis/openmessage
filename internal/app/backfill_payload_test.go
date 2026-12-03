@@ -346,3 +346,83 @@ func TestBackfillPreservesLegitimateEmptyListings(t *testing.T) {
 		})
 	}
 }
+
+// Regression for Sol round-2 P0: once an account-container-only frame arrives
+// for a paginated listing, a subsequent matching bare header must NOT claim
+// the waiter as an empty success; both paginateFolder and
+// deepBackfillConversationWithToken must still receive the real encrypted page
+// arriving within the grace window.
+func TestBackfillSurvivesAccountContainerThenBareHeaderThenRealPage(t *testing.T) {
+	a, cli := newRealBackfillTestApp(t, func(c *libgm.Client, reqID string, rpcData *gmproto.OutgoingRPCData) {
+		switch rpcData.GetAction() {
+		case gmproto.ActionType_LIST_CONVERSATIONS:
+			go func() {
+				// 1. Account-container-only frame.
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action:  gmproto.ActionType_LIST_CONVERSATIONS,
+					account: "user@example.com",
+				}))
+				time.Sleep(10 * time.Millisecond)
+				// 2. Bare header frame (no field 5/8/11) — must be rejected.
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action: gmproto.ActionType_LIST_CONVERSATIONS,
+				}))
+				time.Sleep(10 * time.Millisecond)
+				// 3. Real encrypted page arrives within grace.
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action: gmproto.ActionType_LIST_CONVERSATIONS,
+					payload: &gmproto.ListConversationsResponse{
+						Conversations: []*gmproto.Conversation{
+							{ConversationID: "conv-after-bare-header", Name: "Alice"},
+						},
+					},
+				}))
+			}()
+		case gmproto.ActionType_LIST_MESSAGES:
+			go func() {
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action:  gmproto.ActionType_LIST_MESSAGES,
+					account: "user@example.com",
+				}))
+				time.Sleep(10 * time.Millisecond)
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action: gmproto.ActionType_LIST_MESSAGES,
+				}))
+				time.Sleep(10 * time.Millisecond)
+				c.HandleRPCMsg(encodeTestRPCFrame(t, c, reqID, fakePayloadFrame{
+					action: gmproto.ActionType_LIST_MESSAGES,
+					payload: &gmproto.ListMessagesResponse{
+						Messages: []*gmproto.Message{
+							{
+								MessageID:      "msg-after-bare-header",
+								ConversationID: "conv-after-bare-header",
+								Timestamp:      time.Now().UnixMicro(),
+								MessageInfo: []*gmproto.MessageInfo{{
+									Data: &gmproto.MessageInfo_MessageContent{
+										MessageContent: &gmproto.MessageContent{Content: "real page"},
+									},
+								}},
+							},
+						},
+					},
+				}))
+			}()
+		}
+	})
+
+	catchUp := &googleCatchUp{
+		app:    a,
+		reason: "test-three-frame",
+		token:  cli,
+		gm:     newRealGMClient(cli),
+	}
+	seen := map[string]*gmproto.Conversation{}
+	found, aborted := a.paginateFolder(catchUp, gmproto.ListConversationsRequest_INBOX, seen, nil)
+	if aborted || found != 1 || seen["conv-after-bare-header"] == nil {
+		t.Fatalf("paginateFolder: found=%d aborted=%v seen=%v, want conv-after-bare-header", found, aborted, seen)
+	}
+	total, msgAborted := a.deepBackfillConversationWithToken(catchUp, "conv-after-bare-header", nil, 0)
+	if msgAborted || total != 1 {
+		t.Fatalf("deepBackfillConversationWithToken: total=%d aborted=%v, want 1/false", total, msgAborted)
+	}
+}
