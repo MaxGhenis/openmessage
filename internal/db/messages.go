@@ -76,7 +76,11 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			mentions_me=excluded.mentions_me,
 			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
 			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
-			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
+			decryption_key=CASE
+				WHEN excluded.media_id LIKE 'signallocal:%' AND excluded.media_id != messages.media_id THEN excluded.decryption_key
+				WHEN excluded.decryption_key != '' THEN excluded.decryption_key
+				ELSE messages.decryption_key
+			END,
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
@@ -126,6 +130,13 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	}
 	defer tx.Rollback()
 
+	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe {
+		if ts, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+			if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts); err != nil {
+				return err
+			}
+		}
+	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
 	}
@@ -392,7 +403,15 @@ func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, er
 }
 
 func (s *Store) GetMessageByID(messageID string) (*Message, error) {
-	row := s.db.QueryRow(`
+	return getMessageByIDQuery(s.db, messageID)
+}
+
+type messageQueryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func getMessageByIDQuery(q messageQueryRower, messageID string) (*Message, error) {
+	row := q.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)

@@ -206,6 +206,7 @@ function main() {
         COALESCE(m.sourceServiceId, '') AS source_service_id,
         COALESCE(json_extract(m.json, '$.quote'), '') AS quote_json,
         COALESCE(json_extract(m.json, '$.reactions'), '') AS reactions_json,
+        COALESCE(json_extract(m.json, '$.editHistory'), '') AS edit_history_json,
         COALESCE(a.contentType, '') AS content_type,
         COALESCE(a.path, '') AS attachment_path,
         COALESCE(a.fileName, '') AS file_name,
@@ -227,7 +228,7 @@ function main() {
           ON first.messageId = ma.messageId
          AND first.first_rowid = ma.rowid
       ) a ON a.messageId = m.id
-      WHERE
+      WHERE (
         m.type IN ('incoming', 'outgoing')
         -- Some Signal Desktop message rows end up with non-standard type
         -- values ('text', 'story-reply', or empty) even though they carry a
@@ -249,6 +250,7 @@ function main() {
             OR EXISTS (SELECT 1 FROM message_attachments ma2 WHERE ma2.messageId = m.id)
           )
         )
+      )
     `;
 
     const messages = sinceMS > 0

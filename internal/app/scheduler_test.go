@@ -150,3 +150,25 @@ func TestProcessDueScheduledMessages_SignalDrainDoesNotSpendAnAttempt(t *testing
 		t.Fatalf("after drained sends = %+v, want pending with no attempts spent and the reason recorded", got)
 	}
 }
+
+func TestProcessDueScheduledMessages_UncertainSignalCommandErrorDoesNotRetry(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+	calls := 0
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls++
+		return nil, signallive.NewCommandError("parse Signal text send result: decode Signal media send JSON")
+	}
+
+	for i := 0; i < 3; i++ {
+		a.processDueScheduledMessages()
+	}
+
+	if calls != 1 {
+		t.Fatalf("send calls = %d, want 1 (uncertain post-dispatch Signal error must not retry)", calls)
+	}
+	got, _ := a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusFailed || got.LastError == "" {
+		t.Fatalf("after uncertain Signal failure = %+v, want failed status", got)
+	}
+}

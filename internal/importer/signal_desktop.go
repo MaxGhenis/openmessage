@@ -97,6 +97,7 @@ type signalDesktopMessageRow struct {
 	SourceServiceID string `json:"source_service_id"`
 	QuoteJSON       string `json:"quote_json"`
 	ReactionsJSON   string `json:"reactions_json"`
+	EditHistoryJSON string `json:"edit_history_json"`
 	ContentType     string `json:"content_type"`
 	AttachmentPath  string `json:"attachment_path"`
 	FileName        string `json:"file_name"`
@@ -222,27 +223,213 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if msg == nil {
 			continue
 		}
-		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil {
-			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				continue
-			}
-			if dropped {
-				result.MessagesDuplicate++
-				continue
-			}
+		imported, updated, err := store.ReconcileSignalDesktopMessage(
+			msg,
+			row.SentAt > 0,
+			func(existing, canonical *db.Message, hasMessage func(string) bool) (bool, string) {
+				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
+					merged := *canonical
+					foldLocalSignalIntoCanonical(&merged, existing, hasMessage)
+					mergeSignalDesktopMessage(&merged, msg, row.SentAt, row.EditHistoryJSON, hasMessage)
+					return true, existing.MessageID
+				}
+				target := existing
+				if canonical != nil {
+					target = canonical
+				}
+				return mergeSignalDesktopMessage(target, msg, row.SentAt, row.EditHistoryJSON, hasMessage), ""
+			},
+		)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
+		}
+		if imported {
 			result.MessagesImported++
 		} else {
 			result.MessagesDuplicate++
-		}
-		if err := store.UpsertMessage(msg); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			if updated {
+				result.MessagesUpdated++
+			}
 		}
 	}
 
 	return result, nil
+}
+
+func isSignalMediaPlaceholder(body string) bool {
+	switch strings.TrimSpace(body) {
+	case "[Attachment]", "[Photo]", "[Video]", "[Audio]":
+		return true
+	default:
+		return false
+	}
+}
+
+func existingSignalMediaNeedsRepair(mediaID string) bool {
+	trimmed := strings.TrimSpace(mediaID)
+	if trimmed == "" || strings.HasPrefix(trimmed, "signalatt:") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, signalAttachmentPrefix) {
+		raw := strings.TrimSpace(strings.TrimPrefix(trimmed, signalAttachmentPrefix))
+		decoded, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			return true
+		}
+		path := strings.TrimSpace(string(decoded))
+		if path == "" {
+			return true
+		}
+		if _, err := os.Stat(path); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func foldLocalSignalIntoCanonical(canonical, local *db.Message, hasMessage func(string) bool) {
+	if canonical == nil || local == nil {
+		return
+	}
+	if strings.TrimSpace(canonical.SenderName) == "" {
+		canonical.SenderName = local.SenderName
+	}
+	if strings.TrimSpace(canonical.SenderNumber) == "" {
+		canonical.SenderNumber = local.SenderNumber
+	}
+	if local.MentionsMe {
+		canonical.MentionsMe = true
+	}
+	if strings.TrimSpace(canonical.Body) == "" ||
+		(isSignalMediaPlaceholder(canonical.Body) && strings.TrimSpace(local.Body) != "" && !isSignalMediaPlaceholder(local.Body)) {
+		canonical.Body = local.Body
+	}
+	if strings.TrimSpace(canonical.Status) == "" || strings.EqualFold(strings.TrimSpace(canonical.Status), "sending") {
+		if strings.TrimSpace(local.Status) != "" {
+			canonical.Status = local.Status
+		}
+	}
+	if existingSignalMediaNeedsRepair(canonical.MediaID) && !existingSignalMediaNeedsRepair(local.MediaID) {
+		canonical.MediaID = local.MediaID
+		canonical.MimeType = firstNonEmpty(local.MimeType, canonical.MimeType)
+		canonical.DecryptionKey = local.DecryptionKey
+	}
+	if strings.TrimSpace(canonical.Reactions) == "" {
+		canonical.Reactions = local.Reactions
+	}
+	if strings.TrimSpace(local.ReplyToID) != "" &&
+		(strings.TrimSpace(canonical.ReplyToID) == "" || (hasMessage != nil && !hasMessage(canonical.ReplyToID) && hasMessage(local.ReplyToID))) {
+		canonical.ReplyToID = local.ReplyToID
+	}
+}
+
+func signalDesktopEditHistorySupersedes(editHistoryJSON, existingBody string) bool {
+	trimmedHistory := strings.TrimSpace(editHistoryJSON)
+	trimmedExisting := strings.TrimSpace(existingBody)
+	if trimmedHistory == "" || trimmedHistory == "null" || trimmedExisting == "" {
+		return false
+	}
+	var entries []struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(trimmedHistory), &entries); err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Body) == trimmedExisting {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeSignalDesktopMessage reconciles an incoming Signal Desktop row against an
+// existing stored row so re-imports preserve live bridge metadata (identity,
+// local "Me" sender name, mentions flag, non-sending status, media refs,
+// reply targets, stored reactions, and live body edits not superseded by Desktop
+// editHistory) and reports whether any column changed.
+func mergeSignalDesktopMessage(existing, incoming *db.Message, rowSentAt int64, editHistoryJSON string, hasMessage func(string) bool) bool {
+	if existing == nil || incoming == nil {
+		return true
+	}
+	reconciledFromDifferentID := incoming.MessageID != existing.MessageID
+	incoming.MessageID = existing.MessageID
+	if reconciledFromDifferentID && rowSentAt > 0 && existing.MessageID == "signal:"+strconv.FormatInt(rowSentAt, 10) {
+		incoming.TimestampMS = rowSentAt
+	} else if existing.TimestampMS > 0 {
+		incoming.TimestampMS = existing.TimestampMS
+	}
+	if strings.TrimSpace(incoming.SourcePlatform) == "" {
+		incoming.SourcePlatform = existing.SourcePlatform
+	}
+	if (incoming.IsFromMe && strings.TrimSpace(existing.SenderName) != "") || strings.TrimSpace(incoming.SenderName) == "" {
+		incoming.SenderName = existing.SenderName
+	}
+	if strings.TrimSpace(incoming.SenderNumber) == "" {
+		incoming.SenderNumber = existing.SenderNumber
+	}
+	if existing.MentionsMe {
+		incoming.MentionsMe = true
+	}
+	if strings.TrimSpace(incoming.Body) == "" ||
+		(strings.TrimSpace(incoming.Body) == "[Attachment]" && strings.TrimSpace(existing.Body) != "") ||
+		(isSignalMediaPlaceholder(incoming.Body) && strings.TrimSpace(existing.Body) != "" && !isSignalMediaPlaceholder(existing.Body)) ||
+		(!isSignalMediaPlaceholder(existing.Body) &&
+			strings.TrimSpace(existing.Body) != "" &&
+			strings.TrimSpace(existing.Body) != strings.TrimSpace(incoming.Body) &&
+			!signalDesktopEditHistorySupersedes(editHistoryJSON, existing.Body)) {
+		incoming.Body = existing.Body
+	}
+	if strings.TrimSpace(existing.Status) != "" && !strings.EqualFold(strings.TrimSpace(existing.Status), "sending") {
+		incoming.Status = existing.Status
+	}
+	if strings.TrimSpace(existing.MediaID) != "" {
+		if strings.TrimSpace(incoming.MediaID) != "" && existingSignalMediaNeedsRepair(existing.MediaID) {
+			incoming.MimeType = firstNonEmpty(incoming.MimeType, existing.MimeType)
+			incoming.DecryptionKey = ""
+		} else {
+			incoming.MediaID = existing.MediaID
+			if strings.TrimSpace(existing.MimeType) != "" {
+				incoming.MimeType = existing.MimeType
+			}
+			if strings.TrimSpace(existing.DecryptionKey) != "" && strings.TrimSpace(incoming.DecryptionKey) == "" {
+				incoming.DecryptionKey = existing.DecryptionKey
+			}
+		}
+	} else if strings.TrimSpace(existing.MimeType) != "" {
+		incoming.MimeType = existing.MimeType
+	}
+	if strings.TrimSpace(existing.Reactions) != "" {
+		incoming.Reactions = existing.Reactions
+	}
+	if strings.TrimSpace(existing.ReplyToID) != "" {
+		replaceDanglingQuote := strings.TrimSpace(incoming.ReplyToID) != "" &&
+			incoming.ReplyToID != existing.ReplyToID &&
+			hasMessage != nil && !hasMessage(existing.ReplyToID) && hasMessage(incoming.ReplyToID)
+		if !replaceDanglingQuote {
+			incoming.ReplyToID = existing.ReplyToID
+		}
+	}
+	if reconciledFromDifferentID || strings.TrimSpace(incoming.SourceID) == "" {
+		incoming.SourceID = existing.SourceID
+	}
+
+	return existing.ConversationID != incoming.ConversationID ||
+		existing.SenderName != incoming.SenderName ||
+		existing.SenderNumber != incoming.SenderNumber ||
+		existing.Body != incoming.Body ||
+		existing.TimestampMS != incoming.TimestampMS ||
+		existing.Status != incoming.Status ||
+		existing.IsFromMe != incoming.IsFromMe ||
+		existing.MentionsMe != incoming.MentionsMe ||
+		existing.MediaID != incoming.MediaID ||
+		existing.MimeType != incoming.MimeType ||
+		existing.DecryptionKey != incoming.DecryptionKey ||
+		existing.Reactions != incoming.Reactions ||
+		existing.ReplyToID != incoming.ReplyToID ||
+		existing.SourcePlatform != incoming.SourcePlatform ||
+		existing.SourceID != incoming.SourceID
 }
 
 func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS int64) (*signalDesktopExport, error) {

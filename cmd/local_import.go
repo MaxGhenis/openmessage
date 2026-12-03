@@ -50,7 +50,7 @@ func (r *localImportRunner) syncIncremental() {
 			logSyncError(r.logger, r.lastImportErr, platform, err)
 			return
 		}
-		if result == nil || result.MessagesImported == 0 {
+		if result == nil || (result.MessagesImported == 0 && result.MessagesUpdated == 0) {
 			return
 		}
 
@@ -58,6 +58,7 @@ func (r *localImportRunner) syncIncremental() {
 		changed = true
 		r.logger.Info().
 			Int("messages", result.MessagesImported).
+			Int("updated", result.MessagesUpdated).
 			Int("conversations", result.ConversationsCreated).
 			Msg(successMsg)
 	}
@@ -111,10 +112,11 @@ func (r *localImportRunner) syncSignalFull() {
 		r.logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")
 		return
 	}
-	if result != nil && result.MessagesImported > 0 {
+	if result != nil && (result.MessagesImported > 0 || result.MessagesUpdated > 0) {
 		r.logger.Info().
 			Int("recovered", result.MessagesImported).
-			Msg("Periodic Signal full rescan recovered drifted messages")
+			Int("updated", result.MessagesUpdated).
+			Msg("Periodic Signal full rescan recovered or updated messages")
 		if r.publish != nil {
 			r.publish()
 		}

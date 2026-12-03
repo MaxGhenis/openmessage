@@ -1,5 +1,14 @@
 package db
 
+import (
+	"crypto/sha1"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: most reactions, then longest body, then lowest
 // message_id. Before v0.2.9 the Signal message_id hash included the body, so
@@ -61,11 +70,15 @@ func (s *Store) dedupeSignalMessages() error {
 // periodic full rescan from inserting rows that the next store open deletes
 // again.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
+	return signalDuplicateWouldBeDroppedQuery(s.db, m)
+}
+
+func signalDuplicateWouldBeDroppedQuery(q messageQueryRower, m *Message) (bool, error) {
 	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 {
 		return false, nil
 	}
 	var dropped bool
-	err := s.db.QueryRow(`
+	err := q.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
 			WHERE source_platform = 'signal'
@@ -82,4 +95,137 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 		m.Body, m.Body, m.MessageID,
 	).Scan(&dropped)
 	return dropped, err
+}
+
+func parseSignalTimestampMessageID(messageID string) (int64, bool) {
+	if !strings.HasPrefix(messageID, "signal:") {
+		return 0, false
+	}
+	raw := strings.TrimPrefix(messageID, "signal:")
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
+}
+
+func signalLocalOutgoingMessageID(conversationID string, timestampMS int64) string {
+	sum := sha1.Sum([]byte(strings.Join([]string{
+		strings.TrimSpace(conversationID),
+		"me",
+		strconv.FormatInt(timestampMS, 10),
+	}, "\x1f")))
+	return "signal:local:" + hex.EncodeToString(sum[:])
+}
+
+func (s *Store) foldLocalSignalIntoCanonicalTx(tx *sql.Tx, canonical *Message, sentTS int64) error {
+	localID := signalLocalOutgoingMessageID(canonical.ConversationID, sentTS)
+	existingLocal, err := getMessageByIDQuery(tx, localID)
+	if err != nil || existingLocal == nil {
+		return err
+	}
+	if strings.TrimSpace(canonical.SenderName) == "" {
+		canonical.SenderName = existingLocal.SenderName
+	}
+	if strings.TrimSpace(canonical.SenderNumber) == "" {
+		canonical.SenderNumber = existingLocal.SenderNumber
+	}
+	if strings.TrimSpace(canonical.Body) == "" {
+		canonical.Body = existingLocal.Body
+	}
+	if canonical.TimestampMS != sentTS && existingLocal.TimestampMS == sentTS {
+		canonical.TimestampMS = sentTS
+	}
+	if existingLocal.MentionsMe {
+		canonical.MentionsMe = true
+	}
+	if strings.TrimSpace(canonical.MediaID) == "" {
+		canonical.MediaID = existingLocal.MediaID
+		canonical.MimeType = existingLocal.MimeType
+		canonical.DecryptionKey = existingLocal.DecryptionKey
+	}
+	if strings.TrimSpace(canonical.Reactions) == "" {
+		canonical.Reactions = existingLocal.Reactions
+	}
+	if strings.TrimSpace(canonical.ReplyToID) == "" {
+		canonical.ReplyToID = existingLocal.ReplyToID
+	}
+	if _, err := s.deleteMessages(tx, "message_id = ?", localID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ReconcileSignalDesktopMessage atomically checks for existing local/canonical
+// matches inside a write transaction, runs prepare when an existing row is
+// found, and inserts, updates, or drops msg accordingly.
+func (s *Store) ReconcileSignalDesktopMessage(
+	msg *Message,
+	hasSentAt bool,
+	prepare func(existing, canonical *Message, hasMessage func(string) bool) (persist bool, deleteID string),
+) (imported bool, updated bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+
+	existing, err := getMessageByIDQuery(tx, msg.MessageID)
+	if err != nil {
+		return false, false, err
+	}
+	var canonical *Message
+	if hasSentAt && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.TimestampMS > 0 {
+		cand, err := getMessageByIDQuery(tx, fmt.Sprintf("signal:%d", msg.TimestampMS))
+		if err != nil {
+			return false, false, err
+		}
+		if cand != nil && cand.ConversationID == msg.ConversationID && cand.IsFromMe && cand.SourcePlatform == "signal" {
+			canonical = cand
+		}
+	}
+
+	if existing == nil && canonical == nil {
+		dropped, err := signalDuplicateWouldBeDroppedQuery(tx, msg)
+		if err != nil {
+			return false, false, err
+		}
+		if dropped {
+			return false, false, nil
+		}
+		if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+			return false, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+
+	hasMessage := func(id string) bool {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return false
+		}
+		var exists bool
+		_ = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?)`, id).Scan(&exists)
+		return exists
+	}
+
+	persist, deleteID := prepare(existing, canonical, hasMessage)
+	if !persist {
+		return false, false, nil
+	}
+	if deleteID != "" {
+		if _, err := s.deleteMessages(tx, "message_id = ?", deleteID); err != nil {
+			return false, false, err
+		}
+	}
+	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+		return false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return false, true, nil
 }
