@@ -66,10 +66,14 @@ func signalTmpRoot() string {
 // only after the subprocess has exited.
 func newSignalRunTmpDir() (string, func(), error) {
 	root := signalTmpRoot()
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", nil, err
+	if err := ensurePrivateDir(root); err == nil {
+		if dir, mkErr := os.MkdirTemp(root, "run-"); mkErr == nil {
+			return dir, func() { _ = os.RemoveAll(dir) }, nil
+		}
 	}
-	dir, err := os.MkdirTemp(root, "run-")
+	// If the shared per-uid root was squatted or unusable, fall back to an
+	// unpredictable private directory directly inside os.TempDir().
+	dir, err := os.MkdirTemp("", "openmessage-signal-cli-run-*")
 	if err != nil {
 		return "", nil, err
 	}

@@ -179,41 +179,7 @@ var (
 		return cmd.CombinedOutput()
 	}
 
-	startSignalLink = func(ctx context.Context, configDir string) (io.ReadCloser, func() error, error) {
-		executable := signalCLIExecutable()
-		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
-		if tmpErr != nil {
-			tmpDir = ""
-		}
-		commandArgs := append([]string{"-q", "/dev/null", executable}, signalCLITmpDirArgs(executable, tmpDir)...)
-		commandArgs = append(commandArgs, "--config", configDir, "link", "-n", "OpenMessage")
-		cmd := exec.CommandContext(ctx, "script", commandArgs...)
-		if tmpErr == nil {
-			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
-		}
-		configureSignalCancel(cmd)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		if err := cmd.Start(); err != nil {
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return nil, nil, err
-		}
-		wait := func() error {
-			err := cmd.Wait()
-			if tmpErr == nil {
-				cleanupTmp()
-			}
-			return err
-		}
-		return stdout, wait, nil
-	}
+	startSignalLink = startSignalLinkDirect
 )
 
 // configureSignalCancel asks for a graceful stop before the hard kill so
@@ -803,6 +769,64 @@ func signalCLIExecutable() string {
 		}
 	}
 	return "signal-cli"
+}
+
+func resolveSignalCLIExecutable() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_CLI")); override != "" {
+		if strings.HasPrefix(override, "-") {
+			return "", fmt.Errorf("invalid OPENMESSAGES_SIGNAL_CLI %q", override)
+		}
+		if !filepath.IsAbs(override) {
+			resolved, err := signalCLILookPath(override)
+			if err != nil {
+				return "", fmt.Errorf("resolve OPENMESSAGES_SIGNAL_CLI %q: %w", override, err)
+			}
+			override = resolved
+		}
+		abs, err := filepath.Abs(override)
+		if err != nil {
+			return "", fmt.Errorf("resolve OPENMESSAGES_SIGNAL_CLI %q: %w", override, err)
+		}
+		info, err := signalCLIStat(abs)
+		if err != nil {
+			return "", fmt.Errorf("OPENMESSAGES_SIGNAL_CLI %q: %w", abs, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("OPENMESSAGES_SIGNAL_CLI %q is a directory", abs)
+		}
+		return abs, nil
+	}
+
+	resolved, err := signalCLILookPath("signal-cli")
+	if err == nil && strings.TrimSpace(resolved) != "" {
+		abs, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve signal-cli executable %q: %w", resolved, absErr)
+		}
+		info, statErr := signalCLIStat(abs)
+		if statErr != nil {
+			return "", fmt.Errorf("signal-cli executable %q: %w", abs, statErr)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("signal-cli executable %q is a directory", abs)
+		}
+		return abs, nil
+	}
+	if err != nil && !errors.Is(err, exec.ErrNotFound) {
+		return "", fmt.Errorf("resolve signal-cli executable: %w", err)
+	}
+
+	for _, candidate := range []string{
+		"/opt/homebrew/bin/signal-cli",
+		"/usr/local/bin/signal-cli",
+		"/opt/local/bin/signal-cli",
+		"/usr/bin/signal-cli",
+	} {
+		if info, statErr := signalCLIStat(candidate); statErr == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("signal-cli executable not found")
 }
 
 func (b *Bridge) ConnectIfPaired() error {

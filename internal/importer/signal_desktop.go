@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,15 +29,20 @@ import (
 )
 
 var (
-	signalDesktopDefaultDir = filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Signal")
-	signalDesktopLookPath   = exec.LookPath
-	runSignalDesktopHelper  = func(ctx context.Context, helperPath, nodePath string, args ...string) ([]byte, error) {
+	signalDesktopLookPath  = exec.LookPath
+	runSignalDesktopHelper = func(ctx context.Context, helperPath, nodePath, sqlKey string, args ...string) ([]byte, error) {
 		commandArgs := append([]string{helperPath}, args...)
 		cmd := exec.CommandContext(ctx, nodePath, commandArgs...)
+		cmd.Stdin = strings.NewReader(sqlKey + "\n")
 		return cmd.CombinedOutput()
 	}
 	runSignalSafeStoragePassword = func(ctx context.Context) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", "Signal Safe Storage", "-w")
+		return cmd.Output()
+	}
+	runLinuxSecretCommand = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.WaitDelay = 500 * time.Millisecond
 		return cmd.Output()
 	}
 	signalDesktopNodePathFn    = signalDesktopNodePath
@@ -68,6 +74,8 @@ type SignalDesktop struct {
 }
 
 type signalDesktopExport struct {
+	SelfNumber    string                         `json:"self_number"`
+	SelfServiceID string                         `json:"self_service_id"`
 	Conversations []signalDesktopConversationRow `json:"conversations"`
 	Messages      []signalDesktopMessageRow      `json:"messages"`
 }
@@ -126,16 +134,9 @@ type signalStoredReaction struct {
 	Actors []string `json:"actors,omitempty"`
 }
 
-func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
-	supportDir := strings.TrimSpace(s.SupportDir)
-	if supportDir == "" {
-		supportDir = signalDesktopDefaultDir
-	}
-	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
-	}
+var errSignalProfileAccountMismatch = errors.New("Signal Desktop profile account mismatch")
 
+func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	sinceMS := s.SinceMS
 	if sinceMS < 0 {
 		sinceMS = 0
@@ -151,7 +152,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	exported, err := s.exportDesktopArchive(supportDir, dbPath, sinceMS)
+	supportDir, exported, err := s.exportMatchingDesktopProfile(sinceMS)
 	if err != nil {
 		return nil, err
 	}
@@ -245,6 +246,112 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	return result, nil
 }
 
+func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *signalDesktopExport, error) {
+	explicit := strings.TrimSpace(s.SupportDir) != "" || strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR")) != ""
+	var candidates []string
+	if override := strings.TrimSpace(s.SupportDir); override != "" {
+		candidates = []string{override}
+	} else {
+		candidates = resolveSignalDesktopSupportDirs()
+	}
+	if len(candidates) == 0 {
+		return "", nil, errors.New("Signal Desktop support directory not found")
+	}
+
+	var firstMismatchErr error
+	for _, dir := range candidates {
+		dbPath := filepath.Join(dir, "sql", "db.sqlite")
+		if _, err := os.Stat(dbPath); err != nil {
+			if explicit || len(candidates) == 1 {
+				return "", nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
+			}
+			continue
+		}
+		exported, err := s.exportDesktopArchive(dir, dbPath, sinceMS)
+		if err != nil {
+			return "", nil, err
+		}
+		if err := verifySignalDesktopIdentity(exported, s.MyAddress); err != nil {
+			if errors.Is(err, errSignalProfileAccountMismatch) {
+				if explicit {
+					return "", nil, err
+				}
+				if firstMismatchErr == nil {
+					firstMismatchErr = err
+				}
+				continue
+			}
+			return "", nil, err
+		}
+		return dir, exported, nil
+	}
+	if firstMismatchErr != nil {
+		return "", nil, firstMismatchErr
+	}
+	return "", nil, fmt.Errorf("Signal Desktop database not found at %s", filepath.Join(candidates[0], "sql", "db.sqlite"))
+}
+
+func normalizeSignalDesktopNumberID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	// Older Signal Desktop releases store "<e164>.<deviceId>" in items.number_id.
+	if strings.HasPrefix(raw, "+") {
+		if dot := strings.IndexByte(raw, '.'); dot > 1 {
+			return raw[:dot]
+		}
+	}
+	return raw
+}
+
+func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string) error {
+	want := strings.TrimSpace(myAddress)
+	if want == "" || exported == nil {
+		return nil
+	}
+	selfNum := normalizeSignalDesktopNumberID(exported.SelfNumber)
+	selfUUID := strings.TrimSpace(exported.SelfServiceID)
+	if selfNum == "" && selfUUID == "" {
+		return nil
+	}
+
+	var selfResolvedE164 string
+	var wantE164ConflictingServiceID string
+	for _, convo := range exported.Conversations {
+		if !strings.EqualFold(strings.TrimSpace(convo.Type), "private") {
+			continue
+		}
+		sid := strings.TrimSpace(convo.ServiceID)
+		e164 := strings.TrimSpace(convo.E164)
+		if selfUUID != "" && sid != "" && strings.EqualFold(sid, selfUUID) && e164 != "" {
+			selfResolvedE164 = e164
+		}
+		if selfUUID != "" && strings.EqualFold(e164, want) && sid != "" && !strings.EqualFold(sid, selfUUID) {
+			wantE164ConflictingServiceID = sid
+		}
+	}
+
+	if (selfNum != "" && strings.EqualFold(selfNum, want)) ||
+		(selfUUID != "" && strings.EqualFold(selfUUID, want)) ||
+		(selfResolvedE164 != "" && strings.EqualFold(selfResolvedE164, want)) {
+		return nil
+	}
+	if selfNum != "" {
+		return fmt.Errorf("%w: profile belongs to %s, expected %s", errSignalProfileAccountMismatch, selfNum, want)
+	}
+	if selfResolvedE164 != "" {
+		return fmt.Errorf("%w: profile belongs to %s, expected %s", errSignalProfileAccountMismatch, selfResolvedE164, want)
+	}
+	if wantE164ConflictingServiceID != "" {
+		return fmt.Errorf("%w: profile service ID %s does not match %s (%s)", errSignalProfileAccountMismatch, selfUUID, want, wantE164ConflictingServiceID)
+	}
+	if selfUUID != "" && !strings.HasPrefix(want, "+") {
+		return fmt.Errorf("%w: profile belongs to %s, expected %s", errSignalProfileAccountMismatch, selfUUID, want)
+	}
+	return nil
+}
+
 func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS int64) (*signalDesktopExport, error) {
 	nodePath, err := signalDesktopNodePathFn()
 	if err != nil {
@@ -264,19 +371,49 @@ func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS 
 	}
 	defer cleanup()
 
+	dbFile, _, err := openRegularFile(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open Signal Desktop database %s: %w", dbPath, err)
+	}
+	_ = dbFile.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), signalDesktopHelperTimeout)
 	defer cancel()
-	output, err := runSignalDesktopHelper(
+
+	sinceArg := strconv.FormatInt(sinceMS, 10)
+	output, directErr := runSignalDesktopHelper(
 		ctx,
 		helperPath,
 		nodePath,
-		dbPath,
 		sqlKey,
+		dbPath,
+		"--key-stdin",
 		addonPath,
-		strconv.FormatInt(sinceMS, 10),
+		sinceArg,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("export Signal Desktop archive: %w: %s", err, strings.TrimSpace(string(output)))
+	if directErr != nil {
+		if ctx.Err() != nil || !shouldFallbackToSignalSnapshot(directErr, output) {
+			return nil, fmt.Errorf("export Signal Desktop archive: %w: %s", directErr, strings.TrimSpace(string(output)))
+		}
+		snapDBPath, cleanupDB, snapErr := snapshotSQLiteFiles(ctx, dbPath)
+		if snapErr != nil {
+			return nil, fmt.Errorf("export Signal Desktop archive: %w (snapshot fallback failed: %v)", directErr, snapErr)
+		}
+		defer cleanupDB()
+
+		output, err = runSignalDesktopHelper(
+			ctx,
+			helperPath,
+			nodePath,
+			sqlKey,
+			snapDBPath,
+			"--key-stdin",
+			addonPath,
+			sinceArg,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("export Signal Desktop archive: %w: %s", err, strings.TrimSpace(string(output)))
+		}
 	}
 
 	var exported signalDesktopExport
@@ -284,6 +421,32 @@ func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS 
 		return nil, fmt.Errorf("decode Signal Desktop export: %w", err)
 	}
 	return &exported, nil
+}
+
+func shouldFallbackToSignalSnapshot(err error, output []byte) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(string(output) + " " + err.Error()))
+	for _, needle := range []string{
+		"database is locked",
+		"database table is locked",
+		"sqlite_busy",
+		"sqlite_locked",
+		"sqlite_protocol",
+		"sqlite_readonly",
+		"sqlite_ioerr",
+		"sqlite_cantopen",
+		"locking protocol",
+		"disk i/o error",
+		"readonly database",
+		"unable to open database",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, byServiceID, byE164 map[string]signalDesktopIdentity) (string, *db.Conversation, bool) {
@@ -429,68 +592,630 @@ func signalDesktopNodePath() (string, error) {
 	for _, candidate := range []string{
 		"/opt/homebrew/bin/node",
 		"/usr/local/bin/node",
+		"/usr/bin/node",
 		"/opt/local/bin/node",
 	} {
-		if _, err := os.Stat(candidate); err == nil {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate, nil
 		}
 	}
 	return "", errors.New("Node.js is required for Signal Desktop history import")
 }
 
+func signalDesktopHomeDir() string {
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+func resolveSignalDesktopSupportDirs() []string {
+	if override := strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR")); override != "" {
+		return []string{override}
+	}
+	return signalDesktopSupportDirsForOS(runtime.GOOS, signalDesktopHomeDir(), os.Getenv("XDG_CONFIG_HOME"))
+}
+
+func signalDesktopSupportDirForOS(goos, home, xdgConfigHome string) string {
+	dirs := signalDesktopSupportDirsForOS(goos, home, xdgConfigHome)
+	if len(dirs) > 0 {
+		return dirs[0]
+	}
+	return ""
+}
+
+func signalDesktopSupportDirsForOS(goos, home, xdgConfigHome string) []string {
+	switch goos {
+	case "linux":
+		xdg := strings.TrimSpace(xdgConfigHome)
+		if !filepath.IsAbs(xdg) {
+			xdg = ""
+		}
+		var configRoots []string
+		if xdg != "" {
+			configRoots = append(configRoots, xdg)
+		}
+		if home != "" {
+			configRoots = append(configRoots, filepath.Join(home, ".config"))
+			for _, appDir := range signalConfigSubdirs(filepath.Join(home, ".var", "app"), "org.signal.") {
+				configRoots = append(configRoots, filepath.Join(appDir, "config"))
+			}
+			for _, snapDir := range signalConfigSubdirs(filepath.Join(home, "snap"), "signal-desktop") {
+				configRoots = append(configRoots, filepath.Join(snapDir, "current", ".config"))
+			}
+		}
+		var candidates []string
+		for _, root := range configRoots {
+			candidates = append(candidates, signalConfigSubdirs(root, "Signal")...)
+		}
+		if ordered := existingSignalDesktopDirsNewestFirst(candidates); len(ordered) > 0 {
+			return ordered
+		}
+		if xdg != "" {
+			return []string{filepath.Join(xdg, "Signal")}
+		}
+		if home != "" {
+			return []string{filepath.Join(home, ".config", "Signal")}
+		}
+		return nil
+	case "darwin":
+		if home == "" {
+			return nil
+		}
+		candidates := []string{
+			filepath.Join(home, "Library", "Application Support", "Signal"),
+			filepath.Join(home, "Library", "Application Support", "Signal Beta"),
+		}
+		if ordered := existingSignalDesktopDirsNewestFirst(candidates); len(ordered) > 0 {
+			return ordered
+		}
+		return []string{candidates[0]}
+	default:
+		return nil
+	}
+}
+
+func signalConfigSubdirs(baseDir, prefix string) []string {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			out = append(out, filepath.Join(baseDir, entry.Name()))
+		}
+	}
+	return out
+}
+
+func existingSignalDesktopDirsNewestFirst(candidates []string) []string {
+	type weightedDir struct {
+		dir string
+		mod time.Time
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	var found []weightedDir
+	for _, dir := range candidates {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			continue
+		}
+		dir = filepath.Clean(trimmed)
+		if _, ok := seen[dir]; ok {
+			continue
+		}
+		seen[dir] = struct{}{}
+		dbPath := filepath.Join(dir, "sql", "db.sqlite")
+		info, err := os.Stat(dbPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		mod := info.ModTime()
+		if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil && walInfo.Mode().IsRegular() && walInfo.Size() > 0 && walInfo.ModTime().After(mod) {
+			mod = walInfo.ModTime()
+		}
+		found = append(found, weightedDir{dir: dir, mod: mod})
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if !found[i].mod.Equal(found[j].mod) {
+			return found[i].mod.After(found[j].mod)
+		}
+		return found[i].dir < found[j].dir
+	})
+	out := make([]string, len(found))
+	for i, item := range found {
+		out[i] = item.dir
+	}
+	return out
+}
+
+type snapshotFileMeta struct {
+	exists  bool
+	size    int64
+	modTime int64
+	headLen int
+	head    [100]byte
+	tailLen int
+	tail    [32]byte
+}
+
+const snapshotMaxAttempts = 5
+
+var sqliteSnapshotSuffixes = [...]string{"", "-wal", "-journal"}
+
+// Swapped by tests.
+var snapshotRetryHook func(attempt int)
+
+func readSnapshotSamples(f *os.File, size int64) (head [100]byte, headLen int, tail [32]byte, tailLen int, err error) {
+	if size <= 0 {
+		return head, 0, tail, 0, nil
+	}
+	wantHead := min(size, int64(len(head)))
+	n, readErr := io.ReadFull(f, head[:wantHead])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return head, 0, tail, 0, readErr
+	}
+	headLen = n
+	if size > int64(len(tail)) {
+		if _, seekErr := f.Seek(-int64(len(tail)), io.SeekEnd); seekErr != nil {
+			return head, 0, tail, 0, seekErr
+		}
+		n, readErr = io.ReadFull(f, tail[:])
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return head, 0, tail, 0, readErr
+		}
+		tailLen = n
+	} else {
+		tailLen = min(headLen, len(tail))
+		copy(tail[:], head[:tailLen])
+	}
+	return head, headLen, tail, tailLen, nil
+}
+
+func statSnapshotSet(dbPath string) ([len(sqliteSnapshotSuffixes)]snapshotFileMeta, error) {
+	var metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
+	for i, suffix := range sqliteSnapshotSuffixes {
+		f, info, err := openRegularFile(dbPath + suffix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return metas, err
+		}
+		head, headLen, tail, tailLen, sampleErr := readSnapshotSamples(f, info.Size())
+		_ = f.Close()
+		if sampleErr != nil {
+			return metas, sampleErr
+		}
+		metas[i] = snapshotFileMeta{
+			exists:  true,
+			size:    info.Size(),
+			modTime: info.ModTime().UnixNano(),
+			headLen: headLen,
+			head:    head,
+			tailLen: tailLen,
+			tail:    tail,
+		}
+	}
+	return metas, nil
+}
+
+func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "openmessage-signal-db-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create temp Signal DB dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	snapDB := filepath.Join(tmpDir, filepath.Base(dbPath))
+
+	for attempt := 0; attempt < snapshotMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		if attempt > 0 {
+			for _, suffix := range sqliteSnapshotSuffixes {
+				_ = os.Remove(snapDB + suffix)
+			}
+			timer := time.NewTimer(25 * time.Millisecond * time.Duration(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				cleanup()
+				return "", nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		before, err := statSnapshotSet(dbPath)
+		if err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+		}
+		if err := copyFile(ctx, dbPath, snapDB); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("snapshot Signal DB: %w", err)
+		}
+		// Copy -wal and -journal if present, but omit -shm so SQLite rebuilds the
+		// wal-index cleanly from the copied -wal bytes instead of reading a stale or
+		// out-of-sync shared-memory index from a live Signal Desktop process.
+		for _, suffix := range sqliteSnapshotSuffixes[1:] {
+			if err := copyFile(ctx, dbPath+suffix, snapDB+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanup()
+				return "", nil, fmt.Errorf("snapshot Signal DB%s: %w", suffix, err)
+			}
+		}
+		if snapshotRetryHook != nil {
+			snapshotRetryHook(attempt)
+		}
+		after, err := statSnapshotSet(dbPath)
+		if err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("verify Signal DB snapshot: %w", err)
+		}
+		if before == after {
+			return snapDB, cleanup, nil
+		}
+	}
+
+	cleanup()
+	return "", nil, errors.New("Signal Desktop database changed during snapshot")
+}
+
+func copyFile(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in, _, err := openRegularFile(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 128*1024)
+	var copyErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			copyErr = err
+			break
+		}
+		n, readErr := in.Read(buf)
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				copyErr = writeErr
+				break
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				copyErr = readErr
+			}
+			break
+		}
+	}
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
+func signalDesktopOSArch(goos, goarch string) (string, bool) {
+	switch goos {
+	case "linux":
+		if goarch == "arm64" {
+			return "linux-arm64", true
+		}
+		return "linux-x64", true
+	case "darwin":
+		if goarch == "amd64" {
+			return "darwin-x64", true
+		}
+		return "darwin-arm64", true
+	default:
+		return "", false
+	}
+}
+
+func signalDesktopPrebuiltAddonPath(root, osArch string, withResources bool) string {
+	parts := []string{root}
+	if withResources {
+		parts = append(parts, "resources")
+	}
+	parts = append(parts, "app.asar.unpacked", "node_modules", "@signalapp", "sqlcipher", "prebuilds", osArch, "@signalapp+sqlcipher.node")
+	return filepath.Join(parts...)
+}
+
 func signalDesktopAddonPath() (string, error) {
-	arch := "darwin-arm64"
-	switch runtime.GOARCH {
-	case "amd64":
-		arch = "darwin-x64"
+	if override := strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_ADDON_PATH")); override != "" {
+		absOverride, err := filepath.Abs(override)
+		if err != nil {
+			return "", fmt.Errorf("resolve OPENMESSAGES_SIGNAL_ADDON_PATH %q: %w", override, err)
+		}
+		info, err := os.Stat(absOverride)
+		if err != nil {
+			return "", fmt.Errorf("OPENMESSAGES_SIGNAL_ADDON_PATH %q: %w", override, err)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("OPENMESSAGES_SIGNAL_ADDON_PATH %q is a directory", override)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("OPENMESSAGES_SIGNAL_ADDON_PATH %q is not a regular file", override)
+		}
+		return absOverride, nil
 	}
-	candidates := []string{
-		filepath.Join("/Applications/Signal.app", "Contents", "Resources", "app.asar.unpacked", "node_modules", "@signalapp", "sqlcipher", "prebuilds", arch, "@signalapp+sqlcipher.node"),
-		filepath.Join(os.Getenv("HOME"), "Applications", "Signal.app", "Contents", "Resources", "app.asar.unpacked", "node_modules", "@signalapp", "sqlcipher", "prebuilds", arch, "@signalapp+sqlcipher.node"),
-	}
-	for _, candidate := range candidates {
-		if _, err := os.Stat(candidate); err == nil {
+	for _, candidate := range signalDesktopAddonPathsForOS(runtime.GOOS, runtime.GOARCH, signalDesktopHomeDir()) {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			return candidate, nil
+		}
+	}
+	if runtime.GOOS == "linux" {
+		if path := linuxPathAddonCandidate(runtime.GOARCH); path != "" {
+			return path, nil
 		}
 	}
 	return "", errors.New("Signal Desktop SQLCipher addon not found")
 }
 
+func linuxPathAddonCandidate(goarch string) string {
+	resolved, err := signalDesktopLookPath("signal-desktop")
+	if err != nil {
+		return ""
+	}
+	target, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		return ""
+	}
+	osArch, ok := signalDesktopOSArch("linux", goarch)
+	if !ok {
+		return ""
+	}
+	root := filepath.Dir(target)
+	for _, withResources := range []bool{true, false} {
+		candidate := signalDesktopPrebuiltAddonPath(root, osArch, withResources)
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func signalDesktopAddonPathsForOS(goos, goarch, home string) []string {
+	osArch, ok := signalDesktopOSArch(goos, goarch)
+	if !ok {
+		return nil
+	}
+	switch goos {
+	case "linux":
+		roots := []string{
+			"/opt/Signal",
+			"/usr/lib/signal-desktop",
+			"/usr/share/signal-desktop",
+			"/usr/local/lib/signal-desktop",
+			"/snap/signal-desktop/current/opt/Signal",
+			"/snap/signal-desktop/current/usr/lib/signal-desktop",
+			"/var/lib/flatpak/app/org.signal.Signal/current/active/files/extra/Signal",
+			"/var/lib/flatpak/app/org.signal.Signal/current/active/files/Signal",
+		}
+		if home != "" {
+			roots = append(roots,
+				filepath.Join(home, ".local", "share", "Signal"),
+				filepath.Join(home, ".local", "share", "flatpak", "app", "org.signal.Signal", "current", "active", "files", "extra", "Signal"),
+				filepath.Join(home, ".local", "share", "flatpak", "app", "org.signal.Signal", "current", "active", "files", "Signal"),
+			)
+		}
+		out := make([]string, 0, len(roots)+2)
+		for _, root := range roots {
+			out = append(out, signalDesktopPrebuiltAddonPath(root, osArch, true))
+		}
+		for _, root := range []string{"/usr/lib/signal-desktop", "/usr/share/signal-desktop"} {
+			out = append(out, signalDesktopPrebuiltAddonPath(root, osArch, false))
+		}
+		return out
+	case "darwin":
+		out := []string{
+			signalDesktopPrebuiltAddonPath(filepath.Join("/Applications/Signal.app", "Contents", "Resources"), osArch, false),
+		}
+		if home != "" {
+			out = append(out, signalDesktopPrebuiltAddonPath(filepath.Join(home, "Applications", "Signal.app", "Contents", "Resources"), osArch, false))
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+const linuxSecretLookupTimeout = 2 * time.Second
+
 func signalDesktopSQLKey(configPath string) (string, error) {
+	return signalDesktopSQLKeyForOS(runtime.GOOS, configPath)
+}
+
+func signalDesktopSQLKeyForOS(goos, configPath string) (string, error) {
 	rawConfig, err := os.ReadFile(configPath)
 	if err != nil {
 		return "", fmt.Errorf("read Signal config.json: %w", err)
 	}
 	var cfg struct {
+		Key          string `json:"key"`
 		EncryptedKey string `json:"encryptedKey"`
 	}
 	if err := json.Unmarshal(rawConfig, &cfg); err != nil {
 		return "", fmt.Errorf("decode Signal config.json: %w", err)
 	}
+	if plainKey := strings.TrimSpace(cfg.Key); plainKey != "" {
+		if !looksLikeSignalHexKey(plainKey) {
+			return "", errors.New("invalid Signal plaintext key format in config.json")
+		}
+		return plainKey, nil
+	}
 	encryptedKeyHex := strings.TrimSpace(cfg.EncryptedKey)
 	if encryptedKeyHex == "" {
-		return "", errors.New("Signal config.json is missing encryptedKey")
+		return "", errors.New("Signal config.json is missing key or encryptedKey")
 	}
 	encryptedKey, err := hex.DecodeString(encryptedKeyHex)
 	if err != nil {
 		return "", fmt.Errorf("decode Signal encrypted key: %w", err)
 	}
-	if len(encryptedKey) <= 3 || string(encryptedKey[:3]) != "v10" {
+	if len(encryptedKey) <= 3 {
+		return "", errors.New("unsupported Signal encrypted key format")
+	}
+	keyVersion := string(encryptedKey[:3])
+	if keyVersion != "v10" && keyVersion != "v11" {
 		return "", errors.New("unsupported Signal encrypted key format")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	safeStorageRaw, err := runSignalSafeStoragePassword(ctx)
-	if err != nil {
-		return "", fmt.Errorf("read Signal Safe Storage password: %w", err)
+	switch goos {
+	case "darwin":
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		raw, err := runSignalSafeStoragePassword(ctx)
+		if err != nil {
+			return "", fmt.Errorf("read Signal Safe Storage password: %w", err)
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return "", errors.New("Signal Safe Storage password is empty")
+		}
+		decrypted, err := decryptSignalEncryptedKey(encryptedKey, trimmed, 1003)
+		if err != nil || !looksLikeSignalHexKey(decrypted) {
+			return "", errors.New("unable to decrypt Signal encryptedKey")
+		}
+		return decrypted, nil
+	case "linux":
+		// On Linux Chromium/Electron os_crypt, v10 always uses the hardcoded
+		// basic_text fallback ("peanuts"), while v11 comes from libsecret/KWallet.
+		if keyVersion == "v10" {
+			decrypted, err := decryptSignalEncryptedKey(encryptedKey, []byte("peanuts"), 1)
+			if err != nil || !looksLikeSignalHexKey(decrypted) {
+				return "", errors.New("unable to decrypt Signal encryptedKey")
+			}
+			return decrypted, nil
+		}
+		return decryptSignalWithLinuxKeyring(encryptedKey)
+	default:
+		return "", fmt.Errorf("Signal Desktop key decryption is not supported on %s", goos)
 	}
-	safeStorage := strings.TrimSpace(string(safeStorageRaw))
-	if safeStorage == "" {
-		return "", errors.New("Signal Safe Storage password is empty")
+}
+
+func lookupLinuxSecret(bin string, args ...string) ([]byte, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), linuxSecretLookupTimeout)
+	defer cancel()
+	out, err := runLinuxSecretCommand(ctx, bin, args...)
+	if err != nil {
+		return nil, false
+	}
+	trimmed := bytes.TrimRight(out, "\r\n")
+	return trimmed, len(trimmed) > 0
+}
+
+func decryptSignalWithLinuxKeyring(encryptedKey []byte) (string, error) {
+	var sawAnySecret bool
+	trySecret := func(secret []byte) (string, bool) {
+		sawAnySecret = true
+		decrypted, err := decryptSignalEncryptedKey(encryptedKey, secret, 1)
+		if err == nil && looksLikeSignalHexKey(decrypted) {
+			return decrypted, true
+		}
+		return "", false
 	}
 
-	key := pbkdf2.Key([]byte(safeStorage), []byte("saltysalt"), 1003, 16, sha1.New)
+	if secretTool, err := signalDesktopLookPath("secret-tool"); err == nil && secretTool != "" {
+		for _, app := range []string{"Signal", "Signal Beta", "signal", "signal-desktop", "chromium", "chrome", "Electron"} {
+			if secret, ok := lookupLinuxSecret(secretTool, "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app); ok {
+				if key, matched := trySecret(secret); matched {
+					return key, nil
+				}
+			}
+		}
+	}
+
+	if kwallet, err := signalDesktopLookPath("kwallet-query"); err == nil && kwallet != "" {
+		wallet := resolveKWalletName()
+		for _, entry := range []struct {
+			folder string
+			name   string
+		}{
+			{"Chromium Keys", "Chromium Safe Storage"},
+			{"Chrome Keys", "Chrome Safe Storage"},
+			{"Signal Keys", "Signal Safe Storage"},
+			{"Chrome Keys", "Signal Safe Storage"},
+		} {
+			if secret, ok := lookupLinuxSecret(kwallet, "--folder", entry.folder, "--read-password", entry.name, wallet); ok {
+				if key, matched := trySecret(secret); matched {
+					return key, nil
+				}
+			}
+		}
+	}
+
+	if !sawAnySecret {
+		return "", errors.New("unable to read Signal v11 encryptedKey from Linux keyring (secret-tool/kwallet-query returned no secret or keyring is locked)")
+	}
+	return "", errors.New("unable to decrypt Signal v11 encryptedKey with Linux keyring secrets")
+}
+
+func resolveKWalletName() string {
+	if override := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET")); override != "" {
+		return override
+	}
+	var rcPaths []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); filepath.IsAbs(xdg) {
+		rcPaths = append(rcPaths, filepath.Join(xdg, "kwalletrc"))
+	}
+	if home := signalDesktopHomeDir(); home != "" {
+		rcPaths = append(rcPaths, filepath.Join(home, ".config", "kwalletrc"))
+	}
+	for _, rcPath := range rcPaths {
+		raw, err := os.ReadFile(rcPath)
+		if err != nil {
+			continue
+		}
+		if wallet := parseKWalletDefaultName(string(raw)); wallet != "" {
+			return wallet
+		}
+	}
+	return "kdewallet"
+}
+
+func parseKWalletDefaultName(contents string) string {
+	inWalletSection := false
+	for _, rawLine := range strings.Split(contents, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section := strings.TrimSpace(line[1 : len(line)-1])
+			inWalletSection = strings.EqualFold(section, "Wallet")
+			continue
+		}
+		if !inWalletSection {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "Default Wallet") {
+			if wallet := strings.TrimSpace(val); wallet != "" {
+				return wallet
+			}
+		}
+	}
+	return ""
+}
+
+func decryptSignalEncryptedKey(encryptedKey, safeStorage []byte, iterations int) (string, error) {
+	key := pbkdf2.Key(safeStorage, []byte("saltysalt"), iterations, 16, sha1.New)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", fmt.Errorf("create AES cipher: %w", err)
@@ -506,6 +1231,14 @@ func signalDesktopSQLKey(configPath string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(plaintext)), nil
+}
+
+func looksLikeSignalHexKey(value string) bool {
+	if len(value) < 32 || len(value)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
