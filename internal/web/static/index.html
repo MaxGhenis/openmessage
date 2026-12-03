@@ -8522,35 +8522,61 @@ body::after {
     return `<div class="convo-preview">${escapeHtml(previewText.substring(0, 90))}</div>`;
   }
 
+  function conversationAvatarProps(convo, extra = {}) {
+    const avatarRefs = conversationAvatarRefs(convo);
+    return {
+      name: convo && convo.Name || '',
+      numbers: conversationAvatarNumbers(convo),
+      whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
+      avatarSource: avatarRefs.source,
+      participantIDs: avatarRefs.participantIDs,
+      contactIDs: avatarRefs.contactIDs,
+      platforms: avatarPlatformsForConversation(convo),
+      ...extra,
+    };
+  }
+
+  function contactAvatarProps(identity, routes = [], extra = {}) {
+    const primary = representativeRouteForConversations(routes) || {};
+    const primaryAvatarRefs = conversationAvatarRefs(primary);
+    return {
+      name: identity && identity.displayName || '',
+      numbers: clusterAvatarNumbers(routes),
+      whatsAppConversationID: clusterAvatarWhatsAppConversationID(routes),
+      avatarSource: primaryAvatarRefs.source,
+      participantIDs: routes.flatMap(route => conversationAvatarRefs(route).participantIDs),
+      contactIDs: routes.flatMap(route => conversationAvatarRefs(route).contactIDs),
+      platforms: avatarPlatformsForConversations(routes),
+      ...extra,
+    };
+  }
+
+  function avatarPropsSignature(props = {}) {
+    return [
+      props.name || '',
+      props.avatarSource || '',
+      (props.participantIDs || []).join('|'),
+      (props.contactIDs || []).join('|'),
+      uniqueAvatarNumbers(props.numbers || []).join('|'),
+      props.whatsAppConversationID || '',
+      (props.platforms || []).join(','),
+    ].join('::');
+  }
+
   function conversationRowStructureSignature(c, options = {}) {
     const clustered = !!(options && options.clustered);
-    const avatarRefs = conversationAvatarRefs(c);
     return [
       clustered ? '1' : '0',
       selectionMode ? '1' : '0',
       displayPlatformForRoute(c),
-      c.Name || '',
-      avatarRefs.source || '',
-      avatarRefs.participantIDs.join('|'),
-      avatarRefs.contactIDs.join('|'),
-      uniqueAvatarNumbers(conversationAvatarNumbers(c)).join('|'),
-      conversationAvatarWhatsAppConversationID(c) || '',
-      avatarPlatformsForConversation(c).join(','),
+      avatarPropsSignature(conversationAvatarProps(c)),
     ].join('::');
   }
 
   function contactRowStructureSignature(identity, routes) {
-    const primary = representativeRouteForConversations(routes) || {};
-    const primaryAvatarRefs = conversationAvatarRefs(primary);
     return [
       selectionMode ? '1' : '0',
-      identity.displayName || '',
-      primaryAvatarRefs.source || '',
-      routes.flatMap(r => conversationAvatarRefs(r).participantIDs).join('|'),
-      routes.flatMap(r => conversationAvatarRefs(r).contactIDs).join('|'),
-      uniqueAvatarNumbers(clusterAvatarNumbers(routes)).join('|'),
-      clusterAvatarWhatsAppConversationID(routes) || '',
-      avatarPlatformsForConversations(routes).join(','),
+      avatarPropsSignature(contactAvatarProps(identity, routes)),
     ].join('::');
   }
 
@@ -8645,19 +8671,11 @@ body::after {
         ${hasUnread ? '<div class="convo-unread">' + c.UnreadCount + '</div>' : ''}
       `;
     } else {
-      const avatarRefs = conversationAvatarRefs(c);
       el.innerHTML = `
-        ${avatarHTML({
-          name: c.Name,
-          numbers: conversationAvatarNumbers(c),
-          whatsAppConversationID: conversationAvatarWhatsAppConversationID(c),
-          avatarSource: avatarRefs.source,
-          participantIDs: avatarRefs.participantIDs,
-          contactIDs: avatarRefs.contactIDs,
-          platforms: avatarPlatformsForConversation(c),
+        ${avatarHTML(conversationAvatarProps(c, {
           className: 'convo-avatar',
           style: `background:${avatarColor(c.Name)}`,
-        })}
+        }))}
         <div class="convo-meta">
           <div class="convo-name">${escapeHtml(c.Name || 'Unknown')}</div>
           <div class="convo-subline">
@@ -8733,7 +8751,6 @@ body::after {
     if (!primary) return document.createElement('div');
     const hasUnread = aggregateUnreadCount(routes) > 0;
     const unreadCount = aggregateUnreadCount(routes);
-    const primaryAvatarRefs = conversationAvatarRefs(primary);
     const el = document.createElement('div');
     el.className = 'convo-item'
       + (activeConversationIdentityKey() === identity.key ? ' active' : '')
@@ -8742,17 +8759,10 @@ body::after {
     el.dataset.rowStructureSignature = contactRowStructureSignature(identity, routes);
     el._contactData = { identity, routes, primary };
     el.innerHTML = `
-      ${avatarHTML({
-        name: identity.displayName,
-        numbers: clusterAvatarNumbers(routes),
-        whatsAppConversationID: clusterAvatarWhatsAppConversationID(routes),
-        avatarSource: primaryAvatarRefs.source,
-        participantIDs: routes.flatMap(route => conversationAvatarRefs(route).participantIDs),
-        contactIDs: routes.flatMap(route => conversationAvatarRefs(route).contactIDs),
-        platforms: avatarPlatformsForConversations(routes),
+      ${avatarHTML(contactAvatarProps(identity, routes, {
         className: 'convo-avatar',
         style: `background:${avatarColor(identity.displayName)}`,
-      })}
+      }))}
       <div class="convo-meta">
         <div class="convo-name">${escapeHtml(identity.displayName)}</div>
         ${conversationPreviewHTML(primary)}
@@ -8794,19 +8804,6 @@ body::after {
     return existing;
   }
 
-  function favoriteAvatarSignature(convo) {
-    const avatarRefs = conversationAvatarRefs(convo);
-    return [
-      convo.Name || '',
-      avatarRefs.source || '',
-      avatarRefs.participantIDs.join('|'),
-      avatarRefs.contactIDs.join('|'),
-      uniqueAvatarNumbers(conversationAvatarNumbers(convo)).join('|'),
-      conversationAvatarWhatsAppConversationID(convo) || '',
-      avatarPlatformsForConversation(convo).join(','),
-    ].join('::');
-  }
-
   function renderFavoritesRail(convos = allConversations) {
     if (!$favoritesRail) return;
     const favorites = (convos || [])
@@ -8825,13 +8822,16 @@ body::after {
 
     $favoritesRail.hidden = false;
     const renderItems = favorites.map((convo) => {
-      const avatarRefs = conversationAvatarRefs(convo);
+      const avatarProps = conversationAvatarProps(convo, {
+        className: 'favorite-avatar',
+        style: `background:${avatarColor(convo.Name)}`,
+      });
       const unread = Number(convo.UnreadCount || convo.unread_count || 0);
       const unreadLabel = unread > 99 ? '99+' : String(unread);
       const labelName = convo.Name || 'favorite thread';
       const unreadAria = unread > 0 ? `, ${unreadLabel} unread` : '';
       const isActive = convo.ConversationID === activeConvoId;
-      const avatarSig = favoriteAvatarSignature(convo);
+      const avatarSig = avatarPropsSignature(avatarProps);
       const key = `fav:${convo.ConversationID}`;
       const signature = [key, isActive ? '1' : '0', unread, avatarSig].join('::');
       return {
@@ -8847,17 +8847,7 @@ body::after {
           btn.setAttribute('aria-label', `Open ${labelName}${unreadAria}`);
           if (isActive) btn.setAttribute('aria-current', 'page');
           btn.innerHTML = `
-            ${avatarHTML({
-              name: convo.Name,
-              numbers: conversationAvatarNumbers(convo),
-              whatsAppConversationID: conversationAvatarWhatsAppConversationID(convo),
-              avatarSource: avatarRefs.source,
-              participantIDs: avatarRefs.participantIDs,
-              contactIDs: avatarRefs.contactIDs,
-              platforms: avatarPlatformsForConversation(convo),
-              className: 'favorite-avatar',
-              style: `background:${avatarColor(convo.Name)}`,
-            })}
+            ${avatarHTML(avatarProps)}
             ${unread > 0 ? `<span class="favorite-unread" aria-hidden="true">${escapeHtml(unreadLabel)}</span>` : ''}
           `;
           btn.addEventListener('click', async () => {
@@ -11472,35 +11462,8 @@ body::after {
     newestLoadedID = loadedMessages.length ? String(loadedMessages[loadedMessages.length - 1].MessageID || '') : '';
   }
 
-  function messageRenderSignature(msg) {
-    if (!msg) return '';
-    return [
-      msg.MessageID || '',
-      Number(msg.TimestampMS || 0),
-      msg.Status || '',
-      msg.IsFromMe ? '1' : '0',
-      msg.SenderName || '',
-      msg.SenderNumber || '',
-      msg.Reactions || '',
-      msg.ReplyToID || '',
-      msg.MediaID || '',
-      msg.MimeType || '',
-      msg.media_version || '',
-      msg.media_unavailable || '',
-      msg.Transcript || msg.transcript || '',
-      msg.TranscriptModel || msg.transcript_model || '',
-      msg.Body || '',
-      sourcePlatformOf(msg),
-      state.v2Primary === true && String(msg.Status || '').toUpperCase() === 'SENT' ? 'v2-sent' : '',
-      msg._pendingSend ? (msg._pendingSendItem && msg._pendingSendItem.status || 'pending') : '',
-      msg._pendingSend ? (msg._pendingFileURL || '') : '',
-    ].join(':');
-  }
-
-  function threadSignature(msgs, drafts, windowStart = 0, windowEnd = msgs.length, loadedCount = msgs.length) {
-    const messagesSig = msgs.map(messageRenderSignature).join('|');
-    const draftsSig = drafts.map(d => `${d.DraftID}:${draftDisplayBody(d)}`).join('|');
-    return `${loadedCount}:${windowStart}:${windowEnd}::${messagesSig}::${draftsSig}`;
+  function threadRenderItemsSignature(renderItems, renderWindow, totalCount) {
+    return `${totalCount}:${renderWindow.start}:${renderWindow.end}::${renderItems.map(item => item.signature).join('|')}`;
   }
 
   function captureDraftEdits() {
@@ -11599,16 +11562,18 @@ body::after {
 
   function threadSystemRenderItem(message, index) {
     const key = `system:${String(message && message.MessageID || '') || `index-${index}`}`;
+    const body = (message && message.Body) || '';
+    const status = (message && message.Status) || '';
     return {
       key,
-      signature: `${key}:${messageRenderSignature(message)}`,
+      signature: JSON.stringify([key, body, status]),
       create: () => {
         const sysEl = document.createElement('div');
         sysEl.className = 'system-msg';
-        let sysText = message.Body || '';
-        if ((message.Status || '').includes('RCS')) {
+        let sysText = body;
+        if (status.includes('RCS')) {
           sysText = '\uD83D\uDD12 ' + sysText;
-        } else if ((message.Status || '').includes('TEXT') || (message.Status || '').includes('SMS')) {
+        } else if (status.includes('TEXT') || status.includes('SMS')) {
           sysText = '\uD83D\uDCAC ' + sysText;
         }
         sysEl.textContent = sysText;
@@ -11617,71 +11582,113 @@ body::after {
     };
   }
 
-  function replyPreviewRenderSignature(message, messagesByID) {
-    if (!message || !message.ReplyToID) return '';
-    const original = messagesByID.get(String(message.ReplyToID || ''));
-    if (!original) return 'missing';
-    return [
-      original.SenderName || 'You',
-      original.Body || 'Media',
-      original.MediaID || '',
-      original.MimeType || '',
-    ].join(':');
+  function shouldRenderGroupSenderRow(message) {
+    return !!(activeConvoIsGroup && message && !message.IsFromMe && message.SenderName);
   }
 
-  function groupAvatarRenderSignature(message, nextMessage) {
-    if (!activeConvoIsGroup || !message || message.IsFromMe || !message.SenderName) return '';
-    if (!nextMessage) return 'last';
-    return [
-      nextMessage.IsFromMe ? 'me' : 'other',
-      nextMessage.SenderName || '',
-      nextMessage.Status || '',
-      isSameDay(message.TimestampMS, nextMessage.TimestampMS) ? 'same-day' : 'new-day',
-    ].join(':');
+  function isGroupSenderAvatarLast(message, nextMessage) {
+    if (!shouldRenderGroupSenderRow(message)) return false;
+    return !nextMessage
+      || nextMessage.IsFromMe
+      || nextMessage.SenderName !== message.SenderName
+      || (nextMessage.Status || '').startsWith('TOMBSTONE_')
+      || !isSameDay(message.TimestampMS, nextMessage.TimestampMS);
   }
 
-  function threadMessageRenderSignature(message, context) {
-    return [
-      messageRenderSignature(message),
-      context.showMixedSourceChips ? 'mixed-source' : 'single-source',
-      activeConvoIsGroup ? 'group' : 'direct',
-      replyPreviewRenderSignature(message, context.messagesByID),
-      groupAvatarRenderSignature(message, context.nextMessage),
-    ].join('::');
+  function threadReplyPreviewModel(message, messagesByID) {
+    const replyToID = String(message && message.ReplyToID || '');
+    if (!replyToID) return null;
+    const original = messagesByID ? messagesByID.get(replyToID) : null;
+    const origBody = original ? (original.Body || 'Media') : 'Original message';
+    return {
+      replyToID,
+      origName: original ? (original.SenderName || 'You') : '',
+      truncBody: origBody.length > 60 ? origBody.substring(0, 60) + '\u2026' : origBody,
+      origMediaID: original ? (original.MediaID || '') : '',
+      origMimeType: original ? (original.MimeType || '') : '',
+    };
   }
 
-  function threadMessageContentSignature(message, context) {
-    return [
-      message.IsFromMe ? '1' : '0',
-      message.IsFromMe ? '' : (message.SenderName || ''),
-      message.IsFromMe ? '' : (message.SenderNumber || ''),
-      message.ReplyToID || '',
-      replyPreviewRenderSignature(message, context.messagesByID),
-      message.Transcript || message.transcript || '',
-      message.TranscriptModel || message.transcript_model || '',
-      message.Body || '',
-      sourcePlatformOf(message),
-      context.showMixedSourceChips ? 'mixed-source' : 'single-source',
-      activeConvoIsGroup ? 'group' : 'direct',
-      groupAvatarRenderSignature(message, context.nextMessage),
-    ].join('::');
-  }
-
-  function threadMessageStructureSignature(message, context) {
-    const mediaPreviewURL = message && message._pendingSend ? (message._pendingFileURL || '') : '';
+  function threadMessageRenderModel(message, context = {}) {
+    const messagesByID = context.messagesByID || new Map();
+    const nextMessage = context.nextMessage || null;
+    const messageID = String(message && message.MessageID || '');
+    const isFromMe = !!(message && message.IsFromMe);
+    const showGroupRow = shouldRenderGroupSenderRow(message);
+    const isLastFromSender = showGroupRow ? isGroupSenderAvatarLast(message, nextMessage) : false;
+    const senderAvatarRefsObj = showGroupRow ? senderAvatarRefs(message) : null;
+    const senderAvatarProps = showGroupRow
+      ? {
+          name: message.SenderName,
+          numbers: uniqueAvatarNumbers([message.SenderNumber]),
+          whatsAppConversationID: senderAvatarWhatsAppConversationID(message),
+          avatarSource: senderAvatarRefsObj.source,
+          participantIDs: senderAvatarRefsObj.participantIDs,
+          contactIDs: senderAvatarRefsObj.contactIDs,
+          text: initials(message.SenderName).charAt(0),
+          background: avatarColor(message.SenderName),
+        }
+      : null;
     const hasAttachment = !!(message && (message.MediaID || message.MimeType));
-    return [
-      message.MessageID || '',
-      threadMessageContentSignature(message, context),
-      message.MediaID || '',
-      message.MimeType || '',
-      message.media_version || '',
-      message.media_unavailable || '',
-      mediaPreviewURL,
-      hasAttachment && message._pendingSend ? '1' : '0',
-      hasAttachment ? (message._pendingFileName || '') : '',
-      hasAttachment && message._pendingSendItem ? (message._pendingSendItem.file_size || 0) : '',
-    ].join('::');
+    const pendingSend = !!(message && message._pendingSend);
+    const pendingFileURL = pendingSend ? (message._pendingFileURL || '') : '';
+    const mediaVersion = String(message && message.media_version || '');
+    const mediaSrc = pendingSend
+      ? pendingFileURL
+      : `/api/media/${encodeURIComponent(messageID)}${mediaVersion ? `?v=${encodeURIComponent(mediaVersion)}` : ''}`;
+    const replyPreview = threadReplyPreviewModel(message, messagesByID);
+    const transcript = (message && (message.Transcript || message.transcript)) || '';
+    const transcriptModel = (message && (message.TranscriptModel || message.transcript_model)) || '';
+
+    const content = {
+      isFromMe,
+      senderName: showGroupRow ? (message.SenderName || '') : '',
+      senderNumber: showGroupRow ? (message.SenderNumber || '') : '',
+      replyPreview,
+      transcript,
+      transcriptModel,
+      body: (message && message.Body) || '',
+      platform: sourcePlatformOf(message),
+      showMixedSourceChips: !!context.showMixedSourceChips,
+      isGroup: !!activeConvoIsGroup,
+      showGroupRow,
+      isLastFromSender,
+      senderAvatarSig: senderAvatarProps ? avatarPropsSignature(senderAvatarProps) : '',
+    };
+
+    const structural = {
+      messageID,
+      content,
+      hasAttachment,
+      mediaID: (message && message.MediaID) || '',
+      mimeType: (message && message.MimeType) || '',
+      mediaVersion,
+      mediaUnavailable: String(message && message.media_unavailable || '').trim(),
+      mediaSrc: hasAttachment ? mediaSrc : '',
+      pendingAttachment: hasAttachment && pendingSend,
+      pendingFileName: hasAttachment ? String(message && message._pendingFileName || '').trim() : '',
+      pendingFileSize: hasAttachment && pendingSend && message._pendingSendItem ? (message._pendingSendItem.file_size || 0) : 0,
+    };
+
+    const patchable = {
+      timestampMS: Number(message && message.TimestampMS || 0),
+      status: (message && message.Status) || '',
+      v2Sent: state.v2Primary === true && String(message && message.Status || '').toUpperCase() === 'SENT',
+      reactions: (message && message.Reactions) || '',
+      pendingSend,
+      pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
+      failedQueuedSend: isFailedQueuedSend(message),
+    };
+
+    return {
+      content,
+      structural,
+      patchable,
+      senderAvatarProps,
+      contentSignature: JSON.stringify(content),
+      structureSignature: JSON.stringify(structural),
+      renderSignature: JSON.stringify([structural, patchable]),
+    };
   }
 
   function isFailedQueuedSend(message) {
@@ -11735,8 +11742,8 @@ body::after {
     return button;
   }
 
-  function updateThreadMessageNode(existing, message, context) {
-    const structureSig = threadMessageStructureSignature(message, context);
+  function updateThreadMessageNode(existing, message, context, model = threadMessageRenderModel(message, context)) {
+    const structureSig = model.structureSignature;
     if (!existing || existing.dataset.msgStructureSignature !== structureSig) {
       return null;
     }
@@ -11792,7 +11799,7 @@ body::after {
       bindRetrySendClick(timeEl.querySelector('.msg-retry-send'), msgEl);
     }
 
-    const failedQueuedSend = isFailedQueuedSend(message);
+    const { failedQueuedSend, pendingSend } = model.patchable;
     const existingRetryBtn = actionsEl.querySelector('.action-retry-send');
     if (failedQueuedSend && !existingRetryBtn) {
       actionsEl.insertBefore(createRetryActionButton(msgEl), actionsEl.firstElementChild);
@@ -11802,62 +11809,48 @@ body::after {
     const reactBtn = actionsEl.querySelector('.action-react');
     const replyBtn = actionsEl.querySelector('.action-reply');
     const forwardBtn = actionsEl.querySelector('.action-forward');
-    if (reactBtn) reactBtn.disabled = !!message._pendingSend;
-    if (replyBtn) replyBtn.disabled = !!message._pendingSend;
-    if (forwardBtn) forwardBtn.disabled = !(!message._pendingSend && messageHasForwardableContent(message));
+    if (reactBtn) reactBtn.disabled = pendingSend;
+    if (replyBtn) replyBtn.disabled = pendingSend;
+    if (forwardBtn) forwardBtn.disabled = !(!pendingSend && messageHasForwardableContent(message));
 
     return existing;
   }
 
-  function buildThreadMessageNode(message, context) {
-    const allMsgs = context.allMsgs;
-    const absoluteMessageIndex = context.absoluteMessageIndex;
-    const messagesByID = context.messagesByID;
+  function buildThreadMessageNode(message, context, model = threadMessageRenderModel(message, context)) {
+    const { content, structural, patchable, senderAvatarProps } = model;
+    const msgID = structural.messageID;
     const el = document.createElement('div');
-    el.className = 'msg ' + (message.IsFromMe ? 'sent' : 'received');
+    el.className = 'msg ' + (content.isFromMe ? 'sent' : 'received');
     el._renderedMessage = message;
 
     let html = '';
 
-    if (message.ReplyToID) {
-      const original = messagesByID.get(String(message.ReplyToID || ''));
-      const origName = original ? (original.SenderName || 'You') : '';
-      const origBody = original ? (original.Body || 'Media') : 'Original message';
-      const truncBody = origBody.length > 60 ? origBody.substring(0, 60) + '\u2026' : origBody;
-      html += `<div class="msg-reply-preview" data-reply-id="${escapeHtml(message.ReplyToID)}" onclick="scrollToMessage('${escapeHtml(message.ReplyToID)}')"><span class="reply-author">${escapeHtml(origName)}</span><span class="reply-body">${escapeHtml(truncBody)}</span></div>`;
+    if (content.replyPreview) {
+      const { replyToID, origName, truncBody } = content.replyPreview;
+      html += `<div class="msg-reply-preview" data-reply-id="${escapeHtml(replyToID)}" onclick="scrollToMessage('${escapeHtml(replyToID)}')"><span class="reply-author">${escapeHtml(origName)}</span><span class="reply-body">${escapeHtml(truncBody)}</span></div>`;
     }
 
-    if (activeConvoIsGroup && !message.IsFromMe && message.SenderName) {
-      html += `<div class="msg-sender" style="color:${avatarColor(message.SenderName)}">${escapeHtml(message.SenderName)}</div>`;
+    if (content.showGroupRow) {
+      html += `<div class="msg-sender" style="color:${avatarColor(content.senderName)}">${escapeHtml(content.senderName)}</div>`;
     }
-    if (context.showMixedSourceChips) {
-      html += `<div class="msg-source-row">${platformBadgeHTML(sourcePlatformOf(message))}</div>`;
+    if (content.showMixedSourceChips) {
+      html += `<div class="msg-source-row">${platformBadgeHTML(content.platform)}</div>`;
     }
-    if (message.MediaID || message.MimeType) {
-      const mimeType = (message.MimeType || '').toLowerCase();
+    if (structural.hasAttachment) {
+      const mimeType = structural.mimeType.toLowerCase();
       const isImage = mimeType.startsWith('image/');
       const isAudio = mimeType.startsWith('audio/');
       const isVideo = mimeType.startsWith('video/');
       const isPDF = mimeType === 'application/pdf';
-      const hasMediaID = !!message.MediaID;
-      // media_version changes when the attachment points at new media (an ID
-      // Google sent after the message), so the URL and render signature change
-      // and an image that failed before it arrived loads again.
-      const mediaVersion = String(message.media_version || '');
-      const mediaSrc = message._pendingSend
-        ? (message._pendingFileURL || '')
-        : `/api/media/${encodeURIComponent(message.MessageID)}${mediaVersion ? `?v=${encodeURIComponent(mediaVersion)}` : ''}`;
-      const audioLabel = (message.Body === '[Voice note]' || message.Body === '[Audio]' || !message.Body) ? (message.Body === '[Voice note]' ? 'Voice note' : 'Audio message') : '';
-      const transcript = message.Transcript || message.transcript || '';
-      const transcriptModel = message.TranscriptModel || message.transcript_model || '';
+      const hasMediaID = !!structural.mediaID;
+      const mediaSrc = structural.mediaSrc;
+      const audioLabel = (content.body === '[Voice note]' || content.body === '[Audio]' || !content.body) ? (content.body === '[Voice note]' ? 'Voice note' : 'Audio message') : '';
 
-      const mediaUnavailable = String(message.media_unavailable || '').trim();
-
-      if (mediaUnavailable && !message._pendingSend) {
-        html += renderUnavailableAttachmentHTML(message, mediaUnavailable);
+      if (structural.mediaUnavailable && !patchable.pendingSend) {
+        html += renderUnavailableAttachmentHTML(message, structural.mediaUnavailable);
       } else if (hasMediaID && isImage && mediaSrc) {
         html += `<div class="msg-media">`;
-        html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="image"><div class="spinner"></div><span class="msg-media-loading-text">Fetching image...</span></div>`;
+        html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(msgID)}" data-kind="image"><div class="spinner"></div><span class="msg-media-loading-text">Fetching image...</span></div>`;
         html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" alt="Image" loading="lazy" decoding="async" onclick="showFullscreen(this.src,'image')">`;
         html += `</div>`;
       } else if (hasMediaID && isAudio && mediaSrc) {
@@ -11866,14 +11859,14 @@ body::after {
           html += `<div class="msg-audio-label">${escapeHtml(audioLabel)}</div>`;
         }
         html += `<audio src="${mediaSrc}" controls preload="metadata"></audio>`;
-        if (transcript) {
-          html += `<div class="msg-transcript" title="${escapeHtml(transcriptModel || 'auto-transcribed')}">${escapeHtml(transcript)}</div>`;
+        if (content.transcript) {
+          html += `<div class="msg-transcript" title="${escapeHtml(content.transcriptModel || 'auto-transcribed')}">${escapeHtml(content.transcript)}</div>`;
         }
         html += `</div>`;
       } else if (hasMediaID && isVideo && mediaSrc) {
-        const eagerVideo = !!message._pendingSend;
+        const eagerVideo = !!patchable.pendingSend;
         html += `<div class="msg-media">`;
-        html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
+        html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(msgID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
         html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
@@ -11892,15 +11885,15 @@ body::after {
         html += renderAttachmentCardHTML(message, '');
       }
     }
-    const previewURL = message.Body ? extractMessageURLs(message.Body)[0] : '';
-    const shouldHideGenericMediaBody = !!message.MediaID && isGenericMediaBody(message.Body);
-    if (message.Body && !shouldHideGenericMediaBody) {
-      html += `<div class="msg-body">${linkifyMessageBody(message.Body)}</div>`;
+    const previewURL = content.body ? extractMessageURLs(content.body)[0] : '';
+    const shouldHideGenericMediaBody = !!structural.mediaID && isGenericMediaBody(content.body);
+    if (content.body && !shouldHideGenericMediaBody) {
+      html += `<div class="msg-body">${linkifyMessageBody(content.body)}</div>`;
       if (previewURL) {
         html += `<div class="msg-link-preview-shell" data-preview-url="${escapeHtml(previewURL)}"></div>`;
       }
     }
-    if (!message.Body && !message.MediaID) {
+    if (!content.body && !structural.mediaID) {
       html += `<div class="msg-body" style="color:var(--text-muted);font-style:italic">Empty message</div>`;
     }
 
@@ -11909,20 +11902,19 @@ body::after {
       html += `<div class="msg-reactions">${reactionsHTML}</div>`;
     }
 
-    const failedQueuedSend = isFailedQueuedSend(message);
     const timeHTML = messageTimeInnerHTML(message);
     html += `<div class="msg-time">${timeHTML}</div>`;
-    const pendingActionDisabled = message._pendingSend ? 'disabled' : '';
+    const pendingActionDisabled = patchable.pendingSend ? 'disabled' : '';
     html += `<div class="msg-actions">`;
-    if (failedQueuedSend) {
+    if (patchable.failedQueuedSend) {
       html += retryActionButtonHTML();
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
-    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!message._pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
+    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
     html += `</div>`;
 
-    const safeMsgId = escapeHtml(message.MessageID);
+    const safeMsgId = escapeHtml(msgID);
     html += `<div class="emoji-picker" id="emoji-${safeMsgId}">`;
     QUICK_EMOJIS.forEach(e => {
       const safeEmoji = escapeHtml(e);
@@ -11933,7 +11925,7 @@ body::after {
     html += `<div class="emoji-full-panel" id="emoji-full-${safeMsgId}"></div>`;
 
     el.innerHTML = html;
-    el.dataset.msgId = message.MessageID;
+    el.dataset.msgId = msgID;
     el.dataset.lastReactionsHtml = reactionsHTML;
     const timeEl = el.querySelector(':scope > .msg-time');
     if (timeEl) timeEl.dataset.lastTimeHtml = timeHTML;
@@ -11974,30 +11966,15 @@ body::after {
       openContextMenu(event, messageContextMenuItems(currentMsg), { type: 'message', message: currentMsg });
     });
 
-    const contentSig = threadMessageContentSignature(message, context);
-    const structureSig = threadMessageStructureSignature(message, context);
-    if (activeConvoIsGroup && !message.IsFromMe && message.SenderName) {
-      const nextMsg = allMsgs[absoluteMessageIndex + 1];
-      const isLastFromSender = !nextMsg || nextMsg.IsFromMe || nextMsg.SenderName !== message.SenderName ||
-        (nextMsg.Status || '').startsWith('TOMBSTONE_') || !isSameDay(message.TimestampMS, nextMsg.TimestampMS);
-
+    const { contentSignature: contentSig, structureSignature: structureSig } = model;
+    if (content.showGroupRow) {
       const row = document.createElement('div');
       row.className = 'msg-row received';
       row.dataset.msgStructureSignature = structureSig;
       row.dataset.msgContentSignature = contentSig;
       const avatarDiv = document.createElement('div');
-      avatarDiv.className = 'msg-avatar' + (isLastFromSender ? '' : ' avatar-hidden');
-      const avatarRefs = senderAvatarRefs(message);
-      renderAvatarElement(avatarDiv, {
-        name: message.SenderName,
-        numbers: uniqueAvatarNumbers([message.SenderNumber]),
-        whatsAppConversationID: senderAvatarWhatsAppConversationID(message),
-        avatarSource: avatarRefs.source,
-        participantIDs: avatarRefs.participantIDs,
-        contactIDs: avatarRefs.contactIDs,
-        text: initials(message.SenderName).charAt(0),
-        background: avatarColor(message.SenderName),
-      });
+      avatarDiv.className = 'msg-avatar' + (content.isLastFromSender ? '' : ' avatar-hidden');
+      renderAvatarElement(avatarDiv, senderAvatarProps);
       row.appendChild(avatarDiv);
       row.appendChild(el);
       return row;
@@ -12050,17 +12027,15 @@ body::after {
         nextMessage: allMsgs[absoluteMessageIndex + 1],
       };
       const key = threadMessageRenderKey(message, absoluteMessageIndex);
-      const signature = threadMessageRenderSignature(message, context);
-      const structureSignature = threadMessageStructureSignature(message, context);
-      const contentSignature = threadMessageContentSignature(message, context);
+      const model = threadMessageRenderModel(message, context);
       items.push({
         key,
-        signature,
+        signature: model.renderSignature,
         message,
-        structureSignature,
-        contentSignature,
-        create: () => buildThreadMessageNode(message, context),
-        update: (existing) => updateThreadMessageNode(existing, message, context),
+        structureSignature: model.structureSignature,
+        contentSignature: model.contentSignature,
+        create: () => buildThreadMessageNode(message, context, model),
+        update: (existing) => updateThreadMessageNode(existing, message, context, model),
       });
     });
 
@@ -12128,7 +12103,10 @@ body::after {
     const showMixedSourceChips = new Set(allMsgs.map(m => sourcePlatformOf(m))).size > 1;
     const canSendActiveRoute = conversationSupportsOutbound(activeConversation);
     const messagesByID = new Map(allMsgs.map(m => [String(m.MessageID || ''), m]));
-    const sig = threadSignature(msgs, drafts, renderWindow.start, renderWindow.end, allMsgs.length);
+    captureDraftEdits();
+    const draftTextareasToAutosize = [];
+    const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
+    const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
@@ -12136,10 +12114,6 @@ body::after {
       return;
     }
     lastThreadSignature = sig;
-
-    captureDraftEdits();
-    const draftTextareasToAutosize = [];
-    const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const nextRenderKeys = new Set(renderItems.map(item => item.key));
     const existingRenderKeys = new Set();
     Array.from($messagesArea.children).forEach(child => {
