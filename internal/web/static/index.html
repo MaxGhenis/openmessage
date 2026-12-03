@@ -6988,7 +6988,7 @@ body::after {
     el.dataset.mediaLoaded = 'true';
     delete el.dataset.mediaRetries;
     delete el.dataset.mediaHeadOk;
-    if (el.tagName === 'IMG') el.style.display = '';
+    el.style.display = '';
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
@@ -7017,7 +7017,7 @@ body::after {
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
     el.dataset.mediaFailed = 'true';
-    if (el.tagName === 'IMG') el.style.display = 'none';
+    el.style.display = 'none';
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
@@ -7071,7 +7071,7 @@ body::after {
       return;
     }
     mediaRetriesInFlight.add(el);
-    if (el.tagName === 'IMG') el.style.display = 'none';
+    el.style.display = 'none';
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) {
@@ -7102,10 +7102,12 @@ body::after {
       if (el.dataset.mediaHydrated !== 'true') {
         el.dataset.mediaHydrated = 'true';
         el.addEventListener('load', () => handleMediaLoad(el));
-        el.addEventListener('loadeddata', () => {
+        el.addEventListener('loadedmetadata', () => {
           if (el.tagName === 'VIDEO') {
-            el.style.display = 'block';
+            handleMediaLoad(el);
           }
+        });
+        el.addEventListener('loadeddata', () => {
           handleMediaLoad(el);
         });
         el.addEventListener('error', () => handleMediaError(el, kind));
@@ -7117,9 +7119,10 @@ body::after {
         // with no intrinsic size is complete with naturalWidth 0 too, so this
         // runs once for it at most: the reload's load event marks it loaded.
         handleMediaError(el, kind);
-      } else if (el.tagName === 'VIDEO' && el.readyState >= 2) {
-        el.style.display = 'block';
+      } else if (el.tagName === 'VIDEO' && el.readyState >= 1) {
         handleMediaLoad(el);
+      } else if (el.tagName === 'VIDEO' && el.error && el.dataset.mediaLoaded !== 'true' && el.dataset.mediaFailed !== 'true') {
+        handleMediaError(el, kind);
       }
     });
   }
@@ -11176,7 +11179,7 @@ body::after {
       } else if (hasMediaID && isVideo && mediaSrc) {
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span></div>`;
-        html += `<video src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" preload="none" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+        html += `<video src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
         html += `<div class="msg-media msg-document-preview">`;
@@ -11704,6 +11707,12 @@ body::after {
 
   $messagesArea.addEventListener('load', (event) => {
     if (event.target instanceof HTMLImageElement) {
+      scheduleThreadBottomScroll();
+    }
+  }, true);
+
+  $messagesArea.addEventListener('loadedmetadata', (event) => {
+    if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
     }
   }, true);

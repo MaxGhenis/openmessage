@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -2063,7 +2064,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 media not available", 404)
 				return
 			}
-			if err := writeV2BlobMediaResponse(w, opts.V2.Blobs, msg); err != nil {
+			if err := writeV2BlobMediaResponse(w, r, opts.V2.Blobs, msg); err != nil {
 				httpError(w, "v2 media not available", 404)
 			}
 			return
@@ -2081,7 +2082,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
@@ -2097,7 +2098,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		cli := getClient()
@@ -2117,7 +2118,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
 			return
 		}
-		writeMediaResponse(w, data, "", msg.MimeType)
+		writeMediaResponse(w, r, data, "", msg.MimeType)
 	})
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
@@ -3637,33 +3638,58 @@ func sanitizeMediaFilename(name string) string {
 	return out
 }
 
+func setMediaSecurityHeaders(
+	w http.ResponseWriter,
+	cacheControl string,
+	contentType string,
+	disposition media.Disposition,
+	filename string,
+) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set(
+		"Content-Disposition",
+		string(disposition)+`; filename="`+sanitizeMediaFilename(filename)+`"`,
+	)
+}
+
+func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
+	if r != nil {
+		http.ServeContent(w, r, "", time.Time{}, rs)
+		return
+	}
+	w.Header().Set("Accept-Ranges", "bytes")
+	if size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	_, _ = io.Copy(w, rs)
+}
+
+func resolveMediaServing(declaredMIME string, sniff []byte) (string, media.Disposition) {
+	resolved := normalizeMIME(declaredMIME)
+	if resolved == "" {
+		resolved = "application/octet-stream"
+	}
+	disposition := media.ServingDisposition(resolved, sniff)
+	if disposition != media.DispositionInline {
+		return "application/octet-stream", disposition
+	}
+	return resolved, disposition
+}
+
 // writeMediaResponse serves attachment bytes so a sender-controlled file cannot
 // execute script on the API origin. Only a passive allowlist (image/audio/video/
 // pdf/plain text, never SVG) is served inline with its real type; everything
 // else — HTML, SVG, XML, unknown — is forced to an inert octet-stream download.
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
-func writeMediaResponse(w http.ResponseWriter, data []byte, filename, declaredMIME string) {
-	resolved := normalizeMIME(declaredMIME)
-	if resolved == "" {
-		resolved = "application/octet-stream"
-	}
-	inline := media.ServingDisposition(resolved, data) == media.DispositionInline
-
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-
-	safe := sanitizeMediaFilename(filename)
-	if inline {
-		w.Header().Set("Content-Type", resolved)
-		w.Header().Set("Content-Disposition", `inline; filename="`+safe+`"`)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+safe+`"`)
-	}
-	_, _ = w.Write(data)
+func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
+	contentType, disposition := resolveMediaServing(declaredMIME, data)
+	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }
 
 // parseBoundedMultipartForm caps the request body before parsing a multipart
