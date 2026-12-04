@@ -1858,6 +1858,415 @@ test('loads a failed image again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
 
+const tinyWebM = Buffer.from(
+  'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIUEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggH+7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDBEiYhAXgAAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WInwlNk5zm9i6cgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QCYloA4JCwgRC6gRCagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYyLjMuMTAwc3PWY8CLY8WInwlNk5zm9i5nyKFFo4dFTkNPREVSRIeUTGF2YzYyLjExLjEwMCBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjEyMDAwMDAwMAAfQ7Z11ueBAKOjgQAAgBACAJ0BKhAAEAAARwiFhYiFhIgCAgAMDWAA/v+rUICjlYEAKACxAQABEBAAGAAYWC/0AAgAAKOVgQBQALEBAAEQEAAYABhYL/QACAAAHFO7a5G7j7OBALeK94EB8YIBo/CBAw==',
+  'base64',
+);
+
+function parseByteRange(rangeHeader, totalLength) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader || '').trim());
+  if (!match) return null;
+  let start = match[1] ? Number(match[1]) : NaN;
+  let end = match[2] ? Number(match[2]) : NaN;
+  if (Number.isNaN(start) && Number.isNaN(end)) return null;
+  if (Number.isNaN(start)) {
+    start = Math.max(0, totalLength - end);
+    end = totalLength - 1;
+  } else if (Number.isNaN(end) || end >= totalLength) {
+    end = totalLength - 1;
+  }
+  if (start < 0 || start > end || start >= totalLength) return null;
+  return { start, end };
+}
+
+async function lateVideoThread(page, state) {
+  const timestampMS = Date.now();
+  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    const fillerCount = Number(state.offscreenFillerCount || 0);
+    for (let i = fillerCount; i >= 1; i--) {
+      messages.unshift({
+        MessageID: `e2e-late-video-filler-${i}`,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
+        TimestampMS: timestampMS + 1 + i,
+        Status: '',
+        IsFromMe: false,
+        source_platform: 'sms',
+      });
+    }
+    messages.unshift({
+      MessageID: 'e2e-late-video',
+      ConversationID: conversationID,
+      SenderName: 'Sarah Chen',
+      SenderNumber: '',
+      Body: '',
+      TimestampMS: timestampMS,
+      Status: '',
+      IsFromMe: false,
+      MediaID: 'v2msg:e2e-late-video:0',
+      MimeType: 'video/webm',
+      source_platform: 'sms',
+      ...(state.version ? { media_version: state.version } : {}),
+    });
+    messages.unshift({
+      MessageID: 'e2e-late-video-neighbour',
+      ConversationID: conversationID,
+      SenderName: 'Sarah Chen',
+      SenderNumber: '',
+      Body: state.neighbourBody || 'Sent you a clip',
+      TimestampMS: timestampMS + 1,
+      Status: '',
+      IsFromMe: false,
+      source_platform: 'sms',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+  const requests = [];
+  await page.route(/\/api\/media\/e2e-late-video/, async route => {
+    const request = route.request();
+    requests.push({ method: request.method(), url: request.url(), range: request.headers()['range'] || null });
+    const answer = state.answer(request);
+    if (answer.status === 200) {
+      const body = answer.body || tinyWebM;
+      if (request.method() === 'HEAD') {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'video/webm',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(body.length),
+          },
+        });
+        return;
+      }
+      const byteRange = parseByteRange(request.headers()['range'], body.length);
+      if (byteRange) {
+        const slice = body.subarray(byteRange.start, byteRange.end + 1);
+        await route.fulfill({
+          status: 206,
+          headers: {
+            'Content-Type': 'video/webm',
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+            'Content-Length': String(slice.length),
+          },
+          body: slice,
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+        body,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: answer.status,
+      headers: { 'Content-Type': 'application/json', ...(answer.retryAfter ? { 'Retry-After': answer.retryAfter } : {}) },
+      body: JSON.stringify({ error: answer.error || 'test answer' }),
+    });
+  });
+  await openConversation(page, 'Sarah Chen');
+  return {
+    message: page.locator('#messages-area .msg').filter({ has: page.locator('video[data-media-src*="/api/media/e2e-late-video"]') }),
+    requests,
+  };
+}
+
+test('sends a Signal video attachment and serves Range 206 Partial Content', async ({ page }) => {
+  const nativeMediaResponses = [];
+  page.on('response', response => {
+    if (response.url().includes('/api/media/') && response.request().method() === 'GET') {
+      nativeMediaResponses.push({
+        url: response.url(),
+        status: response.status(),
+        range: response.request().headers()['range'] || null,
+        acceptRanges: response.headers()['accept-ranges'] || null,
+        contentRange: response.headers()['content-range'] || null,
+        contentType: response.headers()['content-type'] || null,
+      });
+    }
+  });
+
+  await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#chat-header-source')).toContainText('Signal');
+  await page.locator('#file-input').setInputFiles({
+    name: 'signal-clip.webm',
+    mimeType: 'video/webm',
+    buffer: tinyWebM,
+  });
+
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await page.locator('#send-btn').click();
+
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  const latestMessage = page.locator('#messages-area .msg').last();
+  const video = latestMessage.locator('video[src*="/api/media/"]');
+  await expect(video).toBeVisible();
+  await expect(video).toHaveAttribute('preload', 'metadata');
+  await expect(latestMessage.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({ readyState: el.readyState, width: el.videoWidth })))
+    .toEqual({ readyState: expect.any(Number), width: 16 });
+  const readyState = await video.evaluate(el => el.readyState);
+  expect(readyState).toBeGreaterThanOrEqual(1);
+
+  await video.evaluate(async el => {
+    el.muted = true;
+    await el.play();
+  });
+  await expect
+    .poll(() => nativeMediaResponses.some(res => res.status === 206 && /^bytes 0-\d+\//.test(res.contentRange || '') && res.acceptRanges === 'bytes'))
+    .toBe(true);
+
+  const videoSrc = await video.getAttribute('src');
+  const rangeResponse = await page.request.get(videoSrc, {
+    headers: { Range: 'bytes=0-15' },
+  });
+  expect(rangeResponse.status()).toBe(206);
+  expect(rangeResponse.headers()['accept-ranges']).toBe('bytes');
+  expect(rangeResponse.headers()['content-range']).toBe(`bytes 0-15/${tinyWebM.length}`);
+  expect(rangeResponse.headers()['content-type']).toBe('video/webm');
+  expect(await rangeResponse.body()).toEqual(tinyWebM.subarray(0, 16));
+});
+
+test('retries a video whose first loads answer 503 until it loads', async ({ page }) => {
+  const thread = await lateVideoThread(page, {
+    version: '0123456789ab',
+    answer: request => {
+      const url = new URL(request.url());
+      return !url.searchParams.has('retry')
+        ? { status: 503, retryAfter: '1', error: 'media: attachment is not available from its transport yet' }
+        : { status: 200 };
+    },
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  const headRequests = thread.requests.filter(request => request.method === 'HEAD');
+  expect(headRequests).toHaveLength(1);
+  expect(new URL(headRequests[0].url).searchParams.has('retry')).toBe(false);
+  expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
+});
+
+test('shows a video that answers 404 as unavailable without retrying', async ({ page }) => {
+  const state = {
+    version: '0123456789ab',
+    answer: () => ({ status: 404, error: 'not found' }),
+  };
+  const thread = await lateVideoThread(page, state);
+
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(thread.message.locator('video')).toBeHidden();
+  const requestsAfterFailure = thread.requests.length;
+  state.neighbourBody = 'Did the clip come through?';
+  await expect(page.locator('#messages-area')).toContainText('Did the clip come through?', { timeout: 20_000 });
+  await page.waitForTimeout(3_000);
+  expect(thread.requests).toHaveLength(requestsAfterFailure);
+  expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(1);
+  expect(thread.requests.every(request => !new URL(request.url).searchParams.has('retry'))).toBe(true);
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+});
+
+test('loads a failed video again when its media_version changes', async ({ page }) => {
+  const state = {
+    version: '',
+    answer: () => (state.version ? { status: 200 } : { status: 404, error: 'not found' }),
+  };
+  const thread = await lateVideoThread(page, state);
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+
+  state.version = 'fedcba987654';
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+});
+
+test('defers offscreen video loading until triggered via keyboard Load video control', async ({ page }) => {
+  const thread = await lateVideoThread(page, {
+    version: '0123456789ab',
+    offscreenFillerCount: 30,
+    answer: () => ({ status: 200 }),
+  });
+
+  await expect(page.locator('#messages-area')).toContainText('Later filler message 30');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForTimeout(400);
+
+  const video = thread.message.locator('video[data-media-src*="/api/media/e2e-late-video"]');
+  const loadBtn = thread.message.locator('.msg-media-load-btn');
+  await expect(thread.message.locator('.msg-media-loading.is-deferred')).toBeVisible();
+  await expect(loadBtn).toHaveText('Load video');
+  await expect(video).not.toHaveAttribute('src', /.+/);
+  expect(thread.requests).toHaveLength(0);
+
+  await loadBtn.press('Enter');
+
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await expect(video).toHaveAttribute('src', /\/api\/media\/e2e-late-video/);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => el.readyState))
+    .toBeGreaterThanOrEqual(1);
+  expect(thread.requests.some(request => request.method === 'GET')).toBe(true);
+});
+
+test('shows Video unavailable and stays hidden if a video errors after loadedmetadata', async ({ page }) => {
+  const state = {
+    version: '0123456789ab',
+    answer: () => ({ status: 200 }),
+  };
+  const thread = await lateVideoThread(page, state);
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+
+  // Simulate a post-metadata decode/seek failure (readyState >= 1 with el.error set).
+  state.answer = () => ({ status: 404, error: 'gone during seek' });
+  await video.evaluate(el => {
+    Object.defineProperty(el, 'error', { configurable: true, get: () => ({ code: 3, message: 'MEDIA_ERR_DECODE' }) });
+    el.dispatchEvent(new Event('error'));
+  });
+
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(video).toBeHidden();
+
+  // Trigger a thread re-render and verify hydrateMediaElements does not unhide the errored video.
+  state.neighbourBody = 'Still broken after re-render?';
+  await expect(page.locator('#messages-area')).toContainText('Still broken after re-render?', { timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
+  await expect(video).toBeHidden();
+});
+
+test('stops retrying and shows Video unavailable on post-metadata decode error when HEAD stays 200', async ({ page }) => {
+  const state = {
+    version: '0123456789ab',
+    answer: () => ({ status: 200 }),
+  };
+  const thread = await lateVideoThread(page, state);
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+
+  // Trigger decode failure after loadedmetadata while server HEAD continues returning 200.
+  await video.evaluate(el => {
+    let fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+    Object.defineProperty(el, 'error', { configurable: true, get: () => fakeError });
+    const origLoad = el.load.bind(el);
+    el.load = () => {
+      fakeError = null;
+      return origLoad();
+    };
+    el.__triggerDecodeError = () => {
+      fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+      el.dispatchEvent(new Event('error'));
+    };
+    el.dispatchEvent(new Event('error'));
+  });
+  await expect(thread.message.locator('.msg-media-loading.show-label')).toContainText('Waiting for video...');
+  // Wait for ?retry=1 load (which re-fires loadedmetadata), then fail decoding a second time.
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/, { timeout: 10_000 });
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await video.evaluate(el => el.__triggerDecodeError());
+
+  await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable', { timeout: 10_000 });
+  await expect(video).toBeHidden();
+  const requestsAfterFailure = thread.requests.length;
+  await page.waitForTimeout(3_000);
+  expect(thread.requests).toHaveLength(requestsAfterFailure);
+  expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(2);
+  expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
+  expect(thread.requests.some(request => new URL(request.url).searchParams.get('retry') === '2')).toBe(false);
+});
+
+test('hydrates a queued pending video preview after page reload', async ({ page }) => {
+  const pageErrors = [];
+  const blobFailures = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('requestfailed', req => {
+    if (req.url().startsWith('blob:')) {
+      blobFailures.push(`${req.url()}: ${req.failure()?.errorText || 'failed'}`);
+    }
+  });
+  page.on('console', msg => {
+    if (msg.type() === 'error' && /ERR_FILE_NOT_FOUND|blob:|MEDIA_ERR|Failed to flush/i.test(msg.text())) {
+      blobFailures.push(msg.text());
+    }
+  });
+
+  let needsRepair = true;
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: true,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: needsRepair },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    }),
+  }));
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#file-input').setInputFiles({
+    name: 'queued-clip.webm',
+    mimeType: 'video/webm',
+    buffer: tinyWebM,
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').last().locator('video[src^="blob:"]')).toBeVisible();
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+  const latestMessage = page.locator('#messages-area .msg').last();
+  const video = latestMessage.locator('video[src^="blob:"]');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(latestMessage.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({ readyState: el.readyState, width: el.videoWidth })))
+    .toEqual({ readyState: expect.any(Number), width: 16 });
+  expect(await video.evaluate(el => el.readyState)).toBeGreaterThanOrEqual(1);
+
+  // Recover status so flushQueuedSends executes removeQueuedSend cleanly without blob: errors.
+  needsRepair = false;
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), {
+    v2_primary: true,
+    connected: true,
+    google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  });
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(page.locator('#messages-area .msg').last().locator('video[src^="/api/media/"]')).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator('#messages-area .msg .msg-media-loading.is-error')).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+  expect(blobFailures).toEqual([]);
+});
+
 test('ignores duplicate composer submissions while media send is in flight', async ({ page }) => {
   let sendMediaRequests = 0;
   let releaseSend;

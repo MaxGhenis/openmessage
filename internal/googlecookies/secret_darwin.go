@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 )
@@ -32,28 +31,31 @@ func NativeSupported() bool {
 	if _, err := SelectedBrowser(); err != nil {
 		return false
 	}
-	profile := DefaultChromeProfile()
-	if profile == "" {
-		return false
-	}
-	for _, c := range []string{
-		filepath.Join(profile, "Network", "Cookies"),
-		filepath.Join(profile, "Cookies"),
-	} {
-		if _, err := os.Stat(c); err == nil {
-			return true
-		}
-	}
-	return false
+	return cookieDBPath(DefaultChromeProfile()) != ""
 }
 
 func defaultChromeProfileDir(home string) string {
+	if home == "" {
+		return ""
+	}
 	b, err := SelectedBrowser()
 	if err != nil || len(b.DarwinProfileParts) == 0 {
 		return ""
 	}
 	parts := append([]string{home}, b.DarwinProfileParts...)
 	return filepath.Join(parts...)
+}
+
+func resolvePlatformProfileDir(arg, defaultProfile string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(defaultProfile)), arg)
+}
+
+func chromeSafeStorageSecrets(ctx context.Context) ([][]byte, error) {
+	secret, err := chromeSafeStorageSecret(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{secret}, nil
 }
 
 // chromeSafeStorageSecret reads the selected Chromium browser's cookie

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -41,12 +42,10 @@ import (
 )
 
 var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+	return cli.GM.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
 		Numbers: app.NewContactNumbers([]string{phone}),
 	})
 }
@@ -663,7 +662,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
 		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
 		if !handled || !proceed {
 			return
@@ -735,7 +734,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		media, err := cli.GM.UploadMedia(data, filename, mimeType)
+		media, err := cli.GM.UploadMedia(ctx, data, filename, mimeType)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -745,7 +744,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		conv, err := cli.GM.GetConversation(convID)
+		conv, err := cli.GM.GetConversation(ctx, convID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -765,7 +764,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Int("size", len(data)).
 			Msg("Sending media message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := ctx.Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		// Finish a committed send under a bounded detached context so a client
+		// disconnect after Google's relay accepts the POST does not abort
+		// recording the outgoing message or finalizing the idempotency claim.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -1817,7 +1826,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		// Fetch conversation to get SIM and participant info
-		conv, err := cli.GM.GetConversation(req.ConversationID)
+		conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -1837,7 +1846,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Bool("has_sim", simPayload != nil).
 			Msg("Sending message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -2009,7 +2025,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2042,7 +2058,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !ok {
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
@@ -2076,7 +2092,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 media not available", 404)
 				return
 			}
-			if err := writeV2BlobMediaResponse(w, opts.V2.Blobs, msg); err != nil {
+			if err := writeV2BlobMediaResponse(w, r, opts.V2.Blobs, msg); err != nil {
 				httpError(w, "v2 media not available", 404)
 			}
 			return
@@ -2094,7 +2110,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
@@ -2110,7 +2126,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if mimeType == "" {
 				mimeType = msg.MimeType
 			}
-			writeMediaResponse(w, data, "", mimeType)
+			writeMediaResponse(w, r, data, "", mimeType)
 			return
 		}
 		cli := getClient()
@@ -2124,13 +2140,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid decryption key", 500)
 			return
 		}
-		data, err := cli.GM.DownloadMedia(msg.MediaID, key)
+		rc, err := cli.GM.DownloadMedia(r.Context(), msg.MediaID, key)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(rc)
+			rc.Close()
+		}
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
 			return
 		}
-		writeMediaResponse(w, data, "", msg.MimeType)
+		writeMediaResponse(w, r, data, "", msg.MimeType)
 	})
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
@@ -2190,7 +2211,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Get SIM payload from conversation
 		var sim *gmproto.SIMPayload
 		if req.ConversationID != "" {
-			if conv, err := cli.GM.GetConversation(req.ConversationID); err == nil {
+			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
 				_, sim = app.ExtractSIMAndParticipant(conv)
 			} else if markGoogleAuthExpired(err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -2198,8 +2219,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before reaction", 499)
+			return
+		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
-		resp, err := cli.GM.SendReaction(payload)
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendReaction(sendCtx, payload)
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -2670,8 +2697,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		// Use the same send logic as /api/send
-		conv, err := cli.GM.GetConversation(draft.ConversationID)
+		// Perform read-only SIM lookup before taking the durable draft claim so
+		// a daemon exit during lookup cannot leave a stranded "sending" claim
+		// returning 409 indefinitely.
+		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2682,17 +2711,47 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayload(draft.ConversationID, req.Body, "", myParticipantID, simPayload)
+		// Use a stable tmp_-prefixed message ID independent of the internal
+		// claim namespace ("internal/draft/...", which caller-supplied
+		// /api/send idempotency keys cannot enter because '/' is rejected by
+		// normalizeSendIdempotencyKey) so incremental polling prunes the
+		// placeholder once Google's canonical echo arrives.
+		draftTmpID := "tmp_draft_" + req.DraftID
+		payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, draftTmpID)
 
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+
+		// Claim the draft immediately before dispatch so a retry while a
+		// detached send is in flight (or after an ambiguous timeout) gets
+		// 409 Conflict instead of sending twice.
+		draftSendKey := "internal/draft/" + req.DraftID
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		if !handled || !proceed {
+			return
+		}
+		// Finish a committed draft send under a bounded detached context so a
+		// browser disconnect after relay acceptance still deletes the draft and
+		// records the outgoing message instead of leaving the draft retryable.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			authExpired := markGoogleAuthExpired(err)
+			if !authExpired {
 				recordGoogleSendError(err)
+			}
+			if authExpired {
+				releaseIdempotentSend(draftSendKey)
+			} else {
+				completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2713,6 +2772,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
+			// Confirmed phone rejection means non-delivery is certain: release
+			// the claim so the user can retry after resolving the rejection.
+			releaseIdempotentSend(draftSendKey)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
@@ -2726,9 +2788,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
 		}, req.DraftID); err != nil {
+			completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
+		completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusSent)
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		publishConversations()
@@ -3756,39 +3820,101 @@ func httpError(w http.ResponseWriter, msg string, code int) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func normalizeMIME(mimeType string) string {
-	m := strings.ToLower(strings.TrimSpace(mimeType))
-	if i := strings.IndexByte(m, ';'); i >= 0 {
-		m = strings.TrimSpace(m[:i])
+func setMediaSecurityHeaders(
+	w http.ResponseWriter,
+	cacheControl string,
+	contentType string,
+	disposition media.Disposition,
+	filename string,
+) {
+	safeType := media.NormalizeMIME(contentType)
+	if safeType == "" || !media.IsPassiveInlineMIME(safeType) {
+		safeType = "application/octet-stream"
+		disposition = media.DispositionForcedDownload
+	} else if disposition != media.DispositionInline {
+		disposition = media.DispositionForcedDownload
 	}
-	return m
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Content-Type", safeType)
+	w.Header().Set(
+		"Content-Disposition",
+		string(disposition)+`; filename="`+media.SanitizeFilename(filename)+`"`,
+	)
 }
 
-// sanitizeMediaFilename strips path components, control characters, and
-// header-breaking characters so a filename can be placed in a quoted
-// Content-Disposition value. Non-ASCII bytes are replaced to keep the header
-// well-formed; the result is never empty.
-func sanitizeMediaFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
-		name = name[i+1:]
+func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
+	if r == nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		_, _ = io.Copy(w, rs)
+		return
 	}
-	var b strings.Builder
-	for _, r := range name {
-		switch {
-		case r < 0x20 || r == 0x7f, r == '"' || r == '\\':
-			// drop
-		case r > 0x7f:
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
+	req := prepareMediaRangeRequest(r, rs, size)
+	http.ServeContent(w, req, "", time.Time{}, rs)
+}
+
+func prepareMediaRangeRequest(r *http.Request, rs io.ReadSeeker, size int64) *http.Request {
+	if r.Method == http.MethodHead {
+		if r.Header.Get("Range") == "" && len(r.Header.Values("Range")) == 0 {
+			return r
+		}
+		req := *r
+		req.Header = r.Header.Clone()
+		req.Header.Del("Range")
+		return &req
+	}
+	rangeHeader := r.Header.Get("Range")
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return r
+	}
+	parts := strings.Split(rangeHeader[len("bytes="):], ",")
+	hasZeroSuffix := false
+	for _, part := range parts {
+		if isZeroSuffixRange(part) {
+			hasZeroSuffix = true
+			break
 		}
 	}
-	out := strings.TrimSpace(b.String())
-	if out == "" {
-		return "attachment"
+	if !hasZeroSuffix {
+		return r
 	}
-	return out
+	if size < 0 {
+		if end, err := rs.Seek(0, io.SeekEnd); err == nil {
+			size = end
+			_, _ = rs.Seek(0, io.SeekStart)
+		}
+	}
+	if size < 0 {
+		return r
+	}
+	unsatisfiable := strconv.FormatInt(size, 10) + "-"
+	for i, part := range parts {
+		if isZeroSuffixRange(part) {
+			parts[i] = unsatisfiable
+		}
+	}
+	req := *r
+	req.Header = r.Header.Clone()
+	req.Header.Set("Range", "bytes="+strings.Join(parts, ","))
+	return &req
+}
+
+func isZeroSuffixRange(part string) bool {
+	trimmed := strings.Trim(part, " \t")
+	if len(trimmed) < 2 || trimmed[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // writeMediaResponse serves attachment bytes so a sender-controlled file cannot
@@ -3797,27 +3923,10 @@ func sanitizeMediaFilename(name string) string {
 // else — HTML, SVG, XML, unknown — is forced to an inert octet-stream download.
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
-func writeMediaResponse(w http.ResponseWriter, data []byte, filename, declaredMIME string) {
-	resolved := normalizeMIME(declaredMIME)
-	if resolved == "" {
-		resolved = "application/octet-stream"
-	}
-	inline := media.ServingDisposition(resolved, data) == media.DispositionInline
-
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-
-	safe := sanitizeMediaFilename(filename)
-	if inline {
-		w.Header().Set("Content-Type", resolved)
-		w.Header().Set("Content-Disposition", `inline; filename="`+safe+`"`)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+safe+`"`)
-	}
-	_, _ = w.Write(data)
+func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
+	contentType, disposition := media.ResolveServing(declaredMIME, data)
+	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }
 
 // parseBoundedMultipartForm caps the request body before parsing a multipart

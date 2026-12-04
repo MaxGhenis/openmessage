@@ -1052,9 +1052,10 @@ const googleCookieRefreshTimeout = 20 * time.Second
 
 // canRefreshGoogleCookies reports whether an expired Google session can be
 // recovered automatically — either via a configured external refresh script or
-// the built-in native refresh (macOS with a Chrome profile). When neither is
-// available, the adapter classifies auth expiry as a blocked condition and the
-// existing needs_repair status prompts a manual re-pair instead of spinning.
+// the built-in native refresh (macOS or Linux with a Chrome profile). When
+// neither is available, the adapter classifies auth expiry as a blocked
+// condition and the existing needs_repair status prompts a manual re-pair
+// instead of spinning.
 func canRefreshGoogleCookies() bool {
 	if strings.TrimSpace(os.Getenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT")) != "" {
 		return true
@@ -1074,12 +1075,20 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 			return fmt.Errorf("refresh script unavailable at %s: %w", script, err)
 		}
 		cmd := exec.CommandContext(ctx, script, "--quiet", "--no-backup")
-		cmd.Env = os.Environ()
-		output, err := cmd.CombinedOutput()
-		if ctx.Err() != nil {
-			return fmt.Errorf("refresh Google cookies timed out after %s", googleCookieRefreshTimeout)
+		cmd.WaitDelay = 500 * time.Millisecond
+		env := os.Environ()
+		if sessionPath != "" {
+			env = withEnvOverride(env, "OPENMESSAGE_SESSION_PATH", sessionPath)
 		}
+		cmd.Env = env
+		output, err := cmd.CombinedOutput()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					return fmt.Errorf("refresh Google cookies timed out after %s: %w", googleCookieRefreshTimeout, ctxErr)
+				}
+				return fmt.Errorf("refresh Google cookies: %w", ctxErr)
+			}
 			detail := strings.TrimSpace(string(output))
 			if detail == "" {
 				return fmt.Errorf("refresh Google cookies: %w", err)
@@ -1094,8 +1103,11 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 	}
 	stats, err := googlecookies.RefreshWithStats(ctx, googlecookies.DefaultChromeProfile(), sessionPath)
 	if err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("refresh Google cookies timed out after %s", googleCookieRefreshTimeout)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return fmt.Errorf("refresh Google cookies timed out after %s: %w", googleCookieRefreshTimeout, ctxErr)
+			}
+			return fmt.Errorf("refresh Google cookies: %w", ctxErr)
 		}
 		return fmt.Errorf("refresh Google cookies: %w", err)
 	}
@@ -1106,6 +1118,18 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 		Int("changed", stats.Changed).
 		Msg("Refreshed Google session cookies from Chrome")
 	return nil
+}
+
+func withEnvOverride(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
 }
 
 func macOSNotificationsEnabled(interactive bool) bool {

@@ -1,6 +1,7 @@
 package google
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -116,7 +117,7 @@ type slowSilentText struct {
 	silent bool
 }
 
-func (s *slowSilentText) GetConversation(id string) (*gmproto.Conversation, error) {
+func (s *slowSilentText) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
 	s.conversationCalls++
 	if s.silent {
 		s.clock.Advance(client.RequestTimeout)
@@ -131,7 +132,7 @@ type slowSilentReaction struct {
 	silent bool
 }
 
-func (s *slowSilentReaction) GetConversation(id string) (*gmproto.Conversation, error) {
+func (s *slowSilentReaction) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
 	s.conversationCalls++
 	if s.silent {
 		s.clock.Advance(client.RequestTimeout)
