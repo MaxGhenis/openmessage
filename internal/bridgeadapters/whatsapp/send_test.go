@@ -744,6 +744,13 @@ func TestSendMediaTransportErrorClassification(t *testing.T) {
 			wantDispatch:    bridge.DispatchNotCalled,
 			wantFingerprint: "whatsapp_media_transcoder_unavailable",
 		},
+		{
+			name:            "transient transcode error before dispatch stays retryable",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscodeTransient),
+			wantClass:       bridge.FailureTransient,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcode_transient",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

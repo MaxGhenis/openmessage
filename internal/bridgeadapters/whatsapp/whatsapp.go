@@ -629,6 +629,15 @@ func (a *Adapter) classifyError(err error, operation, fingerprint string) bridge
 			Cause:       err,
 		}
 	}
+	if errors.Is(err, whatsapplive.ErrMediaTranscodeTransient) {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   operation,
+			Fingerprint: "whatsapp_media_transcode_transient",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
 	if errors.Is(err, whatsmeow.ErrNotLoggedIn) || errors.Is(err, wastore.ErrDeviceDeleted) {
 		return bridge.OpError{
 			Class:       bridge.FailureReauthRequired,

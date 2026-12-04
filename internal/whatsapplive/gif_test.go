@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	watypes "go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 func buildTestAnimatedGIF(t *testing.T, width, height, frames int, delayHundredths int) []byte {
@@ -34,10 +35,15 @@ func buildTestAnimatedGIF(t *testing.T, width, height, frames int, delayHundredt
 	}
 	for i := 0; i < frames; i++ {
 		frame := image.NewPaletted(image.Rect(0, 0, width, height), palette)
-		idx := uint8((i % (len(palette) - 1)) + 1)
+		bgIdx := uint8((i % (len(palette) - 1)) + 1)
+		fgIdx := uint8(((i + 1) % (len(palette) - 1)) + 1)
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {
-				frame.SetColorIndex(x, y, idx)
+				if x == i%width {
+					frame.SetColorIndex(x, y, fgIdx)
+				} else {
+					frame.SetColorIndex(x, y, bgIdx)
+				}
 			}
 		}
 		anim.Image = append(anim.Image, frame)
@@ -206,6 +212,49 @@ func TestTranscodeGIFToMP4ProducesWhatsAppCompatibleVideo(t *testing.T) {
 			if s.CodecType != "video" || s.CodecName != "h264" || s.PixFmt != "yuv420p" {
 				t.Fatalf("stream = %+v, want h264 yuv420p video", s)
 			}
+
+			// Verify multiple distinct decoded frames rather than a single frozen frame.
+			if ffmpegPath, err := exec.LookPath("ffmpeg"); err == nil {
+				rawFrames, err := exec.Command(ffmpegPath,
+					"-v", "error", "-i", tmpPath, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+				).Output()
+				if err != nil {
+					t.Fatalf("decode MP4 frames: %v", err)
+				}
+				frameBytes := 18 * 14 * 3
+				if len(rawFrames) < 2*frameBytes {
+					t.Fatalf("decoded raw frame bytes = %d, want >= %d (multiple frames)", len(rawFrames), 2*frameBytes)
+				}
+				if bytes.Equal(rawFrames[:frameBytes], rawFrames[frameBytes:2*frameBytes]) {
+					t.Fatal("first two decoded MP4 frames are identical, expected distinct animated frames")
+				}
+			}
+		}
+	})
+
+	t.Run("extreme aspect ratios encode valid MP4 and thumbnail", func(t *testing.T) {
+		for _, dims := range [][2]int{{1800, 2}, {2, 1800}, {1, 1}} {
+			gifBytes := buildTestAnimatedGIF(t, dims[0], dims[1], 2, 10)
+			prepared, err := transcodeGIFToMP4(context.Background(), gifBytes, "image/gif")
+			if err != nil {
+				t.Fatalf("transcodeGIFToMP4(%dx%d): %v", dims[0], dims[1], err)
+			}
+			if len(prepared.mp4Data) == 0 || len(prepared.jpegThumbnail) < 2 ||
+				prepared.jpegThumbnail[0] != 0xFF || prepared.jpegThumbnail[1] != 0xD8 {
+				t.Fatalf("invalid MP4/thumbnail output for %dx%d", dims[0], dims[1])
+			}
+		}
+	})
+
+	t.Run("zero-delay animated gif preserves non-zero duration", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_FFPROBE_PATH", filepath.Join(t.TempDir(), "missing-ffprobe"))
+		gifBytes := buildTestAnimatedGIF(t, 8, 8, 12, 0)
+		prepared, err := transcodeGIFToMP4(context.Background(), gifBytes, "image/gif")
+		if err != nil {
+			t.Fatalf("transcodeGIFToMP4(zero-delay): %v", err)
+		}
+		if prepared.seconds < 1 {
+			t.Fatalf("zero-delay seconds = %d, want >= 1", prepared.seconds)
 		}
 	})
 
@@ -424,8 +473,20 @@ func TestBridgeSendMediaGIFPackagesVideoMessageWithGifPlayback(t *testing.T) {
 	if video.GetContextInfo().GetStanzaID() != "reply-9" {
 		t.Fatalf("VideoMessage reply stanza = %q, want reply-9", video.GetContextInfo().GetStanzaID())
 	}
-	if msg.MimeType != "video/mp4" {
-		t.Fatalf("stored db.Message.MimeType = %q, want video/mp4", msg.MimeType)
+	if msg.MimeType != "video/mp4; gif=1" {
+		t.Fatalf("stored db.Message.MimeType = %q, want video/mp4; gif=1", msg.MimeType)
+	}
+	mediaType, err := mediaTypeForMIME(msg.MimeType)
+	if err != nil || mediaType != whatsmeow.MediaVideo {
+		t.Fatalf("mediaTypeForMIME(%q) = (%v, %v), want MediaVideo", msg.MimeType, mediaType, err)
+	}
+	if _, _, extractedMIME, ok := extractStoredMediaRef(sentMsg); !ok || extractedMIME != "video/mp4; gif=1" {
+		t.Fatalf("extractStoredMediaRef MIME = (%q, %v), want (video/mp4; gif=1, true)", extractedMIME, ok)
+	}
+	noCaptionMsg := proto.Clone(sentMsg).(*waE2E.Message)
+	noCaptionMsg.GetVideoMessage().Caption = nil
+	if body := extractMessageBody(noCaptionMsg); body != "[GIF]" {
+		t.Fatalf("extractMessageBody(GifPlayback without caption) = %q, want [GIF]", body)
 	}
 
 	// Verify the v2 SendMediaRequest path also routes GIFs through the same
@@ -544,6 +605,136 @@ func TestSendMediaRequestContextHonorsCancellation(t *testing.T) {
 		_, _, err := bridge.SendMediaRequestContext(ctx, "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "anim.gif", "image/gif", "", "", "req-mid-cancel")
 		if !errors.Is(err, ErrSendNotDispatched) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("SendMediaRequestContext() error = %v, want ErrSendNotDispatched + context.Canceled", err)
+		}
+	})
+
+	t.Run("internal transcode deadline exceeded maps to ErrMediaUnsupported", func(t *testing.T) {
+		transcodeGIFToWhatsAppMP4 = func(context.Context, []byte, string) (preparedWhatsAppGIF, error) {
+			return preparedWhatsAppGIF{}, context.DeadlineExceeded
+		}
+		uploadMedia = func(*whatsmeow.Client, context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+			t.Fatal("uploadMedia must not be called after transcode timeout")
+			return whatsmeow.UploadResponse{}, nil
+		}
+
+		_, _, err := bridge.SendMediaRequestContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "slow.gif", "image/gif", "", "", "req-timeout")
+		if !errors.Is(err, ErrSendNotDispatched) || !errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("SendMediaRequestContext() error = %v, want ErrSendNotDispatched + ErrMediaUnsupported", err)
+		}
+	})
+
+	t.Run("cancellation during upload aborts before sending message", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		transcodeGIFToWhatsAppMP4 = func(context.Context, []byte, string) (preparedWhatsAppGIF, error) {
+			return preparedWhatsAppGIF{mp4Data: []byte("mp4"), width: 4, height: 4, seconds: 1}, nil
+		}
+		uploadMedia = func(*whatsmeow.Client, context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+			cancel()
+			return whatsmeow.UploadResponse{URL: "https://cdn.example.test/up"}, nil
+		}
+		sendTextMessage = func(*whatsmeow.Client, context.Context, watypes.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+			t.Fatal("sendTextMessage must not be called when caller context canceled during upload")
+			return whatsmeow.SendResponse{}, nil
+		}
+
+		_, _, err := bridge.SendMediaRequestContext(ctx, "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "anim.gif", "image/gif", "", "", "req-post-upload-cancel")
+		if !errors.Is(err, ErrSendNotDispatched) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendMediaRequestContext() error = %v, want ErrSendNotDispatched + context.Canceled", err)
+		}
+	})
+}
+
+func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
+	t.Run("preflight rejects non-GIF and malformed inputs before spawning ffmpeg", func(t *testing.T) {
+		sentinel := filepath.Join(t.TempDir(), "should-not-run-ffmpeg")
+		script := "#!/bin/sh\necho 'ffmpeg should not have been invoked' >&2\nexit 99\n"
+		if err := os.WriteFile(sentinel, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", sentinel)
+
+		// Malformed / spoofed / oversized / truncated GIFs.
+		tooBigDim := []byte{'G', 'I', 'F', '8', '9', 'a', 0x01, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, ';'} // width 4097
+		zeroDim := []byte{'G', 'I', 'F', '8', '9', 'a', 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, ';'}
+		truncatedNoTrailer := []byte{'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0, 0, 0, 0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 0}
+		pngSpoofed := []byte("\x89PNG\r\n\x1a\n0000000000")
+
+		// Excess frame count bomb (> maxGIFFrameCount).
+		var frameBomb bytes.Buffer
+		frameBomb.Write([]byte{'G', 'I', 'F', '8', '9', 'a', 2, 0, 2, 0, 0x80, 0, 0})
+		frameBomb.Write(make([]byte, 6))
+		frameDesc := []byte{0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 1, 0x01, 0}
+		for i := 0; i <= maxGIFFrameCount; i++ {
+			frameBomb.Write(frameDesc)
+		}
+		frameBomb.WriteByte(';')
+
+		// Excess decoded pixel area bomb (even within small frame count).
+		var pixelBomb bytes.Buffer
+		pixelBomb.Write([]byte{'G', 'I', 'F', '8', '9', 'a', 0x00, 0x10, 0x00, 0x10, 0x80, 0, 0}) // 4096x4096 = 16.7M/frame
+		pixelBomb.Write(make([]byte, 6))
+		for i := 0; i < 14; i++ { // 14 * 16.7M = 234M > 200M
+			pixelBomb.Write(frameDesc)
+		}
+		pixelBomb.WriteByte(';')
+
+		for name, payload := range map[string][]byte{
+			"dimension > 4096": tooBigDim,
+			"zero dimension":   zeroDim,
+			"missing trailer":  truncatedNoTrailer,
+			"spoofed PNG":      pngSpoofed,
+			"frame bomb":       frameBomb.Bytes(),
+			"pixel bomb":       pixelBomb.Bytes(),
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := transcodeGIFToMP4(context.Background(), payload, "image/gif")
+				if !errors.Is(err, ErrMediaUnsupported) {
+					t.Fatalf("transcodeGIFToMP4(%s) = %v, want ErrMediaUnsupported", name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("classifies missing encoder vs transient runtime vs decode errors", func(t *testing.T) {
+		validGIF := buildTestAnimatedGIF(t, 4, 4, 2, 10)
+		cases := []struct {
+			name   string
+			script string
+			want   error
+		}{
+			{
+				name:   "unknown encoder",
+				script: "#!/bin/sh\necho \"Unknown encoder 'libx264'\" >&2\nexit 1\n",
+				want:   ErrMediaTranscoderUnavailable,
+			},
+			{
+				name:   "disk full transient",
+				script: "#!/bin/sh\necho \"No space left on device\" >&2\nexit 1\n",
+				want:   ErrMediaTranscodeTransient,
+			},
+			{
+				name:   "signaled kill transient",
+				script: "#!/bin/sh\nkill -9 $$\n",
+				want:   ErrMediaTranscodeTransient,
+			},
+			{
+				name:   "invalid data unsupported",
+				script: "#!/bin/sh\necho \"Invalid data found when processing input\" >&2\nexit 1\n",
+				want:   ErrMediaUnsupported,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bin := filepath.Join(t.TempDir(), "fake-ffmpeg")
+				if err := os.WriteFile(bin, []byte(tc.script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("OPENMESSAGE_FFMPEG_PATH", bin)
+				_, err := transcodeGIFToMP4(context.Background(), validGIF, "image/gif")
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("transcodeGIFToMP4(%s) = %v, want %v", tc.name, err, tc.want)
+				}
+			})
 		}
 	})
 }

@@ -5277,6 +5277,29 @@ body::after {
   object-fit: cover;
 }
 
+.gif-tile.is-unavailable {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.gif-tile-badge {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.82);
+  color: rgba(248, 250, 252, 0.96);
+  font-size: 10px;
+  line-height: 1.3;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
 .gif-favorite-toggle {
   position: absolute;
   top: 7px;
@@ -6067,7 +6090,7 @@ body::after {
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
   let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
-  const state = { v2Primary: null };
+  const state = { v2Primary: null, whatsappGifSend: true, whatsappAnimatedWebP: false };
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -7412,6 +7435,7 @@ body::after {
     return [
       '[Photo]',
       '[Video]',
+      '[GIF]',
       '[Audio]',
       '[Voice note]',
       '[Sticker]',
@@ -8724,6 +8748,10 @@ body::after {
         : (sourcePlatformOf(activeConversation) === 'whatsapp'
           ? 'Reconnect WhatsApp to send GIFs on this route'
           : 'GIFs unavailable on this route');
+    }
+    if ($composeGifPanel && !$composeGifPanel.hidden && $composeGifPanel.dataset.hydrated === 'true') {
+      renderGifFavorites();
+      renderComposeGifs(gifResults);
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
     if (!canQueueMedia && pendingFile) {
@@ -11311,10 +11339,15 @@ body::after {
         }
         html += `</div>`;
       } else if (hasMediaID && isVideo && mediaSrc) {
-        const eagerVideo = !!message._pendingSend;
+        const isGifVideo = mimeType.includes('gif=1') || String(message.Body || '').trim() === '[GIF]';
+        const eagerVideo = !!message._pendingSend || isGifVideo;
         html += `<div class="msg-media">`;
-        html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
-        html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+        html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">${isGifVideo ? 'Fetching GIF...' : 'Fetching video...'}</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
+        if (isGifVideo) {
+          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="auto" autoplay loop muted playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+        } else {
+          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+        }
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
         html += `<div class="msg-media msg-document-preview">`;
@@ -12788,6 +12821,28 @@ body::after {
 	    };
 	  }
 
+	  function gifResultHasGIF(result) {
+	    return !!(result && (String(result.gif_url || '').trim() || String(result.mime_type || '').toLowerCase() === 'image/gif'));
+	  }
+
+	  function gifResultIsWebPOnly(result) {
+	    if (!result || gifResultHasGIF(result)) return false;
+	    const mime = String(result.mime_type || '').toLowerCase();
+	    const url = String(result.url || '').toLowerCase();
+	    return mime === 'image/webp' || url.includes('.webp');
+	  }
+
+	  function gifResultDisabledReason(result) {
+	    if (!activeConversation || sourcePlatformOf(activeConversation) !== 'whatsapp') return '';
+	    if (state.whatsappGifSend === false) {
+	      return 'FFmpeg is required on the host to send animated GIFs on WhatsApp';
+	    }
+	    if (!state.whatsappAnimatedWebP && gifResultIsWebPOnly(result)) {
+	      return 'This GIF is only available as animated WebP, which WhatsApp cannot send yet';
+	    }
+	    return '';
+	  }
+
 	  function gifKey(result) {
 	    return String(result && result.url || '').trim();
 	  }
@@ -12988,7 +13043,10 @@ body::after {
 	        renderGifFavorites();
 	      }
 	      gifPage = page;
-	      gifHasMore = added > 0 && (payload && payload.has_more !== false) && incoming.length >= GIF_PAGE_SIZE;
+	      const serverHasMore = Array.isArray(payload)
+	        ? incoming.length >= GIF_PAGE_SIZE
+	        : (payload && payload.has_more !== false);
+	      gifHasMore = added > 0 && serverHasMore;
 	      renderComposeGifs(gifResults);
 	      $composeGifPanel.dataset.loaded = 'true';
 	      requestAnimationFrame(() => {
@@ -13013,18 +13071,30 @@ body::after {
 	  function renderGifTile(result) {
 	    const normalized = normalizeGifResult(result);
 	    if (!normalized) return null;
+	    const disabledReason = gifResultDisabledReason(normalized);
 	    const tile = document.createElement('div');
 	    tile.className = 'gif-tile';
 	    tile.tabIndex = 0;
 	    tile.setAttribute('role', 'button');
-	    tile.title = normalized.title;
-	    tile.setAttribute('aria-label', normalized.title);
+	    tile.title = disabledReason || normalized.title;
+	    tile.setAttribute('aria-label', disabledReason ? `${normalized.title} (${disabledReason})` : normalized.title);
+	    if (disabledReason) {
+	      tile.classList.add('is-unavailable');
+	      tile.setAttribute('aria-disabled', 'true');
+	    }
 
 	    const img = document.createElement('img');
 	    img.src = normalized.preview_url;
 	    img.alt = normalized.title;
 	    img.loading = 'lazy';
 	    tile.appendChild(img);
+
+	    if (disabledReason) {
+	      const badge = document.createElement('span');
+	      badge.className = 'gif-tile-badge';
+	      badge.textContent = gifResultIsWebPOnly(normalized) ? 'WebP only' : 'Needs FFmpeg';
+	      tile.appendChild(badge);
+	    }
 
 	    const favorite = document.createElement('button');
 	    favorite.type = 'button';
@@ -13073,13 +13143,21 @@ body::after {
 	    const loadStatus = document.getElementById('compose-gif-load-status');
 	    if (!status || !grid) return;
 	    grid.innerHTML = '';
+	    const whatsAppNeedsFFmpeg = activeConversation && sourcePlatformOf(activeConversation) === 'whatsapp' && state.whatsappGifSend === false;
 	    if (!Array.isArray(results) || results.length === 0) {
 	      status.hidden = false;
-	      status.textContent = 'No GIFs found.';
+	      status.textContent = whatsAppNeedsFFmpeg
+	        ? 'FFmpeg is required on the host to send animated GIFs on WhatsApp.'
+	        : 'No GIFs found.';
 	      if (loadStatus) loadStatus.hidden = true;
 	      return;
 	    }
-	    status.hidden = true;
+	    if (whatsAppNeedsFFmpeg) {
+	      status.hidden = false;
+	      status.textContent = 'FFmpeg is required on the host to send animated GIFs on WhatsApp.';
+	    } else {
+	      status.hidden = true;
+	    }
 	    results.forEach(result => {
 	      const tile = renderGifTile(result);
 	      if (tile) grid.appendChild(tile);
@@ -13097,6 +13175,11 @@ body::after {
 	  async function sendComposeGif(result) {
 	    if (gifSending) return;
 	    if (!activeConversation || !activeConvoId) return;
+	    const disabledReason = gifResultDisabledReason(result);
+	    if (disabledReason) {
+	      showThreadFeedback(disabledReason, 'send');
+	      return;
+	    }
 	    if (!conversationCanQueueMediaOutbound(activeConversation)) {
 	      showThreadFeedback('GIFs are unavailable on this route right now.');
 	      return;
@@ -14491,14 +14574,20 @@ body::after {
   async function checkStatus() {
     try {
       const status = await fetchJSON('/api/status');
+      const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
+      const nextWhatsAppGifSend = whatsappCaps ? (whatsappCaps.send_gif !== false) : true;
+      const nextWhatsAppAnimatedWebP = !!(whatsappCaps && whatsappCaps.animated_webp === true);
+      const capabilitiesChanged = state.whatsappGifSend !== nextWhatsAppGifSend || state.whatsappAnimatedWebP !== nextWhatsAppAnimatedWebP;
       const v2PrimaryChanged = state.v2Primary !== (status.v2_primary === true);
       state.v2Primary = status.v2_primary === true;
+      state.whatsappGifSend = nextWhatsAppGifSend;
+      state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
-      if (v2PrimaryChanged) {
-        syncOutboxMode();
+      if (v2PrimaryChanged || capabilitiesChanged) {
+        if (v2PrimaryChanged) syncOutboxMode();
         refreshComposeRouteUI();
-        if (activeConvoId && loadedMessages.length) {
+        if (v2PrimaryChanged && activeConvoId && loadedMessages.length) {
           renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop });
         }
       }

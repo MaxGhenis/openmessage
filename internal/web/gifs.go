@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,9 +27,66 @@ const (
 
 var (
 	errGIFProviderNotConfigured = errors.New("GIF search is not configured; set OPENMESSAGES_KLIPY_API_KEY")
+	errBlockedGIFURL            = errors.New("GIF URL resolves to disallowed network address")
 	klipySearchEndpoint         = "https://api.klipy.com/v2/search"
-	gifHTTPClient               = &http.Client{Timeout: 15 * time.Second}
+	gifHTTPClient               = newDefaultGIFHTTPClient()
 )
+
+func newDefaultGIFHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("GIF URL redirected too many times")
+			}
+			if _, err := validateKlipyMediaURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialGuardedAddress(ctx, network, addr, false, errBlockedGIFURL)
+			},
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		},
+	}
+}
+
+type gifDownloadError struct {
+	statusCode int
+	transient  bool
+	message    string
+	cause      error
+}
+
+func (e *gifDownloadError) Error() string {
+	return e.message
+}
+
+func (e *gifDownloadError) Unwrap() error {
+	return e.cause
+}
+
+func gifDownloadHTTPStatus(err error) int {
+	var dlErr *gifDownloadError
+	if errors.As(err, &dlErr) && dlErr.statusCode > 0 {
+		return dlErr.statusCode
+	}
+	return http.StatusBadRequest
+}
+
+func isTransientGIFDownloadError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dlErr *gifDownloadError
+	return errors.As(err, &dlErr) && dlErr.transient
+}
 
 type gifSearchResult struct {
 	ID         string `json:"id,omitempty"`
@@ -58,7 +116,7 @@ type klipyMediaFormat struct {
 	Dims []int  `json:"dims"`
 }
 
-func searchKlipyGIFs(ctx context.Context, query string, limit, page int) ([]gifSearchResult, error) {
+func searchKlipyGIFs(ctx context.Context, query string, limit, page int) ([]gifSearchResult, bool, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		query = defaultGIFSearchQuery
@@ -74,12 +132,12 @@ func searchKlipyGIFs(ctx context.Context, query string, limit, page int) ([]gifS
 	}
 	apiKey := klipyAPIKey()
 	if apiKey == "" {
-		return nil, errGIFProviderNotConfigured
+		return nil, false, errGIFProviderNotConfigured
 	}
 
 	endpoint, err := url.Parse(klipySearchEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("parse GIF endpoint: %w", err)
+		return nil, false, fmt.Errorf("parse GIF endpoint: %w", err)
 	}
 	params := endpoint.Query()
 	params.Set("q", query)
@@ -90,21 +148,21 @@ func searchKlipyGIFs(ctx context.Context, query string, limit, page int) ([]gifS
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	resp, err := gifHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("search GIFs: %w", err)
+		return nil, false, fmt.Errorf("search GIFs: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("search GIFs: provider returned %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("search GIFs: provider returned %d", resp.StatusCode)
 	}
 
 	var payload klipySearchResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
-		return nil, fmt.Errorf("decode GIF search: %w", err)
+		return nil, false, fmt.Errorf("decode GIF search: %w", err)
 	}
 
 	results := make([]gifSearchResult, 0, min(limit, len(payload.Results)))
@@ -118,7 +176,7 @@ func searchKlipyGIFs(ctx context.Context, query string, limit, page int) ([]gifS
 			break
 		}
 	}
-	return results, nil
+	return results, len(payload.Results) >= limit, nil
 }
 
 func parseKlipyGIFResult(item klipyResult) (gifSearchResult, bool) {
@@ -272,45 +330,61 @@ func proxyGIFPreviewURL(rawURL string) string {
 func downloadGIFMedia(ctx context.Context, rawURL string, limit int64) ([]byte, string, string, error) {
 	parsed, err := validateKlipyMediaURL(rawURL)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusBadRequest, message: err.Error(), cause: err}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusBadRequest, message: err.Error(), cause: err}
 	}
 	resp, err := gifHTTPClient.Do(req)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("download GIF: %w", err)
+		if errors.Is(err, context.Canceled) {
+			return nil, "", "", &gifDownloadError{statusCode: http.StatusRequestTimeout, message: "request canceled", cause: err}
+		}
+		if errors.Is(err, errBlockedGIFURL) || strings.Contains(strings.ToLower(err.Error()), "gif url") {
+			return nil, "", "", &gifDownloadError{statusCode: http.StatusBadRequest, message: err.Error(), cause: err}
+		}
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusServiceUnavailable, transient: true, message: fmt.Sprintf("download GIF: %v", err), cause: err}
 	}
 	defer resp.Body.Close()
 
+	if resp.Request != nil && resp.Request.URL != nil {
+		if redirected, valErr := validateKlipyMediaURL(resp.Request.URL.String()); valErr != nil {
+			return nil, "", "", &gifDownloadError{statusCode: http.StatusBadRequest, message: valErr.Error(), cause: valErr}
+		} else {
+			parsed = redirected
+		}
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", "", fmt.Errorf("download GIF: provider returned %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
+			return nil, "", "", &gifDownloadError{statusCode: http.StatusServiceUnavailable, transient: true, message: fmt.Sprintf("download GIF: provider returned %d", resp.StatusCode)}
+		}
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusBadGateway, message: fmt.Sprintf("download GIF: provider returned %d", resp.StatusCode)}
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, "", "", fmt.Errorf("read GIF: %w", err)
+		if errors.Is(err, context.Canceled) {
+			return nil, "", "", &gifDownloadError{statusCode: http.StatusRequestTimeout, message: "request canceled", cause: err}
+		}
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusServiceUnavailable, transient: true, message: fmt.Sprintf("read GIF: %v", err), cause: err}
 	}
 	if int64(len(data)) > limit {
-		return nil, "", "", fmt.Errorf("GIF too large (limit %d MB)", limit>>20)
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusRequestEntityTooLarge, message: fmt.Sprintf("GIF too large (limit %d MB)", limit>>20)}
 	}
 	if len(data) == 0 {
-		return nil, "", "", errors.New("GIF provider returned empty content")
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusBadGateway, message: "GIF provider returned empty content"}
 	}
 
-	contentType := normalizeGIFMIME(resp.Header.Get("Content-Type"))
 	sniffedType := sniffGIFResponseMIME(data)
-	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = sniffedType
-	}
-	if !isAllowedGIFDownloadMIME(contentType) || !isAllowedGIFDownloadMIME(sniffedType) {
-		return nil, "", "", errors.New("GIF provider returned non-image content")
+	if !isAllowedGIFDownloadMIME(sniffedType) {
+		return nil, "", "", &gifDownloadError{statusCode: http.StatusUnprocessableEntity, message: "GIF provider returned non-image content"}
 	}
 
-	filename := gifFilename(parsed, contentType)
-	return data, filename, contentType, nil
+	filename := gifFilename(parsed, sniffedType)
+	return data, filename, sniffedType, nil
 }
 
 func normalizeGIFMIME(raw string) string {
@@ -347,8 +421,15 @@ func validateKlipyMediaURL(rawURL string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid GIF URL: %w", err)
 	}
-	if parsed.Scheme != "https" {
+	if !strings.EqualFold(parsed.Scheme, "https") {
 		return nil, errors.New("GIF URL must use HTTPS")
+	}
+	if parsed.User != nil {
+		return nil, errors.New("GIF URL must not contain credentials")
+	}
+	port := parsed.Port()
+	if port != "" && port != "443" {
+		return nil, errors.New("GIF URL port is not allowed")
 	}
 	host := strings.ToLower(parsed.Hostname())
 	if host != "klipy.com" && !strings.HasSuffix(host, ".klipy.com") {

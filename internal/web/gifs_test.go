@@ -1,14 +1,19 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -673,13 +678,19 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 		gifHTTPClient = oldClient
 	})
 
-	var nextErr error = errors.Join(whatsapplive.ErrMediaTranscoderUnavailable, errors.New("ffmpeg missing"))
-	var calls int
+	var (
+		mu      sync.Mutex
+		nextErr error = errors.Join(whatsapplive.ErrMediaTranscoderUnavailable, errors.New("ffmpeg missing"))
+		calls   int
+	)
 	ts := newTestServerWithOptions(t, APIOptions{
 		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			mu.Lock()
 			calls++
-			if nextErr != nil {
-				return nil, nextErr
+			err := nextErr
+			mu.Unlock()
+			if err != nil {
+				return nil, err
 			}
 			return &db.Message{
 				MessageID:      "whatsapp:gif-retry-ok",
@@ -688,11 +699,22 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 				TimestampMS:    1234,
 				Status:         "sent",
 				MediaID:        "wa:retry",
-				MimeType:       "video/mp4",
+				MimeType:       "video/mp4; gif=1",
 				SourcePlatform: "whatsapp",
 			}, nil
 		},
 	})
+
+	setNextErr := func(err error) {
+		mu.Lock()
+		nextErr = err
+		mu.Unlock()
+	}
+	getCalls := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls
+	}
 
 	doPost := func(key string) *http.Response {
 		payload := fmt.Sprintf(`{
@@ -715,32 +737,49 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 		t.Fatalf("first send status = %d, want 501", resp1.StatusCode)
 	}
 
-	nextErr = nil
+	setNextErr(nil)
 	resp2 := doPost("gif-idem-501-retry")
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("retry status after 501 = %d, want 200 (idempotency key should have been released)", resp2.StatusCode)
 	}
-	if calls != 2 {
-		t.Fatalf("SendWhatsAppMedia calls = %d, want 2", calls)
+	if getCalls() != 2 {
+		t.Fatalf("SendWhatsAppMedia calls = %d, want 2", getCalls())
+	}
+
+	// 503 ErrMediaTranscodeTransient also releases the idempotency key for safe retry.
+	setNextErr(fmt.Errorf("%w: disk full", whatsapplive.ErrMediaTranscodeTransient))
+	resp503 := doPost("gif-idem-503-retry")
+	resp503.Body.Close()
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("transient 503 send status = %d, want 503", resp503.StatusCode)
+	}
+	setNextErr(nil)
+	resp503OK := doPost("gif-idem-503-retry")
+	resp503OK.Body.Close()
+	if resp503OK.StatusCode != http.StatusOK {
+		t.Fatalf("retry status after 503 = %d, want 200", resp503OK.StatusCode)
+	}
+	if getCalls() != 4 {
+		t.Fatalf("SendWhatsAppMedia calls = %d, want 4", getCalls())
 	}
 
 	// 422 ErrMediaUnsupported marks the idempotency key failed so replaying the
 	// same idempotency_key returns 409 Conflict without invoking the sender again.
-	nextErr = fmt.Errorf("%w: invalid gif", whatsapplive.ErrMediaUnsupported)
+	setNextErr(fmt.Errorf("%w: invalid gif", whatsapplive.ErrMediaUnsupported))
 	resp422 := doPost("gif-idem-422-lock")
 	resp422.Body.Close()
 	if resp422.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("422 send status = %d, want 422", resp422.StatusCode)
 	}
-	nextErr = nil
+	setNextErr(nil)
 	resp409 := doPost("gif-idem-422-lock")
 	resp409.Body.Close()
 	if resp409.StatusCode != http.StatusConflict {
 		t.Fatalf("replay status after 422 = %d, want 409 Conflict (failed idempotency key must remain locked)", resp409.StatusCode)
 	}
-	if calls != 3 {
-		t.Fatalf("SendWhatsAppMedia calls after 422 replay = %d, want 3", calls)
+	if getCalls() != 5 {
+		t.Fatalf("SendWhatsAppMedia calls after 422 replay = %d, want 5", getCalls())
 	}
 }
 
@@ -827,5 +866,275 @@ func TestSendGIFToWhatsAppFallsBackToWebPWhenFallbackGIFFails(t *testing.T) {
 	}
 	if gotMIME != "image/webp" || string(gotData) != "RIFF\x00\x00\x00\x00WEBPVP8Xnoext" {
 		t.Fatalf("case B sent (%q, %q), want already-downloaded WebP", gotMIME, gotData)
+	}
+}
+
+func TestKlipyURLValidationRedirectsAndPrivateIPGuard(t *testing.T) {
+	for _, badURL := range []string{
+		"http://media.klipy.com/a.gif",
+		"https://user:pass@media.klipy.com/a.gif",
+		"https://media.klipy.com:8443/a.gif",
+		"https://evil.example/a.gif",
+	} {
+		if _, err := validateKlipyMediaURL(badURL); err == nil {
+			t.Fatalf("validateKlipyMediaURL(%q) succeeded, want rejection", badURL)
+		}
+	}
+
+	client := newDefaultGIFHTTPClient()
+	reqRedirectOffHost, _ := http.NewRequest(http.MethodGet, "https://evil.example/payload.gif", nil)
+	prevReq, _ := http.NewRequest(http.MethodGet, "https://media.klipy.com/start.gif", nil)
+	if err := client.CheckRedirect(reqRedirectOffHost, []*http.Request{prevReq}); err == nil {
+		t.Fatal("CheckRedirect allowed redirect off klipy.com domain")
+	}
+
+	if _, _, _, err := downloadGIFMedia(context.Background(), "https://127.0.0.1.klipy.com/loop.gif", maxGIFSendBytes); err == nil {
+		// Force dial via local loopback address directly through dialGuardedAddress.
+	}
+	if _, err := dialGuardedAddress(context.Background(), "tcp", "127.0.0.1:443", false, errBlockedGIFURL); !errors.Is(err, errBlockedGIFURL) {
+		t.Fatalf("dialGuardedAddress(127.0.0.1) = %v, want errBlockedGIFURL", err)
+	}
+}
+
+func TestDownloadGIFMediaUsesSniffedMIMEAndRejectsSpoofedFallback(t *testing.T) {
+	oldClient := gifHTTPClient
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://media.klipy.com/extless-spoofed":
+			// Server declares image/png even though bytes are RIFF/WEBP!
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/png"}},
+				Body:       io.NopCloser(strings.NewReader("RIFF\x00\x00\x00\x00WEBPVP8 ")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/jpeg-fallback.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/gif"}},
+				Body:       io.NopCloser(strings.NewReader("\xff\xd8\xff\xe0\x00\x10JFIF")),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/real.gif":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/png"}},
+				Body:       io.NopCloser(strings.NewReader("GIF89a-real")),
+				Request:    r,
+			}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("missing")), Request: r}, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	_, filename, mime, err := downloadGIFMedia(context.Background(), "https://media.klipy.com/extless-spoofed", maxGIFSendBytes)
+	if err != nil {
+		t.Fatalf("downloadGIFMedia(extless-spoofed): %v", err)
+	}
+	if mime != "image/webp" || filename != "extless-spoofed.webp" {
+		t.Fatalf("sniffed (%q, %q), want (image/webp, extless-spoofed.webp)", mime, filename)
+	}
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendWhatsAppMedia: func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			t.Fatal("SendWhatsAppMedia must not be called when fallback_gif_url returned JPEG")
+			return nil, nil
+		},
+	})
+
+	resp, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/extless-spoofed",
+		"fallback_gif_url": "https://media.klipy.com/jpeg-fallback.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 when fallback_gif_url returns JPEG", resp.StatusCode)
+	}
+}
+
+func TestSendGIFToWhatsAppTransientFallbackAnimatedWebPAndCapabilities(t *testing.T) {
+	oldClient := gifHTTPClient
+	animWebP := "RIFF\x18\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	var fallbackStatus int
+	gifHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case "https://media.klipy.com/fake/animated.webp":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"image/webp"}},
+				Body:       io.NopCloser(strings.NewReader(animWebP)),
+				Request:    r,
+			}, nil
+		case "https://media.klipy.com/fake/flaky.gif":
+			return &http.Response{
+				StatusCode: fallbackStatus,
+				Body:       io.NopCloser(strings.NewReader("error")),
+				Request:    r,
+			}, nil
+		default:
+			t.Fatalf("unexpected download request: %s", r.URL.String())
+			return nil, nil
+		}
+	})}
+	t.Cleanup(func() {
+		gifHTTPClient = oldClient
+	})
+
+	transcoderReady := true
+	var gotContext context.Context
+	ts := newTestServerWithOptions(t, APIOptions{
+		WhatsAppGIFTranscoderReady: func() bool { return transcoderReady },
+		SendWhatsAppMediaContext: func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+			gotContext = ctx
+			return &db.Message{
+				MessageID:      "whatsapp:ok",
+				ConversationID: conversationID,
+				IsFromMe:       true,
+				TimestampMS:    1,
+				Status:         "sent",
+				MediaID:        "wa:1",
+				MimeType:       "video/mp4; gif=1",
+				SourcePlatform: "whatsapp",
+			}, nil
+		},
+	})
+
+	// 1. Transient 503 from fallback_gif_url returns 503 without falling back to animated WebP.
+	fallbackStatus = http.StatusServiceUnavailable
+	resp503, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/fake/animated.webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/flaky.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp503.Body.Close()
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("503 fallback error status = %d, want 503 (must not fall back to WebP)", resp503.StatusCode)
+	}
+
+	// 2. Permanent 404 from fallback_gif_url + animated WebP primary returns 422 on GIF-only PR.
+	fallbackStatus = http.StatusNotFound
+	resp422, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/fake/animated.webp",
+		"fallback_gif_url": "https://media.klipy.com/fake/flaky.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp422.Body.Close()
+	if resp422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("animated WebP fallback exhaustion status = %d, want 422", resp422.StatusCode)
+	}
+	_ = gotContext
+
+	// 3. Missing ffmpeg exposes send_gif=false on /api/status and returns 501 pre-download.
+	transcoderReady = false
+	statusResp, err := http.Get(ts.server.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statusResp.Body.Close()
+	var statusPayload struct {
+		Capabilities struct {
+			WhatsApp struct {
+				SendGIF      bool `json:"send_gif"`
+				AnimatedWebP bool `json:"animated_webp"`
+			} `json:"whatsapp"`
+		} `json:"capabilities"`
+	}
+	if err := json.NewDecoder(statusResp.Body).Decode(&statusPayload); err != nil {
+		t.Fatal(err)
+	}
+	if statusPayload.Capabilities.WhatsApp.SendGIF || statusPayload.Capabilities.WhatsApp.AnimatedWebP {
+		t.Fatalf("capabilities.whatsapp = %+v, want send_gif=false animated_webp=false", statusPayload.Capabilities.WhatsApp)
+	}
+
+	resp501, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/fake/flaky.gif"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp501.Body.Close()
+	if resp501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("missing transcoder preflight status = %d, want 501", resp501.StatusCode)
+	}
+}
+
+func TestGIFSearchHasMorePreservedWhenProviderPagePartiallyFiltered(t *testing.T) {
+	t.Setenv("OPENMESSAGES_KLIPY_API_KEY", "test-key")
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"results": [
+				{"id": "ok-1", "title": "One", "media_formats": {"gif": {"url": "https://media.klipy.com/1.gif", "size": 1000, "dims": [100, 100]}}},
+				{"id": "bad-empty", "title": "Drop", "media_formats": {}}
+			]
+		}`))
+	}))
+	defer provider.Close()
+
+	oldEndpoint := klipySearchEndpoint
+	oldClient := gifHTTPClient
+	klipySearchEndpoint = provider.URL
+	gifHTTPClient = provider.Client()
+	t.Cleanup(func() {
+		klipySearchEndpoint = oldEndpoint
+		gifHTTPClient = oldClient
+	})
+
+	ts := newTestServer(t)
+	resp, err := http.Get(ts.server.URL + "/api/gifs?q=cat&limit=2&page=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Results []gifSearchResult `json:"results"`
+		HasMore bool              `json:"has_more"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Results) != 1 {
+		t.Fatalf("len(results) = %d, want 1", len(payload.Results))
+	}
+	if !payload.HasMore {
+		t.Fatal("has_more = false, want true because raw provider page had limit items before filtering")
+	}
+}
+
+func TestV1OutboxMediaRejectsWhatsAppGIFWithoutFFmpegBeforeQueueing(t *testing.T) {
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
+	h := newA3Harness(t, true)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	_ = writer.WriteField("conversation_id", "whatsapp:15551234567@s.whatsapp.net")
+	_ = writer.WriteField("idempotency_key", "v2-gif-missing-ffmpeg")
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", `form-data; name="file"; filename="anim.gif"`)
+	partHeader.Set("Content-Type", "image/gif")
+	part, err := writer.CreatePart(partHeader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00;"))
+	_ = writer.Close()
+
+	response := h.request(t, http.MethodPost, "/api/v1/outbox/media", writer.FormDataContentType(), body.Bytes())
+	if response.status != http.StatusNotImplemented {
+		t.Fatalf("POST /api/v1/outbox/media without ffmpeg status = %d, want 501: %s", response.status, string(response.body))
 	}
 }
