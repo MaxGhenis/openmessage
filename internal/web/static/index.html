@@ -9926,11 +9926,15 @@ body::after {
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
     const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && !message.acknowledged_pending && message.IsFromMe);
-    if (!confirmedMessages.length) return;
+    const acknowledgedIDs = new Set((messages || [])
+      .filter(message => message?.acknowledged_pending && message.IsFromMe && String(message.ConversationID) === conversationID)
+      .map(message => String(message.MessageID || '')));
+    if (!confirmedMessages.length && !acknowledgedIDs.size) return;
     const removed = [];
     pendingSendQueue = pendingSendQueue.filter(item => {
       if (!item || item.conversation_id !== conversationID) return true;
-      if (!confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
+      if (!(item.type === 'text' && acknowledgedIDs.has(item.id))
+          && !confirmedMessages.some(message => queuedTextConfirmedByMessage(item, message))) return true;
       removed.push(item.id);
       return false;
     });
@@ -10678,6 +10682,7 @@ body::after {
   let hasOlderMessages = true;
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
+  let latestThreadRefresh = 0;
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
   let pendingBottomScrollFrame = 0;
@@ -11449,6 +11454,9 @@ body::after {
     if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return;
 
     const threadToken = activeThreadToken;
+    const refresh = older ? null : ++latestThreadRefresh;
+    const isCurrent = () => threadToken === activeThreadToken && activeConvoId === convoId
+      && (older || refresh === latestThreadRefresh);
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
@@ -11458,17 +11466,22 @@ body::after {
     if (older) loadingOlderMessages = true;
 
     try {
-      if (reset) {
-        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`);
+      if (!older) {
+        const [msgs, drafts] = await Promise.all([
+          fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`),
+          fetchDrafts(convoId),
+        ]);
+        if (!isCurrent()) return;
         msgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedMessages = mergeQueuedSends(msgs, convoId);
-        const drafts = await fetchDrafts(convoId);
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
+        if (reset || !loadedMessages.some(m => !m.acknowledged_pending && !m._pendingSend)) {
+          loadedMessages = mergeQueuedSends(msgs, convoId);
+          hasOlderMessages = msgs.filter(m => !m.acknowledged_pending).length === MESSAGE_PAGE_SIZE;
+        } else {
+          loadedMessages = mergeQueuedSends(mergeMessages(pruneMissingLatestTempMessages(loadedMessages, msgs), msgs), convoId);
+        }
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
-        hasOlderMessages = msgs.filter(m => !m.acknowledged_pending).length === MESSAGE_PAGE_SIZE;
-      } else if (older) {
+      } else {
         const olderParams = new URLSearchParams({
           before: String(oldestLoadedTS),
           limit: String(MESSAGE_PAGE_SIZE),
@@ -11478,7 +11491,7 @@ body::after {
         }
         const olderMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?${olderParams.toString()}`);
         olderMsgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
+        if (!isCurrent()) return;
         loadedMessages = mergeMessages(olderMsgs, loadedMessages);
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
@@ -11486,15 +11499,6 @@ body::after {
           );
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
-      } else {
-        const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`);
-        latestMsgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedMessages = mergeQueuedSends(mergeMessages(pruneMissingLatestTempMessages(loadedMessages, latestMsgs), latestMsgs), convoId);
-        const drafts = await fetchDrafts(convoId);
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedDrafts = drafts;
-        syncDraftEditCache(drafts);
       }
 
       updateLoadedMessageBounds();
@@ -11512,12 +11516,12 @@ body::after {
       });
     } catch (err) {
       console.error('Failed to load messages:', err);
-      if (reset && threadToken === activeThreadToken && activeConvoId === convoId) {
+      if (reset && isCurrent()) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
     } finally {
-      if (older) loadingOlderMessages = false;
-      if (!older && threadToken === activeThreadToken && activeConvoId === convoId) {
+      if (older && isCurrent()) loadingOlderMessages = false;
+      if (!older && isCurrent()) {
         $messagesArea.removeAttribute('aria-busy');
       }
     }
@@ -15407,6 +15411,9 @@ body::after {
 
   if (navigator.webdriver) {
     window.__openMessageTestHooks = {
+      refreshActiveThread() {
+        return loadMessages(activeConvoId);
+      },
       updateLoadedMessage(messageID, patch = {}) {
         const target = loadedMessages.find((msg) => String(msg.MessageID || '') === String(messageID || ''));
         if (!target) return false;

@@ -19,6 +19,9 @@ const googlePendingSchema = `
 	);
 	CREATE INDEX IF NOT EXISTS google_pending_texts_thread
 		ON google_pending_texts(conversation_id, started_at);
+	CREATE TABLE IF NOT EXISTS google_pending_history_gaps (
+		message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE
+	);
 	CREATE UNIQUE INDEX IF NOT EXISTS google_pending_texts_echo
 		ON google_pending_texts(canonical_id) WHERE canonical_id != '';
 `
@@ -84,43 +87,134 @@ func (s *Store) AcknowledgeGoogleText(tmpID, draftID, key string) error {
 	return tx.Commit()
 }
 
-// StoreGoogleEcho persists canonical Google history and reconciles its
-// separate pending record atomically. An untagged echo must match exactly one
-// recent attempt (thread, body, reply, and sender), otherwise leave it alone.
+// StoreGoogleEcho persists canonical history and settles a separate pending
+// receipt only when its submitted text is actually in the canonical row.
 func (s *Store) StoreGoogleEcho(m *Message, tmpID string) error {
+	_, err := s.storeGoogleEcho(m, tmpID, time.Time{}, false)
+	return err
+}
+
+// StoreLiveGoogleEcho uses local arrival time, not the phone clock, for
+// untagged live frames. Historical frames must use StoreGoogleEcho instead.
+func (s *Store) StoreLiveGoogleEcho(m *Message, tmpID string, arrivedAt time.Time) error {
+	_, err := s.storeGoogleEcho(m, tmpID, arrivedAt, false)
+	return err
+}
+
+// RecoverGoogleEcho can save an exact pending match even when the bounded
+// pull could not reach contiguous history. Do not store unrelated rows.
+func (s *Store) RecoverGoogleEcho(m *Message, tmpID string) (bool, error) {
+	return s.storeGoogleEcho(m, tmpID, time.Time{}, true)
+}
+
+func (s *Store) storeGoogleEcho(m *Message, tmpID string, arrivedAt time.Time, recoveryOnly bool) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return err
+	var storedBody string
+	err = tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, m.MessageID).Scan(&storedBody)
+	exists := err == nil
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
 	}
+	body := m.Body
+	var match string
 	if m.IsFromMe && m.MessageID != "" && m.MessageID != tmpID && !strings.HasPrefix(m.MessageID, "tmp_") {
-		var match string
 		if tmpID != "" {
-			match = tmpID
-		} else if m.Body != "" && m.MediaID == "" && m.MimeType == "" && m.TimestampMS > 0 {
-			err := tx.QueryRow(`SELECT CASE WHEN COUNT(*) = 1 THEN MIN(tmp_id) ELSE '' END
-				FROM google_pending_texts
-				WHERE conversation_id = ? AND body = ? AND reply_to_id = ? AND canonical_id = ''
-				AND started_at BETWEEN ? AND ?`, m.ConversationID, m.Body, m.ReplyToID,
-				m.TimestampMS-30000, m.TimestampMS+2000).Scan(&match)
-			if err != nil {
-				return err
+			if body == "" {
+				body = storedBody
 			}
-		}
-		if match != "" {
-			if _, err := tx.Exec(`UPDATE google_pending_texts
-				SET canonical_id = ?, body = CASE WHEN acknowledged = 1 THEN '' ELSE body END
-				WHERE tmp_id = ? AND conversation_id = ? AND canonical_id = ''
-				AND NOT EXISTS (SELECT 1 FROM google_pending_texts WHERE canonical_id = ?)`,
-				m.MessageID, match, m.ConversationID, m.MessageID); err != nil {
-				return err
+			if body == "" && !exists {
+				var pending bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM google_pending_texts
+					WHERE tmp_id = ? AND conversation_id = ? AND canonical_id = '')`, tmpID, m.ConversationID).Scan(&pending); err != nil {
+					return false, err
+				}
+				if pending {
+					// There is no canonical content yet. Keep the receipt and
+					// do not show a second, empty outgoing bubble.
+					return false, nil
+				}
+			}
+			if m.Body != "" && m.MediaID == "" && m.MimeType == "" {
+				match = tmpID
+			}
+		} else if storedBody == "" && m.Body != "" && m.MediaID == "" && m.MimeType == "" {
+			at := m.TimestampMS
+			if !arrivedAt.IsZero() {
+				at = arrivedAt.UnixMilli()
+			}
+			if at > 0 {
+				// A replay of a content-bearing row is not a new echo. Pair
+				// identical, otherwise indistinguishable sends one-to-one in
+				// submission order, and never match a pre-staging history row.
+				err := tx.QueryRow(`SELECT tmp_id FROM google_pending_texts
+					WHERE conversation_id = ? AND body = ? AND reply_to_id = ? AND canonical_id = ''
+					AND started_at BETWEEN ? AND ?
+					ORDER BY started_at, rowid LIMIT 1`, m.ConversationID, m.Body, m.ReplyToID,
+					at-30000, at).Scan(&match)
+				if err != nil && err != sql.ErrNoRows {
+					return false, err
+				}
 			}
 		}
 	}
-	return tx.Commit()
+	matched := false
+	if match != "" {
+		result, err := tx.Exec(`UPDATE google_pending_texts
+			SET canonical_id = ?, body = CASE WHEN acknowledged = 1 THEN '' ELSE body END
+			WHERE tmp_id = ? AND conversation_id = ? AND body = ? AND canonical_id = ''
+			AND NOT EXISTS (SELECT 1 FROM google_pending_texts WHERE canonical_id = ?)`,
+			m.MessageID, match, m.ConversationID, body, m.MessageID)
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		matched = n != 0
+	}
+	if recoveryOnly && !matched {
+		return false, nil
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return false, err
+	}
+	if recoveryOnly && !exists {
+		if _, err := tx.Exec(`INSERT INTO google_pending_history_gaps (message_id) VALUES (?)`, m.MessageID); err != nil {
+			return false, err
+		}
+	}
+	if recoveryOnly && m.TimestampMS > 0 {
+		if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?)
+			WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+			return false, err
+		}
+	}
+	return matched, tx.Commit()
+}
+
+// GoogleHistoryBoundary excludes echoes stored ahead of a gap so a later
+// ordinary history pull can still discover the intervening messages.
+func (s *Store) GoogleHistoryBoundary(thread string) ([]*Message, error) {
+	rows, err := s.db.Query(`SELECT `+messageColumns+` FROM messages
+		WHERE conversation_id = ? AND message_id NOT IN (SELECT message_id FROM google_pending_history_gaps)
+		ORDER BY timestamp_ms DESC, message_id DESC LIMIT 1`, thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// ClearGoogleHistoryGap is called once an ordinary pull has reached the
+// earlier history boundary and therefore filled the gap around this row.
+func (s *Store) ClearGoogleHistoryGap(messageID string) error {
+	_, err := s.db.Exec(`DELETE FROM google_pending_history_gaps WHERE message_id = ?`, messageID)
+	return err
 }
 
 const googleAckPendingStatus = "GOOGLE_ACK_PENDING"

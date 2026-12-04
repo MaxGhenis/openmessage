@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -64,5 +65,87 @@ func TestRecoverGooglePendingTextAcrossDisconnectAndReopen(t *testing.T) {
 	}
 	if row, err := store.GetMessageByID("123"); err != nil || row == nil || row.Body != "queued" {
 		t.Fatalf("canonical echo missing: %v, %v", row, err)
+	}
+}
+
+func TestRecoverGooglePendingTextRetainsMatchWhenHistoryExceedsBudget(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	if err := s.UpsertConversation(&db.Conversation{ConversationID: "thread", LastMessageTS: now - 10000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: "thread", Body: "old boundary", TimestampMS: now - 10000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, "thread")
+	echo := makeMsg("103", "thread", "queued", now+1)
+	echo.TmpID = "tmp_thread"
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	mock := &mockGMClient{messages: map[string][][]*gmproto.Message{
+		"thread": {{echo}, {makeMsg("102", "thread", "outside gap", now)}, {makeMsg("100", "thread", "old boundary", now-10000)}},
+	}, fetchCalls: make(map[string]int)}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: mock}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if mock.fetchCalls["thread"] != googlePendingPageLimit {
+		t.Fatalf("unexpected fetch count: %v", mock.fetchCalls)
+	}
+	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 0 {
+		t.Fatalf("could not settle proven match: %v %v", rows, err)
+	}
+	if rows, err := s.GoogleHistoryBoundary("thread"); err != nil || len(rows) != 1 || rows[0].MessageID != "100" {
+		t.Fatalf("skipped history gap: %v %v", rows, err)
+	}
+	if row, err := s.GetConversation("thread"); err != nil || row == nil || row.LastMessageTS != now+1 {
+		t.Fatalf("recency not advanced: %v %v", row, err)
+	}
+	if row, err := s.GetMessageByID("102"); err != nil || row != nil {
+		t.Fatalf("stored unrelated row despite gap: %v %v", row, err)
+	}
+}
+
+func TestGooglePendingPullBacksOffFailedThreadBeforeTryingAnother(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	stageDueGoogleText(t, s, "a")
+	stageDueGoogleText(t, s, "b")
+	msg := makeMsg("123", "b", "queued", time.Now().UnixMilli())
+	msg.TmpID = "tmp_b"
+	msg.SenderParticipant = &gmproto.Participant{IsMe: true}
+	mock := &mockGMClient{messages: map[string][][]*gmproto.Message{"b": {{msg}}},
+		fetchMsgErrors: map[string]error{"a": errors.New("fixture fetch failure")}, fetchCalls: make(map[string]int)}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: mock}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if mock.fetchCalls["b"] != 0 {
+		t.Fatal("issued another query on a failed client")
+	}
+	due, err := s.DueGooglePendingThreads(time.Now(), 10)
+	if err != nil || len(due) != 1 || due[0] != "b" {
+		t.Fatalf("failed thread was not backed off: %v %v", due, err)
+	}
+	a.RecoverGooglePendingTexts()
+	if mock.fetchCalls["b"] != 1 {
+		t.Fatalf("later thread starved: %v", mock.fetchCalls)
+	}
+}
+func stageDueGoogleText(t *testing.T, s *db.Store, thread string) {
+	t.Helper()
+	tmp := "tmp_" + thread
+	if err := s.StageGoogleText(tmp, thread, "queued", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText(tmp, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeferGooglePendingPull(thread, time.Now().Add(time.Minute), time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
 	}
 }

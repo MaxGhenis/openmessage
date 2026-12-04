@@ -37,21 +37,23 @@ func (a *App) RecoverGooglePendingTexts() {
 		if !a.Connected.Load() || !pull.stillCurrent() {
 			return
 		}
-		local, err := a.Store.GetMessagesByConversation(thread, 1)
+		local, err := a.Store.GoogleHistoryBoundary(thread)
 		if err != nil {
 			a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not read pending text pull boundary")
+			a.deferPendingGoogleThread(thread, now, time.Minute)
 			continue
 		}
 		var cursor *gmproto.Cursor
 		var messages []*gmproto.Message
 		didFetch := true
-		coveredLocalBoundary := len(local) == 0
+		coveredLocalBoundary := false
 		for page := 0; page < googlePendingPageLimit; page++ {
 			if !a.Connected.Load() || !pull.stillCurrent() {
 				return
 			}
 			result, err := pull.gm.FetchMessages(thread, googlePendingPageSize, cursor)
 			if err != nil {
+				a.deferPendingGoogleThread(thread, now, time.Minute)
 				a.HandleGoogleAuthExpiredError(err)
 				a.Logger.Debug().Err(err).Str("conv_id", thread).Msg("Pending Google text pull failed")
 				didFetch = false
@@ -74,23 +76,48 @@ func (a *App) RecoverGooglePendingTexts() {
 		if !a.Connected.Load() || !pull.stillCurrent() {
 			return
 		}
-		// Don't advance the local history boundary if a busy thread exceeds
-		// the page budget before we reach already-stored history.
-		if coveredLocalBoundary {
-			for _, msg := range oldestFirst(messages) {
-				pull.storeMessage(thread, nil, msg)
+		changed := false
+		for _, msg := range oldestFirst(messages) {
+			if !pull.stillCurrent() {
+				return
 			}
-			if len(messages) != 0 {
-				a.emitMessagesChange(thread)
+			dbMsg := legacyGoogleMessage(msg)
+			if coveredLocalBoundary {
+				pull.storeMessage(thread, nil, msg)
+				if !pull.stillCurrent() {
+					return
+				}
+				if err := a.Store.AdvanceConversationRecency(dbMsg); err != nil {
+					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not advance recovered Google conversation")
+				}
+				if err := a.Store.ClearGoogleHistoryGap(dbMsg.MessageID); err != nil {
+					a.Logger.Warn().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Could not clear recovered Google history gap")
+				}
+				changed = true
+			} else {
+				matched, err := a.Store.RecoverGoogleEcho(dbMsg, msg.GetTmpID())
+				if err != nil {
+					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not reconcile pending Google text")
+				}
+				changed = changed || matched
 			}
 		}
-		// If a request was unanswered, the fail-fast client must not pull more
-		// threads. Leave this thread due for the next ready polling interval.
+		if changed {
+			a.emitConversationsChange()
+			a.emitMessagesChange(thread)
+		}
+		// Send no more queries on a failed connection. Backoff lets other
+		// due threads go first on the next ready generation or tick.
 		if !didFetch {
 			return
 		}
-		if err := a.Store.DeferGooglePendingPull(thread, now, now.Add(5*time.Minute)); err != nil {
-			a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not defer pending Google text pull")
-		}
+		a.deferPendingGoogleThread(thread, now, 5*time.Minute)
+	}
+}
+
+func (a *App) deferPendingGoogleThread(thread string, now time.Time, delay time.Duration) {
+	next := time.Now().Add(delay)
+	if err := a.Store.DeferGooglePendingPull(thread, now, next); err != nil {
+		a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not defer pending Google text pull")
 	}
 }

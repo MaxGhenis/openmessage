@@ -29,14 +29,14 @@ func (send fixtureGoogleTextClient) SendMessage(req *gmproto.SendMessageRequest)
 
 func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 	for _, tc := range []struct {
-		name, route, body string
-		before, untagged  bool
+		name, route, body            string
+		before, untagged, emptyFirst bool
 	}{
-		{"early tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","reply_to_id":"quoted","idempotency_key":"fixture-key"}`, true, false},
-		{"early untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, true, true},
-		{"delayed tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, false},
-		{"delayed untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, true},
-		{"edited draft has no echo at ACK", "/api/drafts/send", `{"draft_id":"draft","body":"fixture"}`, false, true},
+		{"early tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","reply_to_id":"quoted","idempotency_key":"fixture-key"}`, true, false, true},
+		{"early untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, true, true, false},
+		{"delayed tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, false, true},
+		{"delayed untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, true, false},
+		{"edited draft receives an empty status after ACK", "/api/drafts/send", `{"draft_id":"draft","body":"fixture"}`, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const thread = "thread"
@@ -46,19 +46,24 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 			if strings.Contains(tc.body, "quoted") {
 				wantReply = "quoted"
 			}
-			echo := func() {
+			echo := func(empty bool) {
 				tag := tmpID
 				if tc.untagged {
 					tag = ""
 				}
-				handler.Handle(&libgm.WrappedMessage{Message: &gmproto.Message{
+				m := &gmproto.Message{
 					MessageID: "123", ConversationID: thread, TmpID: tag,
 					Timestamp:         time.Now().UnixMicro(),
 					SenderParticipant: &gmproto.Participant{IsMe: true},
 					MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{
 						MessageContent: &gmproto.MessageContent{Content: "fixture"},
 					}}},
-				}})
+				}
+				if empty {
+					m.MessageInfo = nil
+					m.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_SENDING}
+				}
+				handler.Handle(&libgm.WrappedMessage{Message: m})
 			}
 			calls := 0
 			ts := newTestServerWithOptions(t, APIOptions{googleText: fixtureGoogleTextClient(func(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
@@ -74,7 +79,7 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 					t.Errorf("unexpected outbound request: %v", req)
 				}
 				if tc.before {
-					echo()
+					echo(tc.emptyFirst)
 				}
 				return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
 			})})
@@ -131,14 +136,17 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 			} else if draft, err := store.GetDraft("draft"); err != nil || draft != nil {
 				t.Fatalf("draft not retired at acknowledgment: %v, %v", draft, err)
 			}
-			if !tc.before {
+			if !tc.before || tc.emptyFirst {
+				if !tc.before && tc.emptyFirst {
+					echo(true)
+				}
 				if canonical := list(false); len(canonical) != 0 {
 					t.Fatalf("pending text leaked into canonical list: %+v", canonical)
 				}
 				if visible := list(true); len(visible) != 1 || !visible[0].AcknowledgedPending || visible[0].Body != "fixture" || visible[0].MessageID != tmpID {
 					t.Fatalf("submitted text not visible while echo is missing: %v", visible)
 				}
-				echo()
+				echo(false)
 			}
 			if tc.route == "/api/send" {
 				post(true)

@@ -3212,3 +3212,87 @@ test('shows an acknowledged legacy text without retry until its canonical echo a
   await expect(bubble.getByTitle('Delivered')).toBeVisible({ timeout: 15000 });
   await expect(bubble).toHaveCount(1);
 });
+
+test('removes a failed local retry when the server acknowledges the same send ID', async ({ page }) => {
+  const body = 'Lost response fixture';
+  const sentAt = Date.now();
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  const id = 'queued-lost-response';
+  const storageKey = 'openmessage.pendingSends.v1';
+  let acknowledged = false;
+  // Persist the exact queue state left when the POST response was truncated.
+  await page.evaluate(({ storageKey, id, body, sentAt, thread }) => {
+    localStorage.setItem(storageKey, JSON.stringify([{
+      id, body, type: 'text', platform: 'sms', conversation_id: thread,
+      status: 'failed', timestamp_ms: sentAt, last_error: 'Unexpected end of JSON input',
+    }]));
+  }, { storageKey, id, body, sentAt, thread });
+  await page.reload();
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (acknowledged) rows.unshift({
+      MessageID: id, ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+      Status: 'GOOGLE_ACK_PENDING', acknowledged_pending: true,
+    });
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+  await expect(bubble.locator('.msg-retry-send')).toBeVisible();
+  acknowledged = true;
+  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble).toHaveCount(1);
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey)).toEqual([]);
+  await page.reload();
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+test('ignores a delayed pending refresh after displaying the canonical echo', async ({ page }) => {
+  const body = 'Out-of-order refresh fixture';
+  const sentAt = Date.now();
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  let mode = 'baseline';
+  let releaseOld;
+  let oldStarted;
+  const waitForOld = new Promise(resolve => { oldStarted = resolve; });
+  const oldResponse = new Promise(resolve => { releaseOld = resolve; });
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    const captured = mode;
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (captured !== 'baseline') {
+      const pending = captured === 'hold';
+      rows.unshift({
+        MessageID: pending ? 'tmp_late_fixture' : 'canonical_late_fixture',
+        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED', acknowledged_pending: pending,
+      });
+      if (pending) {
+        oldStarted();
+        await oldResponse;
+      }
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg').first().waitFor();
+  mode = 'hold';
+  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  await waitForOld;
+  try {
+    mode = 'canonical';
+    await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+    await expect(bubble.getByTitle('Delivered')).toBeVisible();
+    releaseOld();
+    await first;
+    await expect(bubble).toHaveCount(1);
+    await expect(bubble.getByTitle('Delivered')).toBeVisible();
+  } finally {
+    releaseOld();
+  }
+});
