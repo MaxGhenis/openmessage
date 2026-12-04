@@ -1890,6 +1890,20 @@ async function lateVideoThread(page, state) {
       return;
     }
     const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    const fillerCount = Number(state.offscreenFillerCount || 0);
+    for (let i = fillerCount; i >= 1; i--) {
+      messages.unshift({
+        MessageID: `e2e-late-video-filler-${i}`,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
+        TimestampMS: timestampMS + 1 + i,
+        Status: '',
+        IsFromMe: false,
+        source_platform: 'sms',
+      });
+    }
     messages.unshift({
       MessageID: 'e2e-late-video',
       ConversationID: conversationID,
@@ -1969,12 +1983,26 @@ async function lateVideoThread(page, state) {
   });
   await openConversation(page, 'Sarah Chen');
   return {
-    message: page.locator('#messages-area .msg').filter({ has: page.locator('video[src*="/api/media/e2e-late-video"]') }),
+    message: page.locator('#messages-area .msg').filter({ has: page.locator('video[data-media-src*="/api/media/e2e-late-video"]') }),
     requests,
   };
 }
 
 test('sends a Signal video attachment and serves Range 206 Partial Content', async ({ page }) => {
+  const nativeMediaResponses = [];
+  page.on('response', response => {
+    if (response.url().includes('/api/media/') && response.request().method() === 'GET') {
+      nativeMediaResponses.push({
+        url: response.url(),
+        status: response.status(),
+        range: response.request().headers()['range'] || null,
+        acceptRanges: response.headers()['accept-ranges'] || null,
+        contentRange: response.headers()['content-range'] || null,
+        contentType: response.headers()['content-type'] || null,
+      });
+    }
+  });
+
   await openConversation(page, 'Taylor Price');
   await expect(page.locator('#chat-header-source')).toContainText('Signal');
   await page.locator('#file-input').setInputFiles({
@@ -1998,6 +2026,14 @@ test('sends a Signal video attachment and serves Range 206 Partial Content', asy
   const readyState = await video.evaluate(el => el.readyState);
   expect(readyState).toBeGreaterThanOrEqual(1);
 
+  await video.evaluate(async el => {
+    el.muted = true;
+    await el.play();
+  });
+  await expect
+    .poll(() => nativeMediaResponses.some(res => res.status === 206 && /^bytes 0-\d+\//.test(res.contentRange || '') && res.acceptRanges === 'bytes'))
+    .toBe(true);
+
   const videoSrc = await video.getAttribute('src');
   const rangeResponse = await page.request.get(videoSrc, {
     headers: { Range: 'bytes=0-15' },
@@ -2010,12 +2046,11 @@ test('sends a Signal video attachment and serves Range 206 Partial Content', asy
 });
 
 test('retries a video whose first loads answer 503 until it loads', async ({ page }) => {
-  let gets = 0;
   const thread = await lateVideoThread(page, {
     version: '0123456789ab',
     answer: request => {
-      if (request.method() === 'GET') gets++;
-      return gets < 2
+      const url = new URL(request.url());
+      return !url.searchParams.has('retry')
         ? { status: 503, retryAfter: '1', error: 'media: attachment is not available from its transport yet' }
         : { status: 200 };
     },
@@ -2025,7 +2060,10 @@ test('retries a video whose first loads answer 503 until it loads', async ({ pag
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
   await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
-  expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET']);
+  const headRequests = thread.requests.filter(request => request.method === 'HEAD');
+  expect(headRequests).toHaveLength(1);
+  expect(new URL(headRequests[0].url).searchParams.has('retry')).toBe(false);
+  expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
 });
 
 test('shows a video that answers 404 as unavailable without retrying', async ({ page }) => {
@@ -2037,10 +2075,13 @@ test('shows a video that answers 404 as unavailable without retrying', async ({ 
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
   await expect(thread.message.locator('video')).toBeHidden();
+  const requestsAfterFailure = thread.requests.length;
   state.neighbourBody = 'Did the clip come through?';
   await expect(page.locator('#messages-area')).toContainText('Did the clip come through?', { timeout: 20_000 });
   await page.waitForTimeout(3_000);
-  expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD']);
+  expect(thread.requests).toHaveLength(requestsAfterFailure);
+  expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(1);
+  expect(thread.requests.every(request => !new URL(request.url).searchParams.has('retry'))).toBe(true);
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
 });
 
@@ -2057,6 +2098,35 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+});
+
+test('defers offscreen video loading until triggered via keyboard Load video control', async ({ page }) => {
+  const thread = await lateVideoThread(page, {
+    version: '0123456789ab',
+    offscreenFillerCount: 30,
+    answer: () => ({ status: 200 }),
+  });
+
+  await expect(page.locator('#messages-area')).toContainText('Later filler message 30');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForTimeout(400);
+
+  const video = thread.message.locator('video[data-media-src*="/api/media/e2e-late-video"]');
+  const loadBtn = thread.message.locator('.msg-media-load-btn');
+  await expect(thread.message.locator('.msg-media-loading.is-deferred')).toBeVisible();
+  await expect(loadBtn).toHaveText('Load video');
+  await expect(video).not.toHaveAttribute('src', /.+/);
+  expect(thread.requests).toHaveLength(0);
+
+  await loadBtn.press('Enter');
+
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await expect(video).toHaveAttribute('src', /\/api\/media\/e2e-late-video/);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => el.readyState))
+    .toBeGreaterThanOrEqual(1);
+  expect(thread.requests.some(request => request.method === 'GET')).toBe(true);
 });
 
 test('shows Video unavailable and stays hidden if a video errors after loadedmetadata', async ({ page }) => {
@@ -2119,8 +2189,12 @@ test('stops retrying and shows Video unavailable on post-metadata decode error w
 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable', { timeout: 10_000 });
   await expect(video).toBeHidden();
+  const requestsAfterFailure = thread.requests.length;
   await page.waitForTimeout(3_000);
-  expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD']);
+  expect(thread.requests).toHaveLength(requestsAfterFailure);
+  expect(thread.requests.filter(request => request.method === 'HEAD')).toHaveLength(2);
+  expect(thread.requests.some(request => request.method === 'GET' && new URL(request.url).searchParams.get('retry') === '1')).toBe(true);
+  expect(thread.requests.some(request => new URL(request.url).searchParams.get('retry') === '2')).toBe(false);
 });
 
 test('hydrates a queued pending video preview after page reload', async ({ page }) => {

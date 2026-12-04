@@ -3603,41 +3603,6 @@ func httpError(w http.ResponseWriter, msg string, code int) {
 	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func normalizeMIME(mimeType string) string {
-	m := strings.ToLower(strings.TrimSpace(mimeType))
-	if i := strings.IndexByte(m, ';'); i >= 0 {
-		m = strings.TrimSpace(m[:i])
-	}
-	return m
-}
-
-// sanitizeMediaFilename strips path components, control characters, and
-// header-breaking characters so a filename can be placed in a quoted
-// Content-Disposition value. Non-ASCII bytes are replaced to keep the header
-// well-formed; the result is never empty.
-func sanitizeMediaFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
-		name = name[i+1:]
-	}
-	var b strings.Builder
-	for _, r := range name {
-		switch {
-		case r < 0x20 || r == 0x7f, r == '"' || r == '\\':
-			// drop
-		case r > 0x7f:
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
-		}
-	}
-	out := strings.TrimSpace(b.String())
-	if out == "" {
-		return "attachment"
-	}
-	return out
-}
-
 func setMediaSecurityHeaders(
 	w http.ResponseWriter,
 	cacheControl string,
@@ -3645,39 +3610,94 @@ func setMediaSecurityHeaders(
 	disposition media.Disposition,
 	filename string,
 ) {
+	safeType := media.NormalizeMIME(contentType)
+	if safeType == "" || !media.IsPassiveInlineMIME(safeType) {
+		safeType = "application/octet-stream"
+		disposition = media.DispositionForcedDownload
+	} else if disposition != media.DispositionInline {
+		disposition = media.DispositionForcedDownload
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", safeType)
 	w.Header().Set(
 		"Content-Disposition",
-		string(disposition)+`; filename="`+sanitizeMediaFilename(filename)+`"`,
+		string(disposition)+`; filename="`+media.SanitizeFilename(filename)+`"`,
 	)
 }
 
 func serveMediaReadSeeker(w http.ResponseWriter, r *http.Request, rs io.ReadSeeker, size int64) {
-	if r != nil {
-		http.ServeContent(w, r, "", time.Time{}, rs)
+	if r == nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		_, _ = io.Copy(w, rs)
 		return
 	}
-	w.Header().Set("Accept-Ranges", "bytes")
-	if size >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	}
-	_, _ = io.Copy(w, rs)
+	req := prepareMediaRangeRequest(r, rs, size)
+	http.ServeContent(w, req, "", time.Time{}, rs)
 }
 
-func resolveMediaServing(declaredMIME string, sniff []byte) (string, media.Disposition) {
-	resolved := normalizeMIME(declaredMIME)
-	if resolved == "" {
-		resolved = "application/octet-stream"
+func prepareMediaRangeRequest(r *http.Request, rs io.ReadSeeker, size int64) *http.Request {
+	if r.Method == http.MethodHead {
+		if r.Header.Get("Range") == "" && len(r.Header.Values("Range")) == 0 {
+			return r
+		}
+		req := *r
+		req.Header = r.Header.Clone()
+		req.Header.Del("Range")
+		return &req
 	}
-	disposition := media.ServingDisposition(resolved, sniff)
-	if disposition != media.DispositionInline {
-		return "application/octet-stream", disposition
+	rangeHeader := r.Header.Get("Range")
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return r
 	}
-	return resolved, disposition
+	parts := strings.Split(rangeHeader[len("bytes="):], ",")
+	hasZeroSuffix := false
+	for _, part := range parts {
+		if isZeroSuffixRange(part) {
+			hasZeroSuffix = true
+			break
+		}
+	}
+	if !hasZeroSuffix {
+		return r
+	}
+	if size < 0 {
+		if end, err := rs.Seek(0, io.SeekEnd); err == nil {
+			size = end
+			_, _ = rs.Seek(0, io.SeekStart)
+		}
+	}
+	if size < 0 {
+		return r
+	}
+	unsatisfiable := strconv.FormatInt(size, 10) + "-"
+	for i, part := range parts {
+		if isZeroSuffixRange(part) {
+			parts[i] = unsatisfiable
+		}
+	}
+	req := *r
+	req.Header = r.Header.Clone()
+	req.Header.Set("Range", "bytes="+strings.Join(parts, ","))
+	return &req
+}
+
+func isZeroSuffixRange(part string) bool {
+	trimmed := strings.Trim(part, " \t")
+	if len(trimmed) < 2 || trimmed[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // writeMediaResponse serves attachment bytes so a sender-controlled file cannot
@@ -3687,7 +3707,7 @@ func resolveMediaServing(declaredMIME string, sniff []byte) (string, media.Dispo
 // nosniff, a sandbox CSP, and same-origin CORP apply to every media response as
 // defense in depth. This is the single choke point for /api/media/ serving.
 func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
-	contentType, disposition := resolveMediaServing(declaredMIME, data)
+	contentType, disposition := media.ResolveServing(declaredMIME, data)
 	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }

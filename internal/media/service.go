@@ -170,15 +170,25 @@ func (s *Service) Resolve(ctx context.Context, command DownloadCommand) (Descrip
 	}
 
 	key := row.MessageID + "\x00" + strconv.FormatInt(row.Ordinal, 10)
+	if err := ctx.Err(); err != nil {
+		return Descriptor{}, err
+	}
 	// Detach the shared download from any single HTTP caller's cancelable
 	// context so an aborted Range/HEAD probe does not cancel a peer request
-	// coalesced onto the same singleflight download.
+	// coalesced onto the same singleflight download, while still returning
+	// immediately when the caller itself cancels.
 	downloadBase := context.WithoutCancel(ctx)
-	_, err, _ = s.group.Do(key, func() (any, error) {
+	ch := s.group.DoChan(key, func() (any, error) {
 		downloadCtx, cancel := context.WithTimeout(downloadBase, mediaDownloadTimeout)
 		defer cancel()
 		return s.download(downloadCtx, row)
 	})
+	select {
+	case <-ctx.Done():
+		return Descriptor{}, ctx.Err()
+	case res := <-ch:
+		err = res.Err
+	}
 	if err != nil {
 		return Descriptor{}, err
 	}
@@ -331,18 +341,11 @@ func (s *Service) descriptorForRow(row sqlite.MessageAttachment) (Descriptor, er
 		return Descriptor{}, fmt.Errorf("describe media: close blob: %w", closeErr)
 	}
 
-	resolvedMIME := normalizeMIME(firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream"))
-	if resolvedMIME == "" {
-		resolvedMIME = "application/octet-stream"
-	}
-	disposition := ServingDisposition(resolvedMIME, sniff)
-	if disposition == DispositionForcedDownload {
-		resolvedMIME = "application/octet-stream"
-	}
+	resolvedMIME, disposition := ResolveServing(firstNonEmpty(row.MIME, ref.MIME, "application/octet-stream"), sniff)
 	return Descriptor{
 		Ref:         ref,
 		MIME:        resolvedMIME,
-		Filename:    sanitizeMediaFilename(row.Filename),
+		Filename:    SanitizeFilename(row.Filename),
 		Size:        ref.Size,
 		Disposition: disposition,
 	}, nil

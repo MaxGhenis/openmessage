@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -191,6 +194,96 @@ func TestSpoofedMediaRangeStaysInert(t *testing.T) {
 		t.Fatalf("body = %q, want %q", rec.Body.Bytes(), html[6:26])
 	}
 	assertMediaSecurityHeaders(t, rec.Header(), "private, max-age=86400", "application/octet-stream", "attachment;")
+
+	// Verify CRLF / malformed sender MIME is sanitized before reaching single
+	// or multipart/byteranges sub-headers.
+	mp4 := []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom-video-payload-bytes")
+	tsInject := newTestServerWithOptions(t, APIOptions{
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			return mp4, "video/mp4\r\nX-Evil: injected", nil
+		},
+	})
+	if err := tsInject.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "A", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tsInject.store.UpsertMessage(&db.Message{
+		MessageID: "m-crlf", ConversationID: "c1", MediaID: "wa:crlf",
+		SourcePlatform: "whatsapp", MimeType: "video/mp4\r\nX-Evil: injected", TimestampMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	multi := serveMediaRequest(tsInject.server.Config.Handler, http.MethodGet, "/api/media/m-crlf", nil, http.Header{"Range": {"bytes=0-3, 8-11"}})
+	if multi.Code != http.StatusPartialContent {
+		t.Fatalf("CRLF multi-range status = %d body=%s, want 206", multi.Code, multi.Body.String())
+	}
+	if got := multi.Header().Get("X-Evil"); got != "" {
+		t.Fatalf("injected outer header X-Evil = %q, want empty", got)
+	}
+	mediaType, params, err := mime.ParseMediaType(multi.Header().Get("Content-Type"))
+	if err != nil || mediaType != "multipart/byteranges" || params["boundary"] == "" {
+		t.Fatalf("Content-Type = %q (err=%v), want multipart/byteranges with boundary", multi.Header().Get("Content-Type"), err)
+	}
+	mr := multipart.NewReader(bytes.NewReader(multi.Body.Bytes()), params["boundary"])
+	var gotSlices [][]byte
+	for {
+		part, partErr := mr.NextPart()
+		if partErr == io.EOF {
+			break
+		}
+		if partErr != nil {
+			t.Fatalf("NextPart error: %v", partErr)
+		}
+		if got := part.Header.Get("X-Evil"); got != "" {
+			t.Fatalf("injected multipart part header X-Evil = %q, want empty", got)
+		}
+		if got := part.Header.Get("Content-Type"); got != "application/octet-stream" {
+			t.Fatalf("multipart part Content-Type = %q, want application/octet-stream", got)
+		}
+		partBody, readErr := io.ReadAll(part)
+		_ = part.Close()
+		if readErr != nil {
+			t.Fatalf("read multipart part: %v", readErr)
+		}
+		gotSlices = append(gotSlices, partBody)
+	}
+	if len(gotSlices) != 2 || !bytes.Equal(gotSlices[0], mp4[0:4]) || !bytes.Equal(gotSlices[1], mp4[8:12]) {
+		t.Fatalf("multipart parts = %q, want [%q, %q]", gotSlices, mp4[0:4], mp4[8:12])
+	}
+
+	// Verify shared setMediaSecurityHeaders boundary sanitizes even an unvalidated Descriptor.MIME.
+	descRec := httptest.NewRecorder()
+	descReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/media/crafted", nil)
+	descReq.Header.Set("Range", "bytes=0-3, 8-11")
+	writeDescriptorMediaResponse(descRec, descReq, bytes.NewReader(mp4), media.Descriptor{
+		MIME:        "video/mp4\r\nEvil: 1",
+		Filename:    "clip.mp4",
+		Disposition: media.DispositionInline,
+		Size:        int64(len(mp4)),
+	})
+	if descRec.Code != http.StatusPartialContent {
+		t.Fatalf("crafted descriptor multi-range status = %d, want 206", descRec.Code)
+	}
+	_, descParams, err := mime.ParseMediaType(descRec.Header().Get("Content-Type"))
+	if err != nil || descParams["boundary"] == "" {
+		t.Fatalf("crafted descriptor Content-Type = %q, err=%v", descRec.Header().Get("Content-Type"), err)
+	}
+	descReader := multipart.NewReader(bytes.NewReader(descRec.Body.Bytes()), descParams["boundary"])
+	for {
+		part, partErr := descReader.NextPart()
+		if partErr == io.EOF {
+			break
+		}
+		if partErr != nil {
+			t.Fatalf("crafted descriptor NextPart: %v", partErr)
+		}
+		if got := part.Header.Get("Evil"); got != "" {
+			t.Fatalf("crafted descriptor injected header Evil = %q", got)
+		}
+		if got := part.Header.Get("Content-Type"); got != "application/octet-stream" {
+			t.Fatalf("crafted descriptor part Content-Type = %q, want application/octet-stream", got)
+		}
+		_ = part.Close()
+	}
 }
 
 func TestV2MediaRangeAndConditionalRequests(t *testing.T) {
@@ -367,6 +460,31 @@ func TestV2MediaRangeAndConditionalRequests(t *testing.T) {
 		t.Fatalf("v2blob Range GET = %d len=%d, want 206 matching slice", blobRange.Code, blobRange.Body.Len())
 	}
 	assertMediaSecurityHeaders(t, blobRange.Header(), "private, max-age=86400", "video/mp4", "inline;")
+	wantBlobETag := `"` + ref.Hash + `"`
+	if got := blobRange.Header().Get("ETag"); got != wantBlobETag {
+		t.Fatalf("v2blob ETag = %q, want %q", got, wantBlobETag)
+	}
+	if got := blobRange.Header().Get(importSHA256Header); got != ref.Hash {
+		t.Fatalf("v2blob %s = %q, want %q", importSHA256Header, got, ref.Hash)
+	}
+	blob304 := serveMediaRequest(legacyHandler, http.MethodGet, "/api/media/m-v2blob", nil, http.Header{"If-None-Match": {wantBlobETag}})
+	if blob304.Code != http.StatusNotModified {
+		t.Fatalf("v2blob If-None-Match = %d, want 304", blob304.Code)
+	}
+	blobIfRangeHit := serveMediaRequest(legacyHandler, http.MethodGet, "/api/media/m-v2blob", nil, http.Header{
+		"Range":    {"bytes=4-15"},
+		"If-Range": {wantBlobETag},
+	})
+	if blobIfRangeHit.Code != http.StatusPartialContent || !bytes.Equal(blobIfRangeHit.Body.Bytes(), payload[4:16]) {
+		t.Fatalf("v2blob matching If-Range = %d len=%d, want 206", blobIfRangeHit.Code, blobIfRangeHit.Body.Len())
+	}
+	blobIfRangeMiss := serveMediaRequest(legacyHandler, http.MethodGet, "/api/media/m-v2blob", nil, http.Header{
+		"Range":    {"bytes=4-15"},
+		"If-Range": {`"stale"`},
+	})
+	if blobIfRangeMiss.Code != http.StatusOK || !bytes.Equal(blobIfRangeMiss.Body.Bytes(), payload) {
+		t.Fatalf("v2blob stale If-Range = %d len=%d, want 200 full body", blobIfRangeMiss.Code, blobIfRangeMiss.Body.Len())
+	}
 
 	// Verify non-seekable reader fallback in writeDescriptorMediaResponse still serves bytes cleanly.
 	rec := httptest.NewRecorder()
@@ -497,25 +615,38 @@ func TestV2MediaSingleflightCallerCancelDoesNotFailPeer(t *testing.T) {
 		res2Ch <- rec
 	}()
 
-	// Deterministically wait until req2 has coalesced onto singleflight.Group.Do
-	// before canceling req1 and releasing the download.
+	// Deterministically wait until both callers have entered DoChan's select
+	// inside Service.Resolve before canceling req1 while the download is still blocked.
 	deadline := time.Now().Add(5 * time.Second)
 	stackBuf := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(stackBuf, true)
-		if strings.Count(string(stackBuf[:n]), "singleflight.(*Group).Do") >= 2 {
+		waiting := 0
+		for _, block := range strings.Split(string(stackBuf[:n]), "\n\n") {
+			lines := strings.SplitN(block, "\n", 3)
+			if len(lines) >= 2 && strings.Contains(lines[0], "[select]") && strings.Contains(lines[1], "(*Service).Resolve(") {
+				waiting++
+			}
+		}
+		if waiting >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
 			close(release)
-			t.Fatal("timed out waiting for peer request 2 to join singleflight.Group.Do")
+			t.Fatalf("timed out waiting for callers in Service.Resolve select; stacks:\n%s", string(stackBuf[:n]))
 		}
 		runtime.Gosched()
 	}
 	cancel1()
+	var res1 *httptest.ResponseRecorder
+	select {
+	case res1 = <-res1Ch:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("canceled request 1 stayed blocked on singleflight download")
+	}
 	close(release)
 
-	res1 := <-res1Ch
 	res2 := <-res2Ch
 	if res1.Code != 499 {
 		t.Fatalf("canceled request 1 status = %d, want 499; body=%s", res1.Code, res1.Body.String())
@@ -586,6 +717,40 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 			}
 			assertMediaSecurityHeaders(t, bad.Header(), "", "", "")
 		}
+		for _, unsatisfiable := range []string{"bytes=-0", "bytes=-00", "bytes=100-"} {
+			bad := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-edge", nil, http.Header{"Range": {unsatisfiable}})
+			if bad.Code != http.StatusRequestedRangeNotSatisfiable {
+				t.Fatalf("unsatisfiable Range %q = %d, want 416", unsatisfiable, bad.Code)
+			}
+			if got := bad.Header().Get("Content-Range"); got != "bytes */"+strconv.Itoa(len(payload)) {
+				t.Fatalf("Range %q Content-Range = %q, want bytes */%d", unsatisfiable, got, len(payload))
+			}
+			assertMediaSecurityHeaders(t, bad.Header(), "", "", "")
+		}
+
+		// Zero-suffix combined with a valid spec yields 206 for the satisfiable spec.
+		mixed := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-edge", nil, http.Header{"Range": {"bytes=-0, 0-3"}})
+		if mixed.Code != http.StatusPartialContent || !bytes.Equal(mixed.Body.Bytes(), payload[0:4]) {
+			t.Fatalf("mixed Range -0,0-3 = %d body=%q, want 206 payload[0:4]", mixed.Code, mixed.Body.Bytes())
+		}
+		firstByte := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-edge", nil, http.Header{"Range": {"bytes=0-0"}})
+		if firstByte.Code != http.StatusPartialContent || !bytes.Equal(firstByte.Body.Bytes(), payload[0:1]) {
+			t.Fatalf("Range bytes=0-0 = %d body=%q, want 206 first byte", firstByte.Code, firstByte.Body.Bytes())
+		}
+
+		// HEAD must ignore Range headers per RFC 9110 §14.2 and return full Content-Length.
+		for _, hdrRange := range []string{"bytes=0-5", "bytes=-0", "bytes=abc"} {
+			head := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-edge", nil, http.Header{"Range": {hdrRange}})
+			if head.Code != http.StatusOK || head.Body.Len() != 0 {
+				t.Fatalf("HEAD with Range %q = %d len=%d, want 200 empty", hdrRange, head.Code, head.Body.Len())
+			}
+			if got := head.Header().Get("Content-Length"); got != strconv.Itoa(len(payload)) {
+				t.Fatalf("HEAD Content-Length with Range %q = %q, want %d", hdrRange, got, len(payload))
+			}
+			if got := head.Header().Get("Content-Range"); got != "" {
+				t.Fatalf("HEAD Content-Range with Range %q = %q, want empty", hdrRange, got)
+			}
+		}
 	})
 
 	t.Run("outbox media Range and nil-reader guards", func(t *testing.T) {
@@ -637,13 +802,13 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 				ScheduledForMS:     nowMS,
 			},
 			sqlite.Message{
-				MessageID:      "local-video-1",
-				ConversationID: "v2-conv",
-				AccountID:      "signal-primary",
+				MessageID:       "local-video-1",
+				ConversationID:  "v2-conv",
+				AccountID:       "signal-primary",
 				RemoteMessageID: "remote-outbox-video-1",
-				Direction:      sqlite.MessageDirectionOutgoing,
-				State:          sqlite.MessageStateActive,
-				OccurredAtMS:   nowMS,
+				Direction:       sqlite.MessageDirectionOutgoing,
+				State:           sqlite.MessageStateActive,
+				OccurredAtMS:    nowMS,
 			},
 			sqlite.OutboxAttachment{
 				BlobHash:  ref.Hash,
@@ -669,15 +834,49 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 		if full.Code != http.StatusOK || !bytes.Equal(full.Body.Bytes(), payload) {
 			t.Fatalf("outbox GET = %d len=%d, want 200 full body", full.Code, full.Body.Len())
 		}
-		head := serveMediaRequest(handler, http.MethodHead, "/api/v1/outbox/outbox-video-1/media", nil, nil)
-		if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Accept-Ranges") != "bytes" {
-			t.Fatalf("outbox HEAD = %d len=%d accept-ranges=%q", head.Code, head.Body.Len(), head.Header().Get("Accept-Ranges"))
+		wantETag := `"` + ref.Hash + `"`
+		if got := full.Header().Get("ETag"); got != wantETag {
+			t.Fatalf("outbox ETag = %q, want %q", got, wantETag)
+		}
+		if got := full.Header().Get(importSHA256Header); got != ref.Hash {
+			t.Fatalf("outbox %s = %q, want %q", importSHA256Header, got, ref.Hash)
+		}
+		head := serveMediaRequest(handler, http.MethodHead, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{"Range": {"bytes=0-3"}})
+		if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Accept-Ranges") != "bytes" ||
+			head.Header().Get("Content-Length") != strconv.Itoa(len(payload)) || head.Header().Get("Content-Range") != "" {
+			t.Fatalf("outbox HEAD = %d len=%d accept-ranges=%q cl=%q cr=%q", head.Code, head.Body.Len(), head.Header().Get("Accept-Ranges"), head.Header().Get("Content-Length"), head.Header().Get("Content-Range"))
 		}
 		partial := serveMediaRequest(handler, http.MethodGet, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{"Range": {"bytes=4-15"}})
 		if partial.Code != http.StatusPartialContent || !bytes.Equal(partial.Body.Bytes(), payload[4:16]) {
 			t.Fatalf("outbox Range GET = %d len=%d, want 206 slice", partial.Code, partial.Body.Len())
 		}
 		assertMediaSecurityHeaders(t, partial.Header(), "private, max-age=86400", "video/mp4", "inline;")
+		outbox304 := serveMediaRequest(handler, http.MethodGet, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{
+			"If-None-Match": {wantETag},
+			"Range":         {"bytes=-0"},
+		})
+		if outbox304.Code != http.StatusNotModified {
+			t.Fatalf("outbox If-None-Match + Range -0 = %d, want 304", outbox304.Code)
+		}
+		outboxIfRange := serveMediaRequest(handler, http.MethodGet, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{
+			"If-Range": {wantETag},
+			"Range":    {"bytes=4-15"},
+		})
+		if outboxIfRange.Code != http.StatusPartialContent || !bytes.Equal(outboxIfRange.Body.Bytes(), payload[4:16]) {
+			t.Fatalf("outbox matching If-Range = %d len=%d, want 206", outboxIfRange.Code, outboxIfRange.Body.Len())
+		}
+		outboxStaleIfRange := serveMediaRequest(handler, http.MethodGet, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{
+			"If-Range": {`"stale"`},
+			"Range":    {"bytes=4-15"},
+		})
+		if outboxStaleIfRange.Code != http.StatusOK || !bytes.Equal(outboxStaleIfRange.Body.Bytes(), payload) {
+			t.Fatalf("outbox stale If-Range = %d len=%d, want 200 full body", outboxStaleIfRange.Code, outboxStaleIfRange.Body.Len())
+		}
+		outboxZeroSuffix := serveMediaRequest(handler, http.MethodGet, "/api/v1/outbox/outbox-video-1/media", nil, http.Header{"Range": {"bytes=-0"}})
+		if outboxZeroSuffix.Code != http.StatusRequestedRangeNotSatisfiable ||
+			outboxZeroSuffix.Header().Get("Content-Range") != "bytes */"+strconv.Itoa(len(payload)) {
+			t.Fatalf("outbox Range -0 = %d cr=%q, want 416 bytes */%d", outboxZeroSuffix.Code, outboxZeroSuffix.Header().Get("Content-Range"), len(payload))
+		}
 
 		// Verify non-seekable reader fallback, HEAD, and 412 paths
 		recNonSeek := httptest.NewRecorder()
@@ -759,17 +958,25 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 			t.Fatal(err)
 		}
 		size := int64(len(payload))
-		if err := messages.ImportMessage(ctx, sqlite.MessageProjection{
-			Message: sqlite.Message{
-				MessageID: "v2-video-timeout", ConversationID: "v2-conv", AccountID: "signal-primary",
-				RemoteMessageID: "remote-v2-video-timeout", Direction: sqlite.MessageDirectionIncoming,
-				State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
-			},
-			Attachments: []sqlite.MessageAttachment{{
-				Ordinal: 0, RemoteID: "clip.mp4", Filename: "clip.mp4", MIME: "video/mp4", SizeBytes: &size,
-			}},
-		}); err != nil {
-			t.Fatal(err)
+		for _, tc := range []struct {
+			id       string
+			remoteID string
+		}{
+			{id: "v2-video-timeout", remoteID: "clip.mp4"},
+			{id: "v2-video-operr-timeout", remoteID: "operr.mp4"},
+		} {
+			if err := messages.ImportMessage(ctx, sqlite.MessageProjection{
+				Message: sqlite.Message{
+					MessageID: tc.id, ConversationID: "v2-conv", AccountID: "signal-primary",
+					RemoteMessageID: "remote-" + tc.id, Direction: sqlite.MessageDirectionIncoming,
+					State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+				},
+				Attachments: []sqlite.MessageAttachment{{
+					Ordinal: 0, RemoteID: tc.remoteID, Filename: tc.remoteID, MIME: "video/mp4", SizeBytes: &size,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
 		if err != nil {
@@ -777,7 +984,14 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 		}
 		mediaService, err := media.NewService(v2, &downloadOnlyRegistry{
 			accountID: "signal-primary",
-			download: mediaDownloaderFunc(func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+			download: mediaDownloaderFunc(func(_ context.Context, _ string, ref bridge.MediaRef) (bridge.MediaStream, error) {
+				if ref.RemoteID == "operr.mp4" {
+					return bridge.MediaStream{}, bridge.OpError{
+						Class:     bridge.FailureTransient,
+						Operation: "download_media",
+						Cause:     context.DeadlineExceeded,
+					}
+				}
 				return bridge.MediaStream{}, context.DeadlineExceeded
 			}),
 		}, blobs, messaging.SystemClock{})
@@ -793,9 +1007,11 @@ func TestMediaRangeEdgeCasesAndOutbox(t *testing.T) {
 			V2Primary: true,
 			V2:        &V2Options{V2Store: v2, Media: mediaService, Blobs: blobs},
 		})
-		res := serveMediaRequest(handler, http.MethodGet, "/api/media/v2-video-timeout", nil, nil)
-		if res.Code != http.StatusGatewayTimeout {
-			t.Fatalf("deadline exceeded GET = %d body=%s, want 504", res.Code, res.Body.String())
+		for _, id := range []string{"v2-video-timeout", "v2-video-operr-timeout"} {
+			res := serveMediaRequest(handler, http.MethodGet, "/api/media/"+id, nil, nil)
+			if res.Code != http.StatusGatewayTimeout {
+				t.Fatalf("%s deadline exceeded GET = %d body=%s, want 504", id, res.Code, res.Body.String())
+			}
 		}
 	})
 }
