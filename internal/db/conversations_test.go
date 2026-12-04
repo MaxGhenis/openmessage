@@ -813,7 +813,7 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 		"whatsapp:120363000000000001@g.us",
 		"Weekend Crew",
 		true,
-		`[{"name":"Alice","number":"+15550001111"}]`,
+		`[{"name":"Alice","number":"+14155550101"}]`,
 		"whatsapp",
 	); err != nil {
 		t.Fatalf("UpdateConversationMetadata(): %v", err)
@@ -826,7 +826,7 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 	if got.Name != "Weekend Crew" {
 		t.Fatalf("Name = %q, want Weekend Crew", got.Name)
 	}
-	if got.Participants != `[{"name":"Alice","number":"+15550001111"}]` {
+	if got.Participants != `[{"name":"Alice","number":"+14155550101"}]` {
 		t.Fatalf("Participants = %q", got.Participants)
 	}
 	if got.LastMessageTS != 987654321 {
@@ -837,5 +837,20 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 	}
 	if !got.IsFavorite || got.NotificationMode != NotificationModeMentions {
 		t.Fatalf("user preferences lost: %+v", got)
+	}
+
+	if err := store.UpdateConversationMetadataWithSubjectState(
+		"whatsapp:120363000000000001@g.us",
+		"Alice",
+		true,
+		`[{"name":"Alice","number":"+14155550101"}]`,
+		"whatsapp",
+		"cleared",
+	); err != nil {
+		t.Fatalf("UpdateConversationMetadataWithSubjectState(): %v", err)
+	}
+	state, err := store.GetConversationSubjectState("whatsapp:120363000000000001@g.us")
+	if err != nil || state != "cleared" {
+		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
 	}
 }

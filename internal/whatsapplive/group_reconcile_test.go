@@ -40,6 +40,7 @@ func (c *groupTestContacts) GetContact(_ context.Context, jid watypes.JID) (waty
 type groupTestLIDs struct {
 	wastore.NoopStore
 	lidToPN map[string]watypes.JID
+	pnToLID map[string]watypes.JID
 }
 
 func (l *groupTestLIDs) GetPNForLID(_ context.Context, lid watypes.JID) (watypes.JID, error) {
@@ -47,6 +48,13 @@ func (l *groupTestLIDs) GetPNForLID(_ context.Context, lid watypes.JID) (watypes
 		return watypes.EmptyJID, nil
 	}
 	return l.lidToPN[lid.ToNonAD().String()], nil
+}
+
+func (l *groupTestLIDs) GetLIDForPN(_ context.Context, pn watypes.JID) (watypes.JID, error) {
+	if l == nil {
+		return watypes.EmptyJID, nil
+	}
+	return l.pnToLID[pn.ToNonAD().String()], nil
 }
 
 func newGroupTestBridge(t *testing.T, ownPhone string) (*Bridge, *db.Store) {
@@ -72,7 +80,7 @@ func newGroupTestBridge(t *testing.T, ownPhone string) (*Bridge, *db.Store) {
 		client: &whatsmeow.Client{
 			Store: &wastore.Device{
 				ID:       &ownJID,
-				PushName: "Lex Crane",
+				PushName: "Self User",
 				LIDs:     &groupTestLIDs{},
 			},
 		},
@@ -116,7 +124,7 @@ func stubGroupTestSeams(t *testing.T) {
 
 func TestEnrichGroupConversationDeduplicatesAppliesCooldownAndGlobal429Backoff(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, _ := newGroupTestBridge(t, "12268088753")
+	bridge, _ := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363421977423583", watypes.GroupServer)
 	otherGroupJID := watypes.NewJID("120363421977423599", watypes.GroupServer)
 
@@ -141,7 +149,8 @@ func TestEnrichGroupConversationDeduplicatesAppliesCooldownAndGlobal429Backoff(t
 
 	<-entered
 	// While the first call is in flight, a synchronous acquire for the same group must be rejected.
-	if _, _, ok := bridge.tryAcquireGroupEnrich(waConversationID(groupJID), bridge.clientGeneration); ok {
+	tok := groupSyncToken{ctx: context.Background(), cli: bridge.client, gen: bridge.clientGeneration}
+	if bridge.tryAcquireGroupEnrich(tok, waConversationID(groupJID), groupJID, true, false) {
 		t.Fatal("expected in-flight group enrichment to reject concurrent acquire")
 	}
 	for range 12 {
@@ -166,7 +175,7 @@ func TestEnrichGroupConversationDeduplicatesAppliesCooldownAndGlobal429Backoff(t
 func TestEnrichGroupConversationDisconnectedDuringWaitDoesNotStampCooldown(t *testing.T) {
 	stubGroupTestSeams(t)
 	groupEnrichMinSpacing = 10 * time.Millisecond
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363421977423583", watypes.GroupServer)
 
 	// Force a spacing wait, and simulate disconnecting before the RPC executes.
@@ -208,7 +217,7 @@ func TestEnrichGroupConversationPermanentErrorUsesLongerCooldown(t *testing.T) {
 	stubGroupTestSeams(t)
 	groupEnrichCooldown = 1 * time.Millisecond
 	permanentGroupEnrichCooldown = 1 * time.Hour
-	bridge, _ := newGroupTestBridge(t, "12268088753")
+	bridge, _ := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363421977423500", watypes.GroupServer)
 
 	var calls atomic.Int32
@@ -228,7 +237,7 @@ func TestEnrichGroupConversationPermanentErrorUsesLongerCooldown(t *testing.T) {
 
 func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	var convChanges atomic.Int32
 	bridge.callbacks.OnConversationsChange = func() {
 		convChanges.Add(1)
@@ -253,7 +262,7 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 			ConversationID: unnamedGroupID,
 			Name:           "120363421977423583@g.us",
 			IsGroup:        true,
-			Participants:   `[{"name":"Robyn Gaudet","number":"+17809039186"},{"name":"Jody Campeau","number":"+12507977590"},{"name":"Lex Crane","number":"+12268088753"}]`,
+			Participants:   `[{"name":"Dana","number":"+14155550105"},{"name":"Claire","number":"+14155550106"},{"name":"Self User","number":"+14155550100"}]`,
 			SourcePlatform: "whatsapp",
 		},
 		{
@@ -284,16 +293,16 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 				JID:       watypes.NewJID("120363400000000001", watypes.GroupServer),
 				GroupName: watypes.GroupName{Name: "Project Alpha"},
 				Participants: []watypes.GroupParticipant{
-					{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+					{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
 				},
 			},
 			{
 				JID: watypes.NewJID("120363421977423583", watypes.GroupServer),
 				// Realistic WhatsApp groups leave DisplayName empty and preserve prior resolved names.
 				Participants: []watypes.GroupParticipant{
-					{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer)},
-					{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer)},
-					{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
+					{JID: watypes.NewJID("14155550105", watypes.DefaultUserServer)},
+					{JID: watypes.NewJID("14155550106", watypes.DefaultUserServer)},
+					{JID: watypes.NewJID("14155550100", watypes.DefaultUserServer)},
 				},
 			},
 		}, nil
@@ -307,7 +316,7 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 			JID:       jid,
 			GroupName: watypes.GroupName{Name: "Fallback Club"},
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
 			},
 		}, nil
 	}
@@ -337,8 +346,8 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 	}
 
 	unnamed, err := store.GetConversation(unnamedGroupID)
-	if err != nil || unnamed == nil || unnamed.Name != "Jody Campeau & Robyn Gaudet" {
-		t.Fatalf("unnamed group = %+v, %v; want Jody Campeau & Robyn Gaudet", unnamed, err)
+	if err != nil || unnamed == nil || unnamed.Name != "Claire & Dana" {
+		t.Fatalf("unnamed group = %+v, %v; want Claire & Dana", unnamed, err)
 	}
 	var participants []participantJSON
 	if err := json.Unmarshal([]byte(unnamed.Participants), &participants); err != nil {
@@ -346,7 +355,7 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 	}
 	foundMe := false
 	for _, p := range participants {
-		if p.Number == "+12268088753" {
+		if p.Number == "+14155550100" {
 			foundMe = p.IsMe
 		}
 	}
@@ -362,7 +371,7 @@ func TestReconcileStoredGroupChatsUpdatesSubjectsUnnamedGroupsAndCache(t *testin
 
 func TestHandleHistorySyncAppliesGroupMetadataWithoutGhostRows(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	var convChanges atomic.Int32
 	bridge.callbacks.OnConversationsChange = func() {
 		convChanges.Add(1)
@@ -371,8 +380,8 @@ func TestHandleHistorySyncAppliesGroupMetadataWithoutGhostRows(t *testing.T) {
 	existingGroupID := "whatsapp:120363400000000099@g.us"
 	nativeDerivedGroupID := "whatsapp:120363400000000098@g.us"
 	emptyGhostGroupID := "whatsapp:120363400000000097@g.us"
-	origParticipants := `[{"name":"Alice","number":"+15550001111"}]`
-	nativeParticipants := `[{"name":"Alice","number":"+15550001111"},{"name":"Bob","number":"+15550002222"}]`
+	origParticipants := `[{"name":"Alice","number":"+14155550101"}]`
+	nativeParticipants := `[{"name":"Alice","number":"+14155550101"},{"name":"Bob","number":"+14155550102"}]`
 
 	for _, c := range []*db.Conversation{
 		{
@@ -441,7 +450,7 @@ func TestHandleHistorySyncAppliesGroupMetadataWithoutGhostRows(t *testing.T) {
 
 func TestSubjectWithAtOrPlusAndGroupInfoEvents(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000088", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
 
@@ -468,8 +477,8 @@ func TestSubjectWithAtOrPlusAndGroupInfoEvents(t *testing.T) {
 			JID:       jid,
 			GroupName: watypes.GroupName{Name: "Dinner @ Joe's"},
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
-				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
 			},
 		}, nil
 	}
@@ -509,7 +518,7 @@ func TestSubjectWithAtOrPlusAndGroupInfoEvents(t *testing.T) {
 
 func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000066", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
 	bridge.markLeftGroup(conversationID)
@@ -520,9 +529,9 @@ func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
 		return &watypes.GroupInfo{
 			JID: jid,
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
-				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
-				{JID: watypes.NewJID("15550003333", watypes.DefaultUserServer), DisplayName: "Charlie"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("14155550103", watypes.DefaultUserServer), DisplayName: "Charlie"},
 			},
 		}, nil
 	}
@@ -532,8 +541,8 @@ func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
 			JID:       groupJID,
 			GroupName: watypes.GroupName{Name: ""},
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
-				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
 			},
 		},
 	})
@@ -565,7 +574,7 @@ func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
 	}
 	bridge.handleGroupInfo(&waevents.GroupInfo{
 		JID:  groupJID,
-		Join: []watypes.JID{watypes.NewJID("15550003333", watypes.DefaultUserServer)},
+		Join: []watypes.JID{watypes.NewJID("14155550103", watypes.DefaultUserServer)},
 	})
 	select {
 	case <-done:
@@ -581,10 +590,10 @@ func TestApplyEventJoinedGroupAndMemberRefresh(t *testing.T) {
 
 func TestUpsertGroupConversationPromotesSubjectMixedNamesAndNumberOnlyGroups(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	lidUser := watypes.NewJID("98765432109876", watypes.HiddenUserServer)
-	pnUser := watypes.NewJID("15550001111", watypes.DefaultUserServer)
+	pnUser := watypes.NewJID("14155550101", watypes.DefaultUserServer)
 	bridge.client.Store.LIDs = &groupTestLIDs{
 		lidToPN: map[string]watypes.JID{lidUser.String(): pnUser},
 	}
@@ -597,28 +606,28 @@ func TestUpsertGroupConversationPromotesSubjectMixedNamesAndNumberOnlyGroups(t *
 	groupJID := watypes.NewJID("120363400000000077", watypes.GroupServer)
 	if err := bridge.upsertGroupConversation(groupJID, "", []watypes.GroupParticipant{
 		{JID: lidUser, PhoneNumber: pnUser, LID: lidUser},
-		{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer)},
-		{JID: watypes.NewJID("15550003333", watypes.DefaultUserServer)},
-		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("14155550103", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("14155550100", watypes.DefaultUserServer)},
 	}); err != nil {
 		t.Fatalf("mixed unnamed upsert: %v", err)
 	}
 	convo, _ := store.GetConversation(waConversationID(groupJID))
-	if convo == nil || convo.Name != "Alice, +15550002222, +15550003333" {
-		t.Fatalf("mixed unnamed group = %+v, want Alice, +15550002222, +15550003333", convo)
+	if convo == nil || convo.Name != "Alice, +14155550102, +14155550103" {
+		t.Fatalf("mixed unnamed group = %+v, want Alice, +14155550102, +14155550103", convo)
 	}
 
 	// A 1-other-member number-only unnamed group must not continuously trigger GetGroupInfo.
 	numOnlyGroup := watypes.NewJID("120363400000000078", watypes.GroupServer)
 	if err := bridge.upsertGroupConversation(numOnlyGroup, "", []watypes.GroupParticipant{
-		{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer)},
-		{JID: watypes.NewJID("12268088753", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer)},
+		{JID: watypes.NewJID("14155550100", watypes.DefaultUserServer)},
 	}); err != nil {
 		t.Fatalf("number-only unnamed upsert: %v", err)
 	}
 	numOnlyConvo, _ := store.GetConversation(waConversationID(numOnlyGroup))
-	if numOnlyConvo == nil || numOnlyConvo.Name != "+15550002222" {
-		t.Fatalf("number-only group = %+v, want +15550002222", numOnlyConvo)
+	if numOnlyConvo == nil || numOnlyConvo.Name != "+14155550102" {
+		t.Fatalf("number-only group = %+v, want +14155550102", numOnlyConvo)
 	}
 	if bridge.needsGroupEnrichment(numOnlyGroup, numOnlyConvo) {
 		t.Fatal("number-only group with participants should not trigger repeated GetGroupInfo enrichment")
@@ -629,8 +638,8 @@ func TestUpsertGroupConversationPromotesSubjectMixedNamesAndNumberOnlyGroups(t *
 		t.Fatalf("explicit subject upsert: %v", err)
 	}
 	if err := bridge.upsertGroupConversation(groupJID, "", []watypes.GroupParticipant{
-		{JID: watypes.NewJID("17809039186", watypes.DefaultUserServer), DisplayName: "Robyn Gaudet"},
-		{JID: watypes.NewJID("12507977590", watypes.DefaultUserServer), DisplayName: "Jody Campeau"},
+		{JID: watypes.NewJID("14155550105", watypes.DefaultUserServer), DisplayName: "Dana"},
+		{JID: watypes.NewJID("14155550106", watypes.DefaultUserServer), DisplayName: "Claire"},
 	}); err != nil {
 		t.Fatalf("post-subject upsert: %v", err)
 	}
@@ -642,7 +651,7 @@ func TestUpsertGroupConversationPromotesSubjectMixedNamesAndNumberOnlyGroups(t *
 
 func TestBroadcastChatsNeverTriggerGroupEnrichment(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, _ := newGroupTestBridge(t, "12268088753")
+	bridge, _ := newGroupTestBridge(t, "14155550100")
 
 	var groupInfoCalls atomic.Int32
 	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
@@ -651,7 +660,7 @@ func TestBroadcastChatsNeverTriggerGroupEnrichment(t *testing.T) {
 	}
 
 	statusChat := watypes.NewJID("status", watypes.BroadcastServer)
-	sender := watypes.NewJID("15550001111", watypes.DefaultUserServer)
+	sender := watypes.NewJID("14155550101", watypes.DefaultUserServer)
 	_, err := bridge.upsertConversationForMessage(&waevents.Message{
 		Info: watypes.MessageInfo{
 			MessageSource: watypes.MessageSource{Chat: statusChat, Sender: sender, IsGroup: true},
@@ -672,7 +681,7 @@ func TestBroadcastChatsNeverTriggerGroupEnrichment(t *testing.T) {
 
 func TestConcurrentMessageAndGroupMetadataUpdatesPreserveBoth(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000055", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
 	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
@@ -680,7 +689,7 @@ func TestConcurrentMessageAndGroupMetadataUpdatesPreserveBoth(t *testing.T) {
 			JID:       jid,
 			GroupName: watypes.GroupName{Name: "Concurrent Crew"},
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
 			},
 		}, nil
 	}
@@ -707,7 +716,7 @@ func TestConcurrentMessageAndGroupMetadataUpdatesPreserveBoth(t *testing.T) {
 				Info: watypes.MessageInfo{
 					MessageSource: watypes.MessageSource{
 						Chat:    groupJID,
-						Sender:  watypes.NewJID("15550001111", watypes.DefaultUserServer),
+						Sender:  watypes.NewJID("14155550101", watypes.DefaultUserServer),
 						IsGroup: true,
 					},
 					ID:        watypes.MessageID("m-" + string(rune('a'+i))),
@@ -719,7 +728,7 @@ func TestConcurrentMessageAndGroupMetadataUpdatesPreserveBoth(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_, _ = bridge.upsertGroupConversationState(groupJID, "Concurrent Crew", true, []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
 			}, true)
 		}()
 	}
@@ -792,7 +801,7 @@ func TestUnpairClearsGroupCacheAndEnrichCooldownState(t *testing.T) {
 
 func TestHistorySyncWithMessagesCoalescesThroughGetJoinedGroupsAndFallsBackToDisplayName(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	groupJID := watypes.NewJID("120363400000000031", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
@@ -813,7 +822,7 @@ func TestHistorySyncWithMessagesCoalescesThroughGetJoinedGroupsAndFallsBackToDis
 				JID:       groupJID,
 				GroupName: watypes.GroupName{Name: "Book Club"},
 				Participants: []watypes.GroupParticipant{
-					{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+					{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
 				},
 			},
 		}, nil
@@ -835,7 +844,7 @@ func TestHistorySyncWithMessagesCoalescesThroughGetJoinedGroupsAndFallsBackToDis
 							Message: &waWeb.WebMessageInfo{
 								Key: &waCommon.MessageKey{
 									RemoteJID:   proto.String(groupJID.String()),
-									Participant: proto.String("15550001111@s.whatsapp.net"),
+									Participant: proto.String("14155550101@s.whatsapp.net"),
 									ID:          proto.String("hs-msg-1"),
 									FromMe:      proto.Bool(false),
 								},
@@ -892,6 +901,7 @@ func installGroupSpacingBarrier(t *testing.T, bridge *Bridge) (entered <-chan st
 	maxGroupEnrichQueueWait = 2 * time.Minute
 	bridge.groupEnrichMu.Lock()
 	bridge.groupEnrichNextAt = time.Now().Add(time.Minute)
+	bridge.groupEnrichLastDispatchAt = time.Time{}
 	bridge.groupEnrichMu.Unlock()
 
 	enteredCh := make(chan struct{})
@@ -916,7 +926,7 @@ func installGroupSpacingBarrier(t *testing.T, bridge *Bridge) (entered <-chan st
 func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testing.T) {
 	stubGroupTestSeams(t)
 	groupEnrichMinSpacing = 50 * time.Millisecond
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	cachedGroup := watypes.NewJID("120363400000000021", watypes.GroupServer)
 	leftGroup := watypes.NewJID("120363400000000022", watypes.GroupServer)
@@ -994,7 +1004,7 @@ func TestEnrichGroupConversationRechecksCacheLeftAndGenerationAfterWait(t *testi
 func TestEmptyParticipantsGroupSyncedOnceAndGroupInfoThirdPartyJoinNoGhostRow(t *testing.T) {
 	stubGroupTestSeams(t)
 	groupEnrichCooldown = 1 * time.Millisecond
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	// Community parent group with explicit subject and empty participants.
 	communityJID := watypes.NewJID("120363400000000011", watypes.GroupServer)
@@ -1023,7 +1033,7 @@ func TestEmptyParticipantsGroupSyncedOnceAndGroupInfoThirdPartyJoinNoGhostRow(t 
 		Info: watypes.MessageInfo{
 			MessageSource: watypes.MessageSource{
 				Chat:    communityJID,
-				Sender:  watypes.NewJID("15550001111", watypes.DefaultUserServer),
+				Sender:  watypes.NewJID("14155550101", watypes.DefaultUserServer),
 				IsGroup: true,
 			},
 			ID:        "comm-msg-1",
@@ -1043,7 +1053,7 @@ func TestEmptyParticipantsGroupSyncedOnceAndGroupInfoThirdPartyJoinNoGhostRow(t 
 	unknownGroup := watypes.NewJID("120363400000000012", watypes.GroupServer)
 	bridge.handleGroupInfo(&waevents.GroupInfo{
 		JID:  unknownGroup,
-		Join: []watypes.JID{watypes.NewJID("15550009999", watypes.DefaultUserServer)},
+		Join: []watypes.JID{watypes.NewJID("14155550109", watypes.DefaultUserServer)},
 	})
 	bridge.waitGroupSync()
 	if ghost, err := store.GetConversation(waConversationID(unknownGroup)); err == nil && ghost != nil {
@@ -1066,8 +1076,8 @@ func TestEmptyParticipantsGroupSyncedOnceAndGroupInfoThirdPartyJoinNoGhostRow(t 
 		return &watypes.GroupInfo{
 			JID: jid,
 			Participants: []watypes.GroupParticipant{
-				{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
-				{JID: watypes.NewJID("15550002222", watypes.DefaultUserServer), DisplayName: "Bob"},
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
 			},
 		}, nil
 	}
@@ -1089,9 +1099,9 @@ func TestEmptyParticipantsGroupSyncedOnceAndGroupInfoThirdPartyJoinNoGhostRow(t 
 
 func TestGroupParticipantsLIDFallbackAndDeduplication(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, _ := newGroupTestBridge(t, "12268088753")
+	bridge, _ := newGroupTestBridge(t, "14155550100")
 	lidOnly := watypes.NewJID("77777777777777", watypes.HiddenUserServer)
-	pnUser := watypes.NewJID("15550001111", watypes.DefaultUserServer)
+	pnUser := watypes.NewJID("14155550101", watypes.DefaultUserServer)
 
 	serialized, err := bridge.groupParticipantsJSON([]watypes.GroupParticipant{
 		{LID: lidOnly},
@@ -1112,8 +1122,8 @@ func TestGroupParticipantsLIDFallbackAndDeduplication(t *testing.T) {
 	if participants[0].Number != lidOnly.String() || participants[0].Name != lidOnly.String() {
 		t.Fatalf("LID-only participant = %+v, want %s", participants[0], lidOnly.String())
 	}
-	if participants[1].Number != "+15550001111" || participants[1].Name != "Alice" {
-		t.Fatalf("deduplicated PN participant = %+v, want Alice / +15550001111", participants[1])
+	if participants[1].Number != "+14155550101" || participants[1].Name != "Alice" {
+		t.Fatalf("deduplicated PN participant = %+v, want Alice / +14155550101", participants[1])
 	}
 }
 
@@ -1151,7 +1161,7 @@ func TestCloseWaitsForInFlightGroupSync(t *testing.T) {
 
 func TestJoinedGroupDoesNotBypassFullReconcileAndHistoryPreservesLiveSubject(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	joinedJID := watypes.NewJID("120363400000000005", watypes.GroupServer)
 	existingJID := watypes.NewJID("120363400000000006", watypes.GroupServer)
@@ -1186,7 +1196,7 @@ func TestJoinedGroupDoesNotBypassFullReconcileAndHistoryPreservesLiveSubject(t *
 				JID:       existingJID,
 				GroupName: watypes.GroupName{Name: "Live Subject"},
 				Participants: []watypes.GroupParticipant{
-					{JID: watypes.NewJID("15550001111", watypes.DefaultUserServer), DisplayName: "Alice"},
+					{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
 				},
 			},
 		}, nil
@@ -1216,7 +1226,7 @@ func TestJoinedGroupDoesNotBypassFullReconcileAndHistoryPreservesLiveSubject(t *
 
 func TestCancelledGroupInfoDoesNotStampCooldown(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000009", watypes.GroupServer)
 
 	var calls atomic.Int32
@@ -1245,7 +1255,7 @@ func TestCancelledGroupInfoDoesNotStampCooldown(t *testing.T) {
 func TestForceRefreshBypassesJoinedGroupsCachePopulatedDuringWait(t *testing.T) {
 	stubGroupTestSeams(t)
 	groupEnrichMinSpacing = 50 * time.Millisecond
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000061", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
 
@@ -1298,7 +1308,7 @@ func TestForceRefreshBypassesJoinedGroupsCachePopulatedDuringWait(t *testing.T) 
 
 func TestStaleGenerationGroupCacheAndRateLimitIgnored(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, _ := newGroupTestBridge(t, "12268088753")
+	bridge, _ := newGroupTestBridge(t, "14155550100")
 	groupJID := watypes.NewJID("120363400000000062", watypes.GroupServer)
 	conversationID := waConversationID(groupJID)
 
@@ -1316,7 +1326,7 @@ func TestStaleGenerationGroupCacheAndRateLimitIgnored(t *testing.T) {
 		t.Fatalf("gen 2 cached group = %+v, want Gen 2 Group", cached)
 	}
 	snap, reuse := bridge.reusableJoinedGroupsSnapshot(2)
-	if !reuse || snap[conversationID] == nil || snap[conversationID].Name != "Gen 2 Group" {
+	if !reuse || snap[conversationID].info == nil || snap[conversationID].info.Name != "Gen 2 Group" {
 		t.Fatalf("reusableJoinedGroupsSnapshot(2) = (%+v, %v), want Gen 2 Group", snap, reuse)
 	}
 
@@ -1332,7 +1342,7 @@ func TestStaleGenerationGroupCacheAndRateLimitIgnored(t *testing.T) {
 		GroupName: watypes.GroupName{Name: "Stale Gen 2 Group"},
 	}}, 2, true)
 	bridge.recordGroupRateLimitBackoffForGen(2)
-	bridge.finishGroupEnrich(conversationID, 2, true, whatsmeow.ErrIQRateOverLimit)
+	bridge.finishGroupEnrich(groupSyncToken{ctx: context.Background(), cli: bridge.client, gen: 2}, conversationID, true, whatsmeow.ErrIQRateOverLimit)
 
 	if cached := bridge.cachedJoinedGroupForGen(conversationID, 2); cached != nil {
 		t.Fatalf("expected gen 2 cache ignored after reset to gen 3, got %+v", cached)
@@ -1496,7 +1506,7 @@ func TestRecoverDeletedSessionResetsGroupEnrichStateAndCooldowns(t *testing.T) {
 
 	// Retired generation updates must not pollute the fresh generation.
 	bridge.recordGroupRateLimitBackoffForGen(oldGen)
-	bridge.finishGroupEnrich(conversationID, oldGen, true, whatsmeow.ErrIQRateOverLimit)
+	bridge.finishGroupEnrich(groupSyncToken{ctx: context.Background(), cli: bridge.client, gen: oldGen}, conversationID, true, whatsmeow.ErrIQRateOverLimit)
 
 	if bridge.isGroupEnrichGloballyBlocked() {
 		t.Fatal("expected groupEnrichBlockedUntil cleared and immune to stale generation")
@@ -1518,7 +1528,7 @@ func TestRecoverDeletedSessionResetsGroupEnrichStateAndCooldowns(t *testing.T) {
 
 func TestReconcileStoredGroupChatsRespectsGlobalRateLimitAndStillRepairsLocally(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 
 	repairableJID := watypes.NewJID("120363400000000071", watypes.GroupServer)
 	pendingJID := watypes.NewJID("120363400000000072", watypes.GroupServer)
@@ -1526,7 +1536,7 @@ func TestReconcileStoredGroupChatsRespectsGlobalRateLimitAndStillRepairsLocally(
 		jid          watypes.JID
 		participants string
 	}{
-		{repairableJID, `[{"name":"Alice","number":"+15550001111"}]`},
+		{repairableJID, `[{"name":"Alice","number":"+14155550101"}]`},
 		{pendingJID, `[]`},
 	} {
 		if err := store.UpsertConversation(&db.Conversation{
@@ -1569,10 +1579,10 @@ func TestReconcileStoredGroupChatsRespectsGlobalRateLimitAndStillRepairsLocally(
 
 func TestResolveGroupParticipantNameUsesMappedLIDPhoneFallback(t *testing.T) {
 	stubGroupTestSeams(t)
-	bridge, store := newGroupTestBridge(t, "12268088753")
+	bridge, store := newGroupTestBridge(t, "14155550100")
 	mappedLID := watypes.NewJID("778899", watypes.HiddenUserServer)
 	unmappedLID := watypes.NewJID("991122", watypes.HiddenUserServer)
-	mappedPN := watypes.NewJID("15550004444", watypes.DefaultUserServer)
+	mappedPN := watypes.NewJID("14155550104", watypes.DefaultUserServer)
 	bridge.client.Store.LIDs = &groupTestLIDs{
 		lidToPN: map[string]watypes.JID{
 			mappedLID.String(): mappedPN,
@@ -1591,7 +1601,7 @@ func TestResolveGroupParticipantNameUsesMappedLIDPhoneFallback(t *testing.T) {
 	if convo == nil {
 		t.Fatal("expected group conversation created")
 	}
-	if convo.Name != "+15550004444 & 991122@lid" {
-		t.Fatalf("derived Name = %q, want %q", convo.Name, "+15550004444 & 991122@lid")
+	if convo.Name != "+14155550104 & 991122@lid" {
+		t.Fatalf("derived Name = %q, want %q", convo.Name, "+14155550104 & 991122@lid")
 	}
 }

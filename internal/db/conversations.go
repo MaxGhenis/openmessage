@@ -97,14 +97,41 @@ func (s *Store) UpdateConversationTimestamp(id string, ts int64) error {
 // UpdateConversationMetadata updates conversation display metadata without
 // overwriting message recency timestamps, unread counters, or user preferences.
 func (s *Store) UpdateConversationMetadata(id, name string, isGroup bool, participants, sourcePlatform string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, nil)
+}
+
+// UpdateConversationMetadataWithSubjectState updates conversation display metadata
+// and WhatsApp subject provenance without overwriting message recency timestamps,
+// unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadataWithSubjectState(id, name string, isGroup bool, participants, sourcePlatform, subjectState string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, &subjectState)
+}
+
+func (s *Store) execConversationMetadataUpdate(id, name string, isGroup bool, participants, sourcePlatform string, subjectState *string) error {
 	if sourcePlatform == "" {
 		sourcePlatform = "sms"
 	}
-	_, err := s.db.Exec(`
-		UPDATE conversations
-		SET name = ?, is_group = ?, participants = ?, source_platform = ?
-		WHERE conversation_id = ?
-	`, name, isGroup, participants, sourcePlatform, id)
+	setClause := "name = ?, is_group = ?, participants = ?, source_platform = ?"
+	args := []any{name, isGroup, participants, sourcePlatform}
+	if subjectState != nil {
+		setClause += ", subject_state = ?"
+		args = append(args, *subjectState)
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE conversations SET `+setClause+` WHERE conversation_id = ?`, args...)
+	return err
+}
+
+// GetConversationSubjectState returns the stored subject provenance marker for a conversation.
+func (s *Store) GetConversationSubjectState(id string) (string, error) {
+	var state string
+	err := s.db.QueryRow(`SELECT subject_state FROM conversations WHERE conversation_id = ?`, id).Scan(&state)
+	return state, err
+}
+
+// SetConversationSubjectState updates the stored subject provenance marker for a conversation.
+func (s *Store) SetConversationSubjectState(id, subjectState string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET subject_state = ? WHERE conversation_id = ?`, subjectState, id)
 	return err
 }
 
