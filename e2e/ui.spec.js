@@ -3176,6 +3176,22 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
+async function useLegacyPrimaryMode(page) {
+  await page.route('**/api/status', async route => {
+    try {
+      const response = await route.fetch();
+      const status = await response.json();
+      await route.fulfill({
+        response,
+        json: { ...status, v2_primary: false },
+      });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+  await page.reload();
+}
+
 function conversationMessagesURLPredicate(conversationID) {
   const expectedPath = `/api/conversations/${encodeURIComponent(conversationID)}/messages`;
   return url => url.pathname === expectedPath;
@@ -3193,17 +3209,21 @@ function isRouteTeardownError(page, err) {
     || message.includes('Request interception');
 }
 
-async function interceptConversationMessages(page, conversationID, handler) {
+async function interceptConversationMessages(page, conversationID, handler, { passThroughBefore = true } = {}) {
   await page.route(conversationMessagesURLPredicate(conversationID), async route => {
     try {
       const url = new URL(route.request().url());
-      if (url.searchParams.has('before')) {
+      if (passThroughBefore && url.searchParams.has('before')) {
         const response = await route.fetch();
         await route.fulfill({ response, json: await response.json() });
         return;
       }
       const outcome = await handler({ route, url });
       if (!outcome || outcome.handled) return;
+      if (outcome.status && outcome.status >= 400) {
+        await route.fulfill({ status: outcome.status, body: outcome.body || 'error' });
+        return;
+      }
       const { response, payload, messages, headers } = outcome;
       const body = replaceConversationMessagesPayload(payload, messages);
       await route.fulfill({
@@ -3251,11 +3271,13 @@ function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, bod
 test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
   const confirmedID = 'e2e-confirmed-17701';
-  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
-
   let phase = 'sending';
   const baseTS = Date.now();
+
   try {
+    await useLegacyPrimaryMode(page);
+    const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+
     await page.route(
       url => url.pathname === `/api/media/${placeholderID}` || url.pathname === `/api/media/${confirmedID}`,
       async route => {
@@ -3311,12 +3333,14 @@ test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even wh
 test('prunes a UUID OUTGOING_SENDING text placeholder in a full-page thread once the confirmed echo arrives', async ({ page, request }) => {
   const placeholderID = '9a6b31f2-1d6e-4f88-90b5-12a34c56d789';
   const confirmedID = 'e2e-confirmed-17702';
-  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
 
   let phase = 'sending';
   let confirmedPollCount = 0;
   const baseTS = Date.now();
   try {
+    await useLegacyPrimaryMode(page);
+    const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+
     await interceptConversationMessages(page, pagedConversationID, async ({ route, url }) => {
       const fetchURL = new URL(url.toString());
       fetchURL.searchParams.set('limit', '200');
@@ -3358,7 +3382,6 @@ test('prunes a UUID OUTGOING_SENDING text placeholder in a full-page thread once
 test('does not resurrect a pruned UUID placeholder when an older in-flight poll resolves after a newer confirmed poll', async ({ page, request }) => {
   const placeholderID = 'c7e8c033-8a11-4c22-9f33-6b4d5e6f7a8b';
   const confirmedID = 'e2e-confirmed-17703';
-  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
 
   const baseTS = Date.now();
   let phase = 'sending';
@@ -3370,6 +3393,9 @@ test('does not resurrect a pruned UUID placeholder when an older in-flight poll 
   });
 
   try {
+    await useLegacyPrimaryMode(page);
+    const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+
     await interceptConversationMessages(page, sarahConversationID, async ({ route }) => {
       const response = await route.fetch();
       const payload = await response.json();
@@ -3423,6 +3449,7 @@ test('does not resurrect a pruned UUID placeholder when an older in-flight poll 
 
     await page.evaluate(() => {
       window.__e2eMessagesPollsCompleted = 0;
+      window.__e2eInFlightDrafts = new Set();
       const origFetch = window.fetch.bind(window);
       window.fetch = (...args) => {
         const promise = origFetch(...args);
@@ -3438,6 +3465,19 @@ test('does not resurrect a pruned UUID placeholder when an older in-flight poll 
             });
             return res;
           });
+        }
+        if (url.includes('/api/drafts?')) {
+          const tracked = promise.then(
+            async res => {
+              const origJson = res.json.bind(res);
+              res.json = () => origJson();
+              return res;
+            },
+          );
+          const settled = promise.catch(() => {}).then(() => new Promise(resolve => setTimeout(resolve, 0)));
+          window.__e2eInFlightDrafts.add(settled);
+          settled.finally(() => window.__e2eInFlightDrafts.delete(settled));
+          return tracked;
         }
         return promise;
       };
@@ -3459,6 +3499,10 @@ test('does not resurrect a pruned UUID placeholder when an older in-flight poll 
     await expect
       .poll(() => page.evaluate(() => window.__e2eMessagesPollsCompleted))
       .toBeGreaterThanOrEqual(completedBeforeRelease + 1);
+    await page.evaluate(async () => {
+      await Promise.all(Array.from(window.__e2eInFlightDrafts));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
 
     await expect(confirmedMsg).toHaveCount(1);
     await expect(placeholderMsg).toHaveCount(0);
@@ -3512,6 +3556,244 @@ test('treats OUTGOING_FAILED messages mentioning sending as failed rather than t
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-later-msg-1"]')).toHaveCount(1);
     await expect(failedMsgLocator).toHaveCount(1);
   } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('prunes a legacy UUID placeholder in the oldest slot of a 100-row page without reintroducing it from delayed older fetches', async ({ page, request }) => {
+  const placeholderID = '1f2e3d4c-5b6a-4789-8012-abcdef123456';
+  const confirmedID = 'e2e-confirmed-oldest-slot-1';
+  let phase = 'sending';
+  let sawDelayedOlder = false;
+  let releaseDelayedOlder;
+  const delayedOlderReleased = new Promise(resolve => {
+    releaseDelayedOlder = resolve;
+  });
+
+  try {
+    await useLegacyPrimaryMode(page);
+    const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+
+    await interceptConversationMessages(page, pagedConversationID, async ({ route, url }) => {
+      const fetchURL = new URL(url.toString());
+      if (!url.searchParams.has('before')) {
+        fetchURL.searchParams.set('limit', '200');
+        const response = await route.fetch({ url: fetchURL.toString() });
+        const payload = await response.json();
+        const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
+        const newest99 = list.slice(0, 99);
+        const slot0TS = Number(newest99[newest99.length - 1].TimestampMS || 0) - 50;
+        if (phase === 'sending') {
+          const placeholder = syntheticOutgoingMessage({
+            id: placeholderID,
+            conversationID: pagedConversationID,
+            timestampMS: slot0TS,
+            status: 'OUTGOING_SENDING',
+            body: 'Oldest-slot UUID placeholder',
+          });
+          return { response, payload, messages: [...newest99, placeholder] };
+        }
+        const confirmed = syntheticOutgoingMessage({
+          id: confirmedID,
+          conversationID: pagedConversationID,
+          timestampMS: Number(newest99[0].TimestampMS || Date.now()) + 500,
+          status: 'OUTGOING_DISPLAYED',
+          body: 'Oldest-slot UUID placeholder',
+        });
+        return { response, payload, messages: [confirmed, ...newest99] };
+      }
+
+      // First older-page request (when scrolling up) holds a stale snapshot containing placeholderID;
+      // subsequent boundary verification fetches return the real server older messages without placeholderID.
+      const response = await route.fetch();
+      const payload = await response.json();
+      const list = Array.isArray(payload) ? payload : (payload.messages || []);
+      if (!sawDelayedOlder && phase === 'sending') {
+        sawDelayedOlder = true;
+        await delayedOlderReleased;
+        const staleOlder = syntheticOutgoingMessage({
+          id: placeholderID,
+          conversationID: pagedConversationID,
+          timestampMS: Number(list[0]?.TimestampMS || Date.now()),
+          status: 'OUTGOING_SENDING',
+          body: 'Oldest-slot UUID placeholder',
+        });
+        return {
+          response,
+          payload,
+          headers: { 'x-e2e-older-seq': 'stale' },
+          messages: [staleOlder, ...list].slice(0, 100),
+        };
+      }
+      return { response, payload, messages: list };
+    }, { passThroughBefore: false });
+
+    await openConversation(page, 'Paged Thread');
+    const placeholderMsg = page.locator(`#messages-area .msg[data-msg-id="${placeholderID}"]`);
+    const confirmedMsg = page.locator(`#messages-area .msg[data-msg-id="${confirmedID}"]`);
+    await expect(placeholderMsg).toHaveCount(1);
+
+    // Scroll to top to start an older-page fetch that sees placeholderID while phase === 'sending'.
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => sawDelayedOlder).toBe(true);
+
+    // Confirm echo: placeholder sits at slot 0 of the 100-row page and must still be pruned via boundary check.
+    phase = 'confirmed';
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
+    await expect(confirmedMsg).toHaveCount(1);
+    await expect(placeholderMsg).toHaveCount(0);
+
+    // Release delayed older fetch; it must not reintroduce placeholderID.
+    const staleOlderResponse = page.waitForResponse(res => res.headers()['x-e2e-older-seq'] === 'stale');
+    releaseDelayedOlder();
+    await staleOlderResponse;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(confirmedMsg).toHaveCount(1);
+    await expect(placeholderMsg).toHaveCount(0);
+  } finally {
+    if (releaseDelayedOlder) releaseDelayedOlder();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('does not drop a durable v2 sending row when an older echo timestamp moves it below the newest 100 cutoff', async ({ page, request }) => {
+  const durableID = 'v2msg:durable-sending-row-1';
+  let phase = 'initial';
+
+  try {
+    const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+    await interceptConversationMessages(page, pagedConversationID, async ({ route, url }) => {
+      const fetchURL = new URL(url.toString());
+      fetchURL.searchParams.set('limit', '200');
+      const response = await route.fetch({ url: fetchURL.toString() });
+      const payload = await response.json();
+      const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
+      const baseTS = Number(list[0].TimestampMS || Date.now());
+      if (phase === 'initial') {
+        const durableRow = syntheticOutgoingMessage({
+          id: durableID,
+          conversationID: pagedConversationID,
+          timestampMS: baseTS + 500,
+          status: 'sending',
+          body: 'Durable v2 sending message',
+        });
+        return { response, payload, messages: [durableRow, ...list.slice(0, 99)] };
+      }
+      // On poll, simulate the v2 row having moved past the newest 100 cutoff due to an older provider timestamp.
+      return { response, payload, messages: list.slice(0, 100) };
+    });
+
+    await openConversation(page, 'Paged Thread');
+    const durableMsg = page.locator(`#messages-area .msg[data-msg-id="${durableID}"]`);
+    await expect(durableMsg).toHaveCount(1);
+    await expect(durableMsg.locator('.msg-status.status-sending')).toBeVisible();
+
+    phase = 'shifted';
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(durableMsg).toHaveCount(1);
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('ignores delayed inactive-thread polls and failed concurrent polls so a newly opened thread finishes loading', async ({ page, request }) => {
+  let sawReact = false;
+  let releaseReact;
+  const reactReleased = new Promise(resolve => {
+    releaseReact = resolve;
+  });
+
+  let holdSarahPoll = false;
+  let releaseSarahPoll;
+  const sarahPollReleased = new Promise(resolve => {
+    releaseSarahPoll = resolve;
+  });
+
+  let holdMarcusReset = true;
+  let sawMarcusReset = false;
+  let releaseMarcusReset;
+  const marcusResetReleased = new Promise(resolve => {
+    releaseMarcusReset = resolve;
+  });
+  let failNextMarcusPoll = false;
+  let sawFailedMarcusPoll = false;
+
+  try {
+    const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+    const marcusConversationID = await conversationIDNamed(page, 'Marcus Johnson');
+
+    await interceptConversationMessages(page, sarahConversationID, async ({ route }) => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      if (holdSarahPoll) {
+        await sarahPollReleased;
+      }
+      return { response, payload, messages: Array.isArray(payload) ? payload : (payload.messages || []) };
+    });
+
+    await interceptConversationMessages(page, marcusConversationID, async ({ route }) => {
+      if (holdMarcusReset && !sawMarcusReset) {
+        sawMarcusReset = true;
+        await marcusResetReleased;
+        const response = await route.fetch();
+        const payload = await response.json();
+        return { response, payload, messages: Array.isArray(payload) ? payload : (payload.messages || []) };
+      }
+      if (failNextMarcusPoll) {
+        failNextMarcusPoll = false;
+        sawFailedMarcusPoll = true;
+        return { status: 500, body: 'transient poll error' };
+      }
+      const response = await route.fetch();
+      const payload = await response.json();
+      return { response, payload, messages: Array.isArray(payload) ? payload : (payload.messages || []) };
+    });
+
+    await openConversation(page, 'Sarah Chen');
+
+    // Start a held /api/react refresh on Sarah before switching to Marcus.
+    await page.route('**/api/react', async route => {
+      try {
+        sawReact = true;
+        await reactReleased;
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+    const firstMsgID = await page.locator('#messages-area .msg').first().getAttribute('data-msg-id');
+    holdSarahPoll = true;
+    await page.evaluate(id => { void window.sendReaction(id, '👍'); }, firstMsgID);
+    await expect.poll(() => sawReact).toBe(true);
+
+    // Switch to Marcus while Sarah's reaction is still in flight and Marcus's initial reset GET is held.
+    await openConversation(page, 'Marcus Johnson');
+    await expect.poll(() => sawMarcusReset).toBe(true);
+
+    // Release Sarah's /api/react so Sarah's delayed loadMessages(sarahID, {poll: true}) fires while Marcus is loading.
+    const reactResponsePromise = page.waitForResponse(res => res.url().includes('/api/react') && res.status() === 200);
+    releaseReact();
+    await reactResponsePromise;
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+
+    // Fire a failing HTTP 500 poll on Marcus while Marcus's initial reset is still in flight.
+    failNextMarcusPoll = true;
+    await triggerConversationMessagesSSE(request, 'conv2', 'Marcus Johnson', '+14155550199', Date.now() + 1000);
+    await expect.poll(() => sawFailedMarcusPoll).toBe(true);
+
+    // Release Sarah's delayed poll (if any) and Marcus's initial reset; Marcus must render its messages, never stuck loading.
+    releaseSarahPoll();
+    releaseMarcusReset();
+    await expect(page.locator('#messages-area .msg')).not.toHaveCount(0);
+    await expect(page.locator('#messages-area .thread-placeholder')).toHaveCount(0);
+  } finally {
+    releaseReact();
+    releaseSarahPoll();
+    releaseMarcusReset();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
