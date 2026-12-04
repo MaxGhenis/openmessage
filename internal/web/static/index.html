@@ -9497,13 +9497,19 @@ body::after {
   }
 
   // ─── Message Status Indicator ───
+  function isSendingMessageStatus(status) {
+    if (!status) return false;
+    const s = String(status).toUpperCase();
+    return s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
+      s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
+      s.includes('NOT_DELIVERED_YET');
+  }
+
   function formatStatusIndicator(status) {
     if (!status) return '';
     const s = status.toUpperCase();
     // Sending states
-    if (s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
-        s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
-        s.includes('NOT_DELIVERED_YET')) {
+    if (isSendingMessageStatus(s)) {
       return '<span class="msg-status status-sending" title="Sending">\u23F3</span>';
     }
     // Read/displayed
@@ -10915,17 +10921,20 @@ body::after {
   function isTemporaryOutgoingMessage(message) {
     if (!message) return false;
     const id = String(message.MessageID || '');
-    return id.startsWith('tmp_') || (!!message.IsFromMe && String(message.Status || '') === 'OUTGOING_SENDING');
+    return id.startsWith('tmp_') || (!!message.IsFromMe && isSendingMessageStatus(message.Status));
   }
 
   function pruneMissingLatestTempMessages(existing, latest) {
     if (!existing.length || !latest.length) return existing;
-    const latestIDs = new Set(latest.map(m => String(m.MessageID || '')));
+    const latestIDs = new Set(latest.map(m => String((m && m.MessageID) || '')));
     const oldestLatestTS = Number(latest[0].TimestampMS || 0);
     const oldestLatestID = String(latest[0].MessageID || '');
     return existing.filter(m => {
+      if (!isTemporaryOutgoingMessage(m)) {
+        return true;
+      }
       const id = String((m && m.MessageID) || '');
-      if (!isTemporaryOutgoingMessage(m) || latestIDs.has(id)) {
+      if (latestIDs.has(id)) {
         return true;
       }
       if (latest.length < MESSAGE_PAGE_SIZE) {

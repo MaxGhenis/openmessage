@@ -3176,18 +3176,40 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
 
-test('prunes a UUID OUTGOING_SENDING media placeholder once the confirmed echo replaces it', async ({ page, request }) => {
+async function triggerConversationMessagesSSE(request, legacyConversationID, senderName, senderNumber, timestampMS) {
+  const response = await request.post('/_e2e/messages', {
+    data: {
+      body: 'echo trigger',
+      conversation_id: legacyConversationID,
+      sender_name: senderName,
+      sender_number: senderNumber,
+      timestamp_ms: timestampMS,
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+}
+
+function syntheticOutgoingMessage({ id, conversationID, timestampMS, status, body = '', mediaID = '', mimeType = '' }) {
+  const message = {
+    MessageID: id,
+    ConversationID: conversationID,
+    SenderName: 'Me',
+    SenderNumber: '+15551234567',
+    Body: body,
+    TimestampMS: timestampMS,
+    Status: status,
+    IsFromMe: true,
+    source_platform: 'sms',
+  };
+  if (mediaID) message.MediaID = mediaID;
+  if (mimeType) message.MimeType = mimeType;
+  return message;
+}
+
+test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even when the confirmed echo is newer', async ({ page, request }) => {
   const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
   const confirmedID = 'e2e-confirmed-17701';
-  const tinyPNG = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
-    'base64',
-  );
-  const sarahConversationID = await page.evaluate(async () => {
-    const response = await fetch('/api/conversations?limit=200');
-    const conversations = await response.json();
-    return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
-  });
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
 
   let phase = 'sending';
   const baseTS = Date.now();
@@ -3199,49 +3221,25 @@ test('prunes a UUID OUTGOING_SENDING media placeholder once the confirmed echo r
     await route.fulfill({
       status: 200,
       contentType: 'image/png',
-      body: tinyPNG,
+      body: onePixelPNG,
     });
   });
 
   await page.route(new RegExp(`/api/conversations/${sarahConversationID}/messages\\?`), async route => {
     const response = await route.fetch();
     const payload = await response.json();
-    const list = Array.isArray(payload) ? payload : (payload.messages || []);
-    const injected = phase === 'sending'
-      ? {
-          MessageID: placeholderID,
-          ConversationID: sarahConversationID,
-          SenderName: 'Me',
-          SenderNumber: '+15551234567',
-          Body: '',
-          TimestampMS: baseTS,
-          Status: 'OUTGOING_SENDING',
-          IsFromMe: true,
-          MediaID: 'e2e-media-17701',
-          MimeType: 'image/png',
-          source_platform: 'sms',
-        }
-      : {
-          MessageID: confirmedID,
-          ConversationID: sarahConversationID,
-          SenderName: 'Me',
-          SenderNumber: '+15551234567',
-          Body: '',
-          TimestampMS: baseTS + 500,
-          Status: 'OUTGOING_DISPLAYED',
-          IsFromMe: true,
-          MediaID: 'e2e-media-17701',
-          MimeType: 'image/png',
-          source_platform: 'sms',
-        };
-    // /api/conversations/:id/messages returns newest-first.
-    if (Array.isArray(payload)) {
-      payload.unshift(injected);
-    } else {
-      list.unshift(injected);
-      payload.messages = list;
-    }
-    await route.fulfill({ response, json: payload });
+    const injected = syntheticOutgoingMessage({
+      id: phase === 'sending' ? placeholderID : confirmedID,
+      conversationID: sarahConversationID,
+      timestampMS: phase === 'sending' ? baseTS : baseTS + 500,
+      status: phase === 'sending' ? 'OUTGOING_SENDING' : 'OUTGOING_DISPLAYED',
+      mediaID: 'e2e-media-17701',
+      mimeType: 'image/png',
+    });
+    // Return only [injected] so latest.length < MESSAGE_PAGE_SIZE and confirmed.TimestampMS > placeholder.TimestampMS,
+    // proving pruning relies on the short-thread branch rather than timestamp comparison.
+    const body = Array.isArray(payload) ? [injected] : { ...payload, messages: [injected] };
+    await route.fulfill({ response, json: body });
   });
 
   await openConversation(page, 'Sarah Chen');
@@ -3250,19 +3248,52 @@ test('prunes a UUID OUTGOING_SENDING media placeholder once the confirmed echo r
   await expect(placeholderMsg.locator('img')).toBeVisible();
 
   phase = 'confirmed';
-  // Trigger an SSE messages invalidation to run loadMessages(..., {poll: true}).
-  await request.post('/_e2e/messages', {
-    data: {
-      body: 'echo trigger',
-      conversation_id: sarahConversationID,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
-      timestamp_ms: baseTS + 1000,
-    },
-  });
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', baseTS + 1000);
 
   const confirmedMsg = page.locator(`#messages-area .msg[data-msg-id="${confirmedID}"]`);
   await expect(confirmedMsg).toHaveCount(1);
   await expect(confirmedMsg.locator('img')).toBeVisible();
+  await expect(placeholderMsg).toHaveCount(0);
+});
+
+test('prunes a UUID OUTGOING_SENDING text placeholder in a full-page thread once the confirmed echo arrives', async ({ page, request }) => {
+  const placeholderID = '9a6b31f2-1d6e-4f88-90b5-12a34c56d789';
+  const confirmedID = 'e2e-confirmed-17702';
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+
+  let phase = 'sending';
+  const baseTS = Date.now();
+  await page.route(new RegExp(`/api/conversations/${pagedConversationID}/messages\\?`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const payload = await response.json();
+    if (url.searchParams.has('before')) {
+      await route.fulfill({ response, json: payload });
+      return;
+    }
+    const list = Array.isArray(payload) ? payload : (payload.messages || []);
+    const injected = syntheticOutgoingMessage({
+      id: phase === 'sending' ? placeholderID : confirmedID,
+      conversationID: pagedConversationID,
+      timestampMS: phase === 'sending' ? baseTS : baseTS + 500,
+      status: phase === 'sending' ? 'OUTGOING_SENDING' : 'OUTGOING_DISPLAYED',
+      body: 'UUID text placeholder via MCP',
+    });
+    const nextList = [injected, ...list.filter(m => m.Body !== 'echo trigger')].slice(0, 100);
+    const body = Array.isArray(payload) ? nextList : { ...payload, messages: nextList };
+    await route.fulfill({ response, json: body });
+  });
+
+  await openConversation(page, 'Paged Thread');
+  const placeholderMsg = page.locator(`#messages-area .msg[data-msg-id="${placeholderID}"]`);
+  await expect(placeholderMsg).toHaveCount(1);
+  await expect(placeholderMsg).toContainText('UUID text placeholder via MCP');
+
+  phase = 'confirmed';
+  await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', baseTS + 1000);
+
+  const confirmedMsg = page.locator(`#messages-area .msg[data-msg-id="${confirmedID}"]`);
+  await expect(confirmedMsg).toHaveCount(1);
+  await expect(confirmedMsg).toContainText('UUID text placeholder via MCP');
   await expect(placeholderMsg).toHaveCount(0);
 });
