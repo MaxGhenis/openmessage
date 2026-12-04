@@ -1611,3 +1611,129 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 		t.Fatalf("wrong conversation err = %v, want ErrMessageNotFound", err)
 	}
 }
+
+func TestRecordOutgoingMessageRetargetsReferencesAndNormalizesCanonicalTimestamp(t *testing.T) {
+	store := newTestStore(t)
+
+	const conv1 = "signal:+15551111111"
+	const conv2 = "signal:+15552222222"
+	const canonicalTS = int64(1700000050123)
+	localID := signalLocalOutgoingMessageID(conv1, canonicalTS)
+
+	for _, c := range []string{conv1, conv2} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: c, Name: c, LastMessageTS: canonicalTS, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", c, err)
+		}
+	}
+
+	if err := store.UpsertMessage(&Message{
+		MessageID: localID, ConversationID: conv1, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "hello target", TimestampMS: canonicalTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed local message: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:reply-child", ConversationID: conv1, SenderName: "Peer",
+		Body: "replying to local", TimestampMS: canonicalTS + 100, ReplyToID: localID,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("seed reply child: %v", err)
+	}
+	if err := store.CreateScheduledMessage(&ScheduledMessage{
+		ID: "sched-reply", ConversationID: conv1, Body: "scheduled quote",
+		ReplyToID: localID, SendAt: canonicalTS + 5000, Status: ScheduleStatusPending,
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage(reply): %v", err)
+	}
+	if err := store.CreateScheduledMessage(&ScheduledMessage{
+		ID: "sched-sent", ConversationID: conv1, Body: "hello target",
+		SendAt: canonicalTS, Status: ScheduleStatusPending,
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage(sent): %v", err)
+	}
+	if err := store.MarkScheduledMessageSent("sched-sent", localID); err != nil {
+		t.Fatalf("MarkScheduledMessageSent: %v", err)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO outgoing_send_keys (idempotency_key, message_id) VALUES (?, ?)`,
+		"idem-1", localID,
+	); err != nil {
+		t.Fatalf("seed outgoing_send_keys: %v", err)
+	}
+
+	// Store canonical message with a skewed projector TimestampMS; RecordOutgoingMessage
+	// must normalize TimestampMS to canonicalTS, fold localID, and retarget all references.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      fmt.Sprintf("signal:%d", canonicalTS),
+		ConversationID: conv1,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "hello target",
+		TimestampMS:    canonicalTS + 9999,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", canonicalTS),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(conv1): %v", err)
+	}
+
+	canonicalID := fmt.Sprintf("signal:%d", canonicalTS)
+	if old, err := store.GetMessageByID(localID); err != nil || old != nil {
+		t.Fatalf("stale localID still exists = %+v, %v", old, err)
+	}
+	canonicalMsg, err := store.GetMessageByID(canonicalID)
+	if err != nil || canonicalMsg == nil {
+		t.Fatalf("GetMessageByID(canonical) = %+v, %v", canonicalMsg, err)
+	}
+	if canonicalMsg.TimestampMS != canonicalTS {
+		t.Fatalf("TimestampMS = %d, want canonical %d", canonicalMsg.TimestampMS, canonicalTS)
+	}
+
+	replyChild, _ := store.GetMessageByID("signal:reply-child")
+	if replyChild.ReplyToID != canonicalID {
+		t.Fatalf("reply_to_id = %q, want retargeted %q", replyChild.ReplyToID, canonicalID)
+	}
+	schedReply, _ := store.GetScheduledMessage("sched-reply")
+	if schedReply.ReplyToID != canonicalID {
+		t.Fatalf("scheduled reply_to_id = %q, want retargeted %q", schedReply.ReplyToID, canonicalID)
+	}
+	schedSent, _ := store.GetScheduledMessage("sched-sent")
+	if schedSent.SentMessageID != canonicalID {
+		t.Fatalf("scheduled sent_message_id = %q, want retargeted %q", schedSent.SentMessageID, canonicalID)
+	}
+	var keyMsgID string
+	if err := store.db.QueryRow(`SELECT message_id FROM outgoing_send_keys WHERE idempotency_key = 'idem-1'`).Scan(&keyMsgID); err != nil {
+		t.Fatalf("query outgoing_send_keys: %v", err)
+	}
+	if keyMsgID != canonicalID {
+		t.Fatalf("outgoing_send_keys message_id = %q, want retargeted %q", keyMsgID, canonicalID)
+	}
+
+	// Second conversation trying the same signal:<ts> must be scoped rather than overwriting conv1.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      canonicalID,
+		ConversationID: conv2,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "second recipient",
+		TimestampMS:    canonicalTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", canonicalTS),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(conv2): %v", err)
+	}
+	conv1After, _ := store.GetMessageByID(canonicalID)
+	if conv1After.ConversationID != conv1 || conv1After.Body != "hello target" {
+		t.Fatalf("conv1 canonical row clobbered = %+v", conv1After)
+	}
+	conv2Msgs, _ := store.GetMessagesByConversation(conv2, 10)
+	if len(conv2Msgs) != 1 || conv2Msgs[0].Body != "second recipient" {
+		t.Fatalf("conv2 messages = %+v, want scoped second recipient row", conv2Msgs)
+	}
+}

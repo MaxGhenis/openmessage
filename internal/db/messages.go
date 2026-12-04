@@ -132,7 +132,14 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 
 	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe {
 		if ts, ok := parseSignalTimestampMessageID(m.MessageID); ok {
-			if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts); err != nil {
+			m.TimestampMS = ts
+			if existing, err := getMessageByIDQuery(tx, m.MessageID); err != nil {
+				return err
+			} else if existing != nil && existing.ConversationID != "" && existing.ConversationID != m.ConversationID {
+				scopedID := signalLocalOutgoingMessageID(m.ConversationID, ts)
+				m.MessageID = scopedID
+				m.SourceID = strings.TrimPrefix(scopedID, "signal:")
+			} else if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts); err != nil {
 				return err
 			}
 		}
@@ -408,6 +415,10 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 
 type messageQueryRower interface {
 	QueryRow(query string, args ...any) *sql.Row
+}
+
+type messageExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
 }
 
 func getMessageByIDQuery(q messageQueryRower, messageID string) (*Message, error) {

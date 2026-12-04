@@ -53,12 +53,16 @@ func parseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return upsertConversationExec(s.db, c)
+}
+
+func upsertConversationExec(q messageExecer, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
+	_, err := q.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
@@ -76,8 +80,12 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 }
 
 func (s *Store) GetConversation(id string) (*Conversation, error) {
+	return getConversationQuery(s.db, id)
+}
+
+func getConversationQuery(q messageQueryRower, id string) (*Conversation, error) {
 	c := &Conversation{}
-	err := s.db.QueryRow(`
+	err := q.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
 		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)

@@ -253,20 +253,45 @@ function main() {
       )
     `;
 
+    const messagesSinceClauseSQL = `
+      AND (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) >= ?
+      ORDER BY (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) ASC, m.id ASC
+    `;
+
     const messages = sinceMS > 0
-      ? db.prepare(
-          messagesSQL +
-            `
-              AND (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) >= ?
-              ORDER BY (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) ASC, m.id ASC
-            `
-        ).all([sinceMS])
+      ? db.prepare(messagesSQL + messagesSinceClauseSQL).all([sinceMS])
       : db.prepare(
           messagesSQL +
             `
               ORDER BY (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) ASC, m.id ASC
             `
         ).all();
+
+    const attColumns = new Set(db.pragma('table_info(message_attachments)').map((col) => col.name));
+    if (attColumns.has('localKey') && messages.length > 0) {
+      const localKeyByMessage = new Map();
+      const keyRows = db.prepare(`
+        SELECT ma.messageId AS message_id, COALESCE(ma.localKey, '') AS local_key
+        FROM message_attachments ma
+        JOIN (
+          SELECT messageId, MIN(rowid) AS first_rowid
+          FROM message_attachments
+          GROUP BY messageId
+        ) first
+          ON first.messageId = ma.messageId
+         AND first.first_rowid = ma.rowid
+        WHERE COALESCE(ma.localKey, '') <> ''
+      `).all();
+      for (const row of keyRows) {
+        localKeyByMessage.set(row.message_id, row.local_key);
+      }
+      for (const msg of messages) {
+        const localKey = localKeyByMessage.get(msg.id);
+        if (localKey) {
+          msg.attachment_local_key = localKey;
+        }
+      }
+    }
 
     process.stdout.write(JSON.stringify({ conversations, messages }));
   } finally {

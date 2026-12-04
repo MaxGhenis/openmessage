@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -3389,6 +3390,32 @@ func TestHandleSentMessageDoesNotDeleteSignalDesktopAttachmentAndCleansBridgeCac
 		t.Fatalf("Signal Desktop attachment was deleted during replay: %v", err)
 	}
 
+	// Failed/unstored replay must preserve the readable bridge attachment instead of
+	// replacing it with an unavailable signalatt: reference and deleting bridgeFile.
+	failedReplay := strings.Join([]string{
+		"WARN  AttachmentHelper - Failed to download attachment (remote-failed), ignoring",
+		`{"account":"+15551230000","envelope":{"timestamp":1700000500000,"syncMessage":{"sentMessage":{"timestamp":1700000500000,"destinationNumber":"+15551234567","attachments":[{"contentType":"image/png","id":"remote-failed.png"}]}}}}`,
+	}, "\n") + "\n"
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(failedReplay)); err != nil {
+		t.Fatalf("handleReceiveOutput(failed replay): %v", err)
+	}
+	if _, err := os.Stat(bridgeFile); err != nil {
+		t.Fatalf("bridge cache attachment deleted despite failed remote download: %v", err)
+	}
+	keptMsg, err := store.GetMessageByID("signal:1700000500000")
+	if err != nil || keptMsg == nil || keptMsg.MediaID != encodeSignalLocalAttachmentRef(bridgeFile) {
+		t.Fatalf("bridge media after failed replay = %+v, want preserved signallocal ref", keptMsg)
+	}
+
+	// Once signal-cli has stored the attachment file in <configDir>/attachments,
+	// replay upgrades to signalatt: and cleans up the bridge outgoing-attachments cache.
+	storedAttDir := filepath.Join(configDir, "attachments")
+	if err := os.MkdirAll(storedAttDir, 0o700); err != nil {
+		t.Fatalf("mkdir storedAttDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(storedAttDir, "remote-bridge-1"), []byte("remote-bytes"), 0o600); err != nil {
+		t.Fatalf("write stored signal-cli attachment: %v", err)
+	}
 	bridgeReplay := `{"account":"+15551230000","envelope":{"timestamp":1700000500000,"syncMessage":{"sentMessage":{"timestamp":1700000500000,"destinationNumber":"+15551234567","attachments":[{"contentType":"image/png","id":"remote-bridge-1"}]}}}}`
 	if err := bridge.handleReceiveOutput("+15551230000", []byte(bridgeReplay+"\n")); err != nil {
 		t.Fatalf("handleReceiveOutput(bridge replay): %v", err)
@@ -3621,6 +3648,108 @@ func TestCloseDuringSignalPairingSkipsPostCancelAccountProbe(t *testing.T) {
 	}
 	if got := probeCalls.Load(); got != 0 {
 		t.Fatalf("post-cancel account probe calls = %d, want 0", got)
+	}
+}
+
+func TestHandleSentMessageMultiRecipientDoesNotOverwriteFirstConversation(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+	const sharedTS = int64(1700000777123)
+	first := fmt.Sprintf(`{"account":"+15551230000","envelope":{"timestamp":%d,"syncMessage":{"sentMessage":{"timestamp":%d,"message":"broadcast note","destinationNumber":"+15551111111"}}}}`, sharedTS, sharedTS)
+	second := fmt.Sprintf(`{"account":"+15551230000","envelope":{"timestamp":%d,"syncMessage":{"sentMessage":{"timestamp":%d,"message":"broadcast note","destinationNumber":"+15552222222"}}}}`, sharedTS, sharedTS)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(first+"\n"+second+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(): %v", err)
+	}
+
+	firstMsgs, err := store.GetMessagesByConversation("signal:+15551111111", 10)
+	if err != nil || len(firstMsgs) != 1 || firstMsgs[0].Body != "broadcast note" {
+		t.Fatalf("first conversation messages = %+v, %v; want 1 preserved message", firstMsgs, err)
+	}
+	secondMsgs, err := store.GetMessagesByConversation("signal:+15552222222", 10)
+	if err != nil || len(secondMsgs) != 1 || secondMsgs[0].Body != "broadcast note" {
+		t.Fatalf("second conversation messages = %+v, %v; want 1 preserved message", secondMsgs, err)
+	}
+	if firstMsgs[0].MessageID == secondMsgs[0].MessageID {
+		t.Fatalf("expected distinct scoped IDs across conversations, both got %q", firstMsgs[0].MessageID)
+	}
+}
+
+func TestHandleSentMessageReplayDoesNotClobberLiveEditOutside25Rows(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const convoID = "signal:+15551234567"
+	const targetTS = int64(1700000001000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID, Name: "Taylor", LastMessageTS: targetTS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: fmt.Sprintf("signal:%d", targetTS), ConversationID: convoID,
+		SenderName: "Me", SenderNumber: "+15551230000", Body: "original",
+		TimestampMS: targetTS, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+		SourceID: fmt.Sprintf("%d", targetTS),
+	}); err != nil {
+		t.Fatalf("seed original: %v", err)
+	}
+
+	// Push 30 newer messages past the 25-row window, then apply an edit live.
+	for i := 1; i <= 30; i++ {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: fmt.Sprintf("signal:pad-%d", i), ConversationID: convoID,
+			SenderName: "Taylor", SenderNumber: "+15551234567", Body: fmt.Sprintf("pad %d", i),
+			TimestampMS: targetTS + int64(i)*1000, Status: "received", SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("seed pad %d: %v", i, err)
+		}
+	}
+
+	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+	editEnv := fmt.Sprintf(`{"account":"+15551230000","envelope":{"timestamp":%d,"syncMessage":{"sentMessage":{"destinationNumber":"+15551234567","editMessage":{"targetSentTimestamp":%d,"dataMessage":{"timestamp":%d,"message":"edited body"}}}}}}`, targetTS+50000, targetTS, targetTS+50000)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(editEnv+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(edit): %v", err)
+	}
+
+	// Now replay the original unedited SentMessage transcript.
+	replay := fmt.Sprintf(`{"account":"+15551230000","envelope":{"timestamp":%d,"syncMessage":{"sentMessage":{"timestamp":%d,"message":"original","destinationNumber":"+15551234567"}}}}`, targetTS, targetTS)
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(replay+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(replay): %v", err)
+	}
+
+	got, err := store.GetMessageByID(fmt.Sprintf("signal:%d", targetTS))
+	if err != nil || got == nil {
+		t.Fatalf("GetMessageByID(): %+v, %v", got, err)
+	}
+	if got.Body != "edited body" {
+		t.Fatalf("Body after replay = %q, want live edit %q preserved", got.Body, "edited body")
+	}
+}
+
+func TestBridgeSendTextLaunchErrorIsNotDispatched(t *testing.T) {
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+	}
+	originalRun := runSignalCLI
+	defer func() { runSignalCLI = originalRun }()
+	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+		return nil, &exec.Error{Name: "signal-cli", Err: exec.ErrNotFound}
+	}
+
+	_, err := bridge.SendText("signal:+15551234567", "hello", "")
+	if err == nil || !IsCommandError(err) || !IsSendNotDispatchedError(err) {
+		t.Fatalf("SendText(exec.Error) = %v, want CommandError + IsSendNotDispatchedError", err)
 	}
 }
 
