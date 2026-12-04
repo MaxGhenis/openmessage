@@ -534,12 +534,9 @@ func (a *v1API) outboxMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer reader.Close()
-	data, err := io.ReadAll(reader)
-	if err != nil {
+	if err := writeBlobMediaReaderResponse(w, r, reader, attachment.Filename, attachment.MIME, attachment.BlobHash); err != nil {
 		a.writeError(w, err)
-		return
 	}
-	writeMediaResponse(w, data, attachment.Filename, attachment.MIME)
 }
 
 func (a *v1API) messageAttachment(w http.ResponseWriter, r *http.Request) {
@@ -797,6 +794,10 @@ func v1ErrorResponse(err error) (int, string) {
 		errors.Is(err, media.ErrNotFound),
 		errors.Is(err, fs.ErrNotExist):
 		return http.StatusNotFound, "not found"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "request timed out"
+	case errors.Is(err, context.Canceled):
+		return 499, "request canceled"
 	case errors.Is(err, messaging.ErrInvalidCommand):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, messaging.ErrTooLarge), errors.Is(err, media.ErrTooLarge):
@@ -889,18 +890,56 @@ func pendingResponse(delivery messaging.PendingDelivery) v1PendingResponse {
 	return response
 }
 
-func writeV2BlobMediaResponse(w http.ResponseWriter, blobs *blob.BlobStore, message *db.Message) error {
+func writeV2BlobMediaResponse(w http.ResponseWriter, r *http.Request, blobs *blob.BlobStore, message *db.Message) error {
 	hash := strings.TrimPrefix(message.MediaID, "v2blob:")
 	reader, err := blobs.Open(blob.BlobRef{Hash: hash})
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
+	return writeBlobMediaReaderResponse(w, r, reader, "", message.MimeType, hash)
+}
+
+func writeMediaReaderResponse(w http.ResponseWriter, r *http.Request, reader io.Reader, filename, declaredMIME string) error {
+	return writeBlobMediaReaderResponse(w, r, reader, filename, declaredMIME, "")
+}
+
+func writeBlobMediaReaderResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	reader io.Reader,
+	filename, declaredMIME, blobHash string,
+) error {
+	if reader == nil {
+		return fmt.Errorf("media reader is nil")
+	}
+	if rs, ok := reader.(io.ReadSeeker); ok {
+		sniff := make([]byte, 512)
+		n, err := io.ReadFull(rs, sniff)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return err
+		}
+		var size int64 = -1
+		if r == nil {
+			if end, seekErr := rs.Seek(0, io.SeekEnd); seekErr == nil {
+				size = end
+			}
+		}
+		if _, err := rs.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
+		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+		setBlobValidators(w, blobHash)
+		serveMediaReadSeeker(w, r, rs, size)
+		return nil
+	}
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return err
 	}
-	writeMediaResponse(w, data, "", message.MimeType)
+	setBlobValidators(w, blobHash)
+	writeMediaResponse(w, r, data, filename, declaredMIME)
 	return nil
 }
 
@@ -918,31 +957,51 @@ func mirrorV2ReadCursor(
 }
 
 func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader io.Reader, descriptor media.Descriptor) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	// The URL names a message's attachment, not particular bytes (an import
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Set("Content-Type", descriptor.MIME)
-	w.Header().Set(
-		"Content-Disposition",
-		string(descriptor.Disposition)+`; filename="`+sanitizeMediaFilename(descriptor.Filename)+`"`,
-	)
-	if descriptor.Ref.Hash != "" {
-		etag := `"` + descriptor.Ref.Hash + `"`
-		w.Header().Set("ETag", etag)
-		w.Header().Set(importSHA256Header, descriptor.Ref.Hash)
-		if r != nil && etagMatches(r.Header.Get("If-None-Match"), etag) {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
+	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	etag := setBlobValidators(w, descriptor.Ref.Hash)
+	if reader == nil {
+		return
 	}
+	if rs, ok := reader.(io.ReadSeeker); ok {
+		serveMediaReadSeeker(w, r, rs, descriptor.Size)
+		return
+	}
+	if handleNonSeekableIfNoneMatch(w, r, etag) {
+		return
+	}
+	w.Header().Set("Accept-Ranges", "none")
 	if descriptor.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(descriptor.Size, 10))
 	}
-	_, _ = io.Copy(w, reader)
+	if r == nil || r.Method != http.MethodHead {
+		_, _ = io.Copy(w, reader)
+	}
+}
+
+func setBlobValidators(w http.ResponseWriter, blobHash string) string {
+	if blobHash == "" {
+		return ""
+	}
+	etag := `"` + blobHash + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set(importSHA256Header, blobHash)
+	return etag
+}
+
+func handleNonSeekableIfNoneMatch(w http.ResponseWriter, r *http.Request, etag string) bool {
+	if etag == "" || r == nil || !etagMatches(r.Header.Get("If-None-Match"), etag) {
+		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		w.Header().Del("Content-Type")
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	w.WriteHeader(http.StatusPreconditionFailed)
+	return true
 }
 
 // etagMatches reports whether an If-None-Match header names etag (weak

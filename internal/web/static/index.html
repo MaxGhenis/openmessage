@@ -1609,7 +1609,33 @@ html, body {
   display: block;
 }
 
+.msg-media-loading.is-deferred .spinner,
 .msg-media-loading.is-error .spinner {
+  display: none;
+}
+
+.msg-media-load-btn {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg-surface, var(--bg-primary));
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.msg-media-load-btn:hover {
+  border-color: var(--accent);
+}
+
+.msg-media-load-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.msg-media-loading:not(.is-deferred) .msg-media-load-btn,
+.msg-media-loading.is-error .msg-media-load-btn {
   display: none;
 }
 
@@ -6106,6 +6132,8 @@ body::after {
   const googleAvatarCache = new Map();
   const googleAvatarInflight = new Map();
   const pendingMediaLoaderTimers = new WeakMap();
+  const observedDeferredVideos = new WeakSet();
+  let deferredVideoObserver = null;
   const pdfPreviewObjectURLs = new WeakMap();
 
   // ─── DOM refs ───
@@ -6961,6 +6989,28 @@ body::after {
     return loader && loader.classList && loader.classList.contains('msg-media-loading') ? loader : null;
   }
 
+  function ensureMediaLoader(el, kind) {
+    const existing = mediaLoaderFor(el);
+    if (existing) return existing;
+    const parent = el && el.parentElement;
+    if (!parent) return null;
+    const loader = document.createElement('div');
+    loader.className = 'msg-media-loading';
+    const msgNode = el.closest('[data-msg-id]');
+    if (msgNode && msgNode.dataset.msgId) {
+      loader.dataset.msgId = msgNode.dataset.msgId;
+    }
+    loader.dataset.kind = kind;
+    const spinner = document.createElement('div');
+    spinner.className = 'spinner';
+    const text = document.createElement('span');
+    text.className = 'msg-media-loading-text';
+    text.textContent = kind === 'video' ? 'Fetching video...' : 'Fetching image...';
+    loader.append(spinner, text);
+    parent.insertBefore(loader, el);
+    return loader;
+  }
+
   function clearMediaLoaderTimer(loader) {
     if (!loader) return;
     const timer = pendingMediaLoaderTimers.get(loader);
@@ -6973,11 +7023,12 @@ body::after {
   function scheduleMediaLoaderLabels(root = document) {
     if (!root || !root.querySelectorAll) return;
     root.querySelectorAll('.msg-media-loading').forEach((loader) => {
+      if (loader.classList.contains('is-deferred')) return;
       if (loader.dataset.labelScheduled === '1') return;
       loader.dataset.labelScheduled = '1';
       const timer = setTimeout(() => {
         pendingMediaLoaderTimers.delete(loader);
-        if (!loader.isConnected || loader.classList.contains('is-error')) return;
+        if (!loader.isConnected || loader.classList.contains('is-error') || loader.classList.contains('is-deferred')) return;
         loader.classList.add('show-label');
       }, MEDIA_LOADER_LABEL_DELAY_MS);
       pendingMediaLoaderTimers.set(loader, timer);
@@ -6986,12 +7037,21 @@ body::after {
 
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
-    delete el.dataset.mediaRetries;
-    delete el.dataset.mediaHeadOk;
-    if (el.tagName === 'IMG') el.style.display = '';
+    if (el.tagName !== 'VIDEO') {
+      // Keep video retry/HEAD budget on the node so post-metadata decode errors
+      // (where headers re-parse on ?retry=1) still hit the retry cap instead of
+      // resetting and looping every 2s.
+      delete el.dataset.mediaRetries;
+      delete el.dataset.mediaHeadOk;
+    }
+    el.style.display = '';
     const loader = mediaLoaderFor(el);
     clearMediaLoaderTimer(loader);
     if (loader) loader.remove();
+    if (el.tagName === 'VIDEO' && el.dataset.autoplayOnLoad === '1') {
+      delete el.dataset.autoplayOnLoad;
+      el.play().catch(() => {});
+    }
   }
 
   // On a v2 store a failed attachment load asks the server why before giving
@@ -7016,12 +7076,13 @@ body::after {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
+    delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
-    if (el.tagName === 'IMG') el.style.display = 'none';
-    const loader = mediaLoaderFor(el);
+    el.style.display = 'none';
+    const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
-    loader.classList.remove('show-label');
+    loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
   }
@@ -7071,11 +7132,12 @@ body::after {
       return;
     }
     mediaRetriesInFlight.add(el);
-    if (el.tagName === 'IMG') el.style.display = 'none';
-    const loader = mediaLoaderFor(el);
+    delete el.dataset.mediaLoaded;
+    el.style.display = 'none';
+    const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (loader) {
-      loader.classList.remove('is-error');
+      loader.classList.remove('is-deferred', 'is-error');
       loader.classList.add('show-label');
       setMediaLoaderLabel(loader, kind === 'video' ? 'Waiting for video...' : 'Waiting for image...');
     }
@@ -7095,20 +7157,90 @@ body::after {
     }, delay);
   }
 
+  function getDeferredVideoObserver() {
+    if (deferredVideoObserver || typeof IntersectionObserver !== 'function') {
+      return deferredVideoObserver;
+    }
+    deferredVideoObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        const container = entry.target;
+        deferredVideoObserver.unobserve(container);
+        if (!container || !container.isConnected) return;
+        const video = container.querySelector('video[data-media-src]');
+        if (video) activateDeferredVideo(video);
+      });
+    }, {
+      root: $messagesArea || null,
+      rootMargin: '400px 0px',
+    });
+    return deferredVideoObserver;
+  }
+
+  function activateDeferredVideo(el, { autoplay = false } = {}) {
+    if (!el || el.tagName !== 'VIDEO' || !el.isConnected) return;
+    if (autoplay) {
+      el.dataset.autoplayOnLoad = '1';
+    }
+    if (el.dataset.mediaFailed === 'true' || el.dataset.mediaActivated === 'true' || el.getAttribute('src')) {
+      if (autoplay && el.dataset.mediaLoaded === 'true') {
+        delete el.dataset.autoplayOnLoad;
+        el.play().catch(() => {});
+      }
+      return;
+    }
+    const src = el.dataset.mediaSrc || '';
+    if (!src) return;
+    el.dataset.mediaActivated = 'true';
+    const loader = mediaLoaderFor(el);
+    if (loader) {
+      loader.classList.remove('is-deferred');
+      scheduleMediaLoaderLabels(loader.parentElement);
+    }
+    el.src = src;
+    el.load();
+  }
+
   function hydrateMediaElements(root = document) {
     if (!root || !root.querySelectorAll) return;
+    const videoObserver = getDeferredVideoObserver();
     root.querySelectorAll('.msg-media img, .msg-media video').forEach((el) => {
       const kind = el.tagName === 'VIDEO' ? 'video' : 'image';
       if (el.dataset.mediaHydrated !== 'true') {
         el.dataset.mediaHydrated = 'true';
-        el.addEventListener('load', () => handleMediaLoad(el));
-        el.addEventListener('loadeddata', () => {
-          if (el.tagName === 'VIDEO') {
-            el.style.display = 'block';
+        el.addEventListener('load', () => {
+          if (!el.error) handleMediaLoad(el);
+        });
+        el.addEventListener('loadedmetadata', () => {
+          if (el.tagName === 'VIDEO' && !el.error) {
+            handleMediaLoad(el);
           }
-          handleMediaLoad(el);
+        });
+        el.addEventListener('loadeddata', () => {
+          if (!el.error) handleMediaLoad(el);
         });
         el.addEventListener('error', () => handleMediaError(el, kind));
+      }
+      if (el.tagName === 'VIDEO' && !el.getAttribute('src') && el.dataset.mediaSrc && el.dataset.mediaFailed !== 'true') {
+        const container = el.parentElement;
+        const loader = mediaLoaderFor(el);
+        const loadBtn = loader ? loader.querySelector('.msg-media-load-btn') : null;
+        if (loadBtn && loadBtn.dataset.bound !== '1') {
+          loadBtn.dataset.bound = '1';
+          loadBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (container && videoObserver) videoObserver.unobserve(container);
+            activateDeferredVideo(el, { autoplay: true });
+          });
+        }
+        if (videoObserver && container) {
+          if (!observedDeferredVideos.has(el)) {
+            observedDeferredVideos.add(el);
+            videoObserver.observe(container);
+          }
+        } else {
+          activateDeferredVideo(el);
+        }
       }
       if (el.tagName === 'IMG' && el.complete && el.naturalWidth > 0) {
         handleMediaLoad(el);
@@ -7117,9 +7249,10 @@ body::after {
         // with no intrinsic size is complete with naturalWidth 0 too, so this
         // runs once for it at most: the reload's load event marks it loaded.
         handleMediaError(el, kind);
-      } else if (el.tagName === 'VIDEO' && el.readyState >= 2) {
-        el.style.display = 'block';
+      } else if (el.tagName === 'VIDEO' && el.readyState >= 1 && !el.error && el.dataset.mediaLoaded !== 'true' && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
         handleMediaLoad(el);
+      } else if (el.tagName === 'VIDEO' && el.error && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
+        handleMediaError(el, kind);
       }
     });
   }
@@ -9973,13 +10106,13 @@ body::after {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
     saveQueuedSends();
-    await deletePendingSendFile(id);
     if (item && activeConvoId === item.conversation_id) {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
       updateLoadedMessageBounds();
       lastThreadSignature = null;
       renderLoadedMessages({stickToBottom: true});
     }
+    await deletePendingSendFile(id);
   }
 
   async function enqueueQueuedSend(item, file = null) {
@@ -10954,6 +11087,8 @@ body::after {
       msg.MediaID || '',
       msg.MimeType || '',
       msg.media_version || '',
+      msg.media_unavailable || '',
+      msg._pendingFileURL || '',
       msg.Body || '',
       sourcePlatformOf(msg),
       state.v2Primary === true && String(msg.Status || '').toUpperCase() === 'SENT' ? 'v2-sent' : '',
@@ -11174,9 +11309,10 @@ body::after {
         }
         html += `</div>`;
       } else if (hasMediaID && isVideo && mediaSrc) {
+        const eagerVideo = !!message._pendingSend;
         html += `<div class="msg-media">`;
-        html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span></div>`;
-        html += `<video src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" preload="none" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+        html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(message.MessageID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">Fetching video...</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
+        html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
         html += `<div class="msg-media msg-document-preview">`;
@@ -11704,6 +11840,12 @@ body::after {
 
   $messagesArea.addEventListener('load', (event) => {
     if (event.target instanceof HTMLImageElement) {
+      scheduleThreadBottomScroll();
+    }
+  }, true);
+
+  $messagesArea.addEventListener('loadedmetadata', (event) => {
+    if (event.target instanceof HTMLVideoElement) {
       scheduleThreadBottomScroll();
     }
   }, true);
