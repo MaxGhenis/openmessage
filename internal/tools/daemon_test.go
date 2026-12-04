@@ -220,7 +220,6 @@ func TestDaemonSendToConversationLegacyDaemon(t *testing.T) {
 
 func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 	options := Options{Daemon: daemonClientFor(t, v2DaemonHandler(t, "confirmed"))}
-	handler := daemonSendMessageHandler(options)
 
 	t.Run("whatsapp and signal typed recipients resolve canonical v2 ids via daemon", func(t *testing.T) {
 		cases := []struct {

@@ -65,6 +65,9 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if err := json.Unmarshal([]byte(phonesRaw), &phones); err != nil {
 			return errorResult(fmt.Sprintf("phone_numbers must be a JSON array of strings: %v", err)), nil
 		}
+		if len(phones) < 2 {
+			return errorResult("phone_numbers must contain at least 2 numbers for a group message"), nil
+		}
 		distinctPhones := make([]string, 0, len(phones))
 		seenPhones := make(map[string]struct{}, len(phones))
 		for _, p := range phones {

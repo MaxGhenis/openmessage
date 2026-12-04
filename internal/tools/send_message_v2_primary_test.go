@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -250,13 +249,6 @@ func TestSendMessageInProcessV2PrimaryWhatsAppNormalizesPeerToE164(t *testing.T)
 	harness := newV2ToolHarness(t, v2ToolSendStep{
 		result: bridge.SendResult{RemoteMessageID: "wa-remote-1"},
 	})
-	// Route whatsapp-primary through the harness registry.
-	waRegistry := &v2ToolRegistry{
-		accountID: "whatsapp-primary",
-		text:      harness.sender,
-		media:     harness.media,
-	}
-	_ = waRegistry // verified directly via EnsureConversation in v2wire tests; verify sendMessageHandler creates e164 peer:
 	deps := harness.deps
 	deps.V2Primary = true
 	handler := sendMessageHandler(harness.app, &deps)
@@ -275,7 +267,7 @@ func TestSendMessageInProcessV2PrimaryWhatsAppNormalizesPeerToE164(t *testing.T)
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(): %v", err)
 	}
-	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKindE164 || peers[0].CanonicalValue != "+15555550105" {
+	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550105" {
 		t.Fatalf("whatsapp peers = %+v, want e164 +15555550105", peers)
 	}
 }

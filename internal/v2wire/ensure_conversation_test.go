@@ -345,7 +345,7 @@ func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *te
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(phone): %v", err)
 	}
-	if len(phonePeers) != 1 || phonePeers[0].Kind != sqlite.IdentityKindE164 || phonePeers[0].CanonicalValue != "+15555550105" {
+	if len(phonePeers) != 1 || phonePeers[0].Kind != sqlite.IdentityKind("e164") || phonePeers[0].CanonicalValue != "+15555550105" {
 		t.Fatalf("whatsapp phone peers = %+v, want e164 +15555550105", phonePeers)
 	}
 
@@ -362,7 +362,7 @@ func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *te
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(lid): %v", err)
 	}
-	if len(lidPeers) != 1 || lidPeers[0].Kind != sqlite.IdentityKindJID || lidPeers[0].CanonicalValue != "999000111@lid" {
+	if len(lidPeers) != 1 || lidPeers[0].Kind != sqlite.IdentityKind("jid") || lidPeers[0].CanonicalValue != "999000111@lid" {
 		t.Fatalf("whatsapp lid peers = %+v, want jid 999000111@lid", lidPeers)
 	}
 }

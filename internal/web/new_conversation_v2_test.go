@@ -264,7 +264,7 @@ func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 			account:      "signal-primary",
 			remote:       "signal:+15555550103",
 			wantKind:     sqlite.ConversationKindDirect,
-			wantPeerKind: sqlite.IdentityKindE164,
+			wantPeerKind: sqlite.IdentityKind("e164"),
 			wantPeerVal:  "+15555550103",
 		},
 		{
@@ -274,7 +274,7 @@ func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 			account:      "signal-primary",
 			remote:       "signal:8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
 			wantKind:     sqlite.ConversationKindDirect,
-			wantPeerKind: sqlite.IdentityKindSignalACI,
+			wantPeerKind: sqlite.IdentityKind("signal_aci"),
 			wantPeerVal:  "8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
 		},
 		{
@@ -292,7 +292,7 @@ func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 			account:      "whatsapp-primary",
 			remote:       "whatsapp:15555550103@s.whatsapp.net",
 			wantKind:     sqlite.ConversationKindDirect,
-			wantPeerKind: sqlite.IdentityKindE164,
+			wantPeerKind: sqlite.IdentityKind("e164"),
 			wantPeerVal:  "+15555550103",
 		},
 		{
@@ -302,7 +302,7 @@ func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 			account:      "whatsapp-primary",
 			remote:       "whatsapp:999000111@lid",
 			wantKind:     sqlite.ConversationKindDirect,
-			wantPeerKind: sqlite.IdentityKindJID,
+			wantPeerKind: sqlite.IdentityKind("jid"),
 			wantPeerVal:  "999000111@lid",
 		},
 		{
