@@ -1,86 +1,151 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
-type fixtureGoogleTextClient func() (*gmproto.SendMessageResponse, error)
+type fixtureGoogleTextClient func(*gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 
 func (fixtureGoogleTextClient) GetConversation(string) (*gmproto.Conversation, error) {
-	return &gmproto.Conversation{}, nil
+	return &gmproto.Conversation{
+		Participants: []*gmproto.Participant{{IsMe: true, ID: &gmproto.SmallInfo{Number: "fixture-participant"}, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}}},
+	}, nil
 }
 
-func (send fixtureGoogleTextClient) SendMessage(*gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
-	return send()
+func (send fixtureGoogleTextClient) SendMessage(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	return send(req)
 }
 
-func TestLegacyGoogleTextSendStoresOnlySyncedMessage(t *testing.T) {
+func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 	for _, tc := range []struct {
 		name, route, body string
-		echoBeforeAck     bool
+		before, untagged  bool
 	}{
-		{"echo before acknowledgement", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, true},
-		{"echo after acknowledgement", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false},
-		{"draft send", "/api/drafts/send", `{"draft_id":"draft","body":"fixture"}`, true},
+		{"early tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","reply_to_id":"quoted","idempotency_key":"fixture-key"}`, true, false},
+		{"early untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, true, true},
+		{"delayed tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, false},
+		{"delayed untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, true},
+		{"edited draft has no echo at ACK", "/api/drafts/send", `{"draft_id":"draft","body":"fixture"}`, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var store *db.Store
-			echo := &db.Message{MessageID: "123", ConversationID: "thread", Body: "fixture",
-				IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1000}
+			const thread = "thread"
+			var handler *client.EventHandler
+			var tmpID string
+			wantReply := ""
+			if strings.Contains(tc.body, "quoted") {
+				wantReply = "quoted"
+			}
+			echo := func() {
+				tag := tmpID
+				if tc.untagged {
+					tag = ""
+				}
+				handler.Handle(&libgm.WrappedMessage{Message: &gmproto.Message{
+					MessageID: "123", ConversationID: thread, TmpID: tag,
+					Timestamp:         time.Now().UnixMicro(),
+					SenderParticipant: &gmproto.Participant{IsMe: true},
+					MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: "fixture"},
+					}}},
+				}})
+			}
 			calls := 0
-			ts := newTestServerWithOptions(t, APIOptions{googleText: fixtureGoogleTextClient(func() (*gmproto.SendMessageResponse, error) {
+			ts := newTestServerWithOptions(t, APIOptions{googleText: fixtureGoogleTextClient(func(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 				calls++
-				if tc.echoBeforeAck {
-					if err := store.UpsertMessage(echo); err != nil {
-						return nil, err
-					}
+				tmpID = req.GetTmpID()
+				payload := req.GetMessagePayload()
+				if tmpID == "" || (tc.route == "/api/send" && tmpID != "fixture-key") ||
+					req.GetConversationID() != thread || payload.GetConversationID() != thread ||
+					payload.GetTmpID() != tmpID || payload.GetTmpID2() != tmpID ||
+					payload.GetParticipantID() != "fixture-participant" || req.GetSIMPayload().GetSIMNumber() != 1 ||
+					req.GetReply().GetMessageID() != wantReply ||
+					len(payload.GetMessageInfo()) != 1 || payload.GetMessageInfo()[0].GetMessageContent().GetContent() != "fixture" {
+					t.Errorf("unexpected outbound request: %v", req)
+				}
+				if tc.before {
+					echo()
 				}
 				return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
 			})})
-			store = ts.store
-			if err := store.UpsertConversation(&db.Conversation{ConversationID: "thread"}); err != nil {
+			store := ts.store
+			handler = &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+			if err := store.UpsertConversation(&db.Conversation{ConversationID: thread}); err != nil {
 				t.Fatal(err)
 			}
 			if tc.route == "/api/drafts/send" {
-				if err := store.UpsertDraft(&db.Draft{DraftID: "draft", ConversationID: "thread", Body: "fixture"}); err != nil {
+				if err := store.UpsertDraft(&db.Draft{DraftID: "draft", ConversationID: thread, Body: "original, not sent"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			post := func() {
+			post := func(deduplicated bool) {
 				t.Helper()
 				resp, err := http.Post(ts.server.URL+tc.route, "application/json", strings.NewReader(tc.body))
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("send HTTP %d", resp.StatusCode)
+				var payload struct {
+					Success, Deduplicated bool
+					Status                string
+					MessageID             string `json:"message_id"`
 				}
-			}
-			post()
-			if !tc.echoBeforeAck {
-				rows, err := store.GetMessagesByConversation("thread", 10)
-				if err != nil || len(rows) != 0 {
-					t.Fatalf("stored %d rows before echo, err=%v", len(rows), err)
-				}
-				if err := store.UpsertMessage(echo); err != nil {
+				if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 					t.Fatal(err)
 				}
+				if resp.StatusCode != http.StatusOK || !payload.Success || payload.Status != "SUCCESS" ||
+					payload.MessageID != tmpID || payload.Deduplicated != deduplicated {
+					t.Fatalf("unexpected response HTTP %d: %+v", resp.StatusCode, payload)
+				}
+			}
+			list := func(pending bool) []*db.Message {
+				t.Helper()
+				url := ts.server.URL + "/api/conversations/thread/messages"
+				if pending {
+					url += "?include_pending=1"
+				}
+				resp, err := http.Get(url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				var messages []*db.Message
+				if err := json.NewDecoder(resp.Body).Decode(&messages); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("load thread HTTP %d: %v", resp.StatusCode, err)
+				}
+				return messages
+			}
+			post(false)
+			if tc.route == "/api/send" {
+				post(true)
+			} else if draft, err := store.GetDraft("draft"); err != nil || draft != nil {
+				t.Fatalf("draft not retired at acknowledgment: %v, %v", draft, err)
+			}
+			if !tc.before {
+				if canonical := list(false); len(canonical) != 0 {
+					t.Fatalf("pending text leaked into canonical list: %+v", canonical)
+				}
+				if visible := list(true); len(visible) != 1 || !visible[0].AcknowledgedPending || visible[0].Body != "fixture" || visible[0].MessageID != tmpID {
+					t.Fatalf("submitted text not visible while echo is missing: %v", visible)
+				}
+				echo()
 			}
 			if tc.route == "/api/send" {
-				post()
-			} else if draft, err := store.GetDraft("draft"); err != nil || draft != nil {
-				t.Fatalf("draft was not removed, err=%v", err)
+				post(true)
 			}
-			rows, err := store.GetMessagesByConversation("thread", 10)
-			if err != nil || len(rows) != 1 || rows[0].MessageID != echo.MessageID || calls != 1 {
-				t.Fatalf("want one canonical row and one transport call, got %d rows, %d calls, err=%v", len(rows), calls, err)
+			rows := list(true)
+			if len(rows) != 1 || rows[0].MessageID != "123" || rows[0].AcknowledgedPending || calls != 1 {
+				t.Fatalf("want one canonical row and one transport call, got %d rows, %d calls", len(rows), calls)
 			}
 		})
 	}

@@ -1083,7 +1083,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var msgs []*db.Message
 		var err error
+		legacy, legacyReads := reads.(*db.Store)
 		switch {
+		case !opts.V2Primary && legacyReads && beforeMS == 0 && afterMS == 0 && r.URL.Query().Get("include_pending") == "1":
+			msgs, err = legacy.LatestWebMessages(convID, limit)
 		case afterMS > 0:
 			msgs, err = reads.GetMessagesByConversationAfter(convID, afterMS, afterID, limit)
 		case beforeMS > 0:
@@ -1832,6 +1835,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, idempotencyKey)
+		if err := store.StageGoogleText(payload.TmpID, req.ConversationID, req.Message, req.ReplyToID); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			logger.Error().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to stage Google text")
+			httpError(w, "failed to stage Google text", 500)
+			return
+		}
+		defer func() {
+			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
+				logger.Warn().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to discard unacknowledged Google text")
+			}
+		}()
 
 		logger.Info().
 			Str("conv_id", req.ConversationID).
@@ -1885,12 +1899,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		// Google sync owns the canonical row. The acknowledgement has no
-		// message ID, and the echo may already be stored or lack a TmpID.
-		completeIdempotentSend(idempotencyKey, "", db.OutgoingSendStatusSent)
+		if err := store.AcknowledgeGoogleText(payload.TmpID, "", idempotencyKey); err != nil {
+			logger.Error().Err(err).Str("conv_id", req.ConversationID).Str("msg_id", payload.TmpID).
+				Msg("Failed to persist acknowledged Google text")
+			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, payload.TmpID, err)
+			return
+		}
+		publishMessages(req.ConversationID)
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id":   payload.TmpID,
+			"deduplicated": false,
+			"status":       resp.GetStatus().String(),
+			"success":      success,
 		})
 	})
 
@@ -2529,6 +2550,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		payload := app.BuildSendPayload(draft.ConversationID, req.Body, "", myParticipantID, simPayload)
+		if err := store.StageGoogleText(payload.TmpID, draft.ConversationID, req.Body, ""); err != nil {
+			logger.Error().Err(err).Str("conv_id", draft.ConversationID).Str("draft_id", req.DraftID).
+				Msg("Failed to stage Google draft send")
+			httpError(w, "failed to stage Google draft send", 500)
+			return
+		}
+		defer func() {
+			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
+				logger.Warn().Err(err).Str("conv_id", draft.ConversationID).Msg("Failed to discard unacknowledged Google draft send")
+			}
+		}()
 
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
@@ -2563,15 +2595,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		// Google sync owns the message row, as in /api/send.
-		if err := store.DeleteDraft(req.DraftID); err != nil {
+		if err := store.AcknowledgeGoogleText(payload.TmpID, req.DraftID, ""); err != nil {
+			logger.Error().Err(err).Str("draft_id", req.DraftID).Str("conv_id", draft.ConversationID).
+				Msg("Failed to persist acknowledged Google text and retire its draft")
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
+		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": payload.TmpID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 

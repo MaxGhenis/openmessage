@@ -9226,12 +9226,12 @@ body::after {
       {
         label: 'Reply',
         action: 'reply-message',
-        disabled: !!(message && message._pendingSend),
+        disabled: !!(message && (message._pendingSend || message.acknowledged_pending)),
       },
       {
         label: 'Forward',
         action: 'forward-message',
-        disabled: !!(message && message._pendingSend) || !messageHasForwardableContent(message),
+        disabled: !!(message && (message._pendingSend || message.acknowledged_pending)) || !messageHasForwardableContent(message),
       },
       {
         label: 'Copy text',
@@ -9500,6 +9500,9 @@ body::after {
   function formatStatusIndicator(status) {
     if (!status) return '';
     const s = status.toUpperCase();
+    if (s === 'GOOGLE_ACK_PENDING') {
+      return '<span class="msg-status status-sending" title="Accepted by Google; waiting to sync">⏳</span>';
+    }
     // Sending states
     if (s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
         s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
@@ -9922,7 +9925,7 @@ body::after {
   }
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
-    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
+    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && !message.acknowledged_pending && message.IsFromMe);
     if (!confirmedMessages.length) return;
     const removed = [];
     pendingSendQueue = pendingSendQueue.filter(item => {
@@ -10913,6 +10916,8 @@ body::after {
   }
 
   function pruneMissingLatestTempMessages(existing, latest) {
+    existing = existing.filter(m => !m.acknowledged_pending);
+    latest = latest.filter(m => !m.acknowledged_pending);
     if (!existing.length || !latest.length) return existing;
     const latestIDs = new Set(latest.map(m => String(m.MessageID || '')));
     const oldestLatestTS = Number(latest[0].TimestampMS || 0);
@@ -10934,10 +10939,11 @@ body::after {
   }
 
   function updateLoadedMessageBounds() {
-    oldestLoadedTS = loadedMessages.length ? loadedMessages[0].TimestampMS : 0;
-    newestLoadedTS = loadedMessages.length ? loadedMessages[loadedMessages.length - 1].TimestampMS : 0;
-    oldestLoadedID = loadedMessages.length ? String(loadedMessages[0].MessageID || '') : '';
-    newestLoadedID = loadedMessages.length ? String(loadedMessages[loadedMessages.length - 1].MessageID || '') : '';
+    const timeline = loadedMessages.filter(m => !m.acknowledged_pending);
+    oldestLoadedTS = timeline.length ? timeline[0].TimestampMS : 0;
+    newestLoadedTS = timeline.length ? timeline[timeline.length - 1].TimestampMS : 0;
+    oldestLoadedID = timeline.length ? String(timeline[0].MessageID || '') : '';
+    newestLoadedID = timeline.length ? String(timeline[timeline.length - 1].MessageID || '') : '';
   }
 
   function messageRenderSignature(msg) {
@@ -11224,14 +11230,14 @@ body::after {
 
     const failedQueuedSend = message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
     html += `<div class="msg-time">${formatMessageTime(message.TimestampMS)}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}</div>`;
-    const pendingActionDisabled = message._pendingSend ? 'disabled' : '';
+    const pendingActionDisabled = (message._pendingSend || message.acknowledged_pending) ? 'disabled' : '';
     html += `<div class="msg-actions">`;
     if (failedQueuedSend) {
       html += `<button class="action-retry-send" title="Retry send" aria-label="Retry send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg></button>`;
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
-    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!message._pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
+    html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!message._pendingSend && !message.acknowledged_pending && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
     html += `</div>`;
 
     const safeMsgId = escapeHtml(message.MessageID);
@@ -11453,7 +11459,7 @@ body::after {
 
     try {
       if (reset) {
-        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
+        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`);
         msgs.reverse();
         if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
         loadedMessages = mergeQueuedSends(msgs, convoId);
@@ -11461,7 +11467,7 @@ body::after {
         if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
-        hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
+        hasOlderMessages = msgs.filter(m => !m.acknowledged_pending).length === MESSAGE_PAGE_SIZE;
       } else if (older) {
         const olderParams = new URLSearchParams({
           before: String(oldestLoadedTS),
@@ -11481,7 +11487,7 @@ body::after {
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
-        const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
+        const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`);
         latestMsgs.reverse();
         if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
         loadedMessages = mergeQueuedSends(mergeMessages(pruneMissingLatestTempMessages(loadedMessages, latestMsgs), latestMsgs), convoId);
