@@ -7370,7 +7370,7 @@ body::after {
     const size = pendingItem ? fileSizeLabel(pendingItem.file_size) : '';
     if (size) parts.push(size);
     if (message && message._pendingSend) {
-      parts.push(message.Status && String(message.Status).startsWith('OUTGOING_FAILED') ? 'Failed' : 'Sending');
+      parts.push(isFailedMessageStatus(message.Status) ? 'Failed' : 'Sending');
     }
     return parts.join(' - ');
   }
@@ -9497,10 +9497,15 @@ body::after {
   }
 
   // ─── Message Status Indicator ───
-  function isSendingMessageStatus(status) {
+  function isFailedMessageStatus(status) {
     if (!status) return false;
     const s = String(status).toUpperCase();
-    if (s.includes('FAILED') || s.includes('CANCELED')) return false;
+    return s.includes('FAILED') || s.includes('CANCELED');
+  }
+
+  function isSendingMessageStatus(status) {
+    if (!status || isFailedMessageStatus(status)) return false;
+    const s = String(status).toUpperCase();
     return s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
       s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
       s.includes('NOT_DELIVERED_YET');
@@ -9510,7 +9515,7 @@ body::after {
     if (!status) return '';
     const s = String(status).toUpperCase();
     // Failed states (checked before sending/delivered so error text cannot misclassify)
-    if (s.includes('FAILED') || s.includes('CANCELED')) {
+    if (isFailedMessageStatus(s)) {
       return '<span class="msg-status status-failed" title="Failed">!</span>';
     }
     // Sending states
@@ -10683,6 +10688,8 @@ body::after {
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
   let latestThreadRequestSeq = 0;
+  let pendingInitialThreadLoad = false;
+  let pendingInitialForceBottom = false;
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
   let pendingBottomScrollFrame = 0;
@@ -10698,6 +10705,8 @@ body::after {
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
     activeThreadToken += 1;
     latestThreadRequestSeq += 1;
+    pendingInitialThreadLoad = !preserveThreadSearch;
+    pendingInitialForceBottom = false;
     if (pendingBottomScrollFrame) {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
@@ -10910,14 +10919,14 @@ body::after {
   function sortMessagesChronologically(msgs) {
     return msgs.sort((a, b) => {
       if (a.TimestampMS !== b.TimestampMS) return a.TimestampMS - b.TimestampMS;
-      return String(a.MessageID || '').localeCompare(String(b.MessageID || ''));
+      return messageIDString(a).localeCompare(messageIDString(b));
     });
   }
 
   function mergeMessages(existing, incoming) {
     const byId = new Map();
-    existing.forEach(m => byId.set(m.MessageID, m));
-    incoming.forEach(m => byId.set(m.MessageID, m));
+    existing.forEach(m => byId.set(messageIDString(m), m));
+    incoming.forEach(m => byId.set(messageIDString(m), m));
     return sortMessagesChronologically(Array.from(byId.values()));
   }
 
@@ -10966,14 +10975,14 @@ body::after {
   function updateLoadedMessageBounds() {
     oldestLoadedTS = loadedMessages.length ? loadedMessages[0].TimestampMS : 0;
     newestLoadedTS = loadedMessages.length ? loadedMessages[loadedMessages.length - 1].TimestampMS : 0;
-    oldestLoadedID = loadedMessages.length ? String(loadedMessages[0].MessageID || '') : '';
-    newestLoadedID = loadedMessages.length ? String(loadedMessages[loadedMessages.length - 1].MessageID || '') : '';
+    oldestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[0]) : '';
+    newestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[loadedMessages.length - 1]) : '';
   }
 
   function messageRenderSignature(msg) {
     if (!msg) return '';
     return [
-      msg.MessageID || '',
+      messageIDString(msg),
       Number(msg.TimestampMS || 0),
       msg.Status || '',
       msg.IsFromMe ? '1' : '0',
@@ -11086,12 +11095,12 @@ body::after {
   }
 
   function threadMessageRenderKey(message, index) {
-    const id = String(message && message.MessageID || '');
+    const id = messageIDString(message);
     return `msg:${id || `index-${index}`}`;
   }
 
   function threadSystemRenderItem(message, index) {
-    const key = `system:${String(message && message.MessageID || '') || `index-${index}`}`;
+    const key = `system:${messageIDString(message) || `index-${index}`}`;
     return {
       key,
       signature: `${key}:${messageRenderSignature(message)}`,
@@ -11412,7 +11421,7 @@ body::after {
     lastRenderedWindowEnd = renderWindow.end;
     const showMixedSourceChips = new Set(allMsgs.map(m => sourcePlatformOf(m))).size > 1;
     const canSendActiveRoute = conversationSupportsOutbound(activeConversation);
-    const messagesByID = new Map(allMsgs.map(m => [String(m.MessageID || ''), m]));
+    const messagesByID = new Map(allMsgs.map(m => [messageIDString(m), m]));
     const sig = threadSignature(msgs, drafts, renderWindow.start, renderWindow.end, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
       if (stickToBottom) {
@@ -11472,6 +11481,14 @@ body::after {
     if (poll && !forceBottom && threadSearchMode === 'centered') return;
     if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return;
 
+    if (reset) {
+      pendingInitialThreadLoad = true;
+      if (forceBottom) {
+        pendingInitialForceBottom = true;
+      }
+    }
+    const isInitialLoad = reset || (!older && pendingInitialThreadLoad);
+    const effectiveForceBottom = forceBottom || (!older && pendingInitialForceBottom);
     const threadToken = activeThreadToken;
     const requestSeq = older ? 0 : ++latestThreadRequestSeq;
     const isStaleRequest = () => threadToken !== activeThreadToken
@@ -11519,16 +11536,23 @@ body::after {
         latestMsgs.reverse();
         if (isStaleRequest()) return;
         loadedMessages = mergeQueuedSends(mergeMessages(pruneMissingLatestTempMessages(loadedMessages, latestMsgs), latestMsgs), convoId);
+        if (pendingInitialThreadLoad) {
+          hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
+        }
         const drafts = await fetchDrafts(convoId);
         if (isStaleRequest()) return;
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
       }
 
+      if (!older) {
+        pendingInitialThreadLoad = false;
+        pendingInitialForceBottom = false;
+      }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
-      const shouldStickToBottom = reset
-        || forceBottom
+      const shouldStickToBottom = isInitialLoad
+        || effectiveForceBottom
         || (!older && !poll)
         || (!older && wasNearBottom);
       renderLoadedMessages({
@@ -11540,7 +11564,7 @@ body::after {
       });
     } catch (err) {
       console.error('Failed to load messages:', err);
-      if (reset && !isStaleRequest()) {
+      if (isInitialLoad && !isStaleRequest()) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
     } finally {
