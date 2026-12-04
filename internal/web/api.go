@@ -2436,7 +2436,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convResp, err := getOrCreateGoogleConversationWeb(r.Context(), cli, rawRecipient)
+		lookupCtx, cancelLookup := context.WithTimeout(r.Context(), client.WholeCallTimeout)
+		defer cancelLookup()
+		convResp, err := getOrCreateGoogleConversationWeb(lookupCtx, cli, rawRecipient)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2458,7 +2460,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		name := rawRecipient
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasPeerParticipant := false
-		// Try to get a name and canonical participant roster from Google's response
+		// Extract display name and verified canonical participant identities from
+		// Google's response. Local-format phone strings without a country code
+		// (e.g. "555-0104") are skipped so they never store a username alias or
+		// suppress a canonical E.164 fallback.
 		for _, p := range conv.GetParticipants() {
 			if p == nil {
 				continue
@@ -2470,9 +2475,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if number == "" {
 				number = strings.TrimSpace(p.GetFormattedNumber())
 			}
-			if normalized, normErr := normalizeInternationalNumber(number); normErr == nil {
-				number = normalized
-			}
 			if !p.GetIsMe() {
 				if fn := p.GetFormattedNumber(); fn != "" {
 					name = fn
@@ -2480,17 +2482,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if cn := p.GetFullName(); cn != "" {
 					name = cn
 				}
-				if number != "" {
-					hasPeerParticipant = true
-				}
 			}
-			if number != "" {
-				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
-					Raw:    number,
-					Name:   p.GetFullName(),
-					IsSelf: p.GetIsMe(),
-				})
+			canonical, ok := canonicalGoogleSeedNumber(number)
+			if !ok {
+				continue
 			}
+			if !p.GetIsMe() {
+				hasPeerParticipant = true
+			}
+			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+				Raw:    canonical,
+				Name:   p.GetFullName(),
+				IsSelf: p.GetIsMe(),
+			})
 		}
 		// Only seed the fallback recipient when it normalizes to canonical E.164
 		// so an incomplete Google response never stores a local-format username
@@ -2501,12 +2505,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					Raw:  canonicalFallback,
 					Name: name,
 				})
+				hasPeerParticipant = true
 			}
 		}
 
 		if opts.V2Primary {
 			if opts.V2 == nil || opts.V2.V2Store == nil {
 				httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if !hasPeerParticipant {
+				httpError(w, "Google Messages returned no verified participant identity", http.StatusBadGateway)
 				return
 			}
 			ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
@@ -2517,6 +2526,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				Participants:         seedParticipants,
 			})
 			if err != nil {
+				if errors.Is(err, sqlite.ErrConversationBindingConflict) {
+					httpError(w, "create conversation: "+err.Error(), http.StatusConflict)
+					return
+				}
 				httpError(w, "create conversation: "+err.Error(), 500)
 				return
 			}
@@ -3998,6 +4011,37 @@ func normalizeInternationalNumber(raw string) (string, error) {
 		return "", errors.New("include the country code, e.g. +14155551234")
 	}
 	return "+" + number, nil
+}
+
+// canonicalGoogleSeedNumber accepts canonical E.164 phone numbers or explicit
+// non-phone Google identifiers (email or short code <= 6 digits). Local-format
+// phone strings lacking a country code (e.g. "555-0104") return false so they
+// never store a username alias or suppress a canonical E.164 fallback.
+func canonicalGoogleSeedNumber(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if canonical, err := normalizeInternationalNumber(trimmed); err == nil {
+		return canonical, true
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), true
+	}
+	var digits strings.Builder
+	allDigits := true
+	for _, r := range trimmed {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		} else {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits && digits.Len() > 0 && digits.Len() <= 6 {
+		return digits.String(), true
+	}
+	return "", false
 }
 
 type localNewConversationTarget struct {

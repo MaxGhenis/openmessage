@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	watypes "go.mau.fi/whatsmeow/types"
+
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -44,11 +46,10 @@ func EnsureConversation(
 // installation device (reusing any migrated device), conversation, and seed
 // participants within a single SQLite write transaction.
 //
-// Existing conversation metadata is never overwritten. For Google Messages, a
-// contradicting non-empty peer roster on the current holder of
-// RemoteConversationID is never merged into the old row; instead the old
-// binding is displaced and the wire ID is rebound to a roster-matching thread
-// or assigned to a freshly minted conversation.
+// Existing conversation metadata is never overwritten. For Google Messages,
+// verified peer participants are required, contradicting or empty-roster
+// bindings return sqlite.ErrConversationBindingConflict without mutating the
+// stored row, and only previously displaced rows may be rebound by roster.
 func EnsureConversationContext(
 	ctx context.Context,
 	v2 *sqlite.Store,
@@ -108,6 +109,7 @@ func EnsureConversationContext(
 		LocalDeviceID:        localDeviceID(accountID),
 		NowMS:                nowMS,
 		RosterAwareRebind:    platformKey == "google",
+		RequireVerifiedPeers: platformKey == "google",
 		Identities:           identities,
 		MintConversationID: func(salt int) string {
 			if salt == 0 {
@@ -123,26 +125,21 @@ func EnsureConversationContext(
 }
 
 // NormalizeWhatsAppSeedPeer matches live ingest's whatsAppIdentity
-// normalization: default-server phone JIDs (<digits>[:device]@s.whatsapp.net)
-// normalize to E.164 (+<digits>), while LID JIDs (<digits>[:device]@lid) stay
-// canonical <digits>@lid JIDs.
+// normalization using whatsmeow's JID parser: default-server phone JIDs
+// (including device/agent suffixes like 15555550105.0:2@s.whatsapp.net)
+// normalize to E.164 (+<digits>), while LID and other JIDs stay canonical
+// non-AD JID strings.
 func NormalizeWhatsAppSeedPeer(raw string) string {
 	value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "whatsapp:"))
 	if value == "" {
 		return ""
 	}
-	if at := strings.IndexByte(value, '@'); at > 0 {
-		user := value[:at]
-		server := strings.ToLower(strings.TrimSpace(value[at+1:]))
-		if colon := strings.IndexByte(user, ':'); colon >= 0 {
-			user = user[:colon]
+	if parsed, err := watypes.ParseJID(value); err == nil {
+		parsed = parsed.ToNonAD()
+		if parsed.Server == watypes.DefaultUserServer && allASCIIDigits(parsed.User) {
+			return "+" + parsed.User
 		}
-		if server == "s.whatsapp.net" && allASCIIDigits(user) {
-			return "+" + user
-		}
-		if user != "" && server != "" {
-			return user + "@" + server
-		}
+		return parsed.String()
 	}
 	return value
 }

@@ -127,7 +127,7 @@ func directPeerAddress(platform bridge.Platform, remoteConversationID string) st
 		if jid == "" || strings.Contains(jid, "@g.us") || strings.Contains(jid, "@broadcast") {
 			return ""
 		}
-		return jid
+		return whatsAppIdentity(jid, "", false).Raw
 	default:
 		// Google Messages thread ids ("3031") and everything else are opaque:
 		// they name no addressable party, so there is nothing to ensure.

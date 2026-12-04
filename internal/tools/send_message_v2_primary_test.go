@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -101,14 +103,14 @@ func TestSendMessageRejectsEmptyGoogleConversationID(t *testing.T) {
 	}
 }
 
-func TestSendGroupMessageEmptyIDAndDistinctRecipientGuards(t *testing.T) {
-	t.Run("rejects duplicate recipients before calling Google", func(t *testing.T) {
+func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
+	t.Run("rejects duplicate recipients with and without leading plus", func(t *testing.T) {
 		prev := getOrCreateGoogleGroupConversationV2
 		t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = prev })
 		called := false
 		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
 			called = true
-			return &gmproto.Conversation{ConversationID: "900"}, nil
+			return &gmproto.Conversation{ConversationID: "900", IsGroupChat: true}, nil
 		}
 
 		harness := newV2ToolHarness(t)
@@ -116,16 +118,21 @@ func TestSendGroupMessageEmptyIDAndDistinctRecipientGuards(t *testing.T) {
 		deps.V2Primary = true
 		handler := sendGroupMessageHandler(harness.app, &deps)
 
-		req := v2ToolCall(map[string]any{
-			"phone_numbers": `["+15555550101", "+1 (555) 555-0101"]`,
-			"message":       "hello group",
-		})
-		result, err := handler(harness.ctx, req)
-		if err != nil {
-			t.Fatalf("handler: %v", err)
-		}
-		if !result.IsError {
-			t.Fatalf("expected error for duplicate numbers, got %+v", result)
+		for _, rawPhones := range []string{
+			`["+15555550101", "+1 (555) 555-0101"]`,
+			`["+15555550101", "15555550101"]`,
+		} {
+			req := v2ToolCall(map[string]any{
+				"phone_numbers": rawPhones,
+				"message":       "hello group",
+			})
+			result, err := handler(harness.ctx, req)
+			if err != nil {
+				t.Fatalf("handler(%s): %v", rawPhones, err)
+			}
+			if !result.IsError {
+				t.Fatalf("expected error for duplicate numbers %s, got %+v", rawPhones, result)
+			}
 		}
 		if called {
 			t.Fatal("Google GetOrCreateConversation must not be called for <2 distinct numbers")
@@ -169,40 +176,7 @@ func TestSendGroupMessageEmptyIDAndDistinctRecipientGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("v2-non-primary empty conversation id does not write or send", func(t *testing.T) {
-		prev := getOrCreateGoogleGroupConversationV2
-		t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = prev })
-		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
-			return &gmproto.Conversation{ConversationID: ""}, nil
-		}
-
-		harness := newV2ToolHarness(t)
-		deps := harness.deps
-		deps.V2Primary = false
-		handler := sendGroupMessageHandler(harness.app, &deps)
-
-		req := v2ToolCall(map[string]any{
-			"phone_numbers": `["+15555550101", "+15555550102"]`,
-			"message":       "hello group",
-		})
-		result, err := handler(harness.ctx, req)
-		if err != nil {
-			t.Fatalf("handler: %v", err)
-		}
-		if !result.IsError {
-			t.Fatalf("expected error for empty group conversation_id, got %+v", result)
-		}
-		if conv, err := harness.app.Store.GetConversation(""); err == nil && conv != nil {
-			t.Fatalf("expected no empty conversation written to legacy store, got %+v", conv)
-		}
-		harness.sender.mu.Lock()
-		defer harness.sender.mu.Unlock()
-		if len(harness.sender.requests) != 0 {
-			t.Fatalf("expected 0 sends, got %d", len(harness.sender.requests))
-		}
-	})
-
-	t.Run("v2-primary preserves confirmed direct kind from Google", func(t *testing.T) {
+	t.Run("v2-primary rejects direct thread returned for group request", func(t *testing.T) {
 		prev := getOrCreateGoogleGroupConversationV2
 		t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = prev })
 		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
@@ -231,16 +205,73 @@ func TestSendGroupMessageEmptyIDAndDistinctRecipientGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handler: %v", err)
 		}
-		if result.IsError {
-			t.Fatalf("expected confirmed send, got %+v", result)
+		if !result.IsError {
+			t.Fatalf("expected error when Google returned direct thread instead of group, got %+v", result)
 		}
-		wantV2ID := v2keys.DeriveID("conversation", "google-primary", "8801")
-		conv, err := deps.V2Store.GetConversation(wantV2ID)
+		convs, err := deps.V2Store.ListConversationsByRecency("google-primary")
 		if err != nil {
-			t.Fatalf("GetConversation(): %v", err)
+			t.Fatalf("ListConversationsByRecency(): %v", err)
 		}
-		if conv.Kind != sqlite.ConversationKindDirect {
-			t.Fatalf("conv.Kind = %q, want direct (confirmed by Google)", conv.Kind)
+		if len(convs) != 0 {
+			t.Fatalf("expected 0 v2 conversations written on direct-thread rejection, got %+v", convs)
+		}
+		harness.sender.mu.Lock()
+		defer harness.sender.mu.Unlock()
+		if len(harness.sender.requests) != 0 {
+			t.Fatalf("expected 0 sends on direct-thread rejection, got %d", len(harness.sender.requests))
+		}
+	})
+
+	t.Run("pure legacy mode rejects empty id and direct thread with zero writes or sends", func(t *testing.T) {
+		prevGet := getOrCreateGoogleGroupConversationLegacy
+		prevSend := sendGoogleGroupMessageLegacy
+		t.Cleanup(func() {
+			getOrCreateGoogleGroupConversationLegacy = prevGet
+			sendGoogleGroupMessageLegacy = prevSend
+		})
+		sendCalls := 0
+		sendGoogleGroupMessageLegacy = func(_ context.Context, _ *client.Client, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+			sendCalls++
+			return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+		}
+
+		a := testApp(t)
+		gen := a.BeginGoogleGeneration(&client.Client{})
+		t.Cleanup(gen.Release)
+		handler := sendGroupMessageHandler(a) // v2 == nil (pure legacy branch)
+
+		for _, tc := range []struct {
+			name string
+			conv *gmproto.Conversation
+		}{
+			{name: "empty id", conv: &gmproto.Conversation{ConversationID: "", IsGroupChat: true}},
+			{name: "direct thread", conv: &gmproto.Conversation{ConversationID: "9901", IsGroupChat: false}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				getOrCreateGoogleGroupConversationLegacy = func(_ context.Context, _ *client.Client, _ []string) (*gmproto.GetOrCreateConversationResponse, error) {
+					return &gmproto.GetOrCreateConversationResponse{
+						Status:       gmproto.GetOrCreateConversationResponse_SUCCESS,
+						Conversation: tc.conv,
+					}, nil
+				}
+				req := v2ToolCall(map[string]any{
+					"phone_numbers": `["+15555550101", "+15555550102"]`,
+					"message":       "hello group",
+				})
+				result, err := handler(context.Background(), req)
+				if err != nil {
+					t.Fatalf("handler: %v", err)
+				}
+				if !result.IsError {
+					t.Fatalf("expected error result in pure legacy mode for %s, got %+v", tc.name, result)
+				}
+				if conv, err := a.Store.GetConversation(tc.conv.GetConversationID()); err == nil && conv != nil {
+					t.Fatalf("expected no legacy conversation written for %s, got %+v", tc.name, conv)
+				}
+			})
+		}
+		if sendCalls != 0 {
+			t.Fatalf("legacy sendCalls = %d, want 0", sendCalls)
 		}
 	})
 }
@@ -255,12 +286,10 @@ func TestSendMessageInProcessV2PrimaryWhatsAppNormalizesPeerToE164(t *testing.T)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
-		"recipient": "+15555550105",
+		"recipient": "15555550105.0:2@s.whatsapp.net",
 		"platform":  "whatsapp",
 		"message":   "hello",
 	}
-	// Send will hit ErrUnsupported on the google-only harness registry, AFTER
-	// ensuring the v2 conversation — verify the persisted peer identity is e164.
 	_, _ = handler(harness.ctx, req)
 	wantV2ID := v2keys.DeriveID("conversation", "whatsapp-primary", "whatsapp:15555550105@s.whatsapp.net")
 	peers, err := deps.V2Store.ListConversationPeerIdentities("whatsapp-primary", wantV2ID)

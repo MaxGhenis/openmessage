@@ -276,14 +276,15 @@ func canonicalWhatsAppDirectConversation(recipient string) (conversationID, name
 		return "", "", "", false, fmt.Errorf("whatsapp recipient is required")
 	}
 	if strings.Contains(raw, "@") {
-		isGroup = strings.HasSuffix(raw, "@g.us")
-		if !isGroup && strings.HasSuffix(raw, "@s.whatsapp.net") {
-			number = "+" + strings.TrimSuffix(raw, "@s.whatsapp.net")
+		normalized := v2wire.NormalizeWhatsAppSeedPeer(raw)
+		isGroup = strings.HasSuffix(strings.ToLower(normalized), "@g.us")
+		if !isGroup && strings.HasPrefix(normalized, "+") {
+			number = normalized
 			name = number
-		} else {
-			name = raw
+			return "whatsapp:" + strings.TrimPrefix(normalized, "+") + "@s.whatsapp.net", name, number, false, nil
 		}
-		return "whatsapp:" + raw, name, number, isGroup, nil
+		name = normalized
+		return "whatsapp:" + strings.ToLower(normalized), name, number, isGroup, nil
 	}
 	digits := digitsOnly(raw)
 	if digits == "" {
@@ -406,24 +407,23 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		if number == "" {
 			number = strings.TrimSpace(p.GetFormattedNumber())
 		}
-		if canonical, ok := canonicalE164Phone(number); ok {
-			number = canonical
-		}
 		if !p.GetIsMe() {
 			if title == "" {
 				title = firstNonEmpty(p.GetFullName(), p.GetFormattedNumber(), number)
 			}
-			if number != "" {
-				hasPeer = true
-			}
 		}
-		if number != "" {
-			participants = append(participants, v2wire.ParticipantSeed{
-				Raw:    number,
-				Name:   p.GetFullName(),
-				IsSelf: p.GetIsMe(),
-			})
+		canonical, ok := canonicalGoogleSeedParticipant(number)
+		if !ok {
+			continue
 		}
+		if !p.GetIsMe() {
+			hasPeer = true
+		}
+		participants = append(participants, v2wire.ParticipantSeed{
+			Raw:    canonical,
+			Name:   p.GetFullName(),
+			IsSelf: p.GetIsMe(),
+		})
 	}
 	if !hasPeer {
 		for _, phone := range fallbackPhones {
@@ -435,8 +435,12 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 					Raw:  canonical,
 					Name: title,
 				})
+				hasPeer = true
 			}
 		}
+	}
+	if !hasPeer {
+		return "", fmt.Errorf("Google Messages returned no verified participant identity")
 	}
 	ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 		Platform:             "sms",
@@ -449,6 +453,28 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		return "", err
 	}
 	return ensured.ConversationID, nil
+}
+
+// canonicalGoogleSeedParticipant accepts canonical E.164 phone numbers or
+// explicit non-phone identifiers (email / short code <= 6 digits). Local-format
+// phone strings lacking a country code (e.g. "555-0104") return false so they
+// never pollute the roster as username aliases or suppress E.164 fallbacks.
+func canonicalGoogleSeedParticipant(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if canonical, ok := canonicalE164Phone(trimmed); ok {
+		return canonical, true
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), true
+	}
+	digits := digitsOnly(trimmed)
+	if digits != "" && digits == trimmed && len(digits) <= 6 {
+		return digits, true
+	}
+	return "", false
 }
 
 func canonicalE164Phone(raw string) (string, bool) {

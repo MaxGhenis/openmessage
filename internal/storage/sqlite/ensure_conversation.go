@@ -8,9 +8,15 @@ import (
 	"strings"
 )
 
+// ErrConversationBindingConflict reports that a remote conversation ID is
+// already bound to an existing conversation whose roster cannot be reconciled
+// safely with the caller's seed participants.
+var ErrConversationBindingConflict = errors.New("conversation binding conflict")
+
 // SeedConversationRequest describes an atomic insert-if-absent (and optional
-// roster-aware Google rebind) operation for ensuring a v2 conversation exists
-// before returning a canonical conversation ID or submitting to the outbox.
+// roster-verified Google rebind of displaced rows) operation for ensuring a v2
+// conversation exists before returning a canonical conversation ID or
+// submitting to the outbox.
 type SeedConversationRequest struct {
 	AccountID            string
 	BridgeKey            string
@@ -20,6 +26,7 @@ type SeedConversationRequest struct {
 	LocalDeviceID        string
 	NowMS                int64
 	RosterAwareRebind    bool
+	RequireVerifiedPeers bool
 	Identities           []Identity
 	MintConversationID   func(salt int) string
 }
@@ -29,11 +36,14 @@ type SeedConversationRequest struct {
 // participants exist within a single SQLite write transaction.
 //
 // Existing account, device, identity, and conversation metadata are never
-// overwritten. When RosterAwareRebind is true and an existing row already holds
-// RemoteConversationID with a contradicting non-empty peer roster, that row's
-// participants are left untouched, its remote binding is atomically displaced,
-// and the wire ID is either rebound to a roster-matching thread or assigned to
-// a freshly minted conversation.
+// overwritten. When RosterAwareRebind is true:
+//   - An existing active binding is never displaced or given new non-self peers
+//     here (live ingest owns active binding transitions); any roster
+//     contradiction or ambiguous empty-roster mutation returns
+//     ErrConversationBindingConflict without mutating the stored row.
+//   - When RemoteConversationID is unbound, only a previously displaced row
+//     matching the exact peer roster may be rebound — active bindings holding
+//     another wire ID are never hijacked.
 func (s *Store) EnsureSeededConversation(
 	ctx context.Context,
 	req SeedConversationRequest,
@@ -87,6 +97,9 @@ func (s *Store) EnsureSeededConversation(
 	if err != nil {
 		return Conversation{}, err
 	}
+	if req.RequireVerifiedPeers && len(seedPeerIDs) == 0 {
+		return Conversation{}, fmt.Errorf("ensure seeded conversation %q: no verified peer participants", remoteID)
+	}
 
 	existing, err := getConversationByRemoteTx(ctx, tx, accountID, remoteID)
 	if err == nil {
@@ -95,43 +108,46 @@ func (s *Store) EnsureSeededConversation(
 			return Conversation{}, peersErr
 		}
 
-		if req.RosterAwareRebind && len(existingPeers) > 0 && len(seedPeerIDs) > 0 &&
-			!seedRosterConsistent(existing.Kind, existingPeers, req.Kind, seedPeerIDs) {
-			// Contradicting binding: never write new participants into the old
-			// conversation. Atomically displace the stale holder and rebind or
-			// mint a clean thread for the confirmed roster.
-			if err := displaceConversationRemoteIDTx(ctx, tx, existing.ConversationID, remoteID, nowMS); err != nil {
-				return Conversation{}, err
+		if req.RosterAwareRebind {
+			// Never attach new non-self peers onto an existing Google binding
+			// (whether empty or populated) and never displace an active binding
+			// out from under live ingest. Reject contradictions or ambiguous
+			// empty-roster writes cleanly so queued sends can never be steered
+			// onto a replacement recipient.
+			if len(existingPeers) == 0 {
+				if len(seedPeerIDs) > 0 {
+					return Conversation{}, fmt.Errorf(
+						"%w: existing conversation %q for remote ID %q has no stored peer roster",
+						ErrConversationBindingConflict,
+						existing.ConversationID,
+						remoteID,
+					)
+				}
+			} else if len(seedPeerIDs) == 0 || !seedRosterConsistent(existing.Kind, existingPeers, req.Kind, seedPeerIDs) {
+				return Conversation{}, fmt.Errorf(
+					"%w: existing conversation %q for remote ID %q does not match requested roster",
+					ErrConversationBindingConflict,
+					existing.ConversationID,
+					remoteID,
+				)
 			}
-			if matched, found, matchErr := findThreadByRosterTx(ctx, tx, accountID, req.Kind, seedPeerIDs); matchErr != nil {
-				return Conversation{}, matchErr
-			} else if found && matched.ConversationID != existing.ConversationID {
-				if err := setConversationRemoteIDTx(ctx, tx, matched.ConversationID, remoteID, nowMS); err != nil {
+			for _, identity := range resolvedIdentities {
+				if !identity.IsSelf {
+					continue
+				}
+				if err := insertConversationParticipantIfAbsentTx(ctx, tx, accountID, existing.ConversationID, identity); err != nil {
 					return Conversation{}, err
 				}
-				rebound, loadErr := getConversationTx(ctx, tx, matched.ConversationID)
-				if loadErr != nil {
-					return Conversation{}, loadErr
-				}
-				if err := tx.Commit(); err != nil {
-					return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
-				}
-				return rebound, nil
-			}
-			created, createErr := createSeededConversationTx(ctx, tx, req, accountID, remoteID, resolvedIdentities, nowMS)
-			if createErr != nil {
-				return Conversation{}, createErr
 			}
 			if err := tx.Commit(); err != nil {
 				return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 			}
-			return created, nil
+			return existing, nil
 		}
 
-		// Existing conversation matches (or roster is not yet populated). Never
-		// overwrite conversation metadata; only link seed participants when the
-		// row has no non-self peers yet (or link missing self rows) so an
-		// already-populated peer roster is never widened.
+		// Non-Google (address-keyed) existing conversation: never overwrite
+		// metadata; only link seed participants if the peer roster is empty or
+		// the identity is self.
 		for _, identity := range resolvedIdentities {
 			if len(existingPeers) > 0 && !identity.IsSelf {
 				continue
@@ -150,9 +166,11 @@ func (s *Store) EnsureSeededConversation(
 	}
 
 	// No conversation currently holds remoteID. For roster-aware Google threads,
-	// rebind an existing displaced/prior thread for the same roster when present.
+	// rebind ONLY a previously displaced row matching the exact peer roster;
+	// active bindings holding a distinct live wire ID (e.g. separate SMS vs RCS
+	// threads with the same contact) are never stolen.
 	if req.RosterAwareRebind && len(seedPeerIDs) > 0 {
-		if matched, found, matchErr := findThreadByRosterTx(ctx, tx, accountID, req.Kind, seedPeerIDs); matchErr != nil {
+		if matched, found, matchErr := findDisplacedThreadByRosterTx(ctx, tx, accountID, req.Kind, seedPeerIDs); matchErr != nil {
 			return Conversation{}, matchErr
 		} else if found {
 			if err := setConversationRemoteIDTx(ctx, tx, matched.ConversationID, remoteID, nowMS); err != nil {
@@ -323,8 +341,6 @@ func ensureSeedIdentitiesTx(
 			return nil, nil, fmt.Errorf("lookup v2 identity %q: %w", canonical, err)
 		}
 
-		// Preserve caller's display name for participant link while using the
-		// canonical stored identity ID and IsSelf flag.
 		if _, dup := seenByID[identity.IdentityID]; !dup {
 			seenByID[identity.IdentityID] = struct{}{}
 			linkIdentity := identity
@@ -450,7 +466,42 @@ func seedRosterConsistent(
 	return false
 }
 
-func findThreadByRosterTx(
+const displacedDirectConversationBySolePeerQuery = `
+	SELECT ` + conversationColumns + `
+	FROM conversations c
+	WHERE c.account_id = ? AND c.kind = 'direct'
+	  AND c.remote_conversation_id LIKE 'displaced:%'
+	  AND c.conversation_id IN (
+	      SELECT p.conversation_id FROM conversation_participants p
+	      WHERE p.identity_id = ? AND p.account_id = ? AND p.is_active = 1
+	  )
+	  AND NOT EXISTS (
+	      SELECT 1 FROM conversation_participants p2
+	      JOIN identities i2
+	        ON i2.account_id = p2.account_id AND i2.identity_id = p2.identity_id
+	      WHERE p2.account_id = c.account_id AND p2.conversation_id = c.conversation_id
+	        AND p2.is_active = 1 AND i2.is_self = 0 AND p2.identity_id <> ?
+	  )
+	ORDER BY c.last_message_at_ms DESC, c.conversation_id
+	LIMIT 1
+`
+
+const displacedGroupConversationsWithMemberQuery = `
+	SELECT ` + conversationColumns + `
+	FROM conversations c
+	WHERE c.account_id = ? AND c.kind = 'group'
+	  AND c.remote_conversation_id LIKE 'displaced:%'
+	  AND c.conversation_id IN (
+	      SELECT p.conversation_id FROM conversation_participants p
+	      WHERE p.identity_id = ? AND p.account_id = ? AND p.is_active = 1
+	  )
+	ORDER BY c.last_message_at_ms DESC, c.conversation_id
+`
+
+// findDisplacedThreadByRosterTx matches ONLY previously displaced rows so an
+// active thread holding a distinct live wire ID (e.g. a separate SMS vs RCS
+// thread for the same contact) is never hijacked.
+func findDisplacedThreadByRosterTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
@@ -466,14 +517,14 @@ func findThreadByRosterTx(
 		}
 		convo, err := scanConversation(tx.QueryRowContext(
 			ctx,
-			directConversationBySolePeerQuery,
+			displacedDirectConversationBySolePeerQuery,
 			accountID, peerIDs[0], accountID, peerIDs[0],
 		))
 		if errors.Is(err, sql.ErrNoRows) {
 			return Conversation{}, false, nil
 		}
 		if err != nil {
-			return Conversation{}, false, fmt.Errorf("find direct conversation by sole peer: %w", err)
+			return Conversation{}, false, fmt.Errorf("find displaced direct conversation by sole peer: %w", err)
 		}
 		return convo, true, nil
 	}
@@ -482,13 +533,13 @@ func findThreadByRosterTx(
 	for _, id := range peerIDs {
 		want[id] = struct{}{}
 	}
-	rows, err := tx.QueryContext(ctx, groupConversationsWithMemberQuery, accountID, peerIDs[0], accountID)
+	rows, err := tx.QueryContext(ctx, displacedGroupConversationsWithMemberQuery, accountID, peerIDs[0], accountID)
 	if err != nil {
-		return Conversation{}, false, fmt.Errorf("list group conversations by member: %w", err)
+		return Conversation{}, false, fmt.Errorf("list displaced group conversations by member: %w", err)
 	}
 	groups, err := collectRows(rows, scanConversation)
 	if err != nil {
-		return Conversation{}, false, fmt.Errorf("list group conversations by member: %w", err)
+		return Conversation{}, false, fmt.Errorf("list displaced group conversations by member: %w", err)
 	}
 	for _, group := range groups {
 		peers, err := listConversationPeerIdentitiesTx(ctx, tx, accountID, group.ConversationID)
@@ -510,25 +561,6 @@ func findThreadByRosterTx(
 		}
 	}
 	return Conversation{}, false, nil
-}
-
-func displaceConversationRemoteIDTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	conversationID string,
-	remoteID string,
-	nowMS int64,
-) error {
-	_, err := tx.ExecContext(ctx, `
-		UPDATE conversations
-		SET remote_conversation_id = ?,
-		    updated_at_ms = MAX(updated_at_ms, ?)
-		WHERE conversation_id = ?
-	`, displacedRemoteID(remoteID, conversationID), nowMS, conversationID)
-	if err != nil {
-		return fmt.Errorf("displace remote ID %q on conversation %q: %w", remoteID, conversationID, mapConstraintError(err))
-	}
-	return nil
 }
 
 func setConversationRemoteIDTx(

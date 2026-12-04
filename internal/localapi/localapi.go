@@ -363,10 +363,11 @@ func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeou
 	}
 }
 
-// ensureConversationTimeout aligns with Google Messages' lookup + payload grace
-// (11-15s observed) and the web UI's 30s abort timer while preserving caller
-// context cancellation.
-const ensureConversationTimeout = 30 * time.Second
+// ensureConversationTimeout exceeds the daemon's bounded Google lookup
+// (client.WholeCallTimeout = 45s, covering libgm's 35s phone wait plus relay
+// overhead) so MCP receives typed daemon errors instead of timing out first,
+// while preserving caller context cancellation.
+const ensureConversationTimeout = 55 * time.Second
 
 // ConversationTarget mirrors the daemon's /api/new-conversation response.
 type ConversationTarget struct {

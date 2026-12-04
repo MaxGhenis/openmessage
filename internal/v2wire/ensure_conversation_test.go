@@ -2,10 +2,13 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -55,8 +58,6 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 		t.Fatalf("peers = %+v, want [+15555550101]", peers)
 	}
 
-	// Mutate existing conversation metadata, then ensure again: existing row
-	// must be returned untouched rather than reset.
 	created.Title = "Custom Name"
 	created.IsFavorite = true
 	created.LastMessageAtMS = 999999
@@ -87,8 +88,6 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 func TestEnsureConversationReusesMigratedCurrentLocalDevice(t *testing.T) {
 	store := openTestV2Store(t)
 
-	// Simulate a migrated account whose current local installation device uses
-	// a derived ID rather than local-primary:<account>.
 	if err := store.UpsertAccount(sqlite.Account{
 		AccountID:   googleAccountID,
 		BridgeKey:   "google_messages",
@@ -136,7 +135,7 @@ func TestEnsureConversationReusesMigratedCurrentLocalDevice(t *testing.T) {
 	}
 }
 
-func TestEnsureConversationGoogleGroupContradictionDisplacesWithoutPollutingOldRoster(t *testing.T) {
+func TestEnsureConversationGoogleContradictionRejectsWithoutMutatingOrDisplacing(t *testing.T) {
 	store := openTestV2Store(t)
 
 	oldGroup, err := EnsureConversation(store, ConversationSeed{
@@ -153,8 +152,10 @@ func TestEnsureConversationGoogleGroupContradictionDisplacesWithoutPollutingOldR
 		t.Fatalf("EnsureConversation(oldGroup): %v", err)
 	}
 
-	// Simulate phone restore reusing remote ID "77" for a disjoint group.
-	newGroup, err := EnsureConversation(store, ConversationSeed{
+	// Disjoint group sharing remote ID "77" must be rejected with
+	// ErrConversationBindingConflict without mutating oldGroup's roster or
+	// displacing its active binding out from under live ingest.
+	_, err = EnsureConversation(store, ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: "77",
 		Title:                "Restored Group",
@@ -164,25 +165,16 @@ func TestEnsureConversationGoogleGroupContradictionDisplacesWithoutPollutingOldR
 			{Raw: "+15555550114", Name: "Riley Quinn"},
 		},
 	})
-	if err != nil {
-		t.Fatalf("EnsureConversation(newGroup): %v", err)
-	}
-	if newGroup.ConversationID == oldGroup.ConversationID {
-		t.Fatalf("expected disjoint group to mint/rebind separate conversation, got same id %q", newGroup.ConversationID)
-	}
-	if newGroup.RemoteConversationID != "77" {
-		t.Fatalf("newGroup.RemoteConversationID = %q, want 77", newGroup.RemoteConversationID)
+	if !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+		t.Fatalf("EnsureConversation(disjoint group) err = %v, want ErrConversationBindingConflict", err)
 	}
 
-	// Old group must be displaced AND keep its exact original roster so a queued
-	// message for oldGroup can never satisfy the wrong-recipient guard on newGroup.
 	reloadedOld, err := store.GetConversation(oldGroup.ConversationID)
 	if err != nil {
 		t.Fatalf("GetConversation(oldGroup): %v", err)
 	}
-	wantDisplaced := sqlite.DisplacedRemoteIDPrefix + "77:" + oldGroup.ConversationID
-	if reloadedOld.RemoteConversationID != wantDisplaced {
-		t.Fatalf("oldGroup.RemoteConversationID = %q, want %q", reloadedOld.RemoteConversationID, wantDisplaced)
+	if reloadedOld.RemoteConversationID != "77" {
+		t.Fatalf("oldGroup.RemoteConversationID = %q, want untouched 77", reloadedOld.RemoteConversationID)
 	}
 	oldPeers, err := store.ListConversationPeerIdentities(googleAccountID, oldGroup.ConversationID)
 	if err != nil {
@@ -196,49 +188,107 @@ func TestEnsureConversationGoogleGroupContradictionDisplacesWithoutPollutingOldR
 			t.Fatalf("oldGroup roster polluted with %q", peer.CanonicalValue)
 		}
 	}
+}
 
-	newPeers, err := store.ListConversationPeerIdentities(googleAccountID, newGroup.ConversationID)
-	if err != nil {
-		t.Fatalf("ListConversationPeerIdentities(newGroup): %v", err)
+func TestEnsureConversationGoogleEmptyExistingRosterRejectsNewPeerWrite(t *testing.T) {
+	store := openTestV2Store(t)
+
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   googleAccountID,
+		BridgeKey:   "google_messages",
+		DisplayName: googleAccountID,
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
 	}
-	if len(newPeers) != 2 {
-		t.Fatalf("newGroup peer count = %d, want 2: %+v", len(newPeers), newPeers)
+	emptyID := v2keys.DeriveID("conversation", googleAccountID, "88")
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       emptyID,
+		AccountID:            googleAccountID,
+		RemoteConversationID: "88",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Unknown Prior Thread",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          1000,
+		UpdatedAtMS:          1000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+
+	_, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "88",
+		Title:                "Replacement Peer",
+		Participants:         []ParticipantSeed{{Raw: "+15555550118", Name: "Replacement Peer"}},
+	})
+	if !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+		t.Fatalf("err = %v, want ErrConversationBindingConflict on empty-roster existing binding", err)
+	}
+	peers, err := store.ListConversationPeerIdentities(googleAccountID, emptyID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(): %v", err)
+	}
+	if len(peers) != 0 {
+		t.Fatalf("expected 0 peers written to empty-roster existing binding, got %+v", peers)
 	}
 }
 
-func TestEnsureConversationGoogleRebindsDisplacedThreadByRoster(t *testing.T) {
+func TestEnsureConversationGooglePreservesActiveSameRosterAndOnlyRebindsDisplaced(t *testing.T) {
 	store := openTestV2Store(t)
 
-	original, err := EnsureConversation(store, ConversationSeed{
+	// Active thread 2655 for +15555550101 (e.g. SMS).
+	activeSMS, err := EnsureConversation(store, ConversationSeed{
 		Platform:             "sms",
-		RemoteConversationID: "2764",
-		Title:                "Alex Rivera",
+		RemoteConversationID: "2655",
+		Title:                "Alex Rivera SMS",
 		Participants:         []ParticipantSeed{{Raw: "+15555550101", Name: "Alex Rivera"}},
 	})
 	if err != nil {
-		t.Fatalf("EnsureConversation(original): %v", err)
-	}
-	if _, err := store.DisplaceConversationRemoteID(googleAccountID, "2764", 2000); err != nil {
-		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+		t.Fatalf("EnsureConversation(activeSMS): %v", err)
 	}
 
+	// Ensuring a distinct active wire ID 2656 for the same peer (e.g. RCS) must
+	// NOT steal activeSMS's binding.
+	activeRCS, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "2656",
+		Title:                "Alex Rivera RCS",
+		Participants:         []ParticipantSeed{{Raw: "+15555550101", Name: "Alex Rivera"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(activeRCS): %v", err)
+	}
+	if activeRCS.ConversationID == activeSMS.ConversationID {
+		t.Fatalf("second active wire ID stole existing active thread %q", activeSMS.ConversationID)
+	}
+	reloadedSMS, err := store.GetConversation(activeSMS.ConversationID)
+	if err != nil {
+		t.Fatalf("GetConversation(activeSMS): %v", err)
+	}
+	if reloadedSMS.RemoteConversationID != "2655" {
+		t.Fatalf("activeSMS binding changed to %q, want 2655", reloadedSMS.RemoteConversationID)
+	}
+
+	// Displacing a thread explicitly makes it eligible for roster rebind.
+	if _, err := store.DisplaceConversationRemoteID(googleAccountID, "2655", 2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
 	rebound, err := EnsureConversation(store, ConversationSeed{
 		Platform:             "sms",
-		RemoteConversationID: "2655",
+		RemoteConversationID: "2657",
 		Title:                "+15555550101",
 		Participants:         []ParticipantSeed{{Raw: "+15555550101", Name: "+15555550101"}},
 	})
 	if err != nil {
-		t.Fatalf("EnsureConversation(rebind): %v", err)
+		t.Fatalf("EnsureConversation(rebind displaced): %v", err)
 	}
-	if rebound.ConversationID != original.ConversationID {
-		t.Fatalf("rebound conversation_id = %q, want original %q", rebound.ConversationID, original.ConversationID)
-	}
-	if rebound.RemoteConversationID != "2655" {
-		t.Fatalf("rebound remote_conversation_id = %q, want 2655", rebound.RemoteConversationID)
-	}
-	if rebound.Title != "Alex Rivera" {
-		t.Fatalf("rebound title = %q, want preserved Alex Rivera", rebound.Title)
+	if rebound.ConversationID != activeSMS.ConversationID || rebound.RemoteConversationID != "2657" {
+		t.Fatalf("rebound = (%q, %q), want (%q, 2657)", rebound.ConversationID, rebound.RemoteConversationID, activeSMS.ConversationID)
 	}
 }
 
@@ -276,6 +326,7 @@ func TestEnsureConversationStepsPastPrimaryKeyCollisionDeterministicID(t *testin
 		Platform:             "sms",
 		RemoteConversationID: "42",
 		Title:                "New Holder",
+		Participants:         []ParticipantSeed{{Raw: "+15555550115", Name: "New Holder"}},
 	})
 	if err != nil {
 		t.Fatalf("EnsureConversation(): %v", err)
@@ -329,14 +380,14 @@ func TestEnsureConversationConcurrentCreationIsAtomic(t *testing.T) {
 	}
 }
 
-func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *testing.T) {
+func TestEnsureConversationWhatsAppNormalizesPhoneAndAgentJIDToE164AndPreservesLID(t *testing.T) {
 	store := openTestV2Store(t)
 
 	phoneConv, err := EnsureConversation(store, ConversationSeed{
 		Platform:             "whatsapp",
 		RemoteConversationID: "whatsapp:15555550105@s.whatsapp.net",
 		Title:                "Alex Rivera",
-		Participants:         []ParticipantSeed{{Raw: "15555550105:2@s.whatsapp.net", Name: "Alex Rivera"}},
+		Participants:         []ParticipantSeed{{Raw: "15555550105.0:2@s.whatsapp.net", Name: "Alex Rivera"}},
 	})
 	if err != nil {
 		t.Fatalf("EnsureConversation(whatsapp phone): %v", err)
@@ -353,7 +404,7 @@ func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *te
 		Platform:             "whatsapp",
 		RemoteConversationID: "whatsapp:999000111@lid",
 		Title:                "LID Contact",
-		Participants:         []ParticipantSeed{{Raw: "999000111:4@lid", Name: "LID Contact"}},
+		Participants:         []ParticipantSeed{{Raw: "999000111.0:4@lid", Name: "LID Contact"}},
 	})
 	if err != nil {
 		t.Fatalf("EnsureConversation(whatsapp lid): %v", err)
@@ -367,7 +418,51 @@ func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *te
 	}
 }
 
-func TestEnsureConversationValidationAndCanceledContextRollback(t *testing.T) {
+func TestEnsureConversationRollsBackCompletelyOnParticipantWriteFailure(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "rollback.sqlite3")
+	store, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Inject a trigger that aborts participant insertion AFTER account, device,
+	// identity, and conversation inserts have already executed inside the tx.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.Exec(`
+		CREATE TRIGGER fail_participant_insert
+		BEFORE INSERT ON conversation_participants
+		BEGIN
+			SELECT RAISE(ABORT, 'injected participant failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	_, err = EnsureConversationContext(context.Background(), store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "999",
+		Title:                "Rollback Test",
+		Participants:         []ParticipantSeed{{Raw: "+15555550119", Name: "Rollback Test"}},
+	})
+	if err == nil {
+		t.Fatal("expected error from injected participant insert failure")
+	}
+
+	// Verify full rollback: no partial conversation, identity, or account rows.
+	if _, err := store.GetConversationByRemote(googleAccountID, "999"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("expected rolled-back conversation, got err=%v", err)
+	}
+	if _, err := store.GetAccount(googleAccountID); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("expected rolled-back account, got err=%v", err)
+	}
+}
+
+func TestEnsureConversationValidation(t *testing.T) {
 	store := openTestV2Store(t)
 
 	if _, err := EnsureConversation(nil, ConversationSeed{Platform: "sms", RemoteConversationID: "1"}); err == nil {
@@ -376,21 +471,10 @@ func TestEnsureConversationValidationAndCanceledContextRollback(t *testing.T) {
 	if _, err := EnsureConversation(store, ConversationSeed{Platform: "sms", RemoteConversationID: "   "}); err == nil {
 		t.Fatal("expected error for empty remote conversation ID")
 	}
+	if _, err := EnsureConversation(store, ConversationSeed{Platform: "sms", RemoteConversationID: "100"}); err == nil {
+		t.Fatal("expected error when Google conversation has no verified peer participants")
+	}
 	if _, err := EnsureConversation(store, ConversationSeed{Platform: "telegram", RemoteConversationID: "1"}); !errors.Is(err, ErrPlatformNotSendable) {
 		t.Fatalf("err = %v, want ErrPlatformNotSendable", err)
-	}
-
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := EnsureConversationContext(canceledCtx, store, ConversationSeed{
-		Platform:             "sms",
-		RemoteConversationID: "999",
-		Title:                "Should Roll Back",
-		Participants:         []ParticipantSeed{{Raw: "+15555550119", Name: "Should Roll Back"}},
-	}); err == nil {
-		t.Fatal("expected error on canceled context")
-	}
-	if _, err := store.GetConversationByRemote(googleAccountID, "999"); !errors.Is(err, sqlite.ErrNotFound) {
-		t.Fatalf("expected no conversation after canceled tx, got err=%v", err)
 	}
 }

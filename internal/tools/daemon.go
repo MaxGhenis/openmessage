@@ -305,6 +305,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if strings.TrimSpace(conversationID) == "" {
 			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
 		}
+		if status.V2Primary && !isHexV2ConversationID(conversationID) {
+			return errorResult(fmt.Sprintf("daemon returned non-canonical conversation ID %q while running in v2-primary mode (restart or update the OpenMessage daemon)", conversationID)), nil
+		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
 		}

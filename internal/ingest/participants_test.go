@@ -164,7 +164,11 @@ func TestDirectPeerAddressOnlyAcceptsAddressShapedRemoteIDs(t *testing.T) {
 			"signal:8f31e572-719f-4e4a-a77c-d5f4b8607ce6", "8f31e572-719f-4e4a-a77c-d5f4b8607ce6"},
 		{"signal group", bridge.PlatformSignal, "signal-group:AAAA=", ""},
 		{"whatsapp direct", bridge.PlatformWhatsApp,
-			"whatsapp:15551234567@s.whatsapp.net", "15551234567@s.whatsapp.net"},
+			"whatsapp:15551234567@s.whatsapp.net", "+15551234567"},
+		{"whatsapp direct agent-qualified", bridge.PlatformWhatsApp,
+			"whatsapp:15551234567.0:2@s.whatsapp.net", "+15551234567"},
+		{"whatsapp lid", bridge.PlatformWhatsApp,
+			"whatsapp:999000111:4@lid", "999000111@lid"},
 		{"whatsapp group", bridge.PlatformWhatsApp, "whatsapp:1203630000@g.us", ""},
 		{"whatsapp broadcast", bridge.PlatformWhatsApp, "whatsapp:status@broadcast", ""},
 		// Google Messages thread ids name no addressable party: guessing one
@@ -196,5 +200,56 @@ func TestPlatformForBridgeKeyMapsStoredAccounts(t *testing.T) {
 				t.Fatalf("platformForBridgeKey(%q) = %q, want %q", test.bridgeKey, got, test.want)
 			}
 		})
+	}
+}
+
+func TestWhatsAppOutgoingProjectionPreservesSingleE164Peer(t *testing.T) {
+	harness := newSignalWorkerHarness(t, "wa-outgoing-peer.sqlite3")
+	const accountID = "whatsapp-primary"
+	const remoteID = "whatsapp:15555550105@s.whatsapp.net"
+	if err := harness.store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "whatsmeow",
+		DisplayName: accountID,
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	conv := sqlite.Conversation{
+		ConversationID:       "0123456789abcdef0123456789abcdef",
+		AccountID:            accountID,
+		RemoteConversationID: remoteID,
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Alex Rivera",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          1000,
+		UpdatedAtMS:          1000,
+	}
+	if err := harness.store.UpsertConversation(conv); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Seed the peer as e164 (as EnsureConversation does), then project an
+	// outgoing message's remote-ID peer inference: must stay 1 active e164 peer.
+	peerIdentity, err := harness.worker.resolveIdentity(accountID, bridge.PlatformWhatsApp, bridge.IdentityRef{Raw: "+15555550105"})
+	if err != nil {
+		t.Fatalf("resolveIdentity(e164): %v", err)
+	}
+	if err := harness.worker.ensureDirectPeerParticipant(conv, peerIdentity); err != nil {
+		t.Fatalf("ensureDirectPeerParticipant(): %v", err)
+	}
+	if err := harness.worker.ensureDirectPeerFromRemoteID(accountID, bridge.PlatformWhatsApp, conv, remoteID); err != nil {
+		t.Fatalf("ensureDirectPeerFromRemoteID(): %v", err)
+	}
+	peers, err := harness.store.ListConversationPeerIdentities(accountID, conv.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(): %v", err)
+	}
+	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550105" {
+		t.Fatalf("peers after first outgoing WhatsApp projection = %+v, want single e164 +15555550105", peers)
 	}
 }

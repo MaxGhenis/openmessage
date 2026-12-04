@@ -376,6 +376,10 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
 			Conversation: &gmproto.Conversation{
 				ConversationID: "5100",
+				Participants: []*gmproto.Participant{{
+					FullName:        "Local Format",
+					FormattedNumber: "555-0104",
+				}},
 			},
 		}, nil
 	}
@@ -392,24 +396,60 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 		Client:    func() *client.Client { return &client.Client{} },
 	})
 
-	req := httptest.NewRequest(
+	// When Google returns only local-format "555-0104" AND the request itself is
+	// also non-E.164, v2-primary must reject rather than create a peerless or
+	// username-keyed Google thread.
+	badReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
 		bytes.NewBufferString(`{"phone_number":"555-0104","platform":"sms"}`),
 	)
-	req.Header.Set("Content-Type", "application/json")
-	resp := ts.do(t, req)
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp := ts.do(t, badReq)
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadGateway {
+		raw, _ := io.ReadAll(badResp.Body)
+		t.Fatalf("unverified local status = %d, want 502; body=%s", badResp.StatusCode, raw)
+	}
+	if _, err := v2Store.GetConversationByRemote("google-primary", "5100"); err == nil {
+		t.Fatal("expected no v2 conversation persisted when no verified peer identity exists")
+	}
+
+	// When the request supplies canonical E.164 "+15555550104", the local-format
+	// participant "555-0104" from Google must NOT suppress the E.164 fallback.
+	goodReq := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"+15555550104","platform":"sms"}`),
+	)
+	goodReq.Header.Set("Content-Type", "application/json")
+	goodResp := ts.do(t, goodReq)
+	defer goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(goodResp.Body)
+		t.Fatalf("e164 fallback status = %d, want 200; body=%s", goodResp.StatusCode, raw)
 	}
 	wantID := v2keys.DeriveID("conversation", "google-primary", "5100")
 	peers, err := v2Store.ListConversationPeerIdentities("google-primary", wantID)
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(): %v", err)
 	}
-	if len(peers) != 0 {
-		t.Fatalf("expected no unnormalized username peer seeded from local fallback, got %+v", peers)
+	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550104" {
+		t.Fatalf("peers = %+v, want single e164 +15555550104", peers)
+	}
+
+	// Contradicting roster for the same wire ID "5100" must return 409 Conflict
+	// without mutating the stored conversation.
+	conflictReq := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"+15555550109","platform":"sms"}`),
+	)
+	conflictReq.Header.Set("Content-Type", "application/json")
+	conflictResp := ts.do(t, conflictReq)
+	defer conflictResp.Body.Close()
+	if conflictResp.StatusCode != http.StatusConflict {
+		raw, _ := io.ReadAll(conflictResp.Body)
+		t.Fatalf("conflict status = %d, want 409; body=%s", conflictResp.StatusCode, raw)
 	}
 }
