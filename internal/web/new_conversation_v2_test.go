@@ -16,6 +16,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -451,5 +452,92 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 	if conflictResp.StatusCode != http.StatusConflict {
 		raw, _ := io.ReadAll(conflictResp.Body)
 		t.Fatalf("conflict status = %d, want 409; body=%s", conflictResp.StatusCode, raw)
+	}
+}
+
+func TestNewConversationAcceptsUppercaseWhatsAppDomainAndGoogleFormattedE164(t *testing.T) {
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+	googleConv := &gmproto.Conversation{
+		ConversationID: "5101",
+		Participants: []*gmproto.Participant{{
+			FullName:        "Taylor Morgan",
+			ID:              &gmproto.SmallInfo{Number: "555-0104"},
+			FormattedNumber: "+15555550104",
+		}},
+	}
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status:       gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: googleConv,
+		}, nil
+	}
+
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+
+	ts := newV1RecorderHarness(t, APIOptions{
+		V2Primary: true,
+		V2:        &V2Options{V2Store: v2Store},
+		Client:    func() *client.Client { return &client.Client{} },
+	})
+
+	// 1. Uppercase WhatsApp phone domain must still normalize cleanly to HTTP 200.
+	waReq := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"15555550105@S.WHATSAPP.NET","platform":"whatsapp"}`),
+	)
+	waReq.Header.Set("Content-Type", "application/json")
+	waResp := ts.do(t, waReq)
+	defer waResp.Body.Close()
+	if waResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(waResp.Body)
+		t.Fatalf("uppercase whatsapp status = %d, want 200; body=%s", waResp.StatusCode, raw)
+	}
+	wantWAID := v2keys.DeriveID("conversation", "whatsapp-primary", "whatsapp:15555550105@s.whatsapp.net")
+	waPeers, err := v2Store.ListConversationPeerIdentities("whatsapp-primary", wantWAID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(wa): %v", err)
+	}
+	if len(waPeers) != 1 || waPeers[0].Kind != sqlite.IdentityKind("e164") || waPeers[0].CanonicalValue != "+15555550105" {
+		t.Fatalf("wa peers = %+v, want e164 +15555550105", waPeers)
+	}
+
+	// 2. Google participant with local ID.Number + E.164 FormattedNumber must
+	// seed E.164 and pass pre-send target verification cleanly.
+	smsReq := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"+15555550104","platform":"sms"}`),
+	)
+	smsReq.Header.Set("Content-Type", "application/json")
+	smsResp := ts.do(t, smsReq)
+	defer smsResp.Body.Close()
+	if smsResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(smsResp.Body)
+		t.Fatalf("sms status = %d, want 200; body=%s", smsResp.StatusCode, raw)
+	}
+	wantSMSID := v2keys.DeriveID("conversation", "google-primary", "5101")
+	smsPeers, err := v2Store.ListConversationPeerIdentities("google-primary", wantSMSID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(sms): %v", err)
+	}
+	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("e164") || smsPeers[0].CanonicalValue != "+15555550104" {
+		t.Fatalf("sms peers = %+v, want e164 +15555550104", smsPeers)
+	}
+	targetCheck := ingest.CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
+		RemoteID: "5101",
+		Kind:     string(sqlite.ConversationKindDirect),
+		Peers: []bridge.IdentityRef{{
+			Kind:      string(smsPeers[0].Kind),
+			Canonical: smsPeers[0].CanonicalValue,
+		}},
+	}, googleConv)
+	if targetCheck.Contradicts || targetCheck.Shared != 1 {
+		t.Fatalf("CheckGoogleSendTarget() = %+v, want Contradicts=false Shared=1", targetCheck)
 	}
 }

@@ -86,7 +86,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult("phone_numbers must contain at least 2 numbers for a group message"), nil
 		}
 		distinctPhones := make([]string, 0, len(phones))
-		seenPhones := make(map[string]struct{}, len(phones))
+		seenIndex := make(map[string]int, len(phones))
 		for _, p := range phones {
 			trimmed := strings.TrimSpace(p)
 			if trimmed == "" {
@@ -96,10 +96,17 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			if digits := digitsOnly(trimmed); digits != "" {
 				key = digits
 			}
-			if _, dup := seenPhones[key]; dup {
+			if idx, dup := seenIndex[key]; dup {
+				// Preserve a verified E.164 spelling regardless of input order
+				// when the caller lists both plain and "+" forms of the same number.
+				if _, prevOK := canonicalE164Phone(distinctPhones[idx]); !prevOK {
+					if _, curOK := canonicalE164Phone(trimmed); curOK {
+						distinctPhones[idx] = trimmed
+					}
+				}
 				continue
 			}
-			seenPhones[key] = struct{}{}
+			seenIndex[key] = len(distinctPhones)
 			distinctPhones = append(distinctPhones, trimmed)
 		}
 		if len(distinctPhones) < 2 {

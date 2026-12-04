@@ -2460,31 +2460,34 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		name := rawRecipient
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasPeerParticipant := false
+		rosterIncomplete := false
 		// Extract display name and verified canonical participant identities from
-		// Google's response. Local-format phone strings without a country code
-		// (e.g. "555-0104") are skipped so they never store a username alias or
-		// suppress a canonical E.164 fallback.
+		// Google's response. Prefer international E.164 values from ID.Number or
+		// FormattedNumber; local-format phone strings without a country code
+		// (e.g. "555-0104") are skipped and mark the roster incomplete so a
+		// partial roster never reuses a displaced group.
 		for _, p := range conv.GetParticipants() {
 			if p == nil {
 				continue
 			}
-			number := ""
+			idNumber := ""
 			if id := p.GetID(); id != nil {
-				number = strings.TrimSpace(id.GetNumber())
+				idNumber = strings.TrimSpace(id.GetNumber())
 			}
-			if number == "" {
-				number = strings.TrimSpace(p.GetFormattedNumber())
-			}
+			formatted := strings.TrimSpace(p.GetFormattedNumber())
 			if !p.GetIsMe() {
-				if fn := p.GetFormattedNumber(); fn != "" {
-					name = fn
+				if formatted != "" {
+					name = formatted
 				}
 				if cn := p.GetFullName(); cn != "" {
 					name = cn
 				}
 			}
-			canonical, ok := canonicalGoogleSeedNumber(number)
+			canonical, ok := preferredGoogleSeedNumber(idNumber, formatted)
 			if !ok {
+				if !p.GetIsMe() {
+					rosterIncomplete = true
+				}
 				continue
 			}
 			if !p.GetIsMe() {
@@ -2500,6 +2503,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// so an incomplete Google response never stores a local-format username
 		// that the dispatch roster guard would later reject against E.164.
 		if !hasPeerParticipant {
+			if conv.GetIsGroupChat() {
+				rosterIncomplete = true
+			}
 			if canonicalFallback, normErr := normalizeInternationalNumber(rawRecipient); normErr == nil {
 				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
 					Raw:  canonicalFallback,
@@ -2523,6 +2529,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				RemoteConversationID: convoID,
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
+				RosterIncomplete:     rosterIncomplete,
 				Participants:         seedParticipants,
 			})
 			if err != nil {
@@ -4011,6 +4018,22 @@ func normalizeInternationalNumber(raw string) (string, error) {
 		return "", errors.New("include the country code, e.g. +14155551234")
 	}
 	return "+" + number, nil
+}
+
+// preferredGoogleSeedNumber checks both ID.Number and FormattedNumber,
+// preferring an international E.164 value over a local-format string before
+// falling back to non-phone Google identifiers (email or short code).
+func preferredGoogleSeedNumber(idNumber, formatted string) (string, bool) {
+	if canonical, err := normalizeInternationalNumber(idNumber); err == nil {
+		return canonical, true
+	}
+	if canonical, err := normalizeInternationalNumber(formatted); err == nil {
+		return canonical, true
+	}
+	if canonical, ok := canonicalGoogleSeedNumber(idNumber); ok {
+		return canonical, true
+	}
+	return canonicalGoogleSeedNumber(formatted)
 }
 
 // canonicalGoogleSeedNumber accepts canonical E.164 phone numbers or explicit

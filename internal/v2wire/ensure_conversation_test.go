@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -415,6 +416,59 @@ func TestEnsureConversationWhatsAppNormalizesPhoneAndAgentJIDToE164AndPreservesL
 	}
 	if len(lidPeers) != 1 || lidPeers[0].Kind != sqlite.IdentityKind("jid") || lidPeers[0].CanonicalValue != "999000111@lid" {
 		t.Fatalf("whatsapp lid peers = %+v, want jid 999000111@lid", lidPeers)
+	}
+	if got := NormalizeWhatsAppSeedPeer("15555550105@S.WHATSAPP.NET"); got != "+15555550105" {
+		t.Fatalf("NormalizeWhatsAppSeedPeer(uppercase) = %q, want +15555550105", got)
+	}
+}
+
+func TestEnsureConversationIncompleteGroupRosterNeverReusesDisplacedGroup(t *testing.T) {
+	store := openTestV2Store(t)
+
+	// Seed a 2-member group [A, B], then displace its wire ID.
+	orig, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "grp-ab",
+		Title:                "AB Group",
+		IsGroup:              true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550101", Name: "Alice"},
+			{Raw: "+15555550102", Name: "Bob"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(orig): %v", err)
+	}
+	if _, err := store.DisplaceConversationRemoteID(googleAccountID, "grp-ab", 2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	// Now ensure a new 3-member group [A, B, C] whose 3rd member C was dropped
+	// as local-format, leaving partial verified roster [A, B] + RosterIncomplete=true.
+	// It must NOT steal the displaced [A, B] row (and any queued sends on it).
+	larger, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "grp-abc",
+		Title:                "ABC Group",
+		IsGroup:              true,
+		RosterIncomplete:     true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550101", Name: "Alice"},
+			{Raw: "+15555550102", Name: "Bob"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(larger partial): %v", err)
+	}
+	if larger.ConversationID == orig.ConversationID {
+		t.Fatalf("partial group roster hijacked displaced group %q instead of creating a fresh conversation", orig.ConversationID)
+	}
+	stillDisplaced, err := store.GetConversation(orig.ConversationID)
+	if err != nil {
+		t.Fatalf("GetConversation(orig): %v", err)
+	}
+	if !strings.HasPrefix(stillDisplaced.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
+		t.Fatalf("orig remote ID = %q, want still displaced", stillDisplaced.RemoteConversationID)
 	}
 }
 

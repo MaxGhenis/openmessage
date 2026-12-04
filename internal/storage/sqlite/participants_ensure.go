@@ -97,6 +97,153 @@ func (s *Store) EnsureConversationParticipant(
 	return inserted > 0, nil
 }
 
+// EnsureConversationParticipantReconciling atomically ensures participant is
+// active on the conversation and removes any superseded duplicate participant
+// links named in replaceIdentityIDs in the same transaction. It preserves any
+// non-empty display_name from a replaced row when participant.DisplayName is
+// empty, and leaves identities rows untouched so message sender foreign keys
+// remain valid.
+func (s *Store) EnsureConversationParticipantReconciling(
+	participant ConversationParticipant,
+	replaceIdentityIDs []string,
+) (bool, error) {
+	if len(replaceIdentityIDs) == 0 {
+		return s.EnsureConversationParticipant(participant)
+	}
+	ctx := context.Background()
+	conversationID := participant.ConversationID
+	if conversationID == "" {
+		return false, invalidParticipantError(nil, "participant names no conversation")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("reconcile participant for conversation %q: begin: %w", conversationID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var conversationAccountID string
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		conversationID,
+	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+		return false, notFound("conversation", conversationID)
+	} else if err != nil {
+		return false, fmt.Errorf(
+			"reconcile participant for conversation %q: read account: %w", conversationID, err,
+		)
+	}
+
+	accountID := participant.AccountID
+	if accountID == "" {
+		accountID = conversationAccountID
+	}
+	if accountID != conversationAccountID {
+		return false, invalidParticipantError(
+			ErrCrossAccountParticipant,
+			"participant account %q does not match conversation account %q",
+			accountID,
+			conversationAccountID,
+		)
+	}
+
+	displayName := participant.DisplayName
+	if displayName == "" {
+		for _, oldID := range replaceIdentityIDs {
+			if oldID == "" || oldID == participant.IdentityID {
+				continue
+			}
+			var existingName string
+			err := tx.QueryRowContext(ctx, `
+				SELECT display_name
+				FROM conversation_participants
+				WHERE account_id = ? AND conversation_id = ? AND identity_id = ?
+			`, accountID, conversationID, oldID).Scan(&existingName)
+			if err == nil && existingName != "" {
+				displayName = existingName
+				break
+			}
+		}
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO conversation_participants (
+			account_id,
+			conversation_id,
+			identity_id,
+			role,
+			display_name,
+			is_active,
+			joined_at_ms,
+			left_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (conversation_id, identity_id) DO UPDATE SET
+			is_active = 1,
+			left_at_ms = NULL,
+			display_name = CASE
+				WHEN conversation_participants.display_name = '' THEN excluded.display_name
+				ELSE conversation_participants.display_name
+			END
+	`,
+		accountID,
+		conversationID,
+		participant.IdentityID,
+		participant.Role,
+		displayName,
+		participant.IsActive,
+		participant.JoinedAtMS,
+		participant.LeftAtMS,
+	)
+	if err != nil {
+		if isSQLiteConstraint(err) {
+			return false, invalidParticipantConstraintError(
+				nil,
+				err,
+				"reconcile participant identity %q",
+				participant.IdentityID,
+			)
+		}
+		return false, fmt.Errorf(
+			"reconcile participant for conversation %q identity %q: %w",
+			conversationID,
+			participant.IdentityID,
+			err,
+		)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf(
+			"reconcile participant for conversation %q identity %q: rows affected: %w",
+			conversationID,
+			participant.IdentityID,
+			err,
+		)
+	}
+
+	for _, oldID := range replaceIdentityIDs {
+		if oldID == "" || oldID == participant.IdentityID {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM conversation_participants
+			WHERE account_id = ? AND conversation_id = ? AND identity_id = ?
+		`, accountID, conversationID, oldID); err != nil {
+			return false, fmt.Errorf(
+				"reconcile participant for conversation %q remove duplicate %q: %w",
+				conversationID,
+				oldID,
+				err,
+			)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("reconcile participant for conversation %q: commit: %w", conversationID, err)
+	}
+	return inserted > 0, nil
+}
+
 // ListDirectConversationsWithoutParticipants returns direct conversations
 // that carry no participant rows at all — the shape minted by message-frame
 // projection before peers were ensured (issue #155).

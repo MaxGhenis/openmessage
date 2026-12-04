@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -251,5 +253,111 @@ func TestWhatsAppOutgoingProjectionPreservesSingleE164Peer(t *testing.T) {
 	}
 	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550105" {
 		t.Fatalf("peers after first outgoing WhatsApp projection = %+v, want single e164 +15555550105", peers)
+	}
+}
+
+func TestWhatsAppUpgradeReconcilesLegacyPhoneJIDPeerToSingleE164(t *testing.T) {
+	harness := newSignalWorkerHarness(t, "wa-upgrade-peer.sqlite3")
+	const accountID = "whatsapp-primary"
+	const remoteID = "whatsapp:15555550105@s.whatsapp.net"
+	if err := harness.store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "whatsmeow",
+		DisplayName: accountID,
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	conv := sqlite.Conversation{
+		ConversationID:       "fedcba9876543210fedcba9876543210",
+		AccountID:            accountID,
+		RemoteConversationID: remoteID,
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Alex Rivera",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          1000,
+		UpdatedAtMS:          1000,
+	}
+	if err := harness.store.UpsertConversation(conv); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	// Simulate a pre-upgrade WhatsApp direct thread whose peer was stored as
+	// kind="jid" ("15555550105@s.whatsapp.net") with a display name.
+	legacyJID := sqlite.Identity{
+		IdentityID:     "legacy-wa-jid-peer",
+		AccountID:      accountID,
+		Kind:           sqlite.IdentityKind("jid"),
+		CanonicalValue: "15555550105@s.whatsapp.net",
+		RawValue:       "15555550105@s.whatsapp.net",
+		DisplayName:    "Alex Rivera",
+		MetadataJSON:   "{}",
+		CreatedAtMS:    1000,
+		UpdatedAtMS:    1000,
+	}
+	if err := harness.store.UpsertIdentity(legacyJID); err != nil {
+		t.Fatalf("UpsertIdentity(legacy jid): %v", err)
+	}
+	if _, err := harness.store.EnsureConversationParticipant(sqlite.ConversationParticipant{
+		AccountID:      accountID,
+		ConversationID: conv.ConversationID,
+		IdentityID:     legacyJID.IdentityID,
+		Role:           sqlite.ParticipantRoleMember,
+		DisplayName:    "Alex Rivera",
+		IsActive:       true,
+	}); err != nil {
+		t.Fatalf("EnsureConversationParticipant(legacy jid): %v", err)
+	}
+
+	// Next outgoing projection on upgraded worker normalizes remote ID to e164
+	// and must reconcile away the duplicate legacy jid link atomically.
+	if err := harness.worker.ensureDirectPeerFromRemoteID(accountID, bridge.PlatformWhatsApp, conv, remoteID); err != nil {
+		t.Fatalf("ensureDirectPeerFromRemoteID(): %v", err)
+	}
+	peers, err := harness.store.ListConversationPeerIdentities(accountID, conv.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(): %v", err)
+	}
+	if len(peers) != 1 || peers[0].Kind != sqlite.IdentityKind("e164") || peers[0].CanonicalValue != "+15555550105" {
+		t.Fatalf("peers after upgrade reconciliation = %+v, want single e164 +15555550105", peers)
+	}
+	participants, err := harness.store.ListParticipants(conv.ConversationID)
+	if err != nil {
+		t.Fatalf("ListParticipants(): %v", err)
+	}
+	if len(participants) != 1 || participants[0].DisplayName != "Alex Rivera" {
+		t.Fatalf("participants = %+v, want single participant preserving display name Alex Rivera", participants)
+	}
+	// Legacy identity row itself stays present so historical message FKs remain valid.
+	if _, err := harness.store.GetIdentity(legacyJID.IdentityID); err != nil {
+		t.Fatalf("GetIdentity(legacy jid): %v", err)
+	}
+}
+
+func TestCheckGoogleSendTargetPrefersFormattedE164OverLocalIDNumber(t *testing.T) {
+	conv := &gmproto.Conversation{
+		ConversationID: "5100",
+		IsGroupChat:    false,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Taylor Morgan",
+			ID:              &gmproto.SmallInfo{Number: "555-0104"},
+			FormattedNumber: "+15555550104",
+		}},
+	}
+	ref := bridge.ConversationRef{
+		RemoteID: "5100",
+		Kind:     string(sqlite.ConversationKindDirect),
+		Peers: []bridge.IdentityRef{{
+			Kind:      "e164",
+			Canonical: "+15555550104",
+		}},
+	}
+	check := CheckGoogleSendTarget("google-primary", ref, conv)
+	if check.Contradicts || check.Shared != 1 {
+		t.Fatalf("CheckGoogleSendTarget(local ID + formatted E164) = %+v, want Contradicts=false Shared=1", check)
 	}
 }

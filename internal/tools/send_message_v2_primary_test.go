@@ -13,6 +13,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 func TestSendMessageInProcessV2PrimaryEnsuresAndDeliversBrandNewSMS(t *testing.T) {
@@ -272,6 +273,91 @@ func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
 		}
 		if sendCalls != 0 {
 			t.Fatalf("legacy sendCalls = %d, want 0", sendCalls)
+		}
+	})
+
+	t.Run("v2-primary group dedup preserves verified E164 regardless of order and avoids partial displaced rebind", func(t *testing.T) {
+		prev := getOrCreateGoogleGroupConversationV2
+		t.Cleanup(func() { getOrCreateGoogleGroupConversationV2 = prev })
+
+		harness := newV2ToolHarness(t,
+			v2ToolSendStep{result: bridge.SendResult{RemoteMessageID: "gm-order-1"}},
+			v2ToolSendStep{result: bridge.SendResult{RemoteMessageID: "gm-partial-2"}},
+		)
+		deps := harness.deps
+		deps.V2Primary = true
+		handler := sendGroupMessageHandler(harness.app, &deps)
+
+		// 1. Plain digits BEFORE "+" form on a confirmed group with empty provider
+		// participants must preserve the E.164 spellings and succeed.
+		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, phones []string) (*gmproto.Conversation, error) {
+			if len(phones) != 2 || phones[0] != "+15555550101" || phones[1] != "+15555550102" {
+				t.Errorf("deduped phones = %v, want [+15555550101 +15555550102]", phones)
+			}
+			return &gmproto.Conversation{
+				ConversationID: "grp-empty-peers",
+				IsGroupChat:    true,
+			}, nil
+		}
+		req := v2ToolCall(map[string]any{
+			"phone_numbers": `["15555550101", "+15555550101", "15555550102", "+15555550102"]`,
+			"message":       "order independent",
+		})
+		result, err := handler(harness.ctx, req)
+		if err != nil {
+			t.Fatalf("handler(order): %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("expected order-independent E164 dedup to succeed, got error: %+v", result)
+		}
+
+		// 2. Displace a 2-member group [A, B], then send to a 3-member group
+		// [A, B, C] where Google returns C in local format ("555-0106"). Must NOT
+		// reuse the displaced 2-member group row!
+		displacedOrig, err := v2wire.EnsureConversation(deps.V2Store, v2wire.ConversationSeed{
+			Platform:             "sms",
+			RemoteConversationID: "grp-ab-old",
+			Title:                "AB Old",
+			IsGroup:              true,
+			Participants: []v2wire.ParticipantSeed{
+				{Raw: "+15555550101", Name: "Alice"},
+				{Raw: "+15555550102", Name: "Bob"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("EnsureConversation(grp-ab-old): %v", err)
+		}
+		if _, err := deps.V2Store.DisplaceConversationRemoteID("google-primary", "grp-ab-old", 2000); err != nil {
+			t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+		}
+		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
+			return &gmproto.Conversation{
+				ConversationID: "grp-abc-new",
+				IsGroupChat:    true,
+				Participants: []*gmproto.Participant{
+					{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+					{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+					{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "555-0106"}},
+				},
+			}, nil
+		}
+		partialReq := v2ToolCall(map[string]any{
+			"phone_numbers": `["+15555550101", "+15555550102", "+15555550106"]`,
+			"message":       "hello abc",
+		})
+		partialRes, err := handler(harness.ctx, partialReq)
+		if err != nil {
+			t.Fatalf("handler(partial): %v", err)
+		}
+		if partialRes.IsError {
+			t.Fatalf("expected new 3-member group send to succeed on fresh row, got %+v", partialRes)
+		}
+		newConv, err := deps.V2Store.GetConversationByRemote("google-primary", "grp-abc-new")
+		if err != nil {
+			t.Fatalf("GetConversationByRemote(grp-abc-new): %v", err)
+		}
+		if newConv.ConversationID == displacedOrig.ConversationID {
+			t.Fatalf("partial 3-member group hijacked displaced 2-member group %q", displacedOrig.ConversationID)
 		}
 	})
 }

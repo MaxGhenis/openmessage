@@ -27,6 +27,7 @@ type SeedConversationRequest struct {
 	NowMS                int64
 	RosterAwareRebind    bool
 	RequireVerifiedPeers bool
+	RosterIncomplete     bool
 	Identities           []Identity
 	MintConversationID   func(salt int) string
 }
@@ -166,10 +167,11 @@ func (s *Store) EnsureSeededConversation(
 	}
 
 	// No conversation currently holds remoteID. For roster-aware Google threads,
-	// rebind ONLY a previously displaced row matching the exact peer roster;
-	// active bindings holding a distinct live wire ID (e.g. separate SMS vs RCS
-	// threads with the same contact) are never stolen.
-	if req.RosterAwareRebind && len(seedPeerIDs) > 0 {
+	// rebind ONLY a previously displaced row matching the exact peer roster when
+	// the caller provided a complete verified roster; active bindings holding a
+	// distinct live wire ID (e.g. separate SMS vs RCS threads with the same
+	// contact) and partial rosters are never reused.
+	if req.RosterAwareRebind && !req.RosterIncomplete && len(seedPeerIDs) > 0 {
 		if matched, found, matchErr := findDisplacedThreadByRosterTx(ctx, tx, accountID, req.Kind, seedPeerIDs); matchErr != nil {
 			return Conversation{}, matchErr
 		} else if found {

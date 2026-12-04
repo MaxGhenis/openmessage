@@ -396,24 +396,26 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	title := strings.TrimSpace(conv.GetName())
 	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
 	hasPeer := false
+	rosterIncomplete := false
 	for _, p := range conv.GetParticipants() {
 		if p == nil {
 			continue
 		}
-		number := ""
+		idNumber := ""
 		if id := p.GetID(); id != nil {
-			number = strings.TrimSpace(id.GetNumber())
+			idNumber = strings.TrimSpace(id.GetNumber())
 		}
-		if number == "" {
-			number = strings.TrimSpace(p.GetFormattedNumber())
-		}
+		formatted := strings.TrimSpace(p.GetFormattedNumber())
 		if !p.GetIsMe() {
 			if title == "" {
-				title = firstNonEmpty(p.GetFullName(), p.GetFormattedNumber(), number)
+				title = firstNonEmpty(p.GetFullName(), formatted, idNumber)
 			}
 		}
-		canonical, ok := canonicalGoogleSeedParticipant(number)
+		canonical, ok := preferredGoogleSeedParticipant(idNumber, formatted)
 		if !ok {
+			if !p.GetIsMe() {
+				rosterIncomplete = true
+			}
 			continue
 		}
 		if !p.GetIsMe() {
@@ -426,6 +428,11 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		})
 	}
 	if !hasPeer {
+		if conv.GetIsGroupChat() {
+			// Google did not return a verified group roster; do not let caller
+			// fallback phones authorize reusing a previously displaced group.
+			rosterIncomplete = true
+		}
 		for _, phone := range fallbackPhones {
 			if canonical, ok := canonicalE164Phone(phone); ok {
 				if title == "" {
@@ -436,6 +443,8 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 					Name: title,
 				})
 				hasPeer = true
+			} else {
+				rosterIncomplete = true
 			}
 		}
 	}
@@ -447,12 +456,29 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
 		IsGroup:              conv.GetIsGroupChat(),
+		RosterIncomplete:     rosterIncomplete,
 		Participants:         participants,
 	})
 	if err != nil {
 		return "", err
 	}
 	return ensured.ConversationID, nil
+}
+
+// preferredGoogleSeedParticipant checks both ID.Number and FormattedNumber,
+// preferring an international E.164 value over a local-format string before
+// falling back to non-phone identifiers (email / short code).
+func preferredGoogleSeedParticipant(idNumber, formatted string) (string, bool) {
+	if canonical, ok := canonicalE164Phone(idNumber); ok {
+		return canonical, true
+	}
+	if canonical, ok := canonicalE164Phone(formatted); ok {
+		return canonical, true
+	}
+	if canonical, ok := canonicalGoogleSeedParticipant(idNumber); ok {
+		return canonical, true
+	}
+	return canonicalGoogleSeedParticipant(formatted)
 }
 
 // canonicalGoogleSeedParticipant accepts canonical E.164 phone numbers or

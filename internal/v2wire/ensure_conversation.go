@@ -30,6 +30,7 @@ type ConversationSeed struct {
 	RemoteConversationID string
 	Title                string
 	IsGroup              bool
+	RosterIncomplete     bool
 	Participants         []ParticipantSeed
 }
 
@@ -76,14 +77,21 @@ func EnsureConversationContext(
 	}
 
 	nowMS := time.Now().UnixMilli()
+	rosterIncomplete := seed.RosterIncomplete
 	identities := make([]sqlite.Identity, 0, len(seed.Participants))
 	for _, participant := range seed.Participants {
 		raw := normalizeSeedParticipantRaw(platformKey, participant.Raw)
 		if raw == "" {
+			if !participant.IsSelf {
+				rosterIncomplete = true
+			}
 			continue
 		}
 		key, err := v2keys.IdentityKey(accountID, platformKey, raw)
 		if err != nil {
+			if !participant.IsSelf {
+				rosterIncomplete = true
+			}
 			continue
 		}
 		identities = append(identities, sqlite.Identity{
@@ -110,6 +118,7 @@ func EnsureConversationContext(
 		NowMS:                nowMS,
 		RosterAwareRebind:    platformKey == "google",
 		RequireVerifiedPeers: platformKey == "google",
+		RosterIncomplete:     rosterIncomplete,
 		Identities:           identities,
 		MintConversationID: func(salt int) string {
 			if salt == 0 {
@@ -136,7 +145,7 @@ func NormalizeWhatsAppSeedPeer(raw string) string {
 	}
 	if parsed, err := watypes.ParseJID(value); err == nil {
 		parsed = parsed.ToNonAD()
-		if parsed.Server == watypes.DefaultUserServer && allASCIIDigits(parsed.User) {
+		if strings.EqualFold(parsed.Server, watypes.DefaultUserServer) && allASCIIDigits(parsed.User) {
 			return "+" + parsed.User
 		}
 		return parsed.String()

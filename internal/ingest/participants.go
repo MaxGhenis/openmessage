@@ -22,14 +22,40 @@ func (w *Worker) ensureDirectPeerParticipant(
 	if identity.IsSelf || strings.TrimSpace(identity.IdentityID) == "" {
 		return nil
 	}
-	_, err := w.store.EnsureConversationParticipant(sqlite.ConversationParticipant{
+	participant := sqlite.ConversationParticipant{
 		AccountID:      conversation.AccountID,
 		ConversationID: conversation.ConversationID,
 		IdentityID:     identity.IdentityID,
 		Role:           sqlite.ParticipantRoleMember,
 		DisplayName:    identity.DisplayName,
 		IsActive:       true,
-	})
+	}
+	// Upgraded WhatsApp direct threads may carry an older phone-JID peer link
+	// (e.g. 15555550105@s.whatsapp.net stored as kind="jid") from before direct
+	// peer inference normalized phone JIDs to E.164. Reconcile those equivalent
+	// links atomically so projecting the E.164 peer never leaves two active peers.
+	var replaceIdentityIDs []string
+	if identity.Kind == "e164" &&
+		strings.HasPrefix(identity.CanonicalValue, "+") &&
+		strings.Contains(conversation.RemoteConversationID, "@") {
+		peers, err := w.store.ListConversationPeerIdentities(conversation.AccountID, conversation.ConversationID)
+		if err != nil {
+			return err
+		}
+		for _, peer := range peers {
+			if peer.IdentityID == identity.IdentityID || peer.Kind != "jid" {
+				continue
+			}
+			if whatsAppIdentity(peer.CanonicalValue, "", false).Raw == identity.CanonicalValue {
+				replaceIdentityIDs = append(replaceIdentityIDs, peer.IdentityID)
+			}
+		}
+	}
+	if len(replaceIdentityIDs) > 0 {
+		_, err := w.store.EnsureConversationParticipantReconciling(participant, replaceIdentityIDs)
+		return err
+	}
+	_, err := w.store.EnsureConversationParticipant(participant)
 	return err
 }
 
