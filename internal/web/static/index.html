@@ -1354,6 +1354,7 @@ html, body {
   justify-content: center;
   margin-left: 4px;
   font-size: 11px;
+  width: 19px;
   height: 14px;
   line-height: 14px;
   vertical-align: -2px;
@@ -6160,10 +6161,14 @@ body::after {
   const linkPreviewInflight = new Map();
   const nativeAvatarCache = new Map();
   const nativeAvatarInflight = new Map();
+  const nativeAvatarTransientErrors = new Set();
   const whatsAppAvatarCache = new Map();
   const whatsAppAvatarInflight = new Map();
+  const whatsAppAvatarTransientErrors = new Set();
   const googleAvatarCache = new Map();
   const googleAvatarInflight = new Map();
+  const googleAvatarTransientErrors = new Set();
+  const AVATAR_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
   const pendingMediaLoaderTimers = new WeakMap();
   const observedDeferredVideos = new WeakSet();
   let deferredVideoObserver = null;
@@ -6233,8 +6238,12 @@ body::after {
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
   const settlingQueuedSends = new Map();
+  const acceptedTempMessageIDs = new Map();
   let latestThreadFetchGeneration = 0;
   let lastCompletedThreadFetchGeneration = 0;
+  let activeThreadCommittedGeneration = 0;
+  let activeThreadHasCommitted = false;
+  let activeThreadPendingLoads = 0;
   const $searchInput = document.getElementById('search-input');
   const $connectionBanner = document.getElementById('connection-banner');
   const $connectionBannerCopy = document.getElementById('connection-banner-copy');
@@ -6903,6 +6912,7 @@ body::after {
     }
     const request = bridge.getAvatar(name || '', lookupNumbers)
       .then((payload) => {
+        nativeAvatarTransientErrors.delete(lookupKey);
         const dataURL = payload && typeof payload.data_url === 'string' ? payload.data_url : null;
         cacheSetBounded(nativeAvatarCache, lookupKey, dataURL, NATIVE_AVATAR_CACHE_LIMIT);
         nativeAvatarInflight.delete(lookupKey);
@@ -6910,7 +6920,7 @@ body::after {
       })
       .catch((err) => {
         console.error('Failed to load native avatar:', err);
-        cacheSetBounded(nativeAvatarCache, lookupKey, null, NATIVE_AVATAR_CACHE_LIMIT);
+        nativeAvatarTransientErrors.add(lookupKey);
         nativeAvatarInflight.delete(lookupKey);
         return null;
       });
@@ -6923,6 +6933,7 @@ body::after {
     if (!normalizedID || !normalizedID.startsWith('whatsapp:')) return null;
     const cachedAvatar = cacheGetFresh(whatsAppAvatarCache, normalizedID);
     if (cachedAvatar !== undefined) {
+      whatsAppAvatarTransientErrors.delete(normalizedID);
       return cachedAvatar;
     }
     if (whatsAppAvatarInflight.has(normalizedID)) {
@@ -6931,6 +6942,7 @@ body::after {
     const request = fetch(`${API}/api/whatsapp/avatar?conversation_id=${encodeURIComponent(normalizedID)}`)
       .then(async (resp) => {
         if (resp.status === 404) {
+          whatsAppAvatarTransientErrors.delete(normalizedID);
           cacheSetBounded(whatsAppAvatarCache, normalizedID, null, WHATSAPP_AVATAR_CACHE_LIMIT);
           return null;
         }
@@ -6939,9 +6951,11 @@ body::after {
         }
         const blob = await resp.blob();
         if (!blob || blob.size === 0) {
+          whatsAppAvatarTransientErrors.delete(normalizedID);
           cacheSetBounded(whatsAppAvatarCache, normalizedID, null, WHATSAPP_AVATAR_CACHE_LIMIT);
           return null;
         }
+        whatsAppAvatarTransientErrors.delete(normalizedID);
         const objectURL = URL.createObjectURL(blob);
         cacheSetBounded(whatsAppAvatarCache, normalizedID, objectURL, WHATSAPP_AVATAR_CACHE_LIMIT, (staleValue) => {
           if (typeof staleValue === 'string' && staleValue.startsWith('blob:')) {
@@ -6950,7 +6964,10 @@ body::after {
         });
         return objectURL;
       })
-      .catch(() => null)
+      .catch(() => {
+        whatsAppAvatarTransientErrors.add(normalizedID);
+        return null;
+      })
       .finally(() => {
         whatsAppAvatarInflight.delete(normalizedID);
       });
@@ -6971,7 +6988,10 @@ body::after {
     const lookupKey = googleAvatarLookupKey({ source, participantIDs, contactIDs, numbers });
     if (!lookupKey) return null;
     const cachedAvatar = cacheGetFresh(googleAvatarCache, lookupKey);
-    if (cachedAvatar !== undefined) return cachedAvatar;
+    if (cachedAvatar !== undefined) {
+      googleAvatarTransientErrors.delete(lookupKey);
+      return cachedAvatar;
+    }
     if (googleAvatarInflight.has(lookupKey)) return googleAvatarInflight.get(lookupKey);
 
     const params = new URLSearchParams();
@@ -6985,15 +7005,18 @@ body::after {
     const request = fetch(`${API}/api/avatar?${params.toString()}`)
       .then(async (resp) => {
         if (resp.status === 404) {
+          googleAvatarTransientErrors.delete(lookupKey);
           cacheSetBounded(googleAvatarCache, lookupKey, null, GOOGLE_AVATAR_CACHE_LIMIT);
           return null;
         }
         if (!resp.ok) throw new Error(`avatar ${resp.status}`);
         const blob = await resp.blob();
         if (!blob || blob.size === 0) {
+          googleAvatarTransientErrors.delete(lookupKey);
           cacheSetBounded(googleAvatarCache, lookupKey, null, GOOGLE_AVATAR_CACHE_LIMIT);
           return null;
         }
+        googleAvatarTransientErrors.delete(lookupKey);
         const objectURL = URL.createObjectURL(blob);
         cacheSetBounded(googleAvatarCache, lookupKey, objectURL, GOOGLE_AVATAR_CACHE_LIMIT, (staleValue) => {
           if (typeof staleValue === 'string' && staleValue.startsWith('blob:')) {
@@ -7002,7 +7025,10 @@ body::after {
         });
         return objectURL;
       })
-      .catch(() => null)
+      .catch(() => {
+        googleAvatarTransientErrors.add(lookupKey);
+        return null;
+      })
       .finally(() => {
         googleAvatarInflight.delete(lookupKey);
       });
@@ -7016,6 +7042,15 @@ body::after {
     const googleAvatar = await fetchGoogleCachedAvatar({ ...googleRefs, numbers });
     if (googleAvatar) return googleAvatar;
     return fetchNativeAvatar(name, numbers);
+  }
+
+  function avatarHadTransientError(name, numbers = [], whatsAppConversationID = '', googleRefs = {}) {
+    const normalizedWAID = String(whatsAppConversationID || '').trim();
+    if (normalizedWAID && whatsAppAvatarTransientErrors.has(normalizedWAID)) return true;
+    const gKey = googleAvatarLookupKey({ ...googleRefs, numbers });
+    if (gKey && googleAvatarTransientErrors.has(gKey)) return true;
+    const nKey = avatarLookupKey(name, uniqueAvatarNumbers(numbers));
+    return !!(nKey && nativeAvatarTransientErrors.has(nKey));
   }
 
   function avatarHydrationIdentity(el) {
@@ -7037,9 +7072,12 @@ body::after {
     if (root && root.querySelectorAll) {
       root.querySelectorAll('[data-avatar-key], [data-avatar-wa-conversation-id], [data-avatar-source]').forEach(el => targets.push(el));
     }
+    const now = Date.now();
     targets.forEach((el) => {
-      if (el.dataset.avatarHydrated === 'true') return;
-      el.dataset.avatarHydrated = 'true';
+      if (el.dataset.avatarHydrated === 'true' || el.dataset.avatarHydrated === 'pending') return;
+      const retryAt = Number(el.dataset.avatarRetryAt || 0);
+      if (retryAt > now) return;
+      el.dataset.avatarHydrated = 'pending';
       const name = el.dataset.avatarName || '';
       const numbers = (el.dataset.avatarNumbers || '').split('|').filter(Boolean);
       const whatsAppConversationID = el.dataset.avatarWaConversationId || '';
@@ -7049,11 +7087,45 @@ body::after {
         contactIDs: (el.dataset.avatarContactIds || '').split('|').filter(Boolean),
       };
       const expectedIdentity = avatarHydrationIdentity(el);
-      fetchAvatarImage(name, numbers, whatsAppConversationID, googleRefs).then((dataURL) => {
-        if (!dataURL || !el.isConnected) return;
-        if (avatarHydrationIdentity(el) !== expectedIdentity) return;
-        applyAvatarImage(el, dataURL, el.dataset.avatarName || name);
-      });
+      Promise.resolve()
+        .then(() => fetchAvatarImage(name, numbers, whatsAppConversationID, googleRefs))
+        .then((dataURL) => ({ dataURL, rejected: false }))
+        .catch(() => ({ dataURL: null, rejected: true }))
+        .then(({ dataURL, rejected }) => {
+          if (!el.isConnected || avatarHydrationIdentity(el) !== expectedIdentity) {
+            if (el.dataset.avatarHydrated === 'pending') {
+              delete el.dataset.avatarHydrated;
+            }
+            return;
+          }
+          if (dataURL) {
+            el.dataset.avatarHydrated = 'true';
+            delete el.dataset.avatarRetryAt;
+            delete el.dataset.avatarRetries;
+            applyAvatarImage(el, dataURL, el.dataset.avatarName || name);
+            return;
+          }
+          const transient = rejected || avatarHadTransientError(name, numbers, whatsAppConversationID, googleRefs);
+          if (!transient) {
+            el.dataset.avatarHydrated = 'true';
+            delete el.dataset.avatarRetryAt;
+            delete el.dataset.avatarRetries;
+            return;
+          }
+          delete el.dataset.avatarHydrated;
+          const attempt = Number(el.dataset.avatarRetries || 0);
+          if (attempt >= AVATAR_RETRY_DELAYS_MS.length) {
+            return;
+          }
+          const delay = AVATAR_RETRY_DELAYS_MS[attempt];
+          el.dataset.avatarRetries = String(attempt + 1);
+          el.dataset.avatarRetryAt = String(Date.now() + delay);
+          setTimeout(() => {
+            if (el.isConnected && avatarHydrationIdentity(el) === expectedIdentity) {
+              hydrateNativeAvatars(el);
+            }
+          }, delay);
+        });
     });
   }
 
@@ -8912,6 +8984,7 @@ body::after {
 
     const railSig = renderItems.map(item => item.signature).join('|');
     if ($favoritesRail.dataset.favoritesSignature === railSig) {
+      hydrateNativeAvatars($favoritesRail);
       return;
     }
     $favoritesRail.dataset.favoritesSignature = railSig;
@@ -10243,6 +10316,41 @@ body::after {
     };
   }
 
+  async function pruneOrphanedPendingSendFiles() {
+    try {
+      const db = await pendingSendsDB();
+      const keys = await new Promise((resolve, reject) => {
+        const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readonly');
+        const store = tx.objectStore(PENDING_SENDS_DB_STORE);
+        if (typeof store.getAllKeys === 'function') {
+          const req = store.getAllKeys();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => reject(req.error || new Error('list pending attachments'));
+          return;
+        }
+        const collected = [];
+        const req = store.openKeyCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) { resolve(collected); return; }
+          collected.push(cursor.key);
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error('cursor pending attachments'));
+      });
+      const liveIDs = new Set(pendingSendQueue.map(item => item.id));
+      for (const id of settlingQueuedSends.keys()) liveIDs.add(id);
+      const stale = keys.filter(key => typeof key === 'string' && !liveIDs.has(key));
+      if (!stale.length) return;
+      const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
+      const store = tx.objectStore(PENDING_SENDS_DB_STORE);
+      stale.forEach(key => store.delete(key));
+      await idbTransactionDone(tx);
+    } catch (err) {
+      console.warn('Failed to prune orphaned pending attachments:', err);
+    }
+  }
+
   function loadQueuedSends() {
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
@@ -10254,6 +10362,7 @@ body::after {
       console.warn('Failed to load pending sends:', err);
       pendingSendQueue = [];
     }
+    pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
   function saveQueuedSends() {
@@ -10441,13 +10550,20 @@ body::after {
     return true;
   }
 
-  function clearSettlingQueuedSends(conversationID, fetchGeneration) {
+  function clearSettlingQueuedSends(conversationID, fetchGeneration, fetchedMessages = null) {
+    const fetchedIDs = Array.isArray(fetchedMessages)
+      ? new Set(fetchedMessages.map(message => String((message && message.MessageID) || '')))
+      : null;
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item) {
         settlingQueuedSends.delete(id);
         continue;
       }
-      if (entry.item.conversation_id !== conversationID || entry.minFetchGeneration <= fetchGeneration) {
+      if (
+        entry.item.conversation_id !== conversationID
+        || entry.minFetchGeneration <= fetchGeneration
+        || (fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID))
+      ) {
         deleteSettlingQueuedSend(id);
       }
     }
@@ -10488,19 +10604,32 @@ body::after {
     return item;
   }
 
-  async function removeQueuedSend(id, { preserveVisible = false } = {}) {
+  async function removeQueuedSend(id, { preserveVisible = false, acceptedMessageID = '' } = {}) {
     const item = findQueuedSend(id);
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
     saveQueuedSends();
-    if (preserveVisible && item && activeConvoId === item.conversation_id && threadSearchMode !== 'centered') {
+    const resolvedID = String(acceptedMessageID || '').trim();
+    const isActiveItem = !!(item && activeConvoId === item.conversation_id);
+    if (resolvedID && resolvedID !== id && isActiveItem) {
+      acceptedTempMessageIDs.set(id, resolvedID);
+    } else if (!preserveVisible || !isActiveItem) {
+      acceptedTempMessageIDs.delete(id);
+    }
+    const alreadyInLoadedMessages = !!(
+      resolvedID
+      && isActiveItem
+      && loadedMessages.some(message => message && !message._pendingSend && String(message.MessageID || '') === resolvedID)
+    );
+    if (preserveVisible && isActiveItem && threadSearchMode !== 'centered' && !alreadyInLoadedMessages) {
       settlingQueuedSends.set(id, {
         item,
         minFetchGeneration: latestThreadFetchGeneration + 1,
+        acceptedMessageID: resolvedID,
       });
       return;
     }
     settlingQueuedSends.delete(id);
-    if (item && activeConvoId === item.conversation_id) {
+    if (isActiveItem) {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
       updateLoadedMessageBounds();
       lastThreadSignature = null;
@@ -10642,15 +10771,15 @@ body::after {
   async function sendQueuedItem(item) {
     if (state.v2Primary && item.type === 'media') {
       const file = await pendingSendFile(item);
-      await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, item.id);
-      return;
+      const resp = await submitV2Media(item.conversation_id, file, item.body, item.reply_to_id, item.id);
+      return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (state.v2Primary && item.type === 'text') {
-      await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id);
-      return;
+      const resp = await submitV2Text(item.conversation_id, item.body, item.reply_to_id, item.id);
+      return String((resp && (resp.local_message_id || resp.message_id)) || '');
     }
     if (item.type === 'gif') {
-      await postQueuedJSON('/api/send-gif', {
+      const resp = await postQueuedJSON('/api/send-gif', {
         conversation_id: item.conversation_id,
         url: item.gif_url,
         fallback_gif_url: item.fallback_gif_url || undefined,
@@ -10658,7 +10787,7 @@ body::after {
         reply_to_id: item.reply_to_id || undefined,
         idempotency_key: item.id,
       });
-      return;
+      return String((resp && (resp.message_id || resp.local_message_id)) || '');
     }
     if (item.type === 'media') {
       const file = await pendingSendFile(item);
@@ -10674,14 +10803,16 @@ body::after {
         err.status = resp.status;
         throw err;
       }
-      return;
+      const respPayload = await resp.json().catch(() => null);
+      return String((respPayload && (respPayload.message_id || respPayload.local_message_id)) || '');
     }
-    await postQueuedJSON('/api/send', {
+    const resp = await postQueuedJSON('/api/send', {
       conversation_id: item.conversation_id,
       message: item.body,
       reply_to_id: item.reply_to_id || undefined,
       idempotency_key: item.id,
     });
+    return String((resp && (resp.message_id || resp.local_message_id)) || '');
   }
 
   function scheduleQueuedSendFlush(delay = 250) {
@@ -10706,8 +10837,8 @@ body::after {
         attemptedIDs.add(item.id);
         updateQueuedSend(item.id, { status: 'sending', last_error: '' });
         try {
-          await sendQueuedItem(item);
-          await removeQueuedSend(item.id, { preserveVisible: true });
+          const acceptedMessageID = await sendQueuedItem(item);
+          await removeQueuedSend(item.id, { preserveVisible: true, acceptedMessageID });
           settledIDs.push(item.id);
           sentAny = true;
         } catch (err) {
@@ -11274,14 +11405,16 @@ body::after {
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
     activeThreadToken += 1;
-    appliedThreadRequestSeq = ++nextThreadRequestSeq;
-    inFlightInitialResetCount = 0;
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
     latestKnownTempMessageIDs = new Set();
     verifiedOlderTempMessageIDs = new Set();
     prunedTempMessageIDs = new Set();
     lastLatestThreadMessages = [];
+    activeThreadCommittedGeneration = 0;
+    activeThreadHasCommitted = false;
+    activeThreadPendingLoads = 0;
+    acceptedTempMessageIDs.clear();
     if (pendingBottomScrollFrame) {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
@@ -11619,18 +11752,27 @@ body::after {
     }
   }
 
+  function emojiPanelMessageID(el, fallbackMessageId = '') {
+    const msgEl = el && el.closest ? el.closest('.msg') : null;
+    if (msgEl) {
+      if (msgEl._renderedMessage && msgEl._renderedMessage.MessageID) {
+        return String(msgEl._renderedMessage.MessageID);
+      }
+      if (msgEl.dataset && msgEl.dataset.msgId) {
+        return String(msgEl.dataset.msgId);
+      }
+    }
+    return String(fallbackMessageId || '');
+  }
+
   function buildEmojiFullPanelHTML(messageId) {
-    // Escape at the sink, per context: the id attribute needs HTML escaping;
-    // the inline-handler arguments additionally need JS-string escaping
-    // underneath it. Callers pass the raw message id.
     const idAttr = escapeHtml(messageId);
-    const jsArg = escapeHtml(jsEscape(messageId));
-    let html = '<div class="emoji-search"><input type="text" placeholder="Search emoji..." oninput="filterEmojis(event, \'' + jsArg + '\')"></div>';
+    let html = '<div class="emoji-search"><input type="text" placeholder="Search emoji..."></div>';
     html += `<div class="emoji-grid" id="emoji-grid-${idAttr}">`;
     EMOJI_CATEGORIES.forEach(cat => {
       html += `<div class="emoji-cat-label">${cat.name}</div>`;
       cat.emojis.forEach(e => {
-        html += `<button data-emoji="${e}" data-name="${escapeHtml(EN[e] || '')}" onclick="sendReactionFromGrid(this, '${jsArg}')">${e}</button>`;
+        html += `<button type="button" data-emoji="${e}" data-name="${escapeHtml(EN[e] || '')}">${e}</button>`;
       });
     });
     html += '</div>';
@@ -11791,6 +11933,8 @@ body::after {
       timestampMS: Number(message && message.TimestampMS || 0),
       status: (message && message.Status) || '',
       v2Sent: state.v2Primary === true && String(message && message.Status || '').toUpperCase() === 'SENT',
+      senderName: (message && message.SenderName) || '',
+      senderNumber: (message && message.SenderNumber) || '',
       reactions: (message && message.Reactions) || '',
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
@@ -11944,7 +12088,7 @@ body::after {
 
     if (content.replyPreview) {
       const { replyToID, origName, truncBody } = content.replyPreview;
-      html += `<div class="msg-reply-preview" data-reply-id="${escapeHtml(replyToID)}" onclick="scrollToMessage('${escapeHtml(replyToID)}')"><span class="reply-author">${escapeHtml(origName)}</span><span class="reply-body">${escapeHtml(truncBody)}</span></div>`;
+      html += `<div class="msg-reply-preview" data-reply-id="${escapeHtml(replyToID)}"><span class="reply-author">${escapeHtml(origName)}</span><span class="reply-body">${escapeHtml(truncBody)}</span></div>`;
     }
 
     if (content.showGroupRow) {
@@ -12052,6 +12196,13 @@ body::after {
     const timeEl = el.querySelector(':scope > .msg-time');
     if (timeEl) timeEl.dataset.lastTimeHtml = timeHTML;
 
+    const replyPreviewEl = el.querySelector(':scope > .msg-reply-preview');
+    if (replyPreviewEl) {
+      replyPreviewEl.addEventListener('click', () => {
+        const replyID = replyPreviewEl.dataset.replyId || '';
+        if (replyID) scrollToMessage(replyID);
+      });
+    }
     el.querySelectorAll('.msg-retry-send, .action-retry-send').forEach(button => {
       bindRetrySendClick(button, el);
     });
@@ -12066,6 +12217,20 @@ body::after {
       plusBtn.addEventListener('click', (e) => {
         const currentMsg = el._renderedMessage || message;
         toggleFullEmojiPanel(e, currentMsg.MessageID);
+      });
+    }
+    const fullPanelEl = el.querySelector(':scope > .emoji-full-panel');
+    if (fullPanelEl) {
+      fullPanelEl.addEventListener('input', (e) => {
+        if (!e.target || !e.target.matches('.emoji-search input')) return;
+        const resolvedId = emojiPanelMessageID(fullPanelEl, message.MessageID);
+        if (resolvedId) filterEmojis(e, resolvedId);
+      });
+      fullPanelEl.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('.emoji-grid button') : null;
+        if (!btn) return;
+        const resolvedId = emojiPanelMessageID(fullPanelEl, message.MessageID);
+        if (resolvedId) sendReactionFromGrid(btn, resolvedId);
       });
     }
     el.querySelector('.action-react').addEventListener('click', (e) => {
@@ -12201,13 +12366,8 @@ body::after {
     const fullPanel = msgEl.querySelector(':scope > .emoji-full-panel');
     if (fullPanel) {
       fullPanel.id = 'emoji-full-' + realID;
-      if (fullPanel.classList.contains('show')) {
-        fullPanel.innerHTML = buildEmojiFullPanelHTML(realID);
-        fullPanel.dataset.hydrated = 'true';
-      } else if (fullPanel.dataset.hydrated === 'true') {
-        delete fullPanel.dataset.hydrated;
-        fullPanel.innerHTML = '';
-      }
+      const fullGrid = fullPanel.querySelector(':scope > .emoji-grid');
+      if (fullGrid) fullGrid.id = 'emoji-grid-' + realID;
     }
     return true;
   }
@@ -12237,76 +12397,124 @@ body::after {
     }
     lastThreadSignature = sig;
     const nextRenderKeys = new Set(renderItems.map(item => item.key));
-    const existingRenderKeys = new Set();
+    const renderItemsByKey = new Map();
+    renderItems.forEach(item => {
+      if (item.key) renderItemsByKey.set(item.key, item);
+    });
+    const existingByKey = new Map();
     Array.from($messagesArea.children).forEach(child => {
       const key = child.dataset ? child.dataset.renderKey : '';
-      if (key) existingRenderKeys.add(key);
+      if (key && !existingByKey.has(key)) existingByKey.set(key, child);
     });
-    const promotableRealItems = renderItems.filter(item =>
+    const claimedRealKeys = new Set();
+    const noAnimRealKeys = new Set();
+    const unhandledDeparting = [];
+
+    const tempTimestampMatches = (tmpTS, realTS) => (
+      !tmpTS || !realTS || (realTS >= tmpTS - 5000 && realTS <= tmpTS + 120000)
+    );
+
+    const departingTempNodes = Array.from($messagesArea.children).filter(child => {
+      const key = child.dataset ? child.dataset.renderKey : '';
+      return !!(key && key.startsWith('msg:tmp_') && !nextRenderKeys.has(key));
+    });
+
+    // Pass 1: Correlate tmp_ nodes deterministically via accepted server/local IDs first.
+    departingTempNodes.forEach(child => {
+      const key = child.dataset.renderKey;
+      const msgEl = child.classList.contains('msg') ? child : child.querySelector(':scope > .msg');
+      const rendered = msgEl && msgEl._renderedMessage;
+      if (!rendered || !rendered.IsFromMe) return;
+
+      const tmpID = key.slice('msg:'.length);
+      const explicitID = acceptedTempMessageIDs.get(tmpID) || '';
+      const tmpMime = String(rendered.MimeType || '').trim();
+      const childHasMedia = !!(rendered.MediaID || tmpMime);
+      const childContentSig = child.dataset ? (child.dataset.msgContentSignature || '') : '';
+
+      if (!explicitID) {
+        unhandledDeparting.push({
+          child,
+          rendered,
+          tmpBody: String(rendered.Body || '').trim(),
+          tmpMime,
+          tmpTS: Number(rendered.TimestampMS || 0),
+          childHasMedia,
+          childContentSig,
+        });
+        return;
+      }
+
+      acceptedTempMessageIDs.delete(tmpID);
+      const targetKey = `msg:${explicitID}`;
+      const targetItem = renderItemsByKey.get(targetKey);
+      if (!targetItem || claimedRealKeys.has(targetKey) || !targetItem.message || !targetItem.message.IsFromMe) {
+        return;
+      }
+
+      const targetHasMedia = !!(targetItem.message.MediaID || targetItem.message.MimeType);
+      if (!childHasMedia && !targetHasMedia && childContentSig && targetItem.contentSignature === childContentSig) {
+        const existingReal = existingByKey.get(targetKey);
+        if (existingReal && existingReal !== child) {
+          cleanupPDFPreviewURLs(existingReal);
+          existingReal.remove();
+          existingByKey.delete(targetKey);
+        }
+        if (promoteTempMessageNode(child, targetItem)) {
+          claimedRealKeys.add(targetKey);
+          existingByKey.set(targetKey, child);
+          return;
+        }
+      }
+
+      if (!existingByKey.has(targetKey)) {
+        noAnimRealKeys.add(targetKey);
+      }
+    });
+
+    // Pass 2: Restrict legacy fallback (no explicit ID, e.g., Google legacy /api/send)
+    // to unambiguous 1:1 text matches against newly arriving unclaimed real nodes.
+    const unclaimedArrivingTextItems = renderItems.filter(item =>
       item.key.startsWith('msg:')
       && !item.key.startsWith('msg:tmp_')
-      && !existingRenderKeys.has(item.key)
+      && !existingByKey.has(item.key)
+      && !claimedRealKeys.has(item.key)
       && item.message
       && item.message.IsFromMe
       && !item.message.MediaID
       && !item.message.MimeType
     );
-    const departingTempMsgs = [];
-    Array.from($messagesArea.children).forEach(child => {
-      const key = child.dataset ? child.dataset.renderKey : '';
-      if (!key || !key.startsWith('msg:tmp_') || nextRenderKeys.has(key)) return;
-      const msgEl = child.classList.contains('msg') ? child : child.querySelector(':scope > .msg');
-      const rendered = msgEl && msgEl._renderedMessage;
-      if (!rendered || !rendered.IsFromMe) return;
-
-      const tmpBody = String(rendered.Body || '').trim();
-      const tmpMime = String(rendered.MimeType || '').trim();
-      const tmpTS = Number(rendered.TimestampMS || 0);
-      const childContentSig = child.dataset ? (child.dataset.msgContentSignature || '') : '';
-      if (!rendered.MediaID && !tmpMime && childContentSig) {
-        const promoIdx = promotableRealItems.findIndex(item => {
-          const realTS = Number(item.message.TimestampMS || 0);
-          return item.contentSignature === childContentSig
-            && (!tmpTS || !realTS || Math.abs(realTS - tmpTS) <= 120000);
-        });
-        if (promoIdx >= 0) {
-          const targetItem = promotableRealItems[promoIdx];
-          if (promoteTempMessageNode(child, targetItem)) {
-            promotableRealItems.splice(promoIdx, 1);
-            existingRenderKeys.add(targetItem.key);
-            return;
-          }
-        }
-      }
-      departingTempMsgs.push({
-        body: tmpBody,
-        mime: tmpMime,
-        ts: tmpTS,
-      });
+    const departingTextBySig = new Map();
+    unhandledDeparting.forEach(entry => {
+      if (entry.childHasMedia || !entry.childContentSig) return;
+      const list = departingTextBySig.get(entry.childContentSig) || [];
+      list.push(entry);
+      departingTextBySig.set(entry.childContentSig, list);
     });
-    if (departingTempMsgs.length > 0) {
+    departingTextBySig.forEach((entries, sigKey) => {
+      if (entries.length !== 1) return;
+      const entry = entries[0];
+      const matchingArriving = unclaimedArrivingTextItems.filter(item =>
+        !claimedRealKeys.has(item.key)
+        && item.contentSignature === sigKey
+        && tempTimestampMatches(entry.tmpTS, Number(item.message.TimestampMS || 0))
+      );
+      if (matchingArriving.length !== 1) return;
+      const targetItem = matchingArriving[0];
+      if (promoteTempMessageNode(entry.child, targetItem)) {
+        claimedRealKeys.add(targetItem.key);
+        existingByKey.set(targetItem.key, entry.child);
+      }
+    });
+
+    if (noAnimRealKeys.size > 0) {
       renderItems.forEach(item => {
-        if (!item.key.startsWith('msg:') || item.key.startsWith('msg:tmp_')) return;
+        if (!noAnimRealKeys.has(item.key)) return;
         const origCreate = item.create;
         item.create = () => {
           const node = origCreate();
-          const msgEl = node.classList && node.classList.contains('msg')
-            ? node
-            : (node.querySelector ? node.querySelector(':scope > .msg') : null);
-          const rendered = msgEl && msgEl._renderedMessage;
-          if (rendered && rendered.IsFromMe) {
-            const body = String(rendered.Body || '').trim();
-            const mime = String(rendered.MimeType || '').trim();
-            const ts = Number(rendered.TimestampMS || 0);
-            const matchIdx = departingTempMsgs.findIndex(tmp =>
-              tmp.body === body
-              && tmp.mime === mime
-              && (!tmp.ts || !ts || Math.abs(ts - tmp.ts) <= 120000)
-            );
-            if (matchIdx >= 0) {
-              departingTempMsgs.splice(matchIdx, 1);
-              node.classList.add('no-anim');
-            }
+          if (node && node.classList) {
+            node.classList.add('no-anim');
           }
           return node;
         };
@@ -12398,11 +12606,9 @@ body::after {
       pendingForceBottom = true;
     }
     const threadToken = activeThreadToken;
-    const requestSeq = older ? 0 : ++nextThreadRequestSeq;
-    const olderBaselineSeq = older ? appliedThreadRequestSeq : 0;
-    const isStaleRequest = () => threadToken !== activeThreadToken
-      || activeConvoId !== convoId
-      || (!older && requestSeq <= appliedThreadRequestSeq);
+    const fetchGeneration = older ? 0 : ++latestThreadFetchGeneration;
+    const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
+    const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
@@ -12410,18 +12616,32 @@ body::after {
     const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
 
     if (older) loadingOlderMessages = true;
-    if (reset) inFlightInitialResetCount += 1;
+    if (trackPendingLoad) activeThreadPendingLoads += 1;
+
+    let trackedPendingLoadCleared = false;
+    const canCommitThreadFetch = (gen) => (
+      threadToken === activeThreadToken
+      && activeConvoId === convoId
+      && (
+        gen === latestThreadFetchGeneration
+        || (!activeThreadHasCommitted && gen > activeThreadCommittedGeneration)
+      )
+    );
+    const isStaleRequest = () => (
+      older
+        ? (threadToken !== activeThreadToken || activeConvoId !== convoId)
+        : !canCommitThreadFetch(fetchGeneration)
+    );
 
     let requestCommitted = false;
     try {
       if (reset) {
-        const fetchGeneration = ++latestThreadFetchGeneration;
         const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
         msgs.reverse();
-        if (isStaleRequest()) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId);
-        if (isStaleRequest()) return;
-        clearSettlingQueuedSends(convoId, fetchGeneration);
+        if (!canCommitThreadFetch(fetchGeneration)) return;
+        clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -12430,7 +12650,9 @@ body::after {
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
         verifiedOlderTempMessageIDs = new Set();
         prunedTempMessageIDs = new Set();
-        lastCompletedThreadFetchGeneration = fetchGeneration;
+        activeThreadHasCommitted = true;
+        activeThreadCommittedGeneration = fetchGeneration;
+        lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       } else if (older) {
         const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
@@ -12451,7 +12673,7 @@ body::after {
         deletedOlderIDs.forEach(id => prunedTempMessageIDs.add(id));
         verifiedOlderIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
         const survivingOlderMsgs = filteredOlderMsgs.filter(m => !deletedOlderIDs.has(messageIDString(m)));
-        const olderIsFresher = appliedThreadRequestSeq <= olderBaselineSeq;
+        const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
         let mergedOlder = mergeOlderMessages(survivingOlderMsgs, loadedMessages, olderIsFresher);
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
@@ -12464,10 +12686,9 @@ body::after {
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
-        const fetchGeneration = ++latestThreadFetchGeneration;
         const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
         latestMsgs.reverse();
-        if (isStaleRequest()) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return;
 
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
@@ -12489,9 +12710,10 @@ body::after {
         if (boundaryCheckStale) return;
 
         const drafts = await fetchDrafts(convoId);
-        if (isStaleRequest()) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return;
 
-        clearSettlingQueuedSends(convoId, fetchGeneration);
+        const hadCommitted = activeThreadHasCommitted;
+        clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
         const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
           .filter(m => !deletedBoundaryIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
@@ -12514,12 +12736,14 @@ body::after {
           ...latestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, latestMsgs), convoId);
-        if (pendingInitialThreadLoad) {
-          hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
-        }
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
-        lastCompletedThreadFetchGeneration = fetchGeneration;
+        if (!hadCommitted || pendingInitialThreadLoad) {
+          hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
+        }
+        activeThreadHasCommitted = true;
+        activeThreadCommittedGeneration = fetchGeneration;
+        lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
@@ -12527,7 +12751,6 @@ body::after {
         || (!older && !poll)
         || (!older && wasNearBottom);
       if (!older) {
-        appliedThreadRequestSeq = Math.max(appliedThreadRequestSeq, requestSeq);
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
         requestCommitted = true;
@@ -12543,20 +12766,21 @@ body::after {
       });
     } catch (err) {
       console.error('Failed to load messages:', err);
-      const isActiveThread = threadToken === activeThreadToken && activeConvoId === convoId;
-      const canShowError = isActiveThread
-        && !older
-        && pendingInitialThreadLoad
-        && requestSeq > appliedThreadRequestSeq
-        && (reset || inFlightInitialResetCount === 0);
-      if (canShowError) {
+      const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
+      if (trackPendingLoad && isCurrentThread) {
+        activeThreadPendingLoads = Math.max(0, activeThreadPendingLoads - 1);
+        trackedPendingLoadCleared = true;
+      }
+      if (!older && isCurrentThread && !activeThreadHasCommitted && activeThreadPendingLoads === 0) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
     } finally {
-      const isActiveThread = threadToken === activeThreadToken && activeConvoId === convoId;
-      if (older && isActiveThread) loadingOlderMessages = false;
-      if (reset && isActiveThread) inFlightInitialResetCount = Math.max(0, inFlightInitialResetCount - 1);
-      if (!older && isActiveThread && (requestCommitted || (requestSeq > appliedThreadRequestSeq && (reset || inFlightInitialResetCount === 0)))) {
+      const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
+      if (older && isCurrentThread) loadingOlderMessages = false;
+      if (trackPendingLoad && isCurrentThread && !trackedPendingLoadCleared) {
+        activeThreadPendingLoads = Math.max(0, activeThreadPendingLoads - 1);
+      }
+      if (trackPendingLoad && isCurrentThread && (activeThreadPendingLoads === 0 || activeThreadHasCommitted)) {
         $messagesArea.removeAttribute('aria-busy');
       }
     }
@@ -15734,7 +15958,9 @@ body::after {
   // Filter emojis in full panel by search term
   window.filterEmojis = function(event, messageId) {
     const query = event.target.value.toLowerCase().trim();
-    const grid = document.getElementById('emoji-grid-' + messageId);
+    const panel = event.target && event.target.closest ? event.target.closest('.emoji-full-panel') : null;
+    const resolvedId = emojiPanelMessageID(panel, messageId);
+    const grid = (panel && panel.querySelector('.emoji-grid')) || document.getElementById('emoji-grid-' + resolvedId);
     if (!grid) return;
     grid.querySelectorAll('button').forEach(btn => {
       if (!query) {
@@ -15759,8 +15985,9 @@ body::after {
 
   // Send reaction from full grid (reads emoji from button text)
   window.sendReactionFromGrid = function(btn, messageId) {
+    const resolvedId = emojiPanelMessageID(btn, messageId);
     const emoji = btn.textContent.trim();
-    sendReaction(messageId, emoji);
+    sendReaction(resolvedId, emoji);
     // Close the full panel
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
   };
@@ -15989,6 +16216,8 @@ body::after {
     activeConvoId = null;
     activeConvoIsGroup = false;
     activeConversation = null;
+    resetLoadedThreadState();
+    $messagesArea.removeAttribute('aria-busy');
     if ($scheduledStrip) $scheduledStrip.innerHTML = '';
     hideScheduleCustom();
     document.body.classList.remove('thread-open');
@@ -16520,6 +16749,13 @@ body::after {
     autoResize();
     checkStatus();
     loadConversations();
+    document.querySelectorAll('[data-avatar-retry-at], [data-avatar-retries]').forEach(el => {
+      if (el.dataset.avatarHydrated !== 'true') {
+        delete el.dataset.avatarRetryAt;
+        delete el.dataset.avatarRetries;
+      }
+    });
+    hydrateNativeAvatars();
     if (activeConvoId) {
       loadMessages(activeConvoId, {poll: true});
     }
