@@ -181,6 +181,9 @@ func (s *MessageService) SendText(
 			cmd.AccountID,
 		)
 	}
+	if err := rejectDisplacedConversation("send text", conversation); err != nil {
+		return Submission{}, err
+	}
 
 	var replyToRemoteID *string
 	if cmd.ReplyToMessageID != "" {
@@ -275,6 +278,9 @@ func (s *MessageService) SendMedia(
 			conversation.AccountID,
 			cmd.AccountID,
 		)
+	}
+	if err := rejectDisplacedConversation("send media", conversation); err != nil {
+		return Submission{}, err
 	}
 
 	var replyToRemoteID *string
@@ -409,6 +415,9 @@ func (s *MessageService) SendReaction(
 			cmd.AccountID,
 		)
 	}
+	if err := rejectDisplacedConversation("send reaction", conversation); err != nil {
+		return Submission{}, err
+	}
 
 	target, err := s.messages.GetMessage(ctx, cmd.TargetMessageID)
 	if err != nil {
@@ -502,6 +511,9 @@ func (s *MessageService) MarkRead(
 			conversation.AccountID,
 			cmd.AccountID,
 		)
+	}
+	if err := rejectDisplacedConversation("mark read", conversation); err != nil {
+		return Submission{}, err
 	}
 
 	target, err := s.messages.GetMessage(ctx, cmd.LastReadMessageID)
@@ -824,6 +836,13 @@ func (s *MessageService) SendAgain(
 			ErrInvalidCommand,
 			message.MessageID,
 		)
+	}
+	conversation, err := s.store.GetConversation(item.ConversationID)
+	if err != nil {
+		return Submission{}, fmt.Errorf("send again: read conversation: %w", err)
+	}
+	if err := rejectDisplacedConversation("send again", conversation); err != nil {
+		return Submission{}, err
 	}
 
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
@@ -1359,4 +1378,21 @@ func (s *MessageService) Changes() <-chan struct{} {
 
 func contextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func isDisplacedRemoteConversationID(remoteID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(remoteID), sqlite.DisplacedRemoteIDPrefix)
+}
+
+func rejectDisplacedConversation(op string, conversation sqlite.Conversation) error {
+	if !isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: %s: conversation %q has a displaced remote binding (%s); wait for sync or resolve the active conversation",
+		ErrInvalidState,
+		op,
+		conversation.ConversationID,
+		conversation.RemoteConversationID,
+	)
 }

@@ -195,3 +195,62 @@ func TestStatusFreshnessSurfacesPlatformMissingEntirelyFromReadSource(t *testing
 		t.Fatalf("signal latest_ms = %v, want 0 (the read source has nothing)", latest)
 	}
 }
+
+// Regression test for the Dec 2026 Google projection stall: a local outgoing
+// (even failed or canceled) outbox message advances v2's overall latest_ms to
+// now while latest_received_ms stays frozen days behind legacy. Projection lag
+// must compare inbound recency independently so local sends cannot mask a stall.
+func TestStatusFreshnessOutgoingV2RowDoesNotMaskInboundProjectionStall(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now().UnixMilli()
+	twoDaysAgo := now - 2*24*60*60*1000
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "gm-in-1", ConversationID: "2655", Body: "fresh inbound",
+		TimestampMS: now, IsFromMe: false, SourcePlatform: "sms", SourceID: "gm-in-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reads := stubReads{stats: []db.PlatformStat{
+		{Platform: "sms", Count: 10, LatestMS: now, LatestRecvMS: twoDaysAgo},
+	}}
+
+	h := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		Reads:     reads,
+		V2Primary: true,
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var payload map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	freshness, _ := payload["freshness"].(map[string]any)
+	if stalled, _ := freshness["projection_stalled"].(bool); !stalled {
+		t.Fatalf("freshness = %v, want top-level projection_stalled true", freshness)
+	}
+	google, ok := freshness["google"].(map[string]any)
+	if !ok {
+		t.Fatalf("google freshness = %v, want google entry", freshness["google"])
+	}
+	if stalled, _ := google["projection_stalled"].(bool); !stalled {
+		t.Fatalf("google freshness = %v, want projection_stalled true despite fresh outgoing latest_ms", google)
+	}
+	if lag, _ := google["projection_lag_ms"].(float64); int64(lag) < 24*60*60*1000 {
+		t.Fatalf("google projection_lag_ms = %v, want roughly two days of inbound lag", lag)
+	}
+	if legacyRecv, _ := google["legacy_latest_received_ms"].(float64); int64(legacyRecv) != now {
+		t.Fatalf("google legacy_latest_received_ms = %v, want %d", legacyRecv, now)
+	}
+}

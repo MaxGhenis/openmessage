@@ -4056,6 +4056,7 @@ func addProjectionLag(
 		return
 	}
 	legacyLatest := map[string]int64{}
+	legacyLatestRecv := map[string]int64{}
 	for _, st := range legacyStats {
 		key := keyFor[st.Platform]
 		if key == "" {
@@ -4064,34 +4065,53 @@ func addProjectionLag(
 		if st.LatestMS > legacyLatest[key] {
 			legacyLatest[key] = st.LatestMS
 		}
+		if st.LatestRecvMS > legacyLatestRecv[key] {
+			legacyLatestRecv[key] = st.LatestRecvMS
+		}
 	}
 	stalled := false
 	for key, latest := range legacyLatest {
+		latestRecv := legacyLatestRecv[key]
 		entry, ok := out[key].(map[string]any)
 		if !ok {
 			// The read source has no rows at all for a platform the legacy store
 			// does have — the most severe form of the stall, so surface it rather
 			// than dropping it.
-			if latest > 0 {
+			lag := latest
+			if latestRecv > lag {
+				lag = latestRecv
+			}
+			if lag > 0 {
 				out[key] = map[string]any{
-					"latest_ms":          int64(0),
-					"latest_received_ms": int64(0),
-					"behind_days":        0,
-					"stale":              false,
-					"legacy_latest_ms":   latest,
-					"projection_lag_ms":  latest,
-					"projection_stalled": true,
+					"latest_ms":                int64(0),
+					"latest_received_ms":       int64(0),
+					"behind_days":              0,
+					"stale":                    false,
+					"legacy_latest_ms":         latest,
+					"legacy_latest_received_ms": latestRecv,
+					"projection_lag_ms":        lag,
+					"projection_stalled":       true,
 				}
 				stalled = true
 			}
 			continue
 		}
 		readsLatest, _ := entry["latest_ms"].(int64)
+		readsLatestRecv, _ := entry["latest_received_ms"].(int64)
 		lag := latest - readsLatest
 		if lag < 0 {
 			lag = 0
 		}
+		// Compare inbound recency independently so an outgoing or failed local
+		// outbox message in v2 cannot mask a stalled inbound projection.
+		if latestRecv > 0 {
+			recvLag := latestRecv - readsLatestRecv
+			if recvLag > lag {
+				lag = recvLag
+			}
+		}
 		entry["legacy_latest_ms"] = latest
+		entry["legacy_latest_received_ms"] = latestRecv
 		entry["projection_lag_ms"] = lag
 		entry["projection_stalled"] = lag > projectionLagFloorMS
 		if lag > projectionLagFloorMS {

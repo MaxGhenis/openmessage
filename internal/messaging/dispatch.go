@@ -274,6 +274,15 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
@@ -441,6 +450,15 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			"cross_account_conversation",
 			fmt.Errorf("conversation %q belongs to account %q", item.ConversationID, conversation.AccountID),
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
 	replyTo, code, err := s.replyRefForLease(ctx, item, message)
@@ -709,6 +727,15 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
+		)
+	}
 
 	conversationRef, err := s.conversationRef(conversation)
 	if err != nil {
@@ -868,6 +895,15 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 			"load_conversation",
 			fmt.Errorf("conversation %q belongs to account %q", item.ConversationID, conversation.AccountID),
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureRecipientMismatch),
+			"displaced_remote_conversation",
+			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
 
