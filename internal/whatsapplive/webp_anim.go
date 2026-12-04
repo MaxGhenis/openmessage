@@ -197,7 +197,11 @@ func parseWebPFrameSubchunks(subchunks []byte) (alphPayload []byte, bitstreamID 
 			bitstreamPayload = payload
 			bitW, bitH = w, h
 		default:
-			return fmt.Errorf("%w: unexpected WebP ANMF subchunk %q", ErrMediaUnsupported, cid)
+			if bitstreamID == "" {
+				return fmt.Errorf("%w: unexpected WebP ANMF subchunk %q before bitstream", ErrMediaUnsupported, cid)
+			}
+			// RFC 9649 §2.7.1.6 permits unknown trailing subchunks after the frame bitstream;
+			// chunk boundaries are still validated above and buildStandaloneWebP omits them.
 		}
 		return nil
 	})
@@ -760,7 +764,7 @@ func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, data []b
 	encArgs := whatsAppMP4EncodeArgs(
 		[]string{"-f", "matroska", "-i", "pipe:0"},
 		"settb=1/1000,",
-		[]string{"-fps_mode", "vfr", "-enc_time_base", "1/1000", "-video_track_timescale", "1000"},
+		[]string{"-fps_mode", "vfr", "-enc_time_base", "1/1000", "-video_track_timescale", "1000", "-bf", "0"},
 		outputPath,
 		thumbPath,
 	)
