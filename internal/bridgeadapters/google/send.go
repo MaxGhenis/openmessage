@@ -20,6 +20,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/ingest"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
 type textSendClient interface {
@@ -239,6 +240,23 @@ func (a *Adapter) refuseMovedThread(
 	}
 }
 
+func rejectDisplacedRemoteID(operation, remoteID string) error {
+	trimmed := strings.TrimSpace(remoteID)
+	if !strings.HasPrefix(trimmed, sqlite.DisplacedRemoteIDPrefix) {
+		return nil
+	}
+	return &bridge.OpError{
+		Class:       bridge.FailureRecipientMismatch,
+		Operation:   operation,
+		Fingerprint: "google_displaced_remote_conversation",
+		Dispatch:    bridge.DispatchNotCalled,
+		Cause: fmt.Errorf(
+			"Google conversation %q has a displaced remote binding and cannot be addressed until rebound",
+			trimmed,
+		),
+	}
+}
+
 func peopleNoun(n int) string {
 	if n == 1 {
 		return "person"
@@ -271,6 +289,9 @@ func (a *Adapter) SendText(
 	}
 	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchTextError("google_text_context_done", err)
+	}
+	if err := rejectDisplacedRemoteID("send_text", req.Conversation.RemoteID); err != nil {
+		return bridge.SendResult{}, err
 	}
 	if held := a.holdIfPhoneSilent("send_text"); held != nil {
 		return bridge.SendResult{}, *held
@@ -382,6 +403,9 @@ func (a *Adapter) SendReaction(
 	}
 	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchReactionError("google_reaction_context_done", err)
+	}
+	if err := rejectDisplacedRemoteID("send_reaction", req.Conversation.RemoteID); err != nil {
+		return bridge.SendResult{}, err
 	}
 	if held := a.holdIfPhoneSilent("send_reaction"); held != nil {
 		return bridge.SendResult{}, *held
@@ -500,6 +524,9 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 	if err := ctx.Err(); err != nil {
 		return preDispatchReadError("google_mark_read_context_done", err)
 	}
+	if err := rejectDisplacedRemoteID("mark_read", req.Conversation.RemoteID); err != nil {
+		return err
+	}
 	if len(req.Messages) == 0 {
 		return preDispatchReadError(
 			"google_mark_read_no_messages",
@@ -611,6 +638,9 @@ func (a *Adapter) SendMedia(
 	}
 	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
+	}
+	if err := rejectDisplacedRemoteID("send_media", req.Conversation.RemoteID); err != nil {
+		return bridge.SendResult{}, err
 	}
 	if held := a.holdIfPhoneSilent("send_media"); held != nil {
 		return bridge.SendResult{}, *held

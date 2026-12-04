@@ -82,7 +82,7 @@ func GoogleMessageRecord(
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey("msg", event.GetMessageID(), protoBytes),
+		DedupeKey:    GoogleIngressDedupeKey("msg", googleMessageID(event.Message), protoBytes),
 		Codec:        GoogleCodec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -130,7 +130,7 @@ func googleConversationRecord(
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey(kind, conversation.GetConversationID(), protoBytes),
+		DedupeKey:    GoogleIngressDedupeKey(kind, googleConversationID(conversation), protoBytes),
 		Codec:        codec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -157,17 +157,19 @@ func GoogleHistoryMessageRecord(
 		return bridge.RawIngressRecord{}, fmt.Errorf("marshal Google history message frame: message is nil")
 	}
 	conversationID = strings.TrimSpace(conversationID)
-	if strings.TrimSpace(message.GetConversationID()) == "" {
+	msgConversationID := googleMessageConversationID(message)
+	if strings.TrimSpace(msgConversationID) == "" {
 		if conversationID == "" {
 			return bridge.RawIngressRecord{}, fmt.Errorf(
 				"marshal Google history message frame: message %q has no conversation ID",
-				message.GetMessageID(),
+				googleMessageID(message),
 			)
 		}
 		message = proto.Clone(message).(*gmproto.Message)
 		message.ConversationID = conversationID
+		msgConversationID = conversationID
 	}
-	if conversation != nil && conversation.GetConversationID() != message.GetConversationID() {
+	if conversation != nil && googleConversationID(conversation) != msgConversationID {
 		// A snapshot of some other thread proves nothing about this message's
 		// thread; let the message route itself exactly as a live frame would.
 		conversation = nil
@@ -179,7 +181,7 @@ func GoogleHistoryMessageRecord(
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey("hmsg", message.GetMessageID(), protoBytes),
+		DedupeKey:    GoogleIngressDedupeKey("hmsg", googleMessageID(message), protoBytes),
 		Codec:        GoogleHistoryCodec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -322,11 +324,11 @@ func (d *GoogleDecoder) Decode(
 		if err := proto.Unmarshal(envelope.ConversationB64, &conversation); err != nil {
 			return nil, fmt.Errorf("decode Google message conversation protobuf: %w", err)
 		}
-		if conversation.GetConversationID() != message.GetConversationID() {
+		if googleConversationID(&conversation) != googleMessageConversationID(&message) {
 			return nil, fmt.Errorf(
 				"decode Google ingress envelope: conversation %q does not match message conversation %q",
-				conversation.GetConversationID(),
-				message.GetConversationID(),
+				googleConversationID(&conversation),
+				googleMessageConversationID(&message),
 			)
 		}
 		// The conversation leads even when the message itself is an empty stub:
@@ -370,8 +372,10 @@ func (d *GoogleDecoder) decodeMessage(
 	if fromMe {
 		direction = "outgoing"
 	}
+	remoteMessageID := googleMessageID(message)
+	remoteConversationID := googleMessageConversationID(message)
 	clientRequestID := ""
-	if tmpID := message.GetTmpID(); fromMe && tmpID != "" && tmpID != message.GetMessageID() {
+	if tmpID := message.GetTmpID(); fromMe && tmpID != "" && tmpID != remoteMessageID {
 		clientRequestID = tmpID
 	}
 	occurredAt := time.UnixMilli(message.GetTimestamp() / 1000)
@@ -383,8 +387,8 @@ func (d *GoogleDecoder) decodeMessage(
 	events := []bridge.Event{{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
-			RemoteConversationID: message.GetConversationID(),
-			RemoteMessageID:      message.GetMessageID(),
+			RemoteConversationID: remoteConversationID,
+			RemoteMessageID:      remoteMessageID,
 			ClientRequestID:      clientRequestID,
 			Sender:               sender,
 			Direction:            direction,
@@ -466,7 +470,7 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 	return bridge.Event{
 		Kind: bridge.EventConversation,
 		Conversation: &bridge.ConversationEvent{
-			RemoteConversationID: conversation.GetConversationID(),
+			RemoteConversationID: googleConversationID(conversation),
 			Kind:                 kind,
 			Title:                conversation.GetName(),
 			Participants:         participants,
@@ -483,14 +487,48 @@ func googleReactionEvent(
 	return bridge.Event{
 		Kind: bridge.EventReaction,
 		Reaction: &bridge.ReactionEvent{
-			RemoteConversationID:  message.GetConversationID(),
-			TargetRemoteMessageID: message.GetMessageID(),
+			RemoteConversationID:  googleMessageConversationID(message),
+			TargetRemoteMessageID: googleMessageID(message),
 			Actor:                 actor,
 			Emoji:                 emoji,
 			Action:                action,
 			OccurredAt:            time.UnixMilli(message.GetTimestamp() / 1000),
 		},
 	}
+}
+
+// googleConversationID, googleMessageID, and googleMessageConversationID match
+// libgm v0.2611's fillMissingIDs fallback getters so already-persisted raw
+// frames captured by older builds (where IDs moved to SomeKindOfGroupID /
+// AnotherMessageID) decode cleanly alongside newly ingested frames.
+func googleConversationID(conversation *gmproto.Conversation) string {
+	if conversation == nil {
+		return ""
+	}
+	if id := conversation.GetConversationID(); id != "" {
+		return id
+	}
+	return conversation.GetSomeKindOfGroupID().GetConversationID()
+}
+
+func googleMessageID(message *gmproto.Message) string {
+	if message == nil {
+		return ""
+	}
+	if id := message.GetMessageID(); id != "" {
+		return id
+	}
+	return message.GetAnotherMessageID().GetMessageID()
+}
+
+func googleMessageConversationID(message *gmproto.Message) string {
+	if message == nil {
+		return ""
+	}
+	if id := message.GetConversationID(); id != "" {
+		return id
+	}
+	return message.GetSomeKindOfGroupID().GetConversationID()
 }
 
 func googleMessageIsEmptyStub(
