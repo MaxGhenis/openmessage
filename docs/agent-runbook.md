@@ -1737,7 +1737,7 @@ Key facts:
   and the [upstream transport retired QR login](https://github.com/mautrix/gmessages/releases/tag/v0.2605.0).
   Use **Google Account pairing** with emoji confirmation. Bare `openmessage pair`
   prints instructions without touching the session; use `pair --google`,
-  `--google-file path`, or (macOS only) `--google-chrome [profile]` to start.
+  `--google-file path`, or (macOS and Linux) `--google-chrome [profile]` to start.
   Existing sessions still load normally; do not remove one solely because it
   originated from QR pairing.
 
@@ -1794,12 +1794,15 @@ Google-account pairing (see
      `session.json` made new pairings dead on arrival. The cause was never
      established; a backend still running on the old session fits, and the
      guard above now refuses that.)
-   - `--google-chrome` is macOS-only (it reads the keychain). A bare
-     profile name such as `"Profile 1"` resolves beside the default profile.
+   - `--google-chrome` supports macOS (Keychain) and Linux (GNOME Keyring /
+     `secret-tool`, KWallet, and `v10` `"peanuts"` fallback). A bare
+     profile name such as `"Profile 1"` resolves beside the default profile (and
+     on Linux searches across installed Chrome/Chromium data dirs if unset).
    - Builds without `--google-chrome`: `pair --google-file <cookiefile>`,
      where the file holds a `name=value; …` cookie header. Decrypt the Chrome
      cookies the way `internal/googlecookies` does, or with
-     `scripts/refresh-google-session-cookies-macos.py`. Extract them right
+     `scripts/refresh-google-session-cookies-macos.py` /
+     `scripts/refresh-google-session-cookies-linux.py`. Extract them right
      before pairing: an older extract has returned HTTP 401.
 4. `pair` prints `EMOJI: <emoji>`. The user taps the matching emoji in the
    Google Messages prompt on the phone. The Gaia client init can time out
@@ -1818,13 +1821,14 @@ pasted cookie header or cURL command instead (`pair --google-stdin`).
 
 ### Self-healing (as of #74; requirements fixed 2026-07-20) — try this before any manual cookie surgery
 
-The macOS app **refreshes expired Google cookies in-process** and reconnects
-on its own. When the reconnect watchdog sees an expired session
+The macOS and Linux backends **refresh expired Google cookies in-process** and reconnect
+on their own. When the reconnect watchdog sees an expired session
 (`auth token: HTTP 401` / `SESSION_COOKIE_INVALID`) it reads the user's
 signed-in Chrome cookies, rewrites `auth_data.cookies` in `session.json`, and
 reconnects — no re-pair, no script. Implemented in `internal/googlecookies`
-(darwin-only; keychain → PBKDF2 → AES-128-CBC, handles the Chrome 130+
-`SHA256(host)` prefix, snapshots the cookie DB + WAL for freshness).
+(macOS Keychain plus Linux `secret-tool`, KWallet, and `"peanuts"` fallback;
+PBKDF2 → AES-128-CBC, handles the Chrome 130+ `SHA256(host)` prefix, and
+snapshots the cookie DB + WAL for freshness).
 `refreshGoogleSessionCookies` prefers an explicit
 `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` if set, else this native path;
 `canRefreshGoogleCookies()` gates whether the watchdog refreshes or parks.
