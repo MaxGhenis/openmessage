@@ -651,7 +651,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	if fetchLinkPreviewImage == nil {
 		fetchLinkPreviewImage = linkPreviewService.FetchImage
 	}
-	sendMediaBytes := func(w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
+	sendMediaBytes := func(ctx context.Context, w http.ResponseWriter, convID string, data []byte, filename, mimeType, caption, replyToID, idempotencyKey string) {
 		proceed, handled := claimIdempotentSend(w, idempotencyKey, convID)
 		if !handled || !proceed {
 			return
@@ -723,7 +723,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		media, err := cli.GM.UploadMedia(data, filename, mimeType)
+		media, err := cli.GM.UploadMedia(ctx, data, filename, mimeType)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -733,7 +733,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		conv, err := cli.GM.GetConversation(convID)
+		conv, err := cli.GM.GetConversation(ctx, convID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -753,7 +753,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Int("size", len(data)).
 			Msg("Sending media message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := ctx.Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		// Finish a committed send under a bounded detached context so a client
+		// disconnect after Google's relay accepts the POST does not abort
+		// recording the outgoing message or finalizing the idempotency claim.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -1805,7 +1815,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		// Fetch conversation to get SIM and participant info
-		conv, err := cli.GM.GetConversation(req.ConversationID)
+		conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -1825,7 +1835,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Bool("has_sim", simPayload != nil).
 			Msg("Sending message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -1997,7 +2014,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, err.Error(), 400)
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mimeType, strings.TrimSpace(req.Caption), strings.TrimSpace(req.ReplyToID), idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/send-media", func(w http.ResponseWriter, r *http.Request) {
@@ -2030,7 +2047,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !ok {
 			return
 		}
-		sendMediaBytes(w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
+		sendMediaBytes(r.Context(), w, convID, data, filename, mime, caption, replyToID, idempotencyKey)
 	})
 
 	mux.HandleFunc("/api/media/", func(w http.ResponseWriter, r *http.Request) {
@@ -2112,7 +2129,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid decryption key", 500)
 			return
 		}
-		data, err := cli.GM.DownloadMedia(msg.MediaID, key)
+		rc, err := cli.GM.DownloadMedia(r.Context(), msg.MediaID, key)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(rc)
+			rc.Close()
+		}
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
@@ -2178,7 +2200,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Get SIM payload from conversation
 		var sim *gmproto.SIMPayload
 		if req.ConversationID != "" {
-			if conv, err := cli.GM.GetConversation(req.ConversationID); err == nil {
+			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
 				_, sim = app.ExtractSIMAndParticipant(conv)
 			} else if markGoogleAuthExpired(err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -2186,8 +2208,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before reaction", 499)
+			return
+		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
-		resp, err := cli.GM.SendReaction(payload)
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendReaction(sendCtx, payload)
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -2339,7 +2367,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convResp, err := cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+		convResp, err := cli.GM.GetOrCreateConversation(r.Context(), &gmproto.GetOrCreateConversationRequest{
 			Numbers: app.NewContactNumbers([]string{req.PhoneNumber}),
 		})
 		if err != nil {
@@ -2517,8 +2545,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		// Use the same send logic as /api/send
-		conv, err := cli.GM.GetConversation(draft.ConversationID)
+		// Perform read-only SIM lookup before taking the durable draft claim so
+		// a daemon exit during lookup cannot leave a stranded "sending" claim
+		// returning 409 indefinitely.
+		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2529,17 +2559,47 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayload(draft.ConversationID, req.Body, "", myParticipantID, simPayload)
+		// Use a stable tmp_-prefixed message ID independent of the internal
+		// claim namespace ("internal/draft/...", which caller-supplied
+		// /api/send idempotency keys cannot enter because '/' is rejected by
+		// normalizeSendIdempotencyKey) so incremental polling prunes the
+		// placeholder once Google's canonical echo arrives.
+		draftTmpID := "tmp_draft_" + req.DraftID
+		payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, draftTmpID)
 
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before send", 499)
+			return
+		}
+
+		// Claim the draft immediately before dispatch so a retry while a
+		// detached send is in flight (or after an ambiguous timeout) gets
+		// 409 Conflict instead of sending twice.
+		draftSendKey := "internal/draft/" + req.DraftID
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		if !handled || !proceed {
+			return
+		}
+		// Finish a committed draft send under a bounded detached context so a
+		// browser disconnect after relay acceptance still deletes the draft and
+		// records the outgoing message instead of leaving the draft retryable.
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+		defer cancelSend()
+		resp, err := cli.GM.SendMessage(sendCtx, payload)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			authExpired := markGoogleAuthExpired(err)
+			if !authExpired {
 				recordGoogleSendError(err)
+			}
+			if authExpired {
+				releaseIdempotentSend(draftSendKey)
+			} else {
+				completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2560,6 +2620,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
+			// Confirmed phone rejection means non-delivery is certain: release
+			// the claim so the user can retry after resolving the rejection.
+			releaseIdempotentSend(draftSendKey)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
@@ -2573,9 +2636,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			TimestampMS:    now,
 			Status:         "OUTGOING_SENDING",
 		}, req.DraftID); err != nil {
+			completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
+		completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusSent)
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		publishConversations()

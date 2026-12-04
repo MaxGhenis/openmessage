@@ -145,6 +145,15 @@ func NewMessageService(
 	}, nil
 }
 
+// SetMediaTransportTimeout overrides the per-call bound for media dispatch.
+// Non-positive durations are ignored so callers keep the default 5-minute bound.
+func (s *MessageService) SetMediaTransportTimeout(timeout time.Duration) {
+	if s == nil || timeout <= 0 {
+		return
+	}
+	s.mediaTransportTimeout = timeout
+}
+
 // SendText atomically creates an optimistic outgoing message and its durable
 // outbox intent. An identical account-scoped idempotent submission returns the
 // original durable identities.
