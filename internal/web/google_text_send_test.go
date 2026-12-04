@@ -1,0 +1,152 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/db"
+)
+
+type fixtureGoogleTextClient func(*gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+
+func (fixtureGoogleTextClient) GetConversation(string) (*gmproto.Conversation, error) {
+	return &gmproto.Conversation{
+		Participants: []*gmproto.Participant{{IsMe: true, ID: &gmproto.SmallInfo{Number: "fixture-participant"}, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}}},
+	}, nil
+}
+
+func (send fixtureGoogleTextClient) SendMessage(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	return send(req)
+}
+
+func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
+	for _, tc := range []struct {
+		name, route, body string
+		before, untagged  bool
+	}{
+		{"early tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","reply_to_id":"quoted","idempotency_key":"fixture-key"}`, true, false},
+		{"early untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, true, true},
+		{"delayed tagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, false},
+		{"delayed untagged echo", "/api/send", `{"conversation_id":"thread","message":"fixture","idempotency_key":"fixture-key"}`, false, true},
+		{"edited draft has no echo at ACK", "/api/drafts/send", `{"draft_id":"draft","body":"fixture"}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const thread = "thread"
+			var handler *client.EventHandler
+			var tmpID string
+			wantReply := ""
+			if strings.Contains(tc.body, "quoted") {
+				wantReply = "quoted"
+			}
+			echo := func() {
+				tag := tmpID
+				if tc.untagged {
+					tag = ""
+				}
+				handler.Handle(&libgm.WrappedMessage{Message: &gmproto.Message{
+					MessageID: "123", ConversationID: thread, TmpID: tag,
+					Timestamp:         time.Now().UnixMicro(),
+					SenderParticipant: &gmproto.Participant{IsMe: true},
+					MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: "fixture"},
+					}}},
+				}})
+			}
+			calls := 0
+			ts := newTestServerWithOptions(t, APIOptions{googleText: fixtureGoogleTextClient(func(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+				calls++
+				tmpID = req.GetTmpID()
+				payload := req.GetMessagePayload()
+				if tmpID == "" || (tc.route == "/api/send" && tmpID != "fixture-key") ||
+					req.GetConversationID() != thread || payload.GetConversationID() != thread ||
+					payload.GetTmpID() != tmpID || payload.GetTmpID2() != tmpID ||
+					payload.GetParticipantID() != "fixture-participant" || req.GetSIMPayload().GetSIMNumber() != 1 ||
+					req.GetReply().GetMessageID() != wantReply ||
+					len(payload.GetMessageInfo()) != 1 || payload.GetMessageInfo()[0].GetMessageContent().GetContent() != "fixture" {
+					t.Errorf("unexpected outbound request: %v", req)
+				}
+				if tc.before {
+					echo()
+				}
+				return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+			})})
+			store := ts.store
+			handler = &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+			if err := store.UpsertConversation(&db.Conversation{ConversationID: thread}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.route == "/api/drafts/send" {
+				if err := store.UpsertDraft(&db.Draft{DraftID: "draft", ConversationID: thread, Body: "original, not sent"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			post := func(deduplicated bool) {
+				t.Helper()
+				resp, err := http.Post(ts.server.URL+tc.route, "application/json", strings.NewReader(tc.body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				var payload struct {
+					Success, Deduplicated bool
+					Status                string
+					MessageID             string `json:"message_id"`
+				}
+				if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK || !payload.Success || payload.Status != "SUCCESS" ||
+					payload.MessageID != tmpID || payload.Deduplicated != deduplicated {
+					t.Fatalf("unexpected response HTTP %d: %+v", resp.StatusCode, payload)
+				}
+			}
+			list := func(pending bool) []*db.Message {
+				t.Helper()
+				url := ts.server.URL + "/api/conversations/thread/messages"
+				if pending {
+					url += "?include_pending=1"
+				}
+				resp, err := http.Get(url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				var messages []*db.Message
+				if err := json.NewDecoder(resp.Body).Decode(&messages); err != nil || resp.StatusCode != http.StatusOK {
+					t.Fatalf("load thread HTTP %d: %v", resp.StatusCode, err)
+				}
+				return messages
+			}
+			post(false)
+			if tc.route == "/api/send" {
+				post(true)
+			} else if draft, err := store.GetDraft("draft"); err != nil || draft != nil {
+				t.Fatalf("draft not retired at acknowledgment: %v, %v", draft, err)
+			}
+			if !tc.before {
+				if canonical := list(false); len(canonical) != 0 {
+					t.Fatalf("pending text leaked into canonical list: %+v", canonical)
+				}
+				if visible := list(true); len(visible) != 1 || !visible[0].AcknowledgedPending || visible[0].Body != "fixture" || visible[0].MessageID != tmpID {
+					t.Fatalf("submitted text not visible while echo is missing: %v", visible)
+				}
+				echo()
+			}
+			if tc.route == "/api/send" {
+				post(true)
+			}
+			rows := list(true)
+			if len(rows) != 1 || rows[0].MessageID != "123" || rows[0].AcknowledgedPending || calls != 1 {
+				t.Fatalf("want one canonical row and one transport call, got %d rows, %d calls", len(rows), calls)
+			}
+		})
+	}
+}

@@ -3584,3 +3584,40 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+test('shows an acknowledged legacy text without retry until its canonical echo arrives', async ({ page }) => {
+  const body = 'Acknowledged legacy fixture';
+  const thread = 'conv1';
+  const pendingID = 'tmp_acknowledged_fixture';
+  let pending = true;
+  const sentAt = Date.now();
+  await page.route(`**/api/conversations/*/messages?*`, async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    const query = new URL(route.request().url()).searchParams;
+    if (query.has('include_pending')) {
+      rows.unshift({
+        MessageID: pending ? pendingID : 'google-canonical-fixture',
+        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED',
+        acknowledged_pending: pending,
+      });
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble.locator('button.action-forward')).toBeDisabled();
+
+  pending = false;
+  const refresh = await page.request.post('/_e2e/messages', {
+    data: { conversation_id: thread, body: 'Trigger a thread refresh' },
+  });
+  // The e2e message injector publishes the same event the live sync emits.
+  expect(refresh.ok()).toBeTruthy();
+  await expect(bubble.getByTitle('Delivered')).toBeVisible({ timeout: 15000 });
+  await expect(bubble).toHaveCount(1);
+});

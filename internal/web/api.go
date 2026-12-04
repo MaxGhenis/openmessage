@@ -100,6 +100,11 @@ type StatusChecker func() bool
 // UnpairFunc deletes the session and disconnects.
 type UnpairFunc func() error
 
+type googleTextClient interface {
+	GetConversation(string) (*gmproto.Conversation, error)
+	SendMessage(*gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+}
+
 // APIOptions holds optional callbacks for the API handler.
 type APIOptions struct {
 	Auth                  *ControlAuth
@@ -108,6 +113,7 @@ type APIOptions struct {
 	Reads                 readsource.ReadSource
 	V2Primary             bool
 	Client                func() *client.Client
+	googleText            googleTextClient
 	Events                *EventBroker
 	EventHeartbeat        time.Duration
 	IdentityName          string
@@ -201,6 +207,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return opts.Client()
 		}
 		return cli
+	}
+	getGoogleTextClient := func() googleTextClient {
+		if opts.googleText != nil {
+			return opts.googleText
+		}
+		if current := getClient(); current != nil && current.GM != nil {
+			return current.GM
+		}
+		return nil
 	}
 	currentConnected := func() bool {
 		connected := getClient() != nil
@@ -1069,7 +1084,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var msgs []*db.Message
 		var err error
+		legacy, legacyReads := reads.(*db.Store)
 		switch {
+		case !opts.V2Primary && legacyReads && beforeMS == 0 && afterMS == 0 && r.URL.Query().Get("include_pending") == "1":
+			msgs, err = legacy.LatestWebMessages(convID, limit)
 		case afterMS > 0:
 			msgs, err = reads.GetMessagesByConversationAfter(convID, afterMS, afterID, limit)
 		case beforeMS > 0:
@@ -1798,14 +1816,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			})
 			return
 		}
-		cli := getClient()
+		cli := getGoogleTextClient()
 		if cli == nil {
 			releaseIdempotentSend(idempotencyKey)
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
 		// Fetch conversation to get SIM and participant info
-		conv, err := cli.GM.GetConversation(req.ConversationID)
+		conv, err := cli.GetConversation(req.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -1818,6 +1836,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, idempotencyKey)
+		if err := store.StageGoogleText(payload.TmpID, req.ConversationID, req.Message, req.ReplyToID); err != nil {
+			releaseIdempotentSend(idempotencyKey)
+			logger.Error().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to stage Google text")
+			httpError(w, "failed to stage Google text", 500)
+			return
+		}
+		defer func() {
+			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
+				logger.Warn().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to discard unacknowledged Google text")
+			}
+		}()
 
 		logger.Info().
 			Str("conv_id", req.ConversationID).
@@ -1825,7 +1854,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Bool("has_sim", simPayload != nil).
 			Msg("Sending message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		resp, err := cli.SendMessage(payload)
 		if err != nil {
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
@@ -1871,27 +1900,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		// Store sent message in DB immediately so UI shows it
-		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
-			ConversationID: req.ConversationID,
-			Body:           req.Message,
-			IsFromMe:       true,
-			TimestampMS:    now,
-			Status:         "OUTGOING_SENDING",
-			ReplyToID:      req.ReplyToID,
-		}, ""); err != nil {
+		if err := store.AcknowledgeGoogleText(payload.TmpID, "", idempotencyKey); err != nil {
+			logger.Error().Err(err).Str("conv_id", req.ConversationID).Str("msg_id", payload.TmpID).
+				Msg("Failed to persist acknowledged Google text")
 			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
 			writeLocalStoreFailedSend(w, payload.TmpID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusSent)
 		publishMessages(req.ConversationID)
-		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id":   payload.TmpID,
+			"deduplicated": false,
+			"status":       resp.GetStatus().String(),
+			"success":      success,
 		})
 	})
 
@@ -2511,14 +2532,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			})
 			return
 		}
-		cli := getClient()
+		cli := getGoogleTextClient()
 		if cli == nil {
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
 
 		// Use the same send logic as /api/send
-		conv, err := cli.GM.GetConversation(draft.ConversationID)
+		conv, err := cli.GetConversation(draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2530,13 +2551,24 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		payload := app.BuildSendPayload(draft.ConversationID, req.Body, "", myParticipantID, simPayload)
+		if err := store.StageGoogleText(payload.TmpID, draft.ConversationID, req.Body, ""); err != nil {
+			logger.Error().Err(err).Str("conv_id", draft.ConversationID).Str("draft_id", req.DraftID).
+				Msg("Failed to stage Google draft send")
+			httpError(w, "failed to stage Google draft send", 500)
+			return
+		}
+		defer func() {
+			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
+				logger.Warn().Err(err).Str("conv_id", draft.ConversationID).Msg("Failed to discard unacknowledged Google draft send")
+			}
+		}()
 
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
 			Msg("Sending draft message")
 
-		resp, err := cli.GM.SendMessage(payload)
+		resp, err := cli.SendMessage(payload)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2564,24 +2596,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
-			ConversationID: draft.ConversationID,
-			Body:           req.Body,
-			IsFromMe:       true,
-			TimestampMS:    now,
-			Status:         "OUTGOING_SENDING",
-		}, req.DraftID); err != nil {
+		if err := store.AcknowledgeGoogleText(payload.TmpID, req.DraftID, ""); err != nil {
+			logger.Error().Err(err).Str("draft_id", req.DraftID).Str("conv_id", draft.ConversationID).
+				Msg("Failed to persist acknowledged Google text and retire its draft")
 			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
 			return
 		}
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
-		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": payload.TmpID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 
