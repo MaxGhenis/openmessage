@@ -153,7 +153,7 @@ func Load(ctx context.Context, profile string) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("chrome safe storage secret: %w", err)
 	}
-	return loadChromeCookiesWithSecrets(profile, secrets)
+	return loadChromeCookiesWithSecrets(ctx, profile, secrets)
 }
 
 // DeriveKey derives the AES-128 key Chrome uses for cookie encryption.
@@ -211,20 +211,20 @@ func DecryptCookie(encrypted []byte, host string, key []byte) (string, error) {
 // best-scoring result. The five .google.com account cookies are required;
 // messages.google.com cookies such as OSID are carried only when present.
 func LoadChromeCookies(profile string, secret []byte) (map[string]string, error) {
-	return loadChromeCookiesWithSecrets(profile, [][]byte{secret})
+	return loadChromeCookiesWithSecrets(context.Background(), profile, [][]byte{secret})
 }
 
-func loadChromeCookiesWithSecrets(profile string, secrets [][]byte) (map[string]string, error) {
+func loadChromeCookiesWithSecrets(ctx context.Context, profile string, secrets [][]byte) (map[string]string, error) {
 	if len(secrets) == 0 {
 		return nil, fmt.Errorf("no Chrome Safe Storage secrets provided")
 	}
-	dbCopy, cleanup, err := snapshotCookieDB(profile)
+	dbCopy, cleanup, err := snapshotCookieDB(ctx, profile)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 
-	rows, err := readCookieRows(dbCopy)
+	rows, err := readCookieRows(ctx, dbCopy)
 	if err != nil {
 		return nil, err
 	}
@@ -374,56 +374,82 @@ func betterAttempt(a, b *attempt) bool {
 	return a.failed < b.failed
 }
 
-func cookieDBPath(profile string) string {
-	if profile == "" {
-		return ""
-	}
-	for _, c := range []string{
-		filepath.Join(profile, "Network", "Cookies"),
-		filepath.Join(profile, "Cookies"),
-	} {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
+func cookieDBRelPathInRoot(root *os.Root) string {
+	netRel := filepath.Join("Network", "Cookies")
+	if netInfo, err := root.Lstat("Network"); err == nil && netInfo.IsDir() {
+		if info, err := root.Lstat(netRel); err == nil && info.Mode().IsRegular() {
+			return netRel
 		}
+	}
+	if info, err := root.Lstat("Cookies"); err == nil && info.Mode().IsRegular() {
+		return "Cookies"
 	}
 	return ""
 }
 
-var snapshotCopyFile = copyFile
+func cookieDBPath(profile string) string {
+	if profile == "" {
+		return ""
+	}
+	root, err := os.OpenRoot(profile)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
+	rel := cookieDBRelPathInRoot(root)
+	if rel == "" {
+		return ""
+	}
+	return filepath.Join(profile, rel)
+}
+
+var snapshotCopyRootFile = copyRootFile
 
 // snapshotCookieDB copies the profile's cookie DB (with WAL/SHM/journal sidecars)
 // to a temp dir so we read the freshest values even while Chrome holds the live
 // file — Google session cookies rotate ~30 minutes, so staleness matters.
-func snapshotCookieDB(profile string) (string, func(), error) {
-	src := cookieDBPath(profile)
-	if src == "" {
+func snapshotCookieDB(ctx context.Context, profile string) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	root, err := os.OpenRoot(profile)
+	if err != nil {
+		return "", nil, fmt.Errorf("chrome cookie DB not found under %s", profile)
+	}
+	defer root.Close()
+
+	rel := cookieDBRelPathInRoot(root)
+	if rel == "" {
 		return "", nil, fmt.Errorf("chrome cookie DB not found under %s", profile)
 	}
 
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		beforeDB := fileFingerprint(src)
-		beforeWAL := fileFingerprint(src + "-wal")
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		beforeDB := rootFileFingerprint(root, rel)
+		beforeWAL := rootFileFingerprint(root, rel+"-wal")
 
 		tmpDir, err := os.MkdirTemp("", "om-cookie-refresh-")
 		if err != nil {
 			return "", nil, err
 		}
 		dst := filepath.Join(tmpDir, "Cookies")
-		if err := snapshotCopyFile(src, dst); err != nil {
+		if err := snapshotCopyRootFile(ctx, root, rel, dst); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return "", nil, err
 		}
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			side := src + suffix
-			if err := snapshotCopyFile(side, dst+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			sideRel := rel + suffix
+			if err := snapshotCopyRootFile(ctx, root, sideRel, dst+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 				_ = os.RemoveAll(tmpDir)
 				return "", nil, err
 			}
 		}
 
-		afterDB := fileFingerprint(src)
-		afterWAL := fileFingerprint(src + "-wal")
+		afterDB := rootFileFingerprint(root, rel)
+		afterWAL := rootFileFingerprint(root, rel+"-wal")
 		if beforeDB == afterDB && beforeWAL == afterWAL {
 			return dst, func() { _ = os.RemoveAll(tmpDir) }, nil
 		}
@@ -438,9 +464,9 @@ type fileStamp struct {
 	modTime int64
 }
 
-func fileFingerprint(path string) fileStamp {
-	info, err := os.Stat(path)
-	if err != nil {
+func rootFileFingerprint(root *os.Root, rel string) fileStamp {
+	info, err := root.Lstat(rel)
+	if err != nil || !info.Mode().IsRegular() {
 		return fileStamp{}
 	}
 	return fileStamp{
@@ -450,24 +476,80 @@ func fileFingerprint(path string) fileStamp {
 	}
 }
 
-func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
+func copyRootFile(ctx context.Context, root *os.Root, rel, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	linfo, err := root.Lstat(rel)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, 0o600)
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", rel)
+	}
+	srcFile, err := root.OpenFile(rel, os.O_RDONLY|openNonBlockFlag, 0)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	finfo, err := srcFile.Stat()
+	if err != nil {
+		return err
+	}
+	if !finfo.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", rel)
+	}
+
+	dstFile, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(dst)
+		}
+	}()
+
+	buf := make([]byte, 64*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = dstFile.Close()
+			return err
+		}
+		n, readErr := srcFile.Read(buf)
+		if n > 0 {
+			if _, writeErr := dstFile.Write(buf[:n]); writeErr != nil {
+				_ = dstFile.Close()
+				return writeErr
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			_ = dstFile.Close()
+			return readErr
+		}
+	}
+	if err := dstFile.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // readCookieRows opens the snapshot read-write so SQLite replays the WAL,
 // making recently rotated cookies visible.
-func readCookieRows(dbPath string) ([]cookieRow, error) {
+func readCookieRows(ctx context.Context, dbPath string) ([]cookieRow, error) {
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`
+	rows, err := db.QueryContext(ctx, `
 		select coalesce(host_key, ''), coalesce(name, ''), encrypted_value, coalesce(value, '')
 		from cookies
 		where host_key in ('.google.com','messages.google.com','accounts.google.com')

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +23,7 @@ SCRIPT_PATH = Path(__file__).resolve().parent / "refresh-google-session-cookies-
 SPEC = importlib.util.spec_from_file_location("refresh_google_session_cookies_linux", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 
@@ -64,7 +65,11 @@ def _encrypt_v10(value: str, host: str, key: bytes, prefix: bytes = b"v10", with
     return prefix + ct
 
 
-def _write_cookie_db(db_path: Path, rows: list[tuple[str, str, bytes, str]], wal: bool = False) -> sqlite3.Connection | None:
+def _write_cookie_db(
+    db_path: Path,
+    rows: list[tuple[str, str, bytes, str | bytes]],
+    wal: bool = False,
+) -> sqlite3.Connection | None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     if wal:
@@ -96,8 +101,65 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             net_db.write_bytes(b"")
             self.assertEqual(MOD.find_cookie_db(profile), net_db)
 
+    def test_rejects_symlink_escapes_and_fifos(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_file = root / "outside-secret"
+            outside_file.write_bytes(b"secret")
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "Cookies").write_bytes(b"secret")
+
+            # Symlinked cookie file outside profile
+            p1 = root / "prof-sym-file"
+            (p1 / "Network").mkdir(parents=True)
+            (p1 / "Network" / "Cookies").symlink_to(outside_file)
+            self.assertIsNone(MOD.find_cookie_db(p1))
+            with self.assertRaises(RuntimeError):
+                MOD.snapshot_cookie_db(p1)
+
+            # Symlinked Network dir outside profile
+            p2 = root / "prof-sym-dir"
+            p2.mkdir()
+            (p2 / "Network").symlink_to(outside_dir)
+            self.assertIsNone(MOD.find_cookie_db(p2))
+            with self.assertRaises(RuntimeError):
+                MOD.snapshot_cookie_db(p2)
+
+            # FIFO cookie DB and FIFO sidecar
+            p3 = root / "prof-fifo"
+            (p3 / "Network").mkdir(parents=True)
+            os.mkfifo(p3 / "Network" / "Cookies")
+            self.assertIsNone(MOD.find_cookie_db(p3))
+            with self.assertRaises(RuntimeError):
+                MOD.snapshot_cookie_db(p3)
+
+            p4 = root / "prof-fifo-wal"
+            (p4 / "Network").mkdir(parents=True)
+            (p4 / "Network" / "Cookies").write_bytes(b"db")
+            os.mkfifo(p4 / "Network" / "Cookies-wal")
+            with self.assertRaises(ValueError):
+                MOD.snapshot_cookie_db(p4)
+
+            # Symlinked Default / Profile 1 directories skipped in auto-discovery
+            home = root / "home"
+            chrome_base = home / ".config" / "google-chrome"
+            chrome_base.mkdir(parents=True)
+            outside_prof = root / "outside-profile"
+            (outside_prof / "Network").mkdir(parents=True)
+            (outside_prof / "Network" / "Cookies").write_bytes(b"db")
+            (chrome_base / "Default").symlink_to(outside_prof)
+            (chrome_base / "Profile 1").symlink_to(outside_prof)
+            chromium_db = home / ".config" / "chromium" / "Default" / "Network" / "Cookies"
+            chromium_db.parent.mkdir(parents=True)
+            chromium_db.write_bytes(b"db")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", MOD.CHROME_BROWSER_ENV: ""}, clear=False):
+                self.assertEqual(MOD.default_chrome_profile(home), home / ".config" / "chromium" / "Default")
+
     def test_default_chrome_profile_falls_back_to_chromium_xdg_and_snap(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": ""}, clear=False):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": "", MOD.CHROME_BROWSER_ENV: ""}, clear=False
+        ):
             home = Path(td)
             self.assertEqual(
                 MOD.default_chrome_profile(home),
@@ -124,7 +186,7 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             xdg_db = xdg / "chromium" / "Default" / "Cookies"
             xdg_db.parent.mkdir(parents=True, exist_ok=True)
             xdg_db.write_bytes(b"")
-            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}, clear=False):
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg), MOD.CHROME_BROWSER_ENV: ""}, clear=False):
                 self.assertEqual(MOD.default_chrome_profile(Path(td)), xdg / "chromium" / "Default")
 
         with tempfile.TemporaryDirectory() as td:
@@ -132,16 +194,69 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             p1_db = home / ".config" / "chromium" / "Profile 1" / "Network" / "Cookies"
             p1_db.parent.mkdir(parents=True, exist_ok=True)
             p1_db.write_bytes(b"")
-            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "relative/ignored"}, clear=False):
+            with mock.patch.dict(
+                os.environ, {"XDG_CONFIG_HOME": "relative/ignored", MOD.CHROME_BROWSER_ENV: ""}, clear=False
+            ):
                 self.assertEqual(
                     MOD.default_chrome_profile(home),
                     home / ".config" / "chromium" / "Profile 1",
                 )
 
-    def test_blank_kwallet_env_defaults_to_kdewallet(self) -> None:
-        with mock.patch.dict(os.environ, {"OPENMESSAGE_KWALLET": "   "}, clear=False):
-            args = MOD.parse_args([])
-        self.assertEqual(args.wallet, "kdewallet")
+    def test_openmessage_chrome_browser_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            chrome_db = home / ".config" / "google-chrome" / "Default" / "Network" / "Cookies"
+            chrome_db.parent.mkdir(parents=True)
+            chrome_db.write_bytes(b"")
+            brave_db = home / ".config" / "BraveSoftware" / "Brave-Browser" / "Default" / "Network" / "Cookies"
+            brave_db.parent.mkdir(parents=True)
+            brave_db.write_bytes(b"")
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", MOD.CHROME_BROWSER_ENV: "brave"}, clear=False):
+                self.assertEqual(
+                    MOD.default_chrome_profile(home),
+                    home / ".config" / "BraveSoftware" / "Brave-Browser" / "Default",
+                )
+                with mock.patch("shutil.which", return_value="/usr/bin/fake"), mock.patch.object(
+                    MOD, "_run_secret_lookup", side_effect=[b"brave-gnome", b"brave-kwallet"]
+                ) as lookup_mock:
+                    secrets = MOD.candidate_secrets(MOD.parse_args(["--wallet", "kdewallet"]))
+                self.assertEqual(secrets, [("libsecret:brave", b"brave-gnome"), ("kwallet", b"brave-kwallet"), ("peanuts", b"peanuts")])
+                cmds = [c.args[0] for c in lookup_mock.call_args_list]
+                self.assertIn("brave", cmds[0])
+                self.assertIn("Brave Keys", cmds[1])
+
+            for bad_browser in ("arc", "untrusted-service"):
+                with mock.patch.dict(os.environ, {MOD.CHROME_BROWSER_ENV: bad_browser}, clear=False):
+                    err_buf = io.StringIO()
+                    with redirect_stderr(err_buf):
+                        rc = MOD.main(["--profile", str(chrome_db.parent.parent), "--session", str(home / "session.json")])
+                    self.assertEqual(rc, 1)
+                    self.assertIn("refresh_google_session_cookies:", err_buf.getvalue())
+
+    def test_resolve_kwallet_name_kwalletrc_dbus_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rc = home / ".config" / "kwalletrc"
+            rc.parent.mkdir(parents=True)
+            rc.write_text("[Wallet]\nEnabled=true\nDefault Wallet=custom-rc-wallet\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "OPENMESSAGE_KWALLET": ""}, clear=False):
+                self.assertEqual(MOD.resolve_kwallet_name(None, home), "custom-rc-wallet")
+                self.assertEqual(MOD.resolve_kwallet_name("cli-wallet", home), "cli-wallet")
+
+            with mock.patch.dict(os.environ, {"OPENMESSAGE_KWALLET": "env-wallet"}, clear=False):
+                self.assertEqual(MOD.resolve_kwallet_name(None, home), "env-wallet")
+
+            rc.unlink()
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "OPENMESSAGE_KWALLET": ""}, clear=False):
+                with mock.patch("shutil.which", side_effect=lambda b: "/usr/bin/gdbus" if b == "gdbus" else None), mock.patch.object(
+                    MOD, "_run_secret_lookup", return_value=b"('dbus-net-wallet',)\n"
+                ):
+                    self.assertEqual(MOD.resolve_kwallet_name(None, home), "dbus-net-wallet")
+
+                with mock.patch("shutil.which", return_value=None):
+                    self.assertEqual(MOD.resolve_kwallet_name(None, home), "kdewallet")
 
     def test_profile_scan_across_beta_unstable_snap_and_flatpak(self) -> None:
         cases = [
@@ -153,7 +268,7 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
         ]
         for (rel_path,) in cases:
             with self.subTest(rel_path=rel_path), tempfile.TemporaryDirectory() as td, mock.patch.dict(
-                os.environ, {"XDG_CONFIG_HOME": ""}, clear=False
+                os.environ, {"XDG_CONFIG_HOME": "", MOD.CHROME_BROWSER_ENV: ""}, clear=False
             ):
                 home = Path(td)
                 db_path = home / rel_path / "Network" / "Cookies"
@@ -164,7 +279,7 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
     def test_kwallet_cli_and_env_overrides(self) -> None:
         with mock.patch.dict(
             os.environ,
-            {"OPENMESSAGE_KWALLET_FOLDER": "EnvFolder", "OPENMESSAGE_KWALLET_ENTRY": ""},
+            {"OPENMESSAGE_KWALLET_FOLDER": "EnvFolder", "OPENMESSAGE_KWALLET_ENTRY": "", MOD.CHROME_BROWSER_ENV: ""},
             clear=False,
         ):
             args = MOD.parse_args(["--wallet", "mywallet", "--wallet-folder", "   "])
@@ -173,7 +288,7 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
 
         with mock.patch.dict(
             os.environ,
-            {"OPENMESSAGE_KWALLET_FOLDER": "", "OPENMESSAGE_KWALLET_ENTRY": "OnlyEntry"},
+            {"OPENMESSAGE_KWALLET_FOLDER": "", "OPENMESSAGE_KWALLET_ENTRY": "OnlyEntry", MOD.CHROME_BROWSER_ENV: ""},
             clear=False,
         ):
             args = MOD.parse_args([])
@@ -191,9 +306,13 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             self.assertEqual(MOD.default_session_path(Path("/tmp/home")), Path("/var/lib/openmessage-custom/session.json"))
 
     def test_candidate_secrets_collects_chrome_chromium_kwallet_and_deduplicates(self) -> None:
-        with mock.patch.dict(os.environ, {"OPENMESSAGE_KWALLET_FOLDER": "", "OPENMESSAGE_KWALLET_ENTRY": ""}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"OPENMESSAGE_KWALLET_FOLDER": "", "OPENMESSAGE_KWALLET_ENTRY": "", "OPENMESSAGE_KWALLET": "kdewallet", MOD.CHROME_BROWSER_ENV: ""},
+            clear=False,
+        ):
             args = MOD.parse_args([])
-            with mock.patch.object(MOD.shutil, "which", return_value="/usr/bin/fake"), mock.patch.object(
+            with mock.patch("shutil.which", return_value="/usr/bin/fake"), mock.patch.object(
                 MOD,
                 "_run_secret_lookup",
                 side_effect=[b"gnome-secret", b"gnome-secret", None, b"kwallet-chromium-secret"],
@@ -212,9 +331,10 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
         self.assertIn("Chromium Safe Storage", called_cmds[-1])
 
     def test_candidate_secrets_falls_back_to_peanuts_when_no_keyring_tools(self) -> None:
-        args = MOD.parse_args([])
-        with mock.patch.object(MOD.shutil, "which", return_value=None):
-            got = MOD.candidate_secrets(args)
+        with mock.patch.dict(os.environ, {MOD.CHROME_BROWSER_ENV: ""}, clear=False):
+            args = MOD.parse_args([])
+            with mock.patch("shutil.which", return_value=None):
+                got = MOD.candidate_secrets(args)
         self.assertEqual(got, [("peanuts", b"peanuts")])
 
     def test_load_chrome_cookies_scores_candidates_and_replays_wal(self) -> None:
@@ -250,6 +370,30 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             self.assertEqual(failed, 0)
             self.assertEqual(cookies["SID"], "fresh-wal-sid")
             self.assertEqual(cookies["OSID"], "osid-secret-val")
+
+    def test_sqlite_malformed_utf8_and_errors_are_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "Default"
+            db_path = profile / "Network" / "Cookies"
+            key = MOD.derive_key(b"peanuts", 1)
+            rows: list[tuple[str, str, bytes, str | bytes]] = [
+                (host, name, _encrypt_v10(f"val-{name}", host, key), "")
+                for host, name in sorted(MOD.REQUIRED_COOKIES)
+            ]
+            # Malformed UTF-8 bytes in plaintext value column must not crash or leak raw bytes.
+            rows.append(("accounts.google.com", "MALFORMED", b"", b"\xff\xfeRAW_COOKIE_SECRET_LEAK"))
+            _write_cookie_db(db_path, rows)
+
+            cookies, _label, _iters, _ok, _failed = MOD.load_chrome_cookies(profile, [("peanuts", b"peanuts")])
+            self.assertNotIn("MALFORMED", cookies)
+            self.assertEqual(cookies["SID"], "val-SID")
+
+            # Corrupt DB should raise sanitized sqlite error without leaking file/column text.
+            db_path.write_bytes(b"not a sqlite file \xff\xfeRAW_SECRET_PAYLOAD")
+            with self.assertRaises(RuntimeError) as ctx:
+                MOD.read_cookie_rows(profile)
+            self.assertIn("failed to read Chrome cookie database", str(ctx.exception))
+            self.assertNotIn("RAW_SECRET_PAYLOAD", str(ctx.exception))
 
     def test_load_chrome_cookies_supports_mixed_v10_peanuts_and_v11_keyring(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -325,18 +469,18 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             db_path.write_bytes(b"db-v1")
             wal_path.write_bytes(b"wal-v1")
 
-            orig_copy2 = MOD.shutil.copy2
+            orig_copy = MOD._copy_regular_rel
             mutated = False
 
-            def mutate_once(src, dst, *args, **kwargs):
+            def mutate_once(profile_fd, rel, dst):
                 nonlocal mutated
-                res = orig_copy2(src, dst, *args, **kwargs)
-                if not mutated and Path(src) == wal_path:
+                res = orig_copy(profile_fd, rel, dst)
+                if not mutated and rel == Path("Network/Cookies-wal"):
                     mutated = True
                     wal_path.write_bytes(b"wal-v2-changed")
                 return res
 
-            with mock.patch.object(MOD.shutil, "copy2", side_effect=mutate_once):
+            with mock.patch.object(MOD, "_copy_regular_rel", side_effect=mutate_once):
                 snap, tmpdir = MOD.snapshot_cookie_db(profile)
                 try:
                     self.assertEqual(Path(str(snap) + "-wal").read_bytes(), b"wal-v2-changed")
@@ -345,26 +489,26 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
 
             count = 0
 
-            def mutate_always(src, dst, *args, **kwargs):
+            def mutate_always(profile_fd, rel, dst):
                 nonlocal count
-                res = orig_copy2(src, dst, *args, **kwargs)
-                if Path(src) == db_path:
+                res = orig_copy(profile_fd, rel, dst)
+                if rel == Path("Network/Cookies"):
                     count += 1
                     db_path.write_bytes(b"db-" + b"x" * count)
                 return res
 
-            with mock.patch.object(MOD.shutil, "copy2", side_effect=mutate_always):
+            with mock.patch.object(MOD, "_copy_regular_rel", side_effect=mutate_always):
                 with self.assertRaises(RuntimeError):
                     MOD.snapshot_cookie_db(profile)
 
-            def sidecar_errors(src, dst, *args, **kwargs):
-                if str(src).endswith("-journal"):
+            def sidecar_errors(profile_fd, rel, dst):
+                if str(rel).endswith("-journal"):
                     raise FileNotFoundError("vanished")
-                if str(src).endswith("-shm"):
+                if str(rel).endswith("-shm"):
                     raise PermissionError("blocked")
-                return orig_copy2(src, dst, *args, **kwargs)
+                return orig_copy(profile_fd, rel, dst)
 
-            with mock.patch.object(MOD.shutil, "copy2", side_effect=sidecar_errors):
+            with mock.patch.object(MOD, "_copy_regular_rel", side_effect=sidecar_errors):
                 with self.assertRaises(PermissionError):
                     MOD.snapshot_cookie_db(profile)
 
@@ -384,7 +528,7 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
             _write_cookie_db(profile / "Network" / "Cookies", rows)
 
             buf = io.StringIO()
-            with mock.patch.object(
+            with mock.patch.dict(os.environ, {MOD.CHROME_BROWSER_ENV: ""}, clear=False), mock.patch.object(
                 MOD,
                 "candidate_secrets",
                 return_value=[("libsecret:chrome", secret_val), ("peanuts", b"peanuts")],
@@ -427,39 +571,41 @@ class RefreshLinuxCookiesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             MOD.decrypt_cookie(b"v10" + ct, ".google.com", key)
 
-    def test_missing_crypto_backend_is_not_swallowed(self) -> None:
+    def test_pure_python_aes128_fips197_vector(self) -> None:
+        # Official FIPS-197 Appendix B test vector.
+        key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+        ct = bytes.fromhex("3925841d02dc09fbdc118597196a0b32")
+        want_pt = bytes.fromhex("3243f6a8885a308d313198a2e0370734")
+        got = MOD._aes128_cbc_decrypt_pure(ct, key, iv=b"\x00" * 16)
+        self.assertEqual(got, want_pt)
+
+        with self.assertRaises(ValueError):
+            MOD._aes128_cbc_decrypt_pure(ct, b"short-key")
+        with self.assertRaises(ValueError):
+            MOD._aes128_cbc_decrypt_pure(b"not-16-bytes", key)
+
+    def test_pure_python_fallback_decodes_without_spawning_subprocess(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             profile = Path(td) / "Default"
-            key = MOD.derive_key(b"peanuts", 1)
+            secret = b"my-local-keyring-secret"
+            key = MOD.derive_key(secret, 1)
+            long_val = "very-long-multi-block-google-cookie-value-0123456789abcdef"
             rows = [
-                (host, name, _encrypt_v10(f"val-{name}", host, key), "")
+                (host, name, _encrypt_v10(f"{long_val}-{name}", host, key, prefix=b"v11"), "")
                 for host, name in sorted(MOD.REQUIRED_COOKIES)
             ]
-            _write_cookie_db(profile / "Cookies", rows)
+            _write_cookie_db(profile / "Network" / "Cookies", rows)
+
+            def forbid_subprocess(*args, **kwargs):
+                raise AssertionError(f"subprocess must never be called during AES decryption: {args}")
+
             with mock.patch.object(MOD, "_HAS_CRYPTOGRAPHY", False), mock.patch.object(
-                MOD.subprocess, "run", side_effect=FileNotFoundError("openssl not found")
-            ):
-                with self.assertRaises(FileNotFoundError):
-                    MOD.load_chrome_cookies(profile, [("peanuts", b"peanuts")])
-
-    def test_openssl_failure_sanitizes_key_from_error(self) -> None:
-        key = MOD.derive_key(b"peanuts", 1)
-        encrypted = _encrypt_v10("val", ".google.com", key)
-        err = subprocess.CalledProcessError(1, ["openssl", "-K", key.hex()])
-        with mock.patch.object(MOD, "_HAS_CRYPTOGRAPHY", False), mock.patch.object(
-            MOD.subprocess, "run", side_effect=err
-        ):
-            with self.assertRaises(ValueError) as ctx:
-                MOD.decrypt_cookie(encrypted, ".google.com", key)
-        self.assertNotIn(key.hex(), str(ctx.exception))
-
-    @unittest.skipUnless(shutil.which("openssl"), "openssl CLI not installed")
-    def test_openssl_fallback_decrypt(self) -> None:
-        key = MOD.derive_key(b"peanuts", 1)
-        encrypted = _encrypt_v10("fallback-cookie", ".google.com", key, prefix=b"v10")
-        with mock.patch.object(MOD, "_HAS_CRYPTOGRAPHY", False):
-            got = MOD.decrypt_cookie(encrypted, ".google.com", key)
-        self.assertEqual(got, "fallback-cookie")
+                MOD.subprocess, "run", side_effect=forbid_subprocess
+            ), mock.patch.object(MOD.subprocess, "Popen", side_effect=forbid_subprocess):
+                cookies, _label, _iters, ok, failed = MOD.load_chrome_cookies(profile, [("libsecret:chrome", secret)])
+            self.assertEqual(ok, 5)
+            self.assertEqual(failed, 0)
+            self.assertEqual(cookies["SID"], f"{long_val}-SID")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 package googlecookies
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
@@ -384,7 +385,7 @@ func TestLoadChromeCookiesWithSecretsSelectsBestCandidate(t *testing.T) {
 	// to verify both Network/Cookies and Cookies are supported.
 	writeCookieDB(t, filepath.Join(profile, "Cookies"), rows)
 
-	got, err := loadChromeCookiesWithSecrets(profile, [][]byte{
+	got, err := loadChromeCookiesWithSecrets(context.Background(), profile, [][]byte{
 		[]byte("wrong-keyring-secret"),
 		peanuts,
 		peanuts, // duplicate should be skipped cleanly
@@ -475,7 +476,7 @@ func TestLoadChromeCookiesMixedV10PeanutsAndV11Keyring(t *testing.T) {
 	}
 	writeCookieDB(t, filepath.Join(profile, "Network", "Cookies"), rows)
 
-	got, err := loadChromeCookiesWithSecrets(profile, [][]byte{keyringSecret, []byte("peanuts")})
+	got, err := loadChromeCookiesWithSecrets(context.Background(), profile, [][]byte{keyringSecret, []byte("peanuts")})
 	if err != nil {
 		t.Fatalf("loadChromeCookiesWithSecrets(): %v", err)
 	}
@@ -599,14 +600,14 @@ func TestSnapshotCookieDBRetryAndErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		origCopy := snapshotCopyFile
-		t.Cleanup(func() { snapshotCopyFile = origCopy })
+		origCopy := snapshotCopyRootFile
+		t.Cleanup(func() { snapshotCopyRootFile = origCopy })
 		mutated := false
-		snapshotCopyFile = func(src, dst string) error {
-			if err := origCopy(src, dst); err != nil {
+		snapshotCopyRootFile = func(ctx context.Context, root *os.Root, rel, dst string) error {
+			if err := origCopy(ctx, root, rel, dst); err != nil {
 				return err
 			}
-			if !mutated && src == walPath {
+			if !mutated && rel == filepath.Join("Network", "Cookies-wal") {
 				mutated = true
 				if err := os.WriteFile(walPath, []byte("wal-v2-changed-size"), 0o600); err != nil {
 					return err
@@ -615,7 +616,7 @@ func TestSnapshotCookieDBRetryAndErrors(t *testing.T) {
 			return nil
 		}
 
-		snap, cleanup, err := snapshotCookieDB(profile)
+		snap, cleanup, err := snapshotCookieDB(context.Background(), profile)
 		if err != nil {
 			t.Fatalf("snapshotCookieDB(): %v", err)
 		}
@@ -639,21 +640,21 @@ func TestSnapshotCookieDBRetryAndErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		origCopy := snapshotCopyFile
-		t.Cleanup(func() { snapshotCopyFile = origCopy })
+		origCopy := snapshotCopyRootFile
+		t.Cleanup(func() { snapshotCopyRootFile = origCopy })
 		n := 0
-		snapshotCopyFile = func(src, dst string) error {
-			if err := origCopy(src, dst); err != nil {
+		snapshotCopyRootFile = func(ctx context.Context, root *os.Root, rel, dst string) error {
+			if err := origCopy(ctx, root, rel, dst); err != nil {
 				return err
 			}
-			if src == dbPath {
+			if rel == filepath.Join("Network", "Cookies") {
 				n++
 				return os.WriteFile(dbPath, []byte(strings.Repeat("x", n+2)), 0o600)
 			}
 			return nil
 		}
 
-		if _, _, err := snapshotCookieDB(profile); err == nil || !strings.Contains(err.Error(), "changed repeatedly") {
+		if _, _, err := snapshotCookieDB(context.Background(), profile); err == nil || !strings.Contains(err.Error(), "changed repeatedly") {
 			t.Fatalf("snapshotCookieDB() err = %v, want repeated change error", err)
 		}
 	})
@@ -668,20 +669,35 @@ func TestSnapshotCookieDBRetryAndErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		origCopy := snapshotCopyFile
-		t.Cleanup(func() { snapshotCopyFile = origCopy })
-		snapshotCopyFile = func(src, dst string) error {
-			if strings.HasSuffix(src, "-journal") {
+		origCopy := snapshotCopyRootFile
+		t.Cleanup(func() { snapshotCopyRootFile = origCopy })
+		snapshotCopyRootFile = func(ctx context.Context, root *os.Root, rel, dst string) error {
+			if strings.HasSuffix(rel, "-journal") {
 				return os.ErrNotExist
 			}
-			if strings.HasSuffix(src, "-shm") {
+			if strings.HasSuffix(rel, "-shm") {
 				return errors.New("disk I/O error")
 			}
-			return origCopy(src, dst)
+			return origCopy(ctx, root, rel, dst)
 		}
 
-		if _, _, err := snapshotCookieDB(profile); err == nil || !strings.Contains(err.Error(), "disk I/O error") {
+		if _, _, err := snapshotCookieDB(context.Background(), profile); err == nil || !strings.Contains(err.Error(), "disk I/O error") {
 			t.Fatalf("snapshotCookieDB() err = %v, want disk I/O error", err)
+		}
+	})
+
+	t.Run("honors canceled context immediately", func(t *testing.T) {
+		profile := filepath.Join(t.TempDir(), "Default")
+		if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(profile, "Network", "Cookies"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, _, err := snapshotCookieDB(ctx, profile); !errors.Is(err, context.Canceled) {
+			t.Fatalf("snapshotCookieDB(canceled) err = %v, want context.Canceled", err)
 		}
 	})
 }

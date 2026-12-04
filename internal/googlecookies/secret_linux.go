@@ -3,6 +3,7 @@
 package googlecookies
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -41,6 +42,16 @@ func NativeSupported() bool {
 	return cookieDBPath(DefaultChromeProfile()) != ""
 }
 
+func linuxXDGConfigDir(home string) string {
+	if configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); configDir != "" && filepath.IsAbs(configDir) {
+		return configDir
+	}
+	if home != "" {
+		return filepath.Join(home, ".config")
+	}
+	return ""
+}
+
 func linuxUserDataDirFromParts(home, configDir string, parts []string) string {
 	if len(parts) < 2 {
 		return ""
@@ -65,14 +76,7 @@ func linuxBrowserUserDataDirs(home string) []string {
 		return nil
 	}
 
-	configDir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
-	if configDir == "" || !filepath.IsAbs(configDir) {
-		if home != "" {
-			configDir = filepath.Join(home, ".config")
-		} else {
-			configDir = ""
-		}
-	}
+	configDir := linuxXDGConfigDir(home)
 
 	var dirs []string
 	if explicit {
@@ -119,34 +123,70 @@ func linuxBrowserUserDataDirs(home string) []string {
 	return dirs
 }
 
+func profileHasRegularCookieDBInBase(baseRoot *os.Root, name string) bool {
+	info, err := baseRoot.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	profRoot, err := baseRoot.OpenRoot(name)
+	if err != nil {
+		return false
+	}
+	defer profRoot.Close()
+	return cookieDBRelPathInRoot(profRoot) != ""
+}
+
+func openNonSymlinkBaseRoot(base string) (*os.Root, bool) {
+	info, err := os.Lstat(base)
+	if err != nil || !info.IsDir() {
+		return nil, false
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, false
+	}
+	return root, true
+}
+
 func defaultChromeProfileDir(home string) string {
 	bases := linuxBrowserUserDataDirs(home)
 	if len(bases) == 0 {
 		return ""
 	}
 	for _, base := range bases {
-		def := filepath.Join(base, "Default")
-		if cookieDBPath(def) != "" {
-			return def
+		baseRoot, ok := openNonSymlinkBaseRoot(base)
+		if !ok {
+			continue
+		}
+		hasDB := profileHasRegularCookieDBInBase(baseRoot, "Default")
+		_ = baseRoot.Close()
+		if hasDB {
+			return filepath.Join(base, "Default")
 		}
 	}
 	for _, base := range bases {
+		baseRoot, ok := openNonSymlinkBaseRoot(base)
+		if !ok {
+			continue
+		}
 		entries, err := os.ReadDir(base)
 		if err != nil {
+			_ = baseRoot.Close()
 			continue
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "Profile ") {
 				continue
 			}
-			candidate := filepath.Join(base, entry.Name())
-			if cookieDBPath(candidate) != "" {
-				return candidate
+			if profileHasRegularCookieDBInBase(baseRoot, entry.Name()) {
+				_ = baseRoot.Close()
+				return filepath.Join(base, entry.Name())
 			}
 		}
+		_ = baseRoot.Close()
 	}
 	for _, base := range bases {
-		if info, err := os.Stat(base); err == nil && info.IsDir() {
+		if info, err := os.Lstat(base); err == nil && info.IsDir() {
 			return filepath.Join(base, "Default")
 		}
 	}
@@ -163,9 +203,14 @@ func resolvePlatformProfileDir(arg, defaultProfile string) string {
 		home = ""
 	}
 	for _, base := range linuxBrowserUserDataDirs(home) {
-		candidate := filepath.Join(base, arg)
-		if cookieDBPath(candidate) != "" {
-			return candidate
+		baseRoot, ok := openNonSymlinkBaseRoot(base)
+		if !ok {
+			continue
+		}
+		hasDB := profileHasRegularCookieDBInBase(baseRoot, arg)
+		_ = baseRoot.Close()
+		if hasDB {
+			return filepath.Join(base, arg)
 		}
 	}
 	return direct
@@ -236,6 +281,122 @@ func kwalletTargetsForBrowser(b ChromiumBrowser, explicit bool) []kwalletTarget 
 	}
 }
 
+func readKWalletRCDefaultWallet(home string) string {
+	configDir := linuxXDGConfigDir(home)
+	if configDir == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(configDir, "kwalletrc"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	inWalletSection := false
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section := strings.TrimSpace(line[1 : len(line)-1])
+			inWalletSection = section == "Wallet"
+			continue
+		}
+		if !inWalletSection {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(key) == "Default Wallet" {
+			if wallet := strings.TrimSpace(val); wallet != "" {
+				return wallet
+			}
+		}
+	}
+	return ""
+}
+
+func parseDBusNetworkWalletOutput(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return ""
+	}
+	// gdbus prints e.g. "('kdewallet',)" or '("mywallet",)'.
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "("), ")"))
+		inner = strings.TrimSpace(strings.TrimSuffix(inner, ","))
+		if len(inner) >= 2 && ((inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '"' && inner[len(inner)-1] == '"')) {
+			return strings.TrimSpace(inner[1 : len(inner)-1])
+		}
+		return ""
+	}
+	if strings.ContainsAny(s, "\r\n") {
+		return ""
+	}
+	return s
+}
+
+func resolveKWalletName(ctx context.Context, deps linuxSecretReaderDeps) string {
+	if explicit := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET")); explicit != "" {
+		return explicit
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	if wallet := readKWalletRCDefaultWallet(home); wallet != "" {
+		return wallet
+	}
+	if path, err := deps.lookPath("gdbus"); err == nil && path != "" {
+		for _, svc := range []struct{ dest, obj string }{
+			{"org.kde.kwalletd6", "/modules/kwalletd6"},
+			{"org.kde.kwalletd5", "/modules/kwalletd5"},
+		} {
+			if ctx.Err() != nil {
+				break
+			}
+			out, err := deps.runCommand(
+				ctx,
+				path,
+				"call", "--session",
+				"--dest", svc.dest,
+				"--object-path", svc.obj,
+				"--method", "org.kde.KWallet.networkWallet",
+			)
+			if err == nil {
+				if wallet := parseDBusNetworkWalletOutput(out); wallet != "" {
+					return wallet
+				}
+			}
+		}
+	}
+	for _, qdbusBin := range []string{"qdbus6", "qdbus"} {
+		path, err := deps.lookPath(qdbusBin)
+		if err != nil || path == "" {
+			continue
+		}
+		for _, svc := range []struct{ dest, obj string }{
+			{"org.kde.kwalletd6", "/modules/kwalletd6"},
+			{"org.kde.kwalletd5", "/modules/kwalletd5"},
+		} {
+			if ctx.Err() != nil {
+				break
+			}
+			out, err := deps.runCommand(ctx, path, svc.dest, svc.obj, "org.kde.KWallet.networkWallet")
+			if err == nil {
+				if wallet := parseDBusNetworkWalletOutput(out); wallet != "" {
+					return wallet
+				}
+			}
+		}
+	}
+	return "kdewallet"
+}
+
 // collectLinuxChromeSecrets gathers candidate Chrome Safe Storage secrets on
 // Linux without logging values: GNOME Keyring / libsecret, KWallet
 // (kwallet-query), and Chromium's built-in v10 "peanuts" fallback for
@@ -274,7 +435,10 @@ func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) 
 		return nil, err
 	}
 	if path, err := deps.lookPath("kwallet-query"); err == nil && path != "" {
-		wallet := envOrDefault("OPENMESSAGE_KWALLET", "kdewallet")
+		wallet := resolveKWalletName(ctx, deps)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, target := range kwalletTargetsForBrowser(b, explicit) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -301,11 +465,4 @@ func collectLinuxChromeSecrets(ctx context.Context, deps linuxSecretReaderDeps) 
 	// backend is active (XFCE, headless, containers, or --password-store=basic).
 	secrets = append(secrets, []byte("peanuts"))
 	return deduplicateSecrets(secrets), nil
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }

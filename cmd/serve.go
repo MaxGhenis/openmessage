@@ -1077,7 +1077,7 @@ var refreshGoogleSessionCookies = func(ctx context.Context, sessionPath string) 
 		cmd := exec.CommandContext(ctx, script, "--quiet", "--no-backup")
 		cmd.WaitDelay = 500 * time.Millisecond
 		env := os.Environ()
-		if sessionPath != "" && strings.TrimSpace(os.Getenv("OPENMESSAGE_SESSION_PATH")) == "" {
+		if sessionPath != "" {
 			env = withEnvOverride(env, "OPENMESSAGE_SESSION_PATH", sessionPath)
 		}
 		cmd.Env = env

@@ -451,6 +451,20 @@ func TestRefreshGoogleSessionCookiesPropagatesSessionPathToScript(t *testing.T) 
 	if string(got) != wantSession {
 		t.Fatalf("OPENMESSAGE_SESSION_PATH = %q, want %q", string(got), wantSession)
 	}
+
+	// Even when OPENMESSAGE_SESSION_PATH is inherited in the daemon's env,
+	// the active daemon's sessionPath must win so the script updates the live file.
+	t.Setenv("OPENMESSAGE_SESSION_PATH", filepath.Join(dir, "stale-inherited", "session.json"))
+	if err := refreshGoogleSessionCookies(ctx, wantSession); err != nil {
+		t.Fatalf("refreshGoogleSessionCookies(inherited env): %v", err)
+	}
+	got, err = os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read envOut after inherited override: %v", err)
+	}
+	if string(got) != wantSession {
+		t.Fatalf("OPENMESSAGE_SESSION_PATH = %q, want daemon active path %q", string(got), wantSession)
+	}
 }
 
 func TestRefreshGoogleSessionCookiesDistinguishesCancelFromTimeout(t *testing.T) {

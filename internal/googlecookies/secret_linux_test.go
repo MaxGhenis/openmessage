@@ -248,6 +248,41 @@ func TestLinuxDefaultChromeProfileDir(t *testing.T) {
 			t.Fatalf("arc defaultChromeProfileDir() = %q, want empty on linux", got)
 		}
 	})
+
+	t.Run("ignores symlinked profile directories during auto-discovery", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv(ChromeBrowserEnv, "")
+		home := t.TempDir()
+		outside := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(outside, "Network"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "Network", "Cookies"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		chromeBase := filepath.Join(home, ".config", "google-chrome")
+		if err := os.MkdirAll(chromeBase, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(chromeBase, "Default")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(chromeBase, "Profile 1")); err != nil {
+			t.Fatal(err)
+		}
+		// Real chromium profile should win over symlinked google-chrome profiles.
+		realChromium := filepath.Join(home, ".config", "chromium", "Default", "Network")
+		if err := os.MkdirAll(realChromium, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realChromium, "Cookies"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(home, ".config", "chromium", "Default")
+		if got := defaultChromeProfileDir(home); got != want {
+			t.Fatalf("defaultChromeProfileDir() = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestCollectLinuxChromeSecrets(t *testing.T) {
@@ -399,6 +434,7 @@ func TestCollectLinuxChromeSecrets(t *testing.T) {
 	t.Run("scopes keyring lookup to allowlisted OPENMESSAGE_CHROME_BROWSER and rejects unsupported", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_KWALLET_FOLDER", "")
 		t.Setenv("OPENMESSAGE_KWALLET_ENTRY", "")
+		t.Setenv("OPENMESSAGE_KWALLET", "kdewallet")
 		t.Setenv(ChromeBrowserEnv, "brave")
 		var calls []string
 		deps := linuxSecretReaderDeps{
@@ -427,6 +463,63 @@ func TestCollectLinuxChromeSecrets(t *testing.T) {
 		t.Setenv(ChromeBrowserEnv, "arc")
 		if _, err := collectLinuxChromeSecrets(context.Background(), deps); err == nil || !strings.Contains(err.Error(), "not supported on linux") {
 			t.Fatalf("collectLinuxChromeSecrets(arc) err = %v, want not supported on linux", err)
+		}
+	})
+
+	t.Run("resolves configured KDE network wallet from kwalletrc and dbus", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		t.Setenv("OPENMESSAGE_KWALLET", "")
+		t.Setenv("OPENMESSAGE_KWALLET_FOLDER", "")
+		t.Setenv("OPENMESSAGE_KWALLET_ENTRY", "")
+		t.Setenv(ChromeBrowserEnv, "")
+
+		rcContent := "[Wallet]\nEnabled=true\nDefault Wallet=primary-wallet\n"
+		if err := os.WriteFile(filepath.Join(xdg, "kwalletrc"), []byte(rcContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var kwalletArgs string
+		deps := linuxSecretReaderDeps{
+			lookPath: func(bin string) (string, error) {
+				if bin == "kwallet-query" {
+					return "/usr/bin/kwallet-query", nil
+				}
+				return "", errors.New("not found")
+			},
+			runCommand: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				kwalletArgs = strings.Join(args, " ")
+				return []byte("rc-secret\n"), nil
+			},
+		}
+		if _, err := collectLinuxChromeSecrets(context.Background(), deps); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(kwalletArgs, " primary-wallet") {
+			t.Fatalf("kwallet-query args = %q, want trailing primary-wallet from kwalletrc", kwalletArgs)
+		}
+
+		// When kwalletrc has no Default Wallet, fall back to gdbus networkWallet().
+		if err := os.Remove(filepath.Join(xdg, "kwalletrc")); err != nil {
+			t.Fatal(err)
+		}
+		deps.lookPath = func(bin string) (string, error) {
+			if bin == "kwallet-query" || bin == "gdbus" {
+				return "/usr/bin/" + bin, nil
+			}
+			return "", errors.New("not found")
+		}
+		deps.runCommand = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "/usr/bin/gdbus" {
+				return []byte("('dbus-wallet',)\n"), nil
+			}
+			kwalletArgs = strings.Join(args, " ")
+			return []byte("dbus-secret\n"), nil
+		}
+		if _, err := collectLinuxChromeSecrets(context.Background(), deps); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(kwalletArgs, " dbus-wallet") {
+			t.Fatalf("kwallet-query args = %q, want trailing dbus-wallet from gdbus", kwalletArgs)
 		}
 	})
 
