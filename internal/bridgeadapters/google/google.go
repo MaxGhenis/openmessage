@@ -487,7 +487,18 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 	if hasRelayHook {
 		waitRelay = relayAcceptedCh
 	}
+	return r.awaitProbe(ctx, probeDone, waitRelay, activityCh, initialActivity, &relayAccepted, handleProbeResult)
+}
 
+func (r *run) awaitProbe(
+	ctx context.Context,
+	probeDone <-chan error,
+	waitRelay <-chan struct{},
+	activityCh <-chan struct{},
+	initialActivity <-chan struct{},
+	relayAccepted *atomic.Bool,
+	handleProbeResult func(error) (bridge.Liveness, error),
+) (bridge.Liveness, error) {
 	for {
 		select {
 		case err := <-probeDone:
@@ -511,7 +522,7 @@ func (r *run) Probe(ctx context.Context) (bridge.Liveness, error) {
 				return handleProbeResult(err)
 			default:
 			}
-			if relayAccepted.Load() {
+			if relayAccepted != nil && relayAccepted.Load() {
 				if cur, _ := r.probeActivity(); cur.Detail == "phone_not_responding" {
 					return cur, nil
 				}

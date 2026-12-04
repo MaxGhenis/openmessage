@@ -17,8 +17,8 @@ import (
 const (
 	gmessagesModule            = "go.mau.fi/mautrix-gmessages"
 	gmessagesFork              = "github.com/MaxGhenis/gmessages"
-	minimumGMessagesFork       = "v0.2611.1-0.20261203202610-9c778cf24298"
-	minimumGMessagesForkTime   = "20261203202610"
+	minimumGMessagesFork       = "v0.2611.1-0.20261204221859-e9eecc33d04a"
+	minimumGMessagesForkTime   = "20261204221859"
 	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
 )
 

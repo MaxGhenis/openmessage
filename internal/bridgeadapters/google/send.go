@@ -677,10 +677,15 @@ func (a *Adapter) SendMedia(
 	}
 	uploadCtx := ctx
 	var cancelUpload context.CancelFunc
-	if deadline, ok := ctx.Deadline(); ok {
-		if reserve := deadline.Add(-a.lookupTimeout()); time.Until(reserve) > 0 {
-			uploadCtx, cancelUpload = context.WithDeadline(ctx, reserve)
+	if deadline, ok := bridge.TransportDeadline(ctx); ok {
+		reserve := deadline.Add(-a.lookupTimeout())
+		if time.Until(reserve) <= 0 {
+			return bridge.SendResult{}, preDispatchMediaError(
+				"google_media_upload_budget_exhausted",
+				context.DeadlineExceeded,
+			)
 		}
+		uploadCtx, cancelUpload = context.WithDeadline(ctx, reserve)
 	}
 	media, err := transport.UploadMedia(uploadCtx, data, req.Filename, req.MIME)
 	if cancelUpload != nil {

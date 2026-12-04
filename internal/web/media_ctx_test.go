@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -503,5 +504,194 @@ func TestAPIReactCanceledDuringLookupSendsZeroReactions(t *testing.T) {
 
 	if got := reactionCalls.Load(); got != 0 {
 		t.Fatalf("SEND_REACTION RPC count = %d, want 0 when request canceled during SIM lookup", got)
+	}
+}
+
+// Regressions for Sol round-4 P2s on /api/drafts/send (internal/web/api.go:2550-2616):
+//  1. Caller-supplied /api/send idempotency key "draft:<id>" cannot hijack
+//     /api/drafts/send (and "internal/draft/<id>" is rejected by /api/send).
+//  2. A SIM-lookup failure leaves zero durable "sending" claim behind.
+//  3. Successful draft sends record a stable "tmp_"-prefixed MessageID so
+//     incremental polling prunes the placeholder once the canonical echo arrives.
+//  4. An explicit phone rejection (!SUCCESS) releases the draft claim so the
+//     user can retry after fixing the rejection.
+func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-draft-r4",
+		Name:           "Draft R4 Test",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	for _, id := range []string{"draft-isolated", "draft-lookup-fail", "draft-rejected"} {
+		if err := store.UpsertDraft(&db.Draft{
+			DraftID:        id,
+			ConversationID: "conv-draft-r4",
+			Body:           "body-" + id,
+		}); err != nil {
+			t.Fatalf("UpsertDraft(%s): %v", id, err)
+		}
+	}
+
+	var (
+		failNextLookup atomic.Bool
+		rejectNextSend atomic.Bool
+		sendCount      atomic.Int32
+		clientMu       sync.Mutex
+		gmCli          *libgm.Client
+	)
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	encodeReply := func(c *libgm.Client, reqID string, action gmproto.ActionType, msg proto.Message) *gmproto.IncomingRPCMessage {
+		raw, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatalf("marshal reply: %v", err)
+		}
+		encrypted, err := c.AuthData.RequestCrypto.Encrypt(raw)
+		if err != nil {
+			t.Fatalf("encrypt reply: %v", err)
+		}
+		respData, err := proto.Marshal(&gmproto.RPCMessageData{
+			SessionID:     reqID,
+			Action:        action,
+			EncryptedData: encrypted,
+		})
+		if err != nil {
+			t.Fatalf("marshal RPCMessageData: %v", err)
+		}
+		return &gmproto.IncomingRPCMessage{
+			ResponseID:  "resp-" + reqID,
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+			MessageData: respData,
+		}
+	}
+
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := rpcData.GetRequestID()
+				clientMu.Lock()
+				c := gmCli
+				clientMu.Unlock()
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					if failNextLookup.Swap(false) {
+						return nil, errors.New("simulated lookup failure")
+					}
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+						Conversation: &gmproto.Conversation{
+							ConversationID: "conv-draft-r4",
+							Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+						},
+					}))
+				case gmproto.ActionType_SEND_MESSAGE:
+					sendCount.Add(1)
+					status := gmproto.SendMessageResponse_SUCCESS
+					if rejectNextSend.Swap(false) {
+						status = gmproto.SendMessageResponse_FAILURE_2
+					}
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_MESSAGE, &gmproto.SendMessageResponse{
+						Status: status,
+					}))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	post := func(path, payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007"+path, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1a. Caller cannot forge the internal draft namespace via /api/send.
+	if rec := post("/api/send", `{"conversation_id":"conv-draft-r4","message":"forged","idempotency_key":"internal/draft/draft-isolated"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("/api/send with internal/draft/ key: status = %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+
+	// 1b. Caller using "draft:<id>" on /api/send does not collide with /api/drafts/send.
+	if rec := post("/api/send", `{"conversation_id":"conv-draft-r4","message":"unrelated","idempotency_key":"draft:draft-isolated"}`); rec.Code != http.StatusOK {
+		t.Fatalf("/api/send with draft:<id> key: status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	recDraft := post("/api/drafts/send", `{"draft_id":"draft-isolated","body":"body-draft-isolated"}`)
+	if recDraft.Code != http.StatusOK {
+		t.Fatalf("/api/drafts/send after /api/send(draft:<id>): status = %d (%s), want 200", recDraft.Code, recDraft.Body.String())
+	}
+	if got := sendCount.Load(); got != 2 {
+		t.Fatalf("SEND_MESSAGE count after isolated draft send = %d, want 2", got)
+	}
+	if d, err := store.GetDraft("draft-isolated"); err != nil || d != nil {
+		t.Fatalf("draft-isolated still exists after send: draft=%v err=%v", d, err)
+	}
+
+	// 3. Recorded outgoing message ID starts with "tmp_" so incremental polling prunes it.
+	msgs, err := store.GetMessagesByConversation("conv-draft-r4", 20)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	foundTmp := false
+	for _, m := range msgs {
+		if m.Body == "body-draft-isolated" {
+			if !strings.HasPrefix(m.MessageID, "tmp_") {
+				t.Fatalf("draft outgoing MessageID = %q, want tmp_-prefixed ID", m.MessageID)
+			}
+			foundTmp = true
+		}
+	}
+	if !foundTmp {
+		t.Fatal("missing recorded outgoing message for draft-isolated")
+	}
+
+	// 2. Failure during SIM lookup leaves zero durable claim so retry succeeds.
+	failNextLookup.Store(true)
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("lookup-fail draft send: status = %d, want 502", rec.Code)
+	}
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusOK {
+		t.Fatalf("retry after lookup failure: status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	// 4. Confirmed phone rejection releases the draft claim so retry succeeds.
+	rejectNextSend.Store(true)
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-rejected","body":"body-draft-rejected"}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("rejected draft send: status = %d, want 502", rec.Code)
+	}
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-rejected","body":"body-draft-rejected"}`); rec.Code != http.StatusOK {
+		t.Fatalf("retry after confirmed phone rejection: status = %d (%s), want 200 (claim must be released)", rec.Code, rec.Body.String())
 	}
 }

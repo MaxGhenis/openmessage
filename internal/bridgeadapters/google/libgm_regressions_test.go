@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -662,13 +664,11 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 			Resp: &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"},
 			Body: []byte("SESSION_COOKIE_INVALID"),
 		}
-		delivered := make(chan struct{})
 		host := newTestApp(t)
 		adapter := New("google-primary", host, func() bool { return true })
 		r := &run{
 			adapter:            adapter,
 			request:            bridge.StartRequest{AccountID: "google-primary", Generation: 1},
-			transport:          &signalProbeTransport{err: authErr, delivered: delivered},
 			ready:              make(chan struct{}),
 			done:               make(chan error, 1),
 			stopped:            make(chan struct{}),
@@ -677,22 +677,24 @@ func TestProbePhoneOffSurfacesDeadRelayURLErrorAndBoundary401(t *testing.T) {
 			admitting:          true,
 			phoneNotResponding: true,
 		}
+		handleProbeResult := func(err error) (bridge.Liveness, error) {
+			failure := r.adapter.classifyTransportError(err, "probe", "google_probe_send_failed")
+			return bridge.Liveness{}, failure
+		}
 
-		// Cancel ctx right after Probe returns 401; Probe must never mask a
-		// delivered 401 as phone_not_responding or context.Canceled.
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := r.Probe(ctx)
-			errCh <- err
-		}()
-		<-delivered
-		cancel()
-
-		err := <-errCh
-		failure, ok := asOpError(err)
-		if !ok || failure.Class != bridge.FailureCredentialsExpired {
-			t.Fatalf("Probe() err = %v, want FailureCredentialsExpired even when ctx cancels concurrently", err)
+		// Prefill probeDone with HTTP 401 and cancel ctx BEFORE entering
+		// awaitProbe so both select cases are simultaneously ready every time.
+		for i := 0; i < 100; i++ {
+			probeDone := make(chan error, 1)
+			probeDone <- authErr
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var relayAccepted atomic.Bool
+			_, err := r.awaitProbe(ctx, probeDone, nil, nil, nil, &relayAccepted, handleProbeResult)
+			failure, ok := asOpError(err)
+			if !ok || failure.Class != bridge.FailureCredentialsExpired {
+				t.Fatalf("iter %d: awaitProbe() err = %v, want FailureCredentialsExpired when 401 and ctx.Done() tie", i, err)
+			}
 		}
 	})
 
@@ -803,27 +805,12 @@ func TestMarkReadTimeoutSetsUncertainAndClosesPhoneSilence(t *testing.T) {
 	}
 }
 
-type signalProbeTransport struct {
-	err       error
-	delivered chan struct{}
-}
-
-func (s *signalProbeTransport) SetEventHandler(libgm.EventHandler) {}
-func (s *signalProbeTransport) Connect(context.Context) error      { return nil }
-func (s *signalProbeTransport) Disconnect()                        {}
-func (s *signalProbeTransport) Probe(context.Context) error {
-	defer close(s.delivered)
-	return s.err
-}
-
 // Regression for Sol round-3 P1 (send.go:524): if Google's relay accepts
 // MarkRead and the parent context is canceled or expires before the phone
 // answers, MarkRead receives *libgm.PhoneWaitCanceledError and must set
 // DispatchUncertain and close phoneSilence.
 func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(t *testing.T) {
-	relayAccepted := make(chan struct{})
 	gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		close(relayAccepted)
 		return okOutgoingRPCResponse(req), nil
 	}))
 	gmCli.SetResponseHardTimeout(5 * time.Second)
@@ -838,7 +825,12 @@ func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(
 	adapter := New("google-primary", host, func() bool { return true })
 	adapter.lookupTimeoutOverride = 5 * time.Second
 
-	ctx, cancel := context.WithCancel(context.Background())
+	relayAccepted := make(chan struct{})
+	var closeOnce sync.Once
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := libgm.WithRelayAcceptedHook(baseCtx, func() {
+		closeOnce.Do(func() { close(relayAccepted) })
+	})
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- adapter.MarkRead(ctx, bridge.ReadReceiptRequest{
@@ -848,7 +840,6 @@ func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(
 	}()
 
 	<-relayAccepted
-	time.Sleep(15 * time.Millisecond)
 	cancel()
 
 	err := <-errCh
@@ -867,6 +858,7 @@ func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(
 type slowUploadMediaClient struct {
 	conversation *gmproto.Conversation
 	uploadFn     func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
+	sendCalls    atomic.Int32
 }
 
 func (c *slowUploadMediaClient) GetConversation(context.Context, string) (*gmproto.Conversation, error) {
@@ -878,6 +870,7 @@ func (c *slowUploadMediaClient) UploadMedia(ctx context.Context, data []byte, fi
 }
 
 func (c *slowUploadMediaClient) SendMessage(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	c.sendCalls.Add(1)
 	return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
 }
 
@@ -936,6 +929,151 @@ func TestSendMediaPreservesUploadBudgetBeyondLookupTimeout(t *testing.T) {
 	if uploadDeadlineRemaining < 150*time.Millisecond || uploadDeadlineRemaining > 280*time.Millisecond {
 		t.Fatalf("upload deadline remaining = %v, want ~260ms (parent 300ms minus 40ms reserved phone-RPC budget)", uploadDeadlineRemaining)
 	}
+
+	// Regression for Sol round-4 P1 (send.go:680): the production media
+	// dispatcher calls SendMedia with a cancellation-only context (no
+	// ctx.Deadline()) and enforces its 5-minute budget via callTransport.
+	// Verify through MessageService that SendMedia still sees the effective
+	// deadline and reserves lookupTimeout at the tail for SendMessage.
+	t.Run("dispatcher_default_5m_bound_sets_upload_reserve", func(t *testing.T) {
+		f := newReactionDispatchFixture(t)
+		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+		if err != nil {
+			t.Fatalf("blob.New: %v", err)
+		}
+		legacy := &client.Client{GM: newRealTestGMClient(t, nil), Logger: zerolog.Nop()}
+		t.Cleanup(legacy.GM.Disconnect)
+		gen := f.adapter.host.BeginGoogleGeneration(legacy)
+		t.Cleanup(gen.Release)
+		f.adapter.host.Connected.Store(true)
+
+		var gotUploadRemaining time.Duration
+		var hasDeadline bool
+		mediaFake := &slowUploadMediaClient{
+			conversation: &gmproto.Conversation{
+				ConversationID: "conversation-id",
+				Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+			},
+			uploadFn: func(ctx context.Context, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+				if d, ok := ctx.Deadline(); ok {
+					hasDeadline = true
+					gotUploadRemaining = time.Until(d)
+				}
+				return &gmproto.MediaContent{MediaID: "m-prod-5m"}, nil
+			},
+		}
+		installMediaSendClient(t, legacy, mediaFake)
+
+		service, err := messaging.NewMessageService(
+			f.store,
+			reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: f.adapter},
+			blobs,
+			messaging.SystemClock{},
+			messaging.CryptoIDSource{},
+		)
+		if err != nil {
+			t.Fatalf("messaging.NewMessageService: %v", err)
+		}
+		sub, err := service.SendMedia(context.Background(), messaging.SendMediaCommand{
+			CommonCommand: f.common(),
+			Content:       strings.NewReader("image-bytes"),
+			Filename:      "photo.jpg",
+			MIME:          "image/jpeg",
+		})
+		if err != nil {
+			t.Fatalf("SendMedia submit: %v", err)
+		}
+		// Pass a deadline-less context.Background() just like production Run().
+		if _, err := service.DispatchDue(context.Background(), 1); err != nil {
+			t.Fatalf("DispatchDue: %v", err)
+		}
+		if !hasDeadline {
+			t.Fatal("UploadMedia context had no deadline under production dispatcher")
+		}
+		wantReserve := 5*time.Minute - client.WholeCallTimeout
+		if gotUploadRemaining < wantReserve-10*time.Second || gotUploadRemaining > wantReserve+5*time.Second {
+			t.Fatalf("upload deadline remaining = %v, want ~%v (5m dispatcher bound minus %v reserve)",
+				gotUploadRemaining, wantReserve, client.WholeCallTimeout)
+		}
+		delivery, err := service.Get(context.Background(), sub.OutboxID)
+		if err != nil {
+			t.Fatalf("service.Get: %v", err)
+		}
+		if delivery.State != messaging.OutboxConfirmed {
+			t.Fatalf("delivery state = %q, want confirmed", delivery.State)
+		}
+	})
+
+	t.Run("dispatcher_upload_reserve_cancels_slow_upload_as_retryable_not_uncertain", func(t *testing.T) {
+		f := newReactionDispatchFixture(t)
+		blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+		if err != nil {
+			t.Fatalf("blob.New: %v", err)
+		}
+		legacy := &client.Client{GM: newRealTestGMClient(t, nil), Logger: zerolog.Nop()}
+		t.Cleanup(legacy.GM.Disconnect)
+		gen := f.adapter.host.BeginGoogleGeneration(legacy)
+		t.Cleanup(gen.Release)
+		f.adapter.host.Connected.Store(true)
+		f.adapter.lookupTimeoutOverride = 80 * time.Millisecond
+
+		mediaFake := &slowUploadMediaClient{
+			conversation: &gmproto.Conversation{
+				ConversationID: "conversation-id",
+				Participants:   []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "+15550100100"}, IsMe: true}},
+			},
+			uploadFn: func(ctx context.Context, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+				// Simulate a slow upload that would consume > (200ms - 80ms) = 120ms,
+				// leaving insufficient tail budget for SendMessage.
+				select {
+				case <-time.After(170 * time.Millisecond):
+					return &gmproto.MediaContent{MediaID: "m-too-late"}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		installMediaSendClient(t, legacy, mediaFake)
+
+		service, err := messaging.NewMessageService(
+			f.store,
+			reactionDispatchRegistry{accountID: reactionDispatchAccountID, adapter: f.adapter},
+			blobs,
+			messaging.SystemClock{},
+			messaging.CryptoIDSource{},
+		)
+		if err != nil {
+			t.Fatalf("messaging.NewMessageService: %v", err)
+		}
+		service.SetMediaTransportTimeout(200 * time.Millisecond)
+
+		sub, err := service.SendMedia(context.Background(), messaging.SendMediaCommand{
+			CommonCommand: f.common(),
+			Content:       strings.NewReader("image-bytes"),
+			Filename:      "photo.jpg",
+			MIME:          "image/jpeg",
+		})
+		if err != nil {
+			t.Fatalf("SendMedia submit: %v", err)
+		}
+		if _, err := service.DispatchDue(context.Background(), 1); err != nil {
+			t.Fatalf("DispatchDue: %v", err)
+		}
+		if got := mediaFake.sendCalls.Load(); got != 0 {
+			t.Fatalf("SendMessage calls = %d, want 0 when upload exceeds tail reserve", got)
+		}
+		if health := service.DispatchHealth(); health.AbandonedCalls != 0 {
+			t.Fatalf("AbandonedCalls = %d, want 0 (upload reserve must end cleanly before dispatcher abandonment)", health.AbandonedCalls)
+		}
+		delivery, err := service.Get(context.Background(), sub.OutboxID)
+		if err != nil {
+			t.Fatalf("service.Get: %v", err)
+		}
+		if delivery.State != messaging.OutboxNotDispatched {
+			t.Fatalf("delivery state = %q (error_code=%q), want not_dispatched (safe retry, not uncertain)",
+				delivery.State, delivery.ErrorCode)
+		}
+	})
 }
 
 // Regression for Sol round-2 P1 (phone_silence.go:329): unanswered post-lookup

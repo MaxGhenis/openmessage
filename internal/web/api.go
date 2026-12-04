@@ -2544,29 +2544,27 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		// Claim the draft with a stable idempotency key and TmpID before
-		// dispatching so a retry while a detached send is in flight (or after
-		// an ambiguous timeout) gets 409 Conflict instead of sending twice.
-		draftSendKey := "draft:" + req.DraftID
-		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
-		if !handled || !proceed {
-			return
-		}
-
-		// Use the same send logic as /api/send
+		// Perform read-only SIM lookup before taking the durable draft claim so
+		// a daemon exit during lookup cannot leave a stranded "sending" claim
+		// returning 409 indefinitely.
 		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
 			}
-			releaseIdempotentSend(draftSendKey)
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, draftSendKey)
+		// Use a stable tmp_-prefixed message ID independent of the internal
+		// claim namespace ("internal/draft/...", which caller-supplied
+		// /api/send idempotency keys cannot enter because '/' is rejected by
+		// normalizeSendIdempotencyKey) so incremental polling prunes the
+		// placeholder once Google's canonical echo arrives.
+		draftTmpID := "tmp_draft_" + req.DraftID
+		payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, draftTmpID)
 
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
@@ -2574,8 +2572,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending draft message")
 
 		if err := r.Context().Err(); err != nil {
-			releaseIdempotentSend(draftSendKey)
 			httpError(w, "request canceled before send", 499)
+			return
+		}
+
+		// Claim the draft immediately before dispatch so a retry while a
+		// detached send is in flight (or after an ambiguous timeout) gets
+		// 409 Conflict instead of sending twice.
+		draftSendKey := "internal/draft/" + req.DraftID
+		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
+		if !handled || !proceed {
 			return
 		}
 		// Finish a committed draft send under a bounded detached context so a
@@ -2613,7 +2619,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusFailed)
+			// Confirmed phone rejection means non-delivery is certain: release
+			// the claim so the user can retry after resolving the rejection.
+			releaseIdempotentSend(draftSendKey)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
