@@ -6816,6 +6816,7 @@ body::after {
   }
 
   function setAvatarDataAttributes(el, name, numbers, whatsAppConversationID = '', avatarSource = '', participantIDs = [], contactIDs = []) {
+    const prevIdentity = avatarHydrationIdentity(el);
     const lookupNumbers = uniqueAvatarNumbers(numbers);
     const lookupKey = avatarLookupKey(name, lookupNumbers);
     const normalizedParticipantIDs = uniqueStringValues(participantIDs);
@@ -6839,6 +6840,11 @@ body::after {
       delete el.dataset.avatarName;
       delete el.dataset.avatarNumbers;
       delete el.dataset.avatarHydrated;
+      delete el.dataset.avatarRetryAt;
+      delete el.dataset.avatarRetries;
+      if (avatarHydrationIdentity(el) !== prevIdentity) {
+        el.dataset.avatarEpoch = String(Number(el.dataset.avatarEpoch || 0) + 1);
+      }
       return;
     }
     if (lookupKey) {
@@ -6851,6 +6857,11 @@ body::after {
       el.dataset.avatarNumbers = lookupNumbers.join('|');
     }
     delete el.dataset.avatarHydrated;
+    if (avatarHydrationIdentity(el) !== prevIdentity) {
+      delete el.dataset.avatarRetryAt;
+      delete el.dataset.avatarRetries;
+      el.dataset.avatarEpoch = String(Number(el.dataset.avatarEpoch || 0) + 1);
+    }
   }
 
   function applyAvatarImage(el, dataURL, name) {
@@ -7064,15 +7075,17 @@ body::after {
         contactIDs: (el.dataset.avatarContactIds || '').split('|').filter(Boolean),
       };
       const expectedIdentity = avatarHydrationIdentity(el);
+      const expectedEpoch = el.dataset.avatarEpoch || '';
       Promise.resolve()
         .then(() => fetchAvatarImage(name, numbers, whatsAppConversationID, googleRefs))
         .then((dataURL) => ({ dataURL, rejected: false }))
         .catch(() => ({ dataURL: null, rejected: true }))
         .then(({ dataURL, rejected }) => {
-          if (!el.isConnected || avatarHydrationIdentity(el) !== expectedIdentity) {
-            if (el.dataset.avatarHydrated === 'pending') {
-              delete el.dataset.avatarHydrated;
-            }
+          if (
+            !el.isConnected
+            || avatarHydrationIdentity(el) !== expectedIdentity
+            || (el.dataset.avatarEpoch || '') !== expectedEpoch
+          ) {
             return;
           }
           if (dataURL) {
@@ -7098,7 +7111,11 @@ body::after {
           el.dataset.avatarRetries = String(attempt + 1);
           el.dataset.avatarRetryAt = String(Date.now() + delay);
           setTimeout(() => {
-            if (el.isConnected && avatarHydrationIdentity(el) === expectedIdentity) {
+            if (
+              el.isConnected
+              && avatarHydrationIdentity(el) === expectedIdentity
+              && (el.dataset.avatarEpoch || '') === expectedEpoch
+            ) {
               hydrateNativeAvatars(el);
             }
           }, delay);
@@ -10275,36 +10292,73 @@ body::after {
     };
   }
 
+  const PENDING_SEND_PRUNE_GRACE_MS = 60 * 1000;
+
+  function queuedSendIDTimestampMS(id) {
+    const match = /^tmp_([0-9a-z]+)_/i.exec(String(id || ''));
+    if (!match) return 0;
+    const ts = parseInt(match[1], 36);
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  }
+
+  function storedQueuedSendIDs() {
+    const ids = new Set();
+    try {
+      const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        parsed.forEach(item => {
+          const id = item && typeof item.id === 'string' ? item.id.trim() : '';
+          if (id) ids.add(id);
+        });
+      }
+    } catch (_) {}
+    pendingSendQueue.forEach(item => {
+      if (item && item.id) ids.add(item.id);
+    });
+    for (const id of settlingQueuedSends.keys()) {
+      ids.add(id);
+    }
+    return ids;
+  }
+
   async function pruneOrphanedPendingSendFiles() {
     try {
       const db = await pendingSendsDB();
-      const keys = await new Promise((resolve, reject) => {
-        const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readonly');
-        const store = tx.objectStore(PENDING_SENDS_DB_STORE);
-        if (typeof store.getAllKeys === 'function') {
-          const req = store.getAllKeys();
-          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-          req.onerror = () => reject(req.error || new Error('list pending attachments'));
-          return;
-        }
+      const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
+      const store = tx.objectStore(PENDING_SENDS_DB_STORE);
+      const txDone = idbTransactionDone(tx);
+      const pruneKeys = (keys) => {
+        // Re-read localStorage inside the readwrite transaction and honor a short
+        // age grace window so another open tab's newly queued attachment is not pruned.
+        const liveIDs = storedQueuedSendIDs();
+        const now = Date.now();
+        keys.forEach(key => {
+          if (typeof key !== 'string' || liveIDs.has(key)) return;
+          const createdAtMS = queuedSendIDTimestampMS(key);
+          if (createdAtMS > 0 && now - createdAtMS < PENDING_SEND_PRUNE_GRACE_MS) return;
+          store.delete(key);
+        });
+      };
+      if (typeof store.getAllKeys === 'function') {
+        const req = store.getAllKeys();
+        req.onsuccess = () => pruneKeys(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => {};
+      } else {
         const collected = [];
         const req = store.openKeyCursor();
         req.onsuccess = () => {
           const cursor = req.result;
-          if (!cursor) { resolve(collected); return; }
+          if (!cursor) {
+            pruneKeys(collected);
+            return;
+          }
           collected.push(cursor.key);
           cursor.continue();
         };
-        req.onerror = () => reject(req.error || new Error('cursor pending attachments'));
-      });
-      const liveIDs = new Set(pendingSendQueue.map(item => item.id));
-      for (const id of settlingQueuedSends.keys()) liveIDs.add(id);
-      const stale = keys.filter(key => typeof key === 'string' && !liveIDs.has(key));
-      if (!stale.length) return;
-      const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
-      const store = tx.objectStore(PENDING_SENDS_DB_STORE);
-      stale.forEach(key => store.delete(key));
-      await idbTransactionDone(tx);
+        req.onerror = () => {};
+      }
+      await txDone;
     } catch (err) {
       console.warn('Failed to prune orphaned pending attachments:', err);
     }
@@ -10389,9 +10443,12 @@ body::after {
     }
   }
 
-  async function deletePendingSendFile(id) {
+  function forgetPendingSendFileInMemory(id) {
     pendingSendFiles.delete(id);
     forgetPendingSendObjectURL(id);
+  }
+
+  async function deletePendingSendFileRecord(id) {
     try {
       const db = await pendingSendsDB();
       const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
@@ -10400,6 +10457,11 @@ body::after {
     } catch (err) {
       console.warn('Failed to delete pending attachment:', err);
     }
+  }
+
+  async function deletePendingSendFile(id) {
+    forgetPendingSendFileInMemory(id);
+    await deletePendingSendFileRecord(id);
   }
 
   async function pendingSendFile(item) {
@@ -10503,7 +10565,8 @@ body::after {
 
   function deleteSettlingQueuedSend(id) {
     if (!settlingQueuedSends.delete(id)) return false;
-    deletePendingSendFile(id).catch(err => {
+    forgetPendingSendFileInMemory(id);
+    deletePendingSendFileRecord(id).catch(err => {
       console.warn('Failed to delete settled queued send attachment:', err);
     });
     return true;
@@ -10585,16 +10648,22 @@ body::after {
         minFetchGeneration: latestThreadFetchGeneration + 1,
         acceptedMessageID: resolvedID,
       });
+      // Remove the persisted IndexedDB blob immediately on server acceptance while
+      // keeping the in-memory object URL alive until settlement completes.
+      deletePendingSendFileRecord(id).catch(err => {
+        console.warn('Failed to delete accepted pending attachment:', err);
+      });
       return;
     }
     settlingQueuedSends.delete(id);
-    if (isActiveItem) {
+    const threadToken = activeThreadToken;
+    await deletePendingSendFile(id);
+    if (item && threadToken === activeThreadToken && activeConvoId === item.conversation_id) {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
       updateLoadedMessageBounds();
       lastThreadSignature = null;
       renderLoadedMessages({stickToBottom: true});
     }
-    await deletePendingSendFile(id);
   }
 
   async function enqueueQueuedSend(item, file = null) {
@@ -12353,11 +12422,11 @@ body::after {
     });
 
     // Pass 2: Restrict legacy fallback (no explicit ID, e.g., Google legacy /api/send)
-    // to unambiguous 1:1 text matches against newly arriving unclaimed real nodes.
-    const unclaimedArrivingTextItems = renderItems.filter(item =>
+    // to unambiguous 1:1 text matches, including already-mounted real items in the
+    // ambiguity count so a pre-mounted echo + phone send cannot mis-promote.
+    const realTextItems = renderItems.filter(item =>
       item.key.startsWith('msg:')
       && !item.key.startsWith('msg:tmp_')
-      && !existingByKey.has(item.key)
       && !claimedRealKeys.has(item.key)
       && item.message
       && item.message.IsFromMe
@@ -12374,13 +12443,14 @@ body::after {
     departingTextBySig.forEach((entries, sigKey) => {
       if (entries.length !== 1) return;
       const entry = entries[0];
-      const matchingArriving = unclaimedArrivingTextItems.filter(item =>
+      const matchingRealItems = realTextItems.filter(item =>
         !claimedRealKeys.has(item.key)
         && item.contentSignature === sigKey
         && tempTimestampMatches(entry.tmpTS, Number(item.message.TimestampMS || 0))
       );
-      if (matchingArriving.length !== 1) return;
-      const targetItem = matchingArriving[0];
+      if (matchingRealItems.length !== 1) return;
+      const targetItem = matchingRealItems[0];
+      if (existingByKey.has(targetItem.key)) return;
       if (promoteTempMessageNode(entry.child, targetItem)) {
         claimedRealKeys.add(targetItem.key);
         existingByKey.set(targetItem.key, entry.child);
@@ -12462,10 +12532,7 @@ body::after {
     const canCommitThreadFetch = (fetchGeneration) => (
       threadToken === activeThreadToken
       && activeConvoId === convoId
-      && (
-        fetchGeneration === latestThreadFetchGeneration
-        || (!activeThreadHasCommitted && fetchGeneration > activeThreadCommittedGeneration)
-      )
+      && fetchGeneration > activeThreadCommittedGeneration
     );
 
     try {

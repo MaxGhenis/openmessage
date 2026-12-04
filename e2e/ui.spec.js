@@ -3767,6 +3767,7 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   let sendAttempts = 0;
   let retryAccepted = false;
   let holdNextFetch = false;
+  let staleRequest = null;
   let releaseStaleFetch;
   const staleFetchGate = new Promise(resolve => { releaseStaleFetch = resolve; });
   let markStaleFetchStarted;
@@ -3794,6 +3795,7 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
     if (holdNextFetch) {
       holdNextFetch = false;
+      staleRequest = route.request();
       markStaleFetchStarted();
       await staleFetchGate;
       // Return obsolete OUTGOING_SENDING for the SAME durable ID so failure to ignore stale generation would visibly downgrade ✓ -> ⏳.
@@ -3853,20 +3855,40 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
   await expect(msg.locator('.action-react')).toBeEnabled();
 
-  const staleResponsePromise = page.waitForResponse(
-    resp => resp.url().includes(`/api/conversations/${encodeURIComponent(conversationID)}/messages?`) && resp.request().method() === 'GET'
-  );
+  await page.evaluate((id) => {
+    window.__sawObsoleteStatus = false;
+    const node = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    if (!node) throw new Error('missing promoted node');
+    const checkStatus = () => {
+      const statusEl = node.querySelector('.msg-status');
+      if (!statusEl) return;
+      if (statusEl.classList.contains('status-sending') || statusEl.textContent.includes('⏳')) {
+        window.__sawObsoleteStatus = true;
+      }
+    };
+    const obs = new MutationObserver(checkStatus);
+    obs.observe(node, { subtree: true, childList: true, characterData: true, attributes: true });
+    window.__staleStatusObs = obs;
+  }, realID);
+
+  const staleResponsePromise = page.waitForResponse(resp => resp.request() === staleRequest);
   releaseStaleFetch();
   await staleResponsePromise;
+  await page.waitForTimeout(50);
   await expect(msg).toHaveCount(1);
   await expect(msg).toHaveAttribute('data-msg-id', realID);
   await expect(msg.locator('.msg-status')).toHaveClass(/status-sent/);
   await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
-  const sameNode = await page.evaluate((text) => {
+  const finalResult = await page.evaluate((text) => {
+    window.__staleStatusObs?.disconnect();
     const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
-    return node === window.__retryNode && !!node?.isConnected;
+    return {
+      sameNode: node === window.__retryNode && !!node?.isConnected,
+      sawObsoleteStatus: Boolean(window.__sawObsoleteStatus),
+    };
   }, outbound);
-  expect(sameNode).toBe(true);
+  expect(finalResult.sawObsoleteStatus).toBe(false);
+  expect(finalResult.sameNode).toBe(true);
 });
 
 test('keeps sidebar rows, avatars, favorites rail, tabs, and header chrome mounted across refreshes', async ({ page }) => {
@@ -4006,14 +4028,16 @@ test('escapes crafted ReplyToID without executing JS when clicking reply preview
 
   const craftedReplyID = "xss');window.__replyXssTriggered=true;('";
   const replyText = `Crafted reply ${Date.now()}`;
+  const replyMessageID = `msg-xss-${Date.now()}`;
+  const replyTimestamp = Date.now();
   await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
     const rows = [
       {
-        MessageID: `msg-xss-${Date.now()}`,
+        MessageID: replyMessageID,
         ConversationID: conversationID,
         SenderName: 'Sarah Chen',
         Body: replyText,
-        TimestampMS: Date.now(),
+        TimestampMS: replyTimestamp,
         Status: 'INCOMING_COMPLETE',
         IsFromMe: false,
         ReplyToID: craftedReplyID,
@@ -4332,4 +4356,320 @@ test('retries transient avatar 503 failures and hydrates reused sidebar row and 
   }, targetID);
   expect(sameContainers.sameRow).toBe(true);
   expect(sameContainers.sameChip).toBe(true);
+});
+
+test('deletes accepted attachment blob from IndexedDB on settlement and preserves concurrent-tab attachment during startup prune', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  let releaseMessages;
+  const messagesGate = new Promise(resolve => { releaseMessages = resolve; });
+  let markMessagesStarted;
+  const messagesStarted = new Promise(resolve => { markMessagesStarted = resolve; });
+  let holdNextMessages = false;
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    if (holdNextMessages) {
+      holdNextMessages = false;
+      markMessagesStarted();
+      await messagesGate;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(seeded) });
+  });
+
+  await page.route('**/api/v1/outbox/media', async (route) => {
+    holdNextMessages = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-media', local_message_id: `srv-media-${Date.now()}`, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'prune-check.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#send-btn').click();
+
+  await messagesStarted;
+  // While still in settlingQueuedSends (pre-fetch completion), preview img stays mounted on blob: URL while IndexedDB record is already pruned.
+  const settlingCheck = await page.evaluate(async () => {
+    const imgs = Array.from(document.querySelectorAll('#messages-area .msg img'));
+    const hasBlobImg = imgs.some(img => String(img.getAttribute('src') || '').startsWith('blob:'));
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends', 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const keys = await new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return { hasBlobImg, idbKeyCount: keys.length };
+  });
+  expect(settlingCheck.hasBlobImg).toBe(true);
+  await expect
+    .poll(async () => page.evaluate(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('openmessage-pending-sends', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const keys = await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      return keys.length;
+    }))
+    .toBe(0);
+  releaseMessages();
+
+  // Verify startup prune re-reads localStorage inside the IDB transaction so a concurrent tab's attachment is kept while genuine orphans are deleted.
+  const staleTs = (Date.now() - 120000).toString(36);
+  const tab2ID = `tmp_${staleTs}_tab2live`;
+  const orphanID = 'tmp_0_orphanold';
+  await page.addInitScript(({ liveID, deadID, convID }) => {
+    const origOpen = indexedDB.open.bind(indexedDB);
+    let injected = false;
+    indexedDB.open = function(name, version) {
+      const req = version !== undefined ? origOpen(name, version) : origOpen(name);
+      if (name === 'openmessage-pending-sends' && !injected) {
+        injected = true;
+        req.addEventListener('success', () => {
+          try {
+            const db = req.result;
+            const current = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+            current.push({
+              id: liveID,
+              conversation_id: convID,
+              platform: 'sms',
+              type: 'media',
+              file_name: 'tab2.png',
+              mime_type: 'image/png',
+              timestamp_ms: Date.now(),
+              status: 'pending',
+            });
+            localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(current));
+            const tx = db.transaction('files', 'readwrite');
+            tx.objectStore('files').put(new Blob(['live'], { type: 'image/png' }), liveID);
+            tx.objectStore('files').put(new Blob(['dead'], { type: 'image/png' }), deadID);
+          } catch (_) {}
+        }, { once: true });
+      }
+      return req;
+    };
+  }, { liveID: tab2ID, deadID: orphanID, convID: conversationID });
+
+  await page.reload();
+  await expect
+    .poll(async () => page.evaluate(async (expectedID) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('openmessage-pending-sends', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const keys = await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      return { keys, hasLive: keys.includes(expectedID) };
+    }, tab2ID))
+    .toEqual({ keys: [tab2ID], hasLive: true });
+});
+
+test('does not mis-promote departing tmp_ onto phone send when true echo is already mounted', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const sharedBody = `Legacy ambiguity ${Date.now()}`;
+  const echoID = `srv-echo-${Date.now()}`;
+  const phoneID = `srv-phone-${Date.now()}`;
+  let serverRows = seeded.slice();
+  let releasePost;
+  const postGate = new Promise(resolve => { releasePost = resolve; });
+  let markPostStarted;
+  const postStarted = new Promise(resolve => { markPostStarted = resolve; });
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const reqBody = JSON.parse(route.request().postData() || '{}');
+    markPostStarted();
+    await postGate;
+    // Omit distinct durable ID so Pass 2 legacy fallback handles settlement.
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-leg', local_message_id: reqBody.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(serverRows) });
+  });
+
+  await page.locator('#compose-input').fill(sharedBody);
+  await page.locator('#send-btn').click();
+  await postStarted;
+
+  const tmpNode = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: sharedBody });
+  await expect(tmpNode).toHaveCount(1);
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__legacyTmpNode = node;
+  }, sharedBody);
+
+  // Mount the true server echo while tmp_ is still in flight.
+  const baseTS = Date.now();
+  serverRows = [
+    {
+      MessageID: echoID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: sharedBody,
+      TimestampMS: baseTS,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...seeded,
+  ];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${echoID}"]`)).toHaveCount(1);
+
+  // Now phone send arrives on the settlement refresh when POST completes.
+  serverRows = [
+    {
+      MessageID: phoneID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: sharedBody,
+      TimestampMS: baseTS + 50,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...serverRows,
+  ];
+  releasePost();
+
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${echoID}"]`)).toHaveCount(1);
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${phoneID}"]`)).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: sharedBody })).toHaveCount(0);
+
+  const phoneReusedTmp = await page.evaluate((id) => {
+    const phoneNode = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return phoneNode === window.__legacyTmpNode;
+  }, phoneID);
+  expect(phoneReusedTmp).toBe(false);
+});
+
+test('resets header avatar backoff when switching contacts and applies valid poll after newer poll fails', async ({ page }) => {
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  await page.route('**/api/avatar?*', async (route) => {
+    const url = new URL(route.request().url());
+    const phone = url.searchParams.get('phone') || '';
+    if (phone.includes('4155551234')) {
+      await route.fulfill({ status: 503, body: 'sarah avatar down' });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'image/png', body: tinyPng });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect
+    .poll(() => page.evaluate(() => Number(document.getElementById('chat-header-avatar')?.dataset.avatarRetryAt || 0)))
+    .toBeGreaterThan(Date.now());
+  await expect(page.locator('#chat-header-avatar.has-photo img')).toHaveCount(0);
+
+  // Switching to David Kim immediately resets Contact A's backoff and loads Contact B's header avatar.
+  const davidRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('David Kim', { exact: true }),
+  }).first();
+  const davidID = await davidRow.getAttribute('data-id');
+  await davidRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('David Kim');
+  await expect(page.locator('#chat-header-avatar.has-photo img')).toBeVisible({ timeout: 2000 });
+
+  // Verify an older valid poll with new messages still commits if a newer poll fails (500).
+  const seededDavid = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, davidID);
+  const recoveredBody = `Recovered poll ${Date.now()}`;
+  let pollMode = 'slow-valid';
+  let markSlowStarted;
+  const slowStarted = new Promise(resolve => { markSlowStarted = resolve; });
+  let releaseSlowPoll;
+  const slowGate = new Promise(resolve => { releaseSlowPoll = resolve; });
+
+  await page.route('**/api/conversations/*/messages?*', async (route) => {
+    if (!route.request().url().includes(encodeURIComponent(davidID))) {
+      await route.continue();
+      return;
+    }
+    if (pollMode === 'slow-valid') {
+      pollMode = 'fail-next';
+      markSlowStarted();
+      await slowGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            MessageID: `srv-rec-${Date.now()}`,
+            ConversationID: davidID,
+            SenderName: 'David Kim',
+            Body: recoveredBody,
+            TimestampMS: Date.now(),
+            Status: 'INCOMING_COMPLETE',
+            IsFromMe: false,
+            SourcePlatform: 'sms',
+          },
+          ...seededDavid,
+        ]),
+      });
+      return;
+    }
+    if (pollMode === 'fail-next') {
+      pollMode = 'pass-through';
+      await route.fulfill({ status: 500, body: 'transient poll error' });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await slowStarted;
+
+  // Trigger newer poll that fails 500 while the valid older poll is still in flight.
+  const failedRespPromise = page.waitForResponse(
+    resp => resp.url().includes(`/api/conversations/${encodeURIComponent(davidID)}/messages?`) && resp.status() === 500
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await failedRespPromise;
+
+  releaseSlowPoll();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: recoveredBody })).toBeVisible();
 });
