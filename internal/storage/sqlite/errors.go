@@ -69,4 +69,12 @@ var (
 	// ErrInvalidOutboxState means an outbox operation is not allowed from the
 	// row's current delivery state.
 	ErrInvalidOutboxState = errors.New("invalid outbox state transition")
+
+	// ErrDisplacedConversation means a conversation's remote binding has been
+	// displaced and cannot accept or dispatch outbound intents until rebound.
+	ErrDisplacedConversation = errors.New("conversation remote binding is displaced")
+
+	// ErrConversationBindingChanged means a conversation's remote binding
+	// changed between dispatch preparation and the transport-call boundary.
+	ErrConversationBindingChanged = errors.New("conversation remote binding changed")
 )

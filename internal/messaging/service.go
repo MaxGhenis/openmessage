@@ -181,9 +181,6 @@ func (s *MessageService) SendText(
 			cmd.AccountID,
 		)
 	}
-	if err := rejectDisplacedConversation("send text", conversation); err != nil {
-		return Submission{}, err
-	}
 
 	var replyToRemoteID *string
 	if cmd.ReplyToMessageID != "" {
@@ -239,7 +236,7 @@ func (s *MessageService) SendText(
 		OccurredAtMS:    now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send text: %w", err)
+		return Submission{}, mapEnqueueError("send text", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -278,9 +275,6 @@ func (s *MessageService) SendMedia(
 			conversation.AccountID,
 			cmd.AccountID,
 		)
-	}
-	if err := rejectDisplacedConversation("send media", conversation); err != nil {
-		return Submission{}, err
 	}
 
 	var replyToRemoteID *string
@@ -374,7 +368,7 @@ func (s *MessageService) SendMedia(
 		Filename:  cmd.Filename,
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send media: %w", err)
+		return Submission{}, mapEnqueueError("send media", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -414,9 +408,6 @@ func (s *MessageService) SendReaction(
 			conversation.AccountID,
 			cmd.AccountID,
 		)
-	}
-	if err := rejectDisplacedConversation("send reaction", conversation); err != nil {
-		return Submission{}, err
 	}
 
 	target, err := s.messages.GetMessage(ctx, cmd.TargetMessageID)
@@ -471,7 +462,7 @@ func (s *MessageService) SendReaction(
 		Action:          string(cmd.Action),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send reaction: %w", err)
+		return Submission{}, mapEnqueueError("send reaction", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -511,9 +502,6 @@ func (s *MessageService) MarkRead(
 			conversation.AccountID,
 			cmd.AccountID,
 		)
-	}
-	if err := rejectDisplacedConversation("mark read", conversation); err != nil {
-		return Submission{}, err
 	}
 
 	target, err := s.messages.GetMessage(ctx, cmd.LastReadMessageID)
@@ -585,7 +573,7 @@ func (s *MessageService) MarkRead(
 		UpdatedAtMS:       now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("mark read: %w", err)
+		return Submission{}, mapEnqueueError("mark read", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -837,13 +825,6 @@ func (s *MessageService) SendAgain(
 			message.MessageID,
 		)
 	}
-	conversation, err := s.store.GetConversation(item.ConversationID)
-	if err != nil {
-		return Submission{}, fmt.Errorf("send again: read conversation: %w", err)
-	}
-	if err := rejectDisplacedConversation("send again", conversation); err != nil {
-		return Submission{}, err
-	}
 
 	newOutboxID, newLocalMessageID, newRequestID, err := s.newSubmissionIDs()
 	if err != nil {
@@ -914,7 +895,7 @@ func (s *MessageService) SendAgain(
 		)
 	}
 	if err != nil {
-		return Submission{}, fmt.Errorf("send again: enqueue reconstructed intent: %w", err)
+		return Submission{}, mapEnqueueError("send again: enqueue reconstructed intent", err)
 	}
 	if disposition == sqlite.EnqueueInserted {
 		s.signalChange()
@@ -1384,15 +1365,9 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 	return strings.HasPrefix(strings.TrimSpace(remoteID), sqlite.DisplacedRemoteIDPrefix)
 }
 
-func rejectDisplacedConversation(op string, conversation sqlite.Conversation) error {
-	if !isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
-		return nil
+func mapEnqueueError(op string, err error) error {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
 	}
-	return fmt.Errorf(
-		"%w: %s: conversation %q has a displaced remote binding (%s); wait for sync or resolve the active conversation",
-		ErrInvalidState,
-		op,
-		conversation.ConversationID,
-		conversation.RemoteConversationID,
-	)
+	return fmt.Errorf("%s: %w", op, err)
 }

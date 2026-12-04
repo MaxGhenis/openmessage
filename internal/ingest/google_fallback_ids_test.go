@@ -9,6 +9,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/freshness"
 )
 
 func TestGoogleDecoderFallsBackToAlternateIDFieldsForPreUpgradeFrames(t *testing.T) {
@@ -106,7 +107,7 @@ func TestGoogleDecoderFallsBackToAlternateIDFieldsForPreUpgradeFrames(t *testing
 	if stats.Conversations != 1 || stats.Messages != 1 {
 		t.Fatalf("transport stats = %+v, want 1 conversation + 1 message", stats)
 	}
-	if len(transportEvents) != 1 {
-		t.Fatalf("transport incoming events = %+v, want 1 decoded via fallback IDs", transportEvents)
+	if len(transportEvents) != 1 || transportEvents[0].Transport != freshness.TransportRCS || stats.RCS != 1 {
+		t.Fatalf("transport incoming events = %+v (stats=%+v), want 1 RCS event resolved via fallback conversation IDs", transportEvents, stats)
 	}
 }

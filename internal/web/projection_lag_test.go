@@ -254,3 +254,104 @@ func TestStatusFreshnessOutgoingV2RowDoesNotMaskInboundProjectionStall(t *testin
 		t.Fatalf("google legacy_latest_received_ms = %v, want %d", legacyRecv, now)
 	}
 }
+
+// When v2 has outgoing rows for a platform but no inbound rows yet
+// (LatestRecvMS == 0), a freshly arrived first inbound message in legacy must
+// not subtract the zero sentinel and report decades of lag / a false stall.
+// Conversely, an older unprojected inbound message (> projectionLagFloorMS)
+// still reports a realistic lag and stalls cleanly.
+func TestStatusFreshnessZeroInboundSentinelAvoidsFalseDecadesLag(t *testing.T) {
+	t.Run("fresh first inbound does not stall", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		now := time.Now().UnixMilli()
+		justNow := now - 10*1000
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: "gm-first-in", ConversationID: "2655", Body: "first reply",
+			TimestampMS: justNow, IsFromMe: false, SourcePlatform: "sms", SourceID: "gm-first-in",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		reads := stubReads{stats: []db.PlatformStat{
+			{Platform: "sms", Count: 1, LatestMS: now, LatestRecvMS: 0},
+		}}
+		h := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Reads:     reads,
+			V2Primary: true,
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/api/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var payload map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		freshness, _ := payload["freshness"].(map[string]any)
+		if stalled, _ := freshness["projection_stalled"].(bool); stalled {
+			t.Fatalf("freshness = %v, want projection_stalled false for 10s-old first inbound", freshness)
+		}
+		google, _ := freshness["google"].(map[string]any)
+		if stalled, _ := google["projection_stalled"].(bool); stalled {
+			t.Fatalf("google = %v, want projection_stalled false", google)
+		}
+		if lag, _ := google["projection_lag_ms"].(float64); int64(lag) >= projectionLagFloorMS {
+			t.Fatalf("google projection_lag_ms = %v, want < %d (not unix epoch)", lag, projectionLagFloorMS)
+		}
+	})
+
+	t.Run("old unprojected inbound stalls with elapsed lag", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		now := time.Now().UnixMilli()
+		twoHoursAgo := now - 2*60*60*1000
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: "gm-old-in", ConversationID: "2655", Body: "missed inbound",
+			TimestampMS: twoHoursAgo, IsFromMe: false, SourcePlatform: "sms", SourceID: "gm-old-in",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		reads := stubReads{stats: []db.PlatformStat{
+			{Platform: "sms", Count: 1, LatestMS: now, LatestRecvMS: 0},
+		}}
+		h := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Reads:     reads,
+			V2Primary: true,
+		})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/api/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var payload map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		freshness, _ := payload["freshness"].(map[string]any)
+		if stalled, _ := freshness["projection_stalled"].(bool); !stalled {
+			t.Fatalf("freshness = %v, want projection_stalled true for 2h-old unprojected inbound", freshness)
+		}
+		google, _ := freshness["google"].(map[string]any)
+		lag, _ := google["projection_lag_ms"].(float64)
+		if int64(lag) < 60*60*1000 || int64(lag) > 4*60*60*1000 {
+			t.Fatalf("google projection_lag_ms = %v, want roughly 2h elapsed lag", lag)
+		}
+	})
+}

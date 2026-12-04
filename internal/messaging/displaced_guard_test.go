@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -182,5 +183,318 @@ func TestDispatchRejectsPreCallWhenConversationDisplacedAfterEnqueue(t *testing.
 	}
 	if _, err := service.SendAgain(context.Background(), textSub.OutboxID, "resend-after-rebind"); err != nil {
 		t.Fatalf("SendAgain() after rebind: %v", err)
+	}
+}
+
+type hookReader struct {
+	r      io.Reader
+	onRead func()
+	fired  bool
+}
+
+func (h *hookReader) Read(p []byte) (int, error) {
+	if !h.fired && h.onRead != nil {
+		h.fired = true
+		h.onRead()
+	}
+	return h.r.Read(p)
+}
+
+func TestIdempotentRetriesSurviveDisplacementWhileNewInsertsRejectAtomically(t *testing.T) {
+	now := time.UnixMilli(1700000000000)
+	clock := &manualClock{now: now}
+	store := openMessagingTestStore(t, now)
+	seedMessagingDevice(t, store, "device-1", "account-1", now)
+	seedMessagingMessage(t, store, clock, sqlite.Message{
+		MessageID:       "msg-1",
+		ConversationID:  "conversation-1",
+		AccountID:       "account-1",
+		RemoteMessageID: "remote-msg-1",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "hi",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    now.UnixMilli(),
+	})
+
+	registry := &scriptedRegistry{
+		platform:             bridge.PlatformGoogle,
+		sender:               &scriptedTextSender{},
+		media:                &scriptedMediaSender{},
+		reaction:             &scriptedReactionSender{},
+		readReceipt:          &scriptedReadReceiptSender{},
+		mediaSendDeclared:    true,
+		reactionsDeclared:    true,
+		readReceiptsDeclared: true,
+		available:            true,
+	}
+	service := newMessagingTestService(t, store, registry, clock)
+
+	// Commit all four kinds while live.
+	textSub := mustSendText(t, service, SendTextCommand{
+		CommonCommand: testCommonCommand("replay-text"),
+		Body:          "hello",
+	})
+	mediaSub := mustSendMedia(t, service, SendMediaCommand{
+		CommonCommand: testCommonCommand("replay-media"),
+		Content:       bytes.NewReader([]byte("img-bytes")),
+		MIME:          "image/png",
+		Filename:      "a.png",
+	})
+	reactSub := mustSendReaction(t, service, SendReactionCommand{
+		CommonCommand:   testCommonCommand("replay-react"),
+		TargetMessageID: "msg-1",
+		Emoji:           "👍",
+	})
+	readSub, err := service.MarkRead(context.Background(), MarkReadCommand{
+		CommonCommand:     testCommonCommand("replay-read"),
+		DeviceID:          "device-1",
+		LastReadMessageID: "msg-1",
+	})
+	if err != nil {
+		t.Fatalf("MarkRead(): %v", err)
+	}
+
+	// Displace the conversation AFTER those submissions committed.
+	if _, err := store.DisplaceConversationRemoteID("account-1", "remote-conversation", now.UnixMilli()+1000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	// Replaying the same keys after displacement must return the original IDs.
+	textReplay, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: testCommonCommand("replay-text"),
+		Body:          "hello",
+	})
+	if err != nil || !textReplay.Deduplicated || textReplay.OutboxID != textSub.OutboxID {
+		t.Fatalf("SendText replay = (%+v, %v), want deduplicated %q", textReplay, err, textSub.OutboxID)
+	}
+	mediaReplay, err := service.SendMedia(context.Background(), SendMediaCommand{
+		CommonCommand: testCommonCommand("replay-media"),
+		Content:       bytes.NewReader([]byte("img-bytes")),
+		MIME:          "image/png",
+		Filename:      "a.png",
+	})
+	if err != nil || !mediaReplay.Deduplicated || mediaReplay.OutboxID != mediaSub.OutboxID {
+		t.Fatalf("SendMedia replay = (%+v, %v), want deduplicated %q", mediaReplay, err, mediaSub.OutboxID)
+	}
+	reactReplay, err := service.SendReaction(context.Background(), SendReactionCommand{
+		CommonCommand:   testCommonCommand("replay-react"),
+		TargetMessageID: "msg-1",
+		Emoji:           "👍",
+	})
+	if err != nil || !reactReplay.Deduplicated || reactReplay.OutboxID != reactSub.OutboxID {
+		t.Fatalf("SendReaction replay = (%+v, %v), want deduplicated %q", reactReplay, err, reactSub.OutboxID)
+	}
+	readReplay, err := service.MarkRead(context.Background(), MarkReadCommand{
+		CommonCommand:     testCommonCommand("replay-read"),
+		DeviceID:          "device-1",
+		LastReadMessageID: "msg-1",
+	})
+	if err != nil || !readReplay.Deduplicated || readReplay.OutboxID != readSub.OutboxID {
+		t.Fatalf("MarkRead replay = (%+v, %v), want deduplicated %q", readReplay, err, readSub.OutboxID)
+	}
+
+	// Conflicting payload on an existing key still surfaces ErrIdempotencyConflict.
+	if _, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: testCommonCommand("replay-text"),
+		Body:          "different body",
+	}); !errors.Is(err, sqlite.ErrIdempotencyConflict) {
+		t.Fatalf("SendText conflicting replay err = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// Brand-new key still rejects atomically with ErrInvalidState.
+	if _, err := service.SendText(context.Background(), SendTextCommand{
+		CommonCommand: testCommonCommand("new-after-displacement"),
+		Body:          "new",
+	}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("SendText new key after displacement err = %v, want ErrInvalidState", err)
+	}
+
+	// Rebind live, then race displacement mid-stream during SendMedia's blob Put.
+	if err := store.ReassignConversationRemoteID("account-1", "2655", "conversation-1", now.UnixMilli()+2000); err != nil {
+		t.Fatalf("ReassignConversationRemoteID(): %v", err)
+	}
+	racedReader := &hookReader{
+		r: bytes.NewReader([]byte("streaming-attachment")),
+		onRead: func() {
+			if _, err := store.DisplaceConversationRemoteID("account-1", "2655", now.UnixMilli()+3000); err != nil {
+				t.Errorf("DisplaceConversationRemoteID(mid-stream): %v", err)
+			}
+		},
+	}
+	if _, err := service.SendMedia(context.Background(), SendMediaCommand{
+		CommonCommand: testCommonCommand("raced-media"),
+		Content:       racedReader,
+		MIME:          "image/jpeg",
+		Filename:      "race.jpg",
+	}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("SendMedia raced with displacement err = %v, want ErrInvalidState", err)
+	}
+	pending, err := service.ListPending(context.Background(), ListPendingQuery{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListPending(): %v", err)
+	}
+	if len(pending) != 4 {
+		t.Fatalf("pending count = %d, want only the 4 original pre-displacement items", len(pending))
+	}
+}
+
+func TestDisplacedReactionToScheduledSendRejectsImmediatelyInsteadOfDeferring(t *testing.T) {
+	now := time.UnixMilli(1700000000000)
+	clock := &manualClock{now: now}
+	store := openMessagingTestStore(t, now)
+
+	reactionSender := &scriptedReactionSender{}
+	registry := &scriptedRegistry{
+		platform:          bridge.PlatformGoogle,
+		sender:            &scriptedTextSender{},
+		reaction:          reactionSender,
+		reactionsDeclared: true,
+		available:         true,
+	}
+	service := newMessagingTestService(t, store, registry, clock)
+
+	// Schedule an outgoing message days in the future, then queue a due reaction on it.
+	scheduledCmd := testCommonCommand("future-send")
+	scheduledCmd.NotBefore = now.Add(48 * time.Hour)
+	sendSub := mustSendText(t, service, SendTextCommand{
+		CommonCommand: scheduledCmd,
+		Body:          "scheduled for later",
+	})
+	reactSub := mustSendReaction(t, service, SendReactionCommand{
+		CommonCommand:   testCommonCommand("due-react-on-future"),
+		TargetMessageID: sendSub.LocalMessageID,
+		Emoji:           "🎉",
+	})
+
+	// Displace the conversation before dispatch runs.
+	if _, err := store.DisplaceConversationRemoteID("account-1", "remote-conversation", now.UnixMilli()+1000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	if processed, err := service.DispatchDue(context.Background(), 10); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = (%d, %v), want (1, nil)", processed, err)
+	}
+	delivery, err := service.Get(context.Background(), reactSub.OutboxID)
+	if err != nil {
+		t.Fatalf("Get(reaction): %v", err)
+	}
+	if delivery.State != OutboxRejected || delivery.ErrorCode != "displaced_remote_conversation" {
+		t.Fatalf("reaction delivery = %+v, want terminal rejected (displaced_remote_conversation), not deferred reaction_target_unsent", delivery)
+	}
+	if len(reactionSender.requests) != 0 {
+		t.Fatalf("expected 0 reaction sends, got %d", len(reactionSender.requests))
+	}
+}
+
+func TestMarkTransportCalledRevalidatesBindingAtomically(t *testing.T) {
+	now := time.UnixMilli(1700000000000)
+	clock := &manualClock{now: now}
+	store := openMessagingTestStore(t, now)
+	seedMessagingDevice(t, store, "device-1", "account-1", now)
+	seedMessagingMessage(t, store, clock, sqlite.Message{
+		MessageID:       "msg-1",
+		ConversationID:  "conversation-1",
+		AccountID:       "account-1",
+		RemoteMessageID: "remote-msg-1",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "hi",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    now.UnixMilli(),
+	})
+
+	outbox, err := sqlite.NewOutboxRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(): %v", err)
+	}
+	readSender := &scriptedReadReceiptSender{}
+	registry := &scriptedRegistry{
+		platform:             bridge.PlatformGoogle,
+		readReceipt:          readSender,
+		readReceiptsDeclared: true,
+		available:            true,
+	}
+	service := newMessagingTestService(t, store, registry, clock)
+
+	readSub, err := service.MarkRead(context.Background(), MarkReadCommand{
+		CommonCommand:     testCommonCommand("read-race"),
+		DeviceID:          "device-1",
+		LastReadMessageID: "msg-1",
+	})
+	if err != nil {
+		t.Fatalf("MarkRead(): %v", err)
+	}
+
+	// Lease the read receipt while live, then displace the conversation right
+	// before the durable MarkTransportCalled commit boundary.
+	batch, err := outbox.LeaseDueBatch(context.Background(), sqlite.LeaseRequest{
+		Owner:    "worker-1",
+		Now:      now,
+		Duration: 30 * time.Second,
+		Limit:    1,
+	})
+	if err != nil || len(batch.Leases) != 1 {
+		t.Fatalf("LeaseDueBatch() = (%+v, %v), want 1 lease", batch, err)
+	}
+	lease := batch.Leases[0]
+
+	if _, err := store.DisplaceConversationRemoteID("account-1", "remote-conversation", now.UnixMilli()+1000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	// 1. MarkTransportCalled must fail with ErrDisplacedConversation and NOT stamp transport_called_at_ms.
+	err = outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:                     lease.OutboxID,
+		LeaseToken:                   *lease.LeaseToken,
+		AttemptToken:                 lease.OutboxID + ":" + *lease.LeaseToken,
+		StartedAt:                    now,
+		ExpectedRemoteConversationID: "remote-conversation",
+	})
+	if !errors.Is(err, sqlite.ErrDisplacedConversation) {
+		t.Fatalf("MarkTransportCalled(displaced) err = %v, want ErrDisplacedConversation", err)
+	}
+	row, err := outbox.FindByID(context.Background(), readSub.OutboxID)
+	if err != nil {
+		t.Fatalf("FindByID(): %v", err)
+	}
+	if row.TransportCalledAtMS != nil {
+		t.Fatalf("transport_called_at_ms = %v, want nil after displaced guard failure", *row.TransportCalledAtMS)
+	}
+
+	// 2. Rebind to a new live remote ID: stale expected ID must fail with ErrConversationBindingChanged.
+	if err := store.ReassignConversationRemoteID("account-1", "2655", "conversation-1", now.UnixMilli()+2000); err != nil {
+		t.Fatalf("ReassignConversationRemoteID(): %v", err)
+	}
+	err = outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:                     lease.OutboxID,
+		LeaseToken:                   *lease.LeaseToken,
+		AttemptToken:                 lease.OutboxID + ":" + *lease.LeaseToken,
+		StartedAt:                    now,
+		ExpectedRemoteConversationID: "remote-conversation",
+	})
+	if !errors.Is(err, sqlite.ErrConversationBindingChanged) {
+		t.Fatalf("MarkTransportCalled(rebound) err = %v, want ErrConversationBindingChanged", err)
+	}
+
+	// 3. Wrong lease token still returns ErrLeaseLost (never misclassified as displaced/binding-changed).
+	err = outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:                     lease.OutboxID,
+		LeaseToken:                   "wrong-token",
+		AttemptToken:                 lease.OutboxID + ":wrong-token",
+		StartedAt:                    now,
+		ExpectedRemoteConversationID: "remote-conversation",
+	})
+	if !errors.Is(err, sqlite.ErrLeaseLost) {
+		t.Fatalf("MarkTransportCalled(wrong token) err = %v, want ErrLeaseLost", err)
+	}
+
+	// 4. Matching current live remote ID succeeds.
+	if err := outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID:                     lease.OutboxID,
+		LeaseToken:                   *lease.LeaseToken,
+		AttemptToken:                 lease.OutboxID + ":" + *lease.LeaseToken,
+		StartedAt:                    now,
+		ExpectedRemoteConversationID: "2655",
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(live matching) err = %v, want nil", err)
 	}
 }

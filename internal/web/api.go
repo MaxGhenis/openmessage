@@ -4069,6 +4069,7 @@ func addProjectionLag(
 			legacyLatestRecv[key] = st.LatestRecvMS
 		}
 	}
+	nowMS := time.Now().UnixMilli()
 	stalled := false
 	for key, latest := range legacyLatest {
 		latestRecv := legacyLatestRecv[key]
@@ -4083,14 +4084,14 @@ func addProjectionLag(
 			}
 			if lag > 0 {
 				out[key] = map[string]any{
-					"latest_ms":                int64(0),
-					"latest_received_ms":       int64(0),
-					"behind_days":              0,
-					"stale":                    false,
-					"legacy_latest_ms":         latest,
+					"latest_ms":                 int64(0),
+					"latest_received_ms":        int64(0),
+					"behind_days":               0,
+					"stale":                     false,
+					"legacy_latest_ms":          latest,
 					"legacy_latest_received_ms": latestRecv,
-					"projection_lag_ms":        lag,
-					"projection_stalled":       true,
+					"projection_lag_ms":         lag,
+					"projection_stalled":        true,
 				}
 				stalled = true
 			}
@@ -4103,9 +4104,20 @@ func addProjectionLag(
 			lag = 0
 		}
 		// Compare inbound recency independently so an outgoing or failed local
-		// outbox message in v2 cannot mask a stalled inbound projection.
+		// outbox message in v2 cannot mask a stalled inbound projection. When
+		// v2 has outgoing rows but no inbound rows yet (readsLatestRecv == 0),
+		// measure how long the legacy inbound message has gone unprojected
+		// rather than subtracting the zero sentinel and reporting decades of lag.
 		if latestRecv > 0 {
-			recvLag := latestRecv - readsLatestRecv
+			var recvLag int64
+			if readsLatestRecv > 0 {
+				recvLag = latestRecv - readsLatestRecv
+			} else {
+				recvLag = nowMS - latestRecv
+			}
+			if recvLag < 0 {
+				recvLag = 0
+			}
 			if recvLag > lag {
 				lag = recvLag
 			}
