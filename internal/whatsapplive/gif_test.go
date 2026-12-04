@@ -1274,6 +1274,28 @@ func TestParseAnimatedWebPValidation(t *testing.T) {
 					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append([]byte("ALPH\x02\x00\x00\x00\x00\x00"), makeTestVP8LSubchunk(32, 24)...))},
 				},
 			},
+			{
+				name: "unknown subchunk before bitstream inside ANMF",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append([]byte("JUNK\x02\x00\x00\x00\xab\xcd"), validSub32x24...))},
+				},
+			},
+			{
+				name: "truncated trailing unknown subchunk inside ANMF",
+				chunks: []struct {
+					id      string
+					payload []byte
+				}{
+					{id: "VP8X", payload: vp8x32x24},
+					{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+					{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, append(append([]byte(nil), validSub32x24...), []byte("JUNK\x04\x00\x00\x00\xab")...))},
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1282,6 +1304,33 @@ func TestParseAnimatedWebPValidation(t *testing.T) {
 					t.Fatalf("parseAnimatedWebP(%s) error = %v, want ErrMediaUnsupported", tc.name, err)
 				}
 			})
+		}
+	})
+
+	t.Run("tolerates and strips unknown trailing ANMF subchunks per RFC 9649", func(t *testing.T) {
+		trailingSub := append(append([]byte(nil), validSub32x24...), []byte("JUNK\x03\x00\x00\x00\x01\x02\x03\x00")...)
+		parsed, err := parseAnimatedWebP(buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: vp8x32x24},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, trailingSub)},
+		))
+		if err != nil {
+			t.Fatalf("parseAnimatedWebP() error = %v, want nil", err)
+		}
+		if len(parsed.frames) != 1 {
+			t.Fatalf("frame count = %d, want 1", len(parsed.frames))
+		}
+		if bytes.Contains(parsed.frames[0].singleWebP, []byte("JUNK")) {
+			t.Fatalf("expected unknown trailing ANMF subchunk to be stripped from standalone WebP")
 		}
 	})
 }
@@ -1297,41 +1346,37 @@ func TestTranscodeAnimatedWebPPreservesMillisecondTiming(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	f0Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t0.webp"), "color=c=red:s=16x16:d=0.1", true))
-	f1Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t1.webp"), "color=c=green:s=16x16:d=0.1", true))
-	f2Sub := extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t2.webp"), "color=c=blue:s=16x16:d=0.1", true))
+	frameSubs := [][]byte{
+		extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t0.webp"), "color=c=red:s=16x16:d=0.1", true)),
+		extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t1.webp"), "color=c=green:s=16x16:d=0.1", true)),
+		extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t2.webp"), "color=c=blue:s=16x16:d=0.1", true)),
+		extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t3.webp"), "color=c=yellow:s=16x16:d=0.1", true)),
+		extractTestWebPSubchunks(t, encodeTestSingleFrameWebP(t, ffmpegPath, filepath.Join(tmpDir, "t4.webp"), "color=c=magenta:s=16x16:d=0.1", true)),
+	}
 
 	for _, tc := range []struct {
 		name         string
-		durationsMS  [3]int
+		durationsMS  []int
 		wantDuration float64
 	}{
-		{name: "three 20ms frames", durationsMS: [3]int{20, 20, 20}, wantDuration: 0.060},
-		{name: "variable ms frames", durationsMS: [3]int{20, 50, 30}, wantDuration: 0.100},
+		{name: "three 20ms frames", durationsMS: []int{20, 20, 20}, wantDuration: 0.060},
+		{name: "variable ms frames", durationsMS: []int{20, 50, 30, 3000, 1}, wantDuration: 3.101},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			animWebP := buildTestWebP(
-				struct {
+			chunks := []struct {
+				id      string
+				payload []byte
+			}{
+				{id: "VP8X", payload: makeTestAnimWebPVP8X(16, 16)},
+				{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			}
+			for i, durMS := range tc.durationsMS {
+				chunks = append(chunks, struct {
 					id      string
 					payload []byte
-				}{id: "VP8X", payload: makeTestAnimWebPVP8X(16, 16)},
-				struct {
-					id      string
-					payload []byte
-				}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
-				struct {
-					id      string
-					payload []byte
-				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[0], 0, f0Sub)},
-				struct {
-					id      string
-					payload []byte
-				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[1], 0, f1Sub)},
-				struct {
-					id      string
-					payload []byte
-				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, tc.durationsMS[2], 0, f2Sub)},
-			)
+				}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 16, 16, durMS, 0, frameSubs[i])})
+			}
+			animWebP := buildTestWebP(chunks...)
 			prepared, err := transcodeGIFToMP4(context.Background(), animWebP, "image/webp")
 			if err != nil {
 				t.Fatalf("transcodeGIFToMP4(%s): %v", tc.name, err)
@@ -1355,8 +1400,8 @@ func TestTranscodeAnimatedWebPPreservesMillisecondTiming(t *testing.T) {
 			if err := json.Unmarshal(out, &probed); err != nil {
 				t.Fatalf("unmarshal ffprobe output: %v", err)
 			}
-			if len(probed.Packets) != 3 {
-				t.Fatalf("packet count = %d, want 3 (no extra repeated sample)", len(probed.Packets))
+			if len(probed.Packets) != len(tc.durationsMS) {
+				t.Fatalf("packet count = %d, want %d (no extra repeated sample)", len(probed.Packets), len(tc.durationsMS))
 			}
 			totalDur, err := strconv.ParseFloat(probed.Format.Duration, 64)
 			if err != nil {
