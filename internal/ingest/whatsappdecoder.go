@@ -481,44 +481,7 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			d.account(accountID).invalidHistoryItems.Add(1)
 			continue
 		}
-		if whatsAppJIDServer(chatJID) == types.GroupServer {
-			title := whatsAppHistoryGroupTitle(chatJID, conversation.GetName(), conversation.GetDisplayName())
-			participants := make([]bridge.Participant, 0, len(conversation.GetParticipant()))
-			seenParticipants := make(map[string]struct{}, len(conversation.GetParticipant()))
-			for _, item := range conversation.GetParticipant() {
-				if item == nil {
-					continue
-				}
-				memberJID := canonicalHistoryJID(item.GetUserJID(), "", aliases)
-				server := whatsAppJIDServer(memberJID)
-				if memberJID == "" || server == types.GroupServer || server == types.BroadcastServer {
-					continue
-				}
-				if _, dup := seenParticipants[memberJID]; dup {
-					continue
-				}
-				seenParticipants[memberJID] = struct{}{}
-				participants = append(participants, bridge.Participant{
-					Identity: whatsAppIdentity(memberJID, pushNames[memberJID], false),
-					Role:     whatsAppHistoryParticipantRole(item.GetRank()),
-					Active:   true,
-				})
-			}
-			if title != "" || len(participants) > 0 {
-				events = append(events, bridge.Event{
-					Kind: bridge.EventConversation,
-					Conversation: &bridge.ConversationEvent{
-						RemoteConversationID:    whatsAppRemoteConversationID(chatJID),
-						Kind:                    "group",
-						Title:                   title,
-						Participants:            participants,
-						UpdateOnlyIfExists:      len(conversation.GetMessages()) == 0,
-						KeepParticipantsIfEmpty: len(participants) == 0,
-						TitleProvenance:         "history",
-					},
-				})
-			}
-		}
+		var convMessages []bridge.Event
 		for _, item := range conversation.GetMessages() {
 			webMessage := item.GetMessage()
 			if webMessage == nil || webMessage.GetMessage() == nil {
@@ -574,10 +537,49 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			// inside the snapshot do not have an ordered target projection here.
 			for _, event := range decoded {
 				if event.Kind == bridge.EventMessage {
-					events = append(events, event)
+					convMessages = append(convMessages, event)
 				}
 			}
 		}
+		if whatsAppJIDServer(chatJID) == types.GroupServer {
+			title := whatsAppHistoryGroupTitle(chatJID, conversation.GetName(), conversation.GetDisplayName())
+			participants := make([]bridge.Participant, 0, len(conversation.GetParticipant()))
+			seenParticipants := make(map[string]struct{}, len(conversation.GetParticipant()))
+			for _, item := range conversation.GetParticipant() {
+				if item == nil {
+					continue
+				}
+				memberJID := canonicalHistoryJID(item.GetUserJID(), "", aliases)
+				server := whatsAppJIDServer(memberJID)
+				if memberJID == "" || server == types.GroupServer || server == types.BroadcastServer {
+					continue
+				}
+				if _, dup := seenParticipants[memberJID]; dup {
+					continue
+				}
+				seenParticipants[memberJID] = struct{}{}
+				participants = append(participants, bridge.Participant{
+					Identity: whatsAppIdentity(memberJID, pushNames[memberJID], false),
+					Role:     whatsAppHistoryParticipantRole(item.GetRank()),
+					Active:   true,
+				})
+			}
+			if title != "" || len(participants) > 0 {
+				events = append(events, bridge.Event{
+					Kind: bridge.EventConversation,
+					Conversation: &bridge.ConversationEvent{
+						RemoteConversationID:    whatsAppRemoteConversationID(chatJID),
+						Kind:                    "group",
+						Title:                   title,
+						Participants:            participants,
+						UpdateOnlyIfExists:      len(convMessages) == 0,
+						KeepParticipantsIfEmpty: len(participants) == 0,
+						TitleProvenance:         "history",
+					},
+				})
+			}
+		}
+		events = append(events, convMessages...)
 	}
 	return events, nil
 }

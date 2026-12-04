@@ -4,18 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
 	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 	watypes "go.mau.fi/whatsmeow/types"
 	waevents "go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -1222,5 +1227,803 @@ func TestMessageMentionsOwnAccountMatchesUnmappedLID(t *testing.T) {
 	}
 	if bridge.messageMentionsOwnAccount(peerMentionMsg) {
 		t.Fatal("expected messageMentionsOwnAccount=false for peer @s.whatsapp.net sharing LID digits")
+	}
+}
+
+func TestTransientIngressFailureOnGroupSyncOrRenameAllowsRetryInSameGen(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "14155550100")
+
+	groupJID := watypes.NewJID("120363421977423801", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+	if err := bridge.upsertGroupConversation(groupJID, "Synced Group", []watypes.GroupParticipant{
+		{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+	}); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+
+	var failNext atomic.Bool
+	failNext.Store(true)
+	var mu sync.Mutex
+	var emitted []whatsappConversationIngressEnvelope
+	unsub := bridge.ObserveIngress(func(frame IngressFrame) error {
+		if failNext.Swap(false) {
+			return errors.New("transient ingress failure")
+		}
+		var env whatsappConversationIngressEnvelope
+		if err := json.Unmarshal(frame.Payload, &env); err == nil && env.Kind == "conversation" {
+			mu.Lock()
+			emitted = append(emitted, env)
+			mu.Unlock()
+		}
+		return nil
+	}, true)
+	defer unsub()
+
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID:       groupJID,
+			GroupName: watypes.GroupName{Name: "Synced Group"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+			},
+		}}, nil
+	}
+
+	// Part A: Initial forced emission fails transiently; claim must NOT be consumed.
+	bridge.reconcileStoredGroupChats()
+	mu.Lock()
+	initialCount := len(emitted)
+	mu.Unlock()
+	if initialCount != 0 {
+		t.Fatalf("expected 0 committed frames on failed emitIngress, got %d", initialCount)
+	}
+
+	// Bypass reconcile cooldown to re-run same generation after transient error clears.
+	bridge.groupEnrichMu.Lock()
+	bridge.lastJoinedGroupsSyncAt = time.Time{}
+	bridge.groupEnrichMu.Unlock()
+	bridge.reconcileStoredGroupChats()
+
+	mu.Lock()
+	afterRetryCount := len(emitted)
+	mu.Unlock()
+	if afterRetryCount != 1 || emitted[0].Title != "Synced Group" {
+		t.Fatalf("emitted after initial retry = %+v, want 1 frame with Synced Group", emitted)
+	}
+
+	// Part B: Now initial sync succeeded for this gen. Simulate rename whose emitIngress fails.
+	failNext.Store(true)
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Name: &watypes.GroupName{Name: "Renamed Group"},
+	})
+	convo, _ := store.GetConversation(conversationID)
+	if convo == nil || convo.Name != "Renamed Group" {
+		t.Fatalf("expected legacy store to hold Renamed Group, got %+v", convo)
+	}
+	mu.Lock()
+	afterFailedRename := len(emitted)
+	mu.Unlock()
+	if afterFailedRename != 1 {
+		t.Fatalf("expected no second committed frame when rename emit failed, got %d", afterFailedRename)
+	}
+
+	// Subsequent reconcile sees changed==false in SQLite, yet still retries because v2 emit had failed.
+	bridge.groupEnrichMu.Lock()
+	bridge.lastJoinedGroupsSyncAt = time.Time{}
+	bridge.groupEnrichMu.Unlock()
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID:       groupJID,
+			GroupName: watypes.GroupName{Name: "Renamed Group"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+			},
+		}}, nil
+	}
+	bridge.reconcileStoredGroupChats()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 2 || emitted[1].Title != "Renamed Group" {
+		t.Fatalf("expected rename frame to re-emit on next reconcile, got %+v", emitted)
+	}
+}
+
+func TestProvenanceOnlyGroupUpdateEmitsV2FrameWhenTitleUnchanged(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, _ := newGroupTestBridge(t, "14155550100")
+
+	groupJID := watypes.NewJID("120363421977423802", watypes.GroupServer)
+	conversationID := waConversationID(groupJID)
+	if err := bridge.upsertGroupConversation(groupJID, "Alice & Bob", []watypes.GroupParticipant{
+		{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+		{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
+	}); err != nil {
+		t.Fatalf("seed derived group: %v", err)
+	}
+	// Mark existing subject_state explicitly as derived so v2/SQLite start aligned on derived.
+	if err := bridge.store.SetConversationSubjectState(conversationID, "derived"); err != nil {
+		t.Fatalf("SetConversationSubjectState: %v", err)
+	}
+
+	var mu sync.Mutex
+	var emitted []whatsappConversationIngressEnvelope
+	unsub := bridge.ObserveIngress(func(frame IngressFrame) error {
+		var env whatsappConversationIngressEnvelope
+		if err := json.Unmarshal(frame.Payload, &env); err == nil && env.Kind == "conversation" {
+			mu.Lock()
+			emitted = append(emitted, env)
+			mu.Unlock()
+		}
+		return nil
+	}, true)
+	defer unsub()
+
+	// Consume one-time per-gen v2 emission while title is still derived.
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID: groupJID,
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
+			},
+		}}, nil
+	}
+	bridge.reconcileStoredGroupChats()
+
+	// Now explicit subject arrives matching the derived string ("Alice & Bob"): changed==false, stateChanged==true.
+	bridge.handleGroupInfo(&waevents.GroupInfo{
+		JID:  groupJID,
+		Name: &watypes.GroupName{Name: "Alice & Bob"},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 2 {
+		t.Fatalf("emitted = %+v, want 2 frames (initial derived + provenance-only explicit)", emitted)
+	}
+	if emitted[0].TitleProvenance != "derived" || emitted[1].TitleProvenance != "explicit" || emitted[1].Title != "Alice & Bob" {
+		t.Fatalf("unexpected emitted provenances: %+v", emitted)
+	}
+}
+
+func TestBulkJoinedGroupsDoesNotOverwriteWhatsmeowLiveJoinCacheOnRevisionChange(t *testing.T) {
+	stubGroupTestSeams(t)
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	container, err := sqlstore.New(context.Background(), "sqlite", sessionStoreDSN(filepath.Join(t.TempDir(), "wa.db")), waLog.Noop)
+	if err != nil {
+		t.Fatalf("sqlstore.New(): %v", err)
+	}
+	defer container.Close()
+	dev, err := container.GetFirstDevice(context.Background())
+	if err != nil {
+		t.Fatalf("GetFirstDevice(): %v", err)
+	}
+	ownPN := watypes.NewJID("14155550100", watypes.DefaultUserServer)
+	dev.ID = &ownPN
+	cli := whatsmeow.NewClient(dev, waLog.Noop)
+
+	bridge := &Bridge{
+		store:                     store,
+		logger:                    zerolog.Nop(),
+		connected:                 true,
+		client:                    cli,
+		recentlyLeftGroups:        make(map[string]time.Time),
+		groupSyncTasks:            make(map[chan struct{}]struct{}),
+		groupEnrichInFlight:       make(map[string]uint64),
+		groupEnrichPendingRefresh: make(map[string]groupPendingRefresh),
+		groupEnrichCooldownUntil:  make(map[string]time.Time),
+		groupRevision:             make(map[string]uint64),
+		joinedGroupsCache:         make(map[string]joinedGroupCacheEntry),
+		emptyParticipantsSynced:   make(map[string]bool),
+		emptyParticipantsAttempts: make(map[string]int),
+		v2GroupSyncedGen:          make(map[string]uint64),
+		v2GroupEmitSeq:            make(map[string]uint64),
+		v2GroupLastSuccessSeq:     make(map[string]uint64),
+		v2GroupNeedsEmit:          make(map[string]bool),
+	}
+	t.Cleanup(func() {
+		bridge.mu.Lock()
+		bridge.closed = true
+		bridge.stopGroupSyncLocked()
+		pending := bridge.snapshotGroupSyncTasks()
+		bridge.mu.Unlock()
+		waitGroupSyncTasks(pending)
+	})
+
+	alice := watypes.NewJID("14155550101", watypes.DefaultUserServer)
+	bob := watypes.NewJID("14155550102", watypes.DefaultUserServer)
+	carol := watypes.NewJID("14155550103", watypes.DefaultUserServer)
+	dana := watypes.NewJID("14155550104", watypes.DefaultUserServer)
+
+	groupLive := watypes.NewJID("120363421977423803", watypes.GroupServer)
+	groupStable := watypes.NewJID("120363421977423804", watypes.GroupServer)
+	if err := bridge.upsertGroupConversation(groupLive, waConversationID(groupLive), []watypes.GroupParticipant{{JID: alice}}); err != nil {
+		t.Fatalf("seed groupLive: %v", err)
+	}
+	if err := bridge.upsertGroupConversation(groupStable, waConversationID(groupStable), nil); err != nil {
+		t.Fatalf("seed groupStable: %v", err)
+	}
+	cli.DangerousInternals().CacheGroupInfo(&watypes.GroupInfo{
+		JID:          groupLive,
+		Participants: []watypes.GroupParticipant{{JID: alice, PhoneNumber: alice}},
+	}, true)
+
+	bulkStarted := make(chan struct{})
+	releaseBulk := make(chan struct{})
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		close(bulkStarted)
+		<-releaseBulk
+		return []*watypes.GroupInfo{
+			{
+				JID:          groupLive,
+				GroupName:    watypes.GroupName{Name: "Stale Bulk Live Group"},
+				Participants: []watypes.GroupParticipant{{JID: alice, PhoneNumber: alice}, {JID: bob, PhoneNumber: bob}},
+			},
+			{
+				JID:          groupStable,
+				GroupName:    watypes.GroupName{Name: "Stable Group"},
+				Participants: []watypes.GroupParticipant{{JID: dana, PhoneNumber: dana}},
+			},
+		}, nil
+	}
+	// Stub per-group follow-up to return full live roster only if triggered after live Join.
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		return &watypes.GroupInfo{
+			JID:          jid,
+			GroupName:    watypes.GroupName{Name: "Updated Live Group"},
+			Participants: []watypes.GroupParticipant{{JID: alice}, {JID: carol}},
+		}, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridge.reconcileStoredGroupChats()
+	}()
+	<-bulkStarted
+
+	// Live join adds Carol to whatsmeow's internal group cache and bumps OpenMessage's groupRevision.
+	liveJoin := &waevents.GroupInfo{
+		JID:  groupLive,
+		Join: []watypes.JID{carol},
+	}
+	cli.DangerousInternals().UpdateGroupParticipantCache(liveJoin)
+	// Prevent handleGroupInfo's async spawnGroupEnrich from running getGroupInfo yet: pause groupSync transiently during bump,
+	// or simply bump revision via handleJoinedGroup-style live cache state + test groupStable vs groupLive.
+	bridge.invalidateGroupCacheAndBumpRevision(waConversationID(groupLive))
+
+	close(releaseBulk)
+	wg.Wait()
+
+	// Verify live group in whatsmeow's cache still has Carol (not reverted by stale bulk snapshot).
+	cachedLive, err := cli.DangerousInternals().GetCachedGroupData(context.Background(), groupLive)
+	if err != nil {
+		t.Fatalf("GetCachedGroupData(groupLive): %v", err)
+	}
+	hasCarol := false
+	for _, member := range cachedLive.Members {
+		if member == carol {
+			hasCarol = true
+			break
+		}
+	}
+	if !hasCarol {
+		t.Fatalf("stale bulk snapshot overwrote live Carol join in whatsmeow cache: members=%+v", cachedLive.Members)
+	}
+
+	// Non-stale groupStable WAS synced into whatsmeow's cache.
+	cachedStable, err := cli.DangerousInternals().GetCachedGroupData(context.Background(), groupStable)
+	if err != nil {
+		t.Fatalf("GetCachedGroupData(groupStable): %v", err)
+	}
+	if len(cachedStable.Members) != 1 || cachedStable.Members[0] != dana {
+		t.Fatalf("groupStable whatsmeow cache = %+v, want [Dana]", cachedStable.Members)
+	}
+}
+
+func TestBulk429ArmsTimerForAlreadyQueuedForcedRefreshAndFinalPassPreservesPending(t *testing.T) {
+	stubGroupTestSeams(t)
+	groupEnrichCooldown = 35 * time.Millisecond
+
+	// Part A: Active lookup holds in-flight; forced refresh queues (no timer yet); bulk 429 must arm retry timer.
+	bridgeA, storeA := newGroupTestBridge(t, "14155550100")
+	groupA := watypes.NewJID("120363421977423805", watypes.GroupServer)
+	convA := waConversationID(groupA)
+	if err := bridgeA.upsertGroupConversation(groupA, convA, nil); err != nil {
+		t.Fatalf("seed groupA: %v", err)
+	}
+
+	rpc1Entered := make(chan struct{})
+	rpc1Release := make(chan struct{})
+	var callsA atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		n := callsA.Add(1)
+		if n == 1 {
+			close(rpc1Entered)
+			<-rpc1Release
+			return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Initial Stale"}}, nil
+		}
+		return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Forced After Bulk 429"}}, nil
+	}
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return nil, whatsmeow.ErrIQRateOverLimit
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridgeA.enrichGroupConversation(groupA)
+	}()
+	<-rpc1Entered
+
+	// Queue forced refresh while lookup 1 is active (pending map populated, retryDelay==0).
+	bridgeA.spawnGroupEnrich(groupA, true, true)
+	waitGroupSyncCondition(t, "forced refresh queued behind in-flight lookup", func() bool {
+		return bridgeA.hasPendingGroupRefresh(convA)
+	})
+
+	// Bulk lookup hits 429 BEFORE lookup 1 releases -> records global 429 and must arm retry timer.
+	bridgeA.reconcileStoredGroupChats()
+	close(rpc1Release)
+	wg.Wait()
+
+	waitGroupSyncCondition(t, "queued forced refresh executed after bulk 429 timer", func() bool {
+		c, _ := storeA.GetConversation(convA)
+		return c != nil && c.Name == "Forced After Bulk 429"
+	})
+
+	// Part B: Reaching maxFollowUpPasses (4) must leave pass-5 queued pending refresh intact for timer rather than popping and dropping it.
+	bridgeB, storeB := newGroupTestBridge(t, "14155550100")
+	groupB := watypes.NewJID("120363421977423806", watypes.GroupServer)
+	convB := waConversationID(groupB)
+	if err := bridgeB.upsertGroupConversation(groupB, convB, nil); err != nil {
+		t.Fatalf("seed groupB: %v", err)
+	}
+
+	var callsB atomic.Int32
+	passGate := make(chan struct{})
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		n := callsB.Add(1)
+		if n <= 4 {
+			bridgeB.spawnGroupEnrich(jid, true, true)
+			waitGroupSyncCondition(t, fmt.Sprintf("pass %d queued next forced refresh", n), func() bool {
+				return bridgeB.hasPendingGroupRefresh(convB)
+			})
+			<-passGate
+		}
+		return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: fmt.Sprintf("Pass-%d", n)}}, nil
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridgeB.enrichGroupConversationWithOptions(groupB, true, true)
+	}()
+	for i := 1; i <= 4; i++ {
+		passGate <- struct{}{}
+	}
+	wg.Wait()
+	waitPendingGroupTasks(bridgeB)
+
+	waitGroupSyncCondition(t, "5th queued forced refresh beyond maxFollowUpPasses ran via timer", func() bool {
+		c, _ := storeB.GetConversation(convB)
+		return c != nil && c.Name == "Pass-5" && callsB.Load() >= 5
+	})
+}
+
+func TestRPCRevisionAndBackoffCheckedAtomicallyWithDispatchClaim(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "14155550100")
+	groupEnrichMinSpacing = 50 * time.Millisecond
+	groupEnrichCooldown = 1 * time.Hour
+
+	groupA := watypes.NewJID("120363421977423807", watypes.GroupServer)
+	groupB := watypes.NewJID("120363421977423808", watypes.GroupServer)
+	convB := waConversationID(groupB)
+	if err := bridge.upsertGroupConversation(groupA, waConversationID(groupA), nil); err != nil {
+		t.Fatalf("seed groupA: %v", err)
+	}
+	if err := bridge.upsertGroupConversation(groupB, convB, nil); err != nil {
+		t.Fatalf("seed groupB: %v", err)
+	}
+
+	// Subtest 1: Bulk reconcile bumps revision during spacing wait; claimBulkGroupRPCDispatch captures
+	// the post-wait revision atomically with dispatch claim so the bulk response is NOT falsely discarded as stale.
+	realWait := waitGroupEnrichSpacing
+	spacingEntered := make(chan struct{})
+	releaseSpacing := make(chan struct{})
+	var waiterOnce sync.Once
+	waitGroupEnrichSpacing = func(waitCtx context.Context, wait time.Duration, blockedCh <-chan struct{}) bool {
+		waiterOnce.Do(func() {
+			close(spacingEntered)
+			<-releaseSpacing
+		})
+		return realWait(waitCtx, 1*time.Millisecond, blockedCh)
+	}
+
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Group A Done"}}, nil
+	}
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID:       groupB,
+			GroupName: watypes.GroupName{Name: "Post-Wait Bulk B"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+			},
+		}}, nil
+	}
+
+	// Set groupEnrichLastDispatchAt via groupA so reconcile must wait in spacing.
+	bridge.enrichGroupConversation(groupA)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridge.reconcileStoredGroupChats()
+	}()
+	<-spacingEntered
+
+	// Bump groupB revision during spacing wait before dispatch claim runs.
+	bridge.invalidateGroupCacheAndBumpRevision(convB)
+	close(releaseSpacing)
+	wg.Wait()
+
+	got, _ := store.GetConversation(convB)
+	if got == nil || got.Name != "Post-Wait Bulk B" {
+		t.Fatalf("groupB = %+v, want Post-Wait Bulk B (post-wait revision must be captured at claim)", got)
+	}
+
+	// Subtest 2: If a 429 is recorded right as spacing wait ends, claimGroupRPCDispatchWithState rejects
+	// dispatch under the slot lock instead of launching getGroupInfo during backoff.
+	bridge2, _ := newGroupTestBridge(t, "14155550100")
+	tok, ok := bridge2.admitGroupSyncToken()
+	if !ok {
+		t.Fatal("admitGroupSyncToken failed")
+	}
+	bridge2.recordGroupRateLimitBackoffForToken(tok)
+	if _, claimed := bridge2.claimGroupRPCDispatchForGroup(tok, convB); claimed {
+		t.Fatal("expected claimGroupRPCDispatchForGroup=false while global 429 backoff active")
+	}
+}
+
+func TestCanceledTokenBlockedFromCacheInsertionAndCooldownUnderLock(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, _ := newGroupTestBridge(t, "14155550100")
+	groupEnrichCooldown = 1 * time.Hour
+
+	groupCacheTest := watypes.NewJID("120363421977423809", watypes.GroupServer)
+	group429Test := watypes.NewJID("120363421977423810", watypes.GroupServer)
+	convCache := waConversationID(groupCacheTest)
+	conv429 := waConversationID(group429Test)
+	if err := bridge.upsertGroupConversation(groupCacheTest, convCache, nil); err != nil {
+		t.Fatalf("seed groupCacheTest: %v", err)
+	}
+	if err := bridge.upsertGroupConversation(group429Test, conv429, nil); err != nil {
+		t.Fatalf("seed group429Test: %v", err)
+	}
+
+	tok, ok := bridge.admitGroupSyncToken()
+	if !ok {
+		t.Fatal("admitGroupSyncToken failed")
+	}
+
+	rpcEntered := make(chan struct{})
+	releaseRPC := make(chan struct{})
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		close(rpcEntered)
+		<-releaseRPC
+		return nil, whatsmeow.ErrIQRateOverLimit
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridge.enrichGroupConversationForToken(tok, group429Test, true, false)
+	}()
+	<-rpcEntered
+
+	// Simulate disconnect canceling sync context without incrementing clientGeneration.
+	bridge.mu.Lock()
+	bridge.stopGroupSyncLocked()
+	bridge.mu.Unlock()
+	close(releaseRPC)
+	wg.Wait()
+
+	// Directly invoke cache insertion with canceled token on same generation: must be rejected under lock.
+	accepted := bridge.cacheJoinedGroupsForTokenRev([]*watypes.GroupInfo{{
+		JID:       groupCacheTest,
+		GroupName: watypes.GroupName{Name: "Should Not Cache"},
+	}}, &tok, tok.gen, nil, false)
+	if len(accepted) != 0 || bridge.cachedJoinedGroupForGen(convCache, tok.gen) != nil {
+		t.Fatalf("expected canceled token cache insert to be fenced under lock, accepted=%+v", accepted)
+	}
+
+	bridge.groupEnrichMu.Lock()
+	hasCooldown := !bridge.groupEnrichCooldownUntil[conv429].IsZero()
+	globallyBlocked := !bridge.groupEnrichBlockedUntil.IsZero()
+	bridge.groupEnrichMu.Unlock()
+	if hasCooldown || globallyBlocked {
+		t.Fatalf("expected canceled token cooldown/429 stamping to be fenced: cooldown=%v blocked=%v", hasCooldown, globallyBlocked)
+	}
+}
+
+func TestOrdinaryLookupCoalescesWithBulkLookupStartedDuringSpacingWait(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "14155550100")
+	groupEnrichMinSpacing = 50 * time.Millisecond
+
+	groupA := watypes.NewJID("120363421977423811", watypes.GroupServer)
+	groupB := watypes.NewJID("120363421977423812", watypes.GroupServer)
+	convB := waConversationID(groupB)
+	if err := bridge.upsertGroupConversation(groupA, waConversationID(groupA), nil); err != nil {
+		t.Fatalf("seed groupA: %v", err)
+	}
+	if err := bridge.upsertGroupConversation(groupB, convB, nil); err != nil {
+		t.Fatalf("seed groupB: %v", err)
+	}
+
+	realWait := waitGroupEnrichSpacing
+	spacingEntered := make(chan struct{})
+	releaseSpacing := make(chan struct{})
+	var bWaitOnce sync.Once
+	waitGroupEnrichSpacing = func(waitCtx context.Context, wait time.Duration, blockedCh <-chan struct{}) bool {
+		bWaitOnce.Do(func() {
+			close(spacingEntered)
+			<-releaseSpacing
+		})
+		return realWait(waitCtx, 1*time.Millisecond, blockedCh)
+	}
+
+	var bInfoCalls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		if jid == groupB {
+			bInfoCalls.Add(1)
+		}
+		return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Per-Group Name"}}, nil
+	}
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID:       groupB,
+			GroupName: watypes.GroupName{Name: "Bulk Coalesced B"},
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+			},
+		}}, nil
+	}
+
+	// Consume slot with groupA so groupB must wait for spacing.
+	bridge.enrichGroupConversation(groupA)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bridge.enrichGroupConversation(groupB)
+	}()
+	<-spacingEntered
+
+	// While groupB sits in spacing wait, start bulk lookup in-flight and let groupB wake to coalesce.
+	bridge.beginBulkGroupLookup()
+	close(releaseSpacing)
+	time.Sleep(25 * time.Millisecond)
+
+	tok, _ := bridge.admitGroupSyncToken()
+	accepted := bridge.cacheJoinedGroupsForTokenRev([]*watypes.GroupInfo{{
+		JID:       groupB,
+		GroupName: watypes.GroupName{Name: "Bulk Coalesced B"},
+		Participants: []watypes.GroupParticipant{
+			{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+		},
+	}}, &tok, tok.gen, nil, true)
+	_ = accepted
+	bridge.endBulkGroupLookup()
+	wg.Wait()
+
+	if got := bInfoCalls.Load(); got != 0 {
+		t.Fatalf("getGroupInfo(groupB) = %d, want 0 (should coalesce behind bulk lookup started during spacing wait)", got)
+	}
+	convo, _ := store.GetConversation(convB)
+	if convo == nil || convo.Name != "Bulk Coalesced B" {
+		t.Fatalf("groupB = %+v, want Bulk Coalesced B", convo)
+	}
+}
+
+func TestCachedIncompleteRosterReplayInReconcileAndHistoryDoesNotExhaustRetries(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "14155550100")
+
+	groupJID := watypes.NewJID("120363421977423813", watypes.GroupServer)
+	convID := waConversationID(groupJID)
+	if err := bridge.upsertGroupConversation(groupJID, convID, nil); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+
+	getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+		return []*watypes.GroupInfo{{
+			JID:              groupJID,
+			GroupName:        watypes.GroupName{Name: "Named Partial Roster"},
+			ParticipantCount: 4,
+			Participants:     nil,
+		}}, nil
+	}
+	var rpcCalls atomic.Int32
+	getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+		n := rpcCalls.Add(1)
+		if n == 1 {
+			return &watypes.GroupInfo{
+				JID:       jid,
+				GroupName: watypes.GroupName{Name: "Named Partial Roster"},
+				Participants: []watypes.GroupParticipant{
+					{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				},
+			}, nil
+		}
+		return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Named Partial Roster"}}, nil
+	}
+
+	// First bulk sync records 1 live empty-participant attempt (threshold is 2).
+	bridge.reconcileStoredGroupChats()
+	// Second reconcile within cooldown replays cached entry (reuse == true): must NOT burn attempt 2.
+	bridge.reconcileStoredGroupChats()
+	// HistorySync also replays cachedJoinedGroupEntryForGen: must NOT burn attempt 2 either.
+	bridge.handleHistorySync(&waevents.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{{
+				ID:   proto.String(groupJID.String()),
+				Name: proto.String("Named Partial Roster"),
+				Messages: []*waHistorySync.HistorySyncMsg{{
+					Message: &waWeb.WebMessageInfo{
+						Key: &waCommon.MessageKey{
+							RemoteJID:   proto.String(groupJID.String()),
+							ID:          proto.String("hist-replay-1"),
+							Participant: proto.String("14155550101@s.whatsapp.net"),
+						},
+						MessageTimestamp: proto.Uint64(1_700_000_300),
+						Message:          &waE2E.Message{Conversation: proto.String("hi")},
+					},
+				}},
+			}},
+		},
+	})
+
+	if bridge.hasEmptyParticipantsSynced(convID) {
+		t.Fatal("cached replay exhausted empty-participant retry budget prematurely")
+	}
+
+	// Clear reconcile/enrich cooldown so explicit enrich fetches real full roster via RPC.
+	bridge.groupEnrichMu.Lock()
+	delete(bridge.groupEnrichCooldownUntil, convID)
+	bridge.groupEnrichMu.Unlock()
+	bridge.enrichGroupConversation(groupJID)
+
+	if got := rpcCalls.Load(); got != 1 {
+		t.Fatalf("getGroupInfo calls = %d, want 1", got)
+	}
+	convo, _ := store.GetConversation(convID)
+	if convo == nil || convo.Participants == "[]" {
+		t.Fatalf("expected populated participants after retry, got %+v", convo)
+	}
+}
+
+func TestIngressObserverCallingCloseAndUnpairFromGroupSyncDoesNotDeadlock(t *testing.T) {
+	stubGroupTestSeams(t)
+	origLogout := logoutClient
+	origDelete := deleteClientStore
+	t.Cleanup(func() {
+		logoutClient = origLogout
+		deleteClientStore = origDelete
+	})
+	logoutClient = func(_ context.Context, _ *whatsmeow.Client) error { return nil }
+	deleteClientStore = func(_ context.Context, _ *whatsmeow.Client) error { return nil }
+
+	for _, action := range []string{"close", "unpair"} {
+		t.Run(action, func(t *testing.T) {
+			bridge := newPairedBridgeForUnpairTest(t)
+			own := watypes.NewJID("14155550100", watypes.DefaultUserServer)
+			store, err := db.New(":memory:")
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			bridge.mu.Lock()
+			bridge.client.Store.ID = &own
+			bridge.store = store
+			bridge.connected = true
+			bridge.mu.Unlock()
+
+			groupJID := watypes.NewJID("120363421977423814", watypes.GroupServer)
+			if err := bridge.upsertGroupConversation(groupJID, waConversationID(groupJID), nil); err != nil {
+				t.Fatalf("seed group: %v", err)
+			}
+
+			done := make(chan struct{})
+			var once sync.Once
+			unsub := bridge.ObserveIngress(func(frame IngressFrame) error {
+				var env whatsappConversationIngressEnvelope
+				if err := json.Unmarshal(frame.Payload, &env); err == nil && env.Kind == "conversation" {
+					once.Do(func() {
+						if action == "unpair" {
+							if err := bridge.Unpair(); err != nil {
+								t.Errorf("Unpair() inside emitIngress returned error: %v", err)
+							}
+						} else {
+							if err := bridge.Close(); err != nil {
+								t.Errorf("Close() inside emitIngress returned error: %v", err)
+							}
+						}
+						close(done)
+					})
+				}
+				return nil
+			}, true)
+			defer unsub()
+
+			getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+				return &watypes.GroupInfo{JID: jid, GroupName: watypes.GroupName{Name: "Async Ingress Group"}}, nil
+			}
+			getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+				return []*watypes.GroupInfo{{
+					JID:       groupJID,
+					GroupName: watypes.GroupName{Name: "Async Reconcile Group"},
+				}}, nil
+			}
+			if action == "unpair" {
+				bridge.spawnReconcileStoredGroupChats()
+			} else {
+				bridge.spawnGroupEnrich(groupJID, true, true)
+			}
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("emitIngress callback calling %s deadlocked", action)
+			}
+		})
+	}
+}
+
+func TestHistorySyncPromotesOverExplicitlyMarkedDerivedGroupTitle(t *testing.T) {
+	stubGroupTestSeams(t)
+	bridge, store := newGroupTestBridge(t, "14155550100")
+
+	groupJID := watypes.NewJID("120363421977423815", watypes.GroupServer)
+	convID := waConversationID(groupJID)
+	bridge.handleJoinedGroup(&waevents.JoinedGroup{
+		GroupInfo: watypes.GroupInfo{
+			JID: groupJID,
+			Participants: []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+				{JID: watypes.NewJID("14155550102", watypes.DefaultUserServer), DisplayName: "Bob"},
+			},
+		},
+	})
+
+	stateBefore, _ := store.GetConversationSubjectState(convID)
+	convoBefore, _ := store.GetConversation(convID)
+	if convoBefore == nil || convoBefore.Name != "Alice & Bob" || stateBefore != "derived" {
+		t.Fatalf("before = (%+v, state=%q), want Name=%q state=derived", convoBefore, stateBefore, "Alice & Bob")
+	}
+
+	if !bridge.applyHistorySyncConversationMetadata(groupJID.String(), "Historic Hiking Group", "", true) {
+		t.Fatal("expected applyHistorySyncConversationMetadata to return changed=true")
+	}
+
+	stateAfter, _ := store.GetConversationSubjectState(convID)
+	convoAfter, _ := store.GetConversation(convID)
+	if convoAfter == nil || convoAfter.Name != "Historic Hiking Group" || stateAfter != "history" {
+		t.Fatalf("after = (%+v, state=%q), want Name=%q state=history", convoAfter, stateAfter, "Historic Hiking Group")
 	}
 }

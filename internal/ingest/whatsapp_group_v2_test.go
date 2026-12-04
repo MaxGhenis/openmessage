@@ -546,3 +546,96 @@ func TestV2WhatsAppUnannotatedMigratedDerivedGroupTitleAllowsHistoryAndDerivedPr
 		t.Fatalf("named.Name = %q, want preserved %q", named.Name, "Board Meeting")
 	}
 }
+
+func TestV2WhatsAppHistorySyncReactionOnlyGroupSetsUpdateOnlyIfExists(t *testing.T) {
+	harness := newWhatsAppWorkerHarness(t)
+	source := v2read.New(harness.store)
+
+	unknownGroupJID := "120363421977423595@g.us"
+	existingGroupJID := "120363421977423596@g.us"
+	normalGroupJID := "120363421977423597@g.us"
+
+	// Seed existing group with raw fallback title before HistorySync arrives.
+	existingConvID := "wa-conv-existing-react"
+	if err := harness.store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       existingConvID,
+		AccountID:            waWorkerAccountID,
+		RemoteConversationID: whatsAppRemoteConversationID(existingGroupJID),
+		Kind:                 sqlite.ConversationKindGroup,
+		Title:                existingGroupJID,
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          waWorkerNow.UnixMilli(),
+		UpdatedAtMS:          waWorkerNow.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed existing conversation: %v", err)
+	}
+
+	reactionOnlyMsg := func(remoteJID, id string) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{
+			Message: &waWeb.WebMessageInfo{
+				Key: &waCommon.MessageKey{
+					RemoteJID:   proto.String(remoteJID),
+					ID:          proto.String(id),
+					Participant: proto.String("14155550101@s.whatsapp.net"),
+				},
+				MessageTimestamp: proto.Uint64(1_700_000_270),
+				Message: &waE2E.Message{
+					ReactionMessage: &waE2E.ReactionMessage{
+						Key:  &waCommon.MessageKey{ID: proto.String("target-1")},
+						Text: proto.String("+"),
+					},
+				},
+			},
+		}
+	}
+
+	i01MustAppend(t, harness.sink, waHistoryWorkerRecord(t, &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_RECENT.Enum(),
+		Conversations: []*waHistorySync.Conversation{
+			{
+				ID:   proto.String(unknownGroupJID),
+				Name: proto.String("Reaction Only Unknown"),
+				Participant: []*waHistorySync.GroupParticipant{
+					{UserJID: proto.String("14155550101@s.whatsapp.net")},
+				},
+				Messages: []*waHistorySync.HistorySyncMsg{reactionOnlyMsg(unknownGroupJID, "wa-react-only-1")},
+			},
+			{
+				ID:       proto.String(existingGroupJID),
+				Name:     proto.String("Reaction Updates Existing"),
+				Messages: []*waHistorySync.HistorySyncMsg{reactionOnlyMsg(existingGroupJID, "wa-react-only-2")},
+			},
+			{
+				ID:   proto.String(normalGroupJID),
+				Name: proto.String("Real Message Group"),
+				Messages: []*waHistorySync.HistorySyncMsg{{
+					Message: &waWeb.WebMessageInfo{
+						Key: &waCommon.MessageKey{
+							RemoteJID:   proto.String(normalGroupJID),
+							ID:          proto.String("wa-real-msg-1"),
+							Participant: proto.String("14155550101@s.whatsapp.net"),
+						},
+						MessageTimestamp: proto.Uint64(1_700_000_271),
+						Message:          &waE2E.Message{Conversation: proto.String("Hello")},
+					},
+				}},
+			},
+		},
+	}))
+	i01WaitFor(t, "reaction-only history sync processed", func() bool {
+		c, err := source.GetConversation(whatsAppRemoteConversationID(normalGroupJID))
+		return err == nil && c.Name == "Real Message Group" && harness.counters.Snapshot(waWorkerAccountID).Projected == 1
+	})
+
+	if _, err := source.GetConversation(whatsAppRemoteConversationID(unknownGroupJID)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown reaction-only group GetConversation err = %v, want sql.ErrNoRows", err)
+	}
+	existing, err := source.GetConversation(whatsAppRemoteConversationID(existingGroupJID))
+	if err != nil {
+		t.Fatalf("GetConversation(existing): %v", err)
+	}
+	if existing.Name != "Reaction Updates Existing" {
+		t.Fatalf("existing.Name = %q, want %q", existing.Name, "Reaction Updates Existing")
+	}
+}

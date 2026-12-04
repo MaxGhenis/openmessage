@@ -23,6 +23,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
 	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -73,11 +74,79 @@ var ErrSendNotDispatched = errors.New("whatsapp send was not dispatched")
 var ErrMediaNotDispatched = ErrSendNotDispatched
 
 var getGroupInfo = func(cli *whatsmeow.Client, ctx context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
-	return cli.GetGroupInfo(ctx, jid)
+	return fetchGroupInfoWithoutClientCache(cli, ctx, jid)
 }
 
 var getJoinedGroups = func(cli *whatsmeow.Client, ctx context.Context) ([]*watypes.GroupInfo, error) {
-	return cli.GetJoinedGroups(ctx)
+	return fetchJoinedGroupsWithoutClientCache(cli, ctx)
+}
+
+func fetchJoinedGroupsWithoutClientCache(cli *whatsmeow.Client, ctx context.Context) ([]*watypes.GroupInfo, error) {
+	if cli == nil {
+		return nil, whatsmeow.ErrNotConnected
+	}
+	resp, err := cli.DangerousInternals().SendGroupIQ(
+		ctx,
+		whatsmeow.DangerousInfoQueryType("get"),
+		watypes.GroupServerJID,
+		waBinary.Node{
+			Tag: "participating",
+			Content: []waBinary.Node{
+				{Tag: "participants"},
+				{Tag: "description"},
+			},
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	groups, ok := resp.GetOptionalChildByTag("groups")
+	if !ok {
+		return nil, &whatsmeow.ElementMissingError{Tag: "groups", In: "response to group list query"}
+	}
+	children := groups.GetChildren()
+	infos := make([]*watypes.GroupInfo, 0, len(children))
+	for _, child := range children {
+		if child.Tag != "group" {
+			if cli.Log != nil {
+				cli.Log.Debugf("Unexpected child in group list response: %s", &child)
+			}
+			continue
+		}
+		parsed, parseErr := cli.DangerousInternals().ParseGroupNode(&child)
+		if parseErr != nil && cli.Log != nil {
+			cli.Log.Warnf("Error parsing group %s: %v", parsed.JID, parseErr)
+		}
+		infos = append(infos, parsed)
+	}
+	return infos, nil
+}
+
+func fetchGroupInfoWithoutClientCache(cli *whatsmeow.Client, ctx context.Context, jid watypes.JID) (*watypes.GroupInfo, error) {
+	if cli == nil {
+		return nil, whatsmeow.ErrNotConnected
+	}
+	res, err := cli.DangerousInternals().SendGroupIQ(
+		ctx,
+		whatsmeow.DangerousInfoQueryType("get"),
+		jid,
+		waBinary.Node{
+			Tag:   "query",
+			Attrs: waBinary.Attrs{"request": "interactive"},
+		},
+	)
+	if errors.Is(err, whatsmeow.ErrIQNotFound) {
+		return nil, fmt.Errorf("%w: %w", whatsmeow.ErrGroupNotFound, err)
+	} else if errors.Is(err, whatsmeow.ErrIQForbidden) {
+		return nil, fmt.Errorf("%w: %w", whatsmeow.ErrNotInGroup, err)
+	} else if err != nil {
+		return nil, err
+	}
+	groupNode, ok := res.GetOptionalChildByTag("group")
+	if !ok {
+		return nil, &whatsmeow.ElementMissingError{Tag: "groups", In: "response to group info query"}
+	}
+	return cli.DangerousInternals().ParseGroupNode(&groupNode)
 }
 
 var waitGroupEnrichSpacing = func(ctx context.Context, wait time.Duration, blockedCh <-chan struct{}) bool {
@@ -494,6 +563,8 @@ type Bridge struct {
 	emptyParticipantsAttempts map[string]int
 	v2GroupSyncedGen          map[string]uint64
 	v2GroupEmitSeq            map[string]uint64
+	v2GroupLastSuccessSeq     map[string]uint64
+	v2GroupNeedsEmit          map[string]bool
 	groupReconcileQueued      bool
 }
 
@@ -515,6 +586,8 @@ func New(sessionPath string, store *db.Store, logger zerolog.Logger, callbacks C
 		emptyParticipantsAttempts: make(map[string]int),
 		v2GroupSyncedGen:          make(map[string]uint64),
 		v2GroupEmitSeq:            make(map[string]uint64),
+		v2GroupLastSuccessSeq:     make(map[string]uint64),
+		v2GroupNeedsEmit:          make(map[string]bool),
 	}
 	if err := bridge.initClientLocked(); err != nil {
 		return nil, err
@@ -3066,7 +3139,8 @@ func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
 	info := evt.GroupInfo
 	info.JID = chatJID
 	b.cacheJoinedGroupsForGenRev([]*watypes.GroupInfo{&info}, gen, map[string]uint64{conversationID: rev}, false)
-	changed, err := b.applySyncedGroupInfoWithTokenRev(nil, chatJID, &info, gen, rev, true, true)
+	changed, ingressFrame, err := b.applySyncedGroupInfoWithTokenRev(nil, chatJID, &info, gen, rev, true, true, true)
+	b.deliverGroupConversationIngress(chatJID, ingressFrame)
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store joined WhatsApp group")
 		return
@@ -3139,9 +3213,7 @@ func (b *Bridge) handleGroupInfo(evt *waevents.GroupInfo) {
 			checkRev:        true,
 			forceEmitV2:     true,
 		}, gen)
-		if frame != nil {
-			_ = b.emitIngress(*frame)
-		}
+		b.deliverGroupConversationIngress(chatJID, frame)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to update WhatsApp group metadata")
 		} else if changed && b.callbacks.OnConversationsChange != nil {
@@ -3206,7 +3278,9 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 				conversationID := waConversationID(chatJID)
 				if !b.shouldSuppressLeftGroup(conversationID) {
 					if cached := b.cachedJoinedGroupEntryForGen(conversationID, gen); cached != nil && cached.info != nil {
-						if changed, err := b.applySyncedGroupInfoWithTokenRev(nil, chatJID, cached.info, gen, cached.rev, true, false); err == nil && changed {
+						changed, frame, err := b.applySyncedGroupInfoWithTokenRev(nil, chatJID, cached.info, gen, cached.rev, true, false, false)
+						b.deliverGroupConversationIngress(chatJID, frame)
+						if err == nil && changed {
 							anyMetadataChanged = true
 						}
 					} else {
@@ -3467,10 +3541,11 @@ func (b *Bridge) spawnReconcileStoredGroupChats() {
 	b.mu.Unlock()
 
 	go func() {
-		changed := func() bool {
+		changed, pendingIngress := func() (bool, []*groupConversationIngressFrame) {
 			defer b.finishGroupSync(done)
-			return b.reconcileStoredGroupChatsForToken(token)
+			return b.reconcileStoredGroupChatsForTokenWithIngress(token)
 		}()
+		b.deliverGroupConversationIngressFrames(pendingIngress)
 		if changed && b.callbacks.OnConversationsChange != nil && !b.isClosed() {
 			b.callbacks.OnConversationsChange()
 		}
@@ -3494,10 +3569,11 @@ func (b *Bridge) spawnGroupEnrich(chatJID watypes.JID, createIfMissing, forceRef
 func (b *Bridge) spawnGroupEnrichLocked(token groupSyncToken, chatJID watypes.JID, createIfMissing, forceRefresh bool) {
 	done := b.registerGroupSyncLocked()
 	go func() {
-		changed := func() bool {
+		changed, pendingIngress := func() (bool, []*groupConversationIngressFrame) {
 			defer b.finishGroupSync(done)
-			return b.enrichGroupConversationForToken(token, chatJID, createIfMissing, forceRefresh)
+			return b.enrichGroupConversationForTokenWithIngress(token, chatJID, createIfMissing, forceRefresh)
 		}()
+		b.deliverGroupConversationIngressFrames(pendingIngress)
 		if changed && b.callbacks.OnConversationsChange != nil && !b.isClosed() {
 			b.callbacks.OnConversationsChange()
 		}
@@ -3564,14 +3640,22 @@ func (b *Bridge) reconcileStoredGroupChats() {
 	if !ok {
 		return
 	}
-	if b.reconcileStoredGroupChatsForToken(token) && b.callbacks.OnConversationsChange != nil && !b.isClosed() {
+	changed, pendingIngress := b.reconcileStoredGroupChatsForTokenWithIngress(token)
+	b.deliverGroupConversationIngressFrames(pendingIngress)
+	if changed && b.callbacks.OnConversationsChange != nil && !b.isClosed() {
 		b.callbacks.OnConversationsChange()
 	}
 }
 
 func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
+	changed, pendingIngress := b.reconcileStoredGroupChatsForTokenWithIngress(token)
+	b.deliverGroupConversationIngressFrames(pendingIngress)
+	return changed
+}
+
+func (b *Bridge) reconcileStoredGroupChatsForTokenWithIngress(token groupSyncToken) (bool, []*groupConversationIngressFrame) {
 	if b == nil || b.store == nil {
-		return false
+		return false, nil
 	}
 	b.groupReconcileMu.Lock()
 	defer b.groupReconcileMu.Unlock()
@@ -3581,13 +3665,15 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 	b.groupEnrichMu.Unlock()
 
 	if !b.isActiveGroupSyncToken(token) {
-		return false
+		return false, nil
 	}
 
 	var groups []*watypes.GroupInfo
 	var err error
 	var revsAtStart map[string]uint64
+	reusedFromCache := false
 	if cachedMap, reuse := b.reusableJoinedGroupsSnapshot(token.gen); reuse {
+		reusedFromCache = true
 		groups = make([]*watypes.GroupInfo, 0, len(cachedMap))
 		revsAtStart = make(map[string]uint64, len(cachedMap))
 		for convID, entry := range cachedMap {
@@ -3596,27 +3682,33 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 				revsAtStart[convID] = entry.rev
 			}
 		}
-	} else if !b.reserveGroupRPCSlot(token) {
-		err = whatsmeow.ErrIQRateOverLimit
 	} else {
-		revsAtStart = b.snapshotGroupRevisions()
-		b.beginBulkGroupLookup()
-		rpcCtx, cancel := context.WithTimeout(token.ctx, joinedGroupsSyncTimeout)
-		groups, err = getJoinedGroups(token.cli, rpcCtx)
-		cancel()
-		if !b.isActiveGroupSyncToken(token) {
-			b.endBulkGroupLookup()
-			return false
+		var claimed bool
+		if b.waitForGroupRPCSlot(token) {
+			revsAtStart, claimed = b.claimBulkGroupRPCDispatch(token)
 		}
-		if err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to fetch joined WhatsApp groups for reconciliation")
-			if isGroupRateLimitError(err) {
-				b.recordGroupRateLimitBackoffForGen(token.gen)
-			}
+		if !claimed {
+			err = whatsmeow.ErrIQRateOverLimit
 		} else {
-			b.cacheJoinedGroupsForGenRev(groups, token.gen, revsAtStart, true)
+			rpcCtx, cancel := context.WithTimeout(token.ctx, joinedGroupsSyncTimeout)
+			groups, err = getJoinedGroups(token.cli, rpcCtx)
+			cancel()
+			if !b.isActiveGroupSyncToken(token) {
+				b.endBulkGroupLookup()
+				return false, nil
+			}
+			if err != nil {
+				b.logger.Debug().Err(err).Msg("Failed to fetch joined WhatsApp groups for reconciliation")
+				if isGroupRateLimitError(err) {
+					b.recordGroupRateLimitBackoffForToken(token)
+				}
+				b.endBulkGroupLookup()
+			} else {
+				accepted := b.cacheJoinedGroupsForTokenRev(groups, &token, token.gen, revsAtStart, true)
+				b.syncGroupsToWhatsmeowCache(token, accepted)
+				b.endBulkGroupLookup()
+			}
 		}
-		b.endBulkGroupLookup()
 	}
 
 	joinedByID := make(map[string]*watypes.GroupInfo, len(groups))
@@ -3634,14 +3726,15 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 	conversations, storeErr := b.store.ListConversationsByPlatform("whatsapp", 1000000)
 	if storeErr != nil {
 		b.logger.Debug().Err(storeErr).Msg("Failed to list WhatsApp conversations for group reconciliation")
-		return false
+		return false, nil
 	}
 
 	anyChanged := false
+	var pendingIngress []*groupConversationIngressFrame
 	var fallbackTargets []watypes.JID
 	for _, convo := range conversations {
 		if !b.isActiveGroupSyncToken(token) {
-			return anyChanged
+			return anyChanged, pendingIngress
 		}
 		if convo == nil || b.shouldSuppressLeftGroup(convo.ConversationID) {
 			continue
@@ -3656,7 +3749,10 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 		}
 		convID := waConversationID(chatJID)
 		if group, ok := joinedByID[convID]; ok {
-			changed, upsertErr := b.applySyncedGroupInfoWithTokenRev(&token, chatJID, group, token.gen, revsAtStart[convID], true, false)
+			changed, frame, upsertErr := b.applySyncedGroupInfoWithTokenRev(&token, chatJID, group, token.gen, revsAtStart[convID], true, false, !reusedFromCache)
+			if frame != nil {
+				pendingIngress = append(pendingIngress, frame)
+			}
 			if upsertErr != nil {
 				b.logger.Debug().Err(upsertErr).Str("chat", chatJID.String()).Msg("Failed to reconcile WhatsApp group metadata")
 				continue
@@ -3673,7 +3769,7 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 				token:           &token,
 			}, token.gen)
 			if frame != nil {
-				_ = b.emitIngress(*frame)
+				pendingIngress = append(pendingIngress, frame)
 			}
 			if upsertErr == nil && changed {
 				anyChanged = true
@@ -3689,11 +3785,13 @@ func (b *Bridge) reconcileStoredGroupChatsForToken(token groupSyncToken) bool {
 		if !b.isActiveGroupSyncToken(token) || b.isGroupEnrichGloballyBlocked() {
 			break
 		}
-		if b.enrichGroupConversationForToken(token, chatJID, false, false) {
+		changed, subFrames := b.enrichGroupConversationForTokenWithIngress(token, chatJID, false, false)
+		pendingIngress = append(pendingIngress, subFrames...)
+		if changed {
 			anyChanged = true
 		}
 	}
-	return anyChanged
+	return anyChanged, pendingIngress
 }
 
 func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
@@ -3705,34 +3803,48 @@ func (b *Bridge) enrichGroupConversationWithOptions(chatJID watypes.JID, createI
 	if !ok {
 		return
 	}
-	if b.enrichGroupConversationForToken(token, chatJID, createIfMissing, forceRefresh) &&
-		b.callbacks.OnConversationsChange != nil && !b.isClosed() {
+	changed, pendingIngress := b.enrichGroupConversationForTokenWithIngress(token, chatJID, createIfMissing, forceRefresh)
+	b.deliverGroupConversationIngressFrames(pendingIngress)
+	if changed && b.callbacks.OnConversationsChange != nil && !b.isClosed() {
 		b.callbacks.OnConversationsChange()
 	}
 }
 
 func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID watypes.JID, createIfMissing, forceRefresh bool) bool {
+	changed, pendingIngress := b.enrichGroupConversationForTokenWithIngress(token, chatJID, createIfMissing, forceRefresh)
+	b.deliverGroupConversationIngressFrames(pendingIngress)
+	return changed
+}
+
+func (b *Bridge) enrichGroupConversationForTokenWithIngress(token groupSyncToken, chatJID watypes.JID, createIfMissing, forceRefresh bool) (bool, []*groupConversationIngressFrame) {
 	if b == nil || b.store == nil {
-		return false
+		return false, nil
 	}
 	chatJID = b.normalizeConversationJID(chatJID)
 	if chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
-		return false
+		return false, nil
 	}
 	conversationID := waConversationID(chatJID)
 	if !b.isActiveGroupSyncToken(token) || b.shouldSuppressLeftGroup(conversationID) {
-		return false
+		return false, nil
 	}
+	var pendingIngress []*groupConversationIngressFrame
 	if !forceRefresh {
-		if applied, changed := b.applyCachedGroupInfoIfPresent(&token, chatJID, conversationID, token.gen, createIfMissing); applied {
-			return changed
+		if applied, changed, frame := b.applyCachedGroupInfoIfPresent(&token, chatJID, conversationID, token.gen, createIfMissing); applied {
+			if frame != nil {
+				pendingIngress = append(pendingIngress, frame)
+			}
+			return changed, pendingIngress
 		}
 		if b.waitForInFlightBulkLookup(token) {
 			if !b.isActiveGroupSyncToken(token) || b.shouldSuppressLeftGroup(conversationID) {
-				return false
+				return false, pendingIngress
 			}
-			if applied, changed := b.applyCachedGroupInfoIfPresent(&token, chatJID, conversationID, token.gen, createIfMissing); applied {
-				return changed
+			if applied, changed, frame := b.applyCachedGroupInfoIfPresent(&token, chatJID, conversationID, token.gen, createIfMissing); applied {
+				if frame != nil {
+					pendingIngress = append(pendingIngress, frame)
+				}
+				return changed, pendingIngress
 			}
 		}
 	}
@@ -3743,7 +3855,7 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 	curForceRefresh := forceRefresh
 	for pass := 0; pass < maxFollowUpPasses; pass++ {
 		if !b.tryAcquireGroupEnrich(token, conversationID, chatJID, curCreateIfMissing, curForceRefresh) {
-			return anyChanged
+			return anyChanged, pendingIngress
 		}
 		attempted := false
 		deferredForTimer := false
@@ -3753,7 +3865,10 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 				b.finishGroupEnrich(token, conversationID, attempted, rpcErr)
 			}()
 			if !curForceRefresh {
-				if skip, changed := b.trySatisfyGroupFromCacheOrDB(&token, chatJID, conversationID, curCreateIfMissing); skip {
+				if skip, changed, frame := b.trySatisfyGroupFromCacheOrDB(&token, chatJID, conversationID, curCreateIfMissing); skip {
+					if frame != nil {
+						pendingIngress = append(pendingIngress, frame)
+					}
 					if changed {
 						anyChanged = true
 					}
@@ -3771,14 +3886,23 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 				return
 			}
 			if !curForceRefresh {
-				if skip, changed := b.trySatisfyGroupFromCacheOrDB(&token, chatJID, conversationID, curCreateIfMissing); skip {
+				if b.waitForInFlightBulkLookup(token) {
+					if !b.isActiveGroupSyncToken(token) || b.shouldSuppressLeftGroup(conversationID) {
+						return
+					}
+				}
+				if skip, changed, frame := b.trySatisfyGroupFromCacheOrDB(&token, chatJID, conversationID, curCreateIfMissing); skip {
+					if frame != nil {
+						pendingIngress = append(pendingIngress, frame)
+					}
 					if changed {
 						anyChanged = true
 					}
 					return
 				}
 			}
-			if !b.claimGroupRPCDispatch(token) {
+			revAtStart, claimed := b.claimGroupRPCDispatchForGroup(token, conversationID)
+			if !claimed {
 				if curForceRefresh {
 					b.queuePendingGroupRefresh(token, conversationID, chatJID, curCreateIfMissing)
 					deferredForTimer = true
@@ -3786,7 +3910,6 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 				return
 			}
 
-			revAtStart := b.currentGroupRevision(conversationID)
 			attempted = true
 			rpcCtx, cancel := context.WithTimeout(token.ctx, joinedGroupsSyncTimeout)
 			info, err := getGroupInfo(token.cli, rpcCtx, chatJID)
@@ -3807,8 +3930,12 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 			if cachedInfo.JID.IsEmpty() {
 				cachedInfo.JID = chatJID
 			}
-			b.cacheJoinedGroupsForGenRev([]*watypes.GroupInfo{&cachedInfo}, token.gen, map[string]uint64{conversationID: revAtStart}, false)
-			changed, err := b.applySyncedGroupInfoWithTokenRev(&token, chatJID, &cachedInfo, token.gen, revAtStart, true, curCreateIfMissing)
+			accepted := b.cacheJoinedGroupsForTokenRev([]*watypes.GroupInfo{&cachedInfo}, &token, token.gen, map[string]uint64{conversationID: revAtStart}, false)
+			b.syncGroupsToWhatsmeowCache(token, accepted)
+			changed, frame, err := b.applySyncedGroupInfoWithTokenRev(&token, chatJID, &cachedInfo, token.gen, revAtStart, true, curCreateIfMissing, true)
+			if frame != nil {
+				pendingIngress = append(pendingIngress, frame)
+			}
 			if err != nil {
 				b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store WhatsApp group info")
 				return
@@ -3821,6 +3948,10 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 		if deferredForTimer {
 			break
 		}
+		if pass+1 >= maxFollowUpPasses {
+			b.armPendingGroupRefreshTimerIfQueued(token, conversationID)
+			break
+		}
 		pending, hasPending := b.popEligiblePendingGroupRefresh(token, conversationID)
 		if !hasPending {
 			break
@@ -3828,40 +3959,40 @@ func (b *Bridge) enrichGroupConversationForToken(token groupSyncToken, chatJID w
 		curCreateIfMissing = curCreateIfMissing || pending.createIfMissing
 		curForceRefresh = true
 	}
-	return anyChanged
+	return anyChanged, pendingIngress
 }
 
-func (b *Bridge) trySatisfyGroupFromCacheOrDB(token *groupSyncToken, chatJID watypes.JID, conversationID string, createIfMissing bool) (skip bool, changed bool) {
-	if applied, changed := b.applyCachedGroupInfoIfPresent(token, chatJID, conversationID, token.gen, createIfMissing); applied {
-		return true, changed
+func (b *Bridge) trySatisfyGroupFromCacheOrDB(token *groupSyncToken, chatJID watypes.JID, conversationID string, createIfMissing bool) (skip bool, changed bool, frame *groupConversationIngressFrame) {
+	if applied, changed, frame := b.applyCachedGroupInfoIfPresent(token, chatJID, conversationID, token.gen, createIfMissing); applied {
+		return true, changed, frame
 	}
 	existing, _ := b.getConversationLocked(conversationID)
 	if existing != nil && !b.needsGroupEnrichment(chatJID, existing) {
-		return true, false
+		return true, false, nil
 	}
 	if existing == nil && !createIfMissing {
-		return true, false
+		return true, false, nil
 	}
-	return false, false
+	return false, false, nil
 }
 
-func (b *Bridge) applyCachedGroupInfoIfPresent(token *groupSyncToken, chatJID watypes.JID, conversationID string, gen uint64, createIfMissing bool) (applied bool, changed bool) {
+func (b *Bridge) applyCachedGroupInfoIfPresent(token *groupSyncToken, chatJID watypes.JID, conversationID string, gen uint64, createIfMissing bool) (applied bool, changed bool, frame *groupConversationIngressFrame) {
 	entry := b.cachedJoinedGroupEntryForGen(conversationID, gen)
 	if entry == nil || entry.info == nil {
-		return false, false
+		return false, false, nil
 	}
 	if len(entry.info.Participants) == 0 && entry.info.ParticipantCount > 0 && !b.hasEmptyParticipantsSynced(conversationID) {
 		existing, _ := b.getConversationLocked(conversationID)
 		if existing != nil && !isRawGroupJIDTitle(chatJID, existing.Name) {
-			return false, false
+			return false, false, nil
 		}
 	}
-	changed, err := b.applySyncedGroupInfoWithTokenRev(token, chatJID, entry.info, gen, entry.rev, true, createIfMissing)
+	changed, frame, err := b.applySyncedGroupInfoWithTokenRev(token, chatJID, entry.info, gen, entry.rev, true, createIfMissing, false)
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to store cached WhatsApp group info")
-		return true, false
+		return true, false, frame
 	}
-	return true, changed
+	return true, changed, frame
 }
 
 func (b *Bridge) applySyncedGroupInfoWithTokenRev(
@@ -3872,18 +4003,19 @@ func (b *Bridge) applySyncedGroupInfoWithTokenRev(
 	expectedRev uint64,
 	checkRev bool,
 	createIfMissing bool,
-) (bool, error) {
+	recordEmptyAttempt bool,
+) (bool, *groupConversationIngressFrame, error) {
 	if info == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	if token != nil && !b.isActiveGroupSyncToken(*token) {
-		return false, nil
+		return false, nil, nil
 	}
 	b.groupEnrichMu.Lock()
 	stale := gen < b.groupEnrichGen || (checkRev && b.groupRevision[waConversationID(chatJID)] != expectedRev)
 	b.groupEnrichMu.Unlock()
 	if stale {
-		return false, nil
+		return false, nil, nil
 	}
 	conversationID := waConversationID(chatJID)
 	subject := strings.TrimSpace(info.Name)
@@ -3892,11 +4024,13 @@ func (b *Bridge) applySyncedGroupInfoWithTokenRev(
 		mode = subjectModeExplicit
 	}
 	if subject != "" && !isRawGroupJIDTitle(chatJID, subject) && len(info.Participants) == 0 {
-		b.recordEmptyParticipantsSyncedForGen(conversationID, gen, info.ParticipantCount)
+		if recordEmptyAttempt {
+			b.recordEmptyParticipantsSyncedForGen(conversationID, gen, info.ParticipantCount)
+		}
 	} else if len(info.Participants) > 0 {
 		b.clearEmptyParticipantsSyncedForGen(conversationID, gen)
 	}
-	changed, frame, err := b.upsertGroupConversationWithIngress(chatJID, subject, groupUpsertOptions{
+	return b.upsertGroupConversationWithIngress(chatJID, subject, groupUpsertOptions{
 		subjectMode:     mode,
 		participants:    info.Participants,
 		createIfMissing: createIfMissing,
@@ -3905,10 +4039,6 @@ func (b *Bridge) applySyncedGroupInfoWithTokenRev(
 		checkRev:        checkRev,
 		forceEmitV2:     true,
 	}, gen)
-	if frame != nil {
-		_ = b.emitIngress(*frame)
-	}
-	return changed, err
 }
 
 func (b *Bridge) reserveGroupRPCSlot(token groupSyncToken) bool {
@@ -3964,13 +4094,40 @@ func (b *Bridge) ensureGroupBlockedChLocked() chan struct{} {
 }
 
 func (b *Bridge) claimGroupRPCDispatch(token groupSyncToken) bool {
+	return b.claimGroupRPCDispatchWithState(token, nil)
+}
+
+func (b *Bridge) claimBulkGroupRPCDispatch(token groupSyncToken) (map[string]uint64, bool) {
+	var revsAtStart map[string]uint64
+	ok := b.claimGroupRPCDispatchWithState(token, func() {
+		revsAtStart = make(map[string]uint64, len(b.groupRevision))
+		for k, v := range b.groupRevision {
+			revsAtStart[k] = v
+		}
+		b.groupBulkLookupInFlight = true
+		if b.groupBulkLookupDoneCh == nil {
+			b.groupBulkLookupDoneCh = make(chan struct{})
+		}
+	})
+	return revsAtStart, ok
+}
+
+func (b *Bridge) claimGroupRPCDispatchForGroup(token groupSyncToken, conversationID string) (uint64, bool) {
+	var revAtStart uint64
+	ok := b.claimGroupRPCDispatchWithState(token, func() {
+		revAtStart = b.groupRevision[conversationID]
+	})
+	return revAtStart, ok
+}
+
+func (b *Bridge) claimGroupRPCDispatchWithState(token groupSyncToken, onClaimLocked func()) bool {
 	for {
 		if !b.isActiveGroupSyncToken(token) {
 			return false
 		}
 		now := time.Now()
 		b.groupEnrichMu.Lock()
-		if token.gen < b.groupEnrichGen || now.Before(b.groupEnrichBlockedUntil) {
+		if (token.ctx != nil && token.ctx.Err() != nil) || token.gen < b.groupEnrichGen || now.Before(b.groupEnrichBlockedUntil) {
 			b.groupEnrichMu.Unlock()
 			return false
 		}
@@ -3986,6 +4143,9 @@ func (b *Bridge) claimGroupRPCDispatch(token groupSyncToken) bool {
 			}
 		}
 		b.groupEnrichLastDispatchAt = now
+		if onClaimLocked != nil {
+			onClaimLocked()
+		}
 		b.groupEnrichMu.Unlock()
 		return true
 	}
@@ -4109,6 +4269,31 @@ func (b *Bridge) runPendingGroupRefreshes(token groupSyncToken) {
 	}
 }
 
+func (b *Bridge) armPendingGroupRefreshTimerIfQueued(token groupSyncToken, conversationID string) {
+	if token.ctx != nil && token.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	b.groupEnrichMu.Lock()
+	defer b.groupEnrichMu.Unlock()
+	if token.gen < b.groupEnrichGen || (token.ctx != nil && token.ctx.Err() != nil) {
+		return
+	}
+	if _, ok := b.groupEnrichPendingRefresh[conversationID]; !ok {
+		return
+	}
+	var delay time.Duration
+	if now.Before(b.groupEnrichBlockedUntil) {
+		delay = b.groupEnrichBlockedUntil.Sub(now)
+	} else {
+		delay = groupEnrichMinSpacing
+		if delay < time.Millisecond {
+			delay = time.Millisecond
+		}
+	}
+	b.schedulePendingGroupRefreshTimerLocked(token, delay)
+}
+
 func (b *Bridge) popEligiblePendingGroupRefresh(token groupSyncToken, conversationID string) (groupPendingRefresh, bool) {
 	if !b.isActiveGroupSyncToken(token) {
 		return groupPendingRefresh{}, false
@@ -4161,7 +4346,7 @@ func (b *Bridge) finishGroupEnrich(token groupSyncToken, conversationID string, 
 	if inFlightGen, ok := b.groupEnrichInFlight[conversationID]; ok && inFlightGen == token.gen {
 		delete(b.groupEnrichInFlight, conversationID)
 	}
-	if token.gen < b.groupEnrichGen {
+	if token.gen < b.groupEnrichGen || (token.ctx != nil && token.ctx.Err() != nil) {
 		return
 	}
 	if attempted && !skipCooldown {
@@ -4186,6 +4371,18 @@ func (b *Bridge) setGroupRateLimitLocked(now time.Time) {
 	if b.groupEnrichBlockedCh != nil {
 		close(b.groupEnrichBlockedCh)
 		b.groupEnrichBlockedCh = nil
+	}
+}
+
+func (b *Bridge) recordGroupRateLimitBackoffForToken(token groupSyncToken) {
+	b.groupEnrichMu.Lock()
+	defer b.groupEnrichMu.Unlock()
+	if token.gen < b.groupEnrichGen || (token.ctx != nil && token.ctx.Err() != nil) {
+		return
+	}
+	b.setGroupRateLimitLocked(time.Now())
+	if len(b.groupEnrichPendingRefresh) > 0 {
+		b.schedulePendingGroupRefreshTimerLocked(token, groupEnrichCooldown)
 	}
 }
 
@@ -4336,6 +4533,8 @@ func (b *Bridge) resetGroupEnrichStateLocked(minGen uint64) {
 	b.emptyParticipantsAttempts = make(map[string]int)
 	b.v2GroupSyncedGen = make(map[string]uint64)
 	b.v2GroupEmitSeq = make(map[string]uint64)
+	b.v2GroupLastSuccessSeq = make(map[string]uint64)
+	b.v2GroupNeedsEmit = make(map[string]bool)
 	b.groupEnrichBlockedUntil = time.Time{}
 	if b.groupEnrichBlockedCh != nil {
 		close(b.groupEnrichBlockedCh)
@@ -4386,8 +4585,20 @@ func (b *Bridge) cacheJoinedGroupsForGen(groups []*watypes.GroupInfo, gen uint64
 	b.cacheJoinedGroupsForGenRev(groups, gen, nil, fullSync)
 }
 
+type cachedWhatsmeowGroupEntry struct {
+	convID      string
+	chatJID     watypes.JID
+	info        *watypes.GroupInfo
+	expectedRev uint64
+}
+
 func (b *Bridge) cacheJoinedGroupsForGenRev(groups []*watypes.GroupInfo, gen uint64, revsAtStart map[string]uint64, fullSync bool) {
+	_ = b.cacheJoinedGroupsForTokenRev(groups, nil, gen, revsAtStart, fullSync)
+}
+
+func (b *Bridge) cacheJoinedGroupsForTokenRev(groups []*watypes.GroupInfo, token *groupSyncToken, gen uint64, revsAtStart map[string]uint64, fullSync bool) []cachedWhatsmeowGroupEntry {
 	normalized := make(map[string]*watypes.GroupInfo, len(groups))
+	chatJIDByConv := make(map[string]watypes.JID, len(groups))
 	for _, group := range groups {
 		if group == nil || group.JID.IsEmpty() {
 			continue
@@ -4396,15 +4607,17 @@ func (b *Bridge) cacheJoinedGroupsForGenRev(groups []*watypes.GroupInfo, gen uin
 		if chatJID.Server != watypes.GroupServer {
 			continue
 		}
-		normalized[waConversationID(chatJID)] = group
+		convID := waConversationID(chatJID)
+		normalized[convID] = group
+		chatJIDByConv[convID] = chatJID
 	}
 
 	now := time.Now()
 	expiresAt := now.Add(groupEnrichCooldown)
 	b.groupEnrichMu.Lock()
 	defer b.groupEnrichMu.Unlock()
-	if gen < b.joinedGroupsCacheGen || gen < b.groupEnrichGen {
-		return
+	if gen < b.joinedGroupsCacheGen || gen < b.groupEnrichGen || (token != nil && token.ctx != nil && token.ctx.Err() != nil) {
+		return nil
 	}
 	if fullSync || b.joinedGroupsCache == nil || b.joinedGroupsCacheGen != gen {
 		preserved := make(map[string]joinedGroupCacheEntry)
@@ -4424,6 +4637,7 @@ func (b *Bridge) cacheJoinedGroupsForGenRev(groups []*watypes.GroupInfo, gen uin
 			}
 		}
 	}
+	accepted := make([]cachedWhatsmeowGroupEntry, 0, len(normalized))
 	for convID, group := range normalized {
 		curRev := b.groupRevision[convID]
 		if revsAtStart != nil && curRev != revsAtStart[convID] {
@@ -4434,10 +4648,71 @@ func (b *Bridge) cacheJoinedGroupsForGenRev(groups []*watypes.GroupInfo, gen uin
 			rev:       curRev,
 			expiresAt: expiresAt,
 		}
+		accepted = append(accepted, cachedWhatsmeowGroupEntry{
+			convID:      convID,
+			chatJID:     chatJIDByConv[convID],
+			info:        group,
+			expectedRev: curRev,
+		})
 	}
 	if fullSync {
 		b.lastJoinedGroupsSyncAt = now
 		b.lastJoinedGroupsSyncGen = gen
+	}
+	return accepted
+}
+
+func (b *Bridge) syncGroupsToWhatsmeowCache(token groupSyncToken, entries []cachedWhatsmeowGroupEntry) {
+	if b == nil || len(entries) == 0 || !b.isActiveGroupSyncToken(token) {
+		return
+	}
+	cli := token.cli
+	// Plain &whatsmeow.Client{} structs used in unit tests do not initialize
+	// whatsmeow's internal groupCache map; real NewClient instances set BackgroundEventCtx.
+	if cli == nil || cli.Store == nil || cli.BackgroundEventCtx == nil {
+		return
+	}
+	filtered := make([]cachedWhatsmeowGroupEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.info != nil && !b.shouldSuppressLeftGroup(entry.convID) {
+			filtered = append(filtered, entry)
+		}
+	}
+	if len(filtered) == 0 {
+		return
+	}
+	var allLIDPairs []wastore.LIDMapping
+	var allRedactedPhones []wastore.RedactedPhoneEntry
+	b.groupEnrichMu.Lock()
+	if token.gen >= b.groupEnrichGen && (token.ctx == nil || token.ctx.Err() == nil) {
+		for _, entry := range filtered {
+			if b.groupRevision[entry.convID] != entry.expectedRev {
+				continue
+			}
+			cacheCopy := *entry.info
+			if cacheCopy.JID.IsEmpty() {
+				cacheCopy.JID = entry.chatJID
+			}
+			lidPairs, redactedPhones := cli.DangerousInternals().CacheGroupInfo(&cacheCopy, true)
+			for _, mapping := range lidPairs {
+				if !mapping.LID.IsEmpty() && !mapping.PN.IsEmpty() {
+					allLIDPairs = append(allLIDPairs, mapping)
+				}
+			}
+			allRedactedPhones = append(allRedactedPhones, redactedPhones...)
+		}
+	}
+	b.groupEnrichMu.Unlock()
+
+	if len(allLIDPairs) > 0 && cli.Store.LIDs != nil {
+		if err := cli.Store.LIDs.PutManyLIDMappings(token.ctx, allLIDPairs); err != nil {
+			b.logger.Debug().Err(err).Msg("Failed to store WhatsApp group LID mappings")
+		}
+	}
+	if len(allRedactedPhones) > 0 && cli.Store.Contacts != nil {
+		if err := cli.Store.Contacts.PutManyRedactedPhones(token.ctx, allRedactedPhones); err != nil {
+			b.logger.Debug().Err(err).Msg("Failed to store WhatsApp group redacted phones")
+		}
 	}
 }
 
@@ -4537,6 +4812,14 @@ func subjectModeForInput(chatJID watypes.JID, groupName string, hasSubject bool)
 	return subjectModeOmitted
 }
 
+type groupConversationIngressFrame struct {
+	conversationID string
+	chatJID        watypes.JID
+	gen            uint64
+	seq            uint64
+	frame          *IngressFrame
+}
+
 func (b *Bridge) upsertGroupConversationOptions(chatJID watypes.JID, groupName string, opts groupUpsertOptions) (bool, error) {
 	b.mu.RLock()
 	gen := b.clientGeneration
@@ -4545,13 +4828,11 @@ func (b *Bridge) upsertGroupConversationOptions(chatJID watypes.JID, groupName s
 		gen = opts.token.gen
 	}
 	changed, frame, err := b.upsertGroupConversationWithIngress(chatJID, groupName, opts, gen)
-	if frame != nil {
-		_ = b.emitIngress(*frame)
-	}
+	b.deliverGroupConversationIngress(chatJID, frame)
 	return changed, err
 }
 
-func (b *Bridge) upsertGroupConversationWithIngress(chatJID watypes.JID, groupName string, opts groupUpsertOptions, gen uint64) (bool, *IngressFrame, error) {
+func (b *Bridge) upsertGroupConversationWithIngress(chatJID watypes.JID, groupName string, opts groupUpsertOptions, gen uint64) (bool, *groupConversationIngressFrame, error) {
 	if b == nil || b.store == nil || chatJID.IsEmpty() || chatJID.Server != watypes.GroupServer {
 		return false, nil, nil
 	}
@@ -4629,6 +4910,7 @@ func (b *Bridge) upsertGroupConversationWithIngress(chatJID watypes.JID, groupNa
 	case subjectModeHistory:
 		historyCanFill := existingSubjectState == "" || existingSubjectState == "derived"
 		canPromote := historyCanFill && (existing == nil ||
+			existingSubjectState == "derived" ||
 			isRawGroupJIDTitle(chatJID, existing.Name) ||
 			(existingSubjectState == "" && b.isDerivedGroupTitle(existing.Name, existing.Participants)) ||
 			(looksLikeRawIdentifier(existing.Name) && !looksLikeRawIdentifier(subject)))
@@ -4673,8 +4955,8 @@ func (b *Bridge) upsertGroupConversationWithIngress(chatJID watypes.JID, groupNa
 		}
 	}
 
-	var frame *IngressFrame
-	if b.wantsIngress() && (changed || (opts.forceEmitV2 && b.claimV2GroupSyncEmission(conversationID, gen))) {
+	var frame *groupConversationIngressFrame
+	if b.wantsIngress() && (changed || stateChanged || b.needsV2GroupSyncLocked(conversationID, gen, opts.forceEmitV2)) {
 		provenance := nextSubjectState
 		if provenance == "" {
 			if !isRawGroupJIDTitle(chatJID, convo.Name) && !b.isDerivedGroupTitle(convo.Name, convo.Participants) {
@@ -4683,32 +4965,82 @@ func (b *Bridge) upsertGroupConversationWithIngress(chatJID watypes.JID, groupNa
 				provenance = "derived"
 			}
 		}
-		if built, ok := b.buildConversationIngressFrame(chatJID, convo, provenance, len(opts.participants) > 0); ok {
-			frame = built
+		if built, seq, ok := b.buildConversationIngressFrame(chatJID, convo, provenance, len(opts.participants) > 0); ok {
+			frame = &groupConversationIngressFrame{
+				conversationID: conversationID,
+				chatJID:        chatJID,
+				gen:            gen,
+				seq:            seq,
+				frame:          built,
+			}
 		}
 	}
 	return changed, frame, nil
 }
 
-func (b *Bridge) claimV2GroupSyncEmission(conversationID string, gen uint64) bool {
+func (b *Bridge) needsV2GroupSyncLocked(conversationID string, gen uint64, forceEmitV2 bool) bool {
 	b.groupEnrichMu.Lock()
 	defer b.groupEnrichMu.Unlock()
 	if gen < b.groupEnrichGen {
 		return false
 	}
-	if b.v2GroupSyncedGen == nil {
-		b.v2GroupSyncedGen = make(map[string]uint64)
+	if b.v2GroupNeedsEmit[conversationID] {
+		return true
 	}
-	if prev, ok := b.v2GroupSyncedGen[conversationID]; ok && prev >= gen {
+	if !forceEmitV2 {
 		return false
 	}
-	b.v2GroupSyncedGen[conversationID] = gen
-	return true
+	prev, ok := b.v2GroupSyncedGen[conversationID]
+	return !ok || prev < gen
 }
 
-func (b *Bridge) buildConversationIngressFrame(chatJID watypes.JID, convo *db.Conversation, provenance string, participantsSupplied bool) (*IngressFrame, bool) {
+func (b *Bridge) deliverGroupConversationIngressFrames(frames []*groupConversationIngressFrame) {
+	for _, item := range frames {
+		if item == nil {
+			continue
+		}
+		b.deliverGroupConversationIngress(item.chatJID, item)
+	}
+}
+
+func (b *Bridge) deliverGroupConversationIngress(chatJID watypes.JID, item *groupConversationIngressFrame) {
+	if b == nil || item == nil || item.frame == nil {
+		return
+	}
+	err := b.emitIngress(*item.frame)
+	b.groupEnrichMu.Lock()
+	if item.gen >= b.groupEnrichGen {
+		if err == nil {
+			if b.v2GroupSyncedGen == nil {
+				b.v2GroupSyncedGen = make(map[string]uint64)
+			}
+			if b.v2GroupLastSuccessSeq == nil {
+				b.v2GroupLastSuccessSeq = make(map[string]uint64)
+			}
+			if item.seq >= b.v2GroupLastSuccessSeq[item.conversationID] {
+				b.v2GroupLastSuccessSeq[item.conversationID] = item.seq
+				b.v2GroupSyncedGen[item.conversationID] = item.gen
+				if item.seq >= b.v2GroupEmitSeq[item.conversationID] {
+					delete(b.v2GroupNeedsEmit, item.conversationID)
+				}
+			}
+		} else if item.seq > b.v2GroupLastSuccessSeq[item.conversationID] {
+			if b.v2GroupNeedsEmit == nil {
+				b.v2GroupNeedsEmit = make(map[string]bool)
+			}
+			b.v2GroupNeedsEmit[item.conversationID] = true
+			delete(b.v2GroupSyncedGen, item.conversationID)
+		}
+	}
+	b.groupEnrichMu.Unlock()
+	if err != nil {
+		b.logIngressCaptureError("conversation", err)
+	}
+}
+
+func (b *Bridge) buildConversationIngressFrame(chatJID watypes.JID, convo *db.Conversation, provenance string, participantsSupplied bool) (*IngressFrame, uint64, bool) {
 	if convo == nil {
-		return nil, false
+		return nil, 0, false
 	}
 	conversationID := waConversationID(chatJID)
 	epoch := b.nextSessionEpoch()
@@ -4752,13 +5084,13 @@ func (b *Bridge) buildConversationIngressFrame(chatJID watypes.JID, convo *db.Co
 	})
 	if err != nil {
 		b.logger.Debug().Err(err).Str("chat", chatJID.String()).Msg("Failed to marshal WhatsApp conversation ingress frame")
-		return nil, false
+		return nil, 0, false
 	}
 	return &IngressFrame{
 		DedupeKey:  fmt.Sprintf("conv:%s:%s", conversationID, revision),
 		ReceivedAt: time.Now(),
 		Payload:    payload,
-	}, true
+	}, seq, true
 }
 
 // GroupParticipantTitleInput describes a group member for deriving or detecting
