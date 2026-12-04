@@ -1,6 +1,7 @@
 package v2wire
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -31,14 +32,31 @@ type ConversationSeed struct {
 }
 
 // EnsureConversation idempotently returns the v2 conversation for
-// (platform account, normalized remote conversation ID). If a row already
-// exists for that natural key, its metadata is preserved untouched; otherwise
-// the account, local device, conversation, and any seed participants are
-// created so v2-primary callers can immediately submit to the outbox.
+// (platform account, normalized remote conversation ID).
 func EnsureConversation(
 	v2 *sqlite.Store,
 	seed ConversationSeed,
 ) (sqlite.Conversation, error) {
+	return EnsureConversationContext(context.Background(), v2, seed)
+}
+
+// EnsureConversationContext atomically ensures the v2 account, current local
+// installation device (reusing any migrated device), conversation, and seed
+// participants within a single SQLite write transaction.
+//
+// Existing conversation metadata is never overwritten. For Google Messages, a
+// contradicting non-empty peer roster on the current holder of
+// RemoteConversationID is never merged into the old row; instead the old
+// binding is displaced and the wire ID is rebound to a roster-matching thread
+// or assigned to a freshly minted conversation.
+func EnsureConversationContext(
+	ctx context.Context,
+	v2 *sqlite.Store,
+	seed ConversationSeed,
+) (sqlite.Conversation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if v2 == nil {
 		return sqlite.Conversation{}, errors.New("ensure v2 conversation: v2 store is nil")
 	}
@@ -51,47 +69,108 @@ func EnsureConversation(
 		return sqlite.Conversation{}, errors.New("ensure v2 conversation: remote conversation id is empty")
 	}
 
-	nowMS := time.Now().UnixMilli()
-	conversation, err := v2.GetConversationByRemote(accountID, remoteID)
-	if errors.Is(err, sqlite.ErrNotFound) {
-		if err := ensureAccountAndDevice(v2, accountID, bridgeKey, nowMS); err != nil {
-			return sqlite.Conversation{}, err
-		}
-		conversationID, err := mintV2ConversationID(v2, accountID, remoteID)
-		if err != nil {
-			return sqlite.Conversation{}, err
-		}
-		kind := sqlite.ConversationKindDirect
-		if seed.IsGroup {
-			kind = sqlite.ConversationKindGroup
-		}
-		if err := v2.UpsertConversation(sqlite.Conversation{
-			ConversationID:       conversationID,
-			AccountID:            accountID,
-			RemoteConversationID: remoteID,
-			Kind:                 kind,
-			Title:                strings.TrimSpace(seed.Title),
-			NotificationMode:     sqlite.NotificationModeAll,
-			MetadataJSON:         "{}",
-			CreatedAtMS:          nowMS,
-			UpdatedAtMS:          nowMS,
-		}); err != nil {
-			return sqlite.Conversation{}, fmt.Errorf("ensure v2 conversation %q: %w", remoteID, err)
-		}
-		conversation, err = v2.GetConversationByRemote(accountID, remoteID)
-		if err != nil {
-			return sqlite.Conversation{}, fmt.Errorf("load ensured v2 conversation %q: %w", remoteID, err)
-		}
-	} else if err != nil {
-		return sqlite.Conversation{}, fmt.Errorf("lookup v2 conversation %q: %w", remoteID, err)
+	kind := sqlite.ConversationKindDirect
+	if seed.IsGroup {
+		kind = sqlite.ConversationKindGroup
 	}
 
+	nowMS := time.Now().UnixMilli()
+	identities := make([]sqlite.Identity, 0, len(seed.Participants))
 	for _, participant := range seed.Participants {
-		if err := ensureSeedParticipant(v2, accountID, platformKey, conversation.ConversationID, participant, nowMS); err != nil {
-			return sqlite.Conversation{}, err
+		raw := normalizeSeedParticipantRaw(platformKey, participant.Raw)
+		if raw == "" {
+			continue
+		}
+		key, err := v2keys.IdentityKey(accountID, platformKey, raw)
+		if err != nil {
+			continue
+		}
+		identities = append(identities, sqlite.Identity{
+			IdentityID:     v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical),
+			AccountID:      accountID,
+			Kind:           sqlite.IdentityKind(key.Kind),
+			CanonicalValue: key.Canonical,
+			RawValue:       raw,
+			DisplayName:    strings.TrimSpace(participant.Name),
+			IsSelf:         participant.IsSelf,
+			MetadataJSON:   "{}",
+			CreatedAtMS:    nowMS,
+			UpdatedAtMS:    nowMS,
+		})
+	}
+
+	return v2.EnsureSeededConversation(ctx, sqlite.SeedConversationRequest{
+		AccountID:            accountID,
+		BridgeKey:            bridgeKey,
+		RemoteConversationID: remoteID,
+		Kind:                 kind,
+		Title:                strings.TrimSpace(seed.Title),
+		LocalDeviceID:        localDeviceID(accountID),
+		NowMS:                nowMS,
+		RosterAwareRebind:    platformKey == "google",
+		Identities:           identities,
+		MintConversationID: func(salt int) string {
+			if salt == 0 {
+				return v2keys.DeriveID("conversation", accountID, remoteID)
+			}
+			return v2keys.DeriveID(
+				"conversation",
+				accountID,
+				remoteID+"\x1frebind\x1f"+strconv.Itoa(salt),
+			)
+		},
+	})
+}
+
+// NormalizeWhatsAppSeedPeer matches live ingest's whatsAppIdentity
+// normalization: default-server phone JIDs (<digits>[:device]@s.whatsapp.net)
+// normalize to E.164 (+<digits>), while LID JIDs (<digits>[:device]@lid) stay
+// canonical <digits>@lid JIDs.
+func NormalizeWhatsAppSeedPeer(raw string) string {
+	value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "whatsapp:"))
+	if value == "" {
+		return ""
+	}
+	if at := strings.IndexByte(value, '@'); at > 0 {
+		user := value[:at]
+		server := strings.ToLower(strings.TrimSpace(value[at+1:]))
+		if colon := strings.IndexByte(user, ':'); colon >= 0 {
+			user = user[:colon]
+		}
+		if server == "s.whatsapp.net" && allASCIIDigits(user) {
+			return "+" + user
+		}
+		if user != "" && server != "" {
+			return user + "@" + server
 		}
 	}
-	return conversation, nil
+	return value
+}
+
+func normalizeSeedParticipantRaw(platformKey, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if platformKey == "whatsapp" {
+		return NormalizeWhatsAppSeedPeer(trimmed)
+	}
+	if platformKey == "signal" {
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "signal:"))
+	}
+	return trimmed
+}
+
+func allASCIIDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveV2Platform(platform string) (accountID, platformKey, bridgeKey string, err error) {
@@ -105,97 +184,4 @@ func resolveV2Platform(platform string) (accountID, platformKey, bridgeKey strin
 	default:
 		return "", "", "", fmt.Errorf("%w: unsupported platform %q", ErrPlatformNotSendable, platform)
 	}
-}
-
-func ensureAccountAndDevice(v2 *sqlite.Store, accountID, bridgeKey string, nowMS int64) error {
-	if _, err := v2.GetAccount(accountID); errors.Is(err, sqlite.ErrNotFound) {
-		if err := v2.UpsertAccount(sqlite.Account{
-			AccountID:   accountID,
-			BridgeKey:   bridgeKey,
-			DisplayName: accountID,
-			Mode:        sqlite.AccountModeLive,
-			Enabled:     true,
-			ConfigJSON:  "{}",
-			CreatedAtMS: nowMS,
-			UpdatedAtMS: nowMS,
-		}); err != nil {
-			return fmt.Errorf("ensure v2 account %q: %w", accountID, err)
-		}
-	} else if err != nil {
-		return fmt.Errorf("lookup v2 account %q: %w", accountID, err)
-	}
-	return ensureLocalDevice(v2, accountID, nowMS)
-}
-
-func mintV2ConversationID(v2 *sqlite.Store, accountID, remoteID string) (string, error) {
-	candidate := v2keys.DeriveID("conversation", accountID, remoteID)
-	for salt := 1; ; salt++ {
-		_, err := v2.GetConversation(candidate)
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return candidate, nil
-		}
-		if err != nil {
-			return "", fmt.Errorf("check v2 conversation id %q: %w", candidate, err)
-		}
-		candidate = v2keys.DeriveID(
-			"conversation",
-			accountID,
-			remoteID+"\x1frebind\x1f"+strconv.Itoa(salt),
-		)
-	}
-}
-
-func ensureSeedParticipant(
-	v2 *sqlite.Store,
-	accountID string,
-	platformKey string,
-	conversationID string,
-	participant ParticipantSeed,
-	nowMS int64,
-) error {
-	raw := strings.TrimSpace(participant.Raw)
-	if raw == "" {
-		return nil
-	}
-	key, err := v2keys.IdentityKey(accountID, platformKey, raw)
-	if err != nil {
-		return nil
-	}
-	kind := sqlite.IdentityKind(key.Kind)
-	identity, err := v2.GetIdentityByCanonical(accountID, kind, key.Canonical)
-	if errors.Is(err, sqlite.ErrNotFound) {
-		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
-		if err := v2.UpsertIdentity(sqlite.Identity{
-			IdentityID:     identityID,
-			AccountID:      accountID,
-			Kind:           kind,
-			CanonicalValue: key.Canonical,
-			RawValue:       raw,
-			DisplayName:    strings.TrimSpace(participant.Name),
-			IsSelf:         participant.IsSelf,
-			MetadataJSON:   "{}",
-			CreatedAtMS:    nowMS,
-			UpdatedAtMS:    nowMS,
-		}); err != nil {
-			return fmt.Errorf("ensure v2 identity %q: %w", key.Canonical, err)
-		}
-		identity, err = v2.GetIdentityByCanonical(accountID, kind, key.Canonical)
-		if err != nil {
-			return fmt.Errorf("load ensured v2 identity %q: %w", key.Canonical, err)
-		}
-	} else if err != nil {
-		return fmt.Errorf("lookup v2 identity %q: %w", key.Canonical, err)
-	}
-	_, err = v2.EnsureConversationParticipant(sqlite.ConversationParticipant{
-		AccountID:      accountID,
-		ConversationID: conversationID,
-		IdentityID:     identity.IdentityID,
-		Role:           sqlite.ParticipantRoleMember,
-		DisplayName:    strings.TrimSpace(participant.Name),
-		IsActive:       true,
-	})
-	if err != nil {
-		return fmt.Errorf("ensure v2 participant %q: %w", identity.IdentityID, err)
-	}
-	return nil
 }

@@ -363,25 +363,34 @@ func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeou
 	}
 }
 
+// ensureConversationTimeout aligns with Google Messages' lookup + payload grace
+// (11-15s observed) and the web UI's 30s abort timer while preserving caller
+// context cancellation.
+const ensureConversationTimeout = 30 * time.Second
+
 // ConversationTarget mirrors the daemon's /api/new-conversation response.
 type ConversationTarget struct {
 	ConversationID string `json:"conversation_id"`
 	Name           string `json:"name"`
+	SourcePlatform string `json:"source_platform,omitempty"`
 }
 
-// EnsureConversation resolves or creates a direct conversation on the running
-// daemon via POST /api/new-conversation.
+// EnsureConversation resolves or creates a conversation on the running daemon
+// via POST /api/new-conversation. recipient may be a phone number or a typed
+// platform address (WhatsApp JID/LID/group, Signal UUID/ACI/group).
 func (c *Client) EnsureConversation(
 	ctx context.Context,
-	phoneNumber string,
+	recipient string,
 	platform string,
 ) (ConversationTarget, error) {
+	recipient = strings.TrimSpace(recipient)
 	payload := map[string]string{
-		"phone_number": phoneNumber,
+		"phone_number": recipient,
+		"recipient":    recipient,
 		"platform":     platform,
 	}
 	var result ConversationTarget
-	if err := c.postJSON(ctx, "/api/new-conversation", payload, &result); err != nil {
+	if err := c.postJSONWithClient(ctx, c.ensureConversationHTTP(), "/api/new-conversation", payload, &result); err != nil {
 		return ConversationTarget{}, err
 	}
 	result.ConversationID = strings.TrimSpace(result.ConversationID)
@@ -638,6 +647,20 @@ func (c *Client) attachmentHTTP() *http.Client {
 	return &client
 }
 
+// ensureConversationHTTP is c.HTTP with the conversation-lookup timeout.
+func (c *Client) ensureConversationHTTP() *http.Client {
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	if client.Timeout > 0 && client.Timeout < ensureConversationTimeout {
+		client.Timeout = ensureConversationTimeout
+	} else if client.Timeout == 0 {
+		client.Timeout = ensureConversationTimeout
+	}
+	return &client
+}
+
 // IsConnectionRefused reports whether err means nothing was listening, so a
 // request certainly did not reach the daemon.
 func IsConnectionRefused(err error) bool {
@@ -645,6 +668,10 @@ func IsConnectionRefused(err error) bool {
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, payload any, target any) error {
+	return c.postJSONWithClient(ctx, c.HTTP, path, payload, target)
+}
+
+func (c *Client) postJSONWithClient(ctx context.Context, httpClient *http.Client, path string, payload any, target any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode local API request: %w", err)
@@ -655,7 +682,10 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, target 
 	}
 	request.Header.Set("Content-Type", "application/json")
 	c.authorize(request)
-	response, err := c.HTTP.Do(request)
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}

@@ -254,28 +254,24 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 
 		var (
-			conversationID string
-			ensurePhone    string
+			conversationID  string
+			ensureRecipient string
 		)
 		switch platform {
 		case "whatsapp":
-			id, _, number, isGroup, err := canonicalWhatsAppDirectConversation(recipient)
+			id, _, _, _, err := canonicalWhatsAppDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
-			if !isGroup {
-				ensurePhone = number
-			}
+			ensureRecipient = id
 		case "signal":
-			id, _, number, isGroup, err := canonicalSignalDirectConversation(recipient)
+			id, _, _, _, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
-			if !isGroup {
-				ensurePhone = number
-			}
+			ensureRecipient = id
 		case "sms":
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
@@ -285,10 +281,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
 			}
 			if conversation != nil {
-				conversationID = conversation.ConversationID
-			} else {
-				ensurePhone = recipient
+				conversationID = strings.TrimSpace(conversation.ConversationID)
 			}
+			ensureRecipient = recipient
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
@@ -297,18 +292,48 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
-		if ensurePhone != "" && (conversationID == "" || status.V2Primary) {
-			target, err := daemon.EnsureConversation(ctx, ensurePhone, platform)
+		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
+			conversationID = ""
+		}
+		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
+			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
 			if err != nil {
 				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
 			}
-			conversationID = target.ConversationID
+			conversationID = strings.TrimSpace(target.ConversationID)
+		}
+		if strings.TrimSpace(conversationID) == "" {
+			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
 		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
+}
+
+func isUsableCachedSMSConversationID(id string, v2Primary bool) bool {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return false
+	}
+	isV2 := isHexV2ConversationID(trimmed)
+	if v2Primary {
+		return isV2
+	}
+	return !isV2
+}
+
+func isHexV2ConversationID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFunc {

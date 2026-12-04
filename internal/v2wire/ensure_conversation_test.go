@@ -1,8 +1,10 @@
 package v2wire
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -25,10 +27,10 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	created, err := EnsureConversation(store, ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: "3105",
-		Title:                "David Charron",
+		Title:                "Alex Rivera",
 		Participants: []ParticipantSeed{{
-			Raw:  "+15105049554",
-			Name: "David Charron",
+			Raw:  "+15555550101",
+			Name: "Alex Rivera",
 		}},
 	})
 	if err != nil {
@@ -41,7 +43,7 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	if created.AccountID != googleAccountID || created.RemoteConversationID != "3105" {
 		t.Fatalf("unexpected created conversation: %+v", created)
 	}
-	if created.Title != "David Charron" || created.Kind != sqlite.ConversationKindDirect {
+	if created.Title != "Alex Rivera" || created.Kind != sqlite.ConversationKindDirect {
 		t.Fatalf("unexpected title/kind: %+v", created)
 	}
 
@@ -49,8 +51,8 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(): %v", err)
 	}
-	if len(peers) != 1 || peers[0].CanonicalValue != "+15105049554" {
-		t.Fatalf("peers = %+v, want [+15105049554]", peers)
+	if len(peers) != 1 || peers[0].CanonicalValue != "+15555550101" {
+		t.Fatalf("peers = %+v, want [+15555550101]", peers)
 	}
 
 	// Mutate existing conversation metadata, then ensure again: existing row
@@ -65,10 +67,10 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	reused, err := EnsureConversation(store, ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: "3105",
-		Title:                "+15105049554",
+		Title:                "+15555550101",
 		Participants: []ParticipantSeed{{
-			Raw:  "+15105049554",
-			Name: "+15105049554",
+			Raw:  "+15555550101",
+			Name: "+15555550101",
 		}},
 	})
 	if err != nil {
@@ -82,19 +84,184 @@ func TestEnsureConversationCreatesAndPreservesExistingMetadata(t *testing.T) {
 	}
 }
 
-func TestEnsureConversationStepsPastPrimaryKeyCollision(t *testing.T) {
+func TestEnsureConversationReusesMigratedCurrentLocalDevice(t *testing.T) {
 	store := openTestV2Store(t)
 
-	// Simulate a displaced conversation that still holds the default derived
-	// primary key for remote ID "42" while currently bound to another remote ID.
+	// Simulate a migrated account whose current local installation device uses
+	// a derived ID rather than local-primary:<account>.
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   googleAccountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	migratedDeviceID := v2keys.DeriveID("device", googleAccountID, "migrated-local")
+	if err := store.UpsertDevice(sqlite.Device{
+		DeviceID:    migratedDeviceID,
+		AccountID:   googleAccountID,
+		Kind:        sqlite.DeviceKindLocalInstallation,
+		DisplayName: "Migrated OpenMessage",
+		State:       sqlite.DeviceStateActive,
+		IsCurrent:   true,
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertDevice(): %v", err)
+	}
+
+	ensured, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "4201",
+		Title:                "Jordan Lee",
+		Participants:         []ParticipantSeed{{Raw: "+15555550102", Name: "Jordan Lee"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation() on migrated account: %v", err)
+	}
+	if ensured.RemoteConversationID != "4201" {
+		t.Fatalf("remote_conversation_id = %q, want 4201", ensured.RemoteConversationID)
+	}
+	devices, err := store.ListDevices(googleAccountID)
+	if err != nil {
+		t.Fatalf("ListDevices(): %v", err)
+	}
+	if len(devices) != 1 || devices[0].DeviceID != migratedDeviceID {
+		t.Fatalf("devices = %+v, want only migrated device %q", devices, migratedDeviceID)
+	}
+}
+
+func TestEnsureConversationGoogleGroupContradictionDisplacesWithoutPollutingOldRoster(t *testing.T) {
+	store := openTestV2Store(t)
+
+	oldGroup, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "77",
+		Title:                "Original Group",
+		IsGroup:              true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550111", Name: "Alex Rivera"},
+			{Raw: "+15555550112", Name: "Jordan Lee"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(oldGroup): %v", err)
+	}
+
+	// Simulate phone restore reusing remote ID "77" for a disjoint group.
+	newGroup, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "77",
+		Title:                "Restored Group",
+		IsGroup:              true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550113", Name: "Casey Morgan"},
+			{Raw: "+15555550114", Name: "Riley Quinn"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(newGroup): %v", err)
+	}
+	if newGroup.ConversationID == oldGroup.ConversationID {
+		t.Fatalf("expected disjoint group to mint/rebind separate conversation, got same id %q", newGroup.ConversationID)
+	}
+	if newGroup.RemoteConversationID != "77" {
+		t.Fatalf("newGroup.RemoteConversationID = %q, want 77", newGroup.RemoteConversationID)
+	}
+
+	// Old group must be displaced AND keep its exact original roster so a queued
+	// message for oldGroup can never satisfy the wrong-recipient guard on newGroup.
+	reloadedOld, err := store.GetConversation(oldGroup.ConversationID)
+	if err != nil {
+		t.Fatalf("GetConversation(oldGroup): %v", err)
+	}
+	wantDisplaced := sqlite.DisplacedRemoteIDPrefix + "77:" + oldGroup.ConversationID
+	if reloadedOld.RemoteConversationID != wantDisplaced {
+		t.Fatalf("oldGroup.RemoteConversationID = %q, want %q", reloadedOld.RemoteConversationID, wantDisplaced)
+	}
+	oldPeers, err := store.ListConversationPeerIdentities(googleAccountID, oldGroup.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(oldGroup): %v", err)
+	}
+	if len(oldPeers) != 2 {
+		t.Fatalf("oldGroup peer count = %d, want 2 (roster polluted: %+v)", len(oldPeers), oldPeers)
+	}
+	for _, peer := range oldPeers {
+		if peer.CanonicalValue != "+15555550111" && peer.CanonicalValue != "+15555550112" {
+			t.Fatalf("oldGroup roster polluted with %q", peer.CanonicalValue)
+		}
+	}
+
+	newPeers, err := store.ListConversationPeerIdentities(googleAccountID, newGroup.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(newGroup): %v", err)
+	}
+	if len(newPeers) != 2 {
+		t.Fatalf("newGroup peer count = %d, want 2: %+v", len(newPeers), newPeers)
+	}
+}
+
+func TestEnsureConversationGoogleRebindsDisplacedThreadByRoster(t *testing.T) {
+	store := openTestV2Store(t)
+
+	original, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "2764",
+		Title:                "Alex Rivera",
+		Participants:         []ParticipantSeed{{Raw: "+15555550101", Name: "Alex Rivera"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(original): %v", err)
+	}
+	if _, err := store.DisplaceConversationRemoteID(googleAccountID, "2764", 2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+
+	rebound, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "2655",
+		Title:                "+15555550101",
+		Participants:         []ParticipantSeed{{Raw: "+15555550101", Name: "+15555550101"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(rebind): %v", err)
+	}
+	if rebound.ConversationID != original.ConversationID {
+		t.Fatalf("rebound conversation_id = %q, want original %q", rebound.ConversationID, original.ConversationID)
+	}
+	if rebound.RemoteConversationID != "2655" {
+		t.Fatalf("rebound remote_conversation_id = %q, want 2655", rebound.RemoteConversationID)
+	}
+	if rebound.Title != "Alex Rivera" {
+		t.Fatalf("rebound title = %q, want preserved Alex Rivera", rebound.Title)
+	}
+}
+
+func TestEnsureConversationStepsPastPrimaryKeyCollisionDeterministicID(t *testing.T) {
+	store := openTestV2Store(t)
+
 	collidingID := v2keys.DeriveID("conversation", googleAccountID, "42")
-	if err := ensureAccountAndDevice(store, googleAccountID, "google_messages", 1000); err != nil {
-		t.Fatalf("ensureAccountAndDevice(): %v", err)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   googleAccountID,
+		BridgeKey:   "google_messages",
+		DisplayName: googleAccountID,
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
 	}
 	if err := store.UpsertConversation(sqlite.Conversation{
 		ConversationID:       collidingID,
 		AccountID:            googleAccountID,
-		RemoteConversationID: "displaced:42",
+		RemoteConversationID: sqlite.DisplacedRemoteIDPrefix + "42:" + collidingID,
 		Kind:                 sqlite.ConversationKindDirect,
 		Title:                "Former Holder",
 		NotificationMode:     sqlite.NotificationModeAll,
@@ -113,15 +280,94 @@ func TestEnsureConversationStepsPastPrimaryKeyCollision(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureConversation(): %v", err)
 	}
-	if ensured.ConversationID == collidingID {
-		t.Fatalf("expected collision step-past ID, got colliding %q", collidingID)
+	wantDeterministic := v2keys.DeriveID("conversation", googleAccountID, "42\x1frebind\x1f1")
+	if ensured.ConversationID != wantDeterministic {
+		t.Fatalf("conversation_id = %q, want deterministic collision ID %q", ensured.ConversationID, wantDeterministic)
+	}
+	if len(ensured.ConversationID) != 32 {
+		t.Fatalf("conversation_id length = %d, want 32-hex", len(ensured.ConversationID))
 	}
 	if ensured.RemoteConversationID != "42" {
 		t.Fatalf("remote_conversation_id = %q, want 42", ensured.RemoteConversationID)
 	}
 }
 
-func TestEnsureConversationValidation(t *testing.T) {
+func TestEnsureConversationConcurrentCreationIsAtomic(t *testing.T) {
+	store := openTestV2Store(t)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	ids := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			conv, err := EnsureConversation(store, ConversationSeed{
+				Platform:             "whatsapp",
+				RemoteConversationID: "whatsapp:15555550109@s.whatsapp.net",
+				Title:                "Concurrent Peer",
+				Participants:         []ParticipantSeed{{Raw: "15555550109@s.whatsapp.net", Name: "Concurrent Peer"}},
+			})
+			ids[idx] = conv.ConversationID
+			errs[idx] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	wantID := v2keys.DeriveID("conversation", whatsappAccountID, "whatsapp:15555550109@s.whatsapp.net")
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d err = %v", i, errs[i])
+		}
+		if ids[i] != wantID {
+			t.Fatalf("worker %d id = %q, want %q", i, ids[i], wantID)
+		}
+	}
+}
+
+func TestEnsureConversationWhatsAppNormalizesPhoneJIDToE164AndPreservesLID(t *testing.T) {
+	store := openTestV2Store(t)
+
+	phoneConv, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "whatsapp",
+		RemoteConversationID: "whatsapp:15555550105@s.whatsapp.net",
+		Title:                "Alex Rivera",
+		Participants:         []ParticipantSeed{{Raw: "15555550105:2@s.whatsapp.net", Name: "Alex Rivera"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(whatsapp phone): %v", err)
+	}
+	phonePeers, err := store.ListConversationPeerIdentities(whatsappAccountID, phoneConv.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(phone): %v", err)
+	}
+	if len(phonePeers) != 1 || phonePeers[0].Kind != sqlite.IdentityKindE164 || phonePeers[0].CanonicalValue != "+15555550105" {
+		t.Fatalf("whatsapp phone peers = %+v, want e164 +15555550105", phonePeers)
+	}
+
+	lidConv, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "whatsapp",
+		RemoteConversationID: "whatsapp:999000111@lid",
+		Title:                "LID Contact",
+		Participants:         []ParticipantSeed{{Raw: "999000111:4@lid", Name: "LID Contact"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(whatsapp lid): %v", err)
+	}
+	lidPeers, err := store.ListConversationPeerIdentities(whatsappAccountID, lidConv.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(lid): %v", err)
+	}
+	if len(lidPeers) != 1 || lidPeers[0].Kind != sqlite.IdentityKindJID || lidPeers[0].CanonicalValue != "999000111@lid" {
+		t.Fatalf("whatsapp lid peers = %+v, want jid 999000111@lid", lidPeers)
+	}
+}
+
+func TestEnsureConversationValidationAndCanceledContextRollback(t *testing.T) {
 	store := openTestV2Store(t)
 
 	if _, err := EnsureConversation(nil, ConversationSeed{Platform: "sms", RemoteConversationID: "1"}); err == nil {
@@ -132,5 +378,19 @@ func TestEnsureConversationValidation(t *testing.T) {
 	}
 	if _, err := EnsureConversation(store, ConversationSeed{Platform: "telegram", RemoteConversationID: "1"}); !errors.Is(err, ErrPlatformNotSendable) {
 		t.Fatalf("err = %v, want ErrPlatformNotSendable", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := EnsureConversationContext(canceledCtx, store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "999",
+		Title:                "Should Roll Back",
+		Participants:         []ParticipantSeed{{Raw: "+15555550119", Name: "Should Roll Back"}},
+	}); err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+	if _, err := store.GetConversationByRemote(googleAccountID, "999"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("expected no conversation after canceled tx, got err=%v", err)
 	}
 }

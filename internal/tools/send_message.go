@@ -91,12 +91,12 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				if v2.V2Primary {
 					var participants []v2wire.ParticipantSeed
 					if !isGroup {
-						peerRaw := strings.TrimPrefix(conversationID, "whatsapp:")
+						peerRaw := v2wire.NormalizeWhatsAppSeedPeer(conversationID)
 						if peerRaw != "" {
 							participants = append(participants, v2wire.ParticipantSeed{Raw: peerRaw, Name: name})
 						}
 					}
-					ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+					ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 						Platform:             "whatsapp",
 						RemoteConversationID: conversationID,
 						Title:                name,
@@ -144,7 +144,7 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 					if !isGroup && number != "" {
 						participants = append(participants, v2wire.ParticipantSeed{Raw: number, Name: name})
 					}
-					ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+					ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 						Platform:             "signal",
 						RemoteConversationID: conversationID,
 						Title:                name,
@@ -201,7 +201,7 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			if v2 != nil {
 				targetID := conv.GetConversationID()
 				if v2.V2Primary {
-					ensured, err := ensureV2GoogleConversation(v2, conv, recipient)
+					ensured, err := ensureV2GoogleConversation(ctx, v2, conv, recipient)
 					if err != nil {
 						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 					}
@@ -388,7 +388,7 @@ func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
 	})
 }
 
-func ensureV2GoogleConversation(v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
+func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
 	if v2 == nil || v2.V2Store == nil {
 		return "", fmt.Errorf("v2 store is unavailable")
 	}
@@ -401,10 +401,13 @@ func ensureV2GoogleConversation(v2 *V2Dependencies, conv *gmproto.Conversation, 
 		}
 		number := ""
 		if id := p.GetID(); id != nil {
-			number = id.GetNumber()
+			number = strings.TrimSpace(id.GetNumber())
 		}
 		if number == "" {
-			number = p.GetFormattedNumber()
+			number = strings.TrimSpace(p.GetFormattedNumber())
+		}
+		if canonical, ok := canonicalE164Phone(number); ok {
+			number = canonical
 		}
 		if !p.GetIsMe() {
 			if title == "" {
@@ -424,28 +427,49 @@ func ensureV2GoogleConversation(v2 *V2Dependencies, conv *gmproto.Conversation, 
 	}
 	if !hasPeer {
 		for _, phone := range fallbackPhones {
-			if trimmed := strings.TrimSpace(phone); trimmed != "" {
+			if canonical, ok := canonicalE164Phone(phone); ok {
 				if title == "" {
-					title = trimmed
+					title = canonical
 				}
 				participants = append(participants, v2wire.ParticipantSeed{
-					Raw:  trimmed,
+					Raw:  canonical,
 					Name: title,
 				})
 			}
 		}
 	}
-	ensured, err := v2wire.EnsureConversation(v2.V2Store, v2wire.ConversationSeed{
+	ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
-		IsGroup:              conv.GetIsGroupChat() || len(fallbackPhones) > 1,
+		IsGroup:              conv.GetIsGroupChat(),
 		Participants:         participants,
 	})
 	if err != nil {
 		return "", err
 	}
 	return ensured.ConversationID, nil
+}
+
+func canonicalE164Phone(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "+") {
+		return "", false
+	}
+	var digits strings.Builder
+	for _, r := range trimmed[1:] {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return "", false
+		}
+	}
+	if digits.Len() < 8 || digits.Len() > 15 {
+		return "", false
+	}
+	return "+" + digits.String(), true
 }
 
 func firstNonEmpty(values ...string) string {

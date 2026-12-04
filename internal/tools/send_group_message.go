@@ -65,9 +65,29 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if err := json.Unmarshal([]byte(phonesRaw), &phones); err != nil {
 			return errorResult(fmt.Sprintf("phone_numbers must be a JSON array of strings: %v", err)), nil
 		}
-		if len(phones) < 2 {
-			return errorResult("phone_numbers must contain at least 2 numbers for a group message"), nil
+		distinctPhones := make([]string, 0, len(phones))
+		seenPhones := make(map[string]struct{}, len(phones))
+		for _, p := range phones {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			key := trimmed
+			if canonical, ok := canonicalE164Phone(trimmed); ok {
+				key = canonical
+			} else if digits := digitsOnly(trimmed); digits != "" {
+				key = digits
+			}
+			if _, dup := seenPhones[key]; dup {
+				continue
+			}
+			seenPhones[key] = struct{}{}
+			distinctPhones = append(distinctPhones, trimmed)
 		}
+		if len(distinctPhones) < 2 {
+			return errorResult("phone_numbers must contain at least 2 distinct numbers for a group message"), nil
+		}
+		phones = distinctPhones
 		if v2 != nil {
 			conv, err := getOrCreateGoogleGroupConversationV2(a, phones)
 			if err != nil {
@@ -81,7 +101,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			}
 			targetID := conv.GetConversationID()
 			if v2.V2Primary {
-				ensured, err := ensureV2GoogleConversation(v2, conv, phones...)
+				ensured, err := ensureV2GoogleConversation(ctx, v2, conv, phones...)
 				if err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}

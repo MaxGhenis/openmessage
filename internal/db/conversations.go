@@ -75,6 +75,30 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 	return err
 }
 
+// InsertConversationIfAbsent inserts a legacy conversation only when no row
+// with the same conversation_id exists, preserving existing participants,
+// unread counts, and recency untouched. Reports whether a row was inserted.
+func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
+	res, err := s.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		ON CONFLICT(conversation_id) DO NOTHING
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 func (s *Store) GetConversation(id string) (*Conversation, error) {
 	c := &Conversation{}
 	err := s.db.QueryRow(`

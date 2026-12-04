@@ -35,11 +35,17 @@ import (
 	"github.com/maxghenis/openmessage/internal/readsource"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
-var getOrCreateGoogleConversationWeb = func(cli *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
+var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
 		Numbers: app.NewContactNumbers([]string{phone}),
 	})
@@ -2272,13 +2278,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			PhoneNumber string `json:"phone_number"`
+			Recipient   string `json:"recipient"`
 			Platform    string `json:"platform"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
-		if req.PhoneNumber == "" {
+		rawRecipient := strings.TrimSpace(req.Recipient)
+		if rawRecipient == "" {
+			rawRecipient = strings.TrimSpace(req.PhoneNumber)
+		}
+		if rawRecipient == "" {
 			httpError(w, "phone_number is required", 400)
 			return
 		}
@@ -2287,40 +2298,41 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			platform = "sms"
 		}
 
-		// WhatsApp and Signal route by explicit identifier (JID / E.164
-		// account), so the thread can be created locally without the platform
-		// being connected; the first send resolves the recipient. SMS goes
-		// through Google Messages, which owns conversation creation.
+		// WhatsApp and Signal route by explicit identifier (JID / LID / group /
+		// E.164 / Signal ACI), so the thread can be created locally without the
+		// platform being connected; the first send resolves the recipient. SMS
+		// goes through Google Messages, which owns conversation creation.
 		if platform == "whatsapp" || platform == "signal" {
-			number, err := normalizeInternationalNumber(req.PhoneNumber)
+			target, err := resolveLocalNewConversationTarget(platform, rawRecipient)
 			if err != nil {
 				httpError(w, err.Error(), 400)
 				return
 			}
-			convoID := "signal:" + number
-			peerRaw := number
-			if platform == "whatsapp" {
-				jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
-				convoID = "whatsapp:" + jid
-				peerRaw = jid
+			name := ""
+			if target.lookupNumber != "" {
+				name = contactNameForNumber(store, target.lookupNumber)
+			}
+			if name == "" {
+				name = target.defaultName
 			}
 			if opts.V2Primary {
 				if opts.V2 == nil || opts.V2.V2Store == nil {
 					httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
 					return
 				}
-				name := contactNameForNumber(store, number)
-				if name == "" {
-					name = number
-				}
-				ensured, err := v2wire.EnsureConversation(opts.V2.V2Store, v2wire.ConversationSeed{
-					Platform:             platform,
-					RemoteConversationID: convoID,
-					Title:                name,
-					Participants: []v2wire.ParticipantSeed{{
-						Raw:  peerRaw,
+				var participants []v2wire.ParticipantSeed
+				if !target.isGroup && target.peerRaw != "" {
+					participants = append(participants, v2wire.ParticipantSeed{
+						Raw:  target.peerRaw,
 						Name: name,
-					}},
+					})
+				}
+				ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
+					Platform:             platform,
+					RemoteConversationID: target.convoID,
+					Title:                name,
+					IsGroup:              target.isGroup,
+					Participants:         participants,
 				})
 				if err != nil {
 					httpError(w, "create conversation: "+err.Error(), 500)
@@ -2334,39 +2346,55 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				writeJSON(w, map[string]any{
 					"conversation_id": ensured.ConversationID,
 					"name":            displayName,
+					"source_platform": platform,
 				})
 				return
 			}
-			if existing, err := store.GetConversation(convoID); err == nil && existing != nil {
+			if existing, err := store.GetConversation(target.convoID); err == nil && existing != nil {
+				existingPlatform := existing.SourcePlatform
+				if existingPlatform == "" {
+					existingPlatform = platform
+				}
 				writeJSON(w, map[string]any{
 					"conversation_id": existing.ConversationID,
 					"name":            existing.Name,
+					"source_platform": existingPlatform,
 				})
 				return
 			}
-			name := contactNameForNumber(store, number)
-			if name == "" {
-				name = number
+			participantsJSON := "[]"
+			if !target.isGroup && target.peerRaw != "" {
+				encoded, err := json.Marshal([]map[string]any{{"name": name, "number": target.peerRaw}})
+				if err != nil {
+					httpError(w, "encode participants: "+err.Error(), 500)
+					return
+				}
+				participantsJSON = string(encoded)
 			}
-			participants, err := json.Marshal([]map[string]any{{"name": name, "number": number}})
-			if err != nil {
-				httpError(w, "encode participants: "+err.Error(), 500)
-				return
-			}
-			if err := store.UpsertConversation(&db.Conversation{
-				ConversationID: convoID,
+			inserted, err := store.InsertConversationIfAbsent(&db.Conversation{
+				ConversationID: target.convoID,
 				Name:           name,
-				Participants:   string(participants),
+				IsGroup:        target.isGroup,
+				Participants:   participantsJSON,
 				LastMessageTS:  time.Now().UnixMilli(),
 				SourcePlatform: platform,
-			}); err != nil {
+			})
+			if err != nil {
 				httpError(w, "create conversation: "+err.Error(), 500)
 				return
 			}
-			publishConversations()
+			displayName := name
+			if !inserted {
+				if existing, err := store.GetConversation(target.convoID); err == nil && existing != nil && existing.Name != "" {
+					displayName = existing.Name
+				}
+			} else {
+				publishConversations()
+			}
 			writeJSON(w, map[string]any{
-				"conversation_id": convoID,
-				"name":            name,
+				"conversation_id": target.convoID,
+				"name":            displayName,
+				"source_platform": platform,
 			})
 			return
 		}
@@ -2381,7 +2409,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		convResp, err := getOrCreateGoogleConversationWeb(cli, req.PhoneNumber)
+		convResp, err := getOrCreateGoogleConversationWeb(r.Context(), cli, rawRecipient)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -2400,20 +2428,23 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, fmt.Sprintf("Google Messages returned no conversation ID (status: %s)", convResp.GetStatus().String()), 502)
 			return
 		}
-		name := req.PhoneNumber
+		name := rawRecipient
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasPeerParticipant := false
-		// Try to get a name and participant roster from Google's response
+		// Try to get a name and canonical participant roster from Google's response
 		for _, p := range conv.GetParticipants() {
 			if p == nil {
 				continue
 			}
 			number := ""
 			if id := p.GetID(); id != nil {
-				number = id.GetNumber()
+				number = strings.TrimSpace(id.GetNumber())
 			}
 			if number == "" {
-				number = p.GetFormattedNumber()
+				number = strings.TrimSpace(p.GetFormattedNumber())
+			}
+			if normalized, normErr := normalizeInternationalNumber(number); normErr == nil {
+				number = normalized
 			}
 			if !p.GetIsMe() {
 				if fn := p.GetFormattedNumber(); fn != "" {
@@ -2434,11 +2465,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				})
 			}
 		}
+		// Only seed the fallback recipient when it normalizes to canonical E.164
+		// so an incomplete Google response never stores a local-format username
+		// that the dispatch roster guard would later reject against E.164.
 		if !hasPeerParticipant {
-			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
-				Raw:  req.PhoneNumber,
-				Name: name,
-			})
+			if canonicalFallback, normErr := normalizeInternationalNumber(rawRecipient); normErr == nil {
+				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+					Raw:  canonicalFallback,
+					Name: name,
+				})
+			}
 		}
 
 		if opts.V2Primary {
@@ -2446,7 +2482,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			ensured, err := v2wire.EnsureConversation(opts.V2.V2Store, v2wire.ConversationSeed{
+			ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
 				Platform:             "sms",
 				RemoteConversationID: convoID,
 				Title:                name,
@@ -2465,21 +2501,38 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			writeJSON(w, map[string]any{
 				"conversation_id": ensured.ConversationID,
 				"name":            displayName,
+				"source_platform": "sms",
 			})
 			return
 		}
 
-		// Upsert into local DB so it shows in the sidebar
-		store.UpsertConversation(&db.Conversation{
+		// Insert into local DB only when absent so an existing thread outside
+		// a bounded lookup retains its participants, unread count, and recency.
+		inserted, err := store.InsertConversationIfAbsent(&db.Conversation{
 			ConversationID: convoID,
 			Name:           name,
+			IsGroup:        conv.GetIsGroupChat(),
+			Participants:   "[]",
 			LastMessageTS:  time.Now().UnixMilli(),
+			SourcePlatform: "sms",
 		})
-		publishConversations()
+		if err != nil {
+			httpError(w, "create conversation: "+err.Error(), 500)
+			return
+		}
+		displayName := name
+		if !inserted {
+			if existing, err := store.GetConversation(convoID); err == nil && existing != nil && existing.Name != "" {
+				displayName = existing.Name
+			}
+		} else {
+			publishConversations()
+		}
 
 		writeJSON(w, map[string]any{
 			"conversation_id": convoID,
-			"name":            name,
+			"name":            displayName,
+			"source_platform": "sms",
 		})
 	})
 
@@ -3836,6 +3889,117 @@ func normalizeInternationalNumber(raw string) (string, error) {
 		return "", errors.New("include the country code, e.g. +14155551234")
 	}
 	return "+" + number, nil
+}
+
+type localNewConversationTarget struct {
+	convoID      string
+	peerRaw      string
+	lookupNumber string
+	defaultName  string
+	isGroup      bool
+}
+
+func resolveLocalNewConversationTarget(platform, rawRecipient string) (localNewConversationTarget, error) {
+	raw := strings.TrimSpace(rawRecipient)
+	if raw == "" {
+		return localNewConversationTarget{}, errors.New("phone_number is required")
+	}
+	switch platform {
+	case "whatsapp":
+		stripped := strings.TrimSpace(strings.TrimPrefix(raw, "whatsapp:"))
+		if stripped == "" {
+			return localNewConversationTarget{}, errors.New("whatsapp recipient is required")
+		}
+		if strings.Contains(stripped, "@") {
+			normalized := v2wire.NormalizeWhatsAppSeedPeer(stripped)
+			if strings.HasPrefix(normalized, "+") {
+				number, err := normalizeInternationalNumber(normalized)
+				if err != nil {
+					return localNewConversationTarget{}, err
+				}
+				jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+				return localNewConversationTarget{
+					convoID:      "whatsapp:" + jid,
+					peerRaw:      number,
+					lookupNumber: number,
+					defaultName:  number,
+				}, nil
+			}
+			lower := strings.ToLower(normalized)
+			if strings.HasSuffix(lower, "@g.us") {
+				return localNewConversationTarget{
+					convoID:     "whatsapp:" + lower,
+					defaultName: lower,
+					isGroup:     true,
+				}, nil
+			}
+			if strings.HasSuffix(lower, "@lid") {
+				return localNewConversationTarget{
+					convoID:     "whatsapp:" + lower,
+					peerRaw:     lower,
+					defaultName: lower,
+				}, nil
+			}
+			return localNewConversationTarget{}, fmt.Errorf("unsupported WhatsApp recipient %q", raw)
+		}
+		number, err := normalizeInternationalNumber(stripped)
+		if err != nil {
+			return localNewConversationTarget{}, err
+		}
+		jid := strings.TrimPrefix(number, "+") + "@s.whatsapp.net"
+		return localNewConversationTarget{
+			convoID:      "whatsapp:" + jid,
+			peerRaw:      number,
+			lookupNumber: number,
+			defaultName:  number,
+		}, nil
+	case "signal":
+		switch {
+		case strings.HasPrefix(raw, "signal-group:"):
+			groupID := strings.TrimSpace(strings.TrimPrefix(raw, "signal-group:"))
+			if groupID == "" {
+				return localNewConversationTarget{}, errors.New("signal group id is required")
+			}
+			return localNewConversationTarget{
+				convoID:     "signal-group:" + groupID,
+				defaultName: groupID,
+				isGroup:     true,
+			}, nil
+		case strings.HasPrefix(raw, "group:"):
+			groupID := strings.TrimSpace(strings.TrimPrefix(raw, "group:"))
+			if groupID == "" {
+				return localNewConversationTarget{}, errors.New("signal group id is required")
+			}
+			return localNewConversationTarget{
+				convoID:     "signal-group:" + groupID,
+				defaultName: groupID,
+				isGroup:     true,
+			}, nil
+		}
+		address := strings.TrimSpace(strings.TrimPrefix(raw, "signal:"))
+		if address == "" {
+			return localNewConversationTarget{}, errors.New("signal recipient is required")
+		}
+		if key, err := v2keys.IdentityKey("", "signal", address); err == nil && key.Kind == "signal_aci" {
+			return localNewConversationTarget{
+				convoID:     "signal:" + key.Canonical,
+				peerRaw:     key.Canonical,
+				defaultName: key.Canonical,
+			}, nil
+		}
+		number, err := normalizeInternationalNumber(address)
+		if err != nil {
+			return localNewConversationTarget{}, err
+		}
+		return localNewConversationTarget{
+			convoID:      "signal:" + number,
+			peerRaw:      number,
+			lookupNumber: number,
+			defaultName:  number,
+		}, nil
+	default:
+		return localNewConversationTarget{}, fmt.Errorf("unsupported platform: %s", platform)
+	}
 }
 
 // contactNameForNumber resolves a display name for a number from the contacts

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -23,14 +25,17 @@ import (
 func TestNewConversationSMSRejectsEmptyGoogleConversationID(t *testing.T) {
 	prev := getOrCreateGoogleConversationWeb
 	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
-	getOrCreateGoogleConversationWeb = func(_ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+	getOrCreateGoogleConversationWeb = func(ctx context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		if ctx == nil {
+			t.Fatal("expected request context to be forwarded")
+		}
 		return &gmproto.GetOrCreateConversationResponse{
 			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
 			Conversation: &gmproto.Conversation{
 				ConversationID: "",
 				Participants: []*gmproto.Participant{{
-					FullName:        "David Charron",
-					FormattedNumber: "+1 510-504-9554",
+					FullName:        "Alex Rivera",
+					FormattedNumber: "+1 555-555-0101",
 				}},
 			},
 		}, nil
@@ -43,7 +48,7 @@ func TestNewConversationSMSRejectsEmptyGoogleConversationID(t *testing.T) {
 	resp, err := http.Post(
 		ts.server.URL+"/api/new-conversation",
 		"application/json",
-		strings.NewReader(`{"phone_number":"+15105049554","platform":"sms"}`),
+		strings.NewReader(`{"phone_number":"+15555550101","platform":"sms"}`),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -58,18 +63,69 @@ func TestNewConversationSMSRejectsEmptyGoogleConversationID(t *testing.T) {
 	if !strings.Contains(string(raw), "no conversation ID") {
 		t.Fatalf("body = %q, want error mentioning no conversation ID", string(raw))
 	}
-	// Must never write an empty conversation_id row into legacy store.
 	if conv, err := ts.store.GetConversation(""); err == nil && conv != nil {
 		t.Fatalf("unexpected empty-ID conversation persisted in legacy store: %+v", conv)
+	}
+}
+
+func TestNewConversationLegacySMSPreservesExistingRow(t *testing.T) {
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "3105",
+			},
+		}, nil
+	}
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		Client: func() *client.Client { return &client.Client{} },
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "3105",
+		Name:           "Existing Contact",
+		Participants:   `[{"name":"Existing Contact","number":"+15555550101"}]`,
+		LastMessageTS:  1700000000000,
+		UnreadCount:    4,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("seed legacy conversation: %v", err)
+	}
+
+	resp, err := http.Post(
+		ts.server.URL+"/api/new-conversation",
+		"application/json",
+		strings.NewReader(`{"phone_number":"+15555550101","platform":"sms"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+
+	existing, err := ts.store.GetConversation("3105")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if existing.Name != "Existing Contact" || existing.UnreadCount != 4 || existing.LastMessageTS != 1700000000000 || !strings.Contains(existing.Participants, "+15555550101") {
+		t.Fatalf("legacy conversation was overwritten: %+v", existing)
 	}
 }
 
 func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 	prev := getOrCreateGoogleConversationWeb
 	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
-	getOrCreateGoogleConversationWeb = func(_ *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
-		if phone != "+15105049554" {
-			t.Fatalf("phone = %q, want +15105049554", phone)
+	getOrCreateGoogleConversationWeb = func(ctx context.Context, _ *client.Client, phone string) (*gmproto.GetOrCreateConversationResponse, error) {
+		if ctx == nil {
+			t.Fatal("expected request context to be forwarded")
+		}
+		if phone != "+15555550101" {
+			t.Fatalf("phone = %q, want +15555550101", phone)
 		}
 		return &gmproto.GetOrCreateConversationResponse{
 			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
@@ -78,12 +134,12 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 				Participants: []*gmproto.Participant{
 					{
 						IsMe: true,
-						ID:   &gmproto.SmallInfo{Number: "+16506303657"},
+						ID:   &gmproto.SmallInfo{Number: "+15555550199"},
 					},
 					{
-						FullName:        "David Charron",
-						FormattedNumber: "+1 510-504-9554",
-						ID:              &gmproto.SmallInfo{Number: "+15105049554"},
+						FullName:        "Alex Rivera",
+						FormattedNumber: "+1 555-555-0101",
+						ID:              &gmproto.SmallInfo{Number: "+15555550101"},
 					},
 				},
 			},
@@ -126,7 +182,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 	createReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
-		bytes.NewBufferString(`{"phone_number":"+15105049554","platform":"sms"}`),
+		bytes.NewBufferString(`{"phone_number":"+15555550101","platform":"sms"}`),
 	)
 	createReq.Header.Set("Content-Type", "application/json")
 	createResp := ts.do(t, createReq)
@@ -139,6 +195,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 	var created struct {
 		ConversationID string `json:"conversation_id"`
 		Name           string `json:"name"`
+		SourcePlatform string `json:"source_platform"`
 	}
 	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
 		t.Fatal(err)
@@ -147,12 +204,10 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 	if created.ConversationID != wantV2ID {
 		t.Fatalf("conversation_id = %q, want v2 id %q", created.ConversationID, wantV2ID)
 	}
-	if created.Name != "David Charron" {
-		t.Fatalf("name = %q, want David Charron", created.Name)
+	if created.Name != "Alex Rivera" || created.SourcePlatform != "sms" {
+		t.Fatalf("created = %+v, want Alex Rivera / sms", created)
 	}
 
-	// Immediately submitting to /api/v1/outbox/messages with the returned v2 ID
-	// must succeed in v2-primary mode.
 	sendBody, _ := json.Marshal(map[string]any{
 		"conversation_id": created.ConversationID,
 		"body":            "See you at 6pm!",
@@ -180,7 +235,7 @@ func TestNewConversationV2PrimarySMSEnsuresAndAcceptsOutboxSend(t *testing.T) {
 	}
 }
 
-func TestNewConversationV2PrimarySignalAndWhatsApp(t *testing.T) {
+func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
 	if err != nil {
 		t.Fatalf("sqlite.Open(): %v", err)
@@ -193,19 +248,82 @@ func TestNewConversationV2PrimarySignalAndWhatsApp(t *testing.T) {
 	})
 
 	cases := []struct {
-		platform string
-		account  string
-		remote   string
+		name         string
+		platform     string
+		recipient    string
+		account      string
+		remote       string
+		wantKind     sqlite.ConversationKind
+		wantPeerKind sqlite.IdentityKind
+		wantPeerVal  string
 	}{
-		{"signal", "signal-primary", "signal:+14155550777"},
-		{"whatsapp", "whatsapp-primary", "whatsapp:14155550777@s.whatsapp.net"},
+		{
+			name:         "signal phone",
+			platform:     "signal",
+			recipient:    "+15555550103",
+			account:      "signal-primary",
+			remote:       "signal:+15555550103",
+			wantKind:     sqlite.ConversationKindDirect,
+			wantPeerKind: sqlite.IdentityKindE164,
+			wantPeerVal:  "+15555550103",
+		},
+		{
+			name:         "signal aci",
+			platform:     "signal",
+			recipient:    "signal:8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
+			account:      "signal-primary",
+			remote:       "signal:8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
+			wantKind:     sqlite.ConversationKindDirect,
+			wantPeerKind: sqlite.IdentityKindSignalACI,
+			wantPeerVal:  "8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
+		},
+		{
+			name:      "signal group",
+			platform:  "signal",
+			recipient: "signal-group:group-alpha=",
+			account:   "signal-primary",
+			remote:    "signal-group:group-alpha=",
+			wantKind:  sqlite.ConversationKindGroup,
+		},
+		{
+			name:         "whatsapp phone uses e164 identity",
+			platform:     "whatsapp",
+			recipient:    "+15555550103",
+			account:      "whatsapp-primary",
+			remote:       "whatsapp:15555550103@s.whatsapp.net",
+			wantKind:     sqlite.ConversationKindDirect,
+			wantPeerKind: sqlite.IdentityKindE164,
+			wantPeerVal:  "+15555550103",
+		},
+		{
+			name:         "whatsapp lid",
+			platform:     "whatsapp",
+			recipient:    "whatsapp:999000111@lid",
+			account:      "whatsapp-primary",
+			remote:       "whatsapp:999000111@lid",
+			wantKind:     sqlite.ConversationKindDirect,
+			wantPeerKind: sqlite.IdentityKindJID,
+			wantPeerVal:  "999000111@lid",
+		},
+		{
+			name:      "whatsapp group",
+			platform:  "whatsapp",
+			recipient: "whatsapp:1203630000@g.us",
+			account:   "whatsapp-primary",
+			remote:    "whatsapp:1203630000@g.us",
+			wantKind:  sqlite.ConversationKindGroup,
+		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.platform, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]string{
+				"recipient": tc.recipient,
+				"platform":  tc.platform,
+			})
 			req := httptest.NewRequest(
 				http.MethodPost,
 				"http://127.0.0.1/api/new-conversation",
-				bytes.NewBufferString(`{"phone_number":"+14155550777","platform":"`+tc.platform+`"}`),
+				bytes.NewReader(body),
 			)
 			req.Header.Set("Content-Type", "application/json")
 			resp := ts.do(t, req)
@@ -218,9 +336,13 @@ func TestNewConversationV2PrimarySignalAndWhatsApp(t *testing.T) {
 			var got struct {
 				ConversationID string `json:"conversation_id"`
 				Name           string `json:"name"`
+				SourcePlatform string `json:"source_platform"`
 			}
 			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 				t.Fatal(err)
+			}
+			if got.SourcePlatform != tc.platform {
+				t.Fatalf("source_platform = %q, want %q", got.SourcePlatform, tc.platform)
 			}
 			wantID := v2keys.DeriveID("conversation", tc.account, tc.remote)
 			if got.ConversationID != wantID {
@@ -230,9 +352,64 @@ func TestNewConversationV2PrimarySignalAndWhatsApp(t *testing.T) {
 			if err != nil {
 				t.Fatalf("v2Store.GetConversation(): %v", err)
 			}
-			if conv.RemoteConversationID != tc.remote {
-				t.Fatalf("remote_conversation_id = %q, want %q", conv.RemoteConversationID, tc.remote)
+			if conv.RemoteConversationID != tc.remote || conv.Kind != tc.wantKind {
+				t.Fatalf("conv = %+v, want remote=%q kind=%q", conv, tc.remote, tc.wantKind)
+			}
+			if tc.wantPeerVal != "" {
+				peers, err := v2Store.ListConversationPeerIdentities(tc.account, conv.ConversationID)
+				if err != nil {
+					t.Fatalf("ListConversationPeerIdentities(): %v", err)
+				}
+				if len(peers) != 1 || peers[0].Kind != tc.wantPeerKind || peers[0].CanonicalValue != tc.wantPeerVal {
+					t.Fatalf("peers = %+v, want %q/%q", peers, tc.wantPeerKind, tc.wantPeerVal)
+				}
 			}
 		})
+	}
+}
+
+func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsername(t *testing.T) {
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "5100",
+			},
+		}, nil
+	}
+
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+
+	ts := newV1RecorderHarness(t, APIOptions{
+		V2Primary: true,
+		V2:        &V2Options{V2Store: v2Store},
+		Client:    func() *client.Client { return &client.Client{} },
+	})
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"555-0104","platform":"sms"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	resp := ts.do(t, req)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	wantID := v2keys.DeriveID("conversation", "google-primary", "5100")
+	peers, err := v2Store.ListConversationPeerIdentities("google-primary", wantID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(): %v", err)
+	}
+	if len(peers) != 0 {
+		t.Fatalf("expected no unnormalized username peer seeded from local fallback, got %+v", peers)
 	}
 }

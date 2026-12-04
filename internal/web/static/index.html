@@ -15286,6 +15286,7 @@ body::after {
         revealAndSelectConversation({
           ConversationID: data.conversation_id,
           Name: data.name || phone,
+          SourcePlatform: data.source_platform || newMsgPlatform,
         });
       }
     } catch (err) {
