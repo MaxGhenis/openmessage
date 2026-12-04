@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -95,7 +97,20 @@ func (a *App) RecoverGooglePendingTexts() {
 				}
 				changed = true
 			} else {
-				matched, err := a.Store.RecoverGoogleEcho(dbMsg, msg.GetTmpID())
+				matched, err := a.Store.RecoverGoogleEcho(dbMsg, msg.GetTmpID(), func() error {
+					if !pull.stillCurrent() {
+						return ErrGoogleHistoryClosed
+					}
+					if pull.history == nil {
+						return nil
+					}
+					err := pull.history.AppendHistoryMessage(context.Background(), thread, nil, msg)
+					pull.record(err)
+					if errors.Is(err, ErrGoogleHistoryDisabled) {
+						return nil
+					}
+					return err
+				})
 				if err != nil {
 					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not reconcile pending Google text")
 				}

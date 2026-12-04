@@ -3296,3 +3296,46 @@ test('ignores a delayed pending refresh after displaying the canonical echo', as
     releaseOld();
   }
 });
+
+test('renders the first completed refresh while newer fallback polls are in flight', async ({ page }) => {
+  const body = 'Slow fallback poll fixture';
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  let intercept = false;
+  let count = 0;
+  let release;
+  let reached;
+  const twoStarted = new Promise(resolve => { reached = resolve; });
+  const newerPending = new Promise(resolve => { release = resolve; });
+  let firstRelease;
+  const olderPending = new Promise(resolve => { firstRelease = resolve; });
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    if (!intercept) return route.continue();
+    const n = ++count;
+    if (n >= 2) reached();
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (n === 1) {
+      await olderPending;
+      rows.unshift({ MessageID: 'canonical_poll_fixture', ConversationID: thread, Body: body,
+        IsFromMe: true, TimestampMS: Date.now(), Status: 'OUTGOING_DELIVERED' });
+    } else {
+      await newerPending;
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg').first().waitFor();
+  intercept = true;
+  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  const second = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  try {
+    await twoStarted;
+    firstRelease();
+    await first;
+    await expect(page.locator('#messages-area .msg').filter({ hasText: body })).toBeVisible();
+  } finally {
+    firstRelease();
+    release();
+    await Promise.all([first, second]);
+  }
+});

@@ -10682,7 +10682,8 @@ body::after {
   let hasOlderMessages = true;
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
-  let latestThreadRefresh = 0;
+  let nextThreadRefresh = 0;
+  let latestAppliedThreadRefresh = 0;
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
   let pendingBottomScrollFrame = 0;
@@ -11454,9 +11455,9 @@ body::after {
     if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return;
 
     const threadToken = activeThreadToken;
-    const refresh = older ? null : ++latestThreadRefresh;
+    const refresh = older ? null : ++nextThreadRefresh;
     const isCurrent = () => threadToken === activeThreadToken && activeConvoId === convoId
-      && (older || refresh === latestThreadRefresh);
+      && (older || refresh >= latestAppliedThreadRefresh);
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
@@ -11472,6 +11473,7 @@ body::after {
           fetchDrafts(convoId),
         ]);
         if (!isCurrent()) return;
+        latestAppliedThreadRefresh = refresh;
         msgs.reverse();
         if (reset || !loadedMessages.some(m => !m.acknowledged_pending && !m._pendingSend)) {
           loadedMessages = mergeQueuedSends(msgs, convoId);
@@ -11516,7 +11518,7 @@ body::after {
       });
     } catch (err) {
       console.error('Failed to load messages:', err);
-      if (reset && isCurrent()) {
+      if (reset && isCurrent() && refresh === nextThreadRefresh) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
     } finally {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -84,13 +85,27 @@ func TestRecoverGooglePendingTextRetainsMatchWhenHistoryExceedsBudget(t *testing
 	stageDueGoogleText(t, s, "thread")
 	echo := makeMsg("103", "thread", "queued", now+1)
 	echo.TmpID = "tmp_thread"
+	echo.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE}
 	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
 	mock := &mockGMClient{messages: map[string][][]*gmproto.Message{
 		"thread": {{echo}, {makeMsg("102", "thread", "outside gap", now)}, {makeMsg("100", "thread", "old boundary", now-10000)}},
 	}, fetchCalls: make(map[string]int)}
-	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: mock}
+	v2 := hcdNewV2(t)
+	defer v2.stop()
+	ingress := &hcdIngress{sink: v2.sink}
+	if err := ingress.AppendHistoryConversation(context.Background(), makeConv("thread", "Test thread")); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: mock, gmHistory: ingress}
 	a.Connected.Store(true)
 	a.RecoverGooglePendingTexts()
+	v2.drain(t)
+	if rows := hcdV2Messages(t, v2.inspect); len(rows) != 1 || rows["103"].Body != "queued" {
+		t.Fatalf("partial recovery did not write only the matched text to v2: %+v", rows)
+	}
+	if row, err := s.GetMessageByID("103"); err != nil || row == nil || row.Body != "queued" {
+		t.Fatalf("canonical echo missing from legacy: %v, %v", row, err)
+	}
 	if mock.fetchCalls["thread"] != googlePendingPageLimit {
 		t.Fatalf("unexpected fetch count: %v", mock.fetchCalls)
 	}

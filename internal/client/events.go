@@ -204,13 +204,8 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	save := h.Store.StoreGoogleEcho
-	if !evt.IsOld {
-		save = func(m *db.Message, tmpID string) error {
-			return h.Store.StoreLiveGoogleEcho(m, tmpID, time.Now())
-		}
-	}
-	if err := save(dbMsg, msg.GetTmpID()); err != nil {
+	// A delayed live update is not evidence that its message was just sent.
+	if err := h.Store.StoreGoogleEcho(dbMsg, msg.GetTmpID()); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}

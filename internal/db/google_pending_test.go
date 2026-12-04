@@ -33,7 +33,7 @@ func TestGooglePendingTextDraftDeletionRollsBackReceipt(t *testing.T) {
 	}
 }
 
-func TestGoogleUntaggedEchoPairsIdenticalSendsOnceDespitePhoneClockSkew(t *testing.T) {
+func TestGoogleUntaggedEchoPairsIdenticalSendsOnceAndRejectsOldLiveUpdates(t *testing.T) {
 	s, err := New(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestGoogleUntaggedEchoPairsIdenticalSendsOnceDespitePhoneClockSkew(t *testi
 	if err := s.StoreGoogleEcho(old, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StoreLiveGoogleEcho(old, "", time.Now()); err != nil {
+	if err := s.StoreGoogleEcho(old, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertPending(2)
@@ -72,20 +72,26 @@ func TestGoogleUntaggedEchoPairsIdenticalSendsOnceDespitePhoneClockSkew(t *testi
 	}
 	assertPending(2)
 	echo := &Message{MessageID: "123", ConversationID: "thread", Body: "same", IsFromMe: true, TimestampMS: time.Now().Add(-45123 * time.Millisecond).UnixMilli()}
-	if err := s.StoreLiveGoogleEcho(echo, "", time.Now()); err != nil {
+	if err := s.StoreGoogleEcho(echo, ""); err != nil {
+		t.Fatal(err)
+	}
+	assertPending(2)
+	echo.MessageID = "122"
+	echo.TimestampMS = time.Now().UnixMilli()
+	if err := s.StoreGoogleEcho(echo, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertPending(1)
-	if err := s.StoreLiveGoogleEcho(echo, "", time.Now()); err != nil {
+	if err := s.StoreGoogleEcho(echo, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertPending(1)
 	echo.MessageID = "124"
-	if err := s.StoreLiveGoogleEcho(echo, "", time.Now()); err != nil {
+	if err := s.StoreGoogleEcho(echo, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertPending(0)
-	for i, want := range []string{"123", "124"} {
+	for i, want := range []string{"122", "124"} {
 		var canonical string
 		if err := s.db.QueryRow(`SELECT canonical_id FROM google_pending_texts WHERE tmp_id = ?`, []string{"tmp_1", "tmp_2"}[i]).Scan(&canonical); err != nil || canonical != want {
 			t.Fatalf("canonical = %q, want %q: %v", canonical, want, err)
@@ -139,5 +145,55 @@ func TestGoogleBodylessStatusKeepsEditedDraftTextAcrossReopen(t *testing.T) {
 	}
 	if rows, err := s.LatestWebMessages("thread", 10); err != nil || len(rows) != 1 || rows[0].AcknowledgedPending || rows[0].Body != "edited" || rows[0].Status != "OUTGOING_DELIVERED" {
 		t.Fatalf("expected canonical delivered text: %+v, %v", rows, err)
+	}
+}
+
+func TestGoogleTaggedEchoCorrectsInferredPair(t *testing.T) {
+	for _, taggedID := range []string{"123", "124"} {
+		t.Run(taggedID, func(t *testing.T) {
+			s, err := New(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			for _, id := range []string{"tmp_1", "tmp_2"} {
+				if err := s.StageGoogleText(id, "thread", "same", "reply"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.AcknowledgeGoogleText(id, "", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := &Message{MessageID: "123", ConversationID: "thread", Body: "same", ReplyToID: "reply", IsFromMe: true, TimestampMS: time.Now().UnixMilli()}
+			second := *first
+			second.MessageID = "124"
+			if err := s.StoreGoogleEcho(first, ""); err != nil {
+				t.Fatal(err)
+			}
+			if taggedID == "123" {
+				// A tag for the same canonical ID proves the other receipt owned it.
+				if err := s.StoreGoogleEcho(first, "tmp_2"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.StoreGoogleEcho(&second, ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// A tag for a different canonical ID displaces a FIFO guess.
+				if err := s.StoreGoogleEcho(&second, "tmp_1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows, err := s.LatestWebMessages("thread", 10)
+			if err != nil || len(rows) != 2 || rows[0].AcknowledgedPending || rows[1].AcknowledgedPending {
+				t.Fatalf("mixed tags left a duplicate receipt: %v %v", rows, err)
+			}
+			for id, want := range map[string]string{"tmp_1": "124", "tmp_2": "123"} {
+				var got string
+				if err := s.db.QueryRow("SELECT canonical_id FROM google_pending_texts WHERE tmp_id = ?", id).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s canonical = %q, want %q: %v", id, got, want, err)
+				}
+			}
+		})
 	}
 }
