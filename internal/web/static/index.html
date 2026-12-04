@@ -10912,15 +10912,24 @@ body::after {
     return sortMessagesChronologically(Array.from(byId.values()));
   }
 
+  function isTemporaryOutgoingMessage(message) {
+    if (!message) return false;
+    const id = String(message.MessageID || '');
+    return id.startsWith('tmp_') || (!!message.IsFromMe && String(message.Status || '') === 'OUTGOING_SENDING');
+  }
+
   function pruneMissingLatestTempMessages(existing, latest) {
     if (!existing.length || !latest.length) return existing;
     const latestIDs = new Set(latest.map(m => String(m.MessageID || '')));
     const oldestLatestTS = Number(latest[0].TimestampMS || 0);
     const oldestLatestID = String(latest[0].MessageID || '');
     return existing.filter(m => {
-      const id = String(m.MessageID || '');
-      if (!id.startsWith('tmp_') || latestIDs.has(id)) {
+      const id = String((m && m.MessageID) || '');
+      if (!isTemporaryOutgoingMessage(m) || latestIDs.has(id)) {
         return true;
+      }
+      if (latest.length < MESSAGE_PAGE_SIZE) {
+        return false;
       }
       const ts = Number(m.TimestampMS || 0);
       if (ts > oldestLatestTS) {

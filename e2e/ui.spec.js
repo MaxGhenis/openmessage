@@ -3175,3 +3175,94 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+test('prunes a UUID OUTGOING_SENDING media placeholder once the confirmed echo replaces it', async ({ page, request }) => {
+  const placeholderID = '4d17cd9c-79c2-44f1-abf7-e6d6f89c7217';
+  const confirmedID = 'e2e-confirmed-17701';
+  const tinyPNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const sarahConversationID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  });
+
+  let phase = 'sending';
+  const baseTS = Date.now();
+  await page.route(new RegExp(`/api/media/(?:${placeholderID}|${confirmedID})`), async route => {
+    if (phase === 'confirmed' && route.request().url().includes(placeholderID)) {
+      await route.fulfill({ status: 404, body: 'not found' });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: tinyPNG,
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${sarahConversationID}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const list = Array.isArray(payload) ? payload : (payload.messages || []);
+    const injected = phase === 'sending'
+      ? {
+          MessageID: placeholderID,
+          ConversationID: sarahConversationID,
+          SenderName: 'Me',
+          SenderNumber: '+15551234567',
+          Body: '',
+          TimestampMS: baseTS,
+          Status: 'OUTGOING_SENDING',
+          IsFromMe: true,
+          MediaID: 'e2e-media-17701',
+          MimeType: 'image/png',
+          source_platform: 'sms',
+        }
+      : {
+          MessageID: confirmedID,
+          ConversationID: sarahConversationID,
+          SenderName: 'Me',
+          SenderNumber: '+15551234567',
+          Body: '',
+          TimestampMS: baseTS + 500,
+          Status: 'OUTGOING_DISPLAYED',
+          IsFromMe: true,
+          MediaID: 'e2e-media-17701',
+          MimeType: 'image/png',
+          source_platform: 'sms',
+        };
+    // /api/conversations/:id/messages returns newest-first.
+    if (Array.isArray(payload)) {
+      payload.unshift(injected);
+    } else {
+      list.unshift(injected);
+      payload.messages = list;
+    }
+    await route.fulfill({ response, json: payload });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  const placeholderMsg = page.locator(`#messages-area .msg[data-msg-id="${placeholderID}"]`);
+  await expect(placeholderMsg).toHaveCount(1);
+  await expect(placeholderMsg.locator('img')).toBeVisible();
+
+  phase = 'confirmed';
+  // Trigger an SSE messages invalidation to run loadMessages(..., {poll: true}).
+  await request.post('/_e2e/messages', {
+    data: {
+      body: 'echo trigger',
+      conversation_id: sarahConversationID,
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+      timestamp_ms: baseTS + 1000,
+    },
+  });
+
+  const confirmedMsg = page.locator(`#messages-area .msg[data-msg-id="${confirmedID}"]`);
+  await expect(confirmedMsg).toHaveCount(1);
+  await expect(confirmedMsg.locator('img')).toBeVisible();
+  await expect(placeholderMsg).toHaveCount(0);
+});
