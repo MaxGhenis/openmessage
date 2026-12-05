@@ -535,16 +535,17 @@ type signalReceiveResult struct {
 }
 
 type signalEnvelope struct {
-	Source          string               `json:"source"`
-	SourceName      string               `json:"sourceName"`
-	SourceNumber    string               `json:"sourceNumber"`
-	SourceUUID      string               `json:"sourceUuid"`
-	SourceServiceID string               `json:"sourceServiceId"`
-	Timestamp       int64                `json:"timestamp"`
-	DataMessage     *signalDataMessage   `json:"dataMessage"`
-	EditMessage     *signalEditMessage   `json:"editMessage"`
-	SyncMessage     *signalSyncMessage   `json:"syncMessage"`
-	TypingMessage   *signalTypingMessage `json:"typingMessage"`
+	Source          string                `json:"source"`
+	SourceName      string                `json:"sourceName"`
+	SourceNumber    string                `json:"sourceNumber"`
+	SourceUUID      string                `json:"sourceUuid"`
+	SourceServiceID string                `json:"sourceServiceId"`
+	Timestamp       int64                 `json:"timestamp"`
+	DataMessage     *signalDataMessage    `json:"dataMessage"`
+	EditMessage     *signalEditMessage    `json:"editMessage"`
+	SyncMessage     *signalSyncMessage    `json:"syncMessage"`
+	TypingMessage   *signalTypingMessage  `json:"typingMessage"`
+	ReceiptMessage  *signalReceiptMessage `json:"receiptMessage"`
 }
 
 type signalSyncMessage struct {
@@ -2422,6 +2423,14 @@ func (b *Bridge) processReceiveLineWithFailures(
 	if env.TypingMessage != nil {
 		b.handleTypingMessage(payloadAccount, &env)
 	}
+	if env.ReceiptMessage != nil {
+		if err := b.handleReceiptMessage(payloadAccount, &env); err != nil {
+			if allowRecovery {
+				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_receipt_message_failed", err)
+			}
+			return false, fmt.Errorf("apply Signal receipt: %w", err)
+		}
+	}
 	if env.EditMessage != nil {
 		if err := b.handleEditMessage(payloadAccount, &env, !allowRecovery); err != nil {
 			if allowRecovery {
@@ -2463,7 +2472,7 @@ func ParseReceiveEnvelope(fallbackAccount string, line []byte) (string, Envelope
 		if payloadAccount == "" {
 			payloadAccount = strings.TrimSpace(payload.Result.Account)
 		}
-		if env.Timestamp == 0 && env.Source == "" && env.SourceNumber == "" && env.SourceUUID == "" && env.SourceServiceID == "" && env.DataMessage == nil && env.EditMessage == nil && env.SyncMessage == nil && env.TypingMessage == nil {
+		if env.Timestamp == 0 && env.Source == "" && env.SourceNumber == "" && env.SourceUUID == "" && env.SourceServiceID == "" && env.DataMessage == nil && env.EditMessage == nil && env.SyncMessage == nil && env.TypingMessage == nil && env.ReceiptMessage == nil {
 			env = payload.Result.Envelope
 		}
 	}
@@ -2732,11 +2741,15 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 	}
 
 	conversationID := signalConversationID(source, groupID)
+	isFromMe := source != "" && addressesMatch(source, account)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account)
+		actorID := b.resolveContactAddress(signalReactionActorID(env))
+		if isFromMe && !addressesMatch(actorID, account) {
+			actorID = account
+		}
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, actorID, account)
 	}
 
-	isFromMe := source != "" && addressesMatch(source, account)
 	if isFromMe {
 		return nil
 	}
@@ -2825,6 +2838,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	b.markIncomingSignalReplyRead(conversationID, account, timestamp, env.DataMessage.Quote)
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
@@ -3247,6 +3261,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if targetMessage == nil {
 		return nil
 	}
+	statusChanged := b.markIncomingReactionRead(targetMessage, reaction, actorID, account)
 
 	action := ""
 	if reaction.IsRemove {
@@ -3257,6 +3272,9 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		return err
 	}
 	if !changed {
+		if statusChanged && b.callbacks.OnMessagesChange != nil {
+			b.callbacks.OnMessagesChange(targetMessage.ConversationID)
+		}
 		return nil
 	}
 	targetMessage.Reactions = nextReactions
@@ -3525,15 +3543,17 @@ func (b *Bridge) resolveContactAddressRefreshing(value string, refresh func()) s
 		return value
 	}
 	b.mu.RLock()
-	resolved := normalizeSignalAddress(b.contactByACI[value])
+	resolved := b.lookupContactByACILocked(value)
 	b.mu.RUnlock()
 	if resolved != "" {
 		return resolved
 	}
-	refresh()
+	if refresh != nil {
+		refresh()
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if resolved = normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
+	if resolved = b.lookupContactByACILocked(value); resolved != "" {
 		return resolved
 	}
 	return value
@@ -3552,9 +3572,23 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 		return value
 	}
 	b.mu.RLock()
-	resolved := normalizeSignalAddress(b.contactByACI[value])
+	resolved := b.lookupContactByACILocked(value)
 	b.mu.RUnlock()
 	return resolved
+}
+
+func (b *Bridge) lookupContactByACILocked(value string) string {
+	if resolved := normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
+		return resolved
+	}
+	for key, number := range b.contactByACI {
+		if strings.EqualFold(normalizeSignalAddress(key), value) {
+			if resolved := normalizeSignalAddress(number); resolved != "" {
+				return resolved
+			}
+		}
+	}
+	return ""
 }
 
 func (b *Bridge) refreshContacts() {

@@ -2624,6 +2624,55 @@ test('renders read receipts for read messages', async ({ page, request }) => {
   await expect(sentMessage.locator('.msg-status.status-read')).toBeVisible();
 });
 
+test('renders sent and delivered receipts for legacy status values', async ({ page, request }) => {
+  await page.route('**/api/status', async (route) => {
+    const response = await route.fetch();
+    const status = await response.json();
+    status.v2_primary = false;
+    await route.fulfill({ response, json: status });
+  });
+  const legacyStatusResponse = page.waitForResponse('**/api/status');
+  await page.reload();
+  await legacyStatusResponse;
+
+  const outbound = `Legacy status ${Date.now()}`;
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#compose-gif-btn')).toBeVisible();
+  await request.post('/_e2e/messages', {
+    data: {
+      body: outbound,
+      conversation_id: 'conv1',
+      is_from_me: true,
+      sender_name: 'Me',
+      sender_number: '+14155550000',
+      status: 'sent',
+    },
+  });
+
+  const msgLocator = page.locator('#messages-area .msg.sent').filter({ hasText: outbound }).last();
+  await expect(msgLocator).toBeVisible();
+  const messageID = await msgLocator.getAttribute('data-msg-id');
+
+  const setStatusAndCheck = async (status, selector, text) => {
+    await page.evaluate(({ id, nextStatus }) => {
+      if (!window.__openMessageTestHooks.updateLoadedMessage(id, { Status: nextStatus })) {
+        throw new Error(`${id} not found in loadedMessages`);
+      }
+      window.__openMessageTestHooks.renderLoadedMessages();
+    }, { id: messageID, nextStatus: status });
+    await expect(msgLocator.locator(selector)).toBeVisible();
+    await expect(msgLocator.locator(selector)).toHaveText(text);
+  };
+
+  await setStatusAndCheck('sent', '.msg-status.status-sent', '✓');
+  await setStatusAndCheck('  sent  ', '.msg-status.status-sent', '✓');
+  await setStatusAndCheck('delivered', '.msg-status.status-delivered', '✓✓');
+  await setStatusAndCheck('read', '.msg-status.status-read', '✓✓');
+  await setStatusAndCheck('VIEWED', '.msg-status.status-read', '✓✓');
+  await setStatusAndCheck('OUTGOING_FAILED: read ECONNRESET', '.msg-status.status-failed', '!');
+  await setStatusAndCheck('OUTGOING_FAILED: sending timed out', '.msg-status.status-failed', '!');
+});
+
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
 

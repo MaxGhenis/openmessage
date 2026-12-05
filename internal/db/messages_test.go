@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -1609,5 +1610,518 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 
 	if _, err := store.GetMessagesAroundMessage("other", "m3", 1, 1); !errors.Is(err, ErrMessageNotFound) {
 		t.Fatalf("wrong conversation err = %v, want ErrMessageNotFound", err)
+	}
+}
+
+func TestOutgoingSignalReceiptHelpers(t *testing.T) {
+	store := newTestStore(t)
+
+	for _, msg := range []*Message{
+		{
+			MessageID:      "signal:1700000000100",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           "outgoing 1:1",
+			TimestampMS:    1700000000100,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "1700000000100",
+		},
+		{
+			MessageID:      "signal:local:abc",
+			ConversationID: "signal-group:grp1",
+			SenderNumber:   "+15550000000",
+			Body:           "outgoing group",
+			TimestampMS:    1700000000100,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "local:abc",
+		},
+		{
+			MessageID:      "signal:incoming1",
+			ConversationID: "signal-group:grp1",
+			SenderNumber:   "+15559998888",
+			Body:           "incoming group",
+			TimestampMS:    1700000000100,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       "incoming1",
+		},
+		{
+			MessageID:      "whatsapp:w1",
+			ConversationID: "whatsapp:15551234567@s.whatsapp.net",
+			SenderNumber:   "+15550000000",
+			Body:           "whatsapp outgoing",
+			TimestampMS:    1700000000100,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "whatsapp",
+			SourceID:       "w1",
+		},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatalf("seed message %s: %v", msg.MessageID, err)
+		}
+	}
+
+	got, err := store.GetOutgoingMessagesByPlatformAtTimestamp("signal", 1700000000100)
+	if err != nil {
+		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(): %v", err)
+	}
+	if len(got) != 2 || got[0].MessageID != "signal:1700000000100" || got[1].MessageID != "signal:local:abc" {
+		t.Fatalf("got = %+v, want [signal:1700000000100, signal:local:abc]", got)
+	}
+
+	if upgraded, err := store.UpgradeSignalMessageStatus("signal:1700000000100", "read"); err != nil || !upgraded {
+		t.Fatalf("UpgradeSignalMessageStatus(read) = (%v, %v), want (true, nil)", upgraded, err)
+	}
+	if upgraded, err := store.UpgradeSignalMessageStatus("signal:1700000000100", "delivered"); err != nil || upgraded {
+		t.Fatalf("UpgradeSignalMessageStatus(delivered after read) = (%v, %v), want (false, nil)", upgraded, err)
+	}
+	updated, err := store.GetMessageByID("signal:1700000000100")
+	if err != nil {
+		t.Fatalf("GetMessageByID(): %v", err)
+	}
+	if updated == nil || updated.Status != "read" || updated.Body != "outgoing 1:1" {
+		t.Fatalf("updated = %+v, want status=read and preserved body", updated)
+	}
+
+	// Rank-1 sent must not be downgraded back to rank-0 sending via UpsertMessage.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:local:abc",
+		ConversationID: "signal-group:grp1",
+		Status:         OutgoingSendStatusSending,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(sent->sending): %v", err)
+	}
+	if afterSending, _ := store.GetMessageByID("signal:local:abc"); afterSending == nil || afterSending.Status != "sent" {
+		t.Fatalf("sent overwritten by sending: %+v", afterSending)
+	}
+
+	senders, err := store.GetDistinctIncomingSenders("signal-group:grp1", 10)
+	if err != nil {
+		t.Fatalf("GetDistinctIncomingSenders(): %v", err)
+	}
+	if len(senders) != 1 || senders[0] != "+15559998888" {
+		t.Fatalf("senders = %v, want [+15559998888]", senders)
+	}
+
+	// UpsertMessage must not downgrade an outgoing Signal message from read/delivered back to sent, sending, or failed.
+	for _, downgrade := range []string{"sent", OutgoingSendStatusSending, "failed", "OUTGOING_FAILED:boom"} {
+		if err := store.UpsertMessage(&Message{
+			MessageID:      "signal:1700000000100",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           "outgoing 1:1",
+			TimestampMS:    1700000000100,
+			Status:         downgrade,
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "1700000000100",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(%s) downgrade guard: %v", downgrade, err)
+		}
+		afterSync, _ := store.GetMessageByID("signal:1700000000100")
+		if afterSync == nil || afterSync.Status != "read" {
+			t.Fatalf("afterSync(%s) status = %+v, want read preserved", downgrade, afterSync)
+		}
+	}
+
+	// v2wire.Projector-style row where TimestampMS is UpdatedAtMS (after remote ID) still matches canonical ts.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:1700000009000",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15550000000",
+		Body:           "v2 projected",
+		TimestampMS:    1700000009450,
+		Status:         "delivered",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000009000",
+	}); err != nil {
+		t.Fatalf("seed v2 projected message: %v", err)
+	}
+	projectedMatches, err := store.GetOutgoingMessagesByPlatformAtTimestamp("signal", 1700000009000)
+	if err != nil {
+		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(projected): %v", err)
+	}
+	if len(projectedMatches) != 1 || projectedMatches[0].MessageID != "signal:1700000009000" {
+		t.Fatalf("projectedMatches = %+v, want [signal:1700000009000]", projectedMatches)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:1700000009000",
+		ConversationID: "signal:+15551234567",
+		Status:         "sending",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(delivered->sending): %v", err)
+	}
+	afterSending, _ := store.GetMessageByID("signal:1700000009000")
+	if afterSending == nil || afterSending.Status != "delivered" {
+		t.Fatalf("delivered overwritten by sending: %+v", afterSending)
+	}
+
+	// Whitespace/case variants, OUTGOING_COMPLETE, and non-enumerated rank-0 statuses stay aligned between Go and SQL.
+	if rank := SignalStatusRank("  READ  "); rank != 3 {
+		t.Fatalf("SignalStatusRank(\"  READ  \") = %d, want 3", rank)
+	}
+	if rank := SignalStatusRank("VIEWED"); rank != 3 {
+		t.Fatalf("SignalStatusRank(\"VIEWED\") = %d, want 3", rank)
+	}
+	if rank := SignalStatusRank("OUTGOING_COMPLETE"); rank != 1 {
+		t.Fatalf("SignalStatusRank(\"OUTGOING_COMPLETE\") = %d, want 1", rank)
+	}
+	if rank := SignalStatusRank("YET_TO_SEND"); rank != 0 {
+		t.Fatalf("SignalStatusRank(\"YET_TO_SEND\") = %d, want 0", rank)
+	}
+	if !ShouldUpgradeSignalStatus("YET_TO_SEND", "delivered") {
+		t.Fatalf("ShouldUpgradeSignalStatus(YET_TO_SEND, delivered) = false, want true")
+	}
+	if ShouldUpgradeSignalStatus("  VIEWED ", "delivered") {
+		t.Fatalf("ShouldUpgradeSignalStatus(VIEWED, delivered) = true, want false")
+	}
+
+	for _, tc := range []struct {
+		id     string
+		status string
+		next   string
+	}{
+		{id: "signal:yet-to-send", status: "YET_TO_SEND", next: "delivered"},
+		{id: "signal:outgoing-complete", status: "OUTGOING_COMPLETE", next: "  delivered  "},
+		{id: "signal:upper-delivered", status: "  DELIVERED  ", next: "READ"},
+	} {
+		if err := store.UpsertMessage(&Message{
+			MessageID:      tc.id,
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           tc.id,
+			TimestampMS:    1700000010000,
+			Status:         tc.status,
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       strings.TrimPrefix(tc.id, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed %s: %v", tc.id, err)
+		}
+		if upgraded, err := store.UpgradeSignalMessageStatus(tc.id, tc.next); err != nil || !upgraded {
+			t.Fatalf("UpgradeSignalMessageStatus(%s -> %q) = (%v, %v), want (true, nil)", tc.id, tc.next, upgraded, err)
+		}
+		gotMsg, _ := store.GetMessageByID(tc.id)
+		want := strings.ToLower(strings.TrimSpace(tc.next))
+		if gotMsg == nil || gotMsg.Status != want {
+			t.Fatalf("%s status = %+v, want %q", tc.id, gotMsg, want)
+		}
+	}
+
+	// Uppercase/whitespace stored statuses like "  READ  " must not be downgraded to delivered or rank-0 "QUEUED"/"YET_TO_SEND".
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:stored-read-ws",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15550000000",
+		Body:           "ws read",
+		TimestampMS:    1700000011000,
+		Status:         "  READ  ",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "stored-read-ws",
+	}); err != nil {
+		t.Fatalf("seed signal:stored-read-ws: %v", err)
+	}
+	if upgraded, err := store.UpgradeSignalMessageStatus("signal:stored-read-ws", "delivered"); err != nil || upgraded {
+		t.Fatalf("UpgradeSignalMessageStatus(stored-read-ws -> delivered) = (%v, %v), want (false, nil)", upgraded, err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:stored-read-ws",
+		ConversationID: "signal:+15551234567",
+		Status:         "QUEUED",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(stored-read-ws -> QUEUED): %v", err)
+	}
+	if gotWS, _ := store.GetMessageByID("signal:stored-read-ws"); gotWS == nil || gotWS.Status != "  READ  " {
+		t.Fatalf("stored-read-ws overwritten by QUEUED: %+v", gotWS)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:1700000009000",
+		ConversationID: "signal:+15551234567",
+		Status:         "YET_TO_SEND",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(delivered -> YET_TO_SEND): %v", err)
+	}
+	if afterYet, _ := store.GetMessageByID("signal:1700000009000"); afterYet == nil || afterYet.Status != "delivered" {
+		t.Fatalf("delivered overwritten by YET_TO_SEND: %+v", afterYet)
+	}
+
+	// Direct MarkOutgoingSignalReadBefore coverage: non-positive no-op, queued->read, cutoff boundary, group/whatsapp exclusions.
+	if n, err := store.MarkOutgoingSignalReadBefore("signal:+15557654321", 0); err != nil || n != 0 {
+		t.Fatalf("MarkOutgoingSignalReadBefore(0) = (%d, %v), want (0, nil)", n, err)
+	}
+	for _, msg := range []*Message{
+		{
+			MessageID:      "signal:before-queued",
+			ConversationID: "signal:+15557654321",
+			SenderNumber:   "+15550000000",
+			Body:           "queued before",
+			TimestampMS:    1700000020000,
+			Status:         "QUEUED",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "before-queued",
+		},
+		{
+			MessageID:      "signal:at-cutoff",
+			ConversationID: "signal:+15557654321",
+			SenderNumber:   "+15550000000",
+			Body:           "exact cutoff",
+			TimestampMS:    1700000025000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "at-cutoff",
+		},
+		{
+			MessageID:      "signal:after-cutoff",
+			ConversationID: "signal:+15557654321",
+			SenderNumber:   "+15550000000",
+			Body:           "after cutoff",
+			TimestampMS:    1700000025001,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "after-cutoff",
+		},
+		{
+			MessageID:      "signal:already-viewed",
+			ConversationID: "signal:+15557654321",
+			SenderNumber:   "+15550000000",
+			Body:           "already viewed",
+			TimestampMS:    1700000021000,
+			Status:         "VIEWED",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "already-viewed",
+		},
+		{
+			MessageID:      "signal:grp-before",
+			ConversationID: "signal-group:mark-test",
+			SenderNumber:   "+15550000000",
+			Body:           "group before",
+			TimestampMS:    1700000020000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "grp-before",
+		},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatalf("seed %s: %v", msg.MessageID, err)
+		}
+	}
+	marked, err := store.MarkOutgoingSignalReadBefore("signal:+15557654321", 1700000025000)
+	if err != nil || marked != 2 {
+		t.Fatalf("MarkOutgoingSignalReadBefore = (%d, %v), want (2, nil)", marked, err)
+	}
+	if m, _ := store.GetMessageByID("signal:before-queued"); m == nil || m.Status != "read" {
+		t.Fatalf("signal:before-queued = %+v, want read", m)
+	}
+	if m, _ := store.GetMessageByID("signal:at-cutoff"); m == nil || m.Status != "read" {
+		t.Fatalf("signal:at-cutoff = %+v, want read", m)
+	}
+	if m, _ := store.GetMessageByID("signal:already-viewed"); m == nil || m.Status != "VIEWED" {
+		t.Fatalf("signal:already-viewed = %+v, want VIEWED unchanged", m)
+	}
+	if m, _ := store.GetMessageByID("signal:after-cutoff"); m == nil || m.Status != "sent" {
+		t.Fatalf("signal:after-cutoff = %+v, want sent unchanged", m)
+	}
+	if n, err := store.MarkOutgoingSignalReadBefore("signal-group:mark-test", 1700000025000); err != nil || n != 0 {
+		t.Fatalf("MarkOutgoingSignalReadBefore(group) = (%d, %v), want (0, nil)", n, err)
+	}
+	if m, _ := store.GetMessageByID("signal:grp-before"); m == nil || m.Status != "sent" {
+		t.Fatalf("signal:grp-before = %+v, want sent unchanged", m)
+	}
+}
+
+func TestBackfillSignalReadByRepliesOnReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	for _, msg := range []*Message{
+		{
+			MessageID:      "signal:out-before",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           "before reply",
+			TimestampMS:    1700000000000,
+			Status:         OutgoingSendStatusSending,
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "out-before",
+		},
+		{
+			MessageID:      "signal:out-within-grace",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           "concurrent send",
+			TimestampMS:    1700000009000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "out-within-grace",
+		},
+		{
+			MessageID:      "signal:in-reply",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15551234567",
+			Body:           "reply",
+			TimestampMS:    1700000010000,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       "in-reply",
+		},
+		{
+			MessageID:      "signal:out-after",
+			ConversationID: "signal:+15551234567",
+			SenderNumber:   "+15550000000",
+			Body:           "after reply",
+			TimestampMS:    1700000020000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "out-after",
+		},
+		{
+			MessageID:      "signal:group-out",
+			ConversationID: "signal-group:grp1",
+			SenderNumber:   "+15550000000",
+			Body:           "group msg before incoming",
+			TimestampMS:    1700000000000,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       "group-out",
+		},
+		{
+			MessageID:      "signal:group-in",
+			ConversationID: "signal-group:grp1",
+			SenderNumber:   "+15551234567",
+			Body:           "group reply",
+			TimestampMS:    1700000010000,
+			Status:         "received",
+			IsFromMe:       false,
+			SourcePlatform: "signal",
+			SourceID:       "group-in",
+		},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatalf("seed %s: %v", msg.MessageID, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	reopened, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("reopen New(): %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	check := func(id, want string) {
+		t.Helper()
+		m, err := reopened.GetMessageByID(id)
+		if err != nil || m == nil {
+			t.Fatalf("GetMessageByID(%s) = (%+v, %v)", id, m, err)
+		}
+		if m.Status != want {
+			t.Fatalf("%s status = %q, want %q", id, m.Status, want)
+		}
+	}
+	check("signal:out-before", "read")
+	check("signal:out-within-grace", "sent")
+	check("signal:out-after", "sent")
+	check("signal:group-out", "sent")
+
+	// Once signal_read_by_replies_v1 is recorded, later New() opens skip re-running the backfill.
+	var applied int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM db_migrations WHERE name = 'signal_read_by_replies_v1'`).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("migration count = (%d, %v), want (1, nil)", applied, err)
+	}
+	if err := reopened.UpsertMessage(&Message{
+		MessageID:      "signal:post-migration-out",
+		ConversationID: "signal:+15551234567",
+		SenderNumber:   "+15550000000",
+		Body:           "seeded after migration",
+		TimestampMS:    1700000001000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "post-migration-out",
+	}); err != nil {
+		t.Fatalf("seed post-migration message: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened: %v", err)
+	}
+
+	third, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("third New(): %v", err)
+	}
+	t.Cleanup(func() { _ = third.Close() })
+	if postMsg, err := third.GetMessageByID("signal:post-migration-out"); err != nil || postMsg == nil || postMsg.Status != "sent" {
+		t.Fatalf("post-migration message after reopen = (%+v, %v), want status=sent (backfill skipped)", postMsg, err)
+	}
+	if err := third.db.QueryRow(`SELECT COUNT(*) FROM db_migrations WHERE name = 'signal_read_by_replies_v1'`).Scan(&applied); err != nil || applied != 1 {
+		t.Fatalf("third migration count = (%d, %v), want (1, nil)", applied, err)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses indexes (no SCAN messages) on receipt lookup and non-Signal backfill check.
+	for name, query := range map[string]string{
+		"receipt lookup": `
+			EXPLAIN QUERY PLAN
+			SELECT message_id FROM (
+				SELECT message_id FROM messages WHERE source_platform = 'signal' AND is_from_me = 1 AND timestamp_ms = 1700000000000
+				UNION
+				SELECT message_id FROM messages WHERE source_platform = 'signal' AND is_from_me = 1 AND source_id = '1700000000000' AND source_id != ''
+				UNION
+				SELECT message_id FROM messages WHERE source_platform = 'signal' AND is_from_me = 1 AND message_id = 'signal:1700000000000'
+			)
+		`,
+		"signal existence check": `
+			EXPLAIN QUERY PLAN
+			SELECT EXISTS (SELECT 1 FROM messages WHERE source_platform = 'signal' AND timestamp_ms > 0)
+		`,
+	} {
+		rows, err := third.db.Query(query)
+		if err != nil {
+			t.Fatalf("EXPLAIN (%s): %v", name, err)
+		}
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan EXPLAIN (%s): %v", name, err)
+			}
+			if strings.Contains(detail, "SCAN messages") && !strings.Contains(detail, "USING COVERING INDEX") {
+				rows.Close()
+				t.Fatalf("%s fell back to full table scan: %s", name, detail)
+			}
+		}
+		rows.Close()
 	}
 }

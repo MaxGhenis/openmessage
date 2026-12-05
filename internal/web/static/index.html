@@ -9632,7 +9632,12 @@ body::after {
   // ─── Message Status Indicator ───
   function formatStatusIndicator(status) {
     if (!status) return '';
-    const s = status.toUpperCase();
+    const s = String(status).trim().toUpperCase();
+    if (!s) return '';
+    // Failed states (checked first so error tails cannot match sending/delivered/read substrings)
+    if (s.startsWith('OUTGOING_FAILED') || s.includes('FAILED') || s.includes('CANCELED')) {
+      return '<span class="msg-status status-failed" title="Failed">!</span>';
+    }
     // Sending states
     if (s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
         s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
@@ -9640,19 +9645,15 @@ body::after {
       return '<span class="msg-status status-sending" title="Sending">\u23F3</span>';
     }
     // Read/displayed
-    if (s.includes('DISPLAYED') || s.includes('READ') || s.includes('PLAYED')) {
+    if (s.includes('DISPLAYED') || s.includes('READ') || s.includes('PLAYED') || s.includes('VIEWED')) {
       return '<span class="msg-status status-read" title="Read">\u2713\u2713</span>';
     }
     // Delivered
     if (s.includes('DELIVERED')) {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
     }
-    // Failed states
-    if (s.includes('FAILED') || s.includes('CANCELED')) {
-      return '<span class="msg-status status-failed" title="Failed">!</span>';
-    }
     // Sent/complete (default for outgoing)
-    if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
+    if (s === 'SENT' || s.includes('COMPLETE') || s.includes('OUTGOING')) {
       return '<span class="msg-status status-sent" title="Sent">\u2713</span>';
     }
     return '';
@@ -11091,7 +11092,6 @@ body::after {
       msg._pendingFileURL || '',
       msg.Body || '',
       sourcePlatformOf(msg),
-      state.v2Primary === true && String(msg.Status || '').toUpperCase() === 'SENT' ? 'v2-sent' : '',
     ].join(':');
   }
 

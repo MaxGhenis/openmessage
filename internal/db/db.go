@@ -516,6 +516,7 @@ func (s *Store) migrate() error {
 	// rows it removes. A failed cleanup rolls back whole; it never blocks
 	// opening the store.
 	s.dedupeSignalMessages()
+	s.backfillSignalReadByReplies()
 
 	return nil
 }
