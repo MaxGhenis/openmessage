@@ -491,6 +491,35 @@ func TestEnsureConversationIncompleteGroupRosterNeverReusesDisplacedGroup(t *tes
 	if !strings.HasPrefix(stillDisplaced.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
 		t.Fatalf("orig remote ID = %q, want still displaced", stillDisplaced.RemoteConversationID)
 	}
+
+	// An existing live [A, B] group must reject a superset [A, B, C] seed with
+	// ErrConversationBindingConflict rather than silently reusing the stale [A, B] row.
+	liveAB, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "grp-live-ab",
+		Title:                "Live AB",
+		IsGroup:              true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550101", Name: "Alice"},
+			{Raw: "+15555550102", Name: "Bob"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(liveAB): %v", err)
+	}
+	if _, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "grp-live-ab",
+		Title:                "Live ABC",
+		IsGroup:              true,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550101", Name: "Alice"},
+			{Raw: "+15555550102", Name: "Bob"},
+			{Raw: "+15555550106", Name: "Carol"},
+		},
+	}); !errors.Is(err, sqlite.ErrConversationBindingConflict) {
+		t.Fatalf("EnsureConversation(superset on existing AB group) err = %v, want ErrConversationBindingConflict (liveAB=%q)", err, liveAB.ConversationID)
+	}
 }
 
 func TestEnsureConversationRollsBackCompletelyOnParticipantWriteFailure(t *testing.T) {

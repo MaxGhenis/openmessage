@@ -348,6 +348,18 @@ func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
 				},
 			},
 			{
+				name: "whitespace ID.Number with E.164 FormattedNumber",
+				conv: &gmproto.Conversation{
+					ConversationID: "grp-abc-whitespace",
+					IsGroupChat:    true,
+					Participants: []*gmproto.Participant{
+						{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+						{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+						{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "   "}, FormattedNumber: "+15555550106"},
+					},
+				},
+			},
+			{
 				name: "omitted requested member",
 				conv: &gmproto.Conversation{
 					ConversationID: "grp-abc-omitted",
@@ -378,6 +390,12 @@ func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
 					t.Fatalf("expected no partial group row written for %s", tc.name)
 				}
 			})
+		}
+		harness.sender.mu.Lock()
+		sentCount := len(harness.sender.requests)
+		harness.sender.mu.Unlock()
+		if sentCount != 1 {
+			t.Fatalf("sentCount = %d, want only the 1 valid order-independent send (0 sends from rejected group cases)", sentCount)
 		}
 		stillOrig, err := deps.V2Store.GetConversation(displacedOrig.ConversationID)
 		if err != nil {

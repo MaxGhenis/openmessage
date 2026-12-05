@@ -2459,21 +2459,22 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		name := rawRecipient
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
-		hasPeerParticipant := false
+		hasProviderPeer := false
 		ambiguousPeer := false
-		// Use the exact wire-field precedence of live Google ingest (ID.Number,
-		// then FormattedNumber) and fail closed on any ambiguous local-format
-		// non-self participant so seeded keys always match live ingest without
-		// dropping the international country code.
+		// Match live Google ingest's exact wire-field precedence (raw ID.Number
+		// != "" before FormattedNumber) and fail closed on any ambiguous
+		// local-format non-self participant or whitespace ID so seeded keys
+		// always match live ingest without dropping the country code.
 		for _, p := range conv.GetParticipants() {
 			if p == nil {
 				continue
 			}
-			idNumber := ""
+			rawIDNumber := ""
 			if id := p.GetID(); id != nil {
-				idNumber = strings.TrimSpace(id.GetNumber())
+				rawIDNumber = id.GetNumber()
 			}
-			formatted := strings.TrimSpace(p.GetFormattedNumber())
+			rawFormatted := p.GetFormattedNumber()
+			formatted := strings.TrimSpace(rawFormatted)
 			if !p.GetIsMe() {
 				if formatted != "" {
 					name = formatted
@@ -2482,9 +2483,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					name = cn
 				}
 			}
-			wireRaw := idNumber
+			wireRaw := rawIDNumber
 			if wireRaw == "" {
-				wireRaw = formatted
+				wireRaw = rawFormatted
 			}
 			if wireRaw == "" {
 				if !p.GetIsMe() && conv.GetIsGroupChat() {
@@ -2492,27 +2493,36 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				}
 				continue
 			}
-			canonical, ok := canonicalGoogleSeedNumber(wireRaw)
-			if !ok {
-				if !p.GetIsMe() {
-					ambiguousPeer = true
+			if p.GetIsMe() {
+				if trimmedSelf := strings.TrimSpace(wireRaw); trimmedSelf != "" {
+					seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
+						Raw:    trimmedSelf,
+						Name:   p.GetFullName(),
+						IsSelf: true,
+					})
 				}
 				continue
 			}
-			if !p.GetIsMe() {
-				hasPeerParticipant = true
+			_, formattedIsE164 := canonicalGoogleE164(formatted)
+			canonical, ok := canonicalGoogleSeedNumber(wireRaw, !formattedIsE164)
+			if !ok {
+				ambiguousPeer = true
+				continue
 			}
+			hasProviderPeer = true
 			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
 				Raw:    canonical,
 				Name:   p.GetFullName(),
-				IsSelf: p.GetIsMe(),
+				IsSelf: false,
 			})
 		}
 		// When Google returns no usable peer participants (and no ambiguous
 		// local-format peer), fall back to the caller's recipient only if it
-		// normalizes to canonical E.164.
+		// normalizes to canonical E.164. Caller fallback marks the seed
+		// incomplete so it can never reactivate a displaced binding.
+		hasPeerParticipant := hasProviderPeer
 		if !hasPeerParticipant && !ambiguousPeer {
-			if canonicalFallback, normErr := normalizeInternationalNumber(rawRecipient); normErr == nil {
+			if canonicalFallback, ok := canonicalGoogleE164(rawRecipient); ok {
 				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
 					Raw:  canonicalFallback,
 					Name: name,
@@ -2535,6 +2545,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				RemoteConversationID: convoID,
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
+				RosterIncomplete:     !hasProviderPeer,
 				Participants:         seedParticipants,
 			})
 			if err != nil {
@@ -4025,34 +4036,59 @@ func normalizeInternationalNumber(raw string) (string, error) {
 	return "+" + number, nil
 }
 
+// canonicalGoogleE164 validates an international E.164 number (7-15 digits
+// after "+", covering ITU numbering plans such as Niue/Tokelau 7-digit numbers).
+func canonicalGoogleE164(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "+") {
+		return "", false
+	}
+	var digits strings.Builder
+	for _, r := range trimmed[1:] {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return "", false
+		}
+	}
+	if digits.Len() < 7 || digits.Len() > 15 {
+		return "", false
+	}
+	return "+" + digits.String(), true
+}
+
 // canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
-// addresses (E.164 phone numbers, emails, or short codes <= 6 digits).
-// Local-format phone strings lacking a country code (e.g. "555-0104") return
-// false so v2-primary fails closed rather than storing a key that diverges from
-// live ingest or drops the country code.
-func canonicalGoogleSeedNumber(raw string) (string, bool) {
+// addresses (E.164 phone numbers, emails, or short codes <= 6 digits when no
+// conflicting international FormattedNumber is present). Local-format phone
+// strings lacking a country code (e.g. "555-0104" or a 4-digit national number
+// alongside an E.164 FormattedNumber) return false so v2-primary fails closed.
+func canonicalGoogleSeedNumber(raw string, allowShortCode bool) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false
 	}
-	if canonical, err := normalizeInternationalNumber(trimmed); err == nil {
+	if canonical, ok := canonicalGoogleE164(trimmed); ok {
 		return canonical, true
 	}
 	if strings.Contains(trimmed, "@") {
 		return strings.ToLower(trimmed), true
 	}
-	var digits strings.Builder
-	allDigits := true
-	for _, r := range trimmed {
-		if r >= '0' && r <= '9' {
-			digits.WriteRune(r)
-		} else {
-			allDigits = false
-			break
+	if allowShortCode {
+		var digits strings.Builder
+		allDigits := true
+		for _, r := range trimmed {
+			if r >= '0' && r <= '9' {
+				digits.WriteRune(r)
+			} else {
+				allDigits = false
+				break
+			}
 		}
-	}
-	if allDigits && digits.Len() > 0 && digits.Len() <= 6 {
-		return digits.String(), true
+		if allDigits && digits.Len() > 0 && digits.Len() <= 6 {
+			return digits.String(), true
+		}
 	}
 	return "", false
 }

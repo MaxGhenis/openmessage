@@ -443,30 +443,19 @@ func seedRosterConsistent(
 	seedKind ConversationKind,
 	seedPeerIDs []string,
 ) bool {
-	if existingKind != seedKind {
+	if existingKind != seedKind || len(seedPeerIDs) != len(existingPeers) {
 		return false
 	}
 	stored := make(map[string]struct{}, len(existingPeers))
 	for _, peer := range existingPeers {
 		stored[peer.IdentityID] = struct{}{}
 	}
-	if existingKind == ConversationKindDirect {
-		if len(seedPeerIDs) != len(existingPeers) {
+	for _, id := range seedPeerIDs {
+		if _, ok := stored[id]; !ok {
 			return false
 		}
-		for _, id := range seedPeerIDs {
-			if _, ok := stored[id]; !ok {
-				return false
-			}
-		}
-		return true
 	}
-	for _, id := range seedPeerIDs {
-		if _, ok := stored[id]; ok {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 const displacedDirectConversationBySolePeerQuery = `

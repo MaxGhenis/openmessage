@@ -396,48 +396,58 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	title := strings.TrimSpace(conv.GetName())
 	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
 	providerPeerSet := make(map[string]struct{}, len(conv.GetParticipants()))
-	hasPeer := false
-	// Use the exact wire-field precedence of live Google ingest (ID.Number, then
-	// FormattedNumber) and fail closed on any ambiguous local-format phone number
-	// or incomplete group roster so seeded keys always match live ingest and
-	// partial group rows can never be written into SQLite.
+	hasProviderPeer := false
+	// Match live Google ingest's exact wire-field precedence (raw ID.Number != ""
+	// before FormattedNumber) and fail closed on any ambiguous local-format phone
+	// number, whitespace ID, or incomplete group roster so seeded keys always
+	// match live ingest and partial group rows can never enter SQLite.
 	for _, p := range conv.GetParticipants() {
 		if p == nil {
 			continue
 		}
-		idNumber := ""
+		rawIDNumber := ""
 		if id := p.GetID(); id != nil {
-			idNumber = strings.TrimSpace(id.GetNumber())
+			rawIDNumber = id.GetNumber()
 		}
-		formatted := strings.TrimSpace(p.GetFormattedNumber())
+		rawFormatted := p.GetFormattedNumber()
+		formatted := strings.TrimSpace(rawFormatted)
 		if !p.GetIsMe() && title == "" {
-			title = firstNonEmpty(p.GetFullName(), formatted, idNumber)
+			title = firstNonEmpty(p.GetFullName(), formatted, strings.TrimSpace(rawIDNumber))
 		}
-		wireRaw := firstNonEmpty(idNumber, formatted)
+		wireRaw := rawIDNumber
+		if wireRaw == "" {
+			wireRaw = rawFormatted
+		}
 		if wireRaw == "" {
 			if !p.GetIsMe() && conv.GetIsGroupChat() {
 				return "", fmt.Errorf("Google Messages returned an incomplete group participant roster")
 			}
 			continue
 		}
-		canonical, ok := canonicalGoogleSeedParticipant(wireRaw)
-		if !ok {
-			if p.GetIsMe() {
-				continue
+		if p.GetIsMe() {
+			if trimmedSelf := strings.TrimSpace(wireRaw); trimmedSelf != "" {
+				participants = append(participants, v2wire.ParticipantSeed{
+					Raw:    trimmedSelf,
+					Name:   p.GetFullName(),
+					IsSelf: true,
+				})
 			}
+			continue
+		}
+		_, formattedIsE164 := canonicalE164Phone(formatted)
+		canonical, ok := canonicalGoogleSeedParticipant(wireRaw, !formattedIsE164)
+		if !ok {
 			return "", fmt.Errorf("Google Messages returned an ambiguous non-E.164 participant address %q", wireRaw)
 		}
-		if !p.GetIsMe() {
-			hasPeer = true
-			providerPeerSet[canonical] = struct{}{}
-		}
+		hasProviderPeer = true
+		providerPeerSet[canonical] = struct{}{}
 		participants = append(participants, v2wire.ParticipantSeed{
 			Raw:    canonical,
 			Name:   p.GetFullName(),
-			IsSelf: p.GetIsMe(),
+			IsSelf: false,
 		})
 	}
-	if conv.GetIsGroupChat() && hasPeer && len(fallbackPhones) > 0 {
+	if conv.GetIsGroupChat() && hasProviderPeer && len(fallbackPhones) > 0 {
 		for _, phone := range fallbackPhones {
 			canonical, ok := canonicalE164Phone(phone)
 			if !ok {
@@ -448,6 +458,7 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 			}
 		}
 	}
+	hasPeer := hasProviderPeer
 	if !hasPeer {
 		for _, phone := range fallbackPhones {
 			canonical, ok := canonicalE164Phone(phone)
@@ -475,7 +486,9 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
 		IsGroup:              conv.GetIsGroupChat(),
-		Participants:         participants,
+		// Never let an unverified caller fallback reactivate a displaced thread.
+		RosterIncomplete: !hasProviderPeer,
+		Participants:     participants,
 	})
 	if err != nil {
 		return "", err
@@ -484,11 +497,11 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 }
 
 // canonicalGoogleSeedParticipant accepts unambiguous canonical Google wire
-// addresses (E.164 phone numbers, emails, or short codes <= 6 digits).
-// Local-format phone strings lacking a country code (e.g. "555-0104") return
-// false so seeding fails closed rather than diverging from live ingest or
-// losing the country code.
-func canonicalGoogleSeedParticipant(raw string) (string, bool) {
+// addresses (E.164 phone numbers, emails, or short codes <= 6 digits when no
+// conflicting international FormattedNumber is present). Local-format phone
+// strings lacking a country code (e.g. "555-0104" or a 4-digit national number
+// alongside an E.164 FormattedNumber) return false so seeding fails closed.
+func canonicalGoogleSeedParticipant(raw string, allowShortCode bool) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false
@@ -499,9 +512,11 @@ func canonicalGoogleSeedParticipant(raw string) (string, bool) {
 	if strings.Contains(trimmed, "@") {
 		return strings.ToLower(trimmed), true
 	}
-	digits := digitsOnly(trimmed)
-	if digits != "" && digits == trimmed && len(digits) <= 6 {
-		return digits, true
+	if allowShortCode {
+		digits := digitsOnly(trimmed)
+		if digits != "" && digits == trimmed && len(digits) <= 6 {
+			return digits, true
+		}
 	}
 	return "", false
 }
@@ -521,7 +536,7 @@ func canonicalE164Phone(raw string) (string, bool) {
 			return "", false
 		}
 	}
-	if digits.Len() < 8 || digits.Len() > 15 {
+	if digits.Len() < 7 || digits.Len() > 15 {
 		return "", false
 	}
 	return "+" + digits.String(), true

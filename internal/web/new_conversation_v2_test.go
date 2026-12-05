@@ -24,6 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 func TestNewConversationSMSRejectsEmptyGoogleConversationID(t *testing.T) {
@@ -497,13 +498,16 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 		t.Fatalf("wa peers = %+v, want e164 +15555550105", waPeers)
 	}
 
-	// 2. Ambiguous dual-format Google participant (local ID.Number="555-0104"
-	// + FormattedNumber="+15555550104") must fail closed (HTTP 502, 0 writes)
-	// rather than diverging from live ingest or dropping the country code.
-	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
-		return &gmproto.GetOrCreateConversationResponse{
-			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
-			Conversation: &gmproto.Conversation{
+	// 2. Ambiguous dual-format Google participants — both 7-digit local
+	// ("555-0104") and 4-digit national ("1234" alongside "+6901234"), plus
+	// whitespace ID.Number — must fail closed (HTTP 502, 0 writes).
+	for _, tc := range []struct {
+		name string
+		conv *gmproto.Conversation
+	}{
+		{
+			name: "7-digit local with E.164 FormattedNumber",
+			conv: &gmproto.Conversation{
 				ConversationID: "5102",
 				Participants: []*gmproto.Participant{{
 					FullName:        "Ambiguous Local",
@@ -511,22 +515,103 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 					FormattedNumber: "+15555550104",
 				}},
 			},
+		},
+		{
+			name: "4-digit national with E.164 FormattedNumber",
+			conv: &gmproto.Conversation{
+				ConversationID: "5103",
+				Participants: []*gmproto.Participant{{
+					FullName:        "Tokelau Local",
+					ID:              &gmproto.SmallInfo{Number: "1234"},
+					FormattedNumber: "+6901234",
+				}},
+			},
+		},
+		{
+			name: "whitespace ID.Number with E.164 FormattedNumber",
+			conv: &gmproto.Conversation{
+				ConversationID: "5104",
+				Participants: []*gmproto.Participant{{
+					FullName:        "Whitespace ID",
+					ID:              &gmproto.SmallInfo{Number: "   "},
+					FormattedNumber: "+15555550104",
+				}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+				return &gmproto.GetOrCreateConversationResponse{
+					Status:       gmproto.GetOrCreateConversationResponse_SUCCESS,
+					Conversation: tc.conv,
+				}, nil
+			}
+			ambigReq := httptest.NewRequest(
+				http.MethodPost,
+				"http://127.0.0.1/api/new-conversation",
+				bytes.NewBufferString(`{"phone_number":"+15555550104","platform":"sms"}`),
+			)
+			ambigReq.Header.Set("Content-Type", "application/json")
+			ambigResp := ts.do(t, ambigReq)
+			defer ambigResp.Body.Close()
+			if ambigResp.StatusCode != http.StatusBadGateway {
+				raw, _ := io.ReadAll(ambigResp.Body)
+				t.Fatalf("%s status = %d, want 502; body=%s", tc.name, ambigResp.StatusCode, raw)
+			}
+			if _, err := v2Store.GetConversationByRemote("google-primary", tc.conv.GetConversationID()); err == nil {
+				t.Fatalf("expected no v2 conversation persisted for %s", tc.name)
+			}
+		})
+	}
+	if convs, err := v2Store.ListConversationsByRecency("google-primary"); err != nil || len(convs) != 0 {
+		t.Fatalf("google conversations after rejected probes = (%+v, %v), want 0", convs, err)
+	}
+
+	// 2b. Blank direct provider participant fallback must NOT reactivate a
+	// displaced direct row (creates a fresh row instead, leaving displaced untouched).
+	dispConv, err := v2wire.EnsureConversation(v2Store, v2wire.ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "5099",
+		Title:                "Displaced Direct",
+		Participants:         []v2wire.ParticipantSeed{{Raw: "+15555550107", Name: "Displaced Direct"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(dispConv): %v", err)
+	}
+	if _, err := v2Store.DisplaceConversationRemoteID("google-primary", "5099", 2000); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(5099): %v", err)
+	}
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "5105",
+				Participants:   []*gmproto.Participant{{FullName: "Blank Peer"}},
+			},
 		}, nil
 	}
-	ambigReq := httptest.NewRequest(
+	blankReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
-		bytes.NewBufferString(`{"phone_number":"+15555550104","platform":"sms"}`),
+		bytes.NewBufferString(`{"phone_number":"+15555550107","platform":"sms"}`),
 	)
-	ambigReq.Header.Set("Content-Type", "application/json")
-	ambigResp := ts.do(t, ambigReq)
-	defer ambigResp.Body.Close()
-	if ambigResp.StatusCode != http.StatusBadGateway {
-		raw, _ := io.ReadAll(ambigResp.Body)
-		t.Fatalf("ambiguous local ID status = %d, want 502; body=%s", ambigResp.StatusCode, raw)
+	blankReq.Header.Set("Content-Type", "application/json")
+	blankResp := ts.do(t, blankReq)
+	defer blankResp.Body.Close()
+	if blankResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(blankResp.Body)
+		t.Fatalf("blank peer fallback status = %d, want 200; body=%s", blankResp.StatusCode, raw)
 	}
-	if _, err := v2Store.GetConversationByRemote("google-primary", "5102"); err == nil {
-		t.Fatal("expected no v2 conversation persisted for ambiguous local Google participant ID")
+	freshConv, err := v2Store.GetConversationByRemote("google-primary", "5105")
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(5105): %v", err)
+	}
+	if freshConv.ConversationID == dispConv.ConversationID {
+		t.Fatalf("blank direct fallback reactivated displaced row %q", dispConv.ConversationID)
+	}
+	stillDisp, err := v2Store.GetConversation(dispConv.ConversationID)
+	if err != nil || !strings.HasPrefix(stillDisp.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
+		t.Fatalf("dispConv = (%+v, %v), want still displaced", stillDisp, err)
 	}
 
 	// 3. Canonical E.164 Google participant seeds e164:+15555550104, passes
@@ -675,8 +760,12 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 	if err != nil {
 		t.Fatalf("ListConversationsByRecency(): %v", err)
 	}
-	if len(convs) != 1 || convs[0].ConversationID != wantSMSID || convs[0].RemoteConversationID != "5101" || convs[0].Title != "Taylor Morgan Live" {
-		t.Fatalf("conversations after live projection = %+v, want single undisplaced row %q bound to 5101 with updated snapshot title", convs, wantSMSID)
+	got5101, err := v2Store.GetConversationByRemote("google-primary", "5101")
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(5101): %v", err)
+	}
+	if len(convs) != 3 || got5101.ConversationID != wantSMSID || got5101.RemoteConversationID != "5101" || got5101.Title != "Taylor Morgan Live" {
+		t.Fatalf("conversations after live projection = (%+v, got5101=%+v), want undisplaced %q bound to 5101 with updated snapshot title and no extra rows", convs, got5101, wantSMSID)
 	}
 	msgs, err := msgRepo.ListMessagesByConversation(context.Background(), wantSMSID, 0, "", 10)
 	if err != nil {
