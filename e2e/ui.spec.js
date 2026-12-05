@@ -3584,3 +3584,167 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+test('shows an acknowledged legacy text without retry until its canonical echo arrives', async ({ page }) => {
+  const body = 'Acknowledged legacy fixture';
+  const thread = 'conv1';
+  const pendingID = 'tmp_acknowledged_fixture';
+  let pending = true;
+  const sentAt = Date.now();
+  await page.route(`**/api/conversations/*/messages?*`, async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    const query = new URL(route.request().url()).searchParams;
+    if (query.has('include_pending')) {
+      rows.unshift({
+        MessageID: pending ? pendingID : 'google-canonical-fixture',
+        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED',
+        acknowledged_pending: pending,
+      });
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble.locator('button.action-forward')).toBeDisabled();
+
+  pending = false;
+  const refresh = await page.request.post('/_e2e/messages', {
+    data: { conversation_id: thread, body: 'Trigger a thread refresh' },
+  });
+  // The e2e message injector publishes the same event the live sync emits.
+  expect(refresh.ok()).toBeTruthy();
+  await expect(bubble.getByTitle('Delivered')).toBeVisible({ timeout: 15000 });
+  await expect(bubble).toHaveCount(1);
+});
+
+test('removes a failed local retry when the server acknowledges the same send ID', async ({ page }) => {
+  const body = 'Lost response fixture';
+  const sentAt = Date.now();
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  const id = 'queued-lost-response';
+  const storageKey = 'openmessage.pendingSends.v1';
+  let acknowledged = false;
+  // Persist the exact queue state left when the POST response was truncated.
+  await page.evaluate(({ storageKey, id, body, sentAt, thread }) => {
+    localStorage.setItem(storageKey, JSON.stringify([{
+      id, body, type: 'text', platform: 'sms', conversation_id: thread,
+      status: 'failed', timestamp_ms: sentAt, last_error: 'Unexpected end of JSON input',
+    }]));
+  }, { storageKey, id, body, sentAt, thread });
+  await page.reload();
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (acknowledged) rows.unshift({
+      MessageID: id, ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+      Status: 'GOOGLE_ACK_PENDING', acknowledged_pending: true,
+    });
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+  await expect(bubble.locator('.msg-retry-send')).toBeVisible();
+  acknowledged = true;
+  await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(bubble).toHaveCount(1);
+  expect(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), storageKey)).toEqual([]);
+  await page.reload();
+  await expect(bubble.getByTitle('Accepted by Google; waiting to sync')).toBeVisible();
+  await expect(bubble.locator('.msg-retry-send')).toHaveCount(0);
+});
+
+test('ignores a delayed pending refresh after displaying the canonical echo', async ({ page }) => {
+  const body = 'Out-of-order refresh fixture';
+  const sentAt = Date.now();
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  let mode = 'baseline';
+  let releaseOld;
+  let oldStarted;
+  const waitForOld = new Promise(resolve => { oldStarted = resolve; });
+  const oldResponse = new Promise(resolve => { releaseOld = resolve; });
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    const captured = mode;
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (captured !== 'baseline') {
+      const pending = captured === 'hold';
+      rows.unshift({
+        MessageID: pending ? 'tmp_late_fixture' : 'canonical_late_fixture',
+        ConversationID: thread, Body: body, IsFromMe: true, TimestampMS: sentAt,
+        Status: pending ? 'GOOGLE_ACK_PENDING' : 'OUTGOING_DELIVERED', acknowledged_pending: pending,
+      });
+      if (pending) {
+        oldStarted();
+        await oldResponse;
+      }
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg').first().waitFor();
+  mode = 'hold';
+  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  await waitForOld;
+  try {
+    mode = 'canonical';
+    await page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+    const bubble = page.locator('#messages-area .msg').filter({ hasText: body });
+    await expect(bubble.getByTitle('Delivered')).toBeVisible();
+    releaseOld();
+    await first;
+    await expect(bubble).toHaveCount(1);
+    await expect(bubble.getByTitle('Delivered')).toBeVisible();
+  } finally {
+    releaseOld();
+  }
+});
+
+test('renders the first completed refresh while newer fallback polls are in flight', async ({ page }) => {
+  const body = 'Slow fallback poll fixture';
+  const thread = await conversationIDNamed(page, 'Sarah Chen');
+  let intercept = false;
+  let count = 0;
+  let release;
+  let reached;
+  const twoStarted = new Promise(resolve => { reached = resolve; });
+  const newerPending = new Promise(resolve => { release = resolve; });
+  let firstRelease;
+  const olderPending = new Promise(resolve => { firstRelease = resolve; });
+  await page.route(`**/api/conversations/${thread}/messages?*`, async route => {
+    if (!intercept) return route.continue();
+    const n = ++count;
+    if (n >= 2) reached();
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (n === 1) {
+      await olderPending;
+      rows.unshift({ MessageID: 'canonical_poll_fixture', ConversationID: thread, Body: body,
+        IsFromMe: true, TimestampMS: Date.now(), Status: 'OUTGOING_DELIVERED' });
+    } else {
+      await newerPending;
+    }
+    await route.fulfill({ response, json: rows });
+  });
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#messages-area .msg').first().waitFor();
+  intercept = true;
+  const first = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  const second = page.evaluate(() => window.__openMessageTestHooks.refreshActiveThread());
+  try {
+    await twoStarted;
+    firstRelease();
+    await first;
+    await expect(page.locator('#messages-area .msg').filter({ hasText: body })).toBeVisible();
+  } finally {
+    firstRelease();
+    release();
+    await Promise.all([first, second]);
+  }
+});

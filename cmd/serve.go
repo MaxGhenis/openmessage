@@ -566,6 +566,25 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		}()
 	}
 
+	// Legacy HTTP sends can be acknowledged while their live echo is lost.
+	// Recover just the affected threads; never resend an acknowledged text.
+	if transports && !v2Primary && opts.web {
+		stopPendingGoogle := make(chan struct{})
+		defer close(stopPendingGoogle)
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopPendingGoogle:
+					return
+				case <-ticker.C:
+					a.RecoverGooglePendingTexts()
+				}
+			}
+		}()
+	}
+
 	// Belt-and-suspenders: periodically force a full Signal Desktop rescan
 	// so any drift that slipped past both the live signal-cli WebSocket AND
 	// the 30-second incremental window is eventually recovered. The
