@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,8 +40,8 @@ var (
 		cmd.Stdin = strings.NewReader(sqlKey + "\n")
 		return cmd.Output()
 	}
-	runSignalSafeStoragePassword = func(ctx context.Context) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", "Signal Safe Storage", "-w")
+	runSignalSafeStoragePassword = func(ctx context.Context, service string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-w")
 		return cmd.Output()
 	}
 	runLinuxSecretCommand = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
@@ -273,6 +274,8 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 	}
 
 	var firstMismatchErr error
+	var firstExportErr error
+	requirePositiveMatch := !explicit && (strings.TrimSpace(s.MyAddress) != "" || len(candidates) > 1)
 	for _, dir := range candidates {
 		dbPath := filepath.Join(dir, "sql", "db.sqlite")
 		if _, err := os.Stat(dbPath); err != nil {
@@ -283,9 +286,15 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 		}
 		exported, err := s.exportDesktopArchive(dir, dbPath, sinceMS)
 		if err != nil {
-			return "", nil, err
+			if explicit || len(candidates) == 1 {
+				return "", nil, err
+			}
+			if firstExportErr == nil {
+				firstExportErr = err
+			}
+			continue
 		}
-		if err := verifySignalDesktopIdentity(exported, s.MyAddress); err != nil {
+		if err := verifySignalDesktopIdentity(exported, s.MyAddress, requirePositiveMatch); err != nil {
 			if errors.Is(err, errSignalProfileAccountMismatch) {
 				if explicit {
 					return "", nil, err
@@ -302,33 +311,50 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 	if firstMismatchErr != nil {
 		return "", nil, firstMismatchErr
 	}
+	if firstExportErr != nil {
+		return "", nil, firstExportErr
+	}
 	return "", nil, fmt.Errorf("Signal Desktop database not found at %s", filepath.Join(candidates[0], "sql", "db.sqlite"))
 }
 
-func normalizeSignalDesktopNumberID(raw string) string {
+func stripSignalDeviceSuffix(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	// Older Signal Desktop releases store "<e164>.<deviceId>" in items.number_id.
-	if strings.HasPrefix(raw, "+") {
-		if dot := strings.IndexByte(raw, '.'); dot > 1 {
+	// Signal Desktop stores "<e164>.<deviceId>" or "<aci>.<deviceId>" in items.
+	if dot := strings.LastIndexByte(raw, '.'); dot > 0 && dot < len(raw)-1 {
+		suffix := raw[dot+1:]
+		allDigits := true
+		for i := 0; i < len(suffix); i++ {
+			if suffix[i] < '0' || suffix[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
 			return raw[:dot]
 		}
 	}
 	return raw
 }
 
-func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string) error {
-	want := strings.TrimSpace(myAddress)
-	if want == "" || exported == nil {
+func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string, requirePositiveMatch bool) error {
+	want := stripSignalDeviceSuffix(myAddress)
+	if exported == nil {
+		if requirePositiveMatch {
+			return fmt.Errorf("%w: empty Signal Desktop export", errSignalProfileAccountMismatch)
+		}
 		return nil
 	}
-	selfNum := normalizeSignalDesktopNumberID(exported.SelfNumber)
-	selfUUID := strings.TrimSpace(exported.SelfServiceID)
-	if selfNum == "" && selfUUID == "" {
+	if want == "" {
+		if requirePositiveMatch {
+			return fmt.Errorf("%w: paired account address is empty for automatic Signal Desktop import", errSignalProfileAccountMismatch)
+		}
 		return nil
 	}
+	selfNum := stripSignalDeviceSuffix(exported.SelfNumber)
+	selfUUID := stripSignalDeviceSuffix(exported.SelfServiceID)
 
 	var selfResolvedE164 string
 	var wantE164ConflictingServiceID string
@@ -336,8 +362,8 @@ func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string
 		if !strings.EqualFold(strings.TrimSpace(convo.Type), "private") {
 			continue
 		}
-		sid := strings.TrimSpace(convo.ServiceID)
-		e164 := strings.TrimSpace(convo.E164)
+		sid := stripSignalDeviceSuffix(convo.ServiceID)
+		e164 := stripSignalDeviceSuffix(convo.E164)
 		if selfUUID != "" && sid != "" && strings.EqualFold(sid, selfUUID) && e164 != "" {
 			selfResolvedE164 = e164
 		}
@@ -362,6 +388,9 @@ func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string
 	}
 	if selfUUID != "" && !strings.HasPrefix(want, "+") {
 		return fmt.Errorf("%w: profile belongs to %s, expected %s", errSignalProfileAccountMismatch, selfUUID, want)
+	}
+	if requirePositiveMatch {
+		return fmt.Errorf("%w: unable to verify Signal Desktop profile identity (number=%q service_id=%q) against %s", errSignalProfileAccountMismatch, selfNum, selfUUID, want)
 	}
 	return nil
 }
@@ -783,12 +812,18 @@ type snapshotFileMeta struct {
 	tail    [32]byte
 }
 
-const snapshotMaxAttempts = 5
+const (
+	snapshotMaxAttempts           = 5
+	defaultMaxSignalSnapshotBytes = int64(2 << 30)
+)
 
 var sqliteSnapshotSuffixes = [...]string{"", "-wal", "-journal"}
 
 // Swapped by tests.
-var snapshotRetryHook func(attempt int)
+var (
+	snapshotRetryHook      func(attempt int)
+	signalSnapshotMaxBytes = defaultMaxSignalSnapshotBytes
+)
 
 func readSnapshotSamples(f *os.File, size int64) (head [100]byte, headLen int, tail [32]byte, tailLen int, err error) {
 	if size <= 0 {
@@ -844,10 +879,43 @@ func statSnapshotSet(dbPath string) ([len(sqliteSnapshotSuffixes)]snapshotFileMe
 	return metas, nil
 }
 
+func snapshotSetTotalBytes(metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) (int64, error) {
+	var total int64
+	for _, meta := range metas {
+		if !meta.exists || meta.size <= 0 {
+			continue
+		}
+		if total > math.MaxInt64-meta.size {
+			return 0, errors.New("Signal Desktop database size overflow")
+		}
+		total += meta.size
+	}
+	return total, nil
+}
+
+func checkSnapshotBudget(metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) error {
+	total, err := snapshotSetTotalBytes(metas)
+	if err != nil {
+		return err
+	}
+	if signalSnapshotMaxBytes > 0 && total > signalSnapshotMaxBytes {
+		return fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, signalSnapshotMaxBytes)
+	}
+	return nil
+}
+
 func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
+	before, err := statSnapshotSet(dbPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+	}
+	if err := checkSnapshotBudget(before); err != nil {
+		return "", nil, err
+	}
+
 	tmpDir, err := os.MkdirTemp("", "openmessage-signal-db-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp Signal DB dir: %w", err)
@@ -872,11 +940,15 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 				return "", nil, ctx.Err()
 			case <-timer.C:
 			}
-		}
-		before, err := statSnapshotSet(dbPath)
-		if err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+			before, err = statSnapshotSet(dbPath)
+			if err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+			}
+			if err := checkSnapshotBudget(before); err != nil {
+				cleanup()
+				return "", nil, err
+			}
 		}
 		if err := copyFile(ctx, dbPath, snapDB); err != nil {
 			cleanup()
@@ -1075,10 +1147,39 @@ func signalDesktopAddonPathsForOS(goos, goarch, home string) []string {
 	}
 }
 
-const linuxSecretLookupTimeout = 2 * time.Second
+const linuxSecretTotalTimeout = 4 * time.Second
 
 func signalDesktopSQLKey(configPath string) (string, error) {
 	return signalDesktopSQLKeyForOS(runtime.GOOS, configPath)
+}
+
+func signalProfileDisplayName(configPath string) string {
+	dirName := strings.TrimSpace(filepath.Base(filepath.Dir(configPath)))
+	if dirName == "" || dirName == "." || dirName == string(filepath.Separator) {
+		return ""
+	}
+	return dirName
+}
+
+func appendUniqueExact(items []string, value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return items
+	}
+	for _, existing := range items {
+		if existing == value {
+			return items
+		}
+	}
+	return append(items, value)
+}
+
+func darwinSafeStorageServices(configPath string) []string {
+	var services []string
+	if profile := signalProfileDisplayName(configPath); profile != "" && strings.HasPrefix(strings.ToLower(profile), "signal") && profile != "Signal" {
+		services = appendUniqueExact(services, profile+" Safe Storage")
+	}
+	return appendUniqueExact(services, "Signal Safe Storage")
 }
 
 func signalDesktopSQLKeyForOS(goos, configPath string) (string, error) {
@@ -1087,8 +1188,9 @@ func signalDesktopSQLKeyForOS(goos, configPath string) (string, error) {
 		return "", fmt.Errorf("read Signal config.json: %w", err)
 	}
 	var cfg struct {
-		Key          string `json:"key"`
-		EncryptedKey string `json:"encryptedKey"`
+		Key                string `json:"key"`
+		EncryptedKey       string `json:"encryptedKey"`
+		SafeStorageBackend string `json:"safeStorageBackend"`
 	}
 	if err := json.Unmarshal(rawConfig, &cfg); err != nil {
 		return "", fmt.Errorf("decode Signal config.json: %w", err)
@@ -1114,43 +1216,66 @@ func signalDesktopSQLKeyForOS(goos, configPath string) (string, error) {
 	if keyVersion != "v10" && keyVersion != "v11" {
 		return "", errors.New("unsupported Signal encrypted key format")
 	}
+	if len(encryptedKey[3:])%aes.BlockSize != 0 {
+		return "", errors.New("invalid Signal encrypted key ciphertext length")
+	}
 
 	switch goos {
 	case "darwin":
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		raw, err := runSignalSafeStoragePassword(ctx)
-		if err != nil {
-			return "", fmt.Errorf("read Signal Safe Storage password: %w", err)
+		var lastErr error
+		for _, service := range darwinSafeStorageServices(configPath) {
+			raw, err := runSignalSafeStoragePassword(ctx, service)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 {
+				continue
+			}
+			decrypted, decErr := decryptSignalEncryptedKey(encryptedKey, trimmed, 1003)
+			if decErr == nil && looksLikeSignalHexKey(decrypted) {
+				return decrypted, nil
+			}
 		}
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 {
-			return "", errors.New("Signal Safe Storage password is empty")
+		if lastErr != nil {
+			return "", fmt.Errorf("read Signal Safe Storage password: %w", lastErr)
 		}
-		decrypted, err := decryptSignalEncryptedKey(encryptedKey, trimmed, 1003)
-		if err != nil || !looksLikeSignalHexKey(decrypted) {
-			return "", errors.New("unable to decrypt Signal encryptedKey")
-		}
-		return decrypted, nil
+		return "", errors.New("unable to decrypt Signal encryptedKey")
 	case "linux":
+		backend := strings.TrimSpace(strings.ToLower(cfg.SafeStorageBackend))
+		switch backend {
+		case "", "basic_text", "gnome_libsecret", "kwallet", "kwallet5", "kwallet6":
+		default:
+			return "", fmt.Errorf("unsupported Signal safeStorageBackend %q", cfg.SafeStorageBackend)
+		}
 		// On Linux Chromium/Electron os_crypt, v10 always uses the hardcoded
 		// basic_text fallback ("peanuts"), while v11 comes from libsecret/KWallet.
 		if keyVersion == "v10" {
+			if backend != "" && backend != "basic_text" {
+				return "", fmt.Errorf("incompatible Signal v10 encryptedKey with safeStorageBackend %q", cfg.SafeStorageBackend)
+			}
 			decrypted, err := decryptSignalEncryptedKey(encryptedKey, []byte("peanuts"), 1)
 			if err != nil || !looksLikeSignalHexKey(decrypted) {
 				return "", errors.New("unable to decrypt Signal encryptedKey")
 			}
 			return decrypted, nil
 		}
-		return decryptSignalWithLinuxKeyring(encryptedKey)
+		if backend == "basic_text" {
+			return "", errors.New("incompatible Signal v11 encryptedKey with basic_text safeStorageBackend")
+		}
+		return decryptSignalWithLinuxKeyring(encryptedKey, backend, signalProfileDisplayName(configPath))
 	default:
 		return "", fmt.Errorf("Signal Desktop key decryption is not supported on %s", goos)
 	}
 }
 
-func lookupLinuxSecret(bin string, args ...string) ([]byte, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), linuxSecretLookupTimeout)
-	defer cancel()
+func lookupLinuxSecret(ctx context.Context, bin string, args ...string) ([]byte, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	out, err := runLinuxSecretCommand(ctx, bin, args...)
 	if err != nil {
 		return nil, false
@@ -1159,7 +1284,10 @@ func lookupLinuxSecret(bin string, args ...string) ([]byte, bool) {
 	return trimmed, len(trimmed) > 0
 }
 
-func decryptSignalWithLinuxKeyring(encryptedKey []byte) (string, error) {
+func decryptSignalWithLinuxKeyring(encryptedKey []byte, backend, profileName string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), linuxSecretTotalTimeout)
+	defer cancel()
+
 	var sawAnySecret bool
 	trySecret := func(secret []byte) (string, bool) {
 		sawAnySecret = true
@@ -1170,30 +1298,56 @@ func decryptSignalWithLinuxKeyring(encryptedKey []byte) (string, error) {
 		return "", false
 	}
 
-	if secretTool, err := signalDesktopLookPath("secret-tool"); err == nil && secretTool != "" {
-		for _, app := range []string{"Signal", "Signal Beta", "signal", "signal-desktop", "chromium", "chrome", "Electron"} {
-			if secret, ok := lookupLinuxSecret(secretTool, "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app); ok {
-				if key, matched := trySecret(secret); matched {
-					return key, nil
+	wantLibsecret := backend == "" || backend == "gnome_libsecret"
+	wantKWallet := backend == "" || strings.HasPrefix(backend, "kwallet")
+
+	if wantLibsecret && ctx.Err() == nil {
+		if secretTool, err := signalDesktopLookPath("secret-tool"); err == nil && secretTool != "" {
+			var apps []string
+			if strings.HasPrefix(strings.ToLower(profileName), "signal") {
+				apps = appendUniqueExact(apps, profileName)
+			}
+			for _, app := range []string{"Signal", "Signal Beta", "signal", "signal-desktop", "chromium", "chrome", "Electron"} {
+				apps = appendUniqueExact(apps, app)
+			}
+			for _, app := range apps {
+				if ctx.Err() != nil {
+					break
+				}
+				if secret, ok := lookupLinuxSecret(ctx, secretTool, "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app); ok {
+					if key, matched := trySecret(secret); matched {
+						return key, nil
+					}
 				}
 			}
 		}
 	}
 
-	if kwallet, err := signalDesktopLookPath("kwallet-query"); err == nil && kwallet != "" {
-		wallet := resolveKWalletName()
-		for _, entry := range []struct {
-			folder string
-			name   string
-		}{
-			{"Chromium Keys", "Chromium Safe Storage"},
-			{"Chrome Keys", "Chrome Safe Storage"},
-			{"Signal Keys", "Signal Safe Storage"},
-			{"Chrome Keys", "Signal Safe Storage"},
-		} {
-			if secret, ok := lookupLinuxSecret(kwallet, "--folder", entry.folder, "--read-password", entry.name, wallet); ok {
-				if key, matched := trySecret(secret); matched {
-					return key, nil
+	if wantKWallet && ctx.Err() == nil {
+		if kwallet, err := signalDesktopLookPath("kwallet-query"); err == nil && kwallet != "" {
+			wallet := resolveKWalletName(ctx)
+			type kwalletEntry struct {
+				folder string
+				name   string
+			}
+			var entries []kwalletEntry
+			if strings.HasPrefix(strings.ToLower(profileName), "signal") && profileName != "Signal" {
+				entries = append(entries, kwalletEntry{profileName + " Keys", profileName + " Safe Storage"})
+			}
+			entries = append(entries,
+				kwalletEntry{"Chromium Keys", "Chromium Safe Storage"},
+				kwalletEntry{"Chrome Keys", "Chrome Safe Storage"},
+				kwalletEntry{"Signal Keys", "Signal Safe Storage"},
+				kwalletEntry{"Chrome Keys", "Signal Safe Storage"},
+			)
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					break
+				}
+				if secret, ok := lookupLinuxSecret(ctx, kwallet, "--folder", entry.folder, "--read-password", entry.name, wallet); ok {
+					if key, matched := trySecret(secret); matched {
+						return key, nil
+					}
 				}
 			}
 		}
@@ -1205,7 +1359,7 @@ func decryptSignalWithLinuxKeyring(encryptedKey []byte) (string, error) {
 	return "", errors.New("unable to decrypt Signal v11 encryptedKey with Linux keyring secrets")
 }
 
-func resolveKWalletName() string {
+func resolveKWalletName(ctx context.Context) string {
 	if override := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET")); override != "" {
 		return override
 	}
@@ -1225,7 +1379,62 @@ func resolveKWalletName() string {
 			return wallet
 		}
 	}
+	if wallet := queryKWalletDBusName(ctx); wallet != "" {
+		return wallet
+	}
 	return "kdewallet"
+}
+
+func queryKWalletDBusName(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	services := []struct {
+		dest string
+		path string
+	}{
+		{"org.kde.kwalletd6", "/modules/kwalletd6"},
+		{"org.kde.kwalletd5", "/modules/kwalletd5"},
+	}
+	for _, tool := range []string{"qdbus6", "qdbus", "gdbus"} {
+		bin, err := signalDesktopLookPath(tool)
+		if err != nil || bin == "" {
+			continue
+		}
+		for _, svc := range services {
+			if ctx.Err() != nil {
+				return ""
+			}
+			var args []string
+			if tool == "gdbus" {
+				args = []string{"call", "--session", "--dest", svc.dest, "--object-path", svc.path, "--method", "org.kde.KWallet.networkWallet"}
+			} else {
+				args = []string{svc.dest, svc.path, "org.kde.KWallet.networkWallet"}
+			}
+			if out, ok := lookupLinuxSecret(ctx, bin, args...); ok {
+				if wallet := parseDBusStringReply(out); wallet != "" {
+					return wallet
+				}
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+func parseDBusStringReply(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+		s = strings.TrimSpace(strings.TrimSuffix(s, ","))
+	}
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		s = s[1 : len(s)-1]
+	}
+	return strings.TrimSpace(s)
 }
 
 func parseKWalletDefaultName(contents string) string {

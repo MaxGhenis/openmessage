@@ -186,3 +186,92 @@ exit 0
 		t.Fatalf("missing QR URI in PTY output: %v", lines)
 	}
 }
+
+func TestStartSignalLinkDirectCancelsProcessGroupDuringWait(t *testing.T) {
+	tmpRoot := t.TempDir()
+	childPIDFile := filepath.Join(tmpRoot, "child.pid")
+	fakeCLI := filepath.Join(tmpRoot, "signal-cli")
+	scriptBody := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "signal-cli 0.14.9"
+  exit 0
+fi
+trap '' TERM HUP
+echo $$ > "` + childPIDFile + `"
+sleep 30 </dev/null >/dev/null 2>&1 &
+exec 0</dev/null 1>/dev/null 2>/dev/null
+wait
+`
+	if err := os.WriteFile(fakeCLI, []byte(scriptBody), 0o700); err != nil {
+		t.Fatalf("write fake signal-cli: %v", err)
+	}
+
+	t.Setenv("OPENMESSAGES_SIGNAL_CLI", fakeCLI)
+	t.Setenv("TMPDIR", tmpRoot)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	reader, wait, err := startSignalLink(ctx, filepath.Join(tmpRoot, "config"))
+	if err != nil {
+		t.Fatalf("startSignalLink: %v", err)
+	}
+	var waitOnce sync.Once
+	var waitErr error
+	finish := func() error {
+		waitOnce.Do(func() {
+			waitErr = wait()
+		})
+		return waitErr
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = reader.Close()
+		_ = finish()
+	})
+
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan PTY output before EOF: %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- finish()
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-waitDone:
+		if err == nil {
+			t.Fatal("expected cancelled wait() to return non-nil error")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("wait() hung instead of cancelling process group")
+	}
+
+	rawChildPID, err := os.ReadFile(childPIDFile)
+	if err != nil {
+		t.Fatalf("read childPIDFile: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(rawChildPID)))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child PID %q: %v", string(rawChildPID), err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(-childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-childPID, syscall.SIGKILL)
+			t.Fatalf("expected process group -%d to be killed when canceled during wait(), kill(0) err=%v", childPID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
