@@ -2,10 +2,11 @@ package signallive
 
 import (
 	"context"
-	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -207,12 +208,10 @@ func TestSanitizeSignalAttachmentIDMirrorsSignalCLI(t *testing.T) {
 
 func TestBridgeDownloadMediaRefReportsAttachmentSignalCLINeverStored(t *testing.T) {
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		// signal-cli 0.14.9's exact answer for an attachment its receive never stored.
-		return []byte("Could not find attachment with ID: Q3x9KpLmN2vB7cRtYw4z.html\n"), errors.New("exit status 1")
-	}
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		// signal-cli 0.14.9+'s exact RPC error for an attachment its receive never stored.
+		return nil, errors.New("Could not find attachment with ID: Q3x9KpLmN2vB7cRtYw4z.html")
+	})
 
 	_, _, err := bridge.DownloadMediaRef(
 		"+15551230000", "remote", "Q3x9KpLmN2vB7cRtYw4z.html", "", "0d6c1f9e-3b8a-4c2e-9f71-5a4e2b8c7d10", false,
@@ -223,39 +222,44 @@ func TestBridgeDownloadMediaRefReportsAttachmentSignalCLINeverStored(t *testing.
 	if !IsCommandError(err) {
 		t.Fatalf("DownloadMediaRef() error = %v, want it to stay a CommandError", err)
 	}
-	if want := "download Signal attachment: exit status 1: Could not find attachment with ID: Q3x9KpLmN2vB7cRtYw4z.html"; !strings.Contains(err.Error(), want) {
+	if want := "download Signal attachment: Could not find attachment with ID: Q3x9KpLmN2vB7cRtYw4z.html"; !strings.Contains(err.Error(), want) {
 		t.Fatalf("DownloadMediaRef() error = %q, want it to keep %q", err, want)
 	}
 }
 
 func TestBridgeDownloadMediaRefOtherFailuresAreNotNotStored(t *testing.T) {
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("An error occurred reading attachment: x.png"), errors.New("exit status 3")
-	}
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("An error occurred reading attachment: x.png")
+	})
 	_, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "x.png", "", "+15551234567", false)
 	if err == nil || errors.Is(err, ErrAttachmentNotStored) || !IsCommandError(err) {
 		t.Fatalf("DownloadMediaRef() error = %v, want a CommandError that is not ErrAttachmentNotStored", err)
 	}
 }
 
-func TestBridgeDownloadMediaRefSkipsLogLinesBeforeThePayload(t *testing.T) {
-	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	payload := base64.StdEncoding.EncodeToString([]byte("attachment bytes"))
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("WARN  AccountHelper - Messages have been last received 9 days ago. The Signal protocol expects that incoming messages are regularly received.\n" + payload + "\n"), nil
-	}
-	data, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "x.bin", "", "+15551234567", false)
-	if err != nil || string(data) != "attachment bytes" {
-		t.Fatalf("DownloadMediaRef() = %q, %v; want the payload after the log line", data, err)
+func TestBridgeDownloadMediaRefRejectsInvalidJSONAndBadPayloads(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload json.RawMessage
+	}{
+		{name: "malformed JSON", payload: json.RawMessage("not-json")},
+		{name: "empty data", payload: json.RawMessage(`{"data":""}`)},
+		{name: "invalid base64", payload: json.RawMessage(`{"data":"!!!not-base64!!!"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
+			installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+				return tc.payload, nil
+			})
+			if data, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "x.bin", "", "+15551234567", false); err == nil {
+				t.Fatalf("DownloadMediaRef(%s) = %q, nil; want error", tc.name, data)
+			}
+		})
 	}
 }
 
-func TestHandleReceiveOutputHandsAttachmentErrorsToTheirEnvelope(t *testing.T) {
+func TestHandleDaemonReceiveBatchHandsAttachmentErrorsToTheirEnvelope(t *testing.T) {
 	store, err := db.New(filepath.Join(t.TempDir(), "legacy.sqlite3"))
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
@@ -266,14 +270,20 @@ func TestHandleReceiveOutputHandsAttachmentErrorsToTheirEnvelope(t *testing.T) {
 	unregister := bridge.ObserveIngressLine(func(line IngressLine) { captured = append(captured, line) })
 	defer unregister()
 
-	output := strings.Join([]string{
-		"WARN  AttachmentHelper - Failed to download attachment (failedRemote), ignoring",
-		"java.io.IOException: Connection reset",
-		`{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":2,"dataMessage":{"timestamp":2,"attachments":[{"id":"fineRemote.png"}]}},"account":"+15551230000"}`,
-		`{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":3,"dataMessage":{"timestamp":3,"attachments":[{"id":"failedRemote.html"},{"id":"other.png"}]}},"account":"+15551230000"}`,
-	}, "\n")
-	if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
-		t.Fatalf("handleReceiveOutput(): %v", err)
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+	tracker := newDaemonStderrTracker()
+	rpc := newJSONRPCConn(clientConn, bridge.configDir, tracker)
+	t.Cleanup(func() { _ = rpc.Close() })
+
+	tracker.ingestLine("WARN  AttachmentHelper - Failed to download attachment (failedRemote), ignoring\n")
+	tracker.ingestLine("java.io.IOException: Connection reset\n")
+	batch := []daemonReceiveNotification{
+		rpc.buildReceiveNotification(json.RawMessage(`{"result":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":2,"dataMessage":{"timestamp":2,"attachments":[{"id":"fineRemote.png"}]}},"account":"+15551230000"}}`)),
+		rpc.buildReceiveNotification(json.RawMessage(`{"result":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","timestamp":3,"dataMessage":{"timestamp":3,"attachments":[{"id":"failedRemote.html"},{"id":"other.png"}]}},"account":"+15551230000"}}`)),
+	}
+	if err := bridge.handleDaemonReceiveBatch("+15551230000", batch); err != nil {
+		t.Fatalf("handleDaemonReceiveBatch(): %v", err)
 	}
 	if len(captured) != 2 {
 		t.Fatalf("observed %d lines, want 2", len(captured))
@@ -301,20 +311,6 @@ func TestObserveIngressStillServesFourArgumentObservers(t *testing.T) {
 	bridge.observeIngress(IngressLine{Account: "+2", Line: []byte("{}")})
 	if want := []string{"+1", "{}", "src", "dst"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("legacy observer saw %q, want %q", got, want)
-	}
-}
-
-func TestBridgeDownloadMediaRefRefusesASplicedPayload(t *testing.T) {
-	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	payload := base64.StdEncoding.EncodeToString([]byte("attachment bytes, long enough to split"))
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		// A stderr line landing in the middle of the payload line.
-		return []byte(payload[:12] + "WARN  AccountHelper - noise\n" + payload[12:] + "\n"), nil
-	}
-	if data, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "x.bin", "", "+15551234567", false); err == nil {
-		t.Fatalf("DownloadMediaRef() = %q, nil; want a refusal instead of a partial decode", data)
 	}
 }
 

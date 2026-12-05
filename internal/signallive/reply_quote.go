@@ -13,11 +13,11 @@ import (
 // ReplyTarget is the message a durable Signal send quotes. RemoteID names it.
 // The other fields describe the stored message; the v2 dispatcher fills them
 // from the v2 store (bridge.MessageRef). A zero SentAt means they are absent,
-// and the quote is resolved from the legacy store by RemoteID, as it always
-// was (signalQuoteArgs). Outgoing reports that this account sent the message;
-// QuoteArgs does not read it and still takes an empty AuthorID as this
+// and the quote is resolved from the legacy store by RemoteID
+// (signalQuoteSpec). Outgoing reports that this account sent the message;
+// resolveQuoteSpec does not read it and still takes an empty AuthorID as this
 // account. ProvisionalRemoteID reports that RemoteID is still the request ID
-// of this account's send; QuoteArgs does not read it either.
+// of this account's send; resolveQuoteSpec does not read it either.
 type ReplyTarget struct {
 	RemoteID            string
 	AuthorID            string
@@ -29,8 +29,7 @@ type ReplyTarget struct {
 	AttachmentMIME      string
 }
 
-// QuoteArgs builds signal-cli's --quote-timestamp, --quote-author and
-// --quote-message arguments for a reply to target sent from account. Signal
+// Quote parameter rules for resolving target against account: Signal
 // identifies the quoted message by its author and sent timestamp.
 //
 // An empty AuthorID, or one matching account, quotes this account; any other
@@ -53,7 +52,42 @@ type ReplyTarget struct {
 //
 // The quoted text is the trimmed body, else a placeholder naming the first
 // attachment's kind, else "Attachment".
+type signalQuoteSpec struct {
+	timestampMS int64
+	author      string
+	message     string
+}
+
+func (s signalQuoteSpec) args() []string {
+	if s.timestampMS <= 0 {
+		return nil
+	}
+	return []string{
+		"--quote-timestamp", strconv.FormatInt(s.timestampMS, 10),
+		"--quote-author", s.author,
+		"--quote-message", s.message,
+	}
+}
+
+// QuoteArgs formats resolved quote fields for a reply to target sent from account.
 func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) string) ([]string, error) {
+	spec, err := resolveQuoteSpec(target, account, resolveAuthor)
+	if err != nil {
+		return nil, err
+	}
+	return spec.args(), nil
+}
+
+func applyQuoteRPCParams(params map[string]any, spec signalQuoteSpec) {
+	if spec.timestampMS <= 0 {
+		return
+	}
+	params["quoteTimestamp"] = spec.timestampMS
+	params["quoteAuthor"] = spec.author
+	params["quoteMessage"] = spec.message
+}
+
+func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(string) string) (signalQuoteSpec, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	self := author == "" || addressesMatch(author, account)
 	if self {
@@ -62,7 +96,7 @@ func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) st
 		author = resolveAuthor(author)
 	}
 	if author == "" {
-		return nil, errors.New("signal reply target author is unavailable")
+		return signalQuoteSpec{}, errors.New("signal reply target author is unavailable")
 	}
 
 	var timestampMS int64
@@ -72,7 +106,7 @@ func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) st
 		timestampMS = target.SentAt.UnixMilli()
 	}
 	if timestampMS <= 0 {
-		return nil, errors.New("signal reply target timestamp is unavailable")
+		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")
 	}
 
 	quoteBody := strings.TrimSpace(target.Text)
@@ -82,14 +116,14 @@ func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) st
 	if quoteBody == "" {
 		quoteBody = "Attachment"
 	}
-	return []string{
-		"--quote-timestamp", strconv.FormatInt(timestampMS, 10),
-		"--quote-author", author,
-		"--quote-message", quoteBody,
+	return signalQuoteSpec{
+		timestampMS: timestampMS,
+		author:      author,
+		message:     quoteBody,
 	}, nil
 }
 
-// replyQuoteArgs builds the quote for a durable send. A target the dispatcher
+// replyQuoteSpec builds the quote for a durable send. A target the dispatcher
 // described is quoted from that description and needs no legacy row; any
 // other is looked up in the legacy store by RemoteID.
 //
@@ -98,9 +132,9 @@ func QuoteArgs(target ReplyTarget, account string, resolveAuthor func(string) st
 // legacy-primary mirror (v2wire.MirrorReplyTarget) keys a message that way,
 // and its copy carries no sender or attachment, so the legacy row stays the
 // better source there, exactly as before.
-func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, error) {
+func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
-		return b.signalQuoteArgs(reply.RemoteID, account)
+		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
 	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)
 	if err != nil {
@@ -108,12 +142,12 @@ func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, er
 		// description instead would name this account as the author of an
 		// incoming message. Fail before signal-cli runs, as the legacy lookup
 		// always did.
-		return nil, err
+		return signalQuoteSpec{}, err
 	}
 	if held {
-		return b.signalQuoteArgs(reply.RemoteID, account)
+		return b.signalQuoteSpec(reply.RemoteID, account)
 	}
-	return QuoteArgs(reply, account, b.resolveContactAddressForRequest)
+	return resolveQuoteSpec(reply, account, b.resolveContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message

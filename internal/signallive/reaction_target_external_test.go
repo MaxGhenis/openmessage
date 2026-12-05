@@ -3,9 +3,12 @@ package signallive_test
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,45 +25,51 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
-// signalCLIRecorder stands in for signal-cli: it records every sendReaction
-// argv, answers a text send with the next scripted timestamp, and answers
-// contact refreshes with no contacts.
+// signalCLIRecorder stands in for the signal-cli daemon: it records every
+// sendReaction RPC params, answers a text send with the next scripted
+// timestamp, and answers contact refreshes with no contacts.
 type signalCLIRecorder struct {
 	mu             sync.Mutex
-	reactions      [][]string
+	reactions      []map[string]any
 	sendTimestamps []int64
 }
 
 func installSignalCLIRecorder(t *testing.T) *signalCLIRecorder {
 	t.Helper()
 	recorder := &signalCLIRecorder{}
-	restore := signallive.SetRunSignalCLIForTest(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	restore := signallive.SetSignalRPCForTest(func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()
-		switch {
-		case slices.Contains(args, "sendReaction"):
-			recorder.reactions = append(recorder.reactions, slices.Clone(args))
-			return []byte("ok"), nil
-		case slices.Contains(args, "send") && len(recorder.sendTimestamps) > 0:
-			timestamp := recorder.sendTimestamps[0]
-			recorder.sendTimestamps = recorder.sendTimestamps[1:]
-			return []byte(fmt.Sprintf(
-				`{"timestamp":%d,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`,
-				timestamp,
-			)), nil
-		case slices.Contains(args, "listContacts"):
-			return []byte("[]"), nil
+		switch method {
+		case "sendReaction":
+			recorder.reactions = append(recorder.reactions, maps.Clone(params))
+			return json.RawMessage("{}"), nil
+		case "send":
+			if len(recorder.sendTimestamps) > 0 {
+				timestamp := recorder.sendTimestamps[0]
+				recorder.sendTimestamps = recorder.sendTimestamps[1:]
+				return json.RawMessage(fmt.Sprintf(
+					`{"timestamp":%d,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`,
+					timestamp,
+				)), nil
+			}
+		case "listContacts":
+			return json.RawMessage("[]"), nil
 		}
-		return nil, fmt.Errorf("unexpected signal-cli call %q", args)
+		return nil, fmt.Errorf("unexpected daemon RPC call %q (%#v)", method, params)
 	})
 	t.Cleanup(restore)
 	return recorder
 }
 
-func (r *signalCLIRecorder) reactionCalls() [][]string {
+func (r *signalCLIRecorder) reactionCalls() []map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.reactions)
+	out := make([]map[string]any, len(r.reactions))
+	for i, c := range r.reactions {
+		out[i] = maps.Clone(c)
+	}
+	return out
 }
 
 func (r *signalCLIRecorder) scriptSend(timestamp int64) {
@@ -167,16 +176,15 @@ func TestV2ReactionToIncomingSignalMessageTargetsItsSentTimestamp(t *testing.T) 
 	}
 
 	calls := recorder.reactionCalls()
-	want := []string{
-		"-a", quoteDiffAccount,
-		"sendReaction",
-		"-e", "👍",
-		"-a", sender,
-		"-t", "1700000000123",
-		sender,
+	want := map[string]any{
+		"account":         quoteDiffAccount,
+		"emoji":           "👍",
+		"targetAuthor":    sender,
+		"targetTimestamp": int64(1700000000123),
+		"recipients":      []string{sender},
 	}
-	if len(calls) != 1 || !slices.Equal(calls[0], want) {
-		t.Fatalf("signal-cli sendReaction calls = %q, want one %q", calls, want)
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
+		t.Fatalf("daemon sendReaction calls = %#v, want one %#v", calls, want)
 	}
 	delivery, err := service.Get(context.Background(), submission.OutboxID)
 	if err != nil || delivery.State != messaging.OutboxConfirmed {
@@ -334,8 +342,8 @@ func checkReactionDifferential(t *testing.T, seed int64, covered []int, recorder
 		if len(calls) != 2 {
 			t.Fatalf("seed %d: reaction to %+v ran %d sendReaction calls, want legacy then v2: %q", seed, v2Row, len(calls), calls)
 		}
-		if !slices.Equal(calls[1], calls[0]) {
-			t.Fatalf("seed %d: v2 reaction to %+v ran %q; legacy row %+v runs %q", seed, v2Row, calls[1], legacyRow, calls[0])
+		if !reflect.DeepEqual(calls[1], calls[0]) {
+			t.Fatalf("seed %d: v2 reaction to %+v ran %#v; legacy row %+v runs %#v", seed, v2Row, calls[1], legacyRow, calls[0])
 		}
 		if delivery, err := service.Get(context.Background(), submission.OutboxID); err != nil ||
 			delivery.State != messaging.OutboxConfirmed {
@@ -427,16 +435,15 @@ func TestV2ReactionToOwnPendingSendWaitsForItsTransportTimestamp(t *testing.T) {
 	if delivery.State != messaging.OutboxConfirmed {
 		t.Fatalf("reaction delivery after the send confirmed = %+v, want confirmed", delivery)
 	}
-	want := []string{
-		"-a", quoteDiffAccount,
-		"sendReaction",
-		"-e", "👍",
-		"-a", quoteDiffAccount,
-		"-t", "1760003600555",
-		peer,
+	want := map[string]any{
+		"account":         quoteDiffAccount,
+		"emoji":           "👍",
+		"targetAuthor":    quoteDiffAccount,
+		"targetTimestamp": int64(1760003600555),
+		"recipients":      []string{peer},
 	}
-	if calls := recorder.reactionCalls(); len(calls) != 1 || !slices.Equal(calls[0], want) {
-		t.Fatalf("signal-cli sendReaction calls = %q, want one %q", calls, want)
+	if calls := recorder.reactionCalls(); len(calls) != 1 || !reflect.DeepEqual(calls[0], want) {
+		t.Fatalf("daemon sendReaction calls = %#v, want one %#v", calls, want)
 	}
 }
 
