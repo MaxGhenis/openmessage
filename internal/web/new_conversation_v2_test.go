@@ -626,6 +626,11 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 				ID:       &gmproto.SmallInfo{Number: "555-0109"},
 			},
 			{
+				FullName: "Short National Self",
+				IsMe:     true,
+				ID:       &gmproto.SmallInfo{Number: "1234"},
+			},
+			{
 				FullName:        "Taylor Morgan",
 				ID:              &gmproto.SmallInfo{Number: "+15555550104"},
 				FormattedNumber: "(555) 555-0104",
@@ -663,8 +668,8 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 		t.Fatalf("ListSelfIdentities(): %v", err)
 	}
 	for _, selfID := range selfIDs {
-		if selfID.CanonicalValue == "555-0109" {
-			t.Fatalf("local-format self address %+v must not be stored as an account-wide self identity", selfID)
+		if selfID.CanonicalValue == "555-0109" || selfID.CanonicalValue == "1234" {
+			t.Fatalf("local-format or short self address %+v must not be stored as an account-wide self identity", selfID)
 		}
 	}
 	targetCheck := ingest.CheckGoogleSendTarget("google-primary", bridge.ConversationRef{

@@ -2494,7 +2494,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				continue
 			}
 			_, formattedIsE164 := canonicalGoogleE164(formatted)
-			canonical, ok := canonicalGoogleSeedNumber(wireRaw, !formattedIsE164)
+			canonical, ok := canonicalGoogleSeedNumber(wireRaw, !p.GetIsMe() && !formattedIsE164)
 			if !ok {
 				if !p.GetIsMe() {
 					ambiguousPeer = true

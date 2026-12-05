@@ -425,7 +425,7 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 			continue
 		}
 		_, formattedIsE164 := canonicalE164Phone(formatted)
-		canonical, ok := canonicalGoogleSeedParticipant(wireRaw, !formattedIsE164)
+		canonical, ok := canonicalGoogleSeedParticipant(wireRaw, !p.GetIsMe() && !formattedIsE164)
 		if !ok {
 			if p.GetIsMe() {
 				continue
