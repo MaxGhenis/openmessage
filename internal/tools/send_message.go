@@ -13,6 +13,8 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/ingest"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -393,44 +395,42 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	if v2 == nil || v2.V2Store == nil {
 		return "", fmt.Errorf("v2 store is unavailable")
 	}
-	title := strings.TrimSpace(conv.GetName())
-	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
+	decoded := ingest.GoogleConversationEvent(conv)
+	title := strings.TrimSpace(decoded.Title)
+	participants := make([]v2wire.ParticipantSeed, 0, len(decoded.Participants)+len(fallbackPhones))
 	hasPeer := false
 	rosterIncomplete := false
-	for _, p := range conv.GetParticipants() {
-		if p == nil {
-			continue
+	// Derive provider participant identities using the exact same decoder and
+	// key function as live Google ingest so newly seeded threads match live
+	// conversation/message frames and are never displaced on first sync.
+	for _, p := range decoded.Participants {
+		raw := strings.TrimSpace(p.Identity.Raw)
+		if !p.Identity.IsSelf && title == "" {
+			title = firstNonEmpty(p.Identity.Name, raw)
 		}
-		idNumber := ""
-		if id := p.GetID(); id != nil {
-			idNumber = strings.TrimSpace(id.GetNumber())
-		}
-		formatted := strings.TrimSpace(p.GetFormattedNumber())
-		if !p.GetIsMe() {
-			if title == "" {
-				title = firstNonEmpty(p.GetFullName(), formatted, idNumber)
-			}
-		}
-		canonical, ok := preferredGoogleSeedParticipant(idNumber, formatted)
-		if !ok {
-			if !p.GetIsMe() {
+		if raw == "" {
+			if !p.Identity.IsSelf {
 				rosterIncomplete = true
 			}
 			continue
 		}
-		if !p.GetIsMe() {
+		if _, err := v2keys.IdentityKey("", "google", raw); err != nil {
+			if !p.Identity.IsSelf {
+				rosterIncomplete = true
+			}
+			continue
+		}
+		if !p.Identity.IsSelf {
 			hasPeer = true
 		}
 		participants = append(participants, v2wire.ParticipantSeed{
-			Raw:    canonical,
-			Name:   p.GetFullName(),
-			IsSelf: p.GetIsMe(),
+			Raw:    raw,
+			Name:   p.Identity.Name,
+			IsSelf: p.Identity.IsSelf,
 		})
 	}
 	if !hasPeer {
 		if conv.GetIsGroupChat() {
-			// Google did not return a verified group roster; do not let caller
-			// fallback phones authorize reusing a previously displaced group.
 			rosterIncomplete = true
 		}
 		for _, phone := range fallbackPhones {
@@ -463,44 +463,6 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 		return "", err
 	}
 	return ensured.ConversationID, nil
-}
-
-// preferredGoogleSeedParticipant checks both ID.Number and FormattedNumber,
-// preferring an international E.164 value over a local-format string before
-// falling back to non-phone identifiers (email / short code).
-func preferredGoogleSeedParticipant(idNumber, formatted string) (string, bool) {
-	if canonical, ok := canonicalE164Phone(idNumber); ok {
-		return canonical, true
-	}
-	if canonical, ok := canonicalE164Phone(formatted); ok {
-		return canonical, true
-	}
-	if canonical, ok := canonicalGoogleSeedParticipant(idNumber); ok {
-		return canonical, true
-	}
-	return canonicalGoogleSeedParticipant(formatted)
-}
-
-// canonicalGoogleSeedParticipant accepts canonical E.164 phone numbers or
-// explicit non-phone identifiers (email / short code <= 6 digits). Local-format
-// phone strings lacking a country code (e.g. "555-0104") return false so they
-// never pollute the roster as username aliases or suppress E.164 fallbacks.
-func canonicalGoogleSeedParticipant(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	if canonical, ok := canonicalE164Phone(trimmed); ok {
-		return canonical, true
-	}
-	if strings.Contains(trimmed, "@") {
-		return strings.ToLower(trimmed), true
-	}
-	digits := digitsOnly(trimmed)
-	if digits != "" && digits == trimmed && len(digits) <= 6 {
-		return digits, true
-	}
-	return "", false
 }
 
 func canonicalE164Phone(raw string) (string, bool) {

@@ -14,9 +14,9 @@ import (
 var ErrConversationBindingConflict = errors.New("conversation binding conflict")
 
 // SeedConversationRequest describes an atomic insert-if-absent (and optional
-// roster-verified Google rebind of displaced rows) operation for ensuring a v2
-// conversation exists before returning a canonical conversation ID or
-// submitting to the outbox.
+// roster-verified Google rebind of displaced 1:1 direct rows) operation for
+// ensuring a v2 conversation exists before returning a canonical conversation
+// ID or submitting to the outbox.
 type SeedConversationRequest struct {
 	AccountID            string
 	BridgeKey            string
@@ -42,9 +42,9 @@ type SeedConversationRequest struct {
 //     here (live ingest owns active binding transitions); any roster
 //     contradiction or ambiguous empty-roster mutation returns
 //     ErrConversationBindingConflict without mutating the stored row.
-//   - When RemoteConversationID is unbound, only a previously displaced row
-//     matching the exact peer roster may be rebound — active bindings holding
-//     another wire ID are never hijacked.
+//   - When RemoteConversationID is unbound, only a previously displaced 1:1
+//     direct row matching the exact sole peer may be rebound — active bindings
+//     holding another wire ID and displaced group rows are never hijacked.
 func (s *Store) EnsureSeededConversation(
 	ctx context.Context,
 	req SeedConversationRequest,

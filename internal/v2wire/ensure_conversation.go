@@ -50,7 +50,8 @@ func EnsureConversation(
 // Existing conversation metadata is never overwritten. For Google Messages,
 // verified peer participants are required, contradicting or empty-roster
 // bindings return sqlite.ErrConversationBindingConflict without mutating the
-// stored row, and only previously displaced rows may be rebound by roster.
+// stored row, and only previously displaced 1:1 direct rows may be rebound by
+// sole peer.
 func EnsureConversationContext(
 	ctx context.Context,
 	v2 *sqlite.Store,

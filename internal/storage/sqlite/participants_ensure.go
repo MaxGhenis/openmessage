@@ -149,11 +149,18 @@ func (s *Store) EnsureConversationParticipantReconciling(
 	}
 
 	var targetCanonical, targetRaw string
-	_ = tx.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT canonical_value, raw_value
 		FROM identities
 		WHERE account_id = ? AND identity_id = ?
-	`, accountID, participant.IdentityID).Scan(&targetCanonical, &targetRaw)
+	`, accountID, participant.IdentityID).Scan(&targetCanonical, &targetRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf(
+			"reconcile participant for conversation %q identity %q: read identity: %w",
+			conversationID,
+			participant.IdentityID,
+			err,
+		)
+	}
 
 	isAddressPlaceholder := func(name string) bool {
 		return name == "" || name == targetCanonical || name == targetRaw
@@ -195,9 +202,10 @@ func (s *Store) EnsureConversationParticipantReconciling(
 			is_active = 1,
 			left_at_ms = NULL,
 			display_name = CASE
-				WHEN conversation_participants.display_name = ''
-				  OR conversation_participants.display_name = ?
-				  OR conversation_participants.display_name = ?
+				WHEN excluded.display_name <> ''
+				  AND (conversation_participants.display_name = ''
+				    OR conversation_participants.display_name = ?
+				    OR conversation_participants.display_name = ?)
 				THEN excluded.display_name
 				ELSE conversation_participants.display_name
 			END

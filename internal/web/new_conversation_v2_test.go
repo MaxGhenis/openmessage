@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -369,7 +372,7 @@ func TestNewConversationV2PrimarySignalAndWhatsAppTypedTargets(t *testing.T) {
 	}
 }
 
-func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsername(t *testing.T) {
+func TestNewConversationV2PrimaryEmptyGoogleParticipantsRequiresE164Fallback(t *testing.T) {
 	prev := getOrCreateGoogleConversationWeb
 	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
 	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
@@ -378,8 +381,9 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 			Conversation: &gmproto.Conversation{
 				ConversationID: "5100",
 				Participants: []*gmproto.Participant{{
-					FullName:        "Local Format",
-					FormattedNumber: "555-0104",
+					FullName: "Self",
+					IsMe:     true,
+					ID:       &gmproto.SmallInfo{Number: "+15555550100"},
 				}},
 			},
 		}, nil
@@ -397,9 +401,9 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 		Client:    func() *client.Client { return &client.Client{} },
 	})
 
-	// When Google returns only local-format "555-0104" AND the request itself is
-	// also non-E.164, v2-primary must reject rather than create a peerless or
-	// username-keyed Google thread.
+	// When Google returns no usable peer participants AND the request itself is
+	// non-E.164, v2-primary must reject rather than create a peerless or
+	// guessed Google thread.
 	badReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
@@ -416,8 +420,8 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 		t.Fatal("expected no v2 conversation persisted when no verified peer identity exists")
 	}
 
-	// When the request supplies canonical E.164 "+15555550104", the local-format
-	// participant "555-0104" from Google must NOT suppress the E.164 fallback.
+	// When Google returns no peer participants and the request supplies
+	// canonical E.164 "+15555550104", the E.164 fallback seeds cleanly.
 	goodReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
@@ -455,7 +459,7 @@ func TestNewConversationV2PrimaryIncompleteGoogleLocalFallbackNotSeededAsUsernam
 	}
 }
 
-func TestNewConversationAcceptsUppercaseWhatsAppDomainAndGoogleFormattedE164(t *testing.T) {
+func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest(t *testing.T) {
 	prev := getOrCreateGoogleConversationWeb
 	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
 	googleConv := &gmproto.Conversation{
@@ -508,7 +512,9 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndGoogleFormattedE164(t *
 	}
 
 	// 2. Google participant with local ID.Number + E.164 FormattedNumber must
-	// seed E.164 and pass pre-send target verification cleanly.
+	// seed the exact same identity as live ingest (username:555-0104) so the
+	// first live frame never displaces the seeded thread, and pass pre-send
+	// target verification cleanly.
 	smsReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
@@ -526,8 +532,8 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndGoogleFormattedE164(t *
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(sms): %v", err)
 	}
-	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("e164") || smsPeers[0].CanonicalValue != "+15555550104" {
-		t.Fatalf("sms peers = %+v, want e164 +15555550104", smsPeers)
+	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("username") || smsPeers[0].CanonicalValue != "555-0104" {
+		t.Fatalf("sms peers = %+v, want ingest-matching username 555-0104", smsPeers)
 	}
 	targetCheck := ingest.CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
 		RemoteID: "5101",
@@ -539,5 +545,105 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndGoogleFormattedE164(t *
 	}, googleConv)
 	if targetCheck.Contradicts || targetCheck.Shared != 1 {
 		t.Fatalf("CheckGoogleSendTarget() = %+v, want Contradicts=false Shared=1", targetCheck)
+	}
+
+	// 3. Replay the exact same Google conversation snapshot + an incoming
+	// message from "555-0104" through the real live ingest Worker: the seeded
+	// conversation row must keep its canonical ID and wire ID "5101" with zero
+	// displacement and zero duplicate rows.
+	msgRepo, err := sqlite.NewMessageRepository(v2Store, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	reactRepo, err := sqlite.NewReactionRepository(v2Store, time.Now)
+	if err != nil {
+		t.Fatalf("NewReactionRepository(): %v", err)
+	}
+	counters := &ingest.Counters{}
+	worker, err := ingest.NewWorker(ingest.WorkerConfig{
+		Store:     v2Store,
+		Messages:  msgRepo,
+		Reactions: reactRepo,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []ingest.DecoderRegistration{{
+			Codec:    ingest.GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  ingest.NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker(): %v", err)
+	}
+	sink, err := ingest.NewSink(ingest.SinkConfig{
+		Messages: msgRepo,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatalf("NewSink(): %v", err)
+	}
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- worker.Run(workerCtx) }()
+	t.Cleanup(func() {
+		stopWorker()
+		<-workerDone
+	})
+
+	now := time.Now()
+	convRec, err := ingest.GoogleConversationRecord("google-primary", 1, googleConv, now)
+	if err != nil {
+		t.Fatalf("GoogleConversationRecord(): %v", err)
+	}
+	if err := sink.AppendIngress(context.Background(), convRec); err != nil {
+		t.Fatalf("AppendIngress(conv): %v", err)
+	}
+	msgRec, err := ingest.GoogleMessageRecord("google-primary", 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "gm-live-5101-1",
+			ConversationID: "5101",
+			Timestamp:      now.Add(time.Second).UnixMicro(),
+			ParticipantID:  "p-5101",
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Taylor Morgan",
+				ID:              &gmproto.SmallInfo{Number: "555-0104"},
+				FormattedNumber: "+15555550104",
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello from local id"},
+				},
+			}},
+		},
+	}, now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("GoogleMessageRecord(): %v", err)
+	}
+	if err := sink.AppendIngress(context.Background(), msgRec); err != nil {
+		t.Fatalf("AppendIngress(msg): %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, listErr := msgRepo.ListMessagesByConversation(context.Background(), wantSMSID, 0, "", 10)
+		if listErr == nil && len(msgs) == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	convs, err := v2Store.ListConversationsByRecency("google-primary")
+	if err != nil {
+		t.Fatalf("ListConversationsByRecency(): %v", err)
+	}
+	if len(convs) != 1 || convs[0].ConversationID != wantSMSID || convs[0].RemoteConversationID != "5101" {
+		t.Fatalf("conversations after live projection = %+v, want single undisplaced row %q bound to 5101", convs, wantSMSID)
+	}
+	msgs, err := msgRepo.ListMessagesByConversation(context.Background(), wantSMSID, 0, "", 10)
+	if err != nil {
+		t.Fatalf("ListMessagesByConversation(): %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].Body != "hello from local id" {
+		t.Fatalf("messages on seeded row = %+v, want 1 live incoming message", msgs)
 	}
 }

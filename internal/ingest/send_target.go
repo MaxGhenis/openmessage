@@ -99,20 +99,27 @@ func CheckSendTarget(
 	return check
 }
 
+// GoogleConversationEvent decodes a gmproto.Conversation into the exact
+// bridge.ConversationEvent that live Google ingest projects, so seed callers
+// derive the exact same participant identities as ingest.
+func GoogleConversationEvent(conversation *gmproto.Conversation) bridge.ConversationEvent {
+	return *googleConversationEvent(conversation).Conversation
+}
+
 // CheckGoogleSendTarget decodes a Google conversation the way live ingest
 // decodes a conversation frame and checks it with CheckSendTarget. When a
 // Google participant carries both a local ID.Number (e.g. "555-0104") and an
 // international FormattedNumber (e.g. "+15555550104"), it accepts whichever
-// representation matches the stored roster or self set so both pre-existing
-// local-format threads and E.164-seeded threads verify cleanly without changing
-// live ingest normalization.
+// representation matches the stored roster or self set so both local-format
+// threads and E.164-seeded threads verify cleanly without changing live ingest
+// normalization.
 func CheckGoogleSendTarget(
 	accountID string,
 	ref bridge.ConversationRef,
 	conversation *gmproto.Conversation,
 ) SendTargetCheck {
 	event := googleConversationEvent(conversation)
-	if conversation == nil || event.Conversation == nil {
+	if conversation == nil {
 		return CheckSendTarget(accountID, bridge.PlatformGoogle, ref, *event.Conversation)
 	}
 	stored := make(map[string]struct{}, len(ref.Peers))
