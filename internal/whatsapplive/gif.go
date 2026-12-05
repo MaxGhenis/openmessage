@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -34,19 +35,25 @@ var ErrMediaTranscoderUnavailable = errors.New("WhatsApp GIF transcoder (ffmpeg)
 // process signal kills, resource exhaustion) that are safe to retry.
 var ErrMediaTranscodeTransient = errors.New("WhatsApp GIF transcoding failed temporarily")
 
-const (
-	// whatsappGIFTranscodeTimeout bounds a single FFmpeg transcode independently
-	// of slow inputs so one bad GIF does not stall the outbox dispatcher loop.
+var (
+	// whatsappGIFSlotWaitTimeout bounds waiting for an FFmpeg worker slot so
+	// concurrent GIF traffic fails transiently instead of consuming encoding time.
+	whatsappGIFSlotWaitTimeout = 15 * time.Second
+	// whatsappGIFTranscodeTimeout bounds a single FFmpeg encode once a worker
+	// slot is acquired so one slow GIF does not stall the outbox dispatcher loop.
 	whatsappGIFTranscodeTimeout = 30 * time.Second
-	maxGIFDimension             = 4096
-	maxGIFCanvasPixels          = int64(maxGIFDimension * maxGIFDimension)
-	maxGIFFrameCount            = 1500
-	maxGIFTotalDecodedPixels    = int64(200_000_000)
-	maxGIFDurationSeconds       = 120
-	maxWhatsAppGIFInputBytes    = 64 << 20
-	maxWhatsAppMP4Bytes         = 64 << 20
-	maxWhatsAppThumbnailBytes   = 2 << 20
-	maxFFmpegConcurrency        = 2
+)
+
+const (
+	maxGIFDimension           = 4096
+	maxGIFCanvasPixels        = int64(maxGIFDimension * maxGIFDimension)
+	maxGIFFrameCount          = 1500
+	maxGIFTotalDecodedPixels  = int64(200_000_000)
+	maxGIFDurationSeconds     = 120
+	maxWhatsAppGIFInputBytes  = 64 << 20
+	maxWhatsAppMP4Bytes       = 64 << 20
+	maxWhatsAppThumbnailBytes = 2 << 20
+	maxFFmpegConcurrency      = 2
 )
 
 var (
@@ -54,7 +61,15 @@ var (
 	// gifTranscodeSem bounds concurrent FFmpeg transcodes to keep memory and CPU
 	// spikes controlled under concurrent WhatsApp GIF sends.
 	gifTranscodeSem = make(chan struct{}, maxFFmpegConcurrency)
+	ffmpegCapMu     sync.Mutex
+	ffmpegCapCache  = make(map[ffmpegCapKey]bool)
 )
+
+type ffmpegCapKey struct {
+	path        string
+	size        int64
+	modTimeNano int64
+}
 
 type preparedWhatsAppGIF struct {
 	mp4Data       []byte
@@ -69,15 +84,19 @@ type gifPreflightMetadata struct {
 	evenHeight      uint32
 	durationSeconds uint32
 	frameCount      int
+	endOffset       int
 }
 
 var transcodeGIFToWhatsAppMP4 = transcodeGIFToMP4
 
-// HasGIFTranscoder reports whether an executable ffmpeg binary is available to
-// transcode animated GIFs for WhatsApp.
+// HasGIFTranscoder reports whether an executable ffmpeg binary with libx264
+// support is available to transcode animated GIFs for WhatsApp.
 func HasGIFTranscoder() bool {
-	_, err := findFFmpegBinary()
-	return err == nil
+	path, err := findFFmpegBinary()
+	if err != nil {
+		return false
+	}
+	return ffmpegSupportsLibx264(path)
 }
 
 // RequiresGIFTranscoder reports whether sending the given payload to WhatsApp
@@ -106,6 +125,12 @@ func findFFmpegBinary() (string, error) {
 		}
 		return "", fmt.Errorf("%w: OPENMESSAGE_FFMPEG_PATH %q is not an executable file", ErrMediaTranscoderUnavailable, override)
 	}
+	if exePath, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exePath), "ffmpeg")
+		if isExecutableFile(sibling) {
+			return sibling, nil
+		}
+	}
 	if path, err := exec.LookPath("ffmpeg"); err == nil {
 		return path, nil
 	}
@@ -117,6 +142,43 @@ func findFFmpegBinary() (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%w: ffmpeg executable not found on PATH", ErrMediaTranscoderUnavailable)
+}
+
+func ffmpegSupportsLibx264(ffmpegPath string) bool {
+	info, err := os.Stat(ffmpegPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	key := ffmpegCapKey{
+		path:        ffmpegPath,
+		size:        info.Size(),
+		modTimeNano: info.ModTime().UnixNano(),
+	}
+	ffmpegCapMu.Lock()
+	if cached, ok := ffmpegCapCache[key]; ok {
+		ffmpegCapMu.Unlock()
+		return cached
+	}
+	ffmpegCapMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffmpegPath, "-v", "error", "-encoders").Output()
+	supported := false
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && fields[1] == "libx264" {
+				supported = true
+				break
+			}
+		}
+	}
+
+	ffmpegCapMu.Lock()
+	ffmpegCapCache[key] = supported
+	ffmpegCapMu.Unlock()
+	return supported
 }
 
 func findFFprobeBinary(ffmpegPath string) (string, bool) {
@@ -355,6 +417,12 @@ func preflightGIF(data []byte) (gifPreflightMetadata, error) {
 	if !seenTrailer || frameCount == 0 {
 		return gifPreflightMetadata{}, fmt.Errorf("%w: invalid or incomplete GIF stream", ErrMediaUnsupported)
 	}
+	endOffset := pos
+	for _, b := range data[endOffset:] {
+		if b != 0 {
+			return gifPreflightMetadata{}, fmt.Errorf("%w: unexpected trailing data after GIF trailer", ErrMediaUnsupported)
+		}
+	}
 
 	seconds := roundedVideoSeconds(float64(totalDurationCs) / 100.0)
 	if seconds == 0 {
@@ -365,6 +433,7 @@ func preflightGIF(data []byte) (gifPreflightMetadata, error) {
 		evenHeight:      uint32((canvasH + 1) &^ 1),
 		durationSeconds: seconds,
 		frameCount:      frameCount,
+		endOffset:       endOffset,
 	}, nil
 }
 
@@ -414,12 +483,22 @@ func transcodeGIFToMP4(ctx context.Context, data []byte, mime string) (preparedW
 		return preparedWhatsAppGIF{}, err
 	}
 
+	slotCtx, cancelSlot := context.WithTimeout(ctx, whatsappGIFSlotWaitTimeout)
 	select {
 	case gifTranscodeSem <- struct{}{}:
+		cancelSlot()
 		defer func() { <-gifTranscodeSem }()
-	case <-ctx.Done():
-		return preparedWhatsAppGIF{}, ctx.Err()
+	case <-slotCtx.Done():
+		slotErr := slotCtx.Err()
+		cancelSlot()
+		if ctx.Err() != nil {
+			return preparedWhatsAppGIF{}, ctx.Err()
+		}
+		return preparedWhatsAppGIF{}, fmt.Errorf("%w: busy waiting for GIF transcoder slot: %v", ErrMediaTranscodeTransient, slotErr)
 	}
+
+	encodeCtx, cancelEncode := context.WithTimeout(ctx, whatsappGIFTranscodeTimeout)
+	defer cancelEncode()
 
 	tmpDir, err := os.MkdirTemp("", "openmessage-wa-gif-*")
 	if err != nil {
@@ -430,11 +509,14 @@ func transcodeGIFToMP4(ctx context.Context, data []byte, mime string) (preparedW
 	outputPath := filepath.Join(tmpDir, "output.mp4")
 	thumbPath := filepath.Join(tmpDir, "thumb.jpg")
 	inputPath := filepath.Join(tmpDir, "input.gif")
-	if err := os.WriteFile(inputPath, data, 0o600); err != nil {
+	if err := os.WriteFile(inputPath, data[:meta.endOffset], 0o600); err != nil {
 		return preparedWhatsAppGIF{}, fmt.Errorf("%w: write GIF temp input: %v", ErrMediaTranscodeTransient, err)
 	}
 	inputArgs := []string{"-protocol_whitelist", "file", "-f", "gif", "-i", inputPath}
-	if err := encodeWhatsAppMP4(ctx, ffmpegPath, inputArgs, outputPath, thumbPath, "transcode GIF to WhatsApp MP4"); err != nil {
+	if err := encodeWhatsAppMP4(encodeCtx, ffmpegPath, inputArgs, outputPath, thumbPath, "transcode GIF to WhatsApp MP4"); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return preparedWhatsAppGIF{}, fmt.Errorf("%w: GIF transcoding exceeded %s timeout", ErrMediaUnsupported, whatsappGIFTranscodeTimeout)
+		}
 		return preparedWhatsAppGIF{}, err
 	}
 
@@ -447,7 +529,7 @@ func transcodeGIFToMP4(ctx context.Context, data []byte, mime string) (preparedW
 	}
 
 	thumbData, _ := readBoundedTempFile(thumbPath, "WhatsApp GIF thumbnail", maxWhatsAppThumbnailBytes)
-	width, height, seconds := probeMP4Metadata(ctx, ffmpegPath, outputPath, meta.evenWidth, meta.evenHeight, meta.durationSeconds)
+	width, height, seconds := probeMP4Metadata(encodeCtx, ffmpegPath, outputPath, meta.evenWidth, meta.evenHeight, meta.durationSeconds)
 	return preparedWhatsAppGIF{
 		mp4Data:       mp4Data,
 		jpegThumbnail: thumbData,

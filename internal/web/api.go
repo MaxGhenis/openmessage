@@ -722,7 +722,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), http.StatusServiceUnavailable)
 				return
-			case errors.Is(err, context.Canceled):
+			case errors.Is(err, whatsapplive.ErrMediaCanceledPreDispatch):
 				releaseIdempotentSend(idempotencyKey)
 				httpError(w, err.Error(), http.StatusRequestTimeout)
 				return

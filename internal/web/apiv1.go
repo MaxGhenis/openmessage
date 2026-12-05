@@ -189,9 +189,22 @@ func (a *v1API) isWhatsAppConversation(conversationID string) bool {
 	if strings.HasPrefix(conversationID, "whatsapp:") {
 		return true
 	}
-	if a.primary && a.v2 != nil && a.v2.V2Store != nil {
+	if a.v2 != nil && a.v2.V2Store != nil {
 		if conv, err := a.v2.V2Store.GetConversation(conversationID); err == nil {
-			return conv.AccountID == "whatsapp" || strings.HasPrefix(conv.AccountID, "whatsapp:")
+			if a.v2.Registry != nil {
+				if snap, ok := a.v2.Registry.Snapshot(conv.AccountID); ok {
+					return snap.Platform == bridge.PlatformWhatsApp
+				}
+			}
+			if acct, err := a.v2.V2Store.GetAccount(conv.AccountID); err == nil {
+				if acct.BridgeKey == "whatsmeow" || acct.BridgeKey == "whatsapp" {
+					return true
+				}
+			}
+			return conv.AccountID == "whatsapp" ||
+				conv.AccountID == "whatsapp-primary" ||
+				strings.HasPrefix(conv.AccountID, "whatsapp:") ||
+				strings.HasPrefix(conv.AccountID, "whatsapp-")
 		}
 	}
 	if a.legacy != nil {

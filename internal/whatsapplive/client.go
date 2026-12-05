@@ -59,6 +59,11 @@ var ErrTemporaryBanActive = errors.New("whatsapp temporary ban is still active")
 // an ambiguous dispatch.
 var ErrSendNotDispatched = errors.New("whatsapp send was not dispatched")
 
+// ErrMediaCanceledPreDispatch marks a media send whose caller context was
+// canceled before whatsmeow's SendMessage dispatch call began, letting HTTP
+// handlers safely release idempotency claims without risking duplicate sends.
+var ErrMediaCanceledPreDispatch = errors.New("whatsapp media send canceled before dispatch")
+
 // ErrMediaNotDispatched is a forward-compat alias for the pre-rename exported
 // symbol; no in-tree caller remains, but removing an exported marker would be
 // a gratuitous API break.
@@ -1545,6 +1550,9 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 		parentCtx = context.Background()
 	}
 	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
 		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
 	if conversationID == "" || len(data) == 0 {
@@ -1576,11 +1584,11 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 	actualMIME := mime
 	var preparedGIF preparedWhatsAppGIF
 	if isGIF {
-		transcodeCtx, cancelTranscode := context.WithTimeout(parentCtx, whatsappGIFTranscodeTimeout)
-		preparedGIF, err = transcodeGIFToWhatsAppMP4(transcodeCtx, data, mime)
-		cancelTranscode()
+		preparedGIF, err = transcodeGIFToWhatsAppMP4(parentCtx, data, mime)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) && parentCtx.Err() == nil {
+			if errors.Is(err, context.Canceled) {
+				err = markMediaCanceledPreDispatch(err)
+			} else if errors.Is(err, context.DeadlineExceeded) && parentCtx.Err() == nil {
 				err = fmt.Errorf("%w: GIF transcoding exceeded %s timeout", ErrMediaUnsupported, whatsappGIFTranscodeTimeout)
 			}
 			return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
@@ -1589,6 +1597,9 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 		actualMIME = "video/mp4"
 	}
 	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
 		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
 
@@ -1598,9 +1609,16 @@ func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID stri
 	upload, err := uploadMedia(cli, uploadCtx, uploadData, mediaType)
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendMediaResult{}, markSendNotDispatched(fmt.Errorf("upload WhatsApp media: %w", err), markPreDispatch)
+		wrapped := fmt.Errorf("upload WhatsApp media: %w", err)
+		if errors.Is(err, context.Canceled) {
+			wrapped = markMediaCanceledPreDispatch(wrapped)
+		}
+		return sendMediaResult{}, markSendNotDispatched(wrapped, markPreDispatch)
 	}
 	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
 		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
 	if requestID == "" {
@@ -1666,6 +1684,25 @@ func (e sendNotDispatchedError) Unwrap() error { return e.cause }
 
 func (e sendNotDispatchedError) Is(target error) bool {
 	return target == ErrSendNotDispatched
+}
+
+type preDispatchCancelError struct {
+	cause error
+}
+
+func markMediaCanceledPreDispatch(err error) error {
+	if err == nil || errors.Is(err, ErrMediaCanceledPreDispatch) {
+		return err
+	}
+	return preDispatchCancelError{cause: err}
+}
+
+func (e preDispatchCancelError) Error() string { return e.cause.Error() }
+
+func (e preDispatchCancelError) Unwrap() error { return e.cause }
+
+func (e preDispatchCancelError) Is(target error) bool {
+	return target == ErrMediaCanceledPreDispatch
 }
 
 // ErrReadReceiptSenderUnknown reports a read receipt for group messages whose

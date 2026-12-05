@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -781,6 +783,40 @@ func TestSendGIFReleasesIdempotencyOn501AndAllowsRetry(t *testing.T) {
 	if getCalls() != 5 {
 		t.Fatalf("SendWhatsAppMedia calls after 422 replay = %d, want 5", getCalls())
 	}
+
+	// Pre-dispatch cancel (ErrMediaCanceledPreDispatch) releases idempotency key for safe retry.
+	setNextErr(fmt.Errorf("upload: %w", errors.Join(whatsapplive.ErrMediaCanceledPreDispatch, context.Canceled)))
+	respPreCancel := doPost("gif-idem-pre-cancel")
+	respPreCancel.Body.Close()
+	if respPreCancel.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("pre-dispatch cancel status = %d, want 408", respPreCancel.StatusCode)
+	}
+	setNextErr(nil)
+	respPreCancelRetry := doPost("gif-idem-pre-cancel")
+	respPreCancelRetry.Body.Close()
+	if respPreCancelRetry.StatusCode != http.StatusOK {
+		t.Fatalf("retry status after pre-dispatch cancel = %d, want 200", respPreCancelRetry.StatusCode)
+	}
+	if getCalls() != 7 {
+		t.Fatalf("SendWhatsAppMedia calls after pre-dispatch cancel retry = %d, want 7", getCalls())
+	}
+
+	// Post-dispatch cancel (context.Canceled without ErrMediaCanceledPreDispatch) keeps the key locked!
+	setNextErr(fmt.Errorf("send WhatsApp media: %w", context.Canceled))
+	respPostCancel := doPost("gif-idem-post-cancel")
+	respPostCancel.Body.Close()
+	if respPostCancel.StatusCode != http.StatusBadGateway {
+		t.Fatalf("post-dispatch cancel status = %d, want 502", respPostCancel.StatusCode)
+	}
+	setNextErr(nil)
+	respPostReplay := doPost("gif-idem-post-cancel")
+	respPostReplay.Body.Close()
+	if respPostReplay.StatusCode != http.StatusConflict {
+		t.Fatalf("replay status after post-dispatch cancel = %d, want 409 Conflict (must not duplicate send)", respPostReplay.StatusCode)
+	}
+	if getCalls() != 8 {
+		t.Fatalf("SendWhatsAppMedia calls after post-dispatch cancel replay = %d, want 8", getCalls())
+	}
 }
 
 func TestSendGIFToWhatsAppFallsBackToWebPWhenFallbackGIFFails(t *testing.T) {
@@ -1118,23 +1154,69 @@ func TestGIFSearchHasMorePreservedWhenProviderPagePartiallyFiltered(t *testing.T
 func TestV1OutboxMediaRejectsWhatsAppGIFWithoutFFmpegBeforeQueueing(t *testing.T) {
 	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
 	h := newA3Harness(t, true)
-
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	_ = writer.WriteField("conversation_id", "whatsapp:15551234567@s.whatsapp.net")
-	_ = writer.WriteField("idempotency_key", "v2-gif-missing-ffmpeg")
-	partHeader := make(textproto.MIMEHeader)
-	partHeader.Set("Content-Disposition", `form-data; name="file"; filename="anim.gif"`)
-	partHeader.Set("Content-Type", "image/gif")
-	part, err := writer.CreatePart(partHeader)
-	if err != nil {
+	if err := h.v2.UpsertAccount(sqlite.Account{
+		AccountID:   "whatsapp-primary",
+		BridgeKey:   "whatsmeow",
+		DisplayName: "WhatsApp",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1,
+		UpdatedAtMS: 1,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = part.Write([]byte("GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00;"))
-	_ = writer.Close()
+	if err := h.v2.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "opaque-v2-wa-conv",
+		AccountID:            "whatsapp-primary",
+		RemoteConversationID: "15551234567@s.whatsapp.net",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "WhatsApp Opaque",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          1,
+		UpdatedAtMS:          1,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	response := h.request(t, http.MethodPost, "/api/v1/outbox/media", writer.FormDataContentType(), body.Bytes())
+	buildGIFUpload := func(conversationID, key string) (string, []byte) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		_ = writer.WriteField("conversation_id", conversationID)
+		_ = writer.WriteField("idempotency_key", key)
+		partHeader := make(textproto.MIMEHeader)
+		partHeader.Set("Content-Disposition", `form-data; name="file"; filename="anim.gif"`)
+		partHeader.Set("Content-Type", "image/gif")
+		part, err := writer.CreatePart(partHeader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00;"))
+		_ = writer.Close()
+		return writer.FormDataContentType(), body.Bytes()
+	}
+
+	ct1, body1 := buildGIFUpload("whatsapp:15551234567@s.whatsapp.net", "v2-gif-missing-ffmpeg")
+	response := h.request(t, http.MethodPost, "/api/v1/outbox/media", ct1, body1)
 	if response.status != http.StatusNotImplemented {
 		t.Fatalf("POST /api/v1/outbox/media without ffmpeg status = %d, want 501: %s", response.status, string(response.body))
+	}
+
+	ct2, body2 := buildGIFUpload("opaque-v2-wa-conv", "v2-gif-opaque-wa-primary")
+	responseOpaque := h.request(t, http.MethodPost, "/api/v1/outbox/media", ct2, body2)
+	if responseOpaque.status != http.StatusNotImplemented {
+		t.Fatalf("POST /api/v1/outbox/media for opaque whatsapp-primary conv without ffmpeg status = %d, want 501: %s", responseOpaque.status, string(responseOpaque.body))
+	}
+
+	noX264 := filepath.Join(t.TempDir(), "ffmpeg-no-x264")
+	if err := os.WriteFile(noX264, []byte("#!/bin/sh\necho ' V....D libvpx VP8'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", noX264)
+	ct3, body3 := buildGIFUpload("opaque-v2-wa-conv", "v2-gif-opaque-wa-no-x264")
+	responseNoX264 := h.request(t, http.MethodPost, "/api/v1/outbox/media", ct3, body3)
+	if responseNoX264.status != http.StatusNotImplemented {
+		t.Fatalf("POST /api/v1/outbox/media without libx264 status = %d, want 501: %s", responseNoX264.status, string(responseNoX264.body))
 	}
 }

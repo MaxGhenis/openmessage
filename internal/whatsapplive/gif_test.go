@@ -678,6 +678,10 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 		}
 		pixelBomb.WriteByte(';')
 
+		// Concatenated second GIF or arbitrary bytes after first trailer (0x3B).
+		validPrefix := buildTestAnimatedGIF(t, 4, 4, 1, 10)
+		trailingData := append(append([]byte(nil), validPrefix...), validPrefix...)
+
 		for name, payload := range map[string][]byte{
 			"dimension > 4096": tooBigDim,
 			"zero dimension":   zeroDim,
@@ -685,6 +689,7 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 			"spoofed PNG":      pngSpoofed,
 			"frame bomb":       frameBomb.Bytes(),
 			"pixel bomb":       pixelBomb.Bytes(),
+			"trailing after ;": trailingData,
 		} {
 			t.Run(name, func(t *testing.T) {
 				_, err := transcodeGIFToMP4(context.Background(), payload, "image/gif")
@@ -692,6 +697,99 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 					t.Fatalf("transcodeGIFToMP4(%s) = %v, want ErrMediaUnsupported", name, err)
 				}
 			})
+		}
+
+		// Zero-byte padding after trailer writes strictly the preflight-validated prefix.
+		meta, err := preflightGIF(append(append([]byte(nil), validPrefix...), 0x00, 0x00))
+		if err != nil {
+			t.Fatalf("preflightGIF(zero-padded): %v", err)
+		}
+		if meta.endOffset != len(validPrefix) {
+			t.Fatalf("endOffset = %d, want %d (exact trailer boundary)", meta.endOffset, len(validPrefix))
+		}
+	})
+
+	t.Run("HasGIFTranscoder requires libx264 encoder support", func(t *testing.T) {
+		noX264 := filepath.Join(t.TempDir(), "ffmpeg-no-x264")
+		if err := os.WriteFile(noX264, []byte("#!/bin/sh\necho ' V....D libx264rgb libx264rgb'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", noX264)
+		if HasGIFTranscoder() {
+			t.Fatal("HasGIFTranscoder() = true when ffmpeg -encoders omits libx264")
+		}
+
+		withX264 := filepath.Join(t.TempDir(), "ffmpeg-with-x264")
+		if err := os.WriteFile(withX264, []byte("#!/bin/sh\necho ' V....D libx264 H.264'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", withX264)
+		if !HasGIFTranscoder() {
+			t.Fatal("HasGIFTranscoder() = false when ffmpeg -encoders includes libx264")
+		}
+	})
+
+	t.Run("slot wait timeout is transient while post-slot cancel vs send cancel differ", func(t *testing.T) {
+		oldSlotTimeout := whatsappGIFSlotWaitTimeout
+		whatsappGIFSlotWaitTimeout = 25 * time.Millisecond
+		defer func() { whatsappGIFSlotWaitTimeout = oldSlotTimeout }()
+
+		for i := 0; i < cap(gifTranscodeSem); i++ {
+			gifTranscodeSem <- struct{}{}
+		}
+		defer func() {
+			for i := 0; i < cap(gifTranscodeSem); i++ {
+				<-gifTranscodeSem
+			}
+		}()
+
+		valid := buildTestAnimatedGIF(t, 4, 4, 1, 10)
+		fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg")
+		if err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", fakeFFmpeg)
+
+		_, err := transcodeGIFToMP4(context.Background(), valid, "image/gif")
+		if !errors.Is(err, ErrMediaTranscodeTransient) || errors.Is(err, ErrMediaUnsupported) {
+			t.Fatalf("slot wait timeout err = %v, want ErrMediaTranscodeTransient (not ErrMediaUnsupported)", err)
+		}
+	})
+
+	t.Run("pre-dispatch cancel vs post-dispatch send cancel", func(t *testing.T) {
+		bridge := connectedMediaTestBridge()
+		origSend := sendTextMessage
+		origUpload := uploadMedia
+		origIsConn := clientIsConnected
+		origTranscode := transcodeGIFToWhatsAppMP4
+		defer func() {
+			sendTextMessage = origSend
+			uploadMedia = origUpload
+			clientIsConnected = origIsConn
+			transcodeGIFToWhatsAppMP4 = origTranscode
+		}()
+		clientIsConnected = func(*whatsmeow.Client) bool { return true }
+		transcodeGIFToWhatsAppMP4 = func(context.Context, []byte, string) (preparedWhatsAppGIF, error) {
+			return preparedWhatsAppGIF{mp4Data: []byte("mp4"), width: 4, height: 4, seconds: 1}, nil
+		}
+
+		uploadMedia = func(*whatsmeow.Client, context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+			return whatsmeow.UploadResponse{}, context.Canceled
+		}
+		_, err := bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "a.gif", "image/gif", "", "")
+		if !errors.Is(err, ErrMediaCanceledPreDispatch) || errors.Is(err, ErrSendNotDispatched) {
+			t.Fatalf("legacy upload cancel err = %v, want ErrMediaCanceledPreDispatch without ErrSendNotDispatched", err)
+		}
+
+		uploadMedia = func(*whatsmeow.Client, context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+			return whatsmeow.UploadResponse{URL: "https://cdn.example.test/ok"}, nil
+		}
+		sendTextMessage = func(*whatsmeow.Client, context.Context, watypes.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+			return whatsmeow.SendResponse{}, context.Canceled
+		}
+		_, err = bridge.SendMediaContext(context.Background(), "whatsapp:15551234567@s.whatsapp.net", []byte("GIF89a"), "a.gif", "image/gif", "", "")
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrMediaCanceledPreDispatch) {
+			t.Fatalf("post-dispatch cancel err = %v, want context.Canceled without ErrMediaCanceledPreDispatch", err)
 		}
 	})
 

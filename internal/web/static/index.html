@@ -10235,9 +10235,9 @@ body::after {
     return `Message queued. It will send when ${label} reconnects.`;
   }
 
-  function queuedSendErrorIsRetryable(err) {
-    const status = Number(err && err.status || 0);
-    if (status === 503 || status === 504 || status === 408 || status === 429) return true;
+  const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
+
+  function queuedSendErrorRequiresReconnect(err) {
     const message = err instanceof Error ? err.message : String(err || '');
     const lower = message.toLowerCase();
     return isConnectivityErrorMessage(lower)
@@ -10247,6 +10247,12 @@ body::after {
       || lower.includes('refreshing and reconnecting')
       || lower.includes('connection refused')
       || lower.includes('connection reset');
+  }
+
+  function queuedSendErrorIsRetryable(err) {
+    const status = Number(err && err.status || 0);
+    if (status === 503 || status === 504 || status === 408 || status === 429) return true;
+    return queuedSendErrorRequiresReconnect(err);
   }
 
   async function postQueuedJSON(url, body) {
@@ -10335,19 +10341,25 @@ body::after {
           await removeQueuedSend(item.id);
           sentAny = true;
         } catch (err) {
-          const retryable = queuedSendErrorIsRetryable(err);
           const attempts = Number(item.attempts || 0) + 1;
-          const message = retryable
+          const retryable = queuedSendErrorIsRetryable(err);
+          const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
+          const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+          const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
+          const keepPending = requiresReconnect || canTimedRetry;
+          const message = requiresReconnect
             ? queuedSendWaitingMessage(item)
-            : (userFacingErrorMessage(err, 'send') || 'Failed to send message');
+            : (canTimedRetry
+              ? `Temporary failure; retrying in ${Math.round(delayMs / 1000)}s.`
+              : (userFacingErrorMessage(err, 'send') || 'Failed to send message'));
           updateQueuedSend(item.id, {
-            status: retryable ? 'pending' : 'failed',
+            status: keepPending ? 'pending' : 'failed',
             attempts,
-            wait_for_reconnect: retryable,
-            next_attempt_at: 0,
+            wait_for_reconnect: requiresReconnect,
+            next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
             last_error: message,
           });
-          if (!retryable && activeConvoId === item.conversation_id) {
+          if (!keepPending && activeConvoId === item.conversation_id) {
             showThreadFeedback(message, 'send');
           }
         }
@@ -12804,6 +12816,7 @@ body::after {
 	  let gifQuery = '';
 	  let gifPage = 0;
 	  let gifHasMore = true;
+	  let gifConsecutiveEmptyPages = 0;
 	  let gifResults = [];
 	  let gifFavorites = loadGifFavorites();
 
@@ -12999,6 +13012,7 @@ body::after {
 	      gifQuery = trimmed;
 	      gifPage = 0;
 	      gifHasMore = true;
+	      gifConsecutiveEmptyPages = 0;
 	      gifResults = [];
 	      grid.innerHTML = '';
 	      status.hidden = false;
@@ -13046,12 +13060,17 @@ body::after {
 	      const serverHasMore = Array.isArray(payload)
 	        ? incoming.length >= GIF_PAGE_SIZE
 	        : (payload && payload.has_more !== false);
-	      gifHasMore = added > 0 && serverHasMore;
+	      if (!append || added > 0) {
+	        gifConsecutiveEmptyPages = 0;
+	      } else {
+	        gifConsecutiveEmptyPages += 1;
+	      }
+	      gifHasMore = serverHasMore && gifConsecutiveEmptyPages < 3;
 	      renderComposeGifs(gifResults);
 	      $composeGifPanel.dataset.loaded = 'true';
 	      requestAnimationFrame(() => {
 	        const scroller = document.getElementById('compose-gif-scroll');
-	        if (gifHasMore && scroller && scroller.scrollHeight <= scroller.clientHeight + 8) {
+	        if (gifHasMore && scroller && scroller.scrollHeight <= scroller.clientHeight + 8 && gifConsecutiveEmptyPages < 2) {
 	          maybeLoadMoreComposeGifs();
 	        }
 	      });
