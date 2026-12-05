@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -17,13 +18,13 @@ import (
 
 type fixtureGoogleTextClient func(*gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 
-func (fixtureGoogleTextClient) GetConversation(string) (*gmproto.Conversation, error) {
+func (fixtureGoogleTextClient) GetConversation(context.Context, string) (*gmproto.Conversation, error) {
 	return &gmproto.Conversation{
 		Participants: []*gmproto.Participant{{IsMe: true, ID: &gmproto.SmallInfo{Number: "fixture-participant"}, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}}},
 	}, nil
 }
 
-func (send fixtureGoogleTextClient) SendMessage(req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+func (send fixtureGoogleTextClient) SendMessage(_ context.Context, req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	return send(req)
 }
 

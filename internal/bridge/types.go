@@ -175,6 +175,10 @@ func (e OpError) Error() string {
 	return fmt.Sprintf("%s: %s: %v", e.Operation, e.Class, e.Cause)
 }
 
+func (e OpError) Unwrap() error {
+	return e.Cause
+}
+
 type Capability string
 
 const (

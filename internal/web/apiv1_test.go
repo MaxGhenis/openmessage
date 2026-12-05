@@ -268,6 +268,8 @@ func TestV1ErrorStatusMapping(t *testing.T) {
 		{name: "media unavailable", err: media.ErrUnavailable, wantStatus: http.StatusServiceUnavailable},
 		{name: "not found", err: sqlite.ErrNotFound, wantStatus: http.StatusNotFound, wantMessage: "not found"},
 		{name: "too large", err: messaging.ErrTooLarge, wantStatus: http.StatusRequestEntityTooLarge},
+		{name: "deadline exceeded", err: context.DeadlineExceeded, wantStatus: http.StatusGatewayTimeout, wantMessage: "request timed out"},
+		{name: "canceled", err: context.Canceled, wantStatus: 499, wantMessage: "request canceled"},
 		{name: "internal", err: fmt.Errorf("boom"), wantStatus: http.StatusInternalServerError, wantMessage: "internal server error"},
 	}
 	for _, test := range tests {
