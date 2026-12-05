@@ -148,19 +148,32 @@ func (s *Store) EnsureConversationParticipantReconciling(
 		)
 	}
 
+	var targetCanonical, targetRaw string
+	_ = tx.QueryRowContext(ctx, `
+		SELECT canonical_value, raw_value
+		FROM identities
+		WHERE account_id = ? AND identity_id = ?
+	`, accountID, participant.IdentityID).Scan(&targetCanonical, &targetRaw)
+
+	isAddressPlaceholder := func(name string) bool {
+		return name == "" || name == targetCanonical || name == targetRaw
+	}
+
 	displayName := participant.DisplayName
-	if displayName == "" {
+	if isAddressPlaceholder(displayName) {
 		for _, oldID := range replaceIdentityIDs {
 			if oldID == "" || oldID == participant.IdentityID {
 				continue
 			}
-			var existingName string
+			var existingName, oldCanonical, oldRaw string
 			err := tx.QueryRowContext(ctx, `
-				SELECT display_name
-				FROM conversation_participants
-				WHERE account_id = ? AND conversation_id = ? AND identity_id = ?
-			`, accountID, conversationID, oldID).Scan(&existingName)
-			if err == nil && existingName != "" {
+				SELECT p.display_name, COALESCE(i.canonical_value, ''), COALESCE(i.raw_value, '')
+				FROM conversation_participants p
+				LEFT JOIN identities i
+				  ON i.account_id = p.account_id AND i.identity_id = p.identity_id
+				WHERE p.account_id = ? AND p.conversation_id = ? AND p.identity_id = ?
+			`, accountID, conversationID, oldID).Scan(&existingName, &oldCanonical, &oldRaw)
+			if err == nil && existingName != "" && existingName != oldCanonical && existingName != oldRaw && existingName != targetCanonical {
 				displayName = existingName
 				break
 			}
@@ -182,7 +195,10 @@ func (s *Store) EnsureConversationParticipantReconciling(
 			is_active = 1,
 			left_at_ms = NULL,
 			display_name = CASE
-				WHEN conversation_participants.display_name = '' THEN excluded.display_name
+				WHEN conversation_participants.display_name = ''
+				  OR conversation_participants.display_name = ?
+				  OR conversation_participants.display_name = ?
+				THEN excluded.display_name
 				ELSE conversation_participants.display_name
 			END
 	`,
@@ -194,6 +210,8 @@ func (s *Store) EnsureConversationParticipantReconciling(
 		participant.IsActive,
 		participant.JoinedAtMS,
 		participant.LeftAtMS,
+		targetCanonical,
+		targetRaw,
 	)
 	if err != nil {
 		if isSQLiteConstraint(err) {

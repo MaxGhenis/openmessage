@@ -463,6 +463,27 @@ func TestEnsureConversationIncompleteGroupRosterNeverReusesDisplacedGroup(t *tes
 	if larger.ConversationID == orig.ConversationID {
 		t.Fatalf("partial group roster hijacked displaced group %q instead of creating a fresh conversation", orig.ConversationID)
 	}
+	// Even a complete verified group roster [A, B] (RosterIncomplete=false)
+	// must NEVER reuse a displaced group row in EnsureConversation — live ingest
+	// owns group rebinding from full protobuf history so omitted snapshot
+	// members can never steer queued sends onto a different group.
+	completeGroup, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "grp-ab-replacement",
+		Title:                "AB Replacement",
+		IsGroup:              true,
+		RosterIncomplete:     false,
+		Participants: []ParticipantSeed{
+			{Raw: "+15555550101", Name: "Alice"},
+			{Raw: "+15555550102", Name: "Bob"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(completeGroup): %v", err)
+	}
+	if completeGroup.ConversationID == orig.ConversationID {
+		t.Fatalf("complete group seed hijacked displaced group %q instead of creating a fresh conversation", orig.ConversationID)
+	}
 	stillDisplaced, err := store.GetConversation(orig.ConversationID)
 	if err != nil {
 		t.Fatalf("GetConversation(orig): %v", err)

@@ -16,7 +16,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
-	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -450,7 +449,13 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 		if participant == nil {
 			continue
 		}
-		number := preferredGoogleParticipantNumber(participant)
+		number := ""
+		if id := participant.GetID(); id != nil {
+			number = id.GetNumber()
+		}
+		if number == "" {
+			number = participant.GetFormattedNumber()
+		}
 		participants = append(participants, bridge.Participant{
 			Identity: bridge.IdentityRef{
 				Raw:    number,
@@ -471,36 +476,6 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 			Participants:         participants,
 		},
 	}
-}
-
-// preferredGoogleParticipantNumber chooses the most canonical usable address
-// from a Google participant snapshot: if ID.Number is local-format (e.g.
-// "555-0104") while FormattedNumber holds an international E.164 value (e.g.
-// "+15555550104"), prefer the E.164 value so ingest and pre-send target checks
-// agree with verified E.164 rosters.
-func preferredGoogleParticipantNumber(participant *gmproto.Participant) string {
-	if participant == nil {
-		return ""
-	}
-	idNumber := ""
-	if id := participant.GetID(); id != nil {
-		idNumber = strings.TrimSpace(id.GetNumber())
-	}
-	formatted := strings.TrimSpace(participant.GetFormattedNumber())
-	if idNumber != "" {
-		if key, err := v2keys.IdentityKey("", "google", idNumber); err == nil && key.Kind == "e164" {
-			return idNumber
-		}
-	}
-	if formatted != "" {
-		if key, err := v2keys.IdentityKey("", "google", formatted); err == nil && key.Kind == "e164" {
-			return formatted
-		}
-	}
-	if idNumber != "" {
-		return idNumber
-	}
-	return formatted
 }
 
 func googleReactionEvent(

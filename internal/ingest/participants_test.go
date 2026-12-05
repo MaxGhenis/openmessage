@@ -336,9 +336,67 @@ func TestWhatsAppUpgradeReconcilesLegacyPhoneJIDPeerToSingleE164(t *testing.T) {
 	if _, err := harness.store.GetIdentity(legacyJID.IdentityID); err != nil {
 		t.Fatalf("GetIdentity(legacy jid): %v", err)
 	}
+
+	// Also verify the MCP-seeded case where the E.164 participant row ALREADY
+	// exists with the bare phone number "+15555550105" as its display_name while
+	// the legacy jid row holds the saved contact name "Jordan Lee".
+	conv2 := conv
+	conv2.ConversationID = "11223344556677881122334455667788"
+	conv2.RemoteConversationID = "whatsapp:15555550108@s.whatsapp.net"
+	if err := harness.store.UpsertConversation(conv2); err != nil {
+		t.Fatalf("UpsertConversation(conv2): %v", err)
+	}
+	legacyJID2 := sqlite.Identity{
+		IdentityID:     "legacy-wa-jid-peer-2",
+		AccountID:      accountID,
+		Kind:           sqlite.IdentityKind("jid"),
+		CanonicalValue: "15555550108@s.whatsapp.net",
+		RawValue:       "15555550108@s.whatsapp.net",
+		DisplayName:    "Jordan Lee",
+		MetadataJSON:   "{}",
+		CreatedAtMS:    1000,
+		UpdatedAtMS:    1000,
+	}
+	if err := harness.store.UpsertIdentity(legacyJID2); err != nil {
+		t.Fatalf("UpsertIdentity(legacy jid 2): %v", err)
+	}
+	if _, err := harness.store.EnsureConversationParticipant(sqlite.ConversationParticipant{
+		AccountID:      accountID,
+		ConversationID: conv2.ConversationID,
+		IdentityID:     legacyJID2.IdentityID,
+		Role:           sqlite.ParticipantRoleMember,
+		DisplayName:    "Jordan Lee",
+		IsActive:       true,
+	}); err != nil {
+		t.Fatalf("EnsureConversationParticipant(legacy jid 2): %v", err)
+	}
+	e164Peer2, err := harness.worker.resolveIdentity(accountID, bridge.PlatformWhatsApp, bridge.IdentityRef{Raw: "+15555550108", Name: "+15555550108"})
+	if err != nil {
+		t.Fatalf("resolveIdentity(e164 2): %v", err)
+	}
+	if _, err := harness.store.EnsureConversationParticipant(sqlite.ConversationParticipant{
+		AccountID:      accountID,
+		ConversationID: conv2.ConversationID,
+		IdentityID:     e164Peer2.IdentityID,
+		Role:           sqlite.ParticipantRoleMember,
+		DisplayName:    "+15555550108",
+		IsActive:       true,
+	}); err != nil {
+		t.Fatalf("EnsureConversationParticipant(mcp phone placeholder): %v", err)
+	}
+	if err := harness.worker.ensureDirectPeerFromRemoteID(accountID, bridge.PlatformWhatsApp, conv2, conv2.RemoteConversationID); err != nil {
+		t.Fatalf("ensureDirectPeerFromRemoteID(conv2): %v", err)
+	}
+	parts2, err := harness.store.ListParticipants(conv2.ConversationID)
+	if err != nil {
+		t.Fatalf("ListParticipants(conv2): %v", err)
+	}
+	if len(parts2) != 1 || parts2[0].IdentityID != e164Peer2.IdentityID || parts2[0].DisplayName != "Jordan Lee" {
+		t.Fatalf("conv2 participants = %+v, want single e164 participant preserving saved contact name Jordan Lee", parts2)
+	}
 }
 
-func TestCheckGoogleSendTargetPrefersFormattedE164OverLocalIDNumber(t *testing.T) {
+func TestCheckGoogleSendTargetAcceptsLegacyLocalAndFormattedE164AndRejectsWrongPeer(t *testing.T) {
 	conv := &gmproto.Conversation{
 		ConversationID: "5100",
 		IsGroupChat:    false,
@@ -348,16 +406,42 @@ func TestCheckGoogleSendTargetPrefersFormattedE164OverLocalIDNumber(t *testing.T
 			FormattedNumber: "+15555550104",
 		}},
 	}
-	ref := bridge.ConversationRef{
+	// 1. Newly seeded thread stored as canonical E.164 matches FormattedNumber.
+	e164Check := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
 		RemoteID: "5100",
 		Kind:     string(sqlite.ConversationKindDirect),
 		Peers: []bridge.IdentityRef{{
 			Kind:      "e164",
 			Canonical: "+15555550104",
 		}},
+	}, conv)
+	if e164Check.Contradicts || e164Check.Shared != 1 {
+		t.Fatalf("CheckGoogleSendTarget(e164) = %+v, want Contradicts=false Shared=1", e164Check)
 	}
-	check := CheckGoogleSendTarget("google-primary", ref, conv)
-	if check.Contradicts || check.Shared != 1 {
-		t.Fatalf("CheckGoogleSendTarget(local ID + formatted E164) = %+v, want Contradicts=false Shared=1", check)
+
+	// 2. Pre-existing thread stored as legacy local username:555-0104 still matches ID.Number.
+	legacyCheck := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
+		RemoteID: "5100",
+		Kind:     string(sqlite.ConversationKindDirect),
+		Peers: []bridge.IdentityRef{{
+			Kind:      "username",
+			Canonical: "555-0104",
+		}},
+	}, conv)
+	if legacyCheck.Contradicts || legacyCheck.Shared != 1 {
+		t.Fatalf("CheckGoogleSendTarget(legacy username) = %+v, want Contradicts=false Shared=1", legacyCheck)
+	}
+
+	// 3. Different stored recipient must still be refused.
+	wrongCheck := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
+		RemoteID: "5100",
+		Kind:     string(sqlite.ConversationKindDirect),
+		Peers: []bridge.IdentityRef{{
+			Kind:      "e164",
+			Canonical: "+15555550199",
+		}},
+	}, conv)
+	if !wrongCheck.Contradicts || wrongCheck.Shared != 0 {
+		t.Fatalf("CheckGoogleSendTarget(wrong peer) = %+v, want Contradicts=true Shared=0", wrongCheck)
 	}
 }

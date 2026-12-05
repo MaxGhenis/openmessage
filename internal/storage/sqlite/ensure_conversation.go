@@ -166,13 +166,14 @@ func (s *Store) EnsureSeededConversation(
 		return Conversation{}, err
 	}
 
-	// No conversation currently holds remoteID. For roster-aware Google threads,
-	// rebind ONLY a previously displaced row matching the exact peer roster when
-	// the caller provided a complete verified roster; active bindings holding a
-	// distinct live wire ID (e.g. separate SMS vs RCS threads with the same
-	// contact) and partial rosters are never reused.
-	if req.RosterAwareRebind && !req.RosterIncomplete && len(seedPeerIDs) > 0 {
-		if matched, found, matchErr := findDisplacedThreadByRosterTx(ctx, tx, accountID, req.Kind, seedPeerIDs); matchErr != nil {
+	// No conversation currently holds remoteID. For roster-aware Google 1:1
+	// direct threads with a complete single-peer roster, rebind ONLY a
+	// previously displaced direct row matching that sole peer. Active bindings
+	// holding a distinct live wire ID (e.g. separate SMS vs RCS threads) and
+	// displaced group rows (whose snapshots can omit members) are never reused
+	// here — live ingest owns group rebinding from full protobuf history.
+	if req.RosterAwareRebind && req.Kind == ConversationKindDirect && !req.RosterIncomplete && len(seedPeerIDs) == 1 {
+		if matched, found, matchErr := findDisplacedDirectThreadBySolePeerTx(ctx, tx, accountID, seedPeerIDs[0]); matchErr != nil {
 			return Conversation{}, matchErr
 		} else if found {
 			if err := setConversationRemoteIDTx(ctx, tx, matched.ConversationID, remoteID, nowMS); err != nil {
@@ -488,81 +489,31 @@ const displacedDirectConversationBySolePeerQuery = `
 	LIMIT 1
 `
 
-const displacedGroupConversationsWithMemberQuery = `
-	SELECT ` + conversationColumns + `
-	FROM conversations c
-	WHERE c.account_id = ? AND c.kind = 'group'
-	  AND c.remote_conversation_id LIKE 'displaced:%'
-	  AND c.conversation_id IN (
-	      SELECT p.conversation_id FROM conversation_participants p
-	      WHERE p.identity_id = ? AND p.account_id = ? AND p.is_active = 1
-	  )
-	ORDER BY c.last_message_at_ms DESC, c.conversation_id
-`
-
-// findDisplacedThreadByRosterTx matches ONLY previously displaced rows so an
-// active thread holding a distinct live wire ID (e.g. a separate SMS vs RCS
-// thread for the same contact) is never hijacked.
-func findDisplacedThreadByRosterTx(
+// findDisplacedDirectThreadBySolePeerTx matches ONLY a previously displaced
+// 1:1 direct row with the exact sole peer so an active thread holding a
+// distinct live wire ID (e.g. separate SMS vs RCS threads) or any displaced
+// group row is never hijacked.
+func findDisplacedDirectThreadBySolePeerTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
-	kind ConversationKind,
-	peerIDs []string,
+	peerID string,
 ) (Conversation, bool, error) {
-	if len(peerIDs) == 0 {
+	if peerID == "" {
 		return Conversation{}, false, nil
 	}
-	if kind == ConversationKindDirect {
-		if len(peerIDs) != 1 {
-			return Conversation{}, false, nil
-		}
-		convo, err := scanConversation(tx.QueryRowContext(
-			ctx,
-			displacedDirectConversationBySolePeerQuery,
-			accountID, peerIDs[0], accountID, peerIDs[0],
-		))
-		if errors.Is(err, sql.ErrNoRows) {
-			return Conversation{}, false, nil
-		}
-		if err != nil {
-			return Conversation{}, false, fmt.Errorf("find displaced direct conversation by sole peer: %w", err)
-		}
-		return convo, true, nil
+	convo, err := scanConversation(tx.QueryRowContext(
+		ctx,
+		displacedDirectConversationBySolePeerQuery,
+		accountID, peerID, accountID, peerID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Conversation{}, false, nil
 	}
-
-	want := make(map[string]struct{}, len(peerIDs))
-	for _, id := range peerIDs {
-		want[id] = struct{}{}
-	}
-	rows, err := tx.QueryContext(ctx, displacedGroupConversationsWithMemberQuery, accountID, peerIDs[0], accountID)
 	if err != nil {
-		return Conversation{}, false, fmt.Errorf("list displaced group conversations by member: %w", err)
+		return Conversation{}, false, fmt.Errorf("find displaced direct conversation by sole peer: %w", err)
 	}
-	groups, err := collectRows(rows, scanConversation)
-	if err != nil {
-		return Conversation{}, false, fmt.Errorf("list displaced group conversations by member: %w", err)
-	}
-	for _, group := range groups {
-		peers, err := listConversationPeerIdentitiesTx(ctx, tx, accountID, group.ConversationID)
-		if err != nil {
-			return Conversation{}, false, err
-		}
-		if len(peers) != len(want) {
-			continue
-		}
-		match := true
-		for _, peer := range peers {
-			if _, ok := want[peer.IdentityID]; !ok {
-				match = false
-				break
-			}
-		}
-		if match {
-			return group, true, nil
-		}
-	}
-	return Conversation{}, false, nil
+	return convo, true, nil
 }
 
 func setConversationRemoteIDTx(
