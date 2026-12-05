@@ -204,6 +204,13 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
+	existedBefore := false
+	if dbMsg.IsFromMe && !strings.HasPrefix(dbMsg.MessageID, "tmp_") {
+		if exists, err := h.Store.MessageExists(dbMsg.MessageID); err == nil {
+			existedBefore = exists
+		}
+	}
+
 	if err := h.Store.UpsertMessage(dbMsg); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
@@ -216,11 +223,17 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 	}
 
 	// When our sent message echoes back with a real server ID, clean up the
-	// exact tmp_ placeholder we stored at send time to avoid duplicates.
+	// exact tmp_ placeholder we stored at send time to avoid duplicates. If
+	// Google dropped TmpID on the echo, fall back on first-seen canonical
+	// arrival to 1-to-1 content + timestamp matching so placeholders aren't orphaned.
 	if dbMsg.IsFromMe {
 		if tmpID := msg.GetTmpID(); tmpID != "" && tmpID != dbMsg.MessageID {
-			if err := h.Store.DeleteMessageByID(tmpID); err == nil {
+			if deleted, aliasMatched, err := h.Store.ResolveAndDeleteTmpPlaceholder(tmpID, dbMsg.MessageID); err == nil && (deleted > 0 || aliasMatched) {
 				h.Logger.Debug().Str("tmp_id", tmpID).Str("conv_id", dbMsg.ConversationID).Msg("Cleaned up tmp message")
+			}
+		} else if msg.GetTmpID() == "" && !existedBefore {
+			if deletedID, err := h.Store.DeleteMatchingUnpairedTmpPlaceholder(dbMsg); err == nil && deletedID != "" {
+				h.Logger.Debug().Str("tmp_id", deletedID).Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Cleaned up unmatched tmp placeholder by content")
 			}
 		}
 	}

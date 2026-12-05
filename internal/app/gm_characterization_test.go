@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -248,5 +249,41 @@ func TestBuildReactionPayloadEmojiMappingCharacterization(t *testing.T) {
 				t.Error("SIM payload must be forwarded without replacement")
 			}
 		})
+	}
+}
+
+func TestResolveGoogleSendTmpIDs(t *testing.T) {
+	t.Run("empty input yields tmp_ local ID and valid UUID wire ID", func(t *testing.T) {
+		localID, wireID := ResolveGoogleSendTmpIDs("")
+		if !strings.HasPrefix(localID, "tmp_") {
+			t.Fatalf("localID = %q, want tmp_-prefixed", localID)
+		}
+		if !IsUUID(wireID) {
+			t.Fatalf("wireID = %q, want valid canonical UUID", wireID)
+		}
+	})
+
+	t.Run("non-UUID web tmp_ key keeps localID and upgrades wireID to UUID", func(t *testing.T) {
+		localID, wireID := ResolveGoogleSendTmpIDs("tmp_mxameokq_dku9eunh")
+		if localID != "tmp_mxameokq_dku9eunh" {
+			t.Fatalf("localID = %q, want tmp_mxameokq_dku9eunh", localID)
+		}
+		if !IsUUID(wireID) || wireID == localID {
+			t.Fatalf("wireID = %q, want distinct valid canonical UUID", wireID)
+		}
+	})
+
+	t.Run("canonical UUID key is reused verbatim on the wire", func(t *testing.T) {
+		id := "5cab629f-cf66-4ad8-835d-e03b1baddcf9"
+		localID, wireID := ResolveGoogleSendTmpIDs(id)
+		if localID != id || wireID != id {
+			t.Fatalf("got (%q, %q), want (%q, %q)", localID, wireID, id, id)
+		}
+	})
+
+	for _, bad := range []string{"", "tmp_mx_123", "5cab629fcf664ad8835de03b1baddcf9", "urn:uuid:5cab629f-cf66-4ad8-835d-e03b1baddcf9"} {
+		if IsUUID(bad) {
+			t.Errorf("IsUUID(%q) = true, want false", bad)
+		}
 	}
 }

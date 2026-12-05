@@ -200,16 +200,28 @@ func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, c
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	payload := BuildSendMediaPayload(conversationID, media, myParticipantID, simPayload)
+	localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
+	payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+	if a.Store != nil {
+		if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
+			a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Scheduler: failed to register outgoing tmp alias")
+		}
+	}
 	resp, err := sendGoogleTextPayload(a, payload)
 	if err != nil {
+		if a.Store != nil {
+			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+		}
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		if a.Store != nil {
+			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+		}
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      payload.TmpID,
+		MessageID:      localMsgID,
 		ConversationID: conversationID,
 		Body:           "",
 		IsFromMe:       true,
@@ -268,16 +280,28 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	payload := BuildSendPayload(conversationID, body, replyToID, myParticipantID, simPayload)
+	localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
+	payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)
+	if a.Store != nil {
+		if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
+			a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Scheduler: failed to register outgoing tmp alias")
+		}
+	}
 	resp, err := sendGoogleTextPayload(a, payload)
 	if err != nil {
+		if a.Store != nil {
+			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+		}
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		if a.Store != nil {
+			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+		}
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      payload.TmpID,
+		MessageID:      localMsgID,
 		ConversationID: conversationID,
 		Body:           body,
 		IsFromMe:       true,

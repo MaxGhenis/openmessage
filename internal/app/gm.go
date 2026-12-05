@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"strings"
 
+	"github.com/google/uuid"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -87,6 +88,35 @@ func newSendTmpID(preferred string) string {
 		return preferred
 	}
 	return fmt.Sprintf("tmp_%012d", rand.Int63n(1e12))
+}
+
+// IsUUID reports whether s is a canonical 36-character hyphenated UUID.
+func IsUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	_, err := uuid.Parse(s)
+	return err == nil
+}
+
+// NewGoogleWireTmpID returns a fresh UUIDv4 string suitable for Google
+// Messages' SendMessageRequest.TmpID field (which drops non-UUID values).
+func NewGoogleWireTmpID() string {
+	return uuid.NewString()
+}
+
+// ResolveGoogleSendTmpIDs returns the local placeholder message ID to store
+// in messages.db alongside a valid UUID TmpID to send on the Google Messages
+// wire. When localOrKey is already a canonical UUID, both values match;
+// otherwise (e.g. Web UI tmp_mx... keys, tmp_draft_... IDs, or empty caller
+// keys) a fresh UUIDv4 is generated for wireTmpID while keeping the
+// tmp_-prefixed localID intact for UI/store correlation.
+func ResolveGoogleSendTmpIDs(localOrKey string) (localID, wireTmpID string) {
+	localID = newSendTmpID(localOrKey)
+	if IsUUID(localID) {
+		return localID, localID
+	}
+	return localID, NewGoogleWireTmpID()
 }
 
 // BuildSendPayloadWithTmpID is BuildSendPayload with an optional caller-owned

@@ -126,6 +126,31 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	}
 	defer tx.Rollback()
 
+	if m != nil && strings.TrimSpace(m.MessageID) != "" && !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
+		var echoedID string
+		err := tx.QueryRow(`
+			SELECT echoed_message_id
+			FROM outgoing_tmp_aliases
+			WHERE local_message_id = ? AND echoed_message_id != ''
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, m.MessageID).Scan(&echoedID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if echoedID != "" {
+			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+				return err
+			}
+			if deleteDraftID != "" {
+				if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		}
+	}
+
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
 	}

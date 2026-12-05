@@ -402,6 +402,13 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS outgoing_tmp_aliases (
+		wire_tmp_id TEXT PRIMARY KEY,
+		local_message_id TEXT NOT NULL,
+		echoed_message_id TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL DEFAULT 0
+	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -449,6 +456,8 @@ func (s *Store) migrate() error {
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_local ON outgoing_tmp_aliases(local_message_id)`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_created ON outgoing_tmp_aliases(created_at)`)
 
 	// Index for platform-filtered conversation queries
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_conversations_platform ON conversations(source_platform)`)

@@ -55,24 +55,36 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			}
 			return conv, nil, fmt.Errorf("get Google conversation: %w", err)
 		}
-		payload, err := buildGoogleTextPayload(gmConv, conversationID, body)
+		localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
+		payload, err := buildGoogleTextPayloadWithTmpID(gmConv, conversationID, body, wireTmpID)
 		if err != nil {
 			return conv, nil, err
 		}
+		if a.Store != nil {
+			if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
+				a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Failed to register outgoing tmp alias")
+			}
+		}
 		resp, err := sendGoogleTextPayload(a, payload)
 		if err != nil {
+			if a.Store != nil {
+				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+			}
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
 			}
 			return conv, nil, fmt.Errorf("send Google message: %w", err)
 		}
 		if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+			if a.Store != nil {
+				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+			}
 			a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 			return conv, nil, fmt.Errorf("%s", GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding()))
 		}
 		a.RecordGoogleSendOutcome(true)
 		msg := &db.Message{
-			MessageID:      payload.TmpID,
+			MessageID:      localMsgID,
 			ConversationID: conversationID,
 			Body:           body,
 			IsFromMe:       true,
@@ -114,10 +126,10 @@ func normalizeConversationPlatform(platform string) string {
 	}
 }
 
-func buildGoogleTextPayload(conv *gmproto.Conversation, conversationID, body string) (*gmproto.SendMessageRequest, error) {
+func buildGoogleTextPayloadWithTmpID(conv *gmproto.Conversation, conversationID, body, tmpID string) (*gmproto.SendMessageRequest, error) {
 	if conv == nil {
 		return nil, fmt.Errorf("get Google conversation: no conversation returned")
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	return BuildSendPayload(conversationID, body, "", myParticipantID, simPayload), nil
+	return BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, tmpID), nil
 }

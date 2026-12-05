@@ -552,6 +552,11 @@ func repairStartupArtifacts(logger zerolog.Logger, store *db.Store) {
 	} else if removed > 0 {
 		logger.Info().Int("removed", removed).Msg("Removed empty stub messages")
 	}
+	if removed, err := store.RepairOrphanTmpMessages(); err != nil {
+		logger.Warn().Err(err).Msg("Failed to remove orphaned tmp outgoing placeholders")
+	} else if removed > 0 {
+		logger.Info().Int("removed", removed).Msg("Removed orphaned tmp outgoing placeholders")
+	}
 	if !Sandboxed() && LocalImportEnabled("whatsapp") {
 		if mediaRepair, err := repairLegacyWhatsAppMedia(store); err != nil {
 			logger.Warn().Err(err).Msg("Failed to repair legacy WhatsApp media placeholders")

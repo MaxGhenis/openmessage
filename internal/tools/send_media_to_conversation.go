@@ -159,22 +159,32 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			payload := app.BuildSendMediaPayload(conversationID, media, myParticipantID, simPayload)
+			localMsgID, wireTmpID := app.ResolveGoogleSendTmpIDs("")
+			payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+			if a.Store != nil {
+				_ = a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID)
+			}
 			resp, err := sendGoogleMediaMessage(a, payload)
 			if err != nil {
+				if a.Store != nil {
+					_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+				}
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
 				}
 				return errorResult(fmt.Sprintf("failed to send media: %v", err)), nil
 			}
 			if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+				if a.Store != nil {
+					_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+				}
 				a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 				return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 			}
 			a.RecordGoogleSendOutcome(true)
 			now := time.Now().UnixMilli()
 			msg := &db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      localMsgID,
 				ConversationID: conversationID,
 				Body:           "",
 				IsFromMe:       true,

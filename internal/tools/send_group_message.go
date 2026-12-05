@@ -161,9 +161,16 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
 
-		payload := app.BuildSendPayload(conv.GetConversationID(), message, "", "", nil)
+		localMsgID, wireTmpID := app.ResolveGoogleSendTmpIDs("")
+		payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)
+		if a.Store != nil {
+			_ = a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID)
+		}
 		resp, err := sendGoogleGroupMessageLegacy(ctx, cli, payload)
 		if err != nil {
+			if a.Store != nil {
+				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+			}
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
 			}
@@ -172,6 +179,9 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		// Surface a carrier/Google rejection instead of reporting success on a
 		// non-SUCCESS status (matches the 1:1 send path).
 		if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+			if a.Store != nil {
+				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
+			}
 			a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 			return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 		}
@@ -179,7 +189,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 
 		// Persist so the group send appears in local history (like 1:1 sends).
 		if err := a.Store.RecordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+			MessageID:      localMsgID,
 			ConversationID: conv.GetConversationID(),
 			Body:           message,
 			IsFromMe:       true,

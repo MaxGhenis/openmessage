@@ -558,3 +558,100 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 		t.Fatal("typing = false, want true")
 	}
 }
+
+func TestHandleMessage_RemovesAliasedAndUntaggedTmpPlaceholdersSafely(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Web UI placeholder mapped to a wire UUID via outgoing_tmp_aliases.
+	const wireUUID = "22222222-3333-4444-8555-666666666666"
+	if err := store.RegisterOutgoingTmpAlias(wireUUID, "tmp_mx_aliased"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "tmp_mx_aliased",
+		ConversationID: "c1",
+		Body:           "via web ui",
+		Status:         "OUTGOING_SENDING",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Two identical untagged sends ("ok"); second must survive a status update on the first canonical echo.
+	for _, m := range []*db.Message{
+		{MessageID: "tmp_ok_1", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2000},
+		{MessageID: "tmp_ok_2", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2500},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+	// Echo with wireUUID removes tmp_mx_aliased.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17790",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			TmpID:          wireUUID,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "via web ui"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_mx_aliased"); m != nil {
+		t.Fatalf("tmp_mx_aliased should have been removed via UUID alias, got %+v", m)
+	}
+
+	// First untagged echo removes tmp_ok_1 only.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_1"); m != nil {
+		t.Fatalf("tmp_ok_1 should have been removed by fallback, got %+v", m)
+	}
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("tmp_ok_2 should remain until its own echo arrives")
+	}
+
+	// A read-receipt status update for 17791 (without TmpID) must NOT consume tmp_ok_2.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("status update on 17791 must not delete tmp_ok_2")
+	}
+}
