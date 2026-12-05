@@ -159,8 +159,10 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			payload := app.BuildSendMediaPayload(conversationID, media, myParticipantID, simPayload)
-			resp, err := sendGoogleMediaMessage(a, payload)
+			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+				return sendGoogleMediaMessage(a, payload)
+			})
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
@@ -174,7 +176,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 			a.RecordGoogleSendOutcome(true)
 			now := time.Now().UnixMilli()
 			msg := &db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: conversationID,
 				Body:           "",
 				IsFromMe:       true,
@@ -184,7 +186,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				MimeType:       media.MimeType,
 				DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
 			}
-			if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
+			if _, err := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist sent message: %v", err)), nil
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil

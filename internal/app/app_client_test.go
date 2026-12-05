@@ -61,6 +61,10 @@ func seedRepairableStore(t *testing.T, dbPath string) {
 	conv(&db.Conversation{ConversationID: "sms:phantom", Name: "Phantom", LastMessageTS: 5000, SourcePlatform: "sms"})
 	msg(&db.Message{MessageID: "sms:phantom-real", ConversationID: "sms:phantom", Body: "hey", TimestampMS: 1000, SourcePlatform: "sms"})
 	msg(&db.Message{MessageID: "sms:phantom-empty", ConversationID: "sms:phantom", Body: "", TimestampMS: 5000, SourcePlatform: "sms"})
+
+	conv(&db.Conversation{ConversationID: "sms:orphan-tmp", Name: "OrphanTmp", LastMessageTS: 6500, SourcePlatform: "sms"})
+	msg(&db.Message{MessageID: "tmp_mx_orphan_1", ConversationID: "sms:orphan-tmp", Body: "hello there", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 6000, SourcePlatform: "sms"})
+	msg(&db.Message{MessageID: "17780", ConversationID: "sms:orphan-tmp", Body: "hello there", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 6500, SourcePlatform: "sms"})
 }
 
 // snapshotStore captures every messages and conversations row (all columns)
@@ -201,5 +205,11 @@ func TestNewClientPerformsNoStoreWrites(t *testing.T) {
 	}
 	if c, err := a2.Store.GetConversation("sms:phantom"); err != nil || c == nil || c.LastMessageTS != 1000 {
 		t.Errorf("RepairContentlessRecency did not lower the phantom conversation's recency (c=%+v, err=%v)", c, err)
+	}
+	if m, err := a2.Store.GetMessageByID("tmp_mx_orphan_1"); err != nil || m != nil {
+		t.Errorf("RepairOrphanTmpMessages did not delete the orphaned tmp_ placeholder (m=%+v, err=%v)", m, err)
+	}
+	if m, err := a2.Store.GetMessageByID("17780"); err != nil || m == nil {
+		t.Errorf("RepairOrphanTmpMessages removed the canonical message (m=%+v, err=%v)", m, err)
 	}
 }

@@ -238,14 +238,33 @@ func (p *Projector) projectMessageRow(
 		legacyMessage.MimeType = attachment.MIME
 	}
 
-	if row.AccountID == googleAccountID {
-		// The Google receive path does not persist a correlation from a
-		// permanent message ID back to TmpID. Therefore an echo that beat this
-		// insert cannot be detected reliably from legacy rows; do not invent a
-		// body/time heuristic just to emit the documented residual-race WARN.
-		// Correct TmpID identity preserves the normal delete-swap reconciliation.
-	}
-	if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
+	if row.AccountID == googleAccountID && legacyMessage.Status == "OUTGOING_SENDING" {
+		if row.ResultRemoteID != nil {
+			if remoteID := strings.TrimSpace(*row.ResultRemoteID); remoteID != "" && remoteID != row.TransportRequestID {
+				existing, err := p.Legacy.GetMessageByID(remoteID)
+				if err != nil {
+					return fmt.Errorf("project confirmed outbox item %q: check legacy remote message %q: %w", row.OutboxID, remoteID, err)
+				}
+				if existing != nil && existing.ConversationID == row.ConversationID {
+					return nil
+				}
+			}
+		}
+		// Ensure the projected placeholder has a non-clobbering un-echoed
+		// alias so startup 24h replays preserve previously reconciled echoes
+		// and fallback cleanup never mistakes a non-tmp_ TransportRequestID for
+		// a canonical echo.
+		if err := p.Legacy.EnsureOutgoingTmpAlias(row.TransportRequestID, legacyMessage.MessageID); err != nil {
+			return fmt.Errorf("project confirmed outbox item %q: ensure outgoing tmp alias: %w", row.OutboxID, err)
+		}
+		resolvedID, err := p.Legacy.RecordOutgoingMessageForWireTmpID(legacyMessage, row.TransportRequestID, "")
+		if err != nil {
+			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
+		if resolvedID != legacyMessage.MessageID {
+			return nil
+		}
+	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
 		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 	}
 	if p.Events != nil {

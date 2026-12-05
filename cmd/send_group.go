@@ -46,7 +46,7 @@ func runLegacySendGroup(logger zerolog.Logger, phones []string, message string) 
 		return fmt.Errorf("no conversation returned")
 	}
 
-	payload := app.BuildSendPayload(conv.GetConversationID(), message, "", "", nil)
+	payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, app.NewGoogleWireTmpID())
 	_, err = cli.GM.SendMessage(context.Background(), payload)
 	if err != nil {
 		a.HandleGoogleAuthExpiredError(err)

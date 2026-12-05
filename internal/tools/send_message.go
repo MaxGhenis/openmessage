@@ -215,8 +215,10 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
-			payload := app.BuildSendPayload(conv.GetConversationID(), message, "", myParticipantID, simPayload)
-			resp, err := sendGoogleTextPayload(a, payload)
+			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", myParticipantID, simPayload, wireTmpID)
+				return sendGoogleTextPayload(a, payload)
+			})
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
@@ -229,20 +231,34 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			a.RecordGoogleSendOutcome(true)
 			now := time.Now().UnixMilli()
-			if err := a.Store.RecordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+			localMsg := &db.Message{
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: conv.GetConversationID(),
 				Body:           message,
 				IsFromMe:       true,
 				TimestampMS:    now,
 				Status:         "OUTGOING_SENDING",
 				SourcePlatform: "sms",
-			}, ""); err != nil {
+			}
+			resolvedID, err := a.Store.RecordOutgoingMessageForWireTmpID(localMsg, dispatch.WireTmpID, "")
+			if err != nil {
 				return errorResult(fmt.Sprintf("failed to persist sent message: %v", err)), nil
 			}
-			storedMsg, err := a.Store.GetMessageByID(payload.TmpID)
+			storedMsg, err := a.Store.GetMessageByID(resolvedID)
 			if err != nil {
 				return errorResult(fmt.Sprintf("failed to load sent message: %v", err)), nil
+			}
+			if storedMsg == nil {
+				if resolvedID == dispatch.LocalMessageID {
+					if echoedID, eerr := a.Store.GetEchoedMessageIDForTmp(dispatch.LocalMessageID); eerr == nil && echoedID != "" {
+						if echoed, rerr := a.Store.GetMessageByID(echoedID); rerr == nil && echoed != nil {
+							storedMsg = echoed
+						}
+					}
+				}
+				if storedMsg == nil {
+					storedMsg = localMsg
+				}
 			}
 			persistedConv, err := a.Store.GetConversation(conv.GetConversationID())
 			if err != nil {

@@ -2,14 +2,17 @@ package app
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -1283,5 +1286,209 @@ func TestOrphanContactDiscoveryEnabled(t *testing.T) {
 				t.Fatalf("orphanContactDiscoveryEnabled() = %v with env=%q, want %v", got, tc.env, tc.want)
 			}
 		})
+	}
+}
+
+func TestAppStoreMessageReconcilesTmpPlaceholders(t *testing.T) {
+	a := newTestApp(t, &mockGMClient{})
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Alice",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const wireUUID = "33333333-4444-4555-8666-777777777777"
+	if err := a.Store.RegisterOutgoingTmpAlias(wireUUID, "tmp_backfill_alias"); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*db.Message{
+		{MessageID: "tmp_backfill_alias", ConversationID: "c1", Body: "via alias", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1000},
+		{MessageID: "tmp_backfill_untagged_1", ConversationID: "c1", Body: "same", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2000},
+		{MessageID: "tmp_backfill_untagged_2", ConversationID: "c1", Body: "same", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2500},
+	} {
+		if err := a.Store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Backfill / reconcile receives echo carrying wireUUID.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "19001",
+		ConversationID: "c1",
+		Timestamp:      1500 * 1000,
+		TmpID:          wireUUID,
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550001111"},
+		},
+		MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "via alias"}},
+		}},
+	})
+	if m, _ := a.Store.GetMessageByID("tmp_backfill_alias"); m != nil {
+		t.Fatalf("tmp_backfill_alias should be removed by storeMessage: %+v", m)
+	}
+
+	// 2. Backfill / reconcile receives untagged fresh echo -> removes only tmp_backfill_untagged_1.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "19002",
+		ConversationID: "c1",
+		Timestamp:      2200 * 1000,
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550001111"},
+		},
+		MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "same"}},
+		}},
+	})
+	if m, _ := a.Store.GetMessageByID("tmp_backfill_untagged_1"); m != nil {
+		t.Fatalf("tmp_backfill_untagged_1 should be removed: %+v", m)
+	}
+	if m, _ := a.Store.GetMessageByID("tmp_backfill_untagged_2"); m == nil {
+		t.Fatal("tmp_backfill_untagged_2 should remain until its own echo arrives")
+	}
+
+	// 3. Re-fetching 19002 (already existed) must NOT consume tmp_backfill_untagged_2.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "19002",
+		ConversationID: "c1",
+		Timestamp:      2200 * 1000,
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550001111"},
+		},
+		MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "same"}},
+		}},
+	})
+	if m, _ := a.Store.GetMessageByID("tmp_backfill_untagged_2"); m == nil {
+		t.Fatal("re-fetched 19002 must not delete tmp_backfill_untagged_2")
+	}
+}
+
+func TestUntaggedEchoDuringDispatchDoesNotCreateDuplicate(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "untagged-race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-untagged-race"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+	nowMS := time.Now().UnixMilli()
+
+	// Pre-existing phone-sent identical body MUST NOT consume the upcoming dispatch.
+	handler.Handle(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "phone-preexisting",
+			ConversationID: convID,
+			Timestamp:      (nowMS - 1500) * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "hello"}},
+			}},
+		},
+	})
+
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(store, zerolog.Nop(), "tmp_mx_race4", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "canon-race4",
+				ConversationID: convID,
+				TmpID:          "",
+				Timestamp:      (nowMS + 300) * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "hello"}},
+				}},
+			},
+		})
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	})
+	if err != nil || resp == nil {
+		t.Fatalf("dispatch failed: %v", err)
+	}
+
+	resolvedID, err := store.RecordOutgoingMessageForWireTmpID(&db.Message{
+		MessageID:      dispatch.LocalMessageID,
+		ConversationID: convID,
+		Body:           "hello",
+		IsFromMe:       true,
+		TimestampMS:    nowMS,
+		Status:         "OUTGOING_SENDING",
+		SourcePlatform: "sms",
+	}, dispatch.WireTmpID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := store.GetMessagesByConversation(convID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolvedID != "canon-race4" || len(msgs) != 2 {
+		t.Fatalf("resolvedID=%q, want canon-race4 with 2 messages (phone-preexisting + canon-race4), got %+v", resolvedID, msgs)
+	}
+}
+
+func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "atomic-race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-atomic-race"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Bob", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTS := time.Now().UnixMilli()
+	handler := &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+	a := &App{Store: store, Logger: zerolog.Nop()}
+
+	for i := 0; i < 10; i++ {
+		ts := baseTS + int64(i)*60_000
+		phoneMsg := &gmproto.Message{
+			MessageID:      fmt.Sprintf("phone-atom-%d", i),
+			ConversationID: convID,
+			Timestamp:      ts * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			handler.Handle(&libgm.WrappedMessage{Message: phoneMsg})
+		}()
+		go func() {
+			defer wg.Done()
+			a.storeMessage(phoneMsg)
+		}()
+		wg.Wait()
+
+		tmpID := fmt.Sprintf("tmp_ok_atom_%d", i)
+		if err := store.RecordOutgoingMessage(&db.Message{
+			MessageID: tmpID, ConversationID: convID, Body: "ok", IsFromMe: true, TimestampMS: ts + 2000, Status: "OUTGOING_SENDING", SourcePlatform: "sms",
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+		a.storeMessage(phoneMsg)
+		if row, err := store.GetMessageByID(tmpID); err != nil || row == nil {
+			t.Fatalf("iter %d: pending %s falsely deleted (row=%+v err=%v)", i, tmpID, row, err)
+		}
 	}
 }

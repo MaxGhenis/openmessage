@@ -20,33 +20,48 @@ const (
 )
 
 func (s *Store) UpsertMessage(m *Message) error {
+	_, err := s.UpsertMessageTrackingExistence(m)
+	return err
+}
+
+// UpsertMessageTrackingExistence inserts or updates m atomically and reports
+// whether a row for m.MessageID already existed before this write.
+func (s *Store) UpsertMessageTrackingExistence(m *Message) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return err
+	existed, err := s.upsertMessageAndIndexTx(tx, m)
+	if err != nil {
+		return false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return existed, nil
 }
 
-// upsertMessageAndIndexTx stores m and brings the search index in line with
-// the body that ends up stored.
-func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
+// upsertMessageAndIndexTx stores m, brings the search index in line with the
+// body that ends up stored, and reports whether a row for m.MessageID already
+// existed prior to the upsert.
+func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) (bool, error) {
 	before, existed, err := storedMessageBodyTx(tx, m.MessageID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := upsertMessageTx(tx, m); err != nil {
-		return err
+		return false, err
 	}
 	after, err := messageSearchBodyTx(tx, m.MessageID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after)
+	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after); err != nil {
+		return false, err
+	}
+	return existed, nil
 }
 
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
@@ -120,24 +135,68 @@ func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 }
 
 func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
+	_, err := s.RecordOutgoingMessageForWireTmpID(m, "", deleteDraftID)
+	return err
+}
+
+// RecordOutgoingMessageForWireTmpID persists m (or skips inserting a stale
+// OUTGOING_SENDING placeholder if its canonical Google echo already arrived out
+// of order — either reconciled under wireTmpID/local_message_id or matching as
+// an unclaimed post-dispatch canonical echo) and returns the effective
+// message_id.
+func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
+	if m == nil {
+		return "", errors.New("record outgoing message: nil message")
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return err
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	if !strings.HasPrefix(m.Status, "OUTGOING_FAILED") {
+		echoedID, resolved, rerr := resolveOutOfOrderGoogleEchoTx(tx, m, wireTmpID)
+		if rerr != nil {
+			return "", rerr
+		}
+		if resolved {
+			if m.MessageID != "" && m.MessageID != echoedID {
+				if _, err := s.deleteMessages(tx, `message_id = ? AND conversation_id = ?`, m.MessageID, m.ConversationID); err != nil {
+					return "", err
+				}
+			}
+			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+				return "", err
+			}
+			if deleteDraftID != "" {
+				if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
+					return "", err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return "", err
+			}
+			return echoedID, nil
+		}
+	}
+
+	if _, err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return "", err
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
-		return err
+		return "", err
 	}
 	if deleteDraftID != "" {
 		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return m.MessageID, nil
 }
 
 func messageSearchBodyTx(tx *sql.Tx, messageID string) (string, error) {

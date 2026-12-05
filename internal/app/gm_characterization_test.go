@@ -1,10 +1,15 @@
 package app
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 func TestNewContactNumbersCharacterization(t *testing.T) {
@@ -248,5 +253,117 @@ func TestBuildReactionPayloadEmojiMappingCharacterization(t *testing.T) {
 				t.Error("SIM payload must be forwarded without replacement")
 			}
 		})
+	}
+}
+
+func TestResolveGoogleSendTmpIDs(t *testing.T) {
+	t.Run("empty input yields tmp_ local ID and valid UUID wire ID", func(t *testing.T) {
+		localID, wireID := ResolveGoogleSendTmpIDs("")
+		if !strings.HasPrefix(localID, "tmp_") {
+			t.Fatalf("localID = %q, want tmp_-prefixed", localID)
+		}
+		if !IsUUID(wireID) {
+			t.Fatalf("wireID = %q, want valid canonical UUID", wireID)
+		}
+	})
+
+	t.Run("non-UUID web tmp_ key keeps localID and upgrades wireID to UUID", func(t *testing.T) {
+		localID, wireID := ResolveGoogleSendTmpIDs("tmp_mxameokq_dku9eunh")
+		if localID != "tmp_mxameokq_dku9eunh" {
+			t.Fatalf("localID = %q, want tmp_mxameokq_dku9eunh", localID)
+		}
+		if !IsUUID(wireID) || wireID == localID {
+			t.Fatalf("wireID = %q, want distinct valid canonical UUID", wireID)
+		}
+	})
+
+	t.Run("canonical UUID key gets tmp_key_ namespace and fresh UUID on wire", func(t *testing.T) {
+		upper := "5CAB629F-CF66-4AD8-835D-E03B1BADDCF9"
+		lower := strings.ToLower(upper)
+		localUpper, wireUpper := ResolveGoogleSendTmpIDs(upper)
+		localLower, wireLower := ResolveGoogleSendTmpIDs(lower)
+		if localUpper != "tmp_key_"+upper || localLower != "tmp_key_"+lower || localUpper == localLower {
+			t.Fatalf("UUID case variants collided or misformatted: upper=%q lower=%q", localUpper, localLower)
+		}
+		if !IsUUID(wireUpper) || !IsUUID(wireLower) || wireUpper == wireLower {
+			t.Fatalf("wire UUIDs must be distinct valid UUIDs: upper=%q lower=%q", wireUpper, wireLower)
+		}
+	})
+
+	t.Run("non-UUID caller keys and reserved prefixes stay collision-free", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"client-req-1", "tmp_key_client-req-1"},
+			{"tmp_client-req-1", "tmp_client-req-1"},
+			{"tmp_key_client-req-1", "tmp_key_tmp_key_client-req-1"},
+			{"tmp_draft_abc", "tmp_key_tmp_draft_abc"},
+			{"tmp_auto_xyz", "tmp_key_tmp_auto_xyz"},
+		}
+		seenLocal := map[string]string{}
+		for _, tc := range cases {
+			localID, wireID := ResolveGoogleSendTmpIDs(tc.in)
+			if localID != tc.want {
+				t.Fatalf("ResolveGoogleSendTmpIDs(%q) localID = %q, want %q", tc.in, localID, tc.want)
+			}
+			if !IsUUID(wireID) {
+				t.Fatalf("wireID = %q, want valid UUID", wireID)
+			}
+			if prev, dup := seenLocal[localID]; dup {
+				t.Fatalf("collision between %q and %q -> %q", prev, tc.in, localID)
+			}
+			seenLocal[localID] = tc.in
+		}
+	})
+
+	for _, bad := range []string{"", "tmp_mx_123", "5cab629fcf664ad8835de03b1baddcf9", "urn:uuid:5cab629f-cf66-4ad8-835d-e03b1baddcf9"} {
+		if IsUUID(bad) {
+			t.Errorf("IsUUID(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestDispatchGoogleWithTmpAliasLifecycle(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Successful dispatch retains the alias until echo arrives.
+	d, resp, err := DispatchGoogleWithTmpAlias(store, zerolog.Nop(), "tmp_mx_ok", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		if !IsUUID(wireTmpID) {
+			t.Fatalf("wireTmpID = %q, want valid UUID", wireTmpID)
+		}
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	})
+	if err != nil || resp == nil || resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		t.Fatalf("DispatchGoogleWithTmpAlias success = (%+v, %v, %v)", d, resp, err)
+	}
+	if deleted, matched, err := store.ResolveAndDeleteTmpPlaceholder(d.WireTmpID, "canon-1"); err != nil || !matched || deleted != 0 {
+		t.Fatalf("expected retained alias after SUCCESS: deleted=%d matched=%v err=%v", deleted, matched, err)
+	}
+
+	// 2. Transport error deletes the alias.
+	dErr, _, err := DispatchGoogleWithTmpAlias(store, zerolog.Nop(), "tmp_mx_err", func(string) (*gmproto.SendMessageResponse, error) {
+		return nil, errors.New("network failure")
+	})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if _, matched, rerr := store.ResolveAndDeleteTmpPlaceholder(dErr.WireTmpID, "canon-2"); rerr != nil || matched {
+		t.Fatalf("alias should have been deleted on transport error: matched=%v err=%v", matched, rerr)
+	}
+
+	// 3. Non-SUCCESS status deletes the alias.
+	dRej, _, err := DispatchGoogleWithTmpAlias(store, zerolog.Nop(), "tmp_mx_rej", func(string) (*gmproto.SendMessageResponse, error) {
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}, nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if _, matched, rerr := store.ResolveAndDeleteTmpPlaceholder(dRej.WireTmpID, "canon-3"); rerr != nil || matched {
+		t.Fatalf("alias should have been deleted on rejection: matched=%v err=%v", matched, rerr)
 	}
 }
