@@ -161,16 +161,11 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
 
-		localMsgID, wireTmpID := app.ResolveGoogleSendTmpIDs("")
-		payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)
-		if a.Store != nil {
-			_ = a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID)
-		}
-		resp, err := sendGoogleGroupMessageLegacy(ctx, cli, payload)
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)
+			return sendGoogleGroupMessageLegacy(ctx, cli, payload)
+		})
 		if err != nil {
-			if a.Store != nil {
-				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-			}
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
 			}
@@ -179,24 +174,21 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		// Surface a carrier/Google rejection instead of reporting success on a
 		// non-SUCCESS status (matches the 1:1 send path).
 		if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-			if a.Store != nil {
-				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-			}
 			a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 			return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 		}
 		a.RecordGoogleSendOutcome(true)
 
 		// Persist so the group send appears in local history (like 1:1 sends).
-		if err := a.Store.RecordOutgoingMessage(&db.Message{
-			MessageID:      localMsgID,
+		if _, err := a.Store.RecordOutgoingMessageForWireTmpID(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: conv.GetConversationID(),
 			Body:           message,
 			IsFromMe:       true,
 			TimestampMS:    time.Now().UnixMilli(),
 			Status:         "OUTGOING_SENDING",
 			SourcePlatform: "sms",
-		}, ""); err != nil {
+		}, dispatch.WireTmpID, ""); err != nil {
 			return errorResult(fmt.Sprintf("group message sent but failed to persist: %v", err)), nil
 		}
 

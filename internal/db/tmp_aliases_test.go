@@ -261,3 +261,217 @@ func TestRepairOrphanTmpMessages(t *testing.T) {
 		t.Fatalf("second RepairOrphanTmpMessages = (%d, %v), want (0, nil)", deletedAgain, err)
 	}
 }
+
+func TestRepairAndFallbackEdgeCases(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Conversation last_message_ts legitimately sits above stored rows (e.g. snapshot metadata).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "201",
+		Name:           "SnapshotAhead",
+		LastMessageTS:  9000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-tmp_ placeholder tracked via outgoing_tmp_aliases (e.g. V2Send projection)
+	// plus an existing <24h alias on a tmp_ row whose echo dropped TmpID.
+	if err := store.RegisterOutgoingTmpAlias("v2-req-hex-1", "v2-req-hex-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("44444444-5555-4666-8777-888888888888", "tmp_with_active_alias"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, m := range []*Message{
+		// Plain text placeholder must NOT match a captioned MMS echo that carries MimeType != "".
+		{MessageID: "tmp_text_only", ConversationID: "201", Body: "caption text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1000},
+		{MessageID: "18010", ConversationID: "201", Body: "caption text", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1500},
+		// Non-tmp_ un-echoed alias must NOT be mistaken for canonical for tmp_wait, and MUST be cleaned up once its own echo 18011 exists.
+		{MessageID: "v2-req-hex-1", ConversationID: "201", Body: "v2 body", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2000},
+		{MessageID: "18011", ConversationID: "201", Body: "v2 body", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 2500},
+		// tmp_with_active_alias matches 18012 -> existing alias row must be updated (not left with echoed_message_id='').
+		{MessageID: "tmp_with_active_alias", ConversationID: "201", Body: "aliased", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 3000},
+		{MessageID: "18012", ConversationID: "201", Body: "aliased", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 3400},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Plain text placeholder must not be matched by captioned MMS echo in fallback.
+	if deletedID, err := store.DeleteMatchingUnpairedTmpPlaceholder(&Message{
+		MessageID: "18010", ConversationID: "201", Body: "caption text", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1500,
+	}); err != nil || deletedID != "" {
+		t.Fatalf("plain text placeholder matched captioned MMS echo: (%q, %v)", deletedID, err)
+	}
+
+	deleted, err := store.RepairOrphanTmpMessages()
+	if err != nil {
+		t.Fatalf("RepairOrphanTmpMessages: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted = %d, want 2 (v2-req-hex-1, tmp_with_active_alias)", deleted)
+	}
+	if m, _ := store.GetMessageByID("tmp_text_only"); m == nil {
+		t.Fatal("tmp_text_only should not have been deleted by captioned MMS 18010")
+	}
+	if m, _ := store.GetMessageByID("v2-req-hex-1"); m != nil {
+		t.Fatalf("v2-req-hex-1 should have been repaired: %+v", m)
+	}
+
+	// No dangling echoed_message_id='' alias should remain for 44444444-...
+	var dangling int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_tmp_aliases WHERE local_message_id = 'tmp_with_active_alias' AND echoed_message_id = ''`).Scan(&dangling); err != nil || dangling != 0 {
+		t.Fatalf("dangling un-echoed alias count = %d (err=%v), want 0", dangling, err)
+	}
+
+	// last_message_ts (9000) above maxDeletedTS (3000) must NOT be overwritten downward.
+	if conv, err := store.GetConversation("201"); err != nil || conv.LastMessageTS != 9000 {
+		t.Fatalf("LastMessageTS = %d (err=%v), want preserved 9000", conv.LastMessageTS, err)
+	}
+
+	// RecordOutgoingMessageForWireTmpID must scope to existing canonical message in same conversation:
+	// reusing an old local_message_id after canonical deletion or in a different conversation must still insert.
+	if err := store.DeleteMessageByID("18012"); err != nil {
+		t.Fatal(err)
+	}
+	resolvedID, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_with_active_alias", ConversationID: "201", Body: "reused key", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 9500,
+	}, "", "")
+	if err != nil || resolvedID != "tmp_with_active_alias" {
+		t.Fatalf("reused local_message_id after canonical deletion got (%q, %v), want inserted tmp_with_active_alias", resolvedID, err)
+	}
+	if m, _ := store.GetMessageByID("tmp_with_active_alias"); m == nil {
+		t.Fatal("reused local_message_id row was dropped instead of inserted")
+	}
+}
+
+func TestCycle2AliasReplayIsolationMIMEAndOver24hRepair(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&Conversation{ConversationID: "202", Name: "Cycle2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. EnsureOutgoingTmpAlias must not wipe an already-echoed alias on 24h startup replay.
+	const reqID = "v2-req-replay-1"
+	if err := store.EnsureOutgoingTmpAlias(reqID, reqID); err != nil {
+		t.Fatalf("EnsureOutgoingTmpAlias(initial): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-replay-1", ConversationID: "202", Body: "replay body", IsFromMe: true, Status: "OUTGOING_COMPLETE", TimestampMS: 1200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, matched, err := store.ResolveAndDeleteTmpPlaceholder(reqID, "canon-replay-1"); err != nil || !matched {
+		t.Fatalf("ResolveAndDeleteTmpPlaceholder = (%v, %v)", matched, err)
+	}
+	// Simulate 24h replay on daemon restart: EnsureOutgoingTmpAlias leaves echoed_message_id intact.
+	if err := store.EnsureOutgoingTmpAlias(reqID, reqID); err != nil {
+		t.Fatalf("EnsureOutgoingTmpAlias(replay): %v", err)
+	}
+	resolved, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: reqID, ConversationID: "202", Body: "replay body", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1000,
+	}, reqID, "")
+	if err != nil || resolved != "canon-replay-1" {
+		t.Fatalf("replay resolved = (%q, %v), want canon-replay-1", resolved, err)
+	}
+	if ghost, _ := store.GetMessageByID(reqID); ghost != nil {
+		t.Fatalf("duplicate placeholder %q was re-inserted on replay: %+v", reqID, ghost)
+	}
+
+	// 2. Concurrent aliases sharing local_message_id must resolve strictly by wire_tmp_id.
+	if err := store.RegisterOutgoingTmpAlias("wire-shared-1", "shared-local"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("wire-shared-2", "shared-local"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-shared-1", ConversationID: "202", Body: "shared", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 2100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, matched, err := store.ResolveAndDeleteTmpPlaceholder("wire-shared-1", "canon-shared-1"); err != nil || !matched {
+		t.Fatalf("ResolveAndDeleteTmpPlaceholder(wire-shared-1): matched=%v err=%v", matched, err)
+	}
+	resolved2, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "shared-local", ConversationID: "202", Body: "second", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2200,
+	}, "wire-shared-2", "")
+	if err != nil || resolved2 != "shared-local" {
+		t.Fatalf("wire-shared-2 should remain un-echoed and insert placeholder, got (%q, %v)", resolved2, err)
+	}
+
+	// 3. EnsureOutgoingTmpAliasEchoed + V2Send confirmed-status untagged early echo.
+	if err := store.EnsureOutgoingTmpAliasEchoed("v2-early-tagged", "canon-replay-1"); err != nil {
+		t.Fatal(err)
+	}
+	resolvedEarly, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "v2-early-tagged", ConversationID: "202", Body: "replay body", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1250,
+	}, "v2-early-tagged", "")
+	if err != nil || resolvedEarly != "canon-replay-1" {
+		t.Fatalf("early tagged alias resolved = (%q, %v), want canon-replay-1", resolvedEarly, err)
+	}
+
+	// 4. Over-24h V2Send alias must survive RepairOrphanTmpMessages if placeholder still exists,
+	// and still repair if a late canonical echo matches before pruning expired aliases.
+	staleCreatedAt := time.Now().Add(-48 * time.Hour).UnixMilli()
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, after_rowid, created_at)
+		VALUES ('v2-old-pending', 'v2-old-pending', '', -1, ?), ('v2-old-repaired', 'v2-old-repaired', '', -1, ?)
+	`, staleCreatedAt, staleCreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{MessageID: "v2-old-pending", ConversationID: "202", Body: "still pending >24h", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 3000},
+		{MessageID: "v2-old-repaired", ConversationID: "202", Body: "repaired >24h", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 4000},
+		{MessageID: "canon-old-repaired", ConversationID: "202", Body: "repaired >24h", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 4500},
+		// Case-sensitive GLOB 'tmp_*': uppercase TMP_ must NOT be deleted as a tmp_ placeholder.
+		{MessageID: "TMP_UPPER_REAL", ConversationID: "202", Body: "case test", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 5000},
+		{MessageID: "canon-case-test", ConversationID: "202", Body: "case test", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 5200},
+		// Captioned media with mismatched MIME must NOT match; parameterized MIME must match.
+		{MessageID: "tmp_cap_mismatch", ConversationID: "202", Body: "pic", MimeType: "image/png", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 6000},
+		{MessageID: "canon-cap-mismatch", ConversationID: "202", Body: "pic", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 6300},
+		{MessageID: "tmp_mime_param", ConversationID: "202", Body: "doc", MimeType: "IMAGE/JPEG; charset=utf-8", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 7000},
+		{MessageID: "canon-mime-param", ConversationID: "202", Body: "doc", MimeType: "image/jpeg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 7300},
+		// Zero timestamps must never match across arbitrary time.
+		{MessageID: "tmp_zero_ts", ConversationID: "202", Body: "zero", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 0},
+		{MessageID: "canon-zero-ts", ConversationID: "202", Body: "zero", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 0},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repaired, err := store.RepairOrphanTmpMessages()
+	if err != nil {
+		t.Fatalf("RepairOrphanTmpMessages: %v", err)
+	}
+	if repaired != 2 {
+		t.Fatalf("repaired = %d, want 2 (v2-old-repaired and tmp_mime_param)", repaired)
+	}
+	for _, shouldKeep := range []string{"v2-old-pending", "TMP_UPPER_REAL", "tmp_cap_mismatch", "tmp_zero_ts"} {
+		if m, _ := store.GetMessageByID(shouldKeep); m == nil {
+			t.Fatalf("%s was unexpectedly deleted by RepairOrphanTmpMessages", shouldKeep)
+		}
+	}
+	for _, shouldDelete := range []string{"v2-old-repaired", "tmp_mime_param"} {
+		if m, _ := store.GetMessageByID(shouldDelete); m != nil {
+			t.Fatalf("%s should have been repaired/deleted: %+v", shouldDelete, m)
+		}
+	}
+	var pendingAliasCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'v2-old-pending' AND echoed_message_id = ''`).Scan(&pendingAliasCount); err != nil || pendingAliasCount != 1 {
+		t.Fatalf("over-24h pending alias count = %d (err=%v), want preserved 1", pendingAliasCount, err)
+	}
+}

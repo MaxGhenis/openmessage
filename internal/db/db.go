@@ -407,6 +407,7 @@ func (s *Store) migrate() error {
 		wire_tmp_id TEXT PRIMARY KEY,
 		local_message_id TEXT NOT NULL,
 		echoed_message_id TEXT NOT NULL DEFAULT '',
+		after_rowid INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL DEFAULT 0
 	);
 	`
@@ -432,6 +433,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE outgoing_tmp_aliases ADD COLUMN after_rowid INTEGER NOT NULL DEFAULT 0",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
@@ -458,6 +460,7 @@ func (s *Store) migrate() error {
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_local ON outgoing_tmp_aliases(local_message_id)`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_created ON outgoing_tmp_aliases(created_at)`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_echoed ON outgoing_tmp_aliases(echoed_message_id) WHERE echoed_message_id != ''`)
 
 	// Index for platform-filtered conversation queries
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_conversations_platform ON conversations(source_platform)`)

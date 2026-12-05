@@ -7,7 +7,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 var (
@@ -105,18 +108,87 @@ func NewGoogleWireTmpID() string {
 	return uuid.NewString()
 }
 
-// ResolveGoogleSendTmpIDs returns the local placeholder message ID to store
-// in messages.db alongside a valid UUID TmpID to send on the Google Messages
-// wire. When localOrKey is already a canonical UUID, both values match;
-// otherwise (e.g. Web UI tmp_mx... keys, tmp_draft_... IDs, or empty caller
-// keys) a fresh UUIDv4 is generated for wireTmpID while keeping the
-// tmp_-prefixed localID intact for UI/store correlation.
+// ResolveGoogleSendTmpIDs returns an injective tmp_-prefixed local
+// placeholder message ID for messages.db alongside a fresh canonical UUIDv4
+// TmpID to send on the Google Messages wire. Non-draft keys preserve Web UI
+// queuedSendID prefixes (`tmp_mx...`) while escaping reserved/non-tmp prefixes
+// (`tmp_auto_`, `tmp_key_`, `tmp_draft_`) so distinct caller keys, case
+// variants, and draft sends can never collide on localID or wire_tmp_id.
 func ResolveGoogleSendTmpIDs(localOrKey string) (localID, wireTmpID string) {
-	localID = newSendTmpID(localOrKey)
-	if IsUUID(localID) {
-		return localID, localID
+	wireTmpID = NewGoogleWireTmpID()
+	trimmed := strings.TrimSpace(localOrKey)
+	if trimmed == "" {
+		return "tmp_auto_" + wireTmpID, wireTmpID
 	}
-	return localID, NewGoogleWireTmpID()
+	if strings.HasPrefix(trimmed, "tmp_") {
+		if strings.HasPrefix(trimmed, "tmp_auto_") ||
+			strings.HasPrefix(trimmed, "tmp_key_") ||
+			strings.HasPrefix(trimmed, "tmp_draft_") {
+			return "tmp_key_" + trimmed, wireTmpID
+		}
+		return trimmed, wireTmpID
+	}
+	return "tmp_key_" + trimmed, wireTmpID
+}
+
+// GoogleSendDispatch carries the local placeholder ID and wire UUID TmpID for a
+// Google Messages send.
+type GoogleSendDispatch struct {
+	LocalMessageID string
+	WireTmpID      string
+}
+
+func dispatchGoogleWithResolvedTmpAlias(
+	store *db.Store,
+	logger zerolog.Logger,
+	localID string,
+	wireTmpID string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	dispatch := GoogleSendDispatch{
+		LocalMessageID: localID,
+		WireTmpID:      wireTmpID,
+	}
+	if store != nil {
+		if err := store.RegisterOutgoingTmpAlias(wireTmpID, localID); err != nil {
+			logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Str("local_message_id", localID).Msg("Failed to register outgoing tmp alias")
+		}
+	}
+	resp, err := send(wireTmpID)
+	if err != nil || resp == nil || resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
+		if store != nil {
+			if derr := store.DeleteOutgoingTmpAlias(wireTmpID); derr != nil {
+				logger.Warn().Err(derr).Str("wire_tmp_id", wireTmpID).Msg("Failed to delete outgoing tmp alias")
+			}
+		}
+	}
+	return dispatch, resp, err
+}
+
+// DispatchGoogleWithTmpAlias resolves placeholder/wire TmpIDs, registers the
+// wire-to-local alias before sending (when store is non-nil), invokes send with
+// the canonical UUID wireTmpID, and cleans up the alias if the send errors or is
+// rejected by Google Messages.
+func DispatchGoogleWithTmpAlias(
+	store *db.Store,
+	logger zerolog.Logger,
+	localOrKey string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	localID, wireTmpID := ResolveGoogleSendTmpIDs(localOrKey)
+	return dispatchGoogleWithResolvedTmpAlias(store, logger, localID, wireTmpID, send)
+}
+
+// DispatchGoogleDraftWithTmpAlias is DispatchGoogleWithTmpAlias for draft
+// sends, keeping `tmp_draft_<draftID>` in a disjoint namespace from /api/send
+// caller idempotency keys.
+func DispatchGoogleDraftWithTmpAlias(
+	store *db.Store,
+	logger zerolog.Logger,
+	draftID string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	return dispatchGoogleWithResolvedTmpAlias(store, logger, "tmp_draft_"+strings.TrimSpace(draftID), NewGoogleWireTmpID(), send)
 }
 
 // BuildSendPayloadWithTmpID is BuildSendPayload with an optional caller-owned

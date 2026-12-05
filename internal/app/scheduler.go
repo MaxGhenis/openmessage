@@ -200,40 +200,31 @@ func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, c
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
-	payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
-	if a.Store != nil {
-		if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
-			a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Scheduler: failed to register outgoing tmp alias")
-		}
-	}
-	resp, err := sendGoogleTextPayload(a, payload)
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+		return sendGoogleTextPayload(a, payload)
+	})
 	if err != nil {
-		if a.Store != nil {
-			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-		}
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-		if a.Store != nil {
-			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-		}
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      localMsgID,
+		MessageID:      dispatch.LocalMessageID,
 		ConversationID: conversationID,
 		Body:           "",
 		IsFromMe:       true,
 		TimestampMS:    time.Now().UnixMilli(),
 		Status:         "OUTGOING_SENDING",
-		ReplyToID:      replyToID,
 		MediaID:        media.MediaID,
 		MimeType:       media.MimeType,
 		DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
 	}
-	if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
-		a.Logger.Warn().Err(err).Msg("Scheduler: sent SMS media but failed to record locally")
+	if resolvedID, rerr := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); rerr != nil {
+		a.Logger.Warn().Err(rerr).Msg("Scheduler: sent SMS media but failed to record locally")
+	} else if resolvedID != "" {
+		msg.MessageID = resolvedID
 	}
 	// Caption can't ride on the SMS media payload — send it as a follow-up text.
 	if c := strings.TrimSpace(caption); c != "" {
@@ -280,28 +271,18 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
-	payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)
-	if a.Store != nil {
-		if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
-			a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Scheduler: failed to register outgoing tmp alias")
-		}
-	}
-	resp, err := sendGoogleTextPayload(a, payload)
+	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+		payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)
+		return sendGoogleTextPayload(a, payload)
+	})
 	if err != nil {
-		if a.Store != nil {
-			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-		}
 		return nil, googleSendStepError(err)
 	}
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-		if a.Store != nil {
-			_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-		}
 		return nil, fmt.Errorf("send failed: %s", resp.GetStatus().String())
 	}
 	msg := &db.Message{
-		MessageID:      localMsgID,
+		MessageID:      dispatch.LocalMessageID,
 		ConversationID: conversationID,
 		Body:           body,
 		IsFromMe:       true,
@@ -309,8 +290,10 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 		Status:         "OUTGOING_SENT",
 		ReplyToID:      replyToID,
 	}
-	if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
-		a.Logger.Warn().Err(err).Msg("Scheduler: sent SMS but failed to record locally")
+	if resolvedID, rerr := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); rerr != nil {
+		a.Logger.Warn().Err(rerr).Msg("Scheduler: sent SMS but failed to record locally")
+	} else if resolvedID != "" {
+		msg.MessageID = resolvedID
 	}
 	return msg, nil
 }

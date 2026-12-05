@@ -528,3 +528,54 @@ func (e *projectorTestEvents) PublishMessages(conversationID string) {
 func (e *projectorTestEvents) PublishConversations() { e.conversations++ }
 
 var _ messaging.Clock = messaging.SystemClock{}
+
+func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-replay", "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, "google-replay"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_200_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-replay", AccountID: googleAccountID,
+			ConversationID: "google-replay", Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-replay", RequestID: "google-req-replay",
+			RemoteID: "google-req-replay", Body: "replay text",
+		},
+	)
+
+	events := &projectorTestEvents{}
+	p1 := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor1 := newProjectorCursor(confirmedAtMS - 1)
+	if err := p1.projectConfirmedSince(context.Background(), &cursor1); err != nil {
+		t.Fatalf("initial projectConfirmedSince(): %v", err)
+	}
+
+	// Simulate canonical Google echo reconciling the projected placeholder.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "canon-replay-1", ConversationID: "google-replay", Body: "replay text",
+		TimestampMS: confirmedAtMS + 200, Status: "OUTGOING_COMPLETE", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, matched, err := legacy.ResolveAndDeleteTmpPlaceholder("google-req-replay", "canon-replay-1"); err != nil || !matched || deleted != 1 {
+		t.Fatalf("ResolveAndDeleteTmpPlaceholder = (%d, %v, %v), want (1, true, nil)", deleted, matched, err)
+	}
+
+	// Startup 24h replay on restart must NOT wipe echoed_message_id or re-insert google-req-replay.
+	p2 := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: &projectorTestEvents{}, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor2 := newProjectorCursor(confirmedAtMS - int64((24 * time.Hour).Milliseconds()))
+	if err := p2.projectConfirmedSince(context.Background(), &cursor2); err != nil {
+		t.Fatalf("replay projectConfirmedSince(): %v", err)
+	}
+	msgs, err := legacy.GetMessagesByConversation("google-replay", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "canon-replay-1" {
+		t.Fatalf("messages after 24h replay = %+v, want only canon-replay-1", msgs)
+	}
+}

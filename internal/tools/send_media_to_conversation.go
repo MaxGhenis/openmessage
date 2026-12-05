@@ -159,32 +159,24 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			localMsgID, wireTmpID := app.ResolveGoogleSendTmpIDs("")
-			payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
-			if a.Store != nil {
-				_ = a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID)
-			}
-			resp, err := sendGoogleMediaMessage(a, payload)
+			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
+				return sendGoogleMediaMessage(a, payload)
+			})
 			if err != nil {
-				if a.Store != nil {
-					_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-				}
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
 				}
 				return errorResult(fmt.Sprintf("failed to send media: %v", err)), nil
 			}
 			if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-				if a.Store != nil {
-					_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-				}
 				a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 				return errorResult(app.GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding())), nil
 			}
 			a.RecordGoogleSendOutcome(true)
 			now := time.Now().UnixMilli()
 			msg := &db.Message{
-				MessageID:      localMsgID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: conversationID,
 				Body:           "",
 				IsFromMe:       true,
@@ -194,7 +186,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				MimeType:       media.MimeType,
 				DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
 			}
-			if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
+			if _, err := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, ""); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist sent message: %v", err)), nil
 			}
 			return textResult(fmt.Sprintf("Media sent to %s (%s): %s", conversationName(conv), conversationID, filename)), nil

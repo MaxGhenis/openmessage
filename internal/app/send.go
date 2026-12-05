@@ -55,36 +55,27 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			}
 			return conv, nil, fmt.Errorf("get Google conversation: %w", err)
 		}
-		localMsgID, wireTmpID := ResolveGoogleSendTmpIDs("")
-		payload, err := buildGoogleTextPayloadWithTmpID(gmConv, conversationID, body, wireTmpID)
-		if err != nil {
-			return conv, nil, err
+		if gmConv == nil {
+			return conv, nil, fmt.Errorf("get Google conversation: no conversation returned")
 		}
-		if a.Store != nil {
-			if err := a.Store.RegisterOutgoingTmpAlias(wireTmpID, localMsgID); err != nil {
-				a.Logger.Warn().Err(err).Str("wire_tmp_id", wireTmpID).Msg("Failed to register outgoing tmp alias")
-			}
-		}
-		resp, err := sendGoogleTextPayload(a, payload)
+		myParticipantID, simPayload := ExtractSIMAndParticipant(gmConv)
+		dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, wireTmpID)
+			return sendGoogleTextPayload(a, payload)
+		})
 		if err != nil {
-			if a.Store != nil {
-				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-			}
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
 			}
 			return conv, nil, fmt.Errorf("send Google message: %w", err)
 		}
 		if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
-			if a.Store != nil {
-				_ = a.Store.DeleteOutgoingTmpAlias(wireTmpID)
-			}
 			a.RecordGoogleSendOutcomeWithPhone(false, a.GooglePhoneResponding())
 			return conv, nil, fmt.Errorf("%s", GoogleSendRejectedMessage(resp.GetStatus().String(), a.GooglePhoneResponding()))
 		}
 		a.RecordGoogleSendOutcome(true)
 		msg := &db.Message{
-			MessageID:      localMsgID,
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: conversationID,
 			Body:           body,
 			IsFromMe:       true,
@@ -92,8 +83,16 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			Status:         "OUTGOING_SENDING",
 			SourcePlatform: "sms",
 		}
-		if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
+		resolvedID, err := a.Store.RecordOutgoingMessageForWireTmpID(msg, dispatch.WireTmpID, "")
+		if err != nil {
 			return conv, nil, fmt.Errorf("persist sent message: %w", err)
+		}
+		if resolvedID != "" && resolvedID != msg.MessageID {
+			if echoed, rerr := a.Store.GetMessageByID(resolvedID); rerr == nil && echoed != nil {
+				msg = echoed
+			} else {
+				msg.MessageID = resolvedID
+			}
 		}
 		return conv, msg, nil
 	default:
@@ -124,12 +123,4 @@ func normalizeConversationPlatform(platform string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(platform))
 	}
-}
-
-func buildGoogleTextPayloadWithTmpID(conv *gmproto.Conversation, conversationID, body, tmpID string) (*gmproto.SendMessageRequest, error) {
-	if conv == nil {
-		return nil, fmt.Errorf("get Google conversation: no conversation returned")
-	}
-	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	return BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, tmpID), nil
 }

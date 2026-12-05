@@ -987,7 +987,8 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		return
 	}
 
-	if err := a.Store.UpsertMessage(dbMsg); err != nil {
+	if err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false); err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
+		return
 	}
 }
