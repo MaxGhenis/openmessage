@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,7 +72,12 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			sender_number=CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
 			body=CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
 			timestamp_ms=CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
-			status=excluded.status,
+			status=CASE
+				WHEN excluded.source_platform = 'signal' AND excluded.is_from_me = 1
+				 AND (`+signalStatusRankSQL("messages.status")+`) > (`+signalStatusRankSQL("excluded.status")+`)
+				THEN messages.status
+				ELSE excluded.status
+			END,
 			is_from_me=excluded.is_from_me,
 			mentions_me=excluded.mentions_me,
 			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
@@ -117,6 +123,57 @@ func DisplayProtocolFromStatus(status string) string {
 func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
 	return err
+}
+
+// UpgradeSignalMessageStatus atomically advances an outgoing Signal message's
+// status when nextStatus has a strictly higher monotonic rank than the stored
+// status. Returns true if the row was updated.
+func (s *Store) UpgradeSignalMessageStatus(messageID, nextStatus string) (bool, error) {
+	nextStatus = strings.ToLower(strings.TrimSpace(nextStatus))
+	rank := SignalStatusRank(nextStatus)
+	if strings.TrimSpace(messageID) == "" || rank <= 0 {
+		return false, nil
+	}
+	res, err := s.db.Exec(`
+		UPDATE messages
+		SET status = ?
+		WHERE message_id = ?
+		  AND source_platform = 'signal'
+		  AND is_from_me = 1
+		  AND (`+signalStatusLowerThanRankPredicate("status", rank)+`)
+	`, nextStatus, messageID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// MarkOutgoingSignalReadBefore upgrades prior 1:1 outgoing Signal messages in
+// conversationID with timestamp_ms <= beforeTimestampMS from pre-read states
+// to "read" monotonically.
+func (s *Store) MarkOutgoingSignalReadBefore(conversationID string, beforeTimestampMS int64) (int64, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if !strings.HasPrefix(conversationID, "signal:") || beforeTimestampMS <= 0 {
+		return 0, nil
+	}
+	res, err := s.db.Exec(`
+		UPDATE messages
+		SET status = 'read'
+		WHERE conversation_id = ?
+		  AND source_platform = 'signal'
+		  AND is_from_me = 1
+		  AND timestamp_ms > 0
+		  AND timestamp_ms <= ?
+		  AND (`+signalStatusLowerThanRankPredicate("status", 3)+`)
+	`, conversationID, beforeTimestampMS)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
@@ -423,6 +480,72 @@ func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, time
 	}
 	defer rows.Close()
 	return scanMessages(rows)
+}
+
+// GetOutgoingMessagesByPlatformAtTimestamp returns outgoing messages for a
+// platform matching timestampMS either by stored timestamp_ms or by canonical
+// remote ID ("<ts>" / "<platform>:<ts>"). Each branch targets an indexed path.
+func (s *Store) GetOutgoingMessagesByPlatformAtTimestamp(sourcePlatform string, timestampMS int64) ([]*Message, error) {
+	sourcePlatform = strings.TrimSpace(sourcePlatform)
+	if sourcePlatform == "" || timestampMS <= 0 {
+		return nil, nil
+	}
+	tsStr := strconv.FormatInt(timestampMS, 10)
+	canonicalID := sourcePlatform + ":" + tsStr
+	rows, err := s.db.Query(`
+		SELECT `+messageColumns+`
+		FROM (
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE source_platform = ? AND is_from_me = 1 AND timestamp_ms = ?
+			UNION
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE source_platform = ? AND is_from_me = 1 AND source_id = ? AND source_id != ''
+			UNION
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE source_platform = ? AND is_from_me = 1 AND message_id = ?
+		)
+		ORDER BY message_id ASC
+	`, sourcePlatform, timestampMS, sourcePlatform, tsStr, sourcePlatform, canonicalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// GetDistinctIncomingSenders returns distinct non-empty sender addresses from
+// incoming messages in conversationID.
+func (s *Store) GetDistinctIncomingSenders(conversationID string, limit int) ([]string, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`
+		SELECT DISTINCT sender_number
+		FROM messages
+		WHERE conversation_id = ? AND is_from_me = 0 AND sender_number != ''
+		ORDER BY sender_number ASC
+		LIMIT ?
+	`, conversationID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var senders []string
+	for rows.Next() {
+		var sender string
+		if err := rows.Scan(&sender); err != nil {
+			return nil, err
+		}
+		senders = append(senders, sender)
+	}
+	return senders, rows.Err()
 }
 
 func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS, endMS int64, limit int) ([]*Message, error) {
