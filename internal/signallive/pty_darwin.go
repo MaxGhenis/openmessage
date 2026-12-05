@@ -9,18 +9,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openPTY() (ptm, pts *os.File, err error) {
-	ptm, err = os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_CLOEXEC, 0)
+func openPTY() (*os.File, *os.File, error) {
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
+	closeMaster := true
 	defer func() {
-		if err != nil {
-			_ = ptm.Close()
+		if closeMaster {
+			_ = master.Close()
 		}
 	}()
 
-	raw, err := ptm.SyscallConn()
+	raw, err := master.SyscallConn()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -44,9 +45,10 @@ func openPTY() (ptm, pts *os.File, err error) {
 		return nil, nil, ioctlErr
 	}
 
-	pts, err = os.OpenFile(unix.ByteSliceToString(nameBuf[:]), os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	slave, err := os.OpenFile(unix.ByteSliceToString(nameBuf[:]), os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	return ptm, pts, nil
+	closeMaster = false
+	return master, slave, nil
 }

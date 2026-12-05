@@ -6,17 +6,20 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/pbkdf2"
+	_ "modernc.org/sqlite"
 
 	"github.com/maxghenis/openmessage/internal/db"
 )
@@ -58,7 +61,7 @@ func stubLinuxSecretLookup(
 	runLinuxSecretCommand = runCmd
 }
 
-func stubDarwinSafeStorage(t *testing.T, fn func(context.Context) ([]byte, error)) {
+func stubDarwinSafeStorage(t *testing.T, fn func(context.Context, string) ([]byte, error)) {
 	t.Helper()
 	orig := runSignalSafeStoragePassword
 	t.Cleanup(func() {
@@ -257,7 +260,10 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 			t.Fatalf("write config.json: %v", err)
 		}
 
-		stubDarwinSafeStorage(t, func(context.Context) ([]byte, error) {
+		stubDarwinSafeStorage(t, func(_ context.Context, service string) ([]byte, error) {
+			if service != "Signal Safe Storage" {
+				return nil, errors.New("unexpected keychain service: " + service)
+			}
 			return append(append([]byte(nil), secret...), '\n'), nil
 		})
 
@@ -267,6 +273,158 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 		}
 		if got != want {
 			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("resolves Darwin Safe Storage per profile before fallback", func(t *testing.T) {
+		want := strings.Repeat("29", 32)
+		secret := []byte("darwin-beta-secret")
+		encHex := encryptSignalTestKey(t, "v10", want, secret, 1003)
+		betaDir := filepath.Join(t.TempDir(), "Signal Beta")
+		if err := os.MkdirAll(betaDir, 0o700); err != nil {
+			t.Fatalf("mkdir Signal Beta: %v", err)
+		}
+		cfgPath := filepath.Join(betaDir, "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+encHex+`"}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+
+		var services []string
+		stubDarwinSafeStorage(t, func(_ context.Context, service string) ([]byte, error) {
+			services = append(services, service)
+			if service == "Signal Beta Safe Storage" {
+				return secret, nil
+			}
+			return nil, errors.New("not found")
+		})
+
+		got, err := signalDesktopSQLKeyForOS("darwin", cfgPath)
+		if err != nil || got != want {
+			t.Fatalf("signalDesktopSQLKeyForOS(darwin beta) = (%q, %v), want %q", got, err, want)
+		}
+		if !slices.Equal(services, []string{"Signal Beta Safe Storage"}) {
+			t.Fatalf("queried services = %v, want [Signal Beta Safe Storage]", services)
+		}
+	})
+
+	t.Run("validates ciphertext length and safeStorageBackend before keyring commands", func(t *testing.T) {
+		stubLinuxSecretLookup(t,
+			func(file string) (string, error) {
+				t.Fatalf("unexpected LookPath(%q) before validation", file)
+				return "", errors.New("unexpected")
+			},
+			func(_ context.Context, bin string, _ ...string) ([]byte, error) {
+				t.Fatalf("unexpected command %q before validation", bin)
+				return nil, errors.New("unexpected")
+			},
+		)
+
+		// Unaligned v11 ciphertext (5 bytes instead of 16-byte AES block multiple).
+		badCipherHex := hex.EncodeToString([]byte("v11short"))
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		_ = os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+badCipherHex+`"}`), 0o600)
+		if _, err := signalDesktopSQLKeyForOS("linux", cfgPath); err == nil || !strings.Contains(err.Error(), "length") {
+			t.Fatalf("expected ciphertext length error, got %v", err)
+		}
+
+		want := strings.Repeat("3a", 32)
+		validV11Hex := encryptSignalTestKey(t, "v11", want, []byte("sec"), 1)
+		_ = os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+validV11Hex+`","safeStorageBackend":"dpapi"}`), 0o600)
+		if _, err := signalDesktopSQLKeyForOS("linux", cfgPath); err == nil || !strings.Contains(err.Error(), "safeStorageBackend") {
+			t.Fatalf("expected unsupported safeStorageBackend error, got %v", err)
+		}
+
+		_ = os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+validV11Hex+`","safeStorageBackend":"basic_text"}`), 0o600)
+		if _, err := signalDesktopSQLKeyForOS("linux", cfgPath); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("expected basic_text/v11 incompatibility error, got %v", err)
+		}
+	})
+
+	t.Run("routes safeStorageBackend and shares one deadline across lookups", func(t *testing.T) {
+		want := strings.Repeat("4b", 32)
+		secret := []byte("gnome-only-secret")
+		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+encHex+`","safeStorageBackend":"gnome_libsecret"}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+
+		var deadlines []time.Time
+		stubLinuxSecretLookup(t,
+			func(file string) (string, error) {
+				if file == "kwallet-query" {
+					t.Fatal("unexpected kwallet-query lookup for gnome_libsecret backend")
+				}
+				if file == "secret-tool" {
+					return "/usr/bin/secret-tool", nil
+				}
+				return "", errors.New("not found")
+			},
+			func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+				dl, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("expected deadline on keyring lookup ctx")
+				}
+				deadlines = append(deadlines, dl)
+				if len(deadlines) == 1 {
+					return nil, errors.New("miss first app")
+				}
+				if len(args) >= 5 && args[4] == "Signal Beta" {
+					return secret, nil
+				}
+				return nil, errors.New("miss")
+			},
+		)
+
+		got, err := signalDesktopSQLKeyForOS("linux", cfgPath)
+		if err != nil || got != want {
+			t.Fatalf("signalDesktopSQLKeyForOS(gnome_libsecret) = (%q, %v), want %q", got, err, want)
+		}
+		if len(deadlines) != 2 || !deadlines[0].Equal(deadlines[1]) {
+			t.Fatalf("expected shared single deadline across lookups, got %v", deadlines)
+		}
+	})
+
+	t.Run("queries KWallet D-Bus networkWallet when kwalletrc omits Default Wallet", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_KWALLET", "")
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		want := strings.Repeat("6d", 32)
+		secret := []byte("dbus-kwallet-secret")
+		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+encHex+`","safeStorageBackend":"kwallet6"}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+
+		var seenWallets []string
+		stubLinuxSecretLookup(t,
+			func(file string) (string, error) {
+				switch file {
+				case "secret-tool":
+					t.Fatal("unexpected secret-tool lookup for kwallet6 backend")
+				case "gdbus", "kwallet-query":
+					return "/usr/bin/" + file, nil
+				}
+				return "", errors.New("not found")
+			},
+			func(_ context.Context, bin string, args ...string) ([]byte, error) {
+				if bin == "/usr/bin/gdbus" {
+					return []byte("('DBusWorkWallet',)\n"), nil
+				}
+				if bin == "/usr/bin/kwallet-query" && len(args) == 5 {
+					seenWallets = append(seenWallets, args[4])
+					return secret, nil
+				}
+				return nil, errors.New("not found")
+			},
+		)
+
+		got, err := signalDesktopSQLKeyForOS("linux", cfgPath)
+		if err != nil || got != want {
+			t.Fatalf("signalDesktopSQLKeyForOS(kwallet dbus) = (%q, %v), want %q", got, err, want)
+		}
+		if !slices.Equal(seenWallets, []string{"DBusWorkWallet"}) {
+			t.Fatalf("kwallet wallets = %v, want [DBusWorkWallet]", seenWallets)
 		}
 	})
 
@@ -670,6 +828,90 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		}
 	})
 
+	t.Run("enforces temp snapshot byte budget", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 128), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+		if err := os.WriteFile(dbPath+"-wal", bytes.Repeat([]byte("b"), 128), 0o600); err != nil {
+			t.Fatalf("write wal: %v", err)
+		}
+		origMax := signalSnapshotMaxBytes
+		t.Cleanup(func() { signalSnapshotMaxBytes = origMax })
+		signalSnapshotMaxBytes = 200
+
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("expected temp byte budget error, got %v", err)
+		}
+		leftovers, err := os.ReadDir(snapTempRoot)
+		if err != nil {
+			t.Fatalf("readdir snapTempRoot: %v", err)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("expected no temp dirs when budget exceeded, found %d", len(leftovers))
+		}
+	})
+
+	t.Run("captures uncheckpointed frames from a real live WAL database", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		writer, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open writer: %v", err)
+		}
+		defer writer.Close()
+
+		for _, stmt := range []string{
+			`PRAGMA journal_mode = WAL;`,
+			`PRAGMA wal_autocheckpoint = 0;`,
+			`CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT);`,
+			`INSERT INTO items VALUES ('base', 'one');`,
+		} {
+			if _, err := writer.Exec(stmt); err != nil {
+				t.Fatalf("writer exec %q: %v", stmt, err)
+			}
+		}
+		// Force base row into main DB file, then write WAL-only uncommitted/uncheckpointed frame.
+		if _, err := writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			t.Fatalf("checkpoint base: %v", err)
+		}
+		if _, err := writer.Exec(`INSERT INTO items VALUES ('wal_only', 'two');`); err != nil {
+			t.Fatalf("insert wal row: %v", err)
+		}
+
+		walInfo, err := os.Stat(dbPath + "-wal")
+		if err != nil || walInfo.Size() == 0 {
+			t.Fatalf("expected non-empty live -wal before snapshot, err=%v info=%v", err, walInfo)
+		}
+
+		snapPath, cleanup, err := snapshotSQLiteFiles(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("snapshotSQLiteFiles(real WAL): %v", err)
+		}
+		defer cleanup()
+
+		snapReader, err := sql.Open("sqlite", snapPath)
+		if err != nil {
+			t.Fatalf("sql.Open snapshot: %v", err)
+		}
+		defer snapReader.Close()
+
+		var count int
+		if err := snapReader.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+			t.Fatalf("query snapshot count: %v", err)
+		}
+		if count != 2 {
+			t.Fatalf("snapshot row count = %d, want 2 (including uncheckpointed WAL row)", count)
+		}
+		var walVal string
+		if err := snapReader.QueryRow(`SELECT val FROM items WHERE id = 'wal_only'`).Scan(&walVal); err != nil || walVal != "two" {
+			t.Fatalf("snapshot wal_only row = (%q, %v), want \"two\"", walVal, err)
+		}
+	})
+
 	t.Run("stops immediately when context is canceled", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "db.sqlite")
@@ -687,32 +929,54 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 func TestVerifySignalDesktopIdentity(t *testing.T) {
 	t.Run("accepts matching E164 and legacy device suffix", func(t *testing.T) {
 		for _, num := range []string{"+15550001111", "+15550001111.1"} {
-			if err := verifySignalDesktopIdentity(&signalDesktopExport{SelfNumber: num}, "+15550001111"); err != nil {
+			if err := verifySignalDesktopIdentity(&signalDesktopExport{SelfNumber: num}, "+15550001111", true); err != nil {
 				t.Fatalf("unexpected error for %q: %v", num, err)
 			}
 		}
 	})
 
+	t.Run("normalizes uuid_id device suffix against bare conversation serviceId", func(t *testing.T) {
+		exported := &signalDesktopExport{
+			SelfServiceID: "cdebb474-9b7a-4cb5-8bbc-b0ce740a513a.2",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "self", Type: "private", ServiceID: "cdebb474-9b7a-4cb5-8bbc-b0ce740a513a", E164: "+15550001111",
+			}},
+		}
+		if err := verifySignalDesktopIdentity(exported, "+15550001111", true); err != nil {
+			t.Fatalf("expected normalized ACI.deviceId to match conversation serviceId: %v", err)
+		}
+	})
+
 	t.Run("rejects mismatched E164 or service ID conversation", func(t *testing.T) {
-		err := verifySignalDesktopIdentity(&signalDesktopExport{SelfNumber: "+15559990000"}, "+15550001111")
+		err := verifySignalDesktopIdentity(&signalDesktopExport{SelfNumber: "+15559990000"}, "+15550001111", true)
 		if !errors.Is(err, errSignalProfileAccountMismatch) {
 			t.Fatalf("expected errSignalProfileAccountMismatch, got %v", err)
 		}
 
 		err = verifySignalDesktopIdentity(&signalDesktopExport{
-			SelfServiceID: "uuid-other",
+			SelfServiceID: "uuid-other.1",
 			Conversations: []signalDesktopConversationRow{{
 				ID: "self", Type: "private", ServiceID: "uuid-other", E164: "+15559990000",
 			}},
-		}, "+15550001111")
+		}, "+15550001111", true)
 		if !errors.Is(err, errSignalProfileAccountMismatch) {
 			t.Fatalf("expected uuid->e164 mismatch error, got %v", err)
 		}
 	})
 
-	t.Run("allows fixtures without items identity metadata", func(t *testing.T) {
-		if err := verifySignalDesktopIdentity(&signalDesktopExport{}, "+15550001111"); err != nil {
-			t.Fatalf("unexpected error for empty metadata: %v", err)
+	t.Run("fails closed during automatic import when profile identity cannot be verified", func(t *testing.T) {
+		for _, tc := range []signalDesktopExport{
+			{},
+			{SelfServiceID: "unresolvable-aci.1"},
+		} {
+			err := verifySignalDesktopIdentity(&tc, "+15550001111", true)
+			if !errors.Is(err, errSignalProfileAccountMismatch) {
+				t.Fatalf("expected fail-closed errSignalProfileAccountMismatch for %+v, got %v", tc, err)
+			}
+		}
+		// Explicit target allows legacy fixtures without items metadata.
+		if err := verifySignalDesktopIdentity(&signalDesktopExport{}, "+15550001111", false); err != nil {
+			t.Fatalf("unexpected error for explicit target empty metadata: %v", err)
 		}
 	})
 }
@@ -892,6 +1156,41 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	unknownAddr := &SignalDesktop{MyName: "Me", MyAddress: "+15557776666", SinceMS: -1}
 	if _, err := unknownAddr.ImportFromDB(store); !errors.Is(err, errSignalProfileAccountMismatch) {
 		t.Fatalf("expected errSignalProfileAccountMismatch when no profile matches, got %v", err)
+	}
+
+	// If newer profile fails export (e.g. missing Beta Keychain secret/config), continue to older matching profile.
+	signalDesktopSQLKeyFn = func(cfgPath string) (string, error) {
+		if strings.HasPrefix(cfgPath, betaDir) {
+			return "", errors.New("missing Beta keychain entry")
+		}
+		return "deadbeef", nil
+	}
+	resFallback, err := imp.ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("expected fallback past Beta export error, got %v", err)
+	}
+	if resFallback == nil {
+		t.Fatal("expected non-nil ImportResult after fallback")
+	}
+
+	// Newer unverified profile (missing number_id and unresolvable uuid_id) must be rejected fail-closed.
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "deadbeef", nil }
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		if strings.HasPrefix(args[0], betaDir) {
+			return json.Marshal(signalDesktopExport{
+				SelfServiceID: "unresolvable-beta-aci.1",
+				Conversations: []signalDesktopConversationRow{{
+					ID: "c-beta-unverified", Type: "private", ProfileFullName: "Secret Stranger", E164: "+15553334444", ActiveAt: 5000,
+				}},
+			})
+		}
+		return nil, errors.New("stable unavailable")
+	}
+	if _, err := imp.ImportFromDB(store); err == nil {
+		t.Fatal("expected automatic import to fail closed when newest profile lacks positive verification and stable fails")
+	}
+	if convo, err := store.GetConversation("signal:+15553334444"); err == nil && convo != nil {
+		t.Fatalf("unexpected unverified profile imported into store: %+v", convo)
 	}
 }
 

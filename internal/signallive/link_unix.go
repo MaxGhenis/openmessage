@@ -72,7 +72,10 @@ func startSignalLinkDirect(ctx context.Context, configDir string) (io.ReadCloser
 			return nil
 		}
 		pid := cmd.Process.Pid
-		if err := unix.Kill(-pid, unix.SIGTERM); err != nil && !errors.Is(err, unix.ESRCH) {
+		if err := unix.Kill(-pid, unix.SIGTERM); err != nil {
+			if errors.Is(err, unix.ESRCH) {
+				return nil
+			}
 			if sigErr := cmd.Process.Signal(syscall.SIGTERM); sigErr != nil {
 				return cmd.Process.Kill()
 			}
@@ -98,13 +101,13 @@ func startSignalLinkDirect(ctx context.Context, configDir string) (io.ReadCloser
 	_ = pts.Close()
 
 	wait := func() error {
+		err := cmd.Wait()
 		mu.Lock()
 		reaped = true
 		if killTimer != nil {
 			killTimer.Stop()
 		}
 		mu.Unlock()
-		err := cmd.Wait()
 		cleanup()
 		return err
 	}
