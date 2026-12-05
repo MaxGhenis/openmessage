@@ -2746,15 +2746,25 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		timestamp = env.Timestamp
 	}
 	body := env.DataMessage.displayBody()
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
-		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
+	hasUserContent := env.DataMessage.hasConversationalContent()
+	placeholder, placeholderErr := b.findSignalMissingEditAlias(conversationID, timestamp, source, false)
+	matchedMissingEdit := placeholderErr == nil && placeholder != nil
+	if matchedMissingEdit {
+		if trimmed := strings.TrimSpace(placeholder.Body); trimmed != "" {
+			body = trimmed
+			hasUserContent = true
+		}
 	}
 	name := firstNonEmpty(strings.TrimSpace(env.SourceName), source)
 	sourceID := signalIncomingSourceID(conversationID, source, timestamp, body)
 	messageID := "signal:" + sourceID
-	existingMsg, _ := b.store.GetMessageByID(messageID)
+	existingMsg, existingMsgErr := b.store.GetMessageByID(messageID)
 
-	existing, _ := b.store.GetConversation(conversationID)
+	existing, convErr := b.store.FindConversation(conversationID)
+	var priorLastTS int64
+	if existing != nil {
+		priorLastTS = existing.LastMessageTS
+	}
 	convo := &db.Conversation{
 		ConversationID: conversationID,
 		Name:           name,
@@ -2813,13 +2823,14 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
 	}
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
+	if placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
 	}
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil && placeholder.MessageID != msg.MessageID {
+	b.maybeUnarchiveConversation(conversationID, convErr == nil && placeholderErr == nil && existingMsgErr == nil && existingMsg == nil && !matchedMissingEdit, hasUserContent && db.MessageHasContent(msg), msg.TimestampMS, priorLastTS)
+	if placeholder != nil && placeholder.MessageID != msg.MessageID {
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
 			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
 		}
@@ -2913,11 +2924,17 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		timestamp = env.Timestamp
 	}
 	body := sent.displayBody()
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
-		body = firstNonEmpty(strings.TrimSpace(placeholder.Body), body)
+	hasUserContent := sent.hasConversationalContent()
+	placeholder, placeholderErr := b.findSignalMissingEditAlias(conversationID, timestamp, account, true)
+	matchedMissingEdit := placeholderErr == nil && placeholder != nil
+	if matchedMissingEdit {
+		if trimmed := strings.TrimSpace(placeholder.Body); trimmed != "" {
+			body = trimmed
+			hasUserContent = true
+		}
 	}
 
-	existingMsg := b.matchLocalOutgoingMessage(conversationID, body, timestamp)
+	existingMsg, existingMatchErr := b.matchLocalOutgoingMessageChecked(conversationID, body, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
 	messageTimestamp := timestamp
 	replyToID := signalQuoteReplyID(conversationID, sent.Quote)
@@ -2931,7 +2948,11 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		}
 	}
 
-	existing, _ := b.store.GetConversation(conversationID)
+	existing, convErr := b.store.FindConversation(conversationID)
+	var priorLastTS int64
+	if existing != nil {
+		priorLastTS = existing.LastMessageTS
+	}
 	convo := &db.Conversation{
 		ConversationID: conversationID,
 		Name:           target,
@@ -2989,13 +3010,21 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
 	}
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
+	if placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
+	}
+	var (
+		existingByID    *db.Message
+		existingByIDErr error
+	)
+	if existingMatchErr == nil && existingMsg == nil {
+		existingByID, existingByIDErr = b.store.GetMessageByID(messageID)
 	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		return err
 	}
-	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil && placeholder.MessageID != msg.MessageID {
+	b.maybeUnarchiveConversation(conversationID, convErr == nil && placeholderErr == nil && existingMatchErr == nil && existingMsg == nil && existingByIDErr == nil && existingByID == nil && !matchedMissingEdit, hasUserContent && db.MessageHasContent(msg), msg.TimestampMS, priorLastTS)
+	if placeholder != nil && placeholder.MessageID != msg.MessageID {
 		if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
 			b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded Signal missing-edit placeholder")
 		}
@@ -3185,13 +3214,13 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 	return nil
 }
 
-func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS int64, senderNumber string, isFromMe bool) *db.Message {
+func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS int64, senderNumber string, isFromMe bool) (*db.Message, error) {
 	if b == nil || b.store == nil || strings.TrimSpace(conversationID) == "" || timestampMS == 0 {
-		return nil
+		return nil, nil
 	}
 	messages, err := b.store.GetMessagesByConversationAtTimestamp(conversationID, timestampMS, 10)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	senderNumber = normalizeSignalAddress(senderNumber)
 	var alias *db.Message
@@ -3206,11 +3235,11 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 			continue
 		}
 		if alias != nil {
-			return nil
+			return nil, nil
 		}
 		alias = message
 	}
-	return alias
+	return alias, nil
 }
 
 func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
@@ -3944,12 +3973,17 @@ func signalMissingEditSourceID(conversationID, sender string, timestamp int64) s
 }
 
 func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestamp int64) *db.Message {
+	msg, _ := b.matchLocalOutgoingMessageChecked(conversationID, body, timestamp)
+	return msg
+}
+
+func (b *Bridge) matchLocalOutgoingMessageChecked(conversationID, body string, timestamp int64) (*db.Message, error) {
 	if b == nil || b.store == nil {
-		return nil
+		return nil, nil
 	}
 	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	// Exact identity first: web-sent media rows persist the transport timestamp
 	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
@@ -3962,12 +3996,12 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			continue
 		}
 		if msg.MessageID == timestampID {
-			return msg
+			return msg, nil
 		}
 	}
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return nil
+		return nil, nil
 	}
 	var nearestDriftMS int64 = -1
 	bodyMismatchSample := ""
@@ -3992,7 +4026,7 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			}
 			continue
 		}
-		return msg
+		return msg, nil
 	}
 	if nearestDriftMS > 0 || bodyMismatchSample != "" {
 		b.logger.Warn().
@@ -4003,7 +4037,7 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			Str("local_body_preview", truncateForLog(bodyMismatchSample, 80)).
 			Msg("Signal outgoing dedup missed — may produce duplicate media/text row")
 	}
-	return nil
+	return nil, nil
 }
 
 func truncateForLog(s string, n int) string {
@@ -4195,6 +4229,45 @@ type signalUnsupportedContentFlags struct {
 	HasGroupUpdate     bool
 }
 
+func (b *Bridge) maybeUnarchiveConversation(conversationID string, isNew, hasContent bool, msgTS, priorLastTS int64) {
+	if !isNew || !hasContent || msgTS < priorLastTS {
+		return
+	}
+	if err := b.store.UnarchiveConversation(conversationID); err != nil {
+		b.logger.Warn().Err(err).Str("conv_id", conversationID).Msg("Failed to unarchive Signal conversation")
+	}
+}
+
+func (m *signalDataMessage) contentFlags() signalUnsupportedContentFlags {
+	if m == nil {
+		return signalUnsupportedContentFlags{}
+	}
+	return signalUnsupportedContentFlags{
+		IsExpirationUpdate: m.IsExpirationUpdate,
+		ViewOnce:           m.ViewOnce,
+		HasPayment:         signalRawMessagePresent(m.Payment),
+		HasPreview:         len(m.Previews) > 0,
+		HasSticker:         signalRawMessagePresent(m.Sticker),
+		HasRemoteDelete:    signalRawMessagePresent(m.RemoteDelete),
+		HasContacts:        len(m.Contacts) > 0,
+		HasPollCreate:      signalRawMessagePresent(m.PollCreate),
+		HasPollVote:        signalRawMessagePresent(m.PollVote),
+		HasPollTerminate:   signalRawMessagePresent(m.PollTerminate),
+		HasStoryContext:    signalRawMessagePresent(m.StoryContext),
+		HasPinMessage:      signalRawMessagePresent(m.PinMessage),
+		HasUnpinMessage:    signalRawMessagePresent(m.UnpinMessage),
+		HasAdminDelete:     signalRawMessagePresent(m.AdminDelete),
+		HasGroupUpdate:     signalIsGroupUpdate(m.GroupInfo),
+	}
+}
+
+func (m *signalDataMessage) hasConversationalContent() bool {
+	if m == nil {
+		return false
+	}
+	return signalHasConversationalContent(m.Message, m.Attachments, m.contentFlags())
+}
+
 func (m *signalDataMessage) displayBody() string {
 	if m == nil {
 		return signalUnsupportedMessagePlaceholder
@@ -4203,23 +4276,7 @@ func (m *signalDataMessage) displayBody() string {
 	if body != "" {
 		return body
 	}
-	return signalUnsupportedContentPlaceholder(m.Attachments, signalUnsupportedContentFlags{
-		IsExpirationUpdate: m.IsExpirationUpdate,
-		ViewOnce:           m.ViewOnce,
-		HasPayment:         signalRawMessagePresent(m.Payment),
-		HasPreview:         len(m.Previews) > 0,
-		HasSticker:         signalRawMessagePresent(m.Sticker),
-		HasRemoteDelete:    signalRawMessagePresent(m.RemoteDelete),
-		HasContacts:        len(m.Contacts) > 0,
-		HasPollCreate:      signalRawMessagePresent(m.PollCreate),
-		HasPollVote:        signalRawMessagePresent(m.PollVote),
-		HasPollTerminate:   signalRawMessagePresent(m.PollTerminate),
-		HasStoryContext:    signalRawMessagePresent(m.StoryContext),
-		HasPinMessage:      signalRawMessagePresent(m.PinMessage),
-		HasUnpinMessage:    signalRawMessagePresent(m.UnpinMessage),
-		HasAdminDelete:     signalRawMessagePresent(m.AdminDelete),
-		HasGroupUpdate:     signalIsGroupUpdate(m.GroupInfo),
-	})
+	return signalUnsupportedContentPlaceholder(m.Attachments, m.contentFlags())
 }
 
 // DisplayBody applies the retained visible-body/placeholder semantics.
@@ -4227,36 +4284,61 @@ func (m *signalDataMessage) DisplayBody() string {
 	return m.displayBody()
 }
 
-func (m *signalSentMessage) displayBody() string {
+func (m *signalSentMessage) asDataMessage() *signalDataMessage {
 	if m == nil {
-		return signalUnsupportedMessagePlaceholder
+		return nil
 	}
-	body := strings.TrimSpace(m.Message)
-	if body != "" {
-		return body
-	}
-	return signalUnsupportedContentPlaceholder(m.Attachments, signalUnsupportedContentFlags{
+	return &signalDataMessage{
+		Timestamp:          m.Timestamp,
+		Message:            m.Message,
+		GroupInfo:          m.GroupInfo,
+		Attachments:        m.Attachments,
+		Mentions:           m.Mentions,
+		Reaction:           m.Reaction,
+		Quote:              m.Quote,
 		IsExpirationUpdate: m.IsExpirationUpdate,
 		ViewOnce:           m.ViewOnce,
-		HasPayment:         signalRawMessagePresent(m.Payment),
-		HasPreview:         len(m.Previews) > 0,
-		HasSticker:         signalRawMessagePresent(m.Sticker),
-		HasRemoteDelete:    signalRawMessagePresent(m.RemoteDelete),
-		HasContacts:        len(m.Contacts) > 0,
-		HasPollCreate:      signalRawMessagePresent(m.PollCreate),
-		HasPollVote:        signalRawMessagePresent(m.PollVote),
-		HasPollTerminate:   signalRawMessagePresent(m.PollTerminate),
-		HasStoryContext:    signalRawMessagePresent(m.StoryContext),
-		HasPinMessage:      signalRawMessagePresent(m.PinMessage),
-		HasUnpinMessage:    signalRawMessagePresent(m.UnpinMessage),
-		HasAdminDelete:     signalRawMessagePresent(m.AdminDelete),
-		HasGroupUpdate:     signalIsGroupUpdate(m.GroupInfo),
-	})
+		Payment:            m.Payment,
+		Previews:           m.Previews,
+		Sticker:            m.Sticker,
+		RemoteDelete:       m.RemoteDelete,
+		Contacts:           m.Contacts,
+		PollCreate:         m.PollCreate,
+		PollVote:           m.PollVote,
+		PollTerminate:      m.PollTerminate,
+		StoryContext:       m.StoryContext,
+		PinMessage:         m.PinMessage,
+		UnpinMessage:       m.UnpinMessage,
+		AdminDelete:        m.AdminDelete,
+	}
+}
+
+func (m *signalSentMessage) hasConversationalContent() bool {
+	return m.asDataMessage().hasConversationalContent()
+}
+
+func (m *signalSentMessage) displayBody() string {
+	return m.asDataMessage().displayBody()
 }
 
 // DisplayBody applies the retained sent-message body/placeholder semantics.
 func (m *signalSentMessage) DisplayBody() string {
 	return m.displayBody()
+}
+
+func signalHasConversationalContent(rawBody string, attachments []signalAttachment, flags signalUnsupportedContentFlags) bool {
+	if strings.TrimSpace(rawBody) != "" || signalAttachmentPlaceholder(attachments) != "" || len(attachments) > 0 {
+		return true
+	}
+	return flags.HasSticker ||
+		flags.HasContacts ||
+		flags.HasPayment ||
+		flags.HasPollCreate ||
+		flags.HasPollVote ||
+		flags.HasPollTerminate ||
+		flags.HasStoryContext ||
+		flags.ViewOnce ||
+		flags.HasPreview
 }
 
 func signalUnsupportedContentPlaceholder(attachments []signalAttachment, flags signalUnsupportedContentFlags) string {

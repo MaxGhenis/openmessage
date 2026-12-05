@@ -2585,7 +2585,7 @@ func (b *Bridge) handleLegacyMessageRecovering(evt *waevents.Message, chatJID wa
 			err = fmt.Errorf("legacy message handling panicked: %v", recovered)
 		}
 	}()
-	return b.handleLegacyMessage(evt, chatJID)
+	return b.handleLegacyMessage(evt, chatJID, true)
 }
 
 // legacyAheadRetention bounds legacyAhead: whatsmeow drops buffered
@@ -2638,14 +2638,14 @@ func (b *Bridge) handleMessageWithoutIngress(evt *waevents.Message) {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
-	_ = b.handleLegacyMessage(evt, chatJID)
+	_ = b.handleLegacyMessage(evt, chatJID, false)
 }
 
 // handleLegacyMessage writes one message event to the legacy store. It returns
 // an error only when the message row could not be stored; events it skips on
 // purpose (reactions, protocol messages, unsupported or empty bodies) return
 // nil.
-func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID) error {
+func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID, allowUnarchive bool) error {
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
@@ -2683,7 +2683,7 @@ func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID)
 		return nil
 	}
 
-	conv, err := b.upsertConversationForMessage(evt)
+	conv, priorLastMessageTS, priorConvOK, err := b.upsertConversationForMessage(evt)
 	if err != nil {
 		b.logger.Warn().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to upsert WhatsApp conversation")
 	}
@@ -2709,14 +2709,25 @@ func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID)
 		msg.MimeType = mimeType
 	}
 
+	var (
+		existingMsg    *db.Message
+		existingMsgErr error
+	)
+	if allowUnarchive {
+		existingMsg, existingMsgErr = b.store.GetMessageByID(msg.MessageID)
+	}
 	if err := b.store.UpsertMessage(msg); err != nil {
 		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
 		return err
 	}
+	matchedLocalPlaceholder := false
+	placeholderLookupOK := true
 	if msg.MediaID != "" {
-		if placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID); err != nil {
-			b.logger.Debug().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
+		if placeholder, aliasErr := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID); aliasErr != nil {
+			placeholderLookupOK = false
+			b.logger.Debug().Err(aliasErr).Str("msg_id", msg.MessageID).Msg("Failed to look for WhatsApp placeholder alias")
 		} else if placeholder != nil {
+			matchedLocalPlaceholder = true
 			if err := b.store.DeleteMessageByID(placeholder.MessageID); err != nil {
 				b.logger.Debug().Err(err).Str("placeholder_msg_id", placeholder.MessageID).Msg("Failed to delete superseded WhatsApp placeholder")
 			}
@@ -2725,6 +2736,11 @@ func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID)
 	b.clearUnavailableRepairRequestsForSource(msg.SourceID)
 	if err := b.store.BumpConversationTimestamp(msg.ConversationID, msg.TimestampMS); err != nil {
 		b.logger.Warn().Err(err).Str("conv_id", msg.ConversationID).Msg("Failed to update WhatsApp conversation timestamp")
+	}
+	if allowUnarchive && priorConvOK && placeholderLookupOK && existingMsgErr == nil && existingMsg == nil && !matchedLocalPlaceholder && !whatsAppIsControlNotification(evt.Message) && msg.TimestampMS >= priorLastMessageTS && db.MessageHasContent(msg) {
+		if err := b.store.UnarchiveConversation(msg.ConversationID); err != nil {
+			b.logger.Warn().Err(err).Str("conv_id", msg.ConversationID).Msg("Failed to unarchive WhatsApp conversation")
+		}
 	}
 
 	if !msg.IsFromMe && isRecentMessage(evt.Info.Timestamp) && b.callbacks.OnIncomingMessage != nil {
@@ -2944,13 +2960,19 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 	}
 }
 
-func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conversation, error) {
+func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (convo *db.Conversation, priorLastMessageTS int64, priorLookupOK bool, err error) {
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
 	conversationID := waConversationID(chatJID)
-	existing, _ := b.store.GetConversation(conversationID)
+	existing, lookupErr := b.store.FindConversation(conversationID)
+	if lookupErr == nil {
+		priorLookupOK = true
+		if existing != nil {
+			priorLastMessageTS = existing.LastMessageTS
+		}
+	}
 	lastTS := evt.Info.Timestamp.UnixMilli()
 
-	convo := &db.Conversation{
+	convo = &db.Conversation{
 		ConversationID: conversationID,
 		IsGroup:        evt.Info.IsGroup,
 		LastMessageTS:  lastTS,
@@ -2972,12 +2994,12 @@ func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conver
 			convo.Participants = "[]"
 		}
 		if err := b.store.UpsertConversation(convo); err != nil {
-			return nil, err
+			return nil, priorLastMessageTS, false, err
 		}
 		if existing == nil || looksLikeRawIdentifier(existing.Name) || existing.Participants == "" || existing.Participants == "[]" {
 			go b.enrichGroupConversation(chatJID)
 		}
-		return convo, nil
+		return convo, priorLastMessageTS, priorLookupOK, nil
 	}
 
 	name := b.contactDisplayName(chatJID, evt.Info.PushName)
@@ -2997,9 +3019,9 @@ func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conver
 		convo.Participants = participants
 	}
 	if err := b.store.UpsertConversation(convo); err != nil {
-		return nil, err
+		return nil, priorLastMessageTS, false, err
 	}
-	return convo, nil
+	return convo, priorLastMessageTS, priorLookupOK, nil
 }
 
 func (b *Bridge) enrichGroupConversation(chatJID watypes.JID) {
@@ -4005,6 +4027,14 @@ func outgoingTextMessage(body, replyToID string) *waE2E.Message {
 			ContextInfo: contextInfo,
 		},
 	}
+}
+
+func whatsAppIsControlNotification(msg *waE2E.Message) bool {
+	msg = unwrapWhatsAppMessage(msg)
+	if msg == nil {
+		return false
+	}
+	return msg.GetPinInChatMessage() != nil || msg.GetKeepInChatMessage() != nil
 }
 
 func extractMessageBody(msg *waE2E.Message) string {

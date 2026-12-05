@@ -1,8 +1,6 @@
 package app
 
 import (
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -698,13 +696,20 @@ func (a *App) reconcileRecentConversations(reason string) {
 			return
 		}
 
+		priorConv, priorErr := a.Store.FindConversation(conv.GetConversationID())
+		var priorLastMessageTS int64
+		if priorConv != nil {
+			priorLastMessageTS = priorConv.LastMessageTS
+		}
+		priorLookupOK := priorErr == nil
+
 		if err := catchUp.storeConversation(conv); err != nil {
 			a.Logger.Warn().Err(err).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile: store conversation failed")
 		} else {
 			changed = true
 		}
 
-		storedMessages, aborted := a.reconcileRecentConversationMessages(catchUp, conv)
+		storedMessages, aborted := a.reconcileRecentConversationMessages(catchUp, conv, priorLastMessageTS, priorLookupOK)
 		if aborted {
 			a.Logger.Warn().Str("reason", reason).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile aborted while fetching messages")
 			return
@@ -720,7 +725,7 @@ func (a *App) reconcileRecentConversations(reason string) {
 	}
 }
 
-func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, bool) {
+func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation, priorLastMessageTS int64, priorLookupOK bool) (bool, bool) {
 	convID := conv.GetConversationID()
 	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
 	if err != nil {
@@ -784,8 +789,23 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	if len(fetched) == 0 {
 		return false, false
 	}
+	existingConv, existingErr := a.Store.FindConversation(convID)
+	canUnarchive := priorLookupOK && existingErr == nil && existingConv != nil &&
+		(conv == nil || !client.ConversationStatusArchived(conv.GetStatus())) &&
+		!existingConv.KeepArchived
 	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, conv, msg)
+		allowUnarchive := false
+		if canUnarchive && existingConv.Tab == db.TabArchive {
+			msgTS := msg.GetTimestamp() / 1000
+			if msgTS > priorLastMessageTS ||
+				(localLatestTS > 0 && msgTS >= priorLastMessageTS && msgTS >= localLatestTS) {
+				allowUnarchive = true
+			}
+		}
+		_, unarchived := catchUp.storeMessageWithUnarchive(convID, conv, msg, allowUnarchive, false, msg.GetTmpID())
+		if unarchived {
+			existingConv.Tab = db.TabInbox
+		}
 	}
 	return true, false
 }
@@ -839,7 +859,10 @@ func (a *App) refreshPendingMediaMessageAttempt(convID, messageID string) (bool,
 			// v2 history is insert-only, so this offers v2 the message only if
 			// it never arrived there; hydrating a stored placeholder stays with
 			// the live channel.
-			catchUp.storeMessage(convID, nil, msg)
+			_, unarchived := catchUp.storeMessageWithUnarchive(convID, nil, msg, true, true, msg.GetTmpID())
+			if unarchived {
+				a.emitConversationsChange()
+			}
 			refreshed, resolved := a.pendingMediaRefreshResolved(msg)
 			return refreshed, resolved
 		}
@@ -887,107 +910,40 @@ func reconcileBatchReachedLocalBoundary(msgs []*gmproto.Message, localLatestTS i
 }
 
 func (a *App) storeConversation(conv *gmproto.Conversation) error {
-	participantsJSON := "[]"
-	var avatarCandidates []db.ContactAvatarCandidate
-	if ps := conv.GetParticipants(); len(ps) > 0 {
-		type pInfo struct {
-			Name      string `json:"name"`
-			Number    string `json:"number"`
-			IsMe      bool   `json:"is_me,omitempty"`
-			ID        string `json:"id,omitempty"` // participant ID, used to resolve reaction actors to names
-			ContactID string `json:"contact_id,omitempty"`
-		}
-		var infos []pInfo
-		for _, p := range ps {
-			info := pInfo{
-				Name:      p.GetFullName(),
-				IsMe:      p.GetIsMe(),
-				ContactID: p.GetContactID(),
-			}
-			if id := p.GetID(); id != nil {
-				info.Number = id.GetNumber()
-				info.ID = id.GetParticipantID()
-			}
-			if info.Number == "" {
-				info.Number = p.GetFormattedNumber()
-			}
-			if !info.IsMe {
-				avatarCandidates = append(avatarCandidates, db.ContactAvatarCandidate{
-					SourcePlatform: "sms",
-					ParticipantID:  info.ID,
-					ContactID:      info.ContactID,
-					PhoneNumber:    info.Number,
-					DisplayName:    info.Name,
-					Source:         "backfill",
-				})
-			}
-			infos = append(infos, info)
-		}
-		if b, err := json.Marshal(infos); err == nil {
-			participantsJSON = string(b)
-		}
-	}
+	dbConv, avatarCandidates := client.BuildConversationSnapshot(conv, "backfill")
 
-	unread := 0
-	if conv.GetUnread() {
-		unread = 1
-	}
-
-	if err := a.Store.ApplyConversationSnapshot(&db.Conversation{
-		ConversationID: conv.GetConversationID(),
-		Name:           conv.GetName(),
-		IsGroup:        conv.GetIsGroupChat(),
-		Participants:   participantsJSON,
-		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000,
-		UnreadCount:    unread,
-	}); err != nil {
+	if err := a.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		return err
 	}
 	a.QueueGoogleAvatarCandidates(avatarCandidates)
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
-	body := client.ExtractMessageBody(msg)
-	senderName, senderNumber := client.ExtractSenderInfo(msg)
+func (a *App) storeMessage(msg *gmproto.Message) bool {
+	stored, _ := a.storeMessageWithUnarchive(msg, false, false, "")
+	return stored
+}
 
-	status := "unknown"
-	if ms := msg.GetMessageStatus(); ms != nil {
-		status = ms.GetStatus().String()
-	}
+func (a *App) storeMessageWithUnarchive(msg *gmproto.Message, allowUnarchive, advanceRecency bool, ignoreExistingID string) (bool, bool) {
+	dbMsg := client.BuildGoogleMessage(msg)
 
-	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    msg.GetTimestamp() / 1000,
-		Status:         status,
-		IsFromMe:       client.MessageIsFromMe(msg),
-		SourcePlatform: "sms",
+	if applied, err := a.Store.ApplyTapback(dbMsg); err != nil {
+		a.Logger.Warn().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to apply tapback")
+	} else if applied {
+		return false, false
 	}
-
-	if media := client.ExtractMediaInfo(msg); media != nil {
-		dbMsg.MediaID = media.MediaID
-		dbMsg.MimeType = media.MimeType
-		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
-	}
-
-	if reactions := client.ExtractReactions(msg); reactions != nil {
-		if b, err := json.Marshal(reactions); err == nil {
-			dbMsg.Reactions = string(b)
-		}
-	}
-	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
 
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.
 	if db.IsEmptyStubMessage(dbMsg) {
-		return
+		return false, false
 	}
 
-	if err := a.Store.UpsertMessage(dbMsg); err != nil {
+	allow := allowUnarchive && !client.GoogleStatusNonConversational(dbMsg.Status)
+	unarchived, err := a.Store.StoreMessageAndMaybeUnarchive(dbMsg, allow, advanceRecency, ignoreExistingID)
+	if err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
+		return false, false
 	}
+	return true, unarchived
 }

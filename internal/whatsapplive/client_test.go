@@ -2794,3 +2794,149 @@ func uint64Ptr(value uint64) *uint64 {
 func boolPtr(value bool) *bool {
 	return &value
 }
+
+func TestHandleMessageUnarchivesLiveOnly(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	customTab, err := store.CreateTab("Work")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	makeEvt := func(phone, id, text string, ts int64) *waevents.Message {
+		return &waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat:     watypes.NewJID(phone, watypes.DefaultUserServer),
+					Sender:   watypes.NewJID(phone, watypes.DefaultUserServer),
+					IsFromMe: false,
+				},
+				ID:        id,
+				PushName:  "Peer",
+				Timestamp: time.UnixMilli(ts),
+			},
+			Message: &waE2E.Message{Conversation: strPtr(text)},
+		}
+	}
+
+	bridge := &Bridge{store: store, client: &whatsmeow.Client{}, logger: zerolog.Nop()}
+
+	seed := func(phone, tab string) string {
+		convID := "whatsapp:" + phone + "@s.whatsapp.net"
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           phone,
+			LastMessageTS:  1000,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("seed conv: %v", err)
+		}
+		if err := store.SetConversationTab(convID, tab); err != nil {
+			t.Fatalf("set tab: %v", err)
+		}
+		return convID
+	}
+
+	// History sync must not unarchive.
+	histConv := seed("15550000001", db.TabArchive)
+	bridge.handleMessageWithoutIngress(makeEvt("15550000001", "hist-1", "old msg", 2000))
+	if got, _ := store.GetConversation(histConv); got.Tab != db.TabArchive {
+		t.Fatalf("history sync tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Re-delivering an already-stored message must not unarchive.
+	redeliverConv := seed("15550000002", db.TabArchive)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:dup-1",
+		ConversationID: redeliverConv,
+		Body:           "already stored",
+		TimestampMS:    1000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "dup-1",
+	}); err != nil {
+		t.Fatalf("seed msg: %v", err)
+	}
+	bridge.handleMessage(makeEvt("15550000002", "dup-1", "already stored", 2000))
+	if got, _ := store.GetConversation(redeliverConv); got.Tab != db.TabArchive {
+		t.Fatalf("redeliver tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Reaction must not unarchive.
+	reactConv := seed("15550000003", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000003", watypes.DefaultUserServer),
+			},
+			ID:        "react-1",
+			Timestamp: time.UnixMilli(2000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{ID: strPtr("missing")},
+				Text: strPtr("👍"),
+			},
+		},
+	})
+	if got, _ := store.GetConversation(reactConv); got.Tab != db.TabArchive {
+		t.Fatalf("reaction tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Live new message unarchives archive tab, leaves custom tab untouched.
+	liveConv := seed("15550000004", db.TabArchive)
+	bridge.handleMessage(makeEvt("15550000004", "live-1", "hello now", 2000))
+	if got, _ := store.GetConversation(liveConv); got.Tab != db.TabInbox {
+		t.Fatalf("live message tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// Older out-of-order live message (< prior LastMessageTS) must not unarchive.
+	staleLiveConv := seed("15550000006", db.TabArchive)
+	bridge.handleMessage(makeEvt("15550000006", "stale-live-1", "older frame", 500))
+	if got, _ := store.GetConversation(staleLiveConv); got.Tab != db.TabArchive {
+		t.Fatalf("stale live message tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Control notifications (pin/keep in chat) must not unarchive.
+	pinConv := seed("15550000007", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000007", watypes.DefaultUserServer),
+			},
+			ID:        "pin-1",
+			Timestamp: time.UnixMilli(2000),
+		},
+		Message: &waE2E.Message{
+			PinInChatMessage: &waE2E.PinInChatMessage{
+				Key: &waCommon.MessageKey{ID: strPtr("target-1")},
+			},
+		},
+	})
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000007", watypes.DefaultUserServer),
+			},
+			ID:        "keep-1",
+			Timestamp: time.UnixMilli(2100),
+		},
+		Message: &waE2E.Message{
+			KeepInChatMessage: &waE2E.KeepInChatMessage{
+				Key: &waCommon.MessageKey{ID: strPtr("target-1")},
+			},
+		},
+	})
+	if got, _ := store.GetConversation(pinConv); got.Tab != db.TabArchive {
+		t.Fatalf("pin/keep control notification tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	customConv := seed("15550000005", customTab.TabID)
+	bridge.handleMessage(makeEvt("15550000005", "live-2", "hello custom", 2000))
+	if got, _ := store.GetConversation(customConv); got.Tab != customTab.TabID {
+		t.Fatalf("custom tab = %q, want %q", got.Tab, customTab.TabID)
+	}
+}

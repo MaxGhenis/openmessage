@@ -245,7 +245,7 @@ func (p *Projector) projectMessageRow(
 		// body/time heuristic just to emit the documented residual-race WARN.
 		// Correct TmpID identity preserves the normal delete-swap reconciliation.
 	}
-	if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
+	if err := p.Legacy.RecordProjectedOutgoingMessage(legacyMessage, row.OutboxID); err != nil {
 		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 	}
 	if p.Events != nil {

@@ -28,6 +28,7 @@ type Conversation struct {
 	IsFavorite         bool   `json:"is_favorite,omitempty"`
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	KeepArchived       bool   `json:"-"`                           // remote KEEP_ARCHIVED/SPAM/BLOCKED/TRASH lock suppresses auto-unarchive
 }
 
 type Message struct {
@@ -334,7 +335,12 @@ func (s *Store) migrate() error {
 		last_message_ts INTEGER NOT NULL DEFAULT 0,
 		unread_count INTEGER NOT NULL DEFAULT 0,
 		notification_mode TEXT NOT NULL DEFAULT 'all',
-		tab TEXT NOT NULL DEFAULT ''
+		tab TEXT NOT NULL DEFAULT '',
+		keep_archived INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS v2_projected_outbox (
+		outbox_id TEXT PRIMARY KEY
 	);
 
 	CREATE TABLE IF NOT EXISTS tabs (
@@ -425,6 +431,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE conversations ADD COLUMN keep_archived INTEGER NOT NULL DEFAULT 0",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
