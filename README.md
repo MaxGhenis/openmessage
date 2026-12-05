@@ -20,6 +20,7 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 
 - **Go 1.22+** ([install](https://go.dev/dl/))
 - **Google Messages** on your Android phone
+- **FFmpeg with `libx264` (optional, for WhatsApp GIF sending):** WhatsApp requires animated GIFs to be packaged as silent H.264/MP4 (`GifPlayback`). Docker builds include `ffmpeg` automatically; on macOS/desktop installs, run `brew install ffmpeg` (or set `OPENMESSAGE_FFMPEG_PATH`) if not already installed. Without `ffmpeg`, SMS/RCS and Signal GIF sending continue to work while WhatsApp GIF sends fail fast cleanly before queueing.
 
 ### 1. Clone and build
 
@@ -221,6 +222,7 @@ The macOS app target lives under `OpenMessage/`.
 | `OPENMESSAGES_MACOS_NOTIFICATIONS` | interactive macOS `serve` sessions only | Enable/disable native macOS notifications for fresh inbound live messages (`1`/`0`). Click-through opens the matching thread when `terminal-notifier` is available. The macOS app sets this to `0` and posts its own notifications (with tap-to-open and active-thread suppression) instead. |
 | `OPENMESSAGES_SIGNAL_TMP_SWEEP` | enabled | Set to `0` to disable the cleanup of stale signal-cli temp directories (the app-owned run dirs plus `libsignal*` dirs older than 24h that pre-v0.2.10 builds leaked into the system temp dir — see #27). |
 | `OPENMESSAGES_SIGNAL_CLI` | auto-detected `signal-cli` | Optional path to a specific `signal-cli` binary. |
+| `OPENMESSAGE_FFMPEG_PATH` | auto-detected `ffmpeg` | Optional path to an `ffmpeg` binary (must include `libx264`) for converting WhatsApp animated GIFs to silent H.264 MP4s. On macOS, `/opt/homebrew/bin/ffmpeg` and `/usr/local/bin/ffmpeg` are also probed automatically. |
 | `OPENMESSAGES_GOOGLE_AVATAR_SYNC` | enabled | Set to `0` to disable Google contact avatar sync. The older singular `OPENMESSAGE_GOOGLE_AVATAR_SYNC` name is also accepted. |
 | `OPENMESSAGES_EXPORT_DIR` | `~/Documents/OpenMessage` | Directory for `generate_viz` / `render_story` HTML outputs and photo inputs when using the default confined export mode. |
 | `OPENMESSAGES_ALLOW_ANY_EXPORT_PATH` | unset (off) | Set to `1`/`true`/`yes`/`on` to allow viz/story tools to read photos from, or write HTML to, arbitrary local paths. |

@@ -59,6 +59,11 @@ var ErrTemporaryBanActive = errors.New("whatsapp temporary ban is still active")
 // an ambiguous dispatch.
 var ErrSendNotDispatched = errors.New("whatsapp send was not dispatched")
 
+// ErrMediaCanceledPreDispatch marks a media send whose caller context was
+// canceled before whatsmeow's SendMessage dispatch call began, letting HTTP
+// handlers safely release idempotency claims without risking duplicate sends.
+var ErrMediaCanceledPreDispatch = errors.New("whatsapp media send canceled before dispatch")
+
 // ErrMediaNotDispatched is a forward-compat alias for the pre-rename exported
 // symbol; no in-tree caller remains, but removing an exported marker would be
 // a gratuitous API break.
@@ -1454,12 +1459,32 @@ type sendMediaResult struct {
 	client    *whatsmeow.Client
 	caption   string
 	replyToID string
+	mime      string
+	isGIF     bool
+}
+
+func storedWhatsAppGIFMIME(rawMIME string) string {
+	trimmed := strings.TrimSpace(rawMIME)
+	if trimmed == "" {
+		return "video/mp4; gif=1"
+	}
+	if strings.Contains(strings.ToLower(trimmed), "gif=1") {
+		return trimmed
+	}
+	return trimmed + "; gif=1"
 }
 
 // SendMediaRequest sends media with a stable caller-owned request ID and
 // returns the transport identity used by the v2 dispatch path.
 func (b *Bridge) SendMediaRequest(conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (remoteID string, ts time.Time, err error) {
+	return b.SendMediaRequestContext(context.Background(), conversationID, data, filename, mime, caption, replyToID, requestID)
+}
+
+// SendMediaRequestContext sends media with a stable caller-owned request ID
+// under caller cancellation/deadline control.
+func (b *Bridge) SendMediaRequestContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (remoteID string, ts time.Time, err error) {
 	result, err := b.sendMediaRequest(
+		ctx,
 		conversationID,
 		data,
 		filename,
@@ -1476,10 +1501,14 @@ func (b *Bridge) SendMediaRequest(conversationID string, data []byte, filename, 
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	return b.SendMediaContext(context.Background(), conversationID, data, filename, mime, caption, replyToID)
+}
+
+func (b *Bridge) SendMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 	// Both APIs share the rich core because the legacy wrapper must retain the
 	// upload metadata used to assemble its persisted db.Message. An empty ID
 	// preserves its single GenerateMessageID call at the pre-send boundary.
-	result, err := b.sendMediaRequest(conversationID, data, filename, mime, caption, replyToID, "", false)
+	result, err := b.sendMediaRequest(ctx, conversationID, data, filename, mime, caption, replyToID, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -1493,6 +1522,10 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 			senderNumber = jidToPhone(*result.client.Store.ID)
 		}
 	}
+	storedMIME := result.mime
+	if result.isGIF {
+		storedMIME = storedWhatsAppGIFMIME(result.mime)
+	}
 
 	return &db.Message{
 		MessageID:      "whatsapp:" + result.remoteID,
@@ -1504,7 +1537,7 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 		Status:         "sent",
 		IsFromMe:       true,
 		MediaID:        encodeStoredMediaRef(storedMediaRefFromUpload(result.upload)),
-		MimeType:       mime,
+		MimeType:       storedMIME,
 		DecryptionKey:  encodeBytes(result.upload.MediaKey),
 		ReplyToID:      result.replyToID,
 		SourcePlatform: "whatsapp",
@@ -1512,7 +1545,16 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 	}, nil
 }
 
-func (b *Bridge) sendMediaRequest(conversationID string, data []byte, filename, mime, caption, replyToID string, requestID watypes.MessageID, markPreDispatch bool) (sendMediaResult, error) {
+func (b *Bridge) sendMediaRequest(parentCtx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string, requestID watypes.MessageID, markPreDispatch bool) (sendMediaResult, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
+		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
+	}
 	if conversationID == "" || len(data) == 0 {
 		return sendMediaResult{}, markSendNotDispatched(errors.New("conversation_id and file are required"), markPreDispatch)
 	}
@@ -1522,9 +1564,15 @@ func (b *Bridge) sendMediaRequest(conversationID string, data []byte, filename, 
 	if err != nil {
 		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
-	mediaType, err := mediaTypeForMIME(mime)
-	if err != nil {
-		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
+	isGIF := isWhatsAppGIFInput(mime, data)
+	var mediaType whatsmeow.MediaType
+	if isGIF {
+		mediaType = whatsmeow.MediaVideo
+	} else {
+		mediaType, err = mediaTypeForMIME(mime)
+		if err != nil {
+			return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
+		}
 	}
 
 	cli, err := b.ensureSendClient()
@@ -1532,21 +1580,60 @@ func (b *Bridge) sendMediaRequest(conversationID string, data []byte, filename, 
 		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
 
-	uploadCtx, cancelUpload := context.WithTimeout(context.Background(), 90*time.Second)
+	uploadData := data
+	actualMIME := mime
+	var preparedGIF preparedWhatsAppGIF
+	if isGIF {
+		preparedGIF, err = transcodeGIFToWhatsAppMP4(parentCtx, data, mime)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				err = markMediaCanceledPreDispatch(err)
+			} else if errors.Is(err, context.DeadlineExceeded) && parentCtx.Err() == nil {
+				err = fmt.Errorf("%w: GIF transcoding exceeded %s timeout", ErrMediaUnsupported, whatsappGIFTranscodeTimeout)
+			}
+			return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
+		}
+		uploadData = preparedGIF.mp4Data
+		actualMIME = "video/mp4"
+	}
+	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
+		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
+	}
+
+	uploadCtx, cancelUpload := context.WithTimeout(parentCtx, 90*time.Second)
 	defer cancelUpload()
 
-	upload, err := uploadMedia(cli, uploadCtx, data, mediaType)
+	upload, err := uploadMedia(cli, uploadCtx, uploadData, mediaType)
 	if err != nil {
 		b.reportConnectionError(err)
-		return sendMediaResult{}, markSendNotDispatched(fmt.Errorf("upload WhatsApp media: %w", err), markPreDispatch)
+		wrapped := fmt.Errorf("upload WhatsApp media: %w", err)
+		if errors.Is(err, context.Canceled) {
+			wrapped = markMediaCanceledPreDispatch(wrapped)
+		}
+		return sendMediaResult{}, markSendNotDispatched(wrapped, markPreDispatch)
+	}
+	if err := parentCtx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			err = markMediaCanceledPreDispatch(err)
+		}
+		return sendMediaResult{}, markSendNotDispatched(err, markPreDispatch)
 	}
 	if requestID == "" {
 		requestID = cli.GenerateMessageID()
 	}
-	sendCtx, cancelSend := context.WithTimeout(context.Background(), 45*time.Second)
+	sendCtx, cancelSend := context.WithTimeout(parentCtx, 45*time.Second)
 	defer cancelSend()
 
-	resp, err := sendTextMessage(cli, sendCtx, chatJID, outgoingMediaMessage(upload, mime, filename, mediaType, caption, replyToID), whatsmeow.SendRequestExtra{
+	var wireMsg *waE2E.Message
+	if isGIF {
+		wireMsg = outgoingGIFMessage(upload, preparedGIF, caption, replyToID)
+	} else {
+		wireMsg = outgoingMediaMessage(upload, actualMIME, filename, mediaType, caption, replyToID)
+	}
+	resp, err := sendTextMessage(cli, sendCtx, chatJID, wireMsg, whatsmeow.SendRequestExtra{
 		ID: requestID,
 	})
 	if err != nil {
@@ -1570,6 +1657,8 @@ func (b *Bridge) sendMediaRequest(conversationID string, data []byte, filename, 
 		client:    cli,
 		caption:   caption,
 		replyToID: replyToID,
+		mime:      actualMIME,
+		isGIF:     isGIF,
 	}, nil
 }
 
@@ -1595,6 +1684,25 @@ func (e sendNotDispatchedError) Unwrap() error { return e.cause }
 
 func (e sendNotDispatchedError) Is(target error) bool {
 	return target == ErrSendNotDispatched
+}
+
+type preDispatchCancelError struct {
+	cause error
+}
+
+func markMediaCanceledPreDispatch(err error) error {
+	if err == nil || errors.Is(err, ErrMediaCanceledPreDispatch) {
+		return err
+	}
+	return preDispatchCancelError{cause: err}
+}
+
+func (e preDispatchCancelError) Error() string { return e.cause.Error() }
+
+func (e preDispatchCancelError) Unwrap() error { return e.cause }
+
+func (e preDispatchCancelError) Is(target error) bool {
+	return target == ErrMediaCanceledPreDispatch
 }
 
 // ErrReadReceiptSenderUnknown reports a read receipt for group messages whose
@@ -3908,13 +4016,17 @@ func extractStoredMediaRef(msg *waE2E.Message) (storedMediaRef, []byte, string, 
 		}, part.GetMediaKey(), part.GetMimetype(), true
 	case msg.GetVideoMessage() != nil:
 		part := msg.GetVideoMessage()
+		mimeType := part.GetMimetype()
+		if part.GetGifPlayback() {
+			mimeType = storedWhatsAppGIFMIME(mimeType)
+		}
 		return storedMediaRef{
 			URL:           strings.TrimSpace(part.GetURL()),
 			DirectPath:    strings.TrimSpace(part.GetDirectPath()),
 			FileSHA256:    encodeBytes(part.GetFileSHA256()),
 			FileEncSHA256: encodeBytes(part.GetFileEncSHA256()),
 			FileLength:    part.GetFileLength(),
-		}, part.GetMediaKey(), part.GetMimetype(), true
+		}, part.GetMediaKey(), mimeType, true
 	case msg.GetAudioMessage() != nil:
 		part := msg.GetAudioMessage()
 		return storedMediaRef{
@@ -4019,6 +4131,9 @@ func extractMessageBody(msg *waE2E.Message) string {
 	case msg.GetImageMessage() != nil:
 		return firstNonEmpty(strings.TrimSpace(msg.GetImageMessage().GetCaption()), "[Photo]")
 	case msg.GetVideoMessage() != nil:
+		if msg.GetVideoMessage().GetGifPlayback() {
+			return firstNonEmpty(strings.TrimSpace(msg.GetVideoMessage().GetCaption()), "[GIF]")
+		}
 		return firstNonEmpty(strings.TrimSpace(msg.GetVideoMessage().GetCaption()), "[Video]")
 	case msg.GetPtvMessage() != nil:
 		// PTV = "push-to-video", the short round video clips WhatsApp added
