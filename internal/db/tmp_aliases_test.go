@@ -474,4 +474,29 @@ func TestCycle2AliasReplayIsolationMIMEAndOver24hRepair(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM outgoing_tmp_aliases WHERE wire_tmp_id = 'v2-old-pending' AND echoed_message_id = ''`).Scan(&pendingAliasCount); err != nil || pendingAliasCount != 1 {
 		t.Fatalf("over-24h pending alias count = %d (err=%v), want preserved 1", pendingAliasCount, err)
 	}
+
+	// 5. Retrying a placeholder whose earlier attempt stored OUTGOING_FAILED must
+	// delete that stale row when an untagged out-of-order echo arrives mid-dispatch.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_draft_retry1", ConversationID: "202", Body: "retry me", IsFromMe: true, Status: "OUTGOING_FAILED:FAILURE_2", TimestampMS: 8000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias("wire-retry-1", "tmp_draft_retry1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-retry-1", ConversationID: "202", Body: "retry me", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 8300,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRetry, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID: "tmp_draft_retry1", ConversationID: "202", Body: "retry me", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 8200,
+	}, "wire-retry-1", "")
+	if err != nil || resolvedRetry != "canon-retry-1" {
+		t.Fatalf("retry resolved = (%q, %v), want canon-retry-1", resolvedRetry, err)
+	}
+	if stale, _ := store.GetMessageByID("tmp_draft_retry1"); stale != nil {
+		t.Fatalf("stale OUTGOING_FAILED placeholder tmp_draft_retry1 survived retry resolution: %+v", stale)
+	}
 }

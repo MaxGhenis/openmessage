@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,14 @@ import (
 )
 
 func newMockGoogleWebClient(t *testing.T, conversationID string) (*libgm.Client, func() []*gmproto.SendMessageRequest) {
+	return newMockGoogleWebClientWithHook(t, conversationID, nil)
+}
+
+func newMockGoogleWebClientWithHook(
+	t *testing.T,
+	conversationID string,
+	onSend func(*gmproto.SendMessageRequest) gmproto.SendMessageResponse_Status,
+) (*libgm.Client, func() []*gmproto.SendMessageRequest) {
 	t.Helper()
 
 	auth := libgm.NewAuthData()
@@ -104,8 +113,12 @@ func newMockGoogleWebClient(t *testing.T, conversationID string) (*libgm.Client,
 					capturedReq = append(capturedReq, &sendReq)
 					capturedMu.Unlock()
 
+					status := gmproto.SendMessageResponse_SUCCESS
+					if onSend != nil {
+						status = onSend(&sendReq)
+					}
 					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_MESSAGE, &gmproto.SendMessageResponse{
-						Status: gmproto.SendMessageResponse_SUCCESS,
+						Status: status,
 					}))
 				}
 
@@ -325,5 +338,89 @@ func TestGoogleSendKeyNamespacesPreventCollisions(t *testing.T) {
 			t.Fatalf("invalid or duplicate wireTmpID %q", wid)
 		}
 		seenWire[wid] = true
+	}
+}
+
+func TestDraftSendRetryAfterRejectionAndUntaggedOutOfOrderEcho(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "draft-retry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-draft-retry"
+	const draftID = "draft-retry-1"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Draft Retry", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDraft(&db.Draft{
+		DraftID: draftID, ConversationID: convID, Body: "draft retry body", CreatedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	eventHandler := &client.EventHandler{Store: store, Logger: zerolog.Nop()}
+	attempt := 0
+	nowMS := time.Now().UnixMilli()
+	gmCli, _ := newMockGoogleWebClientWithHook(t, convID, func(req *gmproto.SendMessageRequest) gmproto.SendMessageResponse_Status {
+		attempt++
+		if attempt == 1 {
+			return gmproto.SendMessageResponse_FAILURE_2
+		}
+		// Retry attempt: untagged canonical echo arrives mid-SendMessage before RecordOutgoingMessageForWireTmpID.
+		eventHandler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "canon-draft-retry",
+				ConversationID: convID,
+				Timestamp:      (nowMS + 200) * 1000,
+				TmpID:          "",
+				SenderParticipant: &gmproto.Participant{
+					IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550100100"},
+				},
+				MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "draft retry body"}},
+				}},
+			},
+		})
+		return gmproto.SendMessageResponse_SUCCESS
+	})
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	postDraft := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/drafts/send", strings.NewReader(`{"draft_id":"`+draftID+`","body":"draft retry body"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Rejected attempt persists OUTGOING_FAILED under tmp_draft_<draftID> and releases draft claim.
+	if rec := postDraft(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("first draft send status = %d (%s), want 502", rec.Code, rec.Body.String())
+	}
+	if failedRow, err := store.GetMessageByID("tmp_draft_" + draftID); err != nil || failedRow == nil || !strings.HasPrefix(failedRow.Status, "OUTGOING_FAILED") {
+		t.Fatalf("expected OUTGOING_FAILED row for failed draft send, got row=%+v err=%v", failedRow, err)
+	}
+
+	// 2. Retry succeeds while untagged echo arrives out of order: stale OUTGOING_FAILED row must be deleted.
+	if rec := postDraft(); rec.Code != http.StatusOK {
+		t.Fatalf("retry draft send status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	if stale, err := store.GetMessageByID("tmp_draft_" + draftID); err != nil || stale != nil {
+		t.Fatalf("stale failed draft placeholder survived retry: stale=%+v err=%v", stale, err)
+	}
+	msgs, err := store.GetMessagesByConversation(convID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "canon-draft-retry" {
+		t.Fatalf("thread messages = %+v, want only canon-draft-retry", msgs)
+	}
+	if drafts, err := store.ListDrafts(convID); err != nil || len(drafts) != 0 {
+		t.Fatalf("draft should be deleted after retry success: drafts=%+v err=%v", drafts, err)
 	}
 }

@@ -162,6 +162,11 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 			return "", rerr
 		}
 		if resolved {
+			if m.MessageID != "" && m.MessageID != echoedID {
+				if _, err := s.deleteMessages(tx, `message_id = ? AND conversation_id = ?`, m.MessageID, m.ConversationID); err != nil {
+					return "", err
+				}
+			}
 			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
 				return "", err
 			}
