@@ -420,10 +420,7 @@ func streamDecodeWebPRun(
 	var stderr boundedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return reuseBuf, ctxErr
-		}
-		return reuseBuf, fmt.Errorf("%w: start WebP decoder: %v", ErrMediaUnsupported, err)
+		return reuseBuf, classifyFFmpegError(err, stderr.String(), ctx.Err(), "start WebP decoder")
 	}
 
 	writeDone := make(chan error, 1)
@@ -477,15 +474,12 @@ func streamDecodeWebPRun(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return reuseBuf, ctxErr
 		}
+		if waitErr != nil {
+			return reuseBuf, classifyFFmpegError(waitErr, stderr.String(), ctx.Err(), "decode animated WebP frames")
+		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			detail = ": " + detail
-		}
-		if waitErr != nil {
-			return reuseBuf, fmt.Errorf("%w: decode animated WebP frames: %v%s (%v)", ErrMediaUnsupported, waitErr, detail, readErr)
-		}
-		if detail != "" {
-			return reuseBuf, fmt.Errorf("%w: %v%s", ErrMediaUnsupported, readErr, detail)
+			return reuseBuf, fmt.Errorf("%w: %v: %s", ErrMediaUnsupported, readErr, detail)
 		}
 		return reuseBuf, readErr
 	}
@@ -499,14 +493,10 @@ func streamDecodeWebPRun(
 		return reuseBuf, ctxErr
 	}
 	if waitErr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			detail = ": " + detail
-		}
-		return reuseBuf, fmt.Errorf("%w: decode animated WebP frames: %v%s", ErrMediaUnsupported, waitErr, detail)
+		return reuseBuf, classifyFFmpegError(waitErr, stderr.String(), ctx.Err(), "decode animated WebP frames")
 	}
 	if writeErr != nil {
-		return reuseBuf, fmt.Errorf("%w: feed animated WebP frames: %v", ErrMediaUnsupported, writeErr)
+		return reuseBuf, fmt.Errorf("%w: feed animated WebP frames: %v", ErrMediaTranscodeTransient, writeErr)
 	}
 	if extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		return reuseBuf, fmt.Errorf("%w: unexpected trailing data from WebP decoder", ErrMediaUnsupported)
@@ -745,11 +735,7 @@ func writeMatroskaRGBAFrame(w io.Writer, hdrBuf *[]byte, ptsMS, durMS uint64, rg
 	return err
 }
 
-func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, data []byte, _, outputPath, thumbPath string) (fallbackW, fallbackH, fallbackSec uint32, err error) {
-	parsed, err := parseAnimatedWebP(data)
-	if err != nil {
-		return 0, 0, 0, err
-	}
+func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, parsed parsedAnimatedWebP, outputPath, thumbPath string) (fallbackW, fallbackH, fallbackSec uint32, err error) {
 	fallbackW = uint32(((parsed.canvasW + 1) / 2) * 2)
 	fallbackH = uint32(((parsed.canvasH + 1) / 2) * 2)
 	var totalMS uint64
@@ -779,10 +765,7 @@ func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, data []b
 	var encStderr boundedBuffer
 	encCmd.Stderr = &encStderr
 	if err := encCmd.Start(); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, 0, 0, ctxErr
-		}
-		return 0, 0, 0, fmt.Errorf("%w: start WebP MP4 encoder: %v", ErrMediaUnsupported, err)
+		return 0, 0, 0, classifyFFmpegError(err, encStderr.String(), ctx.Err(), "start WebP MP4 encoder")
 	}
 	encDone := make(chan error, 1)
 	go func() {
@@ -850,13 +833,9 @@ func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, data []b
 				return 0, 0, 0, ctxErr
 			}
 			if encWaitErr != nil {
-				detail := strings.TrimSpace(encStderr.String())
-				if detail != "" {
-					detail = ": " + detail
-				}
-				return 0, 0, 0, fmt.Errorf("%w: encode animated WebP to WhatsApp MP4: %v%s", ErrMediaUnsupported, encWaitErr, detail)
+				return 0, 0, 0, classifyFFmpegError(encWaitErr, encStderr.String(), ctx.Err(), "encode animated WebP to WhatsApp MP4")
 			}
-			return 0, 0, 0, fmt.Errorf("%w: write animated WebP frames to encoder: %v", ErrMediaUnsupported, encWriteErr)
+			return 0, 0, 0, fmt.Errorf("%w: write animated WebP frames to encoder: %v", ErrMediaTranscodeTransient, encWriteErr)
 		}
 		encCancel()
 		<-encDone
@@ -877,14 +856,10 @@ func transcodeAnimatedWebPToMP4(ctx context.Context, ffmpegPath string, data []b
 		return 0, 0, 0, ctxErr
 	}
 	if encWaitErr != nil {
-		detail := strings.TrimSpace(encStderr.String())
-		if detail != "" {
-			detail = ": " + detail
-		}
-		return 0, 0, 0, fmt.Errorf("%w: encode animated WebP to WhatsApp MP4: %v%s", ErrMediaUnsupported, encWaitErr, detail)
+		return 0, 0, 0, classifyFFmpegError(encWaitErr, encStderr.String(), ctx.Err(), "encode animated WebP to WhatsApp MP4")
 	}
 	if encWriteErr != nil {
-		return 0, 0, 0, fmt.Errorf("%w: finish animated WebP stream: %v", ErrMediaUnsupported, encWriteErr)
+		return 0, 0, 0, fmt.Errorf("%w: finish animated WebP stream: %v", ErrMediaTranscodeTransient, encWriteErr)
 	}
 	return fallbackW, fallbackH, fallbackSec, nil
 }
