@@ -127,7 +127,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 
 		switch conv.SourcePlatform {
 		case "whatsapp":
-			if whatsapplive.RequiresGIFTranscoder(mimeType, data) && !whatsapplive.HasGIFTranscoder() {
+			if whatsapplive.RequiresGIFTranscoder(mimeType, data) && !whatsapplive.HasMediaTranscoder(mimeType, data) {
 				return errorResult("ffmpeg is required on the host to send animated GIFs on WhatsApp"), nil
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -231,7 +231,7 @@ func submitV2MediaFile(
 		return errorResult(fmt.Sprintf("read file: %v", err))
 	}
 	mimeType = detectMediaMimeType(filename, sniff[:n], mimeType)
-	if sourcePlatform == "whatsapp" && whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasGIFTranscoder() {
+	if sourcePlatform == "whatsapp" && whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasMediaTranscoder(mimeType, sniff[:n]) {
 		return errorResult("ffmpeg is required on the host to send animated GIFs on WhatsApp")
 	}
 

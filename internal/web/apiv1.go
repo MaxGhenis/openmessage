@@ -266,7 +266,7 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "rewind uploaded file: "+seekErr.Error(), http.StatusInternalServerError)
 			return
 		}
-		if whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasGIFTranscoder() {
+		if whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasMediaTranscoder(mimeType, sniff[:n]) {
 			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}

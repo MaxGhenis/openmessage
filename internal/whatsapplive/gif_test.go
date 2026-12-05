@@ -934,6 +934,87 @@ func TestPreflightGIFAndFFmpegClassification(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("animated WebP readiness and FFmpeg error classification", func(t *testing.T) {
+		animWebP := buildTestWebP(
+			struct {
+				id      string
+				payload []byte
+			}{id: "VP8X", payload: makeTestAnimWebPVP8X(32, 24)},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANIM", payload: []byte{0, 0, 0, 0, 0, 0}},
+			struct {
+				id      string
+				payload []byte
+			}{id: "ANMF", payload: makeTestANMFPayload(0, 0, 32, 24, 100, 0, makeTestVP8KeyframeSubchunk(32, 24))},
+		)
+		staticWebP := buildTestWebP(struct {
+			id      string
+			payload []byte
+		}{id: "VP8 ", payload: makeTestVP8KeyframeSubchunk(32, 24)[8:]})
+
+		if !RequiresGIFTranscoder("image/webp", animWebP) {
+			t.Fatal("RequiresGIFTranscoder(animated WebP) = false, want true")
+		}
+		if RequiresGIFTranscoder("image/webp", staticWebP) {
+			t.Fatal("RequiresGIFTranscoder(static WebP) = true, want false")
+		}
+
+		noWebPDec := filepath.Join(t.TempDir(), "ffmpeg-no-webp")
+		if err := os.WriteFile(noWebPDec, []byte("#!/bin/sh\nif [ \"$3\" = \"-encoders\" ]; then echo ' V....D libx264 H.264'; fi\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", noWebPDec)
+		if !HasGIFTranscoder() || HasAnimatedWebPTranscoder() || HasMediaTranscoder("image/webp", animWebP) {
+			t.Fatalf("expected HasGIFTranscoder=true, HasAnimatedWebPTranscoder=false when webp decoder/demuxer omitted")
+		}
+
+		fullMock := filepath.Join(t.TempDir(), "ffmpeg-full-webp")
+		if err := os.WriteFile(fullMock, []byte("#!/bin/sh\ncase \"$3\" in\n-encoders) echo ' V....D libx264 H.264' ;;\n-decoders) echo ' VF...D webp WebP' ;;\n-demuxers) echo ' D   matroska,webm Matroska' ; echo ' D   webp_pipe WebP pipe' ;;\nesac\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", fullMock)
+		if !HasAnimatedWebPTranscoder() || !HasMediaTranscoder("image/webp", animWebP) {
+			t.Fatal("expected HasAnimatedWebPTranscoder and HasMediaTranscoder to succeed when libx264, webp, webp_pipe, matroska are present")
+		}
+
+		cases := []struct {
+			name   string
+			script string
+			want   error
+		}{
+			{
+				name:   "missing webp decoder",
+				script: "#!/bin/sh\necho \"Unknown decoder 'webp'\" >&2\nexit 1\n",
+				want:   ErrMediaTranscoderUnavailable,
+			},
+			{
+				name:   "disk full transient",
+				script: "#!/bin/sh\necho \"No space left on device\" >&2\nexit 1\n",
+				want:   ErrMediaTranscodeTransient,
+			},
+			{
+				name:   "signaled kill transient",
+				script: "#!/bin/sh\nkill -9 $$\n",
+				want:   ErrMediaTranscodeTransient,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				bin := filepath.Join(t.TempDir(), "fake-webp-ffmpeg")
+				if err := os.WriteFile(bin, []byte(tc.script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("OPENMESSAGE_FFMPEG_PATH", bin)
+				_, err := transcodeGIFToMP4(context.Background(), animWebP, "image/webp")
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("transcodeGIFToMP4(animWebP, %s) = %v, want %v", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func encodeTestSingleFrameWebP(t *testing.T, ffmpegPath, outPath, lavfiExpr string, lossless bool) []byte {

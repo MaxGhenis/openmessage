@@ -1024,11 +1024,17 @@ func TestSendGIFToWhatsAppTransientFallbackAnimatedWebPAndCapabilities(t *testin
 	})
 
 	transcoderReady := true
+	animatedWebPReady := true
 	var gotContext context.Context
+	var gotSentMIME string
+	var gotSentData []byte
 	ts := newTestServerWithOptions(t, APIOptions{
-		WhatsAppGIFTranscoderReady: func() bool { return transcoderReady },
+		WhatsAppGIFTranscoderReady:          func() bool { return transcoderReady },
+		WhatsAppAnimatedWebPTranscoderReady: func() bool { return transcoderReady && animatedWebPReady },
 		SendWhatsAppMediaContext: func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 			gotContext = ctx
+			gotSentMIME = mime
+			gotSentData = append([]byte(nil), data...)
 			return &db.Message{
 				MessageID:      "whatsapp:ok",
 				ConversationID: conversationID,
@@ -1041,6 +1047,32 @@ func TestSendGIFToWhatsAppTransientFallbackAnimatedWebPAndCapabilities(t *testin
 			}, nil
 		},
 	})
+
+	readWhatsAppCaps := func(t *testing.T) (sendGIF, animatedWebP bool) {
+		t.Helper()
+		statusResp, err := http.Get(ts.server.URL + "/api/status")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer statusResp.Body.Close()
+		var statusPayload struct {
+			Capabilities struct {
+				WhatsApp struct {
+					SendGIF      bool `json:"send_gif"`
+					AnimatedWebP bool `json:"animated_webp"`
+				} `json:"whatsapp"`
+			} `json:"capabilities"`
+		}
+		if err := json.NewDecoder(statusResp.Body).Decode(&statusPayload); err != nil {
+			t.Fatal(err)
+		}
+		return statusPayload.Capabilities.WhatsApp.SendGIF, statusPayload.Capabilities.WhatsApp.AnimatedWebP
+	}
+
+	// 0. Ready transcoder exposes both send_gif=true and animated_webp=true.
+	if gotGIF, gotWebP := readWhatsAppCaps(t); !gotGIF || !gotWebP {
+		t.Fatalf("ready capabilities = (send_gif=%v, animated_webp=%v), want (true, true)", gotGIF, gotWebP)
+	}
 
 	// 1. Transient 503 from fallback_gif_url returns 503 without falling back to animated WebP.
 	fallbackStatus = http.StatusServiceUnavailable
@@ -1057,9 +1089,9 @@ func TestSendGIFToWhatsAppTransientFallbackAnimatedWebPAndCapabilities(t *testin
 		t.Fatalf("503 fallback error status = %d, want 503 (must not fall back to WebP)", resp503.StatusCode)
 	}
 
-	// 2. Permanent 404 from fallback_gif_url + animated WebP primary returns 422 on GIF-only PR.
+	// 2. Permanent 404 from fallback_gif_url falls back to animated WebP primary and sends 200.
 	fallbackStatus = http.StatusNotFound
-	resp422, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+	respFallbackOK, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
 		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
 		"url": "https://media.klipy.com/fake/animated.webp",
 		"fallback_gif_url": "https://media.klipy.com/fake/flaky.gif"
@@ -1067,32 +1099,75 @@ func TestSendGIFToWhatsAppTransientFallbackAnimatedWebPAndCapabilities(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp422.Body.Close()
-	if resp422.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("animated WebP fallback exhaustion status = %d, want 422", resp422.StatusCode)
+	respFallbackOK.Body.Close()
+	if respFallbackOK.StatusCode != http.StatusOK {
+		t.Fatalf("animated WebP fallback status = %d, want 200", respFallbackOK.StatusCode)
 	}
-	_ = gotContext
+	if gotSentMIME != "image/webp" || string(gotSentData) != animWebP {
+		t.Fatalf("sent (%q, %d bytes), want animated WebP (%d bytes)", gotSentMIME, len(gotSentData), len(animWebP))
+	}
 
-	// 3. Missing ffmpeg exposes send_gif=false on /api/status and returns 501 pre-download.
-	transcoderReady = false
-	statusResp, err := http.Get(ts.server.URL + "/api/status")
+	// 3. Direct animated WebP send without fallback_gif_url succeeds 200.
+	gotSentMIME = ""
+	gotSentData = nil
+	respDirectOK, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/fake/animated.webp"
+	}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer statusResp.Body.Close()
-	var statusPayload struct {
-		Capabilities struct {
-			WhatsApp struct {
-				SendGIF      bool `json:"send_gif"`
-				AnimatedWebP bool `json:"animated_webp"`
-			} `json:"whatsapp"`
-		} `json:"capabilities"`
+	respDirectOK.Body.Close()
+	if respDirectOK.StatusCode != http.StatusOK {
+		t.Fatalf("direct animated WebP status = %d, want 200", respDirectOK.StatusCode)
 	}
-	if err := json.NewDecoder(statusResp.Body).Decode(&statusPayload); err != nil {
+	if gotSentMIME != "image/webp" || string(gotSentData) != animWebP {
+		t.Fatalf("direct sent (%q, %d bytes), want animated WebP", gotSentMIME, len(gotSentData))
+	}
+	_ = gotContext
+
+	// 4. GIF-only FFmpeg (lacking WebP decoder) sets send_gif=true, animated_webp=false, and returns 501 for animated WebP.
+	animatedWebPReady = false
+	if gotGIF, gotWebP := readWhatsAppCaps(t); !gotGIF || gotWebP {
+		t.Fatalf("partial capabilities = (send_gif=%v, animated_webp=%v), want (true, false)", gotGIF, gotWebP)
+	}
+	respWebP501, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
+		"conversation_id": "whatsapp:15551234567@s.whatsapp.net",
+		"url": "https://media.klipy.com/fake/animated.webp"
+	}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if statusPayload.Capabilities.WhatsApp.SendGIF || statusPayload.Capabilities.WhatsApp.AnimatedWebP {
-		t.Fatalf("capabilities.whatsapp = %+v, want send_gif=false animated_webp=false", statusPayload.Capabilities.WhatsApp)
+	respWebP501.Body.Close()
+	if respWebP501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("animated WebP without WebP decoder status = %d, want 501", respWebP501.StatusCode)
+	}
+
+	var mpBody bytes.Buffer
+	mpWriter := multipart.NewWriter(&mpBody)
+	_ = mpWriter.WriteField("conversation_id", "whatsapp:15551234567@s.whatsapp.net")
+	partHdr := make(textproto.MIMEHeader)
+	partHdr.Set("Content-Disposition", `form-data; name="file"; filename="anim.webp"`)
+	partHdr.Set("Content-Type", "image/webp")
+	part, err := mpWriter.CreatePart(partHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte(animWebP))
+	_ = mpWriter.Close()
+	respSendMedia501, err := http.Post(ts.server.URL+"/api/send-media", mpWriter.FormDataContentType(), &mpBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respSendMedia501.Body.Close()
+	if respSendMedia501.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("/api/send-media animated WebP without WebP decoder status = %d, want 501", respSendMedia501.StatusCode)
+	}
+
+	// 5. Missing ffmpeg exposes send_gif=false animated_webp=false and returns 501 pre-download.
+	transcoderReady = false
+	if gotGIF, gotWebP := readWhatsAppCaps(t); gotGIF || gotWebP {
+		t.Fatalf("capabilities.whatsapp = (send_gif=%v, animated_webp=%v), want (false, false)", gotGIF, gotWebP)
 	}
 
 	resp501, err := http.Post(ts.server.URL+"/api/send-gif", "application/json", strings.NewReader(`{
@@ -1218,5 +1293,29 @@ func TestV1OutboxMediaRejectsWhatsAppGIFWithoutFFmpegBeforeQueueing(t *testing.T
 	responseNoX264 := h.request(t, http.MethodPost, "/api/v1/outbox/media", ct3, body3)
 	if responseNoX264.status != http.StatusNotImplemented {
 		t.Fatalf("POST /api/v1/outbox/media without libx264 status = %d, want 501: %s", responseNoX264.status, string(responseNoX264.body))
+	}
+
+	// Animated WebP on opaque whatsapp-primary conv must also be rejected 501 when FFmpeg lacks WebP decoding.
+	onlyX264 := filepath.Join(t.TempDir(), "ffmpeg-only-x264")
+	if err := os.WriteFile(onlyX264, []byte("#!/bin/sh\nif [ \"$3\" = \"-encoders\" ]; then echo ' V....D libx264 H.264'; fi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", onlyX264)
+	var webpBody bytes.Buffer
+	webpWriter := multipart.NewWriter(&webpBody)
+	_ = webpWriter.WriteField("conversation_id", "opaque-v2-wa-conv")
+	_ = webpWriter.WriteField("idempotency_key", "v2-webp-opaque-wa-no-webp-dec")
+	webpPartHdr := make(textproto.MIMEHeader)
+	webpPartHdr.Set("Content-Disposition", `form-data; name="file"; filename="anim.webp"`)
+	webpPartHdr.Set("Content-Type", "image/webp")
+	webpPart, err := webpWriter.CreatePart(webpPartHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = webpPart.Write([]byte("RIFF\x18\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00ANIM\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+	_ = webpWriter.Close()
+	respWebPNoDec := h.request(t, http.MethodPost, "/api/v1/outbox/media", webpWriter.FormDataContentType(), webpBody.Bytes())
+	if respWebPNoDec.status != http.StatusNotImplemented {
+		t.Fatalf("POST /api/v1/outbox/media animated WebP without webp decoder status = %d, want 501: %s", respWebPNoDec.status, string(respWebPNoDec.body))
 	}
 }

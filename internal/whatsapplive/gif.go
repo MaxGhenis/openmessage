@@ -60,9 +60,10 @@ var (
 	errStopRIFFWalk = errors.New("stop RIFF walk")
 	// gifTranscodeSem bounds concurrent FFmpeg transcodes to keep memory and CPU
 	// spikes controlled under concurrent WhatsApp GIF sends.
-	gifTranscodeSem = make(chan struct{}, maxFFmpegConcurrency)
-	ffmpegCapMu     sync.Mutex
-	ffmpegCapCache  = make(map[ffmpegCapKey]bool)
+	gifTranscodeSem    = make(chan struct{}, maxFFmpegConcurrency)
+	ffmpegCapMu        sync.Mutex
+	ffmpegCapCache     = make(map[ffmpegCapKey]bool)
+	ffmpegWebPCapCache = make(map[ffmpegCapKey]bool)
 )
 
 type ffmpegCapKey struct {
@@ -99,10 +100,29 @@ func HasGIFTranscoder() bool {
 	return ffmpegSupportsLibx264(path)
 }
 
+// HasAnimatedWebPTranscoder reports whether the host ffmpeg supports decoding
+// animated WebPs and encoding WhatsApp MP4s.
+func HasAnimatedWebPTranscoder() bool {
+	path, err := findFFmpegBinary()
+	if err != nil {
+		return false
+	}
+	return ffmpegSupportsLibx264(path) && ffmpegSupportsAnimatedWebP(path)
+}
+
+// HasMediaTranscoder reports whether the host ffmpeg supports transcoding the
+// given WhatsApp GIF or animated WebP payload.
+func HasMediaTranscoder(mime string, data []byte) bool {
+	if isAnimatedWebP(data) {
+		return HasAnimatedWebPTranscoder()
+	}
+	return HasGIFTranscoder()
+}
+
 // RequiresGIFTranscoder reports whether sending the given payload to WhatsApp
-// requires an ffmpeg GIF-to-MP4 transcode on this host.
+// requires an ffmpeg GIF or animated-WebP transcode on this host.
 func RequiresGIFTranscoder(mime string, data []byte) bool {
-	return isWhatsAppGIFInput(mime, data) && !isAnimatedWebP(data)
+	return isWhatsAppGIFInput(mime, data)
 }
 
 // IsAnimatedWebP reports whether data is an animated WebP container.
@@ -177,6 +197,61 @@ func ffmpegSupportsLibx264(ffmpegPath string) bool {
 
 	ffmpegCapMu.Lock()
 	ffmpegCapCache[key] = supported
+	ffmpegCapMu.Unlock()
+	return supported
+}
+
+func ffmpegOutputHasTokens(ffmpegPath string, queryFlag string, required ...string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffmpegPath, "-v", "error", queryFlag).Output()
+	if err != nil {
+		return false
+	}
+	found := make(map[string]bool, len(required))
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		for _, tok := range strings.Split(fields[1], ",") {
+			for _, want := range required {
+				if tok == want {
+					found[want] = true
+				}
+			}
+		}
+	}
+	for _, want := range required {
+		if !found[want] {
+			return false
+		}
+	}
+	return true
+}
+
+func ffmpegSupportsAnimatedWebP(ffmpegPath string) bool {
+	info, err := os.Stat(ffmpegPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	key := ffmpegCapKey{
+		path:        ffmpegPath,
+		size:        info.Size(),
+		modTimeNano: info.ModTime().UnixNano(),
+	}
+	ffmpegCapMu.Lock()
+	if cached, ok := ffmpegWebPCapCache[key]; ok {
+		ffmpegCapMu.Unlock()
+		return cached
+	}
+	ffmpegCapMu.Unlock()
+
+	supported := ffmpegOutputHasTokens(ffmpegPath, "-decoders", "webp") &&
+		ffmpegOutputHasTokens(ffmpegPath, "-demuxers", "webp_pipe", "matroska")
+
+	ffmpegCapMu.Lock()
+	ffmpegWebPCapCache[key] = supported
 	ffmpegCapMu.Unlock()
 	return supported
 }
@@ -473,7 +548,17 @@ func transcodeGIFToMP4(ctx context.Context, data []byte, mime string) (preparedW
 	}
 	isAnimatedWebPInput := isAnimatedWebP(data)
 	var meta gifPreflightMetadata
-	if !isAnimatedWebPInput {
+	var parsedWebP parsedAnimatedWebP
+	if isAnimatedWebPInput {
+		if int64(len(data)) > maxWhatsAppGIFInputBytes {
+			return preparedWhatsAppGIF{}, fmt.Errorf("%w: animated WebP payload exceeds %d MB limit", ErrMediaUnsupported, maxWhatsAppGIFInputBytes>>20)
+		}
+		var err error
+		parsedWebP, err = parseAnimatedWebP(data)
+		if err != nil {
+			return preparedWhatsAppGIF{}, err
+		}
+	} else {
 		var err error
 		meta, err = preflightGIF(data)
 		if err != nil {
@@ -513,7 +598,7 @@ func transcodeGIFToMP4(ctx context.Context, data []byte, mime string) (preparedW
 
 	var fallbackW, fallbackH, fallbackSec uint32
 	if isAnimatedWebPInput {
-		fallbackW, fallbackH, fallbackSec, err = transcodeAnimatedWebPToMP4(encodeCtx, ffmpegPath, data, tmpDir, outputPath, thumbPath)
+		fallbackW, fallbackH, fallbackSec, err = transcodeAnimatedWebPToMP4(encodeCtx, ffmpegPath, parsedWebP, outputPath, thumbPath)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				return preparedWhatsAppGIF{}, fmt.Errorf("%w: animated WebP transcoding exceeded %s timeout", ErrMediaUnsupported, whatsappGIFTranscodeTimeout)
@@ -609,8 +694,9 @@ func classifyFFmpegError(err error, rawStderr string, ctxErr error, op string) e
 
 	switch {
 	case strings.Contains(msg, "unknown encoder"),
+		strings.Contains(msg, "unknown decoder"),
 		strings.Contains(msg, "codec not currently supported"),
-		strings.Contains(msg, "not found") && (strings.Contains(msg, "encoder") || strings.Contains(msg, "filter") || strings.Contains(msg, "protocol")),
+		strings.Contains(msg, "not found") && (strings.Contains(msg, "encoder") || strings.Contains(msg, "decoder") || strings.Contains(msg, "filter") || strings.Contains(msg, "protocol")),
 		strings.Contains(msg, "no such filter"),
 		strings.Contains(msg, "option not found"),
 		strings.Contains(msg, "unrecognized option"):
