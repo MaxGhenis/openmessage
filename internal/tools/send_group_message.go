@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -27,6 +28,22 @@ var getOrCreateGoogleGroupConversationV2 = func(a *app.App, phones []string) (*g
 		return nil, err
 	}
 	return response.GetConversation(), nil
+}
+
+var getOrCreateGoogleGroupConversationLegacy = func(ctx context.Context, cli *client.Client, phones []string) (*gmproto.GetOrCreateConversationResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return cli.GM.GetOrCreateConversation(ctx, &gmproto.GetOrCreateConversationRequest{
+		Numbers: app.NewContactNumbers(phones),
+	})
+}
+
+var sendGoogleGroupMessageLegacy = func(ctx context.Context, cli *client.Client, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return cli.GM.SendMessage(ctx, payload)
 }
 
 func sendGroupMessageTool(v2Enabled ...bool) mcp.Tool {
@@ -68,6 +85,34 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if len(phones) < 2 {
 			return errorResult("phone_numbers must contain at least 2 numbers for a group message"), nil
 		}
+		distinctPhones := make([]string, 0, len(phones))
+		seenIndex := make(map[string]int, len(phones))
+		for _, p := range phones {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				continue
+			}
+			key := trimmed
+			if digits := digitsOnly(trimmed); digits != "" {
+				key = digits
+			}
+			if idx, dup := seenIndex[key]; dup {
+				// Preserve a verified E.164 spelling regardless of input order
+				// when the caller lists both plain and "+" forms of the same number.
+				if _, prevOK := canonicalE164Phone(distinctPhones[idx]); !prevOK {
+					if _, curOK := canonicalE164Phone(trimmed); curOK {
+						distinctPhones[idx] = trimmed
+					}
+				}
+				continue
+			}
+			seenIndex[key] = len(distinctPhones)
+			distinctPhones = append(distinctPhones, trimmed)
+		}
+		if len(distinctPhones) < 2 {
+			return errorResult("phone_numbers must contain at least 2 distinct numbers for a group message"), nil
+		}
+		phones = distinctPhones
 		if v2 != nil {
 			conv, err := getOrCreateGoogleGroupConversationV2(a, phones)
 			if err != nil {
@@ -76,13 +121,23 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 				}
 				return errorResult(fmt.Sprintf("failed to get/create group conversation: %v", err)), nil
 			}
-			if conv == nil {
-				return errorResult("no conversation returned"), nil
+			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
-			if err := upsertGoogleConversation(a, conv); err != nil {
+			if !conv.GetIsGroupChat() {
+				return errorResult("Google Messages returned a direct conversation instead of a group"), nil
+			}
+			targetID := conv.GetConversationID()
+			if v2.V2Primary {
+				ensured, err := ensureV2GoogleConversation(ctx, v2, conv, phones...)
+				if err != nil {
+					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				}
+				targetID = ensured
+			} else if err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 			}
-			return submitV2Text(ctx, a, v2, args, conv.GetConversationID(), message), nil
+			return submitV2Text(ctx, a, v2, args, targetID, message), nil
 		}
 
 		cli := a.GetClient()
@@ -90,9 +145,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult(app.ErrNotConnected), nil
 		}
 
-		convResp, err := cli.GM.GetOrCreateConversation(context.Background(), &gmproto.GetOrCreateConversationRequest{
-			Numbers: app.NewContactNumbers(phones),
-		})
+		convResp, err := getOrCreateGoogleGroupConversationLegacy(ctx, cli, phones)
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
@@ -101,12 +154,15 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		}
 
 		conv := convResp.GetConversation()
-		if conv == nil {
-			return errorResult("no conversation returned"), nil
+		if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+			return errorResult("no conversation ID returned by Google Messages"), nil
+		}
+		if !conv.GetIsGroupChat() {
+			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
 
 		payload := app.BuildSendPayload(conv.GetConversationID(), message, "", "", nil)
-		resp, err := cli.GM.SendMessage(context.Background(), payload)
+		resp, err := sendGoogleGroupMessageLegacy(ctx, cli, payload)
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)

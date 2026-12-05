@@ -501,7 +501,7 @@ func whatsAppIdentity(jid, name string, self bool) bridge.IdentityRef {
 	raw := jid
 	if parsed, err := types.ParseJID(jid); err == nil {
 		parsed = parsed.ToNonAD()
-		if parsed.Server == types.DefaultUserServer && allASCIIDigits(parsed.User) {
+		if strings.EqualFold(parsed.Server, types.DefaultUserServer) && allASCIIDigits(parsed.User) {
 			raw = "+" + parsed.User
 		} else {
 			raw = parsed.String()

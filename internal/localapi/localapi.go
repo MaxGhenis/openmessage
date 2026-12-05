@@ -363,6 +363,44 @@ func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeou
 	}
 }
 
+// ensureConversationTimeout exceeds the daemon's bounded Google lookup
+// (client.WholeCallTimeout = 45s, covering libgm's 35s phone wait plus relay
+// overhead) so MCP receives typed daemon errors instead of timing out first,
+// while preserving caller context cancellation.
+const ensureConversationTimeout = 55 * time.Second
+
+// ConversationTarget mirrors the daemon's /api/new-conversation response.
+type ConversationTarget struct {
+	ConversationID string `json:"conversation_id"`
+	Name           string `json:"name"`
+	SourcePlatform string `json:"source_platform,omitempty"`
+}
+
+// EnsureConversation resolves or creates a conversation on the running daemon
+// via POST /api/new-conversation. recipient may be a phone number or a typed
+// platform address (WhatsApp JID/LID/group, Signal UUID/ACI/group).
+func (c *Client) EnsureConversation(
+	ctx context.Context,
+	recipient string,
+	platform string,
+) (ConversationTarget, error) {
+	recipient = strings.TrimSpace(recipient)
+	payload := map[string]string{
+		"phone_number": recipient,
+		"recipient":    recipient,
+		"platform":     platform,
+	}
+	var result ConversationTarget
+	if err := c.postJSONWithClient(ctx, c.ensureConversationHTTP(), "/api/new-conversation", payload, &result); err != nil {
+		return ConversationTarget{}, err
+	}
+	result.ConversationID = strings.TrimSpace(result.ConversationID)
+	if result.ConversationID == "" {
+		return ConversationTarget{}, fmt.Errorf("new conversation response omitted conversation_id")
+	}
+	return result, nil
+}
+
 // LegacySendResult is the daemon's legacy /api/send response.
 type LegacySendResult struct {
 	MessageID string `json:"message_id"`
@@ -610,6 +648,20 @@ func (c *Client) attachmentHTTP() *http.Client {
 	return &client
 }
 
+// ensureConversationHTTP is c.HTTP with the conversation-lookup timeout.
+func (c *Client) ensureConversationHTTP() *http.Client {
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	if client.Timeout > 0 && client.Timeout < ensureConversationTimeout {
+		client.Timeout = ensureConversationTimeout
+	} else if client.Timeout == 0 {
+		client.Timeout = ensureConversationTimeout
+	}
+	return &client
+}
+
 // IsConnectionRefused reports whether err means nothing was listening, so a
 // request certainly did not reach the daemon.
 func IsConnectionRefused(err error) bool {
@@ -617,6 +669,10 @@ func IsConnectionRefused(err error) bool {
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, payload any, target any) error {
+	return c.postJSONWithClient(ctx, c.HTTP, path, payload, target)
+}
+
+func (c *Client) postJSONWithClient(ctx context.Context, httpClient *http.Client, path string, payload any, target any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode local API request: %w", err)
@@ -627,7 +683,10 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, target 
 	}
 	request.Header.Set("Content-Type", "application/json")
 	c.authorize(request)
-	response, err := c.HTTP.Do(request)
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}
