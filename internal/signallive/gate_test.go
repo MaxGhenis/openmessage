@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/rs/zerolog"
 )
 
@@ -139,22 +140,15 @@ func TestSignalCLIVersionGateParksBelowMinimumBeforeAccountOrReceive(t *testing.
 	}
 
 	var versionCalls atomic.Int32
-	var accountCalls atomic.Int32
-	var receiveCalls atomic.Int32
+	var daemonStarts atomic.Int32
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			versionCalls.Add(1)
 			return []byte("signal-cli 0.14.4\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				accountCalls.Add(1)
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			case hasSignalCLIArg(args, "receive"):
-				receiveCalls.Add(1)
-			}
-			return nil, nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			daemonStarts.Add(1)
+			return newFakeSignalDaemon("+15551230000"), nil
 		},
 	)
 
@@ -181,11 +175,8 @@ func TestSignalCLIVersionGateParksBelowMinimumBeforeAccountOrReceive(t *testing.
 	if got := versionCalls.Load(); got != 1 {
 		t.Fatalf("version probe calls = %d, want 1", got)
 	}
-	if got := accountCalls.Load(); got != 0 {
-		t.Fatalf("listAccounts calls = %d, want 0", got)
-	}
-	if got := receiveCalls.Load(); got != 0 {
-		t.Fatalf("receive calls = %d, want 0", got)
+	if got := daemonStarts.Load(); got != 0 {
+		t.Fatalf("daemon starts = %d, want 0", got)
 	}
 }
 
@@ -196,21 +187,14 @@ func TestSignalCLIVersionGateAllowsMinimumVersionToReceive(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	var receiveCalls atomic.Int32
+	var daemonStarts atomic.Int32
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-			if hasSignalCLIArg(args, "listAccounts") {
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			}
-			if hasSignalCLIArg(args, "receive") {
-				receiveCalls.Add(1)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}
-			return []byte("[]"), nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			daemonStarts.Add(1)
+			return newFakeSignalDaemon("+15551230000"), nil
 		},
 	)
 
@@ -218,7 +202,8 @@ func TestSignalCLIVersionGateAllowsMinimumVersionToReceive(t *testing.T) {
 		t.Fatalf("ConnectIfPaired(): %v", err)
 	}
 	waitForCondition(t, 2*time.Second, func() bool {
-		return receiveCalls.Load() > 0
+		status := bridge.Status()
+		return daemonStarts.Load() > 0 && status.Connected && !status.Connecting
 	})
 
 	status := bridge.Status()
@@ -252,21 +237,14 @@ func TestSignalCLIVersionGateFailsOpenWithWarning(t *testing.T) {
 				logger:    zerolog.New(&log),
 			}
 
-			var receiveCalls atomic.Int32
+			var daemonStarts atomic.Int32
 			installSignalGateStubs(t, bridge,
 				func(context.Context) ([]byte, error) {
 					return tc.output, tc.err
 				},
-				func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-					if hasSignalCLIArg(args, "listAccounts") {
-						return []byte(`[{"number":"+15551230000"}]`), nil
-					}
-					if hasSignalCLIArg(args, "receive") {
-						receiveCalls.Add(1)
-						<-ctx.Done()
-						return nil, ctx.Err()
-					}
-					return []byte("[]"), nil
+				func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+					daemonStarts.Add(1)
+					return newFakeSignalDaemon("+15551230000"), nil
 				},
 			)
 
@@ -274,7 +252,8 @@ func TestSignalCLIVersionGateFailsOpenWithWarning(t *testing.T) {
 				t.Fatalf("ConnectIfPaired(): %v", err)
 			}
 			waitForCondition(t, 2*time.Second, func() bool {
-				return receiveCalls.Load() > 0
+				status := bridge.Status()
+				return daemonStarts.Load() > 0 && status.Connected
 			})
 
 			status := bridge.Status()
@@ -343,26 +322,27 @@ func TestRepeatedSignalReceivePoisonParksAtThresholdAndCannotAutoRestart(t *test
 	}
 
 	var versionCalls atomic.Int32
-	var receiveCalls atomic.Int32
+	var daemonStarts atomic.Int32
+	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			versionCalls.Add(1)
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			if hasSignalCLIArg(args, "listAccounts") {
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			}
-			if hasSignalCLIArg(args, "receive") {
-				receiveCalls.Add(1)
-				return []byte(realisticSignalGetSenderPoison), errors.New("exit status 1")
-			}
-			return []byte("[]"), nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			daemonStarts.Add(1)
+			return daemon, nil
 		},
 	)
 
 	if err := bridge.ConnectIfPaired(); err != nil {
 		t.Fatalf("ConnectIfPaired(): %v", err)
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return bridge.Status().Connected
+	})
+	for i := 0; i < receivePoisonLimit; i++ {
+		daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
 	}
 	waitForCondition(t, 3*time.Second, func() bool {
 		return bridge.Status().UpgradeRequired
@@ -377,87 +357,91 @@ func TestRepeatedSignalReceivePoisonParksAtThresholdAndCannotAutoRestart(t *test
 		!strings.Contains(status.LastError, minimumSignalCLIVersion.String()) {
 		t.Fatalf("poison last_error = %q, want fingerprint and upgrade instruction", status.LastError)
 	}
-	if got := receiveCalls.Load(); got != int32(receivePoisonLimit) {
-		t.Fatalf("receive calls at park = %d, want exact poison threshold %d", got, receivePoisonLimit)
-	}
 
 	versionBefore := versionCalls.Load()
-	receiveBefore := receiveCalls.Load()
+	startsBefore := daemonStarts.Load()
 	if err := bridge.ConnectIfPaired(); err != nil {
 		t.Fatalf("ConnectIfPaired() while parked: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("Close() while parked: %v", err)
+	}
 	if got := versionCalls.Load(); got != versionBefore {
 		t.Fatalf("version probe restarted while parked: calls = %d, want %d", got, versionBefore)
 	}
-	if got := receiveCalls.Load(); got != receiveBefore {
-		t.Fatalf("receive restarted while parked: calls = %d, want %d", got, receiveBefore)
+	if got := daemonStarts.Load(); got != startsBefore {
+		t.Fatalf("daemon restarted while parked: starts = %d, want %d", got, startsBefore)
 	}
 	if status := bridge.Status(); !status.UpgradeRequired || status.Connecting || status.Connected {
 		t.Fatalf("status changed after automatic reconnect attempt: %+v", status)
 	}
 }
 
-func TestSignalReceivePoisonConsecutiveCountResetsAfterIdlePoll(t *testing.T) {
+func TestSignalReceivePoisonConsecutiveCountResetsAfterHealthyReceive(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
 	bridge := &Bridge{
 		account:   "+15551230000",
 		configDir: t.TempDir(),
+		store:     store,
 		logger:    zerolog.Nop(),
 	}
 
-	var receiveCalls atomic.Int32
-	fourthCallStarted := make(chan struct{})
-	releaseFourthCall := make(chan struct{})
+	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-			if hasSignalCLIArg(args, "listAccounts") {
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			}
-			if !hasSignalCLIArg(args, "receive") {
-				return []byte("[]"), nil
-			}
-
-			switch call := receiveCalls.Add(1); call {
-			case 1, 3:
-				return []byte(realisticSignalGetSenderPoison), errors.New("exit status 1")
-			case 2:
-				return nil, context.DeadlineExceeded
-			case 4:
-				close(fourthCallStarted)
-				select {
-				case <-releaseFourthCall:
-					return []byte(realisticSignalGetSenderPoison), errors.New("exit status 1")
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			default:
-				return nil, errors.New("unexpected receive after poison threshold")
-			}
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return daemon, nil
 		},
 	)
 
-	if err := bridge.ConnectIfPaired(); err != nil {
-		t.Fatalf("ConnectIfPaired(): %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run, err := bridge.StartPoller(ctx)
+	if err != nil {
+		t.Fatalf("StartPoller(): %v", err)
 	}
-	select {
-	case <-fourthCallStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("fourth receive did not start")
+	<-run.Ready()
+
+	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
+	daemon.notifCh <- daemonReceiveNotification{
+		Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000000100,"dataMessage":{"timestamp":1700000000100,"message":"healthy"}}}`),
 	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
+		return err == nil && len(msgs) == 1
+	})
+
+	// Second poison notification after a healthy batch must NOT park early.
+	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case act := <-run.Activity():
+			if act.Detail == "daemon_heartbeat" {
+				goto postPoisonAlive
+			}
+		case exit := <-run.Done():
+			t.Fatalf("single poison after healthy receive parked early: %+v", exit)
+		case <-deadline:
+			t.Fatal("timed out waiting for post-poison daemon_heartbeat")
+		}
+	}
+postPoisonAlive:
 	if status := bridge.Status(); status.UpgradeRequired {
-		t.Fatalf("single poison after idle interruption parked early: %+v", status)
+		t.Fatalf("single poison after healthy receive parked early: %+v", status)
 	}
 
-	close(releaseFourthCall)
+	daemon.notifCh <- daemonReceiveNotification{Exception: realisticSignalGetSenderPoison}
 	waitForCondition(t, 2*time.Second, func() bool {
 		return bridge.Status().UpgradeRequired
 	})
-	if got := receiveCalls.Load(); got != 4 {
-		t.Fatalf("receive calls = %d, want 4 (poison, idle, poison, poison)", got)
-	}
 }
 
 func TestStartPollerPublishesRealReadyActivityAndJoinedDone(t *testing.T) {
@@ -466,24 +450,13 @@ func TestStartPollerPublishesRealReadyActivityAndJoinedDone(t *testing.T) {
 		configDir: t.TempDir(),
 		logger:    zerolog.Nop(),
 	}
-	var receiveCalls atomic.Int32
+	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			case hasSignalCLIArg(args, "receive"):
-				if receiveCalls.Add(1) == 1 {
-					return nil, context.DeadlineExceeded
-				}
-				<-ctx.Done()
-				return nil, ctx.Err()
-			default:
-				return []byte("[]"), nil
-			}
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return daemon, nil
 		},
 	)
 
@@ -500,15 +473,15 @@ func TestStartPollerPublishesRealReadyActivityAndJoinedDone(t *testing.T) {
 		t.Fatal("poller did not become ready after account probe")
 	}
 
-	seenIdle := false
+	seenHeartbeat := false
 	deadline := time.After(2 * time.Second)
-	for !seenIdle {
+	for !seenHeartbeat {
 		select {
 		case activity := <-run.Activity():
-			seenIdle = activity.Detail == "receive_idle"
+			seenHeartbeat = activity.Detail == "daemon_heartbeat"
 		case <-deadline:
 			cancel()
-			t.Fatal("poller did not publish completed receive activity")
+			t.Fatal("poller did not publish daemon_heartbeat activity")
 		}
 	}
 	cancel()
@@ -539,12 +512,14 @@ func TestStartPollerClassifiesAccountInvalidAtInitialProbe(t *testing.T) {
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			if hasSignalCLIArg(args, "listAccounts") {
-				probeCalls.Add(1)
-				return []byte("User +15551230000 is not registered."), errors.New("exit status 1")
-			}
-			return nil, nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return &failingListAccountsDaemon{
+				fakeSignalDaemon: *newFakeSignalDaemon(""),
+				onListAccounts: func() error {
+					probeCalls.Add(1)
+					return errors.New("User +15551230000 is not registered.")
+				},
+			}, nil
 		},
 	)
 
@@ -604,21 +579,13 @@ func TestStartPollerRetriesEmptyAccountProbeBeforeConnecting(t *testing.T) {
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				if probeCalls.Add(1) == 1 {
-					// Boot race: signal-cli exits 0 with zero accounts while
-					// its own account bootstrap is still settling.
-					return []byte("[]"), nil
-				}
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			case hasSignalCLIArg(args, "receive"):
-				<-ctx.Done()
-				return nil, ctx.Err()
-			default:
-				return []byte("[]"), nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			if probeCalls.Add(1) == 1 {
+				// Boot race: signal-cli starts with zero accounts while
+				// its own account bootstrap is still settling.
+				return newFakeSignalDaemon(""), nil
 			}
+			return newFakeSignalDaemon("+15551230000"), nil
 		},
 	)
 
@@ -661,8 +628,8 @@ func TestStartPollerEmptyProbeWithStoredAccountStaysTransientUntilStreakParks(t 
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			return []byte("[]"), nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return newFakeSignalDaemon(""), nil
 		},
 	)
 
@@ -716,19 +683,11 @@ func TestStartPollerEmptyProbeStreakResetsAfterSuccessfulProbe(t *testing.T) {
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(ctx context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				if probeHealthy.Load() {
-					return []byte(`[{"number":"+15551230000"}]`), nil
-				}
-				return []byte("[]"), nil
-			case hasSignalCLIArg(args, "receive"):
-				<-ctx.Done()
-				return nil, ctx.Err()
-			default:
-				return []byte("[]"), nil
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			if probeHealthy.Load() {
+				return newFakeSignalDaemon("+15551230000"), nil
 			}
+			return newFakeSignalDaemon(""), nil
 		},
 	)
 
@@ -789,32 +748,25 @@ func TestStartPollerEmptyProbeStreakResetsAfterSuccessfulProbe(t *testing.T) {
 }
 
 func TestReceiveAccountInvalidGlitchDoesNotParkReauth(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
 	bridge := &Bridge{
 		account:   "+15551230000",
 		configDir: t.TempDir(),
+		store:     store,
 		logger:    zerolog.Nop(),
 	}
-	var receiveCalls atomic.Int32
-	recoveredReceiveSeen := make(chan struct{})
-	var recoveredOnce sync.Once
+	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			case hasSignalCLIArg(args, "receive"):
-				if receiveCalls.Add(1) == 1 {
-					// One glitched invocation reports the account invalid.
-					return []byte("User +15551230000 is not registered."), errors.New("exit status 1")
-				}
-				recoveredOnce.Do(func() { close(recoveredReceiveSeen) })
-				return nil, context.DeadlineExceeded
-			default:
-				return []byte("[]"), nil
-			}
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return daemon, nil
 		},
 	)
 
@@ -824,11 +776,16 @@ func TestReceiveAccountInvalidGlitchDoesNotParkReauth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPoller(): %v", err)
 	}
-	select {
-	case <-recoveredReceiveSeen:
-	case <-time.After(3 * time.Second):
-		t.Fatal("receive did not continue past a single account-invalid glitch")
+	<-run.Ready()
+
+	daemon.notifCh <- daemonReceiveNotification{Exception: "User +15551230000 is not registered."}
+	daemon.notifCh <- daemonReceiveNotification{
+		Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000000101,"dataMessage":{"timestamp":1700000000101,"message":"recovered"}}}`),
 	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
+		return err == nil && len(msgs) == 1
+	})
 	status := bridge.Status()
 	if !status.Connected || status.NeedsReauth {
 		t.Fatalf("post-glitch status = %+v, want still connected without reauth", status)
@@ -850,27 +807,23 @@ func TestReceiveAccountInvalidConsecutiveFailuresParkReauth(t *testing.T) {
 		configDir: t.TempDir(),
 		logger:    zerolog.Nop(),
 	}
-	var receiveCalls atomic.Int32
+	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			return []byte("signal-cli 0.14.5\n"), nil
 		},
-		func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			switch {
-			case hasSignalCLIArg(args, "listAccounts"):
-				return []byte(`[{"number":"+15551230000"}]`), nil
-			case hasSignalCLIArg(args, "receive"):
-				receiveCalls.Add(1)
-				return []byte("User +15551230000 is not registered."), errors.New("exit status 1")
-			default:
-				return []byte("[]"), nil
-			}
+		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			return daemon, nil
 		},
 	)
 
 	run, err := bridge.StartPoller(context.Background())
 	if err != nil {
 		t.Fatalf("StartPoller(): %v", err)
+	}
+	<-run.Ready()
+	for i := 0; i < receiveAccountInvalidLimit; i++ {
+		daemon.notifCh <- daemonReceiveNotification{Exception: "User +15551230000 is not registered."}
 	}
 	select {
 	case exit := <-run.Done():
@@ -881,9 +834,6 @@ func TestReceiveAccountInvalidConsecutiveFailuresParkReauth(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("consecutive account-invalid receive did not park")
-	}
-	if got := receiveCalls.Load(); got != receiveAccountInvalidLimit {
-		t.Fatalf("receive attempts before park = %d, want %d", got, receiveAccountInvalidLimit)
 	}
 	if status := bridge.Status(); !status.NeedsReauth || status.Connected {
 		t.Fatalf("consecutive account-invalid status = %+v, want parked reauth", status)
@@ -908,9 +858,7 @@ func TestStartPollerClassifiesExpiredLinkAsUnpaired(t *testing.T) {
 	t.Cleanup(func() {
 		_ = bridge.Close()
 		startSignalLink = originalStartLink
-		bridge.commandMu.Lock()
 		runSignalCLI = originalRunSignalCLI
-		bridge.commandMu.Unlock()
 	})
 
 	run, err := bridge.StartPoller(context.Background())
@@ -938,31 +886,35 @@ func TestStartPollerClassifiesExpiredLinkAsUnpaired(t *testing.T) {
 	}
 }
 
+type failingListAccountsDaemon struct {
+	fakeSignalDaemon
+	onListAccounts func() error
+}
+
+func (d *failingListAccountsDaemon) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if method == "listAccounts" && d.onListAccounts != nil {
+		return nil, d.onListAccounts()
+	}
+	return d.fakeSignalDaemon.Call(ctx, method, params)
+}
+
 func installSignalGateStubs(
 	t *testing.T,
 	bridge *Bridge,
 	versionProbe func(context.Context) ([]byte, error),
-	cli func(context.Context, string, ...string) ([]byte, error),
+	starter func(context.Context, string, zerolog.Logger) (SignalDaemon, error),
 ) {
 	t.Helper()
 	originalVersionProbe := probeSignalCLIVersion
-	originalRunSignalCLI := runSignalCLI
+	originalStarter := startSignalDaemon
+	originalHeartbeat := daemonHeartbeatInterval
 	probeSignalCLIVersion = versionProbe
-	runSignalCLI = cli
+	startSignalDaemon = starter
+	daemonHeartbeatInterval = 30 * time.Millisecond
 	t.Cleanup(func() {
 		_ = bridge.Close()
 		probeSignalCLIVersion = originalVersionProbe
-		bridge.commandMu.Lock()
-		runSignalCLI = originalRunSignalCLI
-		bridge.commandMu.Unlock()
+		startSignalDaemon = originalStarter
+		daemonHeartbeatInterval = originalHeartbeat
 	})
-}
-
-func hasSignalCLIArg(args []string, want string) bool {
-	for _, arg := range args {
-		if arg == want {
-			return true
-		}
-	}
-	return false
 }

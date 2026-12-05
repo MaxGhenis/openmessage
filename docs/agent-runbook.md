@@ -2468,79 +2468,32 @@ up the whole `signal-cli/` dir first and restore the media subdirs
 after the new link (recipe proven 2026-07-20; backups live under
 `<datadir>/app-backups/`).
 
-### Receive calls that are still downloading an attachment
+### Persistent daemon receive and shutdown behavior
 
-Each `signal-cli receive` call is bounded at 5 s (`receiveCallDeadline`), then
-gets SIGTERM. What happens next decides whether a message survives
-(signal-cli 0.14.9 and libsignal 0.103 source, read 2026-10-21):
+OpenMessage runs a single persistent `signal-cli daemon` subprocess in JSON-RPC
+mode (`--no-receive-stdout --receive-mode=manual`, `signal-cli >= 0.14.5`) over a
+UNIX domain socket (`--socket`, falling back to `--tcp 127.0.0.1:0` on Windows or
+when `$TMPDIR` pushes the socket path near `sockaddr_un` limits). Once
+`listAccounts` succeeds, it drains any crash-leftover `signal-receive-wal.ndjson`
+entries synchronously, subscribes via `subscribeReceive` (scoped to `account`),
+and processes `receive` notifications in batches alongside concurrent `send`,
+`sendReaction`, `getAttachment`, `listContacts`, and `listGroups` RPCs:
 
 - signal-cli **caches and acks** each envelope before handling it, downloads
-  its attachments **while handling it**, and prints it only after that.
-- SIGTERM is graceful: `receive` installs signal-cli's `Shutdown` handler,
-  which stops reading from the server and waits for the envelope in hand to
-  finish. The native build does this too (observed: `[SIGTERM handler] INFO
-  Shutdown - Received SIGTERM signal, shutting down ...`, exit 0).
-- **A SIGKILL between the decrypt and the print loses that message
-  silently.** The next `receive` retries the cached copy first, but the
-  decrypt already advanced the session, so libsignal reports a duplicate and
-  signal-cli deletes the entry without printing it. It sends no delivery
-  receipt and makes no resend request. It is not a wedge, because later
-  messages flow normally.
-- Downloads are what make that window long. The CDN client allows 30 s
-  **per read** with no overall deadline, so a large video on a slow link takes
-  minutes. Ciphertext grows in `signal-cli_tmp_*.tmp` in `java.io.tmpdir`. The
-  plaintext is stored through `attachments/<name>.<random>.tmp`, which exists
-  but stays empty for the whole download.
-
-Before #259 every call got a fixed 3 s between SIGTERM and SIGKILL, so a
-download still running about 8 s into a receive call lost its message. Now
-a receive call stopped by **its deadline** is *drained*
-(`internal/signallive/receive_drain.go`):
-
-- It keeps running while a download in it grows. The drain watches the
-  call's run dir and fresh `attachments/*.tmp` every 250 ms.
-- It is killed 3 s after no download is in flight (the old grace), 45 s
-  after its downloads stop growing (longer than the CDN's 30 s read timeout,
-  so a stalled download fails inside signal-cli, which still prints the
-  message; #258 then marks the attachment unavailable), or 10 min after the
-  SIGTERM, whichever comes first.
-- A stop by the **caller** (bridge Close, Unpair, a new generation) still
-  gets only 3 s. Those stops wait for the receive loop.
-- The drain beats the poller every 5 s while bytes arrive. Without the beat,
-  the supervisor's liveness probe (2 min, then a 30 s probe) would retire the
-  generation, and that would kill the download.
-- **Sends during a drain fail at once as not dispatched.** The dispatcher
-  then retries them about every 5 s. The dispatcher sends every platform's
-  messages one at a time, so blocking would stall WhatsApp and Google too.
-  Otherwise a send waits up to 10 s for the command gate, and its 20 s
-  timeout starts only once it holds the gate. A quoted reply to an author
-  the contact cache lacks can first wait for a contact refresh too, about
-  50 s in the worst case, still under the dispatcher's 60 s text limit. Before this change the wait
-  counted against that timeout, so a send whose timeout ran out before
-  signal-cli started could be marked uncertain.
-  Attachment fetches (`getAttachment`), and the contact refresh a send runs
-  to name a quoted or reacted-to author it doesn't know, give up the same
-  way; the author then goes to signal-cli as an ACI. A send already waiting
-  when a drain begins gives up then. The legacy paths (web API on a
-  legacy-primary install, scheduled messages) get the same error; a
-  scheduled message goes back to pending **without** spending one of its 5
-  attempts (`signallive.IsReceiveDrainingError`).
-
-Log lines (backend os_log):
-
-- `Holding a stopped Signal receive call open while it finishes an attachment download`
-- `Stopped Signal receive call exited after finishing its attachment download`
-- `Killed a Signal receive call with an attachment download in flight; ... that message is lost`
-  means the stall window or the 10 min limit was hit.
-- `Killed a Signal receive call that had not exited after SIGTERM` means
-  signal-cli was busy with something other than a download. That may have
-  been an envelope (now lost) or only post-print work such as receipts.
-
-Losses still possible: a caller stop during a download; non-download
-handling that takes more than 3 s after the SIGTERM (for example a slow
-group-state fetch); and the signal-cli races where a SIGTERM's stop request
-is lost or its interrupt fails an in-flight download. The last one keeps the
-message and loses only the attachment.
+  its attachments **while handling it**, and emits the JSON-RPC notification
+  only after that.
+- **Daemon shutdown is graceful:** on context cancellation, the bridge calls
+  `unsubscribeReceive` while flushing queued JSON-RPC `receive` notifications
+  and draining in-flight batches into the WAL before sending `SIGTERM` (and waits
+  up to 5 s before escalating to `SIGKILL` and closing the socket). Stopping the
+  daemon abruptly with `SIGKILL` mid-handling can still drop an in-hand message
+  (the Signal session already advanced, so libsignal treats a retried cached copy
+  as a duplicate).
+- **Pre-dispatch send failures:** because commands go directly over the socket
+  instead of serializing behind short-lived `receive` processes, synchronous
+  pre-dispatch JSON-RPC rejections (such as missing daemon or invalid `-32602`
+  parameters/account) return immediately as `signallive.IsSendNotDispatchedError`
+  so the dispatcher retries safely.
 
 **The native signal-cli and temp dirs.** Homebrew's `signal-cli` is a
 GraalVM native image (`file $(which signal-cli)` reports Mach-O). It ignores
@@ -2549,32 +2502,33 @@ both `TMPDIR` and `SIGNAL_CLI_OPTS`, and takes `java.io.tmpdir` from
 `-Djava.io.tmpdir=<run dir>` as the first argument to a native binary
 (Mach-O or ELF), once a `-Djava.io.tmpdir=… --version` run of that build has
 succeeded. A JVM install keeps getting it through `SIGNAL_CLI_OPTS`, as
-before. A wrapper *script* around the native binary gets neither, so its
-ciphertext lands outside the run dir and the drain sees only the empty
-`attachments/*.tmp`. A wrapper that ends in `exec signal-cli "$@"` is then held
-for the 45 s stall window at most. One that doesn't `exec` dies on SIGTERM and
-leaves signal-cli running as an orphan, and the call holds the command gate
-until that orphan exits (10 min backstop), so point `OPENMESSAGES_SIGNAL_CLI`
-only at the binary or an `exec` wrapper. Builds before #259 had each
+before. Unlike repeated one-shot CLI polling, the daemon extracts native
+libraries into `<run dir>` only once per daemon session. A wrapper *script* around
+the native binary gets neither, so if you wrap `signal-cli`, end the wrapper in
+`exec signal-cli "$@"` so `SIGTERM` reaches the daemon rather than leaving an
+orphan process (`OPENMESSAGES_SIGNAL_CLI`). Builds before #259 had each
 call extract libsignal (29 MB) into the Darwin temp dir, and a killed call
 left it there as `libsignal<digits>/`. The periodic sweep looks only in the
 daemon's own temp dir, which is `/tmp`: the app starts the backend with an
 environment that has no `TMPDIR` (`BackendLauncherCore.swift`). So those
 leftovers stay until removed by hand: `find "$(getconf DARWIN_USER_TEMP_DIR)" -maxdepth 1 -name
-'libsignal*' -mtime +1`, with no signal-cli running. A killed call's empty
-`attachments/<name>.<digits>.tmp` is swept after 30 min; a stored attachment
+'libsignal*' -mtime +1`, with no signal-cli running. Active daemon run dirs and
+UNIX sockets (tracked via `activeDaemonPaths` and PID-tagged names) are
+preserved across sweeps; stale `attachments/<name>.<digits>.tmp` files from
+killed processes are swept after 30 min; stored attachment
 whose sender named it `.tmp` (`<id>.tmp`) is not.
 
 ### Signal quote-replies on v2-primary
 
-Signal quotes a message by its author and sent timestamp, passed to signal-cli
-as `--quote-timestamp/--quote-author/--quote-message`. The outbox stores only
-the quoted message's v2 remote ID, which for an incoming message is a SHA-1
-(`v2keys.SignalIncomingSourceID`), not a timestamp. So the dispatcher
-(`messaging.replyRefForLease`) loads the quoted v2 message and puts its author,
-`occurred_at_ms`, body and first attachment on the request's
-`bridge.MessageRef`, and `signallive.QuoteArgs` builds the quote from those.
-No legacy row is needed. Before this, the Signal transport looked the quote up
+Signal quotes a message by its author and sent timestamp (sent as JSON-RPC
+`quoteTimestamp`/`quoteAuthor`/`quoteMessage` parameters, and formatted as
+`--quote-timestamp`/`--quote-author`/`--quote-message` by `signallive.QuoteArgs`).
+The outbox stores only the quoted message's v2 remote ID, which for an incoming
+message is a SHA-1 (`v2keys.SignalIncomingSourceID`), not a timestamp. So the
+dispatcher (`messaging.replyRefForLease`) loads the quoted v2 message and puts
+its author, `occurred_at_ms`, body and first attachment on the request's
+`bridge.MessageRef`, which `signallive` resolves into quote fields without
+requiring a legacy row. Before this, the Signal transport looked the quote up
 in the legacy `messages.db` only (the retained receive handler still writes
 it on v2-primary), and on v2-primary that lookup cannot find:
 
@@ -2613,11 +2567,12 @@ Rules worth knowing when a quote looks wrong:
 ### Signal reactions through the v2 outbox
 
 Signal names the message a reaction targets by its author and sent timestamp
-(`signal-cli sendReaction -a <author> -t <timestamp>`), never by an ID
+(passed to the daemon as JSON-RPC `sendReaction` `targetAuthor`/`targetTimestamp`
+parameters, matching `signallive.ReactionTargetArgs`), never by an ID
 OpenMessage stores. The dispatcher (`messaging.targetRefForLease`) puts the
 target's sender, direction (`Outgoing`) and `occurred_at_ms` on the request's
-`bridge.MessageRef`, and `signallive.ReactionTargetArgs` sends a reaction only
-when the store vouches for both halves of that name:
+`bridge.MessageRef`, and `signallive` sends a reaction only when the store
+vouches for both halves of that name:
 
 - **An incoming message** is named by its stored sender and `occurred_at_ms`,
   and only when its remote ID is a SHA-1 (40 hex digits,
@@ -2711,16 +2666,17 @@ and no `.tmp` means the download started and failed cleanly. A leftover
 
 What OpenMessage records (since this fix):
 
-- The receive loop parses those WARN blocks out of the call's combined
-  output (`signallive.parseAttachmentDownloadFailures`). It logs `signal-cli
-  failed to download a Signal attachment while receiving it` with
-  `attachment_id` and `cause`, and stores the cause in the envelope's
-  `signal.jsonrpc` frame as `attachment_errors` (absent when nothing
-  failed). The decoder projects it onto the attachment row as `last_error =
-  'receive: <cause>'`, and Signal's declared size as `size_bytes`. A
-  replay from the receive WAL re-parses the crashed batch's log lines (the
-  WAL keeps every line), and one from the recovery queue, which keeps only
-  the JSON line, never erases a recorded cause.
+- The daemon stderr tracker parses those WARN blocks from `signal-cli`'s stderr
+  (`signallive.parseAttachmentDownloadFailures`) and attaches them to the
+  matching `receive` notification. The receive loop logs `signal-cli failed to
+  download a Signal attachment while receiving it` with `attachment_id` and
+  `cause`, stores the cause in `signal-receive-wal.ndjson` across crashes, and
+  stores it in the envelope's `signal.jsonrpc` frame as `attachment_errors`
+  (absent when nothing failed). The decoder projects it onto the attachment row
+  as `last_error = 'receive: <cause>'`, and Signal's declared size as
+  `size_bytes`. A replay from the receive WAL restores both `attachment_errors`
+  and any raw log lines, and one from the recovery queue, which keeps only the
+  JSON line, never erases a recorded cause.
 - A download that gets "Could not find attachment with ID" is
   `signallive.ErrAttachmentNotStored` → `bridge.ErrMediaGone` →
   `media.ErrGone`, not a transient failure. The media service then marks the

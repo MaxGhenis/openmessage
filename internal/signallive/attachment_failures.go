@@ -183,24 +183,3 @@ func sanitizeSignalAttachmentID(id string) string {
 func isSignalAttachmentNotStored(output []byte) bool {
 	return bytes.Contains(bytes.ToLower(output), []byte("could not find attachment with id"))
 }
-
-// signalAttachmentPayload returns the base64 line getAttachment printed. The
-// command's output is combined with stderr, where signal-cli can log an
-// account-state line (for example "Messages have been last received N days
-// ago") before the payload, so whole log lines are skipped. Anything else
-// besides the one payload line (a log line spliced into the middle of it, for
-// instance) is refused rather than decoded into wrong bytes.
-func signalAttachmentPayload(output []byte) (string, error) {
-	payload := ""
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(strings.ReplaceAll(line, "\r", ""))
-		if line == "" || signalLogLevelPrefix.MatchString(line) {
-			continue
-		}
-		if payload != "" {
-			return "", errors.New("signal-cli printed more than one non-log line for the attachment")
-		}
-		payload = line
-	}
-	return payload, nil
-}

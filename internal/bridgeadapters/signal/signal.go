@@ -540,38 +540,42 @@ func (a *Adapter) Start(
 		a.mu.Unlock()
 	}()
 
-	unregisterIngress = a.poller.ObserveIngressLine(func(captured signallive.IngressLine) {
-		if sink == nil {
-			return
-		}
-		record, ephemeral, err := ingest.BuildSignalIngressWithAttachmentErrors(
-			req.AccountID,
-			req.Generation,
-			captured.Account,
-			captured.Line,
-			captured.ResolvedSource,
-			captured.ResolvedDestination,
-			captured.AttachmentErrors,
-			time.Now(),
-		)
-		if err != nil {
-			a.recordIngressFailure(err)
-			return
-		}
-		if ephemeral != nil {
-			if err := sink.EmitEphemeral(context.Background(), *ephemeral); err != nil {
+	durableIngress := sink != nil
+	if durability, ok := sink.(bridge.IngressDurability); ok {
+		durableIngress = durability.DurableIngress()
+	}
+	unregisterIngress = func() {}
+	if durableIngress {
+		unregisterIngress = a.poller.ObserveIngressLine(func(captured signallive.IngressLine) {
+			record, ephemeral, err := ingest.BuildSignalIngressWithAttachmentErrors(
+				req.AccountID,
+				req.Generation,
+				captured.Account,
+				captured.Line,
+				captured.ResolvedSource,
+				captured.ResolvedDestination,
+				captured.AttachmentErrors,
+				time.Now(),
+			)
+			if err != nil {
 				a.recordIngressFailure(err)
+				return
 			}
-			return
-		}
-		if record != nil {
-			if err := sink.AppendIngress(context.Background(), *record); err != nil {
-				a.recordIngressFailure(err)
+			if ephemeral != nil {
+				if err := sink.EmitEphemeral(context.Background(), *ephemeral); err != nil {
+					a.recordIngressFailure(err)
+				}
+				return
 			}
+			if record != nil {
+				if err := sink.AppendIngress(context.Background(), *record); err != nil {
+					a.recordIngressFailure(err)
+				}
+			}
+		})
+		if unregisterIngress == nil {
+			unregisterIngress = func() {}
 		}
-	})
-	if unregisterIngress == nil {
-		unregisterIngress = func() {}
 	}
 
 	pollerRun, err := a.poller.StartPoller(ctx)
@@ -611,7 +615,13 @@ func (a *Adapter) Start(
 }
 
 func (a *Adapter) recordIngressFailure(err error) {
-	if a == nil || err == nil || errors.Is(err, bridge.ErrStaleGeneration) {
+	if a == nil || err == nil {
+		return
+	}
+	if errors.Is(err, bridge.ErrStaleGeneration) {
+		if reporter, ok := a.poller.(interface{ ReportIngressStale() }); ok {
+			reporter.ReportIngressStale()
+		}
 		return
 	}
 	a.ingressFailures.Add(1)

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +36,9 @@ import (
 //     disk space without manual cleanup.
 
 const (
-	// signalRunTmpMaxAge must exceed the longest legitimate signal-cli run.
-	// Receive polls finish in seconds and sends within sendTimeout, but a
-	// receive call can be drained for receiveDrain.limit and a `link`
-	// session can stay open while the user fetches their phone, so keep a
-	// generous margin. It also gates the attachments/*.tmp sweep.
+	// signalRunTmpMaxAge must exceed the longest legitimate one-shot signal-cli
+	// run (`link` waits while the user scans QR; live daemon dirs are guarded by
+	// activeDaemonPaths). It also gates the attachments/*.tmp sweep.
 	signalRunTmpMaxAge = 30 * time.Minute
 
 	signalTmpSweepInterval = 10 * time.Minute
@@ -51,6 +50,10 @@ const (
 
 	signalTmpSweepEnvVar = "OPENMESSAGES_SIGNAL_TMP_SWEEP"
 )
+
+// activeDaemonPaths guards live signal-cli daemon temp dirs and UNIX sockets
+// from sweepSignalTmpRoot while the daemon stays running past signalRunTmpMaxAge.
+var activeDaemonPaths sync.Map
 
 // signalTmpRoot lives under the system temp dir rather than the Signal
 // config dir: Unpair removes the config dir wholesale (and tests remove
@@ -69,7 +72,7 @@ func newSignalRunTmpDir() (string, func(), error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", nil, err
 	}
-	dir, err := os.MkdirTemp(root, "run-")
+	dir, err := os.MkdirTemp(root, fmt.Sprintf("run-%d-", os.Getpid()))
 	if err != nil {
 		return "", nil, err
 	}
@@ -180,6 +183,9 @@ func isNativeExecutable(path string) bool {
 	if _, err := io.ReadFull(file, magic[:]); err != nil {
 		return false
 	}
+	if runtime.GOOS == "windows" && magic[0] == 'M' && magic[1] == 'Z' {
+		return true
+	}
 	switch binary.BigEndian.Uint32(magic[:]) {
 	case 0x7f454c46, // ELF
 		0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, // Mach-O, 32 and 64 bit, either byte order
@@ -193,18 +199,80 @@ func signalTmpSweepDisabled() bool {
 	return strings.TrimSpace(os.Getenv(signalTmpSweepEnvVar)) == "0"
 }
 
+func parsePrefixedPID(s string) (int, bool) {
+	pidStr, _, ok := strings.Cut(s, "-")
+	if !ok {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	return pid, err == nil && pid > 0
+}
+
+func daemonPathPID(name string) (int, bool) {
+	switch {
+	case strings.HasPrefix(name, "run-"):
+		return parsePrefixedPID(strings.TrimPrefix(name, "run-"))
+	case strings.HasPrefix(name, "s-") && strings.HasSuffix(name, ".sock"):
+		return parsePrefixedPID(strings.TrimSuffix(strings.TrimPrefix(name, "s-"), ".sock"))
+	default:
+		return 0, false
+	}
+}
+
+var isProcessAlive = platformIsProcessAlive
+
+func isLiveDaemonTempEntry(name, path string) bool {
+	if _, active := activeDaemonPaths.Load(path); active {
+		return true
+	}
+	if pid, ok := daemonPathPID(name); ok && pid != os.Getpid() && isProcessAlive(pid) {
+		return true
+	}
+	return false
+}
+
 // sweepSignalTmpRoot removes entries under the app-owned tmp root older
-// than maxAge. The bridge owns this directory outright, so every stale
-// entry is a leftover from a crashed run regardless of its name.
+// than maxAge, skipping live daemon temp dirs and UNIX sockets (both our own
+// activeDaemonPaths and entries owned by another live openmessage process).
 func sweepSignalTmpRoot(logger zerolog.Logger, maxAge time.Duration) {
 	if signalTmpSweepDisabled() {
 		return
 	}
-	removed, bytes := sweepDirEntries(signalTmpRoot(), maxAge, func(string) bool { return true })
-	if removed > 0 {
+	root := signalTmpRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := now().Add(-maxAge)
+	removedDirs, removedSocks := 0, 0
+	var reclaimed int64
+	for _, entry := range entries {
+		name := entry.Name()
+		path := filepath.Join(root, name)
+		if isLiveDaemonTempEntry(name, path) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if entry.IsDir() {
+			size := dirSize(path)
+			if os.RemoveAll(path) == nil {
+				removedDirs++
+				reclaimed += size
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".sock") && os.Remove(path) == nil {
+			removedSocks++
+		}
+	}
+	if removedDirs > 0 || removedSocks > 0 {
 		logger.Info().
-			Int("dirs", removed).
-			Str("reclaimed", humanBytes(bytes)).
+			Int("dirs", removedDirs).
+			Int("sockets", removedSocks).
+			Str("reclaimed", humanBytes(reclaimed)).
 			Msg("Swept stale signal-cli temp dirs left by interrupted runs")
 	}
 }
@@ -229,12 +297,12 @@ func sweepLegacyLibsignalTemp(logger zerolog.Logger) {
 	}
 }
 
-// sweepSignalAttachmentTemps removes the <name>.<digits>.tmp files a killed
-// receive call leaves in signal-cli's attachments dir. signal-cli creates
-// one when an attachment download starts and deletes it in a finally block
-// that a SIGKILL skips; nothing removes it after that. maxAge must exceed the
-// longest receive call, which runs with the bridge's command gate held while
-// this sweep does not.
+// sweepSignalAttachmentTemps removes the <name>.<digits>.tmp files an
+// interrupted download leaves in signal-cli's attachments dir. signal-cli
+// creates one when an attachment download starts and deletes it in a finally
+// block that a SIGKILL skips; nothing removes it after that. maxAge must
+// exceed the longest in-flight attachment download, which runs concurrently with
+// this sweep.
 func sweepSignalAttachmentTemps(logger zerolog.Logger, configDir string, maxAge time.Duration) {
 	if signalTmpSweepDisabled() || configDir == "" {
 		return
@@ -269,6 +337,27 @@ func sweepSignalAttachmentTemps(logger zerolog.Logger, configDir string, maxAge 
 	}
 }
 
+// isSignalAttachmentTemp matches the temp files AttachmentStore stores an
+// attachment through, <stored name>.<digits>.tmp (Files.createTempFile adds
+// an unsigned long), and not a stored attachment whose own extension is
+// .tmp, <id>.tmp.
+func isSignalAttachmentTemp(name string) bool {
+	rest, ok := strings.CutSuffix(name, ".tmp")
+	if !ok {
+		return false
+	}
+	dot := strings.LastIndexByte(rest, '.')
+	if dot <= 0 || dot == len(rest)-1 {
+		return false
+	}
+	for _, r := range rest[dot+1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func sweepDirEntries(root string, maxAge time.Duration, match func(name string) bool) (int, int64) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -281,11 +370,14 @@ func sweepDirEntries(root string, maxAge time.Duration, match func(name string) 
 		if !entry.IsDir() || !match(entry.Name()) {
 			continue
 		}
+		path := filepath.Join(root, entry.Name())
+		if isLiveDaemonTempEntry(entry.Name(), path) {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
-		path := filepath.Join(root, entry.Name())
 		size := dirSize(path)
 		if err := os.RemoveAll(path); err != nil {
 			continue
