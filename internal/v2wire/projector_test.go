@@ -528,3 +528,53 @@ func (e *projectorTestEvents) PublishMessages(conversationID string) {
 func (e *projectorTestEvents) PublishConversations() { e.conversations++ }
 
 var _ messaging.Clock = messaging.SystemClock{}
+
+func TestProjectorStartupReplayDoesNotReUnarchive(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-arch", "sms", false)
+	if err := legacy.SetConversationTab("google-arch", db.TabArchive); err != nil {
+		t.Fatalf("SetConversationTab: %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, v2, "google-arch"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_000_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-replay", AccountID: googleAccountID,
+			ConversationID: "google-arch", Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-replay", RequestID: "tmp_req_replay",
+			RemoteID: "tmp_req_replay", Body: "hello from v2",
+		},
+	)
+
+	events := &projectorTestEvents{}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop()}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("initial projectConfirmedSince(): %v", err)
+	}
+	if got, _ := legacy.GetConversation("google-arch"); got.Tab != db.TabInbox {
+		t.Fatalf("after initial projection tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// Echo cleans up tmp_ placeholder and user archives the thread before daemon restart.
+	if err := legacy.DeleteMessageByID("tmp_req_replay"); err != nil {
+		t.Fatalf("DeleteMessageByID: %v", err)
+	}
+	if err := legacy.SetConversationTab("google-arch", db.TabArchive); err != nil {
+		t.Fatalf("re-archive: %v", err)
+	}
+
+	// Simulated daemon restart replays the 24h outbox window with a fresh cursor.
+	restartCursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartCursor); err != nil {
+		t.Fatalf("restart projectConfirmedSince(): %v", err)
+	}
+	if got, _ := legacy.GetConversation("google-arch"); got.Tab != db.TabArchive {
+		t.Fatalf("after 24h replay tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+}

@@ -148,37 +148,7 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 
 func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 	msg := evt.Message
-	body := ExtractMessageBody(msg)
-	senderName, senderNumber := ExtractSenderInfo(msg)
-
-	status := "unknown"
-	if ms := msg.GetMessageStatus(); ms != nil {
-		status = ms.GetStatus().String()
-	}
-
-	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    msg.GetTimestamp() / 1000, // proto timestamp is microseconds
-		Status:         status,
-		IsFromMe:       MessageIsFromMe(msg),
-	}
-
-	if media := ExtractMediaInfo(msg); media != nil {
-		dbMsg.MediaID = media.MediaID
-		dbMsg.MimeType = media.MimeType
-		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
-	}
-
-	if reactions := ExtractReactions(msg); reactions != nil {
-		if b, err := json.Marshal(reactions); err == nil {
-			dbMsg.Reactions = string(b)
-		}
-	}
-	dbMsg.ReplyToID = ExtractReplyToID(msg)
+	dbMsg := BuildGoogleMessage(msg)
 
 	// iMessage tapbacks (e.g. `Loved "see you then"`) arrive from iPhones as
 	// plain SMS/RCS text. Convert them into an emoji reaction on the message
@@ -204,15 +174,14 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	if err := h.Store.UpsertMessage(dbMsg); err != nil {
+	// Unarchive only on genuinely new live conversational messages (not old replays,
+	// tombstones/deletes, status updates on an existing content-bearing message_id,
+	// or echoes of OpenMessage's own sends recorded via a tmp placeholder), checking
+	// existing message state, recency bump, and unarchive atomically in one transaction.
+	allowUnarchive := !evt.IsOld && !GoogleStatusNonConversational(dbMsg.Status)
+	if _, err := h.Store.StoreMessageAndMaybeUnarchive(dbMsg, allowUnarchive, true, msg.GetTmpID()); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
-	}
-	// Only real content advances inbox recency. A contentless stub (e.g. an
-	// emoji reaction made in a group that arrives as an empty message in the
-	// reactor's 1:1 thread) must not float that conversation to the top.
-	if err := h.Store.AdvanceConversationRecency(dbMsg); err != nil {
-		h.Logger.Warn().Err(err).Str("conv_id", dbMsg.ConversationID).Msg("Failed to update conversation timestamp from message")
 	}
 
 	// When our sent message echoes back with a real server ID, clean up the
@@ -227,7 +196,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	h.Logger.Debug().
 		Str("msg_id", dbMsg.MessageID).
-		Str("from", senderName).
+		Str("from", dbMsg.SenderName).
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
@@ -257,7 +226,80 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	}
 }
 
-func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+// BuildGoogleMessage converts a Google Messages proto message into a legacy
+// db.Message record.
+func BuildGoogleMessage(msg *gmproto.Message) *db.Message {
+	body := ExtractMessageBody(msg)
+	senderName, senderNumber := ExtractSenderInfo(msg)
+
+	status := "unknown"
+	if ms := msg.GetMessageStatus(); ms != nil {
+		status = ms.GetStatus().String()
+	}
+
+	dbMsg := &db.Message{
+		MessageID:      msg.GetMessageID(),
+		ConversationID: msg.GetConversationID(),
+		SenderName:     senderName,
+		SenderNumber:   senderNumber,
+		Body:           body,
+		TimestampMS:    msg.GetTimestamp() / 1000, // proto timestamp is microseconds
+		Status:         status,
+		IsFromMe:       MessageIsFromMe(msg),
+		SourcePlatform: "sms",
+	}
+
+	if media := ExtractMediaInfo(msg); media != nil {
+		dbMsg.MediaID = media.MediaID
+		dbMsg.MimeType = media.MimeType
+		dbMsg.DecryptionKey = hex.EncodeToString(media.DecryptionKey)
+	}
+
+	if reactions := ExtractReactions(msg); reactions != nil {
+		if b, err := json.Marshal(reactions); err == nil {
+			dbMsg.Reactions = string(b)
+		}
+	}
+	dbMsg.ReplyToID = ExtractReplyToID(msg)
+	return dbMsg
+}
+
+// GoogleStatusNonConversational reports whether a Google Messages message
+// status denotes a non-conversational system tombstone or deleted frame that
+// must never unarchive a conversation.
+func GoogleStatusNonConversational(status string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(upper, "TOMBSTONE") ||
+		upper == "MESSAGE_DELETED" ||
+		upper == "INCOMING_DELETED" ||
+		upper == "OUTGOING_DELETED"
+}
+
+// ConversationStatusKeepArchived reports whether Google Messages places the
+// conversation in a folder/lock state that suppresses automatic unarchiving.
+func ConversationStatusKeepArchived(status gmproto.ConversationStatus) bool {
+	switch status {
+	case gmproto.ConversationStatus_KEEP_ARCHIVED,
+		gmproto.ConversationStatus_SPAM_FOLDER,
+		gmproto.ConversationStatus_BLOCKED_FOLDER,
+		gmproto.ConversationStatus_TRASH_FOLDER,
+		gmproto.ConversationStatus_DELETED,
+		gmproto.ConversationStatus_CROSS_COUNTRY_FOLDER:
+		return true
+	default:
+		return false
+	}
+}
+
+// ConversationStatusArchived reports whether Google Messages places the
+// conversation in an archived or non-inbox folder.
+func ConversationStatusArchived(status gmproto.ConversationStatus) bool {
+	return status == gmproto.ConversationStatus_ARCHIVED || ConversationStatusKeepArchived(status)
+}
+
+// BuildConversationSnapshot converts a Google Messages conversation into a
+// legacy db.Conversation snapshot and avatar candidates.
+func BuildConversationSnapshot(conv *gmproto.Conversation, avatarSource string) (*db.Conversation, []db.ContactAvatarCandidate) {
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -289,7 +331,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 					ContactID:      info.ContactID,
 					PhoneNumber:    info.Number,
 					DisplayName:    info.Name,
-					Source:         "live",
+					Source:         avatarSource,
 				})
 			}
 			infos = append(infos, info)
@@ -304,14 +346,25 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		unread = 1
 	}
 
-	dbConv := &db.Conversation{
+	tab := db.TabInbox
+	if ConversationStatusArchived(conv.GetStatus()) {
+		tab = db.TabArchive
+	}
+
+	return &db.Conversation{
 		ConversationID: conv.GetConversationID(),
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
 		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
 		UnreadCount:    unread,
-	}
+		Tab:            tab,
+		KeepArchived:   ConversationStatusKeepArchived(conv.GetStatus()),
+	}, avatarCandidates
+}
+
+func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	dbConv, avatarCandidates := BuildConversationSnapshot(conv, "live")
 
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")

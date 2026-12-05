@@ -1611,3 +1611,179 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 		t.Fatalf("wrong conversation err = %v, want ErrMessageNotFound", err)
 	}
 }
+
+func TestRecordOutgoingMessageUnarchivesOnlyArchiveTab(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("VIP")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	for _, tc := range []struct {
+		id      string
+		tab     string
+		wantTab string
+	}{
+		{id: "conv-arch", tab: TabArchive, wantTab: TabInbox},
+		{id: "conv-custom", tab: customTab.TabID, wantTab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: tc.id,
+			Name:           tc.id,
+			LastMessageTS:  100,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", tc.id, err)
+		}
+		if err := store.SetConversationTab(tc.id, tc.tab); err != nil {
+			t.Fatalf("SetConversationTab(%s): %v", tc.id, err)
+		}
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID:      "out-" + tc.id,
+			ConversationID: tc.id,
+			Body:           "hi",
+			IsFromMe:       true,
+			TimestampMS:    500,
+			Status:         "OUTGOING_SENDING",
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(%s): %v", tc.id, err)
+		}
+		got, err := store.GetConversation(tc.id)
+		if err != nil {
+			t.Fatalf("GetConversation(%s): %v", tc.id, err)
+		}
+		if got.Tab != tc.wantTab {
+			t.Fatalf("%s tab = %q, want %q", tc.id, got.Tab, tc.wantTab)
+		}
+	}
+}
+
+func TestRecordProjectedOutgoingMessageReplayDoesNotReUnarchive(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c-v2",
+		Name:           "V2 Thread",
+		LastMessageTS:  100,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("seed conv: %v", err)
+	}
+	msg := &Message{
+		MessageID:      "tmp_req_1",
+		ConversationID: "c-v2",
+		Body:           "hello",
+		IsFromMe:       true,
+		TimestampMS:    500,
+		Status:         "OUTGOING_SENDING",
+	}
+	if err := store.RecordProjectedOutgoingMessage(msg, "outbox-1"); err != nil {
+		t.Fatalf("first projection: %v", err)
+	}
+	if got, _ := store.GetConversation("c-v2"); got.Tab != TabInbox || got.KeepArchived {
+		t.Fatalf("after first projection = %+v, want TabInbox keep=false", got)
+	}
+
+	// Simulate echo deleting tmp_req_1 and user archiving the thread.
+	if err := store.DeleteMessageByID("tmp_req_1"); err != nil {
+		t.Fatalf("DeleteMessageByID: %v", err)
+	}
+	if err := store.SetConversationTab("c-v2", TabArchive); err != nil {
+		t.Fatalf("SetConversationTab: %v", err)
+	}
+
+	// Replaying the same outbox_id on restart must not unarchive again.
+	if err := store.RecordProjectedOutgoingMessage(msg, "outbox-1"); err != nil {
+		t.Fatalf("replay projection: %v", err)
+	}
+	if got, _ := store.GetConversation("c-v2"); got.Tab != TabArchive {
+		t.Fatalf("after replay tab = %q, want %q", got.Tab, TabArchive)
+	}
+}
+
+func TestStoreMessageAndMaybeUnarchive(t *testing.T) {
+	store := newTestStore(t)
+
+	for _, c := range []*Conversation{
+		{ConversationID: "c-normal", Name: "Normal", LastMessageTS: 100, Tab: TabArchive},
+		{ConversationID: "c-norecency", Name: "NoRecency", LastMessageTS: 100, Tab: TabArchive},
+		{ConversationID: "c-keep", Name: "Keep", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+
+	// 1) IsFromMe=false ignores ignoreExistingID even if a message with that ID exists.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "shared-ignore-id",
+		ConversationID: "c-normal",
+		Body:           "other message",
+		TimestampMS:    100,
+		Status:         "INCOMING_COMPLETE",
+	}); err != nil {
+		t.Fatalf("seed shared-ignore-id: %v", err)
+	}
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-1",
+		ConversationID: "c-normal",
+		Body:           "real incoming",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+		IsFromMe:       false,
+	}, true, true, "shared-ignore-id")
+	if err != nil || !unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(incoming) = (%v, %v), want (true, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-normal"); got.Tab != TabInbox || got.LastMessageTS != 200 {
+		t.Fatalf("c-normal = %+v, want TabInbox LastMessageTS=200", got)
+	}
+
+	// 2) Second delivery of content-bearing message does not re-unarchive after user archives.
+	if err := store.SetConversationTab("c-normal", TabArchive); err != nil {
+		t.Fatalf("re-archive: %v", err)
+	}
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-1",
+		ConversationID: "c-normal",
+		Body:           "real incoming",
+		TimestampMS:    250,
+		Status:         "INCOMING_DELIVERED",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(dup) = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-normal"); got.Tab != TabArchive {
+		t.Fatalf("c-normal after dup = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 3) advanceRecency=false unarchives without changing LastMessageTS.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-2",
+		ConversationID: "c-norecency",
+		Body:           "hello",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, false, "")
+	if err != nil || !unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(noRecency) = (%v, %v), want (true, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-norecency"); got.Tab != TabInbox || got.LastMessageTS != 100 {
+		t.Fatalf("c-norecency = %+v, want TabInbox LastMessageTS=100", got)
+	}
+
+	// 4) keep_archived=1 stays archived while storing the message and bumping recency.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-keep",
+		ConversationID: "c-keep",
+		Body:           "spam ping",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(keep) = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-keep"); got.Tab != TabArchive || got.LastMessageTS != 200 {
+		t.Fatalf("c-keep = %+v, want TabArchive LastMessageTS=200", got)
+	}
+}

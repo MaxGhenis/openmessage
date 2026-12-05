@@ -515,6 +515,135 @@ func TestMergeConversationIDs(t *testing.T) {
 	}
 }
 
+func TestMergeConversationIDsPreservesTabAndKeepArchived(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("VIP")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	// 1) target == nil preserves source TabArchive and KeepArchived.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "src-nil",
+		LastMessageTS:  5000,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("seed src-nil: %v", err)
+	}
+	if err := store.MergeConversationIDs("src-nil", "dst-nil"); err != nil {
+		t.Fatalf("merge nil target: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-nil"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("dst-nil = %+v, want TabArchive keep=true", got)
+	}
+
+	// 2) target in TabInbox (older TS) + source in TabArchive (newer TS) -> preserves TabArchive.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-arch", LastMessageTS: 5000, Tab: TabArchive},
+		{ConversationID: "dst-inbox-old", LastMessageTS: 1000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-arch", "dst-inbox-old"); err != nil {
+		t.Fatalf("merge src-arch -> dst-inbox-old: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-inbox-old"); got.Tab != TabArchive {
+		t.Fatalf("dst-inbox-old tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 3) target in TabInbox + source in custom tab -> preserves custom tab.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-custom", LastMessageTS: 1000, Tab: customTab.TabID},
+		{ConversationID: "dst-inbox-new", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-custom", "dst-inbox-new"); err != nil {
+		t.Fatalf("merge src-custom -> dst-inbox-new: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-inbox-new"); got.Tab != customTab.TabID {
+		t.Fatalf("dst-inbox-new tab = %q, want %q", got.Tab, customTab.TabID)
+	}
+
+	// 4) target in TabInbox + source KeepArchived -> preserves TabArchive and KeepArchived.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-keep", LastMessageTS: 1000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "dst-keep", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-keep", "dst-keep"); err != nil {
+		t.Fatalf("merge src-keep -> dst-keep: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-keep"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("dst-keep = %+v, want TabArchive keep=true", got)
+	}
+
+	// 5) target in TabInbox (newer TS) + source in TabArchive (older TS, not KeepArchived) -> keeps TabInbox.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-old-arch", LastMessageTS: 1000, Tab: TabArchive},
+		{ConversationID: "dst-newer-inbox", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-old-arch", "dst-newer-inbox"); err != nil {
+		t.Fatalf("merge src-old-arch -> dst-newer-inbox: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-newer-inbox"); got.Tab != TabInbox {
+		t.Fatalf("dst-newer-inbox tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// 6) target in TabArchive (older TS) + source in TabInbox (newer TS, not KeepArchived) -> unarchives to TabInbox.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-newer-inbox", LastMessageTS: 5000, Tab: TabInbox},
+		{ConversationID: "dst-older-arch", LastMessageTS: 1000, Tab: TabArchive},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-newer-inbox", "dst-older-arch"); err != nil {
+		t.Fatalf("merge src-newer-inbox -> dst-older-arch: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-older-arch"); got.Tab != TabInbox {
+		t.Fatalf("dst-older-arch tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// 7) target in custom tab + source KeepArchived -> preserves custom tab and records KeepArchived.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-keep-custom", LastMessageTS: 5000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "dst-custom", LastMessageTS: 1000, Tab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-keep-custom", "dst-custom"); err != nil {
+		t.Fatalf("merge src-keep-custom -> dst-custom: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-custom"); got.Tab != customTab.TabID || !got.KeepArchived {
+		t.Fatalf("dst-custom = %+v, want customTab keep=true", got)
+	}
+
+	// FindConversation returns (nil, nil) on missing row and the row when present.
+	if missing, err := store.FindConversation("does-not-exist"); err != nil || missing != nil {
+		t.Fatalf("FindConversation(missing) = (%+v, %v), want (nil, nil)", missing, err)
+	}
+	if present, err := store.FindConversation("dst-custom"); err != nil || present == nil {
+		t.Fatalf("FindConversation(dst-custom) = (%+v, %v), want non-nil row", present, err)
+	}
+}
+
 func TestDeleteConversationRemovesConversationMessagesAndDrafts(t *testing.T) {
 	store := newTestStore(t)
 
@@ -788,5 +917,118 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 	}
 	if got.DisplayProtocol != "RCS" {
 		t.Fatalf("display protocol after empty update = %q, want RCS", got.DisplayProtocol)
+	}
+}
+
+func TestUnarchiveConversationAndSnapshotBehavior(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("Follow up")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	// UpsertConversation must persist Tab and KeepArchived directly on initial INSERT.
+	for _, seed := range []*Conversation{
+		{ConversationID: "arch", Name: "Archived", LastMessageTS: 5000, Tab: TabArchive},
+		{ConversationID: "keep", Name: "Spam", LastMessageTS: 5000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "custom", Name: "Custom", LastMessageTS: 5000, Tab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(seed); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", seed.ConversationID, err)
+		}
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive || got.KeepArchived {
+		t.Fatalf("inserted arch = %+v, want TabArchive keep=false", got)
+	}
+	if got, _ := store.GetConversation("keep"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("inserted keep = %+v, want TabArchive keep=true", got)
+	}
+
+	// ApplyConversationSnapshot must never unarchive a locally archived thread solely
+	// from snapshotTS > existing.LastMessageTS.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "arch",
+		Name:           "Archived",
+		LastMessageTS:  6000,
+		UnreadCount:    1,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("newer active snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive {
+		t.Fatalf("newer active snapshot unarchived arch: tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// UnarchiveConversation moves TabArchive -> TabInbox when KeepArchived is false,
+	// leaves KeepArchived conversations archived, and preserves custom tabs.
+	if err := store.UnarchiveConversation("keep"); err != nil {
+		t.Fatalf("UnarchiveConversation(keep): %v", err)
+	}
+	if got, _ := store.GetConversation("keep"); got.Tab != TabArchive {
+		t.Fatalf("UnarchiveConversation unlocked keep-archived thread: tab = %q", got.Tab)
+	}
+	if err := store.UnarchiveConversation("arch"); err != nil {
+		t.Fatalf("UnarchiveConversation(arch): %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabInbox {
+		t.Fatalf("UnarchiveConversation(arch) tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// Transitioning KeepArchived false -> true moves TabInbox -> TabArchive (and updates lock),
+	// while preserving manual local unarchive on subsequent snapshots where KeepArchived stays true.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "arch",
+		Name:           "Archived",
+		LastMessageTS:  6500,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("transition to keep_archived: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("transition to keep_archived = %+v, want TabArchive keep=true", got)
+	}
+	if err := store.SetConversationTab("arch", TabInbox); err != nil {
+		t.Fatalf("manual local unarchive: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "arch",
+		Name:           "Archived",
+		LastMessageTS:  6600,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("repeat keep_archived snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabInbox || !got.KeepArchived {
+		t.Fatalf("repeat keep_archived hijacked manual unarchive: %+v", got)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "arch",
+		Name:           "Archived",
+		LastMessageTS:  6700,
+		Tab:            TabInbox,
+		KeepArchived:   false,
+	}); err != nil {
+		t.Fatalf("clear keep_archived: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.KeepArchived {
+		t.Fatalf("expected KeepArchived cleared after ACTIVE snapshot, got %+v", got)
+	}
+
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "custom",
+		Name:           "Custom",
+		LastMessageTS:  7000,
+		UnreadCount:    1,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("newer custom-tab snapshot: %v", err)
+	}
+	if err := store.UnarchiveConversation("custom"); err != nil {
+		t.Fatalf("UnarchiveConversation(custom): %v", err)
+	}
+	if got, _ := store.GetConversation("custom"); got.Tab != customTab.TabID {
+		t.Fatalf("custom tab modified = %q, want %q", got.Tab, customTab.TabID)
 	}
 }

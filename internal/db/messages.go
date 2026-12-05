@@ -32,6 +32,63 @@ func (s *Store) UpsertMessage(m *Message) error {
 	return tx.Commit()
 }
 
+// StoreMessageAndMaybeUnarchive atomically upserts m, updates the FTS index,
+// optionally advances conversation recency when m carries content, and—when
+// allowUnarchive is true and the stored message transitions from absent or
+// contentless to content-bearing (without matching ignoreExistingID)—moves
+// an archived conversation (keep_archived == 0) back to Recent (TabInbox).
+// It reports whether an archived conversation was unarchived.
+func (s *Store) StoreMessageAndMaybeUnarchive(m *Message, allowUnarchive, advanceRecency bool, ignoreExistingID string) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	shouldUnarchive := false
+	if allowUnarchive && MessageHasContent(m) && !IsEmptyStubMessage(m) {
+		existingMsg, err := getMessageByIDWith(tx, m.MessageID)
+		if err != nil {
+			return false, err
+		}
+		if existingMsg == nil || !MessageHasContent(existingMsg) {
+			shouldUnarchive = true
+			if m.IsFromMe && strings.TrimSpace(ignoreExistingID) != "" && ignoreExistingID != m.MessageID {
+				tmpMsg, err := getMessageByIDWith(tx, ignoreExistingID)
+				if err != nil {
+					return false, err
+				}
+				if tmpMsg != nil {
+					shouldUnarchive = false
+				}
+			}
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return false, err
+	}
+	if advanceRecency && MessageHasContent(m) {
+		if err := bumpConversationTimestampWith(tx, m.ConversationID, m.TimestampMS); err != nil {
+			return false, err
+		}
+	}
+	unarchived := false
+	if shouldUnarchive {
+		unarchived, err = unarchiveConversationResultWith(tx, m.ConversationID)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return unarchived, nil
+}
+
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
@@ -126,18 +183,80 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	}
 	defer tx.Rollback()
 
+	if err := s.recordOutgoingMessageTx(tx, m, deleteDraftID, true); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RecordProjectedOutgoingMessage projects a confirmed v2 outbox message into
+// the legacy store. It records outboxID so startup/window replays within the
+// projector lookback never re-unarchive a conversation after the user archives it.
+func (s *Store) RecordProjectedOutgoingMessage(m *Message, outboxID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	firstProjection := true
+	if trimmedID := strings.TrimSpace(outboxID); trimmedID != "" {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO v2_projected_outbox (outbox_id) VALUES (?)`, trimmedID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		firstProjection = affected > 0
+	}
+
+	_, existed, err := storedMessageBodyTx(tx, m.MessageID)
+	if err != nil {
+		return err
+	}
+
+	unarchive := firstProjection && !existed
+	if unarchive {
+		if conv, err := getConversationTx(tx, m.ConversationID); err != nil {
+			return err
+		} else if conv != nil && m.TimestampMS < conv.LastMessageTS {
+			unarchive = false
+		}
+	}
+
+	if err := s.recordOutgoingMessageTx(tx, m, "", unarchive); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) recordOutgoingMessageTx(tx *sql.Tx, m *Message, deleteDraftID string, unarchive bool) error {
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
-		return err
+	if unarchive {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET last_message_ts = CASE WHEN last_message_ts < ? THEN ? ELSE last_message_ts END, tab = CASE WHEN tab = ? THEN ? ELSE tab END, keep_archived = 0 WHERE conversation_id = ?`,
+			m.TimestampMS, m.TimestampMS, TabArchive, TabInbox, m.ConversationID,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET last_message_ts = CASE WHEN last_message_ts < ? THEN ? ELSE last_message_ts END WHERE conversation_id = ?`,
+			m.TimestampMS, m.TimestampMS, m.ConversationID,
+		); err != nil {
+			return err
+		}
 	}
 	if deleteDraftID != "" {
 		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func messageSearchBodyTx(tx *sql.Tx, messageID string) (string, error) {
@@ -391,8 +510,12 @@ func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, er
 	return scanMessages(rows)
 }
 
-func (s *Store) GetMessageByID(messageID string) (*Message, error) {
-	row := s.db.QueryRow(`
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func getMessageByIDWith(q rowQuerier, messageID string) (*Message, error) {
+	row := q.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
@@ -405,6 +528,10 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+func (s *Store) GetMessageByID(messageID string) (*Message, error) {
+	return getMessageByIDWith(s.db, messageID)
 }
 
 func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, timestampMS int64, limit int) ([]*Message, error) {

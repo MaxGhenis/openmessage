@@ -8,7 +8,7 @@ import (
 )
 
 // conversationColumns is the canonical column list for SELECT queries on conversations.
-const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab`
+const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived`
 
 const (
 	NotificationModeAll      = "all"
@@ -52,15 +52,19 @@ func parseNotificationMode(mode string) (string, error) {
 	}
 }
 
-func (s *Store) UpsertConversation(c *Conversation) error {
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func upsertConversationWith(exec sqlExecer, c *Conversation) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+	_, err := exec.Exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab, keep_archived)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'), ?, ?)
 			ON CONFLICT(conversation_id) DO UPDATE SET
 				name=excluded.name,
 				is_group=excluded.is_group,
@@ -71,8 +75,35 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, c.Tab, c.KeepArchived, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
 	return err
+}
+
+func unarchiveConversationResultWith(exec sqlExecer, id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, nil
+	}
+	res, err := exec.Exec(
+		`UPDATE conversations SET tab = ? WHERE conversation_id = ? AND tab = ? AND keep_archived = 0`,
+		TabInbox, id, TabArchive,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+func unarchiveConversationWith(exec sqlExecer, id string) error {
+	_, err := unarchiveConversationResultWith(exec, id)
+	return err
+}
+
+func (s *Store) UpsertConversation(c *Conversation) error {
+	return upsertConversationWith(s.db, c)
 }
 
 // InsertConversationIfAbsent inserts a legacy conversation only when no row
@@ -99,12 +130,12 @@ func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 	return affected > 0, nil
 }
 
-func (s *Store) GetConversation(id string) (*Conversation, error) {
+func getConversationWith(q rowQuerier, id string) (*Conversation, error) {
 	c := &Conversation{}
-	err := s.db.QueryRow(`
+	err := q.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
-		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
+	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab, &c.KeepArchived)
 	if err != nil {
 		return nil, err
 	}
@@ -113,13 +144,27 @@ func (s *Store) GetConversation(id string) (*Conversation, error) {
 	return c, nil
 }
 
+func (s *Store) GetConversation(id string) (*Conversation, error) {
+	return getConversationWith(s.db, id)
+}
+
+// FindConversation returns the conversation for id, or (nil, nil) when no row
+// matches.
+func (s *Store) FindConversation(id string) (*Conversation, error) {
+	c, err := getConversationWith(s.db, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return c, err
+}
+
 func (s *Store) UpdateConversationTimestamp(id string, ts int64) error {
 	_, err := s.db.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, ts, id)
 	return err
 }
 
-func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
-	_, err := s.db.Exec(`
+func bumpConversationTimestampWith(exec sqlExecer, id string, ts int64) error {
+	_, err := exec.Exec(`
 		UPDATE conversations
 		SET last_message_ts = CASE
 			WHEN last_message_ts < ? THEN ?
@@ -128,6 +173,10 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 		WHERE conversation_id = ?
 	`, ts, ts, id)
 	return err
+}
+
+func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
+	return bumpConversationTimestampWith(s.db, id, ts)
 }
 
 func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
@@ -170,6 +219,14 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	merged := mergeConversationRecords(source, target, targetID)
 	if err := upsertConversationTx(tx, merged); err != nil {
 		return err
+	}
+	if target != nil {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET tab = ?, keep_archived = ? WHERE conversation_id = ?`,
+			merged.Tab, merged.KeepArchived, targetID,
+		); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM conversations WHERE conversation_id = ?`, sourceID); err != nil {
 		return err
@@ -260,6 +317,12 @@ const (
 	TabInbox   = ""        // Recent threads
 	TabArchive = "archive" // Archived threads
 )
+
+// UnarchiveConversation moves an archived conversation back to Recent (inbox)
+// while leaving custom tabs untouched.
+func (s *Store) UnarchiveConversation(id string) error {
+	return unarchiveConversationWith(s.db, id)
+}
 
 // SetConversationTab moves a single conversation into the given tab.
 // An empty tab returns it to Recent (inbox).
@@ -404,7 +467,7 @@ func scanConversations(rows interface {
 	var convs []*Conversation
 	for rows.Next() {
 		c := &Conversation{}
-		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab); err != nil {
+		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab, &c.KeepArchived); err != nil {
 			return nil, err
 		}
 		c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
@@ -415,43 +478,15 @@ func scanConversations(rows interface {
 }
 
 func getConversationTx(tx *sql.Tx, id string) (*Conversation, error) {
-	c := &Conversation{}
-	err := tx.QueryRow(`
-		SELECT `+conversationColumns+`
-		FROM conversations WHERE conversation_id = ?
-	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
+	c, err := getConversationWith(tx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
-	c.NotificationMode = normalizeStoredNotificationMode(c.NotificationMode)
-	return c, nil
+	return c, err
 }
 
 func upsertConversationTx(tx *sql.Tx, c *Conversation) error {
-	if c.SourcePlatform == "" {
-		c.SourcePlatform = "sms"
-	}
-	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
-	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := tx.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
-			ON CONFLICT(conversation_id) DO UPDATE SET
-				name=excluded.name,
-				is_group=excluded.is_group,
-				participants=excluded.participants,
-				last_message_ts=excluded.last_message_ts,
-				unread_count=excluded.unread_count,
-				source_platform=excluded.source_platform,
-				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
-				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
-				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
-	return err
+	return upsertConversationWith(tx, c)
 }
 
 func mergeConversationRecords(source, target *Conversation, targetID string) *Conversation {
@@ -491,6 +526,23 @@ func mergeConversationRecords(source, target *Conversation, targetID string) *Co
 	} else {
 		merged.NotificationMode = normalizeStoredNotificationMode(merged.NotificationMode)
 	}
+	merged.KeepArchived = target.KeepArchived || source.KeepArchived
+	targetIsCustom := target.Tab != TabInbox && target.Tab != TabArchive
+	sourceIsCustom := source.Tab != TabInbox && source.Tab != TabArchive
+	switch {
+	case targetIsCustom:
+		merged.Tab = target.Tab
+	case sourceIsCustom:
+		merged.Tab = source.Tab
+	case merged.KeepArchived:
+		merged.Tab = TabArchive
+	case target.Tab == TabArchive && (source.Tab == TabArchive || source.LastMessageTS <= target.LastMessageTS):
+		merged.Tab = TabArchive
+	case source.Tab == TabArchive && (target.LastMessageTS == 0 || source.LastMessageTS >= target.LastMessageTS):
+		merged.Tab = TabArchive
+	default:
+		merged.Tab = TabInbox
+	}
 	return &merged
 }
 
@@ -512,12 +564,26 @@ func maybeNotificationModeArg(hasMode bool, mode string) string {
 //     unrelated events, and a snapshot that is no newer than local state
 //     must not resurrect unread on a conversation already read locally.
 //     Clearing unread (the user read it on the phone) is always honored.
+//   - Remote folder/keep-archived state (KeepArchived) is tracked so live
+//     messages do not auto-unarchive KEEP_ARCHIVED/SPAM/BLOCKED/TRASH threads;
+//     snapshot timestamps alone never unarchive locally archived threads.
 //
 // Live-transport handlers that compute unread deltas themselves (WhatsApp,
 // Signal) should keep using UpsertConversation directly.
 func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
-	existing, err := s.GetConversation(c.ConversationID)
-	if err == nil && existing != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	existing, err := getConversationTx(tx, c.ConversationID)
+	if err != nil {
+		return err
+	}
+	moveInboxToArchive := false
+	updateKeepArchived := false
+	if existing != nil {
 		snapshotTS := c.LastMessageTS
 		if snapshotTS < existing.LastMessageTS {
 			c.LastMessageTS = existing.LastMessageTS
@@ -525,6 +591,25 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 		if c.UnreadCount > 0 && existing.UnreadCount == 0 && snapshotTS <= existing.LastMessageTS {
 			c.UnreadCount = 0
 		}
+		if existing.KeepArchived != c.KeepArchived {
+			updateKeepArchived = true
+		}
+		if c.KeepArchived && !existing.KeepArchived && existing.Tab == TabInbox {
+			moveInboxToArchive = true
+		}
 	}
-	return s.UpsertConversation(c)
+	if err := upsertConversationTx(tx, c); err != nil {
+		return err
+	}
+	if updateKeepArchived {
+		if _, err := tx.Exec(`UPDATE conversations SET keep_archived = ? WHERE conversation_id = ?`, c.KeepArchived, c.ConversationID); err != nil {
+			return err
+		}
+	}
+	if moveInboxToArchive {
+		if _, err := tx.Exec(`UPDATE conversations SET tab = ? WHERE conversation_id = ? AND tab = ?`, TabArchive, c.ConversationID, TabInbox); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
