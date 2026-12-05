@@ -619,11 +619,18 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 	// projection AND live incoming Message projection with zero displacement.
 	googleConv := &gmproto.Conversation{
 		ConversationID: "5101",
-		Participants: []*gmproto.Participant{{
-			FullName:        "Taylor Morgan",
-			ID:              &gmproto.SmallInfo{Number: "+15555550104"},
-			FormattedNumber: "(555) 555-0104",
-		}},
+		Participants: []*gmproto.Participant{
+			{
+				FullName: "Local Self",
+				IsMe:     true,
+				ID:       &gmproto.SmallInfo{Number: "555-0109"},
+			},
+			{
+				FullName:        "Taylor Morgan",
+				ID:              &gmproto.SmallInfo{Number: "+15555550104"},
+				FormattedNumber: "(555) 555-0104",
+			},
+		},
 	}
 	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
 		return &gmproto.GetOrCreateConversationResponse{
@@ -650,6 +657,15 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 	}
 	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("e164") || smsPeers[0].CanonicalValue != "+15555550104" {
 		t.Fatalf("sms peers = %+v, want e164 +15555550104", smsPeers)
+	}
+	selfIDs, err := v2Store.ListSelfIdentities("google-primary")
+	if err != nil {
+		t.Fatalf("ListSelfIdentities(): %v", err)
+	}
+	for _, selfID := range selfIDs {
+		if selfID.CanonicalValue == "555-0109" {
+			t.Fatalf("local-format self address %+v must not be stored as an account-wide self identity", selfID)
+		}
 	}
 	targetCheck := ingest.CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
 		RemoteID: "5101",

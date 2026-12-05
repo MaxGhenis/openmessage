@@ -2493,27 +2493,21 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				}
 				continue
 			}
-			if p.GetIsMe() {
-				if trimmedSelf := strings.TrimSpace(wireRaw); trimmedSelf != "" {
-					seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
-						Raw:    trimmedSelf,
-						Name:   p.GetFullName(),
-						IsSelf: true,
-					})
-				}
-				continue
-			}
 			_, formattedIsE164 := canonicalGoogleE164(formatted)
 			canonical, ok := canonicalGoogleSeedNumber(wireRaw, !formattedIsE164)
 			if !ok {
-				ambiguousPeer = true
+				if !p.GetIsMe() {
+					ambiguousPeer = true
+				}
 				continue
 			}
-			hasProviderPeer = true
+			if !p.GetIsMe() {
+				hasProviderPeer = true
+			}
 			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
 				Raw:    canonical,
 				Name:   p.GetFullName(),
-				IsSelf: false,
+				IsSelf: p.GetIsMe(),
 			})
 		}
 		// When Google returns no usable peer participants (and no ambiguous

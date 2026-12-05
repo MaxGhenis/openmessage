@@ -424,27 +424,22 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 			}
 			continue
 		}
-		if p.GetIsMe() {
-			if trimmedSelf := strings.TrimSpace(wireRaw); trimmedSelf != "" {
-				participants = append(participants, v2wire.ParticipantSeed{
-					Raw:    trimmedSelf,
-					Name:   p.GetFullName(),
-					IsSelf: true,
-				})
-			}
-			continue
-		}
 		_, formattedIsE164 := canonicalE164Phone(formatted)
 		canonical, ok := canonicalGoogleSeedParticipant(wireRaw, !formattedIsE164)
 		if !ok {
+			if p.GetIsMe() {
+				continue
+			}
 			return "", fmt.Errorf("Google Messages returned an ambiguous non-E.164 participant address %q", wireRaw)
 		}
-		hasProviderPeer = true
-		providerPeerSet[canonical] = struct{}{}
+		if !p.GetIsMe() {
+			hasProviderPeer = true
+			providerPeerSet[canonical] = struct{}{}
+		}
 		participants = append(participants, v2wire.ParticipantSeed{
 			Raw:    canonical,
 			Name:   p.GetFullName(),
-			IsSelf: false,
+			IsSelf: p.GetIsMe(),
 		})
 	}
 	if conv.GetIsGroupChat() && hasProviderPeer && len(fallbackPhones) > 0 {
