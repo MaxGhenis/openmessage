@@ -150,3 +150,60 @@ func TestProcessDueScheduledMessages_SignalDrainDoesNotSpendAnAttempt(t *testing
 		t.Fatalf("after drained sends = %+v, want pending with no attempts spent and the reason recorded", got)
 	}
 }
+
+func TestProcessDueScheduledMessages_UncertainSignalCommandErrorDoesNotRetry(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+	calls := 0
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls++
+		return nil, signallive.NewCommandError("parse Signal text send result: decode Signal media send JSON")
+	}
+
+	for i := 0; i < 3; i++ {
+		a.processDueScheduledMessages()
+	}
+
+	if calls != 1 {
+		t.Fatalf("send calls = %d, want 1 (uncertain post-dispatch Signal error must not retry)", calls)
+	}
+	got, _ := a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusFailed || got.LastError == "" {
+		t.Fatalf("after uncertain Signal failure = %+v, want failed status", got)
+	}
+}
+
+type fakeSignalNotDispatchedError struct {
+	err error
+}
+
+func (e fakeSignalNotDispatchedError) Error() string            { return e.err.Error() }
+func (e fakeSignalNotDispatchedError) Unwrap() error            { return e.err }
+func (e fakeSignalNotDispatchedError) SignalSendNotDispatched() {}
+
+func TestProcessDueScheduledMessages_SignalLaunchFailureStillRetries(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+	calls := 0
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls++
+		if calls == 1 {
+			return nil, fakeSignalNotDispatchedError{
+				err: signallive.NewCommandError("send Signal message: exec: \"signal-cli\": executable file not found"),
+			}
+		}
+		return &db.Message{MessageID: "signal:1700000000123"}, nil
+	}
+
+	a.processDueScheduledMessages()
+	got, _ := a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusPending || got.Attempts != 1 {
+		t.Fatalf("after launch failure = %+v, want pending with 1 attempt recorded for retry", got)
+	}
+
+	a.processDueScheduledMessages()
+	got, _ = a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusSent || got.SentMessageID != "signal:1700000000123" || calls != 2 {
+		t.Fatalf("after retry = %+v (calls=%d), want sent with canonical message ID", got, calls)
+	}
+}

@@ -87,20 +87,22 @@ type signalDesktopConversationRow struct {
 }
 
 type signalDesktopMessageRow struct {
-	ID              string `json:"id"`
-	ConversationID  string `json:"conversation_id"`
-	Type            string `json:"type"`
-	Body            string `json:"body"`
-	SentAt          int64  `json:"sent_at"`
-	ReceivedAt      int64  `json:"received_at"`
-	Source          string `json:"source"`
-	SourceServiceID string `json:"source_service_id"`
-	QuoteJSON       string `json:"quote_json"`
-	ReactionsJSON   string `json:"reactions_json"`
-	ContentType     string `json:"content_type"`
-	AttachmentPath  string `json:"attachment_path"`
-	FileName        string `json:"file_name"`
-	Caption         string `json:"caption"`
+	ID                 string `json:"id"`
+	ConversationID     string `json:"conversation_id"`
+	Type               string `json:"type"`
+	Body               string `json:"body"`
+	SentAt             int64  `json:"sent_at"`
+	ReceivedAt         int64  `json:"received_at"`
+	Source             string `json:"source"`
+	SourceServiceID    string `json:"source_service_id"`
+	QuoteJSON          string `json:"quote_json"`
+	ReactionsJSON      string `json:"reactions_json"`
+	EditHistoryJSON    string `json:"edit_history_json"`
+	ContentType        string `json:"content_type"`
+	AttachmentPath     string `json:"attachment_path"`
+	AttachmentLocalKey string `json:"attachment_local_key"`
+	FileName           string `json:"file_name"`
+	Caption            string `json:"caption"`
 }
 
 type signalDesktopIdentity struct {
@@ -116,8 +118,16 @@ type signalDesktopQuote struct {
 }
 
 type signalDesktopReaction struct {
-	Emoji  string `json:"emoji"`
-	FromID string `json:"fromId"`
+	Emoji     string `json:"emoji"`
+	FromID    string `json:"fromId"`
+	Timestamp int64  `json:"timestamp,omitempty"`
+}
+
+type signalDesktopActorReaction struct {
+	ActorKey  string
+	Actor     string
+	Emoji     string
+	Timestamp int64
 }
 
 type signalStoredReaction struct {
@@ -214,7 +224,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		msg, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+		msg, bodySynthesized, desktopReactions, err := s.buildSignalDesktopMessage(supportDir, rawConvo, row, byServiceID, byE164)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -222,27 +232,276 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if msg == nil {
 			continue
 		}
-		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil {
-			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				continue
-			}
-			if dropped {
-				result.MessagesDuplicate++
-				continue
-			}
+		initialState := &db.SignalSyncState{
+			EditCount: len(parseSignalDesktopEditHistory(row.EditHistoryJSON)),
+			Reactions: desktopReactionStateMap(desktopReactions),
+		}
+		imported, updated, err := store.ReconcileSignalDesktopMessage(
+			msg,
+			row.SentAt > 0,
+			initialState,
+			func(existing, canonical *db.Message, state *db.SignalSyncState, hasMessage func(string) bool) (bool, string, *db.SignalSyncState) {
+				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
+					merged := *canonical
+					foldLocalSignalIntoCanonical(&merged, existing, hasMessage)
+					_, nextState := mergeSignalDesktopMessage(&merged, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, desktopReactions, state, hasMessage)
+					return true, existing.MessageID, nextState
+				}
+				target := existing
+				if canonical != nil {
+					target = canonical
+				}
+				changed, nextState := mergeSignalDesktopMessage(target, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, desktopReactions, state, hasMessage)
+				return changed, "", nextState
+			},
+		)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			continue
+		}
+		if imported {
 			result.MessagesImported++
 		} else {
 			result.MessagesDuplicate++
-		}
-		if err := store.UpsertMessage(msg); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			if updated {
+				result.MessagesUpdated++
+			}
 		}
 	}
 
 	return result, nil
+}
+
+func isSignalMediaPlaceholder(body string) bool {
+	switch strings.TrimSpace(body) {
+	case "[Attachment]", "[Photo]", "[Video]", "[Audio]":
+		return true
+	default:
+		return false
+	}
+}
+
+func existingSignalBodyIsPlaceholder(body, mediaID, mimeType string) bool {
+	if !isSignalMediaPlaceholder(body) {
+		return false
+	}
+	return strings.TrimSpace(mediaID) != "" || strings.TrimSpace(mimeType) != ""
+}
+
+func existingSignalMediaNeedsRepair(mediaID string) bool {
+	trimmed := strings.TrimSpace(mediaID)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, signalAttachmentPrefix) {
+		raw := strings.TrimSpace(strings.TrimPrefix(trimmed, signalAttachmentPrefix))
+		decoded, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			return true
+		}
+		path := strings.TrimSpace(string(decoded))
+		if path == "" {
+			return true
+		}
+		if _, err := os.Stat(path); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func foldLocalSignalIntoCanonical(canonical, local *db.Message, hasMessage func(string) bool) {
+	if canonical == nil || local == nil {
+		return
+	}
+	if strings.TrimSpace(canonical.SenderName) == "" {
+		canonical.SenderName = local.SenderName
+	}
+	if strings.TrimSpace(canonical.SenderNumber) == "" {
+		canonical.SenderNumber = local.SenderNumber
+	}
+	if local.MentionsMe {
+		canonical.MentionsMe = true
+	}
+	if strings.TrimSpace(canonical.Body) == "" ||
+		(existingSignalBodyIsPlaceholder(canonical.Body, canonical.MediaID, canonical.MimeType) &&
+			strings.TrimSpace(local.Body) != "" &&
+			!existingSignalBodyIsPlaceholder(local.Body, local.MediaID, local.MimeType)) {
+		canonical.Body = local.Body
+	}
+	if strings.TrimSpace(canonical.Status) == "" || strings.EqualFold(strings.TrimSpace(canonical.Status), "sending") {
+		if strings.TrimSpace(local.Status) != "" {
+			canonical.Status = local.Status
+		}
+	}
+	if existingSignalMediaNeedsRepair(canonical.MediaID) && !existingSignalMediaNeedsRepair(local.MediaID) {
+		canonical.MediaID = local.MediaID
+		canonical.MimeType = firstNonEmpty(local.MimeType, canonical.MimeType)
+		canonical.DecryptionKey = local.DecryptionKey
+	}
+	if strings.TrimSpace(canonical.Reactions) == "" {
+		canonical.Reactions = local.Reactions
+	}
+	if strings.TrimSpace(local.ReplyToID) != "" &&
+		(strings.TrimSpace(canonical.ReplyToID) == "" || (hasMessage != nil && !hasMessage(canonical.ReplyToID) && hasMessage(local.ReplyToID))) {
+		canonical.ReplyToID = local.ReplyToID
+	}
+}
+
+type signalDesktopEditHistoryEntry struct {
+	Body      string `json:"body"`
+	Timestamp int64  `json:"timestamp,omitempty"`
+}
+
+func parseSignalDesktopEditHistory(editHistoryJSON string) []signalDesktopEditHistoryEntry {
+	trimmedHistory := strings.TrimSpace(editHistoryJSON)
+	if trimmedHistory == "" || trimmedHistory == "null" {
+		return nil
+	}
+	var entries []signalDesktopEditHistoryEntry
+	if err := json.Unmarshal([]byte(trimmedHistory), &entries); err != nil {
+		return nil
+	}
+	return entries
+}
+
+func signalDesktopEditHistoryHasBody(entries []signalDesktopEditHistoryEntry, existingBody string) bool {
+	trimmedExisting := strings.TrimSpace(existingBody)
+	if trimmedExisting == "" {
+		return false
+	}
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Body) == trimmedExisting {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeSignalDesktopMessage reconciles an incoming Signal Desktop row against an
+// existing stored row so re-imports preserve live bridge metadata (identity,
+// local "Me" sender name, mentions flag, non-sending status, media refs,
+// reply targets, reaction freshness, and live body edits) and reports whether
+// any stored message column changed alongside updated Signal sync state.
+func mergeSignalDesktopMessage(
+	existing, incoming *db.Message,
+	rowSentAt int64,
+	editHistoryJSON string,
+	bodySynthesized bool,
+	desktopReactions []signalDesktopActorReaction,
+	state *db.SignalSyncState,
+	hasMessage func(string) bool,
+) (bool, *db.SignalSyncState) {
+	if existing == nil || incoming == nil {
+		return true, nil
+	}
+	if state == nil {
+		state = &db.SignalSyncState{
+			MessageID: existing.MessageID,
+			Reactions: map[string]db.SignalReactionState{},
+		}
+	}
+	reconciledFromDifferentID := incoming.MessageID != existing.MessageID
+	incoming.MessageID = existing.MessageID
+	if reconciledFromDifferentID && rowSentAt > 0 && existing.MessageID == "signal:"+strconv.FormatInt(rowSentAt, 10) {
+		incoming.TimestampMS = rowSentAt
+	} else if existing.TimestampMS > 0 {
+		incoming.TimestampMS = existing.TimestampMS
+	}
+	if strings.TrimSpace(incoming.SourcePlatform) == "" {
+		incoming.SourcePlatform = existing.SourcePlatform
+	}
+	if (incoming.IsFromMe && strings.TrimSpace(existing.SenderName) != "") || strings.TrimSpace(incoming.SenderName) == "" {
+		incoming.SenderName = existing.SenderName
+	}
+	if strings.TrimSpace(incoming.SenderNumber) == "" {
+		incoming.SenderNumber = existing.SenderNumber
+	}
+	if existing.MentionsMe {
+		incoming.MentionsMe = true
+	}
+
+	editEntries := parseSignalDesktopEditHistory(editHistoryJSON)
+	desktopEditCount := len(editEntries)
+	existingIsPlaceholder := existingSignalBodyIsPlaceholder(existing.Body, existing.MediaID, existing.MimeType)
+	if strings.TrimSpace(incoming.Body) == "" ||
+		(bodySynthesized && strings.TrimSpace(existing.Body) != "" && !existingIsPlaceholder) {
+		incoming.Body = existing.Body
+	} else if strings.TrimSpace(existing.Body) != "" &&
+		!existingIsPlaceholder &&
+		strings.TrimSpace(existing.Body) != strings.TrimSpace(incoming.Body) {
+		if desktopEditCount <= state.EditCount || !signalDesktopEditHistoryHasBody(editEntries, existing.Body) {
+			incoming.Body = existing.Body
+		}
+	}
+
+	nextState := &db.SignalSyncState{
+		MessageID:      incoming.MessageID,
+		LiveEditedAtMS: state.LiveEditedAtMS,
+		EditCount:      state.EditCount,
+		Reactions:      map[string]db.SignalReactionState{},
+	}
+	if desktopEditCount > nextState.EditCount &&
+		(strings.TrimSpace(incoming.Body) == strings.TrimSpace(existing.Body) || signalDesktopEditHistoryHasBody(editEntries, existing.Body)) {
+		nextState.EditCount = desktopEditCount
+	}
+
+	if strings.TrimSpace(existing.Status) != "" && !strings.EqualFold(strings.TrimSpace(existing.Status), "sending") {
+		incoming.Status = existing.Status
+	}
+	if strings.TrimSpace(existing.MediaID) != "" {
+		if strings.TrimSpace(incoming.MediaID) != "" && existingSignalMediaNeedsRepair(existing.MediaID) {
+			incoming.MimeType = firstNonEmpty(incoming.MimeType, existing.MimeType)
+			incoming.DecryptionKey = ""
+		} else {
+			incoming.MediaID = existing.MediaID
+			if strings.TrimSpace(existing.MimeType) != "" {
+				incoming.MimeType = existing.MimeType
+			}
+			if strings.TrimSpace(existing.DecryptionKey) != "" && strings.TrimSpace(incoming.DecryptionKey) == "" {
+				incoming.DecryptionKey = existing.DecryptionKey
+			}
+		}
+	} else if strings.TrimSpace(existing.MimeType) != "" {
+		incoming.MimeType = existing.MimeType
+	}
+
+	mergedReactions, nextReactionState := mergeSignalReactions(existing.Reactions, desktopReactions, state)
+	if storedReactionsEquivalent(existing.Reactions, mergedReactions) {
+		incoming.Reactions = existing.Reactions
+	} else {
+		incoming.Reactions = mergedReactions
+	}
+	nextState.Reactions = nextReactionState
+
+	if strings.TrimSpace(existing.ReplyToID) != "" {
+		replaceDanglingQuote := strings.TrimSpace(incoming.ReplyToID) != "" &&
+			incoming.ReplyToID != existing.ReplyToID &&
+			hasMessage != nil && !hasMessage(existing.ReplyToID) && hasMessage(incoming.ReplyToID)
+		if !replaceDanglingQuote {
+			incoming.ReplyToID = existing.ReplyToID
+		}
+	}
+	if reconciledFromDifferentID || strings.TrimSpace(incoming.SourceID) == "" {
+		incoming.SourceID = existing.SourceID
+	}
+
+	changed := existing.ConversationID != incoming.ConversationID ||
+		existing.SenderName != incoming.SenderName ||
+		existing.SenderNumber != incoming.SenderNumber ||
+		existing.Body != incoming.Body ||
+		existing.TimestampMS != incoming.TimestampMS ||
+		existing.Status != incoming.Status ||
+		existing.IsFromMe != incoming.IsFromMe ||
+		existing.MentionsMe != incoming.MentionsMe ||
+		existing.MediaID != incoming.MediaID ||
+		existing.MimeType != incoming.MimeType ||
+		existing.DecryptionKey != incoming.DecryptionKey ||
+		existing.Reactions != incoming.Reactions ||
+		existing.ReplyToID != incoming.ReplyToID ||
+		existing.SourcePlatform != incoming.SourcePlatform ||
+		existing.SourceID != incoming.SourceID
+	return changed, nextState
 }
 
 func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS int64) (*signalDesktopExport, error) {
@@ -340,14 +599,19 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 	}, true
 }
 
-func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDesktopConversationRow, row signalDesktopMessageRow, byServiceID, byE164 map[string]signalDesktopIdentity) (*db.Message, error) {
+func (s *SignalDesktop) buildSignalDesktopMessage(
+	supportDir string,
+	rawConvo signalDesktopConversationRow,
+	row signalDesktopMessageRow,
+	byServiceID, byE164 map[string]signalDesktopIdentity,
+) (*db.Message, bool, []signalDesktopActorReaction, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
-		return nil, nil
+		return nil, false, nil, nil
 	}
 	timestamp := signalDesktopMessageTimestamp(row)
 	if timestamp <= 0 {
-		return nil, nil
+		return nil, false, nil, nil
 	}
 
 	isOutgoing := strings.EqualFold(strings.TrimSpace(row.Type), "outgoing")
@@ -355,11 +619,14 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	if body == "" {
 		body = strings.TrimSpace(row.Caption)
 	}
+	bodySynthesized := false
 	if body == "" && strings.TrimSpace(row.ContentType) != "" {
 		body = signalDesktopAttachmentPlaceholder(row.ContentType)
+		bodySynthesized = true
 	}
 	if body == "" {
 		body = "[Attachment]"
+		bodySynthesized = true
 	}
 
 	myName := strings.TrimSpace(s.MyName)
@@ -381,20 +648,27 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	}
 
 	replyToID := signalDesktopReplyToID(conversationID, row.QuoteJSON, byServiceID, byE164, myAddress)
-	reactionsJSON, err := signalDesktopStoredReactions(row.ReactionsJSON, byServiceID, byE164)
+	reactionsJSON, actorReactions, err := signalDesktopStoredReactions(row.ReactionsJSON, byServiceID, byE164)
 	if err != nil {
-		return nil, err
+		return nil, false, nil, err
 	}
 
 	messageID, sourceID := signalDesktopMessageIDs(conversationID, senderAddress, timestamp, body, isOutgoing)
-	if !isOutgoing && row.SentAt <= 0 {
-		// The Desktop row has no sent time, so timestamp is when it was
-		// received. Signal names a message by its sender and sent timestamp;
-		// a hash of the received time is not that name, and a reaction sent to
-		// it would target nothing. The source ID says so. The message ID stays
-		// as it was, so a re-import rewrites the row an earlier import stored
-		// under the unmarked hash instead of adding a second one.
-		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
+	if row.SentAt <= 0 {
+		if isOutgoing {
+			// An outgoing Desktop row lacking sent_at holds only its received time,
+			// so it must not masquerade as a Signal local send or sent-time match.
+			sourceID = v2keys.SignalReceivedSourceID(conversationID, "me", timestamp)
+			messageID = "signal:" + sourceID
+		} else {
+			// The Desktop row has no sent time, so timestamp is when it was
+			// received. Signal names a message by its sender and sent timestamp;
+			// a hash of the received time is not that name, and a reaction sent to
+			// it would target nothing. The source ID says so. The message ID stays
+			// as it was, so a re-import rewrites the row an earlier import stored
+			// under the unmarked hash instead of adding a second one.
+			sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
+		}
 	}
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -411,7 +685,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
+	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" && strings.TrimSpace(row.AttachmentLocalKey) == "" {
 		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
 		if _, err := os.Stat(fullPath); err == nil {
 			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
@@ -419,7 +693,7 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		}
 	}
 
-	return msg, nil
+	return msg, bodySynthesized, actorReactions, nil
 }
 
 func signalDesktopNodePath() (string, error) {
@@ -632,19 +906,20 @@ func signalDesktopReplyToID(conversationID, quoteJSON string, byServiceID, byE16
 	return "signal:" + hex.EncodeToString(sum[:])
 }
 
-func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[string]signalDesktopIdentity) (string, error) {
+func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[string]signalDesktopIdentity) (string, []signalDesktopActorReaction, error) {
 	reactionsJSON = strings.TrimSpace(reactionsJSON)
 	if reactionsJSON == "" || reactionsJSON == "null" {
-		return "", nil
+		return "", nil, nil
 	}
 	var items []signalDesktopReaction
 	if err := json.Unmarshal([]byte(reactionsJSON), &items); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(items) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	byEmoji := map[string]*signalStoredReaction{}
+	var actorReactions []signalDesktopActorReaction
 	for _, item := range items {
 		emoji := strings.TrimSpace(item.Emoji)
 		if emoji == "" {
@@ -662,10 +937,16 @@ func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[
 		}
 		if actor != "" {
 			entry.Actors = appendUnique(entry.Actors, actor)
+			actorReactions = append(actorReactions, signalDesktopActorReaction{
+				ActorKey:  db.NormalizeSignalReactionActorKey(actor),
+				Actor:     actor,
+				Emoji:     emoji,
+				Timestamp: item.Timestamp,
+			})
 		}
 	}
 	if len(byEmoji) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 	out := make([]signalStoredReaction, 0, len(byEmoji))
 	for _, entry := range byEmoji {
@@ -676,9 +957,256 @@ func signalDesktopStoredReactions(reactionsJSON string, byServiceID, byE164 map[
 	})
 	data, err := json.Marshal(out)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return string(data), nil
+	return string(data), actorReactions, nil
+}
+
+func desktopReactionStateMap(reactions []signalDesktopActorReaction) map[string]db.SignalReactionState {
+	if len(reactions) == 0 {
+		return nil
+	}
+	out := make(map[string]db.SignalReactionState, len(reactions))
+	for _, r := range reactions {
+		if r.ActorKey == "" {
+			continue
+		}
+		out[r.ActorKey] = db.SignalReactionState{
+			Source:      "desktop",
+			Emoji:       r.Emoji,
+			UpdatedAtMS: r.Timestamp,
+		}
+	}
+	return out
+}
+
+type activeActorReaction struct {
+	Actor string
+	Emoji string
+}
+
+func parseSignalStoredReactions(reactionsJSON string) ([]signalStoredReaction, error) {
+	trimmed := strings.TrimSpace(reactionsJSON)
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var list []signalStoredReaction
+	if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func encodeSignalStoredReactions(byActor map[string]activeActorReaction, unattributed []signalStoredReaction) string {
+	byEmoji := map[string]*signalStoredReaction{}
+	for _, item := range unattributed {
+		emoji := strings.TrimSpace(item.Emoji)
+		if emoji == "" || item.Count <= 0 {
+			continue
+		}
+		byEmoji[emoji] = &signalStoredReaction{Emoji: emoji, Count: item.Count}
+	}
+	keys := make([]string, 0, len(byActor))
+	for k := range byActor {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		r := byActor[k]
+		if strings.TrimSpace(r.Emoji) == "" || strings.TrimSpace(r.Actor) == "" {
+			continue
+		}
+		entry := byEmoji[r.Emoji]
+		if entry == nil {
+			entry = &signalStoredReaction{Emoji: r.Emoji}
+			byEmoji[r.Emoji] = entry
+		}
+		entry.Count++
+		entry.Actors = appendUnique(entry.Actors, r.Actor)
+	}
+	if len(byEmoji) == 0 {
+		return ""
+	}
+	out := make([]signalStoredReaction, 0, len(byEmoji))
+	for _, entry := range byEmoji {
+		out = append(out, *entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Emoji < out[j].Emoji
+	})
+	data, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func storedReactionsEquivalent(aJSON, bJSON string) bool {
+	if strings.TrimSpace(aJSON) == strings.TrimSpace(bJSON) {
+		return true
+	}
+	aList, errA := parseSignalStoredReactions(aJSON)
+	bList, errB := parseSignalStoredReactions(bJSON)
+	if errA != nil || errB != nil || len(aList) != len(bList) {
+		return false
+	}
+	canon := func(items []signalStoredReaction) map[string]signalStoredReaction {
+		m := make(map[string]signalStoredReaction, len(items))
+		for _, item := range items {
+			actors := append([]string(nil), item.Actors...)
+			sort.Strings(actors)
+			m[item.Emoji] = signalStoredReaction{Emoji: item.Emoji, Count: item.Count, Actors: actors}
+		}
+		return m
+	}
+	am, bm := canon(aList), canon(bList)
+	if len(am) != len(bm) {
+		return false
+	}
+	for k, va := range am {
+		vb, ok := bm[k]
+		if !ok || va.Count != vb.Count || len(va.Actors) != len(vb.Actors) {
+			return false
+		}
+		for i := range va.Actors {
+			if va.Actors[i] != vb.Actors[i] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func mergeSignalReactions(
+	existingJSON string,
+	desktopReactions []signalDesktopActorReaction,
+	state *db.SignalSyncState,
+) (string, map[string]db.SignalReactionState) {
+	existingList, err := parseSignalStoredReactions(existingJSON)
+	if err != nil {
+		return existingJSON, state.Reactions
+	}
+
+	var unattributed []signalStoredReaction
+	activeByActor := map[string]activeActorReaction{}
+	for _, item := range existingList {
+		emoji := strings.TrimSpace(item.Emoji)
+		if emoji == "" {
+			continue
+		}
+		if len(item.Actors) == 0 {
+			unattributed = append(unattributed, item)
+			continue
+		}
+		for _, actor := range item.Actors {
+			key := db.NormalizeSignalReactionActorKey(actor)
+			if key == "" {
+				continue
+			}
+			activeByActor[key] = activeActorReaction{
+				Actor: strings.TrimSpace(actor),
+				Emoji: emoji,
+			}
+		}
+	}
+
+	desktopByActor := map[string]signalDesktopActorReaction{}
+	for _, r := range desktopReactions {
+		if r.ActorKey == "" {
+			continue
+		}
+		desktopByActor[r.ActorKey] = r
+	}
+
+	nextReactionState := map[string]db.SignalReactionState{}
+	for k, v := range state.Reactions {
+		nextReactionState[k] = v
+	}
+
+	allKeysMap := map[string]struct{}{}
+	for k := range activeByActor {
+		allKeysMap[k] = struct{}{}
+	}
+	for k := range desktopByActor {
+		allKeysMap[k] = struct{}{}
+	}
+	for k := range nextReactionState {
+		allKeysMap[k] = struct{}{}
+	}
+	for k := range allKeysMap {
+		liveMeta, hasState := nextReactionState[k]
+		dEntry, inDesktop := desktopByActor[k]
+		eEntry, inExisting := activeByActor[k]
+
+		if inDesktop {
+			if hasState && liveMeta.Source == "live" {
+				if dEntry.Timestamp > 0 && liveMeta.UpdatedAtMS > 0 {
+					if dEntry.Timestamp > liveMeta.UpdatedAtMS {
+						activeByActor[k] = activeActorReaction{Actor: dEntry.Actor, Emoji: dEntry.Emoji}
+						nextReactionState[k] = db.SignalReactionState{
+							Source:      "desktop",
+							Emoji:       dEntry.Emoji,
+							UpdatedAtMS: dEntry.Timestamp,
+						}
+					} else if liveMeta.Emoji == "" {
+						delete(activeByActor, k)
+					} else {
+						activeByActor[k] = activeActorReaction{
+							Actor: firstNonEmpty(eEntry.Actor, dEntry.Actor),
+							Emoji: liveMeta.Emoji,
+						}
+					}
+				} else if liveMeta.Emoji == dEntry.Emoji {
+					ts := liveMeta.UpdatedAtMS
+					if dEntry.Timestamp > ts {
+						ts = dEntry.Timestamp
+					}
+					nextReactionState[k] = db.SignalReactionState{
+						Source:      "desktop",
+						Emoji:       dEntry.Emoji,
+						UpdatedAtMS: ts,
+					}
+					if dEntry.Emoji == "" {
+						delete(activeByActor, k)
+					}
+				} else if liveMeta.Emoji == "" {
+					delete(activeByActor, k)
+				}
+			} else {
+				activeByActor[k] = activeActorReaction{
+					Actor: firstNonEmpty(dEntry.Actor, eEntry.Actor),
+					Emoji: dEntry.Emoji,
+				}
+				nextReactionState[k] = db.SignalReactionState{
+					Source:      "desktop",
+					Emoji:       dEntry.Emoji,
+					UpdatedAtMS: dEntry.Timestamp,
+				}
+			}
+			continue
+		}
+
+		// Not in Desktop snapshot:
+		if hasState && liveMeta.Source == "live" {
+			if liveMeta.Emoji == "" {
+				// Desktop no longer carries the removed reaction; tombstone retired.
+				delete(activeByActor, k)
+				delete(nextReactionState, k)
+			}
+			continue
+		}
+		if hasState && liveMeta.Source == "desktop" {
+			// Reaction originated from an earlier Desktop snapshot and was removed.
+			delete(activeByActor, k)
+			delete(nextReactionState, k)
+			continue
+		}
+		if !inExisting {
+			delete(nextReactionState, k)
+		}
+	}
+
+	return encodeSignalStoredReactions(activeByActor, unattributed), nextReactionState
 }
 
 func signalDesktopMessageIDs(conversationID, sender string, timestamp int64, body string, isOutgoing bool) (string, string) {

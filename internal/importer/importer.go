@@ -15,6 +15,7 @@ type Importer interface {
 type ImportResult struct {
 	ConversationsCreated int
 	MessagesImported     int
+	MessagesUpdated      int
 	MessagesDuplicate    int
 	Errors               []string
 }
