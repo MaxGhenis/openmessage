@@ -459,23 +459,9 @@ func TestNewConversationV2PrimaryEmptyGoogleParticipantsRequiresE164Fallback(t *
 	}
 }
 
-func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest(t *testing.T) {
+func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousLocalGoogleID(t *testing.T) {
 	prev := getOrCreateGoogleConversationWeb
 	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
-	googleConv := &gmproto.Conversation{
-		ConversationID: "5101",
-		Participants: []*gmproto.Participant{{
-			FullName:        "Taylor Morgan",
-			ID:              &gmproto.SmallInfo{Number: "555-0104"},
-			FormattedNumber: "+15555550104",
-		}},
-	}
-	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
-		return &gmproto.GetOrCreateConversationResponse{
-			Status:       gmproto.GetOrCreateConversationResponse_SUCCESS,
-			Conversation: googleConv,
-		}, nil
-	}
 
 	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
 	if err != nil {
@@ -511,10 +497,55 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 		t.Fatalf("wa peers = %+v, want e164 +15555550105", waPeers)
 	}
 
-	// 2. Google participant with local ID.Number + E.164 FormattedNumber must
-	// seed the exact same identity as live ingest (username:555-0104) so the
-	// first live frame never displaces the seeded thread, and pass pre-send
-	// target verification cleanly.
+	// 2. Ambiguous dual-format Google participant (local ID.Number="555-0104"
+	// + FormattedNumber="+15555550104") must fail closed (HTTP 502, 0 writes)
+	// rather than diverging from live ingest or dropping the country code.
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID: "5102",
+				Participants: []*gmproto.Participant{{
+					FullName:        "Ambiguous Local",
+					ID:              &gmproto.SmallInfo{Number: "555-0104"},
+					FormattedNumber: "+15555550104",
+				}},
+			},
+		}, nil
+	}
+	ambigReq := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"+15555550104","platform":"sms"}`),
+	)
+	ambigReq.Header.Set("Content-Type", "application/json")
+	ambigResp := ts.do(t, ambigReq)
+	defer ambigResp.Body.Close()
+	if ambigResp.StatusCode != http.StatusBadGateway {
+		raw, _ := io.ReadAll(ambigResp.Body)
+		t.Fatalf("ambiguous local ID status = %d, want 502; body=%s", ambigResp.StatusCode, raw)
+	}
+	if _, err := v2Store.GetConversationByRemote("google-primary", "5102"); err == nil {
+		t.Fatal("expected no v2 conversation persisted for ambiguous local Google participant ID")
+	}
+
+	// 3. Canonical E.164 Google participant seeds e164:+15555550104, passes
+	// CheckGoogleSendTarget, and survives both live Conversation snapshot
+	// projection AND live incoming Message projection with zero displacement.
+	googleConv := &gmproto.Conversation{
+		ConversationID: "5101",
+		Participants: []*gmproto.Participant{{
+			FullName:        "Taylor Morgan",
+			ID:              &gmproto.SmallInfo{Number: "+15555550104"},
+			FormattedNumber: "(555) 555-0104",
+		}},
+	}
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status:       gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: googleConv,
+		}, nil
+	}
 	smsReq := httptest.NewRequest(
 		http.MethodPost,
 		"http://127.0.0.1/api/new-conversation",
@@ -532,8 +563,8 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 	if err != nil {
 		t.Fatalf("ListConversationPeerIdentities(sms): %v", err)
 	}
-	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("username") || smsPeers[0].CanonicalValue != "555-0104" {
-		t.Fatalf("sms peers = %+v, want ingest-matching username 555-0104", smsPeers)
+	if len(smsPeers) != 1 || smsPeers[0].Kind != sqlite.IdentityKind("e164") || smsPeers[0].CanonicalValue != "+15555550104" {
+		t.Fatalf("sms peers = %+v, want e164 +15555550104", smsPeers)
 	}
 	targetCheck := ingest.CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
 		RemoteID: "5101",
@@ -547,10 +578,6 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 		t.Fatalf("CheckGoogleSendTarget() = %+v, want Contradicts=false Shared=1", targetCheck)
 	}
 
-	// 3. Replay the exact same Google conversation snapshot + an incoming
-	// message from "555-0104" through the real live ingest Worker: the seeded
-	// conversation row must keep its canonical ID and wire ID "5101" with zero
-	// displacement and zero duplicate rows.
 	msgRepo, err := sqlite.NewMessageRepository(v2Store, time.Now)
 	if err != nil {
 		t.Fatalf("NewMessageRepository(): %v", err)
@@ -592,7 +619,12 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 	})
 
 	now := time.Now()
-	convRec, err := ingest.GoogleConversationRecord("google-primary", 1, googleConv, now)
+	liveConv := &gmproto.Conversation{
+		ConversationID: "5101",
+		Name:           "Taylor Morgan Live",
+		Participants:   googleConv.Participants,
+	}
+	convRec, err := ingest.GoogleConversationRecord("google-primary", 1, liveConv, now)
 	if err != nil {
 		t.Fatalf("GoogleConversationRecord(): %v", err)
 	}
@@ -607,13 +639,13 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 			ParticipantID:  "p-5101",
 			SenderParticipant: &gmproto.Participant{
 				FullName:        "Taylor Morgan",
-				ID:              &gmproto.SmallInfo{Number: "555-0104"},
-				FormattedNumber: "+15555550104",
+				ID:              &gmproto.SmallInfo{Number: "+15555550104"},
+				FormattedNumber: "(555) 555-0104",
 			},
 			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
 			MessageInfo: []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MessageContent{
-					MessageContent: &gmproto.MessageContent{Content: "hello from local id"},
+					MessageContent: &gmproto.MessageContent{Content: "hello from e164"},
 				},
 			}},
 		},
@@ -624,26 +656,33 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndMatchesLiveGoogleIngest
 	if err := sink.AppendIngress(context.Background(), msgRec); err != nil {
 		t.Fatalf("AppendIngress(msg): %v", err)
 	}
+	// Wait for BOTH the conversation snapshot (title update) and the incoming
+	// message to project cleanly.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		msgs, listErr := msgRepo.ListMessagesByConversation(context.Background(), wantSMSID, 0, "", 10)
-		if listErr == nil && len(msgs) == 1 {
+		snap := counters.Snapshot("google-primary")
+		conv, convErr := v2Store.GetConversation(wantSMSID)
+		if snap.DecodedEvents >= 2 && snap.Projected >= 1 && convErr == nil && conv.Title == "Taylor Morgan Live" {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	snap := counters.Snapshot("google-primary")
+	if snap.DecodedEvents < 2 || snap.Projected < 1 || snap.Quarantined != 0 {
+		t.Fatalf("ingest counters = %+v, want DecodedEvents>=2 Projected>=1 Quarantined=0", snap)
 	}
 	convs, err := v2Store.ListConversationsByRecency("google-primary")
 	if err != nil {
 		t.Fatalf("ListConversationsByRecency(): %v", err)
 	}
-	if len(convs) != 1 || convs[0].ConversationID != wantSMSID || convs[0].RemoteConversationID != "5101" {
-		t.Fatalf("conversations after live projection = %+v, want single undisplaced row %q bound to 5101", convs, wantSMSID)
+	if len(convs) != 1 || convs[0].ConversationID != wantSMSID || convs[0].RemoteConversationID != "5101" || convs[0].Title != "Taylor Morgan Live" {
+		t.Fatalf("conversations after live projection = %+v, want single undisplaced row %q bound to 5101 with updated snapshot title", convs, wantSMSID)
 	}
 	msgs, err := msgRepo.ListMessagesByConversation(context.Background(), wantSMSID, 0, "", 10)
 	if err != nil {
 		t.Fatalf("ListMessagesByConversation(): %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Body != "hello from local id" {
+	if len(msgs) != 1 || msgs[0].Body != "hello from e164" {
 		t.Fatalf("messages on seeded row = %+v, want 1 live incoming message", msgs)
 	}
 }

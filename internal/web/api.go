@@ -2458,53 +2458,60 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		name := rawRecipient
-		for _, p := range conv.GetParticipants() {
-			if p == nil || p.GetIsMe() {
-				continue
-			}
-			if fn := strings.TrimSpace(p.GetFormattedNumber()); fn != "" {
-				name = fn
-			}
-			if cn := strings.TrimSpace(p.GetFullName()); cn != "" {
-				name = cn
-			}
-		}
-		// Derive provider participant identities using the exact same decoder
-		// and key function as live Google ingest so newly seeded threads match
-		// live conversation/message frames and are never displaced on first sync.
-		decoded := ingest.GoogleConversationEvent(conv)
-		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(decoded.Participants))
+		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasPeerParticipant := false
-		rosterIncomplete := false
-		for _, p := range decoded.Participants {
-			raw := strings.TrimSpace(p.Identity.Raw)
-			if raw == "" {
-				if !p.Identity.IsSelf {
-					rosterIncomplete = true
+		ambiguousPeer := false
+		// Use the exact wire-field precedence of live Google ingest (ID.Number,
+		// then FormattedNumber) and fail closed on any ambiguous local-format
+		// non-self participant so seeded keys always match live ingest without
+		// dropping the international country code.
+		for _, p := range conv.GetParticipants() {
+			if p == nil {
+				continue
+			}
+			idNumber := ""
+			if id := p.GetID(); id != nil {
+				idNumber = strings.TrimSpace(id.GetNumber())
+			}
+			formatted := strings.TrimSpace(p.GetFormattedNumber())
+			if !p.GetIsMe() {
+				if formatted != "" {
+					name = formatted
+				}
+				if cn := strings.TrimSpace(p.GetFullName()); cn != "" {
+					name = cn
+				}
+			}
+			wireRaw := idNumber
+			if wireRaw == "" {
+				wireRaw = formatted
+			}
+			if wireRaw == "" {
+				if !p.GetIsMe() && conv.GetIsGroupChat() {
+					ambiguousPeer = true
 				}
 				continue
 			}
-			if _, err := v2keys.IdentityKey("", "google", raw); err != nil {
-				if !p.Identity.IsSelf {
-					rosterIncomplete = true
+			canonical, ok := canonicalGoogleSeedNumber(wireRaw)
+			if !ok {
+				if !p.GetIsMe() {
+					ambiguousPeer = true
 				}
 				continue
 			}
-			if !p.Identity.IsSelf {
+			if !p.GetIsMe() {
 				hasPeerParticipant = true
 			}
 			seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
-				Raw:    raw,
-				Name:   p.Identity.Name,
-				IsSelf: p.Identity.IsSelf,
+				Raw:    canonical,
+				Name:   p.GetFullName(),
+				IsSelf: p.GetIsMe(),
 			})
 		}
-		// When Google returns no usable peer participants, fall back to the
-		// caller's recipient only if it normalizes to canonical E.164.
-		if !hasPeerParticipant {
-			if conv.GetIsGroupChat() {
-				rosterIncomplete = true
-			}
+		// When Google returns no usable peer participants (and no ambiguous
+		// local-format peer), fall back to the caller's recipient only if it
+		// normalizes to canonical E.164.
+		if !hasPeerParticipant && !ambiguousPeer {
 			if canonicalFallback, normErr := normalizeInternationalNumber(rawRecipient); normErr == nil {
 				seedParticipants = append(seedParticipants, v2wire.ParticipantSeed{
 					Raw:  canonicalFallback,
@@ -2519,7 +2526,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 store is unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			if !hasPeerParticipant {
+			if ambiguousPeer || !hasPeerParticipant {
 				httpError(w, "Google Messages returned no verified participant identity", http.StatusBadGateway)
 				return
 			}
@@ -2528,7 +2535,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				RemoteConversationID: convoID,
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
-				RosterIncomplete:     rosterIncomplete,
 				Participants:         seedParticipants,
 			})
 			if err != nil {
@@ -4017,6 +4023,38 @@ func normalizeInternationalNumber(raw string) (string, error) {
 		return "", errors.New("include the country code, e.g. +14155551234")
 	}
 	return "+" + number, nil
+}
+
+// canonicalGoogleSeedNumber accepts unambiguous canonical Google wire
+// addresses (E.164 phone numbers, emails, or short codes <= 6 digits).
+// Local-format phone strings lacking a country code (e.g. "555-0104") return
+// false so v2-primary fails closed rather than storing a key that diverges from
+// live ingest or drops the country code.
+func canonicalGoogleSeedNumber(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if canonical, err := normalizeInternationalNumber(trimmed); err == nil {
+		return canonical, true
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), true
+	}
+	var digits strings.Builder
+	allDigits := true
+	for _, r := range trimmed {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		} else {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits && digits.Len() > 0 && digits.Len() <= 6 {
+		return digits.String(), true
+	}
+	return "", false
 }
 
 type localNewConversationTarget struct {

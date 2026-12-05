@@ -311,9 +311,10 @@ func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
 			t.Fatalf("expected order-independent E164 dedup to succeed, got error: %+v", result)
 		}
 
-		// 2. Displace a 2-member group [A, B], then send to a 3-member group
-		// [A, B, C] where Google returns C in local format ("555-0106"). Must NOT
-		// reuse the displaced 2-member group row!
+		// 2. Displace a 2-member group [A, B], then attempt to send to a 3-member
+		// group [A, B, C] where Google returns C in local format ("555-0106") OR
+		// omits C completely. Both must fail closed (error, 0 DB writes, 0 sends,
+		// displaced [A, B] untouched) so no partial group row is ever seeded.
 		displacedOrig, err := v2wire.EnsureConversation(deps.V2Store, v2wire.ConversationSeed{
 			Platform:             "sms",
 			RemoteConversationID: "grp-ab-old",
@@ -330,34 +331,60 @@ func TestSendGroupMessageGuardsInV2AndLegacyModes(t *testing.T) {
 		if _, err := deps.V2Store.DisplaceConversationRemoteID("google-primary", "grp-ab-old", 2000); err != nil {
 			t.Fatalf("DisplaceConversationRemoteID(): %v", err)
 		}
-		getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
-			return &gmproto.Conversation{
-				ConversationID: "grp-abc-new",
-				IsGroupChat:    true,
-				Participants: []*gmproto.Participant{
-					{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
-					{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15555550102"}},
-					{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "555-0106"}},
+		for _, tc := range []struct {
+			name string
+			conv *gmproto.Conversation
+		}{
+			{
+				name: "ambiguous local member",
+				conv: &gmproto.Conversation{
+					ConversationID: "grp-abc-local",
+					IsGroupChat:    true,
+					Participants: []*gmproto.Participant{
+						{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+						{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+						{FullName: "Carol", ID: &gmproto.SmallInfo{Number: "555-0106"}},
+					},
 				},
-			}, nil
+			},
+			{
+				name: "omitted requested member",
+				conv: &gmproto.Conversation{
+					ConversationID: "grp-abc-omitted",
+					IsGroupChat:    true,
+					Participants: []*gmproto.Participant{
+						{FullName: "Alice", ID: &gmproto.SmallInfo{Number: "+15555550101"}},
+						{FullName: "Bob", ID: &gmproto.SmallInfo{Number: "+15555550102"}},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				getOrCreateGoogleGroupConversationV2 = func(_ *app.App, _ []string) (*gmproto.Conversation, error) {
+					return tc.conv, nil
+				}
+				partialReq := v2ToolCall(map[string]any{
+					"phone_numbers": `["+15555550101", "+15555550102", "+15555550106"]`,
+					"message":       "hello abc",
+				})
+				partialRes, err := handler(harness.ctx, partialReq)
+				if err != nil {
+					t.Fatalf("handler(%s): %v", tc.name, err)
+				}
+				if !partialRes.IsError {
+					t.Fatalf("expected fail-closed error for %s, got %+v", tc.name, partialRes)
+				}
+				if _, err := deps.V2Store.GetConversationByRemote("google-primary", tc.conv.GetConversationID()); err == nil {
+					t.Fatalf("expected no partial group row written for %s", tc.name)
+				}
+			})
 		}
-		partialReq := v2ToolCall(map[string]any{
-			"phone_numbers": `["+15555550101", "+15555550102", "+15555550106"]`,
-			"message":       "hello abc",
-		})
-		partialRes, err := handler(harness.ctx, partialReq)
+		stillOrig, err := deps.V2Store.GetConversation(displacedOrig.ConversationID)
 		if err != nil {
-			t.Fatalf("handler(partial): %v", err)
+			t.Fatalf("GetConversation(displacedOrig): %v", err)
 		}
-		if partialRes.IsError {
-			t.Fatalf("expected new 3-member group send to succeed on fresh row, got %+v", partialRes)
-		}
-		newConv, err := deps.V2Store.GetConversationByRemote("google-primary", "grp-abc-new")
-		if err != nil {
-			t.Fatalf("GetConversationByRemote(grp-abc-new): %v", err)
-		}
-		if newConv.ConversationID == displacedOrig.ConversationID {
-			t.Fatalf("partial 3-member group hijacked displaced 2-member group %q", displacedOrig.ConversationID)
+		if !strings.HasPrefix(stillOrig.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
+			t.Fatalf("displacedOrig remote ID = %q, want still displaced", stillOrig.RemoteConversationID)
 		}
 	})
 }

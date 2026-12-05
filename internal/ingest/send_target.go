@@ -1,8 +1,6 @@
 package ingest
 
 import (
-	"strings"
-
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -99,88 +97,15 @@ func CheckSendTarget(
 	return check
 }
 
-// GoogleConversationEvent decodes a gmproto.Conversation into the exact
-// bridge.ConversationEvent that live Google ingest projects, so seed callers
-// derive the exact same participant identities as ingest.
-func GoogleConversationEvent(conversation *gmproto.Conversation) bridge.ConversationEvent {
-	return *googleConversationEvent(conversation).Conversation
-}
-
 // CheckGoogleSendTarget decodes a Google conversation the way live ingest
-// decodes a conversation frame and checks it with CheckSendTarget. When a
-// Google participant carries both a local ID.Number (e.g. "555-0104") and an
-// international FormattedNumber (e.g. "+15555550104"), it accepts whichever
-// representation matches the stored roster or self set so both local-format
-// threads and E.164-seeded threads verify cleanly without changing live ingest
-// normalization.
+// decodes a conversation frame and checks it with CheckSendTarget.
 func CheckGoogleSendTarget(
 	accountID string,
 	ref bridge.ConversationRef,
 	conversation *gmproto.Conversation,
 ) SendTargetCheck {
 	event := googleConversationEvent(conversation)
-	if conversation == nil {
-		return CheckSendTarget(accountID, bridge.PlatformGoogle, ref, *event.Conversation)
-	}
-	stored := make(map[string]struct{}, len(ref.Peers))
-	for _, peer := range sendTargetKeys(accountID, ref.Peers) {
-		stored[peer.IdentityID] = struct{}{}
-	}
-	self := make(map[string]struct{}, len(ref.Self))
-	for _, identity := range sendTargetKeys(accountID, ref.Self) {
-		self[identity.IdentityID] = struct{}{}
-	}
-	rawParticipants := conversation.GetParticipants()
-	idx := 0
-	for _, participant := range rawParticipants {
-		if participant == nil {
-			continue
-		}
-		if idx >= len(event.Conversation.Participants) {
-			break
-		}
-		idNumber := ""
-		if id := participant.GetID(); id != nil {
-			idNumber = strings.TrimSpace(id.GetNumber())
-		}
-		formatted := strings.TrimSpace(participant.GetFormattedNumber())
-		if idNumber != "" && formatted != "" && idNumber != formatted {
-			if chosen := chooseGoogleSendTargetNumber(accountID, stored, self, idNumber, formatted); chosen != "" {
-				event.Conversation.Participants[idx].Identity.Raw = chosen
-			}
-		}
-		idx++
-	}
 	return CheckSendTarget(accountID, bridge.PlatformGoogle, ref, *event.Conversation)
-}
-
-func chooseGoogleSendTargetNumber(
-	accountID string,
-	stored map[string]struct{},
-	self map[string]struct{},
-	idNumber, formatted string,
-) string {
-	idKey, idErr := v2keys.IdentityKey(accountID, string(bridge.PlatformGoogle), idNumber)
-	fmtKey, fmtErr := v2keys.IdentityKey(accountID, string(bridge.PlatformGoogle), formatted)
-	if idErr == nil {
-		id := sendTargetIdentityID(accountID, idKey.Kind, idKey.Canonical)
-		if _, isSelf := self[id]; isSelf {
-			return idNumber
-		}
-		if _, ok := stored[id]; ok {
-			return idNumber
-		}
-	}
-	if fmtErr == nil {
-		id := sendTargetIdentityID(accountID, fmtKey.Kind, fmtKey.Canonical)
-		if _, isSelf := self[id]; isSelf {
-			return formatted
-		}
-		if _, ok := stored[id]; ok {
-			return formatted
-		}
-	}
-	return idNumber
 }
 
 // sendTargetKeys turns a ref's identities into roster entries keyed by their

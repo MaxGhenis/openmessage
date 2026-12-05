@@ -4,8 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
-
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -393,55 +391,5 @@ func TestWhatsAppUpgradeReconcilesLegacyPhoneJIDPeerToSingleE164(t *testing.T) {
 	}
 	if len(parts2) != 1 || parts2[0].IdentityID != e164Peer2.IdentityID || parts2[0].DisplayName != "Jordan Lee" {
 		t.Fatalf("conv2 participants = %+v, want single e164 participant preserving saved contact name Jordan Lee", parts2)
-	}
-}
-
-func TestCheckGoogleSendTargetAcceptsLegacyLocalAndFormattedE164AndRejectsWrongPeer(t *testing.T) {
-	conv := &gmproto.Conversation{
-		ConversationID: "5100",
-		IsGroupChat:    false,
-		Participants: []*gmproto.Participant{{
-			FullName:        "Taylor Morgan",
-			ID:              &gmproto.SmallInfo{Number: "555-0104"},
-			FormattedNumber: "+15555550104",
-		}},
-	}
-	// 1. Newly seeded thread stored as canonical E.164 matches FormattedNumber.
-	e164Check := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
-		RemoteID: "5100",
-		Kind:     string(sqlite.ConversationKindDirect),
-		Peers: []bridge.IdentityRef{{
-			Kind:      "e164",
-			Canonical: "+15555550104",
-		}},
-	}, conv)
-	if e164Check.Contradicts || e164Check.Shared != 1 {
-		t.Fatalf("CheckGoogleSendTarget(e164) = %+v, want Contradicts=false Shared=1", e164Check)
-	}
-
-	// 2. Pre-existing thread stored as legacy local username:555-0104 still matches ID.Number.
-	legacyCheck := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
-		RemoteID: "5100",
-		Kind:     string(sqlite.ConversationKindDirect),
-		Peers: []bridge.IdentityRef{{
-			Kind:      "username",
-			Canonical: "555-0104",
-		}},
-	}, conv)
-	if legacyCheck.Contradicts || legacyCheck.Shared != 1 {
-		t.Fatalf("CheckGoogleSendTarget(legacy username) = %+v, want Contradicts=false Shared=1", legacyCheck)
-	}
-
-	// 3. Different stored recipient must still be refused.
-	wrongCheck := CheckGoogleSendTarget("google-primary", bridge.ConversationRef{
-		RemoteID: "5100",
-		Kind:     string(sqlite.ConversationKindDirect),
-		Peers: []bridge.IdentityRef{{
-			Kind:      "e164",
-			Canonical: "+15555550199",
-		}},
-	}, conv)
-	if !wrongCheck.Contradicts || wrongCheck.Shared != 0 {
-		t.Fatalf("CheckGoogleSendTarget(wrong peer) = %+v, want Contradicts=true Shared=0", wrongCheck)
 	}
 }
