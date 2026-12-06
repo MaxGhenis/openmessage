@@ -4536,7 +4536,8 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
     window.__legacyTmpNode = node;
   }, sharedBody);
 
-  // Mount the true server echo while tmp_ is still in flight.
+  // Mount the true server echo while tmp_ is still in flight, intentionally 10s earlier
+  // than browser Date.now() (outside the -5s clock-skew window).
   const baseTS = Date.now();
   serverRows = [
     {
@@ -4544,7 +4545,7 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
       ConversationID: conversationID,
       SenderName: 'Jonathan Backer',
       Body: sharedBody,
-      TimestampMS: baseTS,
+      TimestampMS: baseTS - 10000,
       Status: 'OUTGOING_COMPLETE',
       IsFromMe: true,
       SourcePlatform: 'sms',
@@ -4554,7 +4555,7 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect(page.locator(`#messages-area .msg[data-msg-id="${echoID}"]`)).toHaveCount(1);
 
-  // Now phone send arrives on the settlement refresh when POST completes.
+  // Also test when >140 newer filler messages push a loaded echo outside the render window.
   serverRows = [
     {
       MessageID: phoneID,
@@ -4579,6 +4580,85 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
     return phoneNode === window.__legacyTmpNode;
   }, phoneID);
   expect(phoneReusedTmp).toBe(false);
+
+  // Part 2: Even when the matching outgoing message sits outside the 140-message render window,
+  // fallback promotion does not attach a departing tmp_ node onto a concurrent phone send.
+  const windowBody = `Window slice ambiguity ${Date.now()}`;
+  const oldEchoID = `srv-old-echo-${Date.now()}`;
+  const bottomPhoneID = `srv-bottom-phone-${Date.now()}`;
+  const fillerBaseTS = Date.now() - 30000;
+  const fillerRows = Array.from({ length: 145 }, (_, idx) => ({
+    MessageID: `srv-filler-${fillerBaseTS}-${idx}`,
+    ConversationID: conversationID,
+    SenderName: 'Sarah Chen',
+    Body: `Filler ${idx}`,
+    TimestampMS: fillerBaseTS + idx,
+    Status: 'INCOMING_COMPLETE',
+    IsFromMe: false,
+    SourcePlatform: 'sms',
+  }));
+  serverRows = [
+    {
+      MessageID: oldEchoID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: windowBody,
+      TimestampMS: fillerBaseTS - 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...fillerRows,
+  ];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Filler 144' })).toBeVisible();
+
+  let releaseSecondPost;
+  const secondPostGate = new Promise(resolve => { releaseSecondPost = resolve; });
+  let markSecondPostStarted;
+  const secondPostStarted = new Promise(resolve => { markSecondPostStarted = resolve; });
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const reqBody = JSON.parse(route.request().postData() || '{}');
+    markSecondPostStarted();
+    await secondPostGate;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-leg-2', local_message_id: reqBody.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.locator('#compose-input').fill(windowBody);
+  await page.locator('#send-btn').click();
+  await secondPostStarted;
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__windowTmpNode = node;
+  }, windowBody);
+
+  serverRows = [
+    {
+      MessageID: bottomPhoneID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: windowBody,
+      TimestampMS: Date.now(),
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...serverRows,
+  ];
+  releaseSecondPost();
+
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${bottomPhoneID}"]`)).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: windowBody })).toHaveCount(0);
+  const windowPhoneReusedTmp = await page.evaluate((id) => {
+    const phoneNode = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return phoneNode === window.__windowTmpNode;
+  }, bottomPhoneID);
+  expect(windowPhoneReusedTmp).toBe(false);
 });
 
 test('resets header avatar backoff when switching contacts and applies valid poll after newer poll fails', async ({ page }) => {
@@ -4586,24 +4666,36 @@ test('resets header avatar backoff when switching contacts and applies valid pol
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
     'base64',
   );
+  let allowDavidAvatar = false;
+  let davidAvatarFetches = 0;
   await page.route('**/api/avatar?*', async (route) => {
     const url = new URL(route.request().url());
     const phone = url.searchParams.get('phone') || '';
-    if (phone.includes('4155551234')) {
-      await route.fulfill({ status: 503, body: 'sarah avatar down' });
+    if (phone.includes('4155551234') || !allowDavidAvatar) {
+      await route.fulfill({ status: 503, body: 'avatar service temporarily down' });
       return;
     }
+    davidAvatarFetches += 1;
     await route.fulfill({ status: 200, contentType: 'image/png', body: tinyPng });
   });
 
   await page.reload();
   await openConversation(page, 'Sarah Chen');
   await expect
-    .poll(() => page.evaluate(() => Number(document.getElementById('chat-header-avatar')?.dataset.avatarRetryAt || 0)))
-    .toBeGreaterThan(Date.now());
+    .poll(() => page.evaluate(() => {
+      const avatar = document.getElementById('chat-header-avatar');
+      return {
+        retries: Number(avatar?.dataset.avatarRetries || 0),
+        retryAt: Number(avatar?.dataset.avatarRetryAt || 0),
+      };
+    }))
+    .toEqual({ retries: 1, retryAt: expect.any(Number) });
+  const sarahRetryAt = await page.evaluate(() => Number(document.getElementById('chat-header-avatar')?.dataset.avatarRetryAt || 0));
+  expect(sarahRetryAt).toBeGreaterThan(Date.now());
   await expect(page.locator('#chat-header-avatar.has-photo img')).toHaveCount(0);
 
-  // Switching to David Kim immediately resets Contact A's backoff and loads Contact B's header avatar.
+  // Enable David Kim's avatar only right before switching so it cannot have been cached by sidebar rendering.
+  allowDavidAvatar = true;
   const davidRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('David Kim', { exact: true }),
   }).first();
@@ -4611,6 +4703,15 @@ test('resets header avatar backoff when switching contacts and applies valid pol
   await davidRow.click();
   await expect(page.locator('#chat-header-name')).toHaveText('David Kim');
   await expect(page.locator('#chat-header-avatar.has-photo img')).toBeVisible({ timeout: 2000 });
+  expect(davidAvatarFetches).toBeGreaterThanOrEqual(1);
+  const davidRetryState = await page.evaluate(() => {
+    const avatar = document.getElementById('chat-header-avatar');
+    return {
+      hasRetryAt: 'avatarRetryAt' in (avatar?.dataset || {}),
+      hasRetries: 'avatarRetries' in (avatar?.dataset || {}),
+    };
+  });
+  expect(davidRetryState).toEqual({ hasRetryAt: false, hasRetries: false });
 
   // Verify an older valid poll with new messages still commits if a newer poll fails (500).
   const seededDavid = await page.evaluate(async (id) => {
