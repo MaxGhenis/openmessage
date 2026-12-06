@@ -2288,13 +2288,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "whatsapp media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(context.Context) ([]byte, string, error) {
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, _ int64) ([]byte, string, error) {
+				if err := fetchCtx.Err(); err != nil {
+					return nil, "", err
+				}
 				data, mimeType, err := opts.DownloadWhatsAppMedia(msg)
 				if err != nil {
 					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
 				}
 				return data, mimeType, nil
-			})
+			}, nil)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
@@ -2302,36 +2305,73 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "signal media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(context.Context) ([]byte, string, error) {
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, _ int64) ([]byte, string, error) {
+				if err := fetchCtx.Err(); err != nil {
+					return nil, "", err
+				}
 				data, mimeType, err := opts.DownloadSignalMedia(msg)
 				if err != nil {
 					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
 				}
 				return data, mimeType, nil
-			})
+			}, nil)
 			return
 		}
-		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context) ([]byte, string, error) {
+		openGMStream := func(streamCtx context.Context) (io.ReadCloser, int, string) {
 			cli := getClient()
 			if cli == nil {
-				return nil, "", &legacyMediaHTTPStatusError{status: 503, msg: app.ErrNotConnected}
+				return nil, 503, app.ErrNotConnected
 			}
-			// Decode hex decryption key
 			key, err := hex.DecodeString(msg.DecryptionKey)
 			if err != nil {
-				return nil, "", &legacyMediaHTTPStatusError{status: 500, msg: "invalid decryption key"}
+				return nil, 500, "invalid decryption key"
 			}
-			rc, err := cli.GM.DownloadMedia(fetchCtx, msg.MediaID, key)
-			var data []byte
-			if err == nil {
-				data, err = io.ReadAll(rc)
-				rc.Close()
+			rc, err := cli.GM.DownloadMedia(streamCtx, msg.MediaID, key)
+			if err != nil {
+				markGoogleAuthExpired(err)
+				return nil, 502, googleAPIErrorMessage("download media", err)
 			}
+			return rc, 0, ""
+		}
+		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64) ([]byte, string, error) {
+			rc, status, msgErr := openGMStream(fetchCtx)
+			if status != 0 {
+				return nil, "", &legacyMediaHTTPStatusError{status: status, msg: msgErr}
+			}
+			defer rc.Close()
+			var reader io.Reader = rc
+			if maxBytes > 0 {
+				reader = io.LimitReader(rc, maxBytes+1)
+			}
+			data, err := io.ReadAll(reader)
 			if err != nil {
 				markGoogleAuthExpired(err)
 				return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: googleAPIErrorMessage("download media", err)}
 			}
+			if maxBytes > 0 && int64(len(data)) > maxBytes {
+				return nil, "", media.ErrTooLarge
+			}
 			return data, msg.MimeType, nil
+		}, func(w http.ResponseWriter, r *http.Request) {
+			rc, status, msgErr := openGMStream(r.Context())
+			if status != 0 {
+				httpError(w, msgErr, status)
+				return
+			}
+			defer rc.Close()
+			sniff := make([]byte, 512)
+			n, err := io.ReadFull(rc, sniff)
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				markGoogleAuthExpired(err)
+				httpError(w, googleAPIErrorMessage("download media", err), 502)
+				return
+			}
+			contentType, disposition := media.ResolveServing(msg.MimeType, sniff[:n])
+			setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
+			w.Header().Set("Accept-Ranges", "none")
+			if r.Method != http.MethodHead {
+				_, _ = io.Copy(w, io.MultiReader(bytes.NewReader(sniff[:n]), rc))
+			}
 		})
 	})
 

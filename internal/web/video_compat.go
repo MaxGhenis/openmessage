@@ -22,6 +22,8 @@ func (e *legacyMediaHTTPStatusError) Error() string {
 	return e.msg
 }
 
+var errLegacyAutoOversizePassthrough = errors.New("legacy media exceeds compat transcode cap")
+
 func videoCompatModeFromRequest(r *http.Request) media.VideoCompatMode {
 	if r == nil || r.URL == nil {
 		return media.VideoCompatNone
@@ -29,25 +31,21 @@ func videoCompatModeFromRequest(r *http.Request) media.VideoCompatMode {
 	return media.ParseVideoCompatMode(r.URL.Query().Get("compat"))
 }
 
-func writeCompatVideoFile(
+func writeCompatPinnedFile(
 	w http.ResponseWriter,
 	r *http.Request,
 	cacheControl string,
 	filename string,
 	res media.VideoCompatResult,
-) bool {
-	if res.FilePath == "" {
-		return false
+) {
+	defer res.File.Close()
+	mimeType := res.MIME
+	if mimeType == "" {
+		mimeType = "video/mp4"
 	}
-	f, err := os.Open(res.FilePath)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	setMediaSecurityHeaders(w, cacheControl, "video/mp4", media.DispositionInline, filename)
+	setMediaSecurityHeaders(w, cacheControl, mimeType, media.DispositionInline, filename)
 	setBlobValidators(w, res.ETag)
-	serveMediaReadSeeker(w, r, f, res.Size)
-	return true
+	serveMediaReadSeeker(w, r, res.File, res.Size)
 }
 
 func writeVideoCompatError(w http.ResponseWriter, err error) {
@@ -61,7 +59,11 @@ func writeVideoCompatError(w http.ResponseWriter, err error) {
 		w.Header().Set("X-OpenMessage-Video-Error", "transcode-failed")
 		httpError(w, err.Error(), http.StatusUnprocessableEntity)
 	case errors.Is(err, media.ErrTooLarge):
+		w.Header().Set("X-OpenMessage-Video-Error", "too-large")
 		httpError(w, err.Error(), http.StatusRequestEntityTooLarge)
+	case errors.Is(err, media.ErrVideoTranscodeBusy):
+		w.Header().Set("Retry-After", "2")
+		httpError(w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		httpError(w, err.Error(), http.StatusGatewayTimeout)
 	default:
@@ -72,6 +74,28 @@ func writeVideoCompatError(w http.ResponseWriter, err error) {
 		}
 		httpError(w, err.Error(), http.StatusInternalServerError)
 	}
+}
+
+func resolveCompatPinnedWithRetry(
+	ctx context.Context,
+	compatCache *media.VideoCompatCache,
+	openFn func() (io.ReadCloser, error),
+	sourceHash, resolvedMIME string,
+	sizeHint int64,
+	compatMode media.VideoCompatMode,
+) (media.VideoCompatResult, error) {
+	res, err := compatCache.ResolveReader(ctx, openFn, sourceHash, resolvedMIME, sizeHint, compatMode)
+	if errors.Is(err, os.ErrNotExist) {
+		// Retry once if the cached file was evicted between DoChan publish and per-caller open.
+		res, err = compatCache.ResolveReader(ctx, openFn, sourceHash, resolvedMIME, sizeHint, compatMode)
+	}
+	if err != nil {
+		return media.VideoCompatResult{}, err
+	}
+	if !res.Passthrough && res.File == nil {
+		return media.VideoCompatResult{}, os.ErrNotExist
+	}
+	return res, nil
 }
 
 func serveV2DescriptorWithCompat(
@@ -86,12 +110,21 @@ func serveV2DescriptorWithCompat(
 		compatCache != nil &&
 		descriptor.Disposition == media.DispositionInline &&
 		strings.HasPrefix(media.NormalizeMIME(descriptor.MIME), "video/") {
-		res, err := compatCache.ResolveReader(r.Context(), openFn, descriptor.Ref.Hash, descriptor.MIME, compatMode)
+		res, err := resolveCompatPinnedWithRetry(
+			r.Context(),
+			compatCache,
+			openFn,
+			descriptor.Ref.Hash,
+			descriptor.MIME,
+			descriptor.Size,
+			compatMode,
+		)
 		if err != nil {
 			writeVideoCompatError(w, err)
 			return nil
 		}
-		if !res.Passthrough && writeCompatVideoFile(w, r, "private, no-cache", descriptor.Filename, res) {
+		if !res.Passthrough {
+			writeCompatPinnedFile(w, r, "private, no-cache", descriptor.Filename, res)
 			return nil
 		}
 	}
@@ -127,18 +160,33 @@ func serveBlobWithCompat(
 		}
 		sniff := make([]byte, 512)
 		n, readErr := io.ReadFull(reader, sniff)
+		var sizeHint int64 = -1
+		if rs, ok := reader.(io.Seeker); ok {
+			if end, seekErr := rs.Seek(0, io.SeekEnd); seekErr == nil {
+				sizeHint = end
+			}
+		}
 		_ = reader.Close()
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return readErr
 		}
 		resolvedMIME, disposition := media.ResolveServing(declaredMIME, sniff[:n])
 		if disposition == media.DispositionInline && strings.HasPrefix(resolvedMIME, "video/") {
-			res, err := compatCache.ResolveReader(r.Context(), openFn, blobHash, resolvedMIME, compatMode)
+			res, err := resolveCompatPinnedWithRetry(
+				r.Context(),
+				compatCache,
+				openFn,
+				blobHash,
+				resolvedMIME,
+				sizeHint,
+				compatMode,
+			)
 			if err != nil {
 				writeVideoCompatError(w, err)
 				return nil
 			}
-			if !res.Passthrough && writeCompatVideoFile(w, r, "private, max-age=86400", filename, res) {
+			if !res.Passthrough {
+				writeCompatPinnedFile(w, r, "private, max-age=86400", filename, res)
 				return nil
 			}
 		}
@@ -180,11 +228,12 @@ func serveLegacyMediaWithCompat(
 	r *http.Request,
 	compatCache *media.VideoCompatCache,
 	msg *db.Message,
-	fetchFn func(context.Context) ([]byte, string, error),
+	fetchFn func(context.Context, int64) ([]byte, string, error),
+	streamOversizeFn func(http.ResponseWriter, *http.Request),
 ) {
 	compatMode := videoCompatModeFromRequest(r)
 	if compatMode == media.VideoCompatNone || compatCache == nil {
-		data, mimeType, err := fetchFn(r.Context())
+		data, mimeType, err := fetchFn(r.Context(), -1)
 		if err != nil {
 			writeVideoCompatError(w, err)
 			return
@@ -197,27 +246,53 @@ func serveLegacyMediaWithCompat(
 	}
 
 	refKey := legacyCompatRefKey(msg)
-	if cached, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && !cached.Passthrough {
-		if writeCompatVideoFile(w, r, "private, max-age=86400", "", cached) {
-			return
-		}
+	if cached, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && cached.File != nil {
+		writeCompatPinnedFile(w, r, "private, max-age=86400", "", cached)
+		return
 	}
 
+	maxInput := compatCache.MaxInputBytes()
 	resolved, err := compatCache.DoLegacyRef(r.Context(), refKey+":"+string(compatMode), func(workCtx context.Context) (media.VideoCompatLegacyResolved, error) {
-		if cached, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && !cached.Passthrough {
+		if cached, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && cached.File != nil {
+			_ = cached.File.Close()
 			return media.VideoCompatLegacyResolved{
-				FilePath: cached.FilePath,
-				ETag:     cached.ETag,
-				Size:     cached.Size,
+				Passthrough: cached.Passthrough,
+				SourceHash:  media.HashBytesSHA256(nil), // unused when reopening via LookupLegacyRef
+				ETag:        cached.ETag,
+				Size:        cached.Size,
+				MIME:        cached.MIME,
 			}, nil
 		}
-		data, mimeType, err := fetchFn(workCtx)
+
+		releaseFetch, err := compatCache.AcquireLegacyFetch(workCtx)
 		if err != nil {
+			return media.VideoCompatLegacyResolved{}, err
+		}
+		data, mimeType, err := fetchFn(workCtx, maxInput)
+		releaseFetch()
+		if err != nil {
+			if errors.Is(err, media.ErrTooLarge) && compatMode == media.VideoCompatAuto {
+				return media.VideoCompatLegacyResolved{}, errLegacyAutoOversizePassthrough
+			}
+			return media.VideoCompatLegacyResolved{}, err
+		}
+		if err := workCtx.Err(); err != nil {
 			return media.VideoCompatLegacyResolved{}, err
 		}
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
+		if int64(len(data)) > maxInput {
+			if compatMode == media.VideoCompatAuto {
+				return media.VideoCompatLegacyResolved{
+					Passthrough: true,
+					RawData:     data,
+					MIME:        mimeType,
+				}, nil
+			}
+			return media.VideoCompatLegacyResolved{}, media.ErrTooLarge
+		}
+
 		resolvedMIME, disposition := media.ResolveServing(mimeType, data)
 		if disposition != media.DispositionInline || !strings.HasPrefix(resolvedMIME, "video/") {
 			return media.VideoCompatLegacyResolved{
@@ -231,38 +306,71 @@ func serveLegacyMediaWithCompat(
 		if err != nil {
 			return media.VideoCompatLegacyResolved{}, err
 		}
-		compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, res.Passthrough)
+		if res.File != nil {
+			_ = res.File.Close()
+		}
 		if !res.Passthrough {
+			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, "video/mp4", false)
 			return media.VideoCompatLegacyResolved{
-				FilePath: res.FilePath,
-				ETag:     res.ETag,
-				Size:     res.Size,
+				Passthrough: false,
+				SourceHash:  sourceHash,
+				ETag:        res.ETag,
+				Size:        res.Size,
+				MIME:        "video/mp4",
 			}, nil
+		}
+		if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr == nil {
+			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
 		}
 		return media.VideoCompatLegacyResolved{
 			Passthrough: true,
+			SourceHash:  sourceHash,
+			ETag:        sourceHash,
+			Size:        int64(len(data)),
 			RawData:     data,
 			MIME:        mimeType,
 		}, nil
 	})
 	if err != nil {
+		if errors.Is(err, errLegacyAutoOversizePassthrough) && streamOversizeFn != nil {
+			streamOversizeFn(w, r)
+			return
+		}
 		writeVideoCompatError(w, err)
 		return
 	}
+
 	if !resolved.Passthrough {
-		if writeCompatVideoFile(w, r, "private, max-age=86400", "", media.VideoCompatResult{
-			FilePath: resolved.FilePath,
-			ETag:     resolved.ETag,
-			Size:     resolved.Size,
-		}) {
+		if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
+			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 			return
 		}
+		if resolved.SourceHash != "" {
+			if pinned, ok := compatCache.OpenCachedByHash(resolved.SourceHash); ok && pinned.File != nil {
+				writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+				return
+			}
+		}
+		// Never silently serve raw HEVC/untranscoded bytes in strict compat=h264
+		// if the transcoded file was evicted before open.
+		if compatMode == media.VideoCompatH264 {
+			writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
+			return
+		}
+	}
+	if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
+		writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+		return
 	}
 	if resolved.RawData != nil {
 		writeMediaResponse(w, r, resolved.RawData, "", resolved.MIME)
 		return
 	}
-	data, mimeType, err := fetchFn(r.Context())
+	if compatMode == media.VideoCompatH264 {
+		writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
+		return
+	}
+	data, mimeType, err := fetchFn(r.Context(), -1)
 	if err != nil {
 		writeVideoCompatError(w, err)
 		return
