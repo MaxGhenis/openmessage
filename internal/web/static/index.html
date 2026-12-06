@@ -7503,7 +7503,7 @@ body::after {
     const size = pendingItem ? fileSizeLabel(pendingItem.file_size) : '';
     if (size) parts.push(size);
     if (message && message._pendingSend) {
-      parts.push(message.Status && String(message.Status).startsWith('OUTGOING_FAILED') ? 'Failed' : 'Sending');
+      parts.push(isFailedMessageStatus(message.Status) ? 'Failed' : 'Sending');
     }
     return parts.join(' - ');
   }
@@ -9630,13 +9630,29 @@ body::after {
   }
 
   // ─── Message Status Indicator ───
+  function isFailedMessageStatus(status) {
+    if (!status) return false;
+    const s = String(status).toUpperCase();
+    return s.includes('FAILED') || s.includes('CANCELED');
+  }
+
+  function isSendingMessageStatus(status) {
+    if (!status || isFailedMessageStatus(status)) return false;
+    const s = String(status).toUpperCase();
+    return s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
+      s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
+      s.includes('NOT_DELIVERED_YET');
+  }
+
   function formatStatusIndicator(status) {
     if (!status) return '';
-    const s = status.toUpperCase();
+    const s = String(status).toUpperCase();
+    // Failed states (checked before sending/delivered so error text cannot misclassify)
+    if (isFailedMessageStatus(s)) {
+      return '<span class="msg-status status-failed" title="Failed">!</span>';
+    }
     // Sending states
-    if (s.includes('SENDING') || s.includes('YET_TO_SEND') || s.includes('RESENDING') ||
-        s.includes('VALIDATING') || s.includes('SEND_AFTER_PROCESSING') ||
-        s.includes('NOT_DELIVERED_YET')) {
+    if (isSendingMessageStatus(s)) {
       return '<span class="msg-status status-sending" title="Sending">\u23F3</span>';
     }
     // Read/displayed
@@ -9646,10 +9662,6 @@ body::after {
     // Delivered
     if (s.includes('DELIVERED')) {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
-    }
-    // Failed states
-    if (s.includes('FAILED') || s.includes('CANCELED')) {
-      return '<span class="msg-status status-failed" title="Failed">!</span>';
     }
     // Sent/complete (default for outgoing)
     if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
@@ -10808,6 +10820,15 @@ body::after {
   let hasOlderMessages = true;
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
+  let nextThreadRequestSeq = 0;
+  let appliedThreadRequestSeq = 0;
+  let inFlightInitialResetCount = 0;
+  let pendingInitialThreadLoad = false;
+  let pendingForceBottom = false;
+  let latestKnownTempMessageIDs = new Set();
+  let verifiedOlderTempMessageIDs = new Set();
+  let prunedTempMessageIDs = new Set();
+  let lastLatestThreadMessages = [];
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
   let pendingBottomScrollFrame = 0;
@@ -10822,6 +10843,14 @@ body::after {
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
     activeThreadToken += 1;
+    appliedThreadRequestSeq = ++nextThreadRequestSeq;
+    inFlightInitialResetCount = 0;
+    pendingInitialThreadLoad = !preserveThreadSearch;
+    pendingForceBottom = false;
+    latestKnownTempMessageIDs = new Set();
+    verifiedOlderTempMessageIDs = new Set();
+    prunedTempMessageIDs = new Set();
+    lastLatestThreadMessages = [];
     if (pendingBottomScrollFrame) {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
@@ -10859,6 +10888,7 @@ body::after {
 
   function renderThreadPlaceholder(message, modifier = '') {
     if (!$messagesArea) return;
+    lastThreadSignature = '';
     cleanupPDFPreviewURLs($messagesArea);
     $messagesArea.innerHTML = '';
     const el = document.createElement('div');
@@ -11034,25 +11064,70 @@ body::after {
   function sortMessagesChronologically(msgs) {
     return msgs.sort((a, b) => {
       if (a.TimestampMS !== b.TimestampMS) return a.TimestampMS - b.TimestampMS;
-      return String(a.MessageID || '').localeCompare(String(b.MessageID || ''));
+      return messageIDString(a).localeCompare(messageIDString(b));
     });
   }
 
   function mergeMessages(existing, incoming) {
     const byId = new Map();
-    existing.forEach(m => byId.set(m.MessageID, m));
-    incoming.forEach(m => byId.set(m.MessageID, m));
+    existing.forEach(m => byId.set(messageIDString(m), m));
+    incoming.forEach(m => byId.set(messageIDString(m), m));
     return sortMessagesChronologically(Array.from(byId.values()));
   }
 
+  function messageIDString(message) {
+    return message && message.MessageID != null ? String(message.MessageID) : '';
+  }
+
+  function isTemporaryOutgoingMessage(message) {
+    if (!message || message._pendingSend) return false;
+    const id = messageIDString(message);
+    if (id.startsWith('tmp_')) return true;
+    if (state.v2Primary === true) return false;
+    return !!message.IsFromMe && String(message.Status || '').toUpperCase() === 'OUTGOING_SENDING';
+  }
+
+  function mergeOlderMessages(olderMsgs, existingMsgs, olderIsFresher) {
+    const byId = new Map();
+    existingMsgs.forEach(m => byId.set(messageIDString(m), m));
+    olderMsgs.forEach(m => {
+      const id = messageIDString(m);
+      const cached = byId.get(id);
+      if (!cached || olderIsFresher || (isSendingMessageStatus(cached.Status) && !isSendingMessageStatus(m.Status))) {
+        byId.set(id, m);
+      }
+    });
+    return sortMessagesChronologically(Array.from(byId.values()));
+  }
+
+  async function messageExistsOnServer(convoId, messageID) {
+    if (!convoId || !messageID) return true;
+    const url = `/api/conversations/${encodeURIComponent(convoId)}/messages-around?message_id=${encodeURIComponent(messageID)}&before=1&after=1`;
+    const resp = await fetch(url);
+    if (resp.status === 404) return false;
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return true;
+  }
+
   function pruneMissingLatestTempMessages(existing, latest) {
-    if (!existing.length || !latest.length) return existing;
-    const latestIDs = new Set(latest.map(m => String(m.MessageID || '')));
-    const oldestLatestTS = Number(latest[0].TimestampMS || 0);
-    const oldestLatestID = String(latest[0].MessageID || '');
+    if (!Array.isArray(existing) || !existing.length) return existing;
+    const latestList = Array.isArray(latest) ? latest : [];
+    const latestIDs = new Set(latestList.map(messageIDString));
+    const oldestLatest = latestList[0] || null;
+    const oldestLatestTS = oldestLatest ? Number(oldestLatest.TimestampMS || 0) : 0;
+    const oldestLatestID = messageIDString(oldestLatest);
     return existing.filter(m => {
-      const id = String(m.MessageID || '');
-      if (!id.startsWith('tmp_') || latestIDs.has(id)) {
+      if (!isTemporaryOutgoingMessage(m)) {
+        return true;
+      }
+      const id = messageIDString(m);
+      if (latestIDs.has(id)) {
+        return true;
+      }
+      if (latestList.length < MESSAGE_PAGE_SIZE) {
+        return false;
+      }
+      if (!oldestLatest) {
         return true;
       }
       const ts = Number(m.TimestampMS || 0);
@@ -11069,14 +11144,14 @@ body::after {
   function updateLoadedMessageBounds() {
     oldestLoadedTS = loadedMessages.length ? loadedMessages[0].TimestampMS : 0;
     newestLoadedTS = loadedMessages.length ? loadedMessages[loadedMessages.length - 1].TimestampMS : 0;
-    oldestLoadedID = loadedMessages.length ? String(loadedMessages[0].MessageID || '') : '';
-    newestLoadedID = loadedMessages.length ? String(loadedMessages[loadedMessages.length - 1].MessageID || '') : '';
+    oldestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[0]) : '';
+    newestLoadedID = loadedMessages.length ? messageIDString(loadedMessages[loadedMessages.length - 1]) : '';
   }
 
   function messageRenderSignature(msg) {
     if (!msg) return '';
     return [
-      msg.MessageID || '',
+      messageIDString(msg),
       Number(msg.TimestampMS || 0),
       msg.Status || '',
       msg.IsFromMe ? '1' : '0',
@@ -11191,12 +11266,12 @@ body::after {
   }
 
   function threadMessageRenderKey(message, index) {
-    const id = String(message && message.MessageID || '');
+    const id = messageIDString(message);
     return `msg:${id || `index-${index}`}`;
   }
 
   function threadSystemRenderItem(message, index) {
-    const key = `system:${String(message && message.MessageID || '') || `index-${index}`}`;
+    const key = `system:${messageIDString(message) || `index-${index}`}`;
     return {
       key,
       signature: `${key}:${messageRenderSignature(message)}`,
@@ -11518,7 +11593,7 @@ body::after {
     lastRenderedWindowEnd = renderWindow.end;
     const showMixedSourceChips = new Set(allMsgs.map(m => sourcePlatformOf(m))).size > 1;
     const canSendActiveRoute = conversationSupportsOutbound(activeConversation);
-    const messagesByID = new Map(allMsgs.map(m => [String(m.MessageID || ''), m]));
+    const messagesByID = new Map(allMsgs.map(m => [messageIDString(m), m]));
     const sig = threadSignature(msgs, drafts, renderWindow.start, renderWindow.end, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
       if (stickToBottom) {
@@ -11568,8 +11643,40 @@ body::after {
     }
   }
 
+  function olderMessagesURL(convoId, beforeTS, beforeID) {
+    const params = new URLSearchParams({
+      before: String(Number(beforeTS || 0)),
+      limit: String(MESSAGE_PAGE_SIZE),
+    });
+    if (beforeID) {
+      params.set('before_id', beforeID);
+    }
+    return `/api/conversations/${encodeURIComponent(convoId)}/messages?${params.toString()}`;
+  }
+
+  async function partitionDeletedServerPlaceholders(convoId, candidates, isStaleRequest) {
+    const deletedIDs = new Set();
+    const verifiedIDs = new Set();
+    if (!candidates.length) {
+      return { deletedIDs, verifiedIDs, stale: false };
+    }
+    await Promise.all(candidates.map(async candidate => {
+      const id = messageIDString(candidate);
+      try {
+        if (await messageExistsOnServer(convoId, id)) {
+          verifiedIDs.add(id);
+        } else {
+          deletedIDs.add(id);
+        }
+      } catch (err) {
+        console.warn('Placeholder verification failed:', err);
+      }
+    }));
+    return { deletedIDs, verifiedIDs, stale: isStaleRequest() };
+  }
+
   async function loadMessages(convoId, options = {}) {
-    if (!convoId) return;
+    if (!convoId || convoId !== activeConvoId) return;
 
     const older = !!options.older;
     const reset = !!options.reset;
@@ -11578,7 +11685,18 @@ body::after {
     if (poll && !forceBottom && threadSearchMode === 'centered') return;
     if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return;
 
+    if (reset) {
+      pendingInitialThreadLoad = true;
+    }
+    if (!older && forceBottom) {
+      pendingForceBottom = true;
+    }
     const threadToken = activeThreadToken;
+    const requestSeq = older ? 0 : ++nextThreadRequestSeq;
+    const olderBaselineSeq = older ? appliedThreadRequestSeq : 0;
+    const isStaleRequest = () => threadToken !== activeThreadToken
+      || activeConvoId !== convoId
+      || (!older && requestSeq <= appliedThreadRequestSeq);
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
@@ -11586,30 +11704,50 @@ body::after {
     const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
 
     if (older) loadingOlderMessages = true;
+    if (reset) inFlightInitialResetCount += 1;
 
+    let requestCommitted = false;
     try {
       if (reset) {
         const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
         msgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedMessages = mergeQueuedSends(msgs, convoId);
+        if (isStaleRequest()) return;
         const drafts = await fetchDrafts(convoId);
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
+        if (isStaleRequest()) return;
+        loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
+        lastLatestThreadMessages = msgs.slice();
+        latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
+        verifiedOlderTempMessageIDs = new Set();
+        prunedTempMessageIDs = new Set();
       } else if (older) {
-        const olderParams = new URLSearchParams({
-          before: String(oldestLoadedTS),
-          limit: String(MESSAGE_PAGE_SIZE),
-        });
-        if (oldestLoadedID) {
-          olderParams.set('before_id', oldestLoadedID);
-        }
-        const olderMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?${olderParams.toString()}`);
+        const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedMessages = mergeMessages(olderMsgs, loadedMessages);
+        if (isStaleRequest()) return;
+        const filteredOlderMsgs = olderMsgs.filter(m => !prunedTempMessageIDs.has(messageIDString(m)));
+        const latestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
+        const olderTempCandidates = filteredOlderMsgs.filter(m => {
+          if (!isTemporaryOutgoingMessage(m)) return false;
+          const id = messageIDString(m);
+          return id && !latestIDs.has(id);
+        });
+        const {
+          deletedIDs: deletedOlderIDs,
+          verifiedIDs: verifiedOlderIDs,
+          stale: olderCheckStale,
+        } = await partitionDeletedServerPlaceholders(convoId, olderTempCandidates, isStaleRequest);
+        if (olderCheckStale) return;
+        deletedOlderIDs.forEach(id => prunedTempMessageIDs.add(id));
+        verifiedOlderIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
+        const survivingOlderMsgs = filteredOlderMsgs.filter(m => !deletedOlderIDs.has(messageIDString(m)));
+        const olderIsFresher = appliedThreadRequestSeq <= olderBaselineSeq;
+        let mergedOlder = mergeOlderMessages(survivingOlderMsgs, loadedMessages, olderIsFresher);
+        if (lastLatestThreadMessages.length) {
+          mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
+        }
+        loadedMessages = mergedOlder;
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
             previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
@@ -11619,20 +11757,71 @@ body::after {
       } else {
         const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
         latestMsgs.reverse();
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
-        loadedMessages = mergeQueuedSends(mergeMessages(pruneMissingLatestTempMessages(loadedMessages, latestMsgs), latestMsgs), convoId);
+        if (isStaleRequest()) return;
+
+        const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
+        const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
+        const latestIDs = new Set(latestMsgs.map(messageIDString));
+        const missingCandidates = pruneMissingLatestTempMessages(loadedMessages, latestMsgs).filter(m => {
+          if (!isTemporaryOutgoingMessage(m)) return false;
+          const id = messageIDString(m);
+          if (!id || latestIDs.has(id)) return false;
+          return latestKnownTempMessageIDs.has(id)
+            || !verifiedOlderTempMessageIDs.has(id)
+            || hasNewServerMessages;
+        });
+
+        const {
+          deletedIDs: deletedBoundaryIDs,
+          verifiedIDs: verifiedExistingIDs,
+          stale: boundaryCheckStale,
+        } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
+        if (boundaryCheckStale) return;
+
         const drafts = await fetchDrafts(convoId);
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId) return;
+        if (isStaleRequest()) return;
+
+        const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
+          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)));
+        const keptIDs = new Set(prunedBase.map(messageIDString));
+        loadedMessages.forEach(m => {
+          if (isTemporaryOutgoingMessage(m)) {
+            const id = messageIDString(m);
+            if (!keptIDs.has(id)) {
+              prunedTempMessageIDs.add(id);
+            }
+          }
+        });
+        latestMsgs.forEach(m => {
+          prunedTempMessageIDs.delete(messageIDString(m));
+        });
+        verifiedExistingIDs.forEach(id => {
+          verifiedOlderTempMessageIDs.add(id);
+        });
+        lastLatestThreadMessages = latestMsgs.slice();
+        latestKnownTempMessageIDs = new Set([
+          ...latestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
+        ]);
+        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, latestMsgs), convoId);
+        if (pendingInitialThreadLoad) {
+          hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
+        }
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
       }
 
-      updateLoadedMessageBounds();
-      rememberKnownMessages(loadedMessages);
-      const shouldStickToBottom = reset
-        || forceBottom
+      const shouldStickToBottom = (!older && pendingInitialThreadLoad)
+        || (!older && pendingForceBottom)
         || (!older && !poll)
         || (!older && wasNearBottom);
+      if (!older) {
+        appliedThreadRequestSeq = Math.max(appliedThreadRequestSeq, requestSeq);
+        pendingInitialThreadLoad = false;
+        pendingForceBottom = false;
+        requestCommitted = true;
+      }
+      updateLoadedMessageBounds();
+      rememberKnownMessages(loadedMessages);
       renderLoadedMessages({
         older,
         previousScrollTop,
@@ -11642,12 +11831,20 @@ body::after {
       });
     } catch (err) {
       console.error('Failed to load messages:', err);
-      if (reset && threadToken === activeThreadToken && activeConvoId === convoId) {
+      const isActiveThread = threadToken === activeThreadToken && activeConvoId === convoId;
+      const canShowError = isActiveThread
+        && !older
+        && pendingInitialThreadLoad
+        && requestSeq > appliedThreadRequestSeq
+        && (reset || inFlightInitialResetCount === 0);
+      if (canShowError) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
     } finally {
-      if (older) loadingOlderMessages = false;
-      if (!older && threadToken === activeThreadToken && activeConvoId === convoId) {
+      const isActiveThread = threadToken === activeThreadToken && activeConvoId === convoId;
+      if (older && isActiveThread) loadingOlderMessages = false;
+      if (reset && isActiveThread) inFlightInitialResetCount = Math.max(0, inFlightInitialResetCount - 1);
+      if (!older && isActiveThread && (requestCommitted || (requestSeq > appliedThreadRequestSeq && (reset || inFlightInitialResetCount === 0)))) {
         $messagesArea.removeAttribute('aria-busy');
       }
     }
