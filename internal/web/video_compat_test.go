@@ -1,0 +1,339 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
+	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+)
+
+func generateTestWebVideo(t *testing.T, args ...string) []byte {
+	t.Helper()
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	encoders, err := exec.Command(ffmpegPath, "-v", "error", "-encoders").Output()
+	if err != nil || !strings.Contains(string(encoders), "libx264") {
+		t.Skip("libx264 not available")
+	}
+	for _, a := range args {
+		if a == "libx265" && !strings.Contains(string(encoders), "libx265") {
+			t.Skip("libx265 not available")
+		}
+	}
+	outPath := filepath.Join(t.TempDir(), "clip.mp4")
+	full := append([]string{"-y", "-v", "error"}, args...)
+	full = append(full, outPath)
+	out, err := exec.Command(ffmpegPath, full...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffmpeg failed: %v\n%s", err, string(out))
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestLegacyMediaVideoCompatTranscodeAndCache(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=15:duration=0.4",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "mp4",
+	)
+
+	var downloads atomic.Int32
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "video-compat"),
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			downloads.Add(1)
+			return hevcMP4, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Oliver", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID: "m-hevc", ConversationID: "c1", MediaID: "wa:hevc",
+		SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default route without ?compat serves original un-transcoded bytes.
+	raw := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-hevc", nil, nil)
+	if raw.Code != http.StatusOK || !bytes.Equal(raw.Body.Bytes(), hevcMP4) {
+		t.Fatalf("raw GET = %d len=%d (want %d)", raw.Code, raw.Body.Len(), len(hevcMP4))
+	}
+	downloads.Store(0)
+
+	// ?compat=auto transcodes HEVC -> H.264 MP4 once and caches for Range + HEAD.
+	compatFull := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-hevc?compat=auto", nil, nil)
+	if compatFull.Code != http.StatusOK {
+		t.Fatalf("compat GET status = %d, body=%s", compatFull.Code, compatFull.Body.String())
+	}
+	assertMediaSecurityHeaders(t, compatFull.Header(), "private, max-age=86400", "video/mp4", "inline;")
+	if bytes.Equal(compatFull.Body.Bytes(), hevcMP4) {
+		t.Fatal("expected transcoded H.264 bytes, got raw HEVC bytes")
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("downloads after first compat GET = %d, want 1", downloads.Load())
+	}
+
+	// Subsequent Range and HEAD requests must hit the compat cache without re-downloading.
+	compatRange := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-hevc?compat=auto", nil, http.Header{"Range": {"bytes=0-31"}})
+	if compatRange.Code != http.StatusPartialContent {
+		t.Fatalf("compat Range status = %d, want 206", compatRange.Code)
+	}
+	if !bytes.Equal(compatRange.Body.Bytes(), compatFull.Body.Bytes()[:32]) {
+		t.Fatal("compat Range prefix mismatch")
+	}
+	compatHead := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-hevc?compat=h264", nil, nil)
+	if compatHead.Code != http.StatusOK || compatHead.Body.Len() != 0 {
+		t.Fatalf("compat HEAD = %d len=%d, want 200 empty", compatHead.Code, compatHead.Body.Len())
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("expected cached compat requests not to re-download source; downloads=%d", downloads.Load())
+	}
+}
+
+func TestMediaCompatDoesNotBypassSecuritySniffing(t *testing.T) {
+	htmlSpoof := []byte("<!DOCTYPE html><html><script>alert(1)</script></html>")
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "video-compat"),
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			return htmlSpoof, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Mallory", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID: "m-spoof", ConversationID: "c1", MediaID: "wa:spoof",
+		SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-spoof?compat=h264", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spoof status = %d, want 200 forced download", rec.Code)
+	}
+	assertMediaSecurityHeaders(t, rec.Header(), "private, max-age=86400", "application/octet-stream", "attachment;")
+	if !bytes.Equal(rec.Body.Bytes(), htmlSpoof) {
+		t.Fatal("spoof payload altered")
+	}
+}
+
+func TestMediaCompatMissingFFmpegAndNoVideoStream(t *testing.T) {
+	audioMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "mp4",
+	)
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "video-compat"),
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			return audioMP4, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Audio", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID: "m-audio-mp4", ConversationID: "c1", MediaID: "wa:aud",
+		SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Audio-only MP4 in strict h264 mode returns 422 + X-OpenMessage-Video-Error.
+	noVid := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-audio-mp4?compat=h264", nil, nil)
+	if noVid.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("audio-only compat=h264 status = %d, want 422", noVid.Code)
+	}
+	if got := noVid.Header().Get("X-OpenMessage-Video-Error"); got != "no-video-stream" {
+		t.Fatalf("X-OpenMessage-Video-Error = %q, want no-video-stream", got)
+	}
+
+	// Without ffmpeg: compat=h264 -> 501, compat=auto -> 200 passthrough.
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
+	noFFmpegStrict := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-audio-mp4?compat=h264", nil, nil)
+	if noFFmpegStrict.Code != http.StatusNotImplemented {
+		t.Fatalf("missing ffmpeg compat=h264 status = %d, want 501", noFFmpegStrict.Code)
+	}
+	noFFmpegAuto := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-audio-mp4?compat=auto", nil, nil)
+	if noFFmpegAuto.Code != http.StatusOK || !bytes.Equal(noFFmpegAuto.Body.Bytes(), audioMP4) {
+		t.Fatalf("missing ffmpeg compat=auto status = %d, want 200 original bytes", noFFmpegAuto.Code)
+	}
+}
+
+func TestV2BlobMediaVideoCompat(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=15:duration=0.4",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "mp4",
+	)
+
+	root := t.TempDir()
+	blobs, err := blob.New(filepath.Join(root, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := blobs.Put(context.Background(), bytes.NewReader(hevcMP4), "video/mp4", int64(len(hevcMP4)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { legacy.Close() })
+	v2Store, err := sqlite.Open(filepath.Join(root, "v2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v2Store.Close() })
+
+	if err := legacy.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "V2", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "m-v2blob", ConversationID: "c1", MediaID: "v2blob:" + ref.Hash,
+		MimeType: "video/mp4", TimestampMS: time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{
+		MediaCompatCacheDir: filepath.Join(root, "video-compat"),
+		V2: &V2Options{
+			Blobs:   blobs,
+			V2Store: v2Store,
+		},
+	})
+
+	rec := serveMediaRequest(handler, http.MethodGet, "/api/media/m-v2blob?compat=auto", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v2blob compat GET = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	assertMediaSecurityHeaders(t, rec.Header(), "private, max-age=86400", "video/mp4", "inline;")
+	if bytes.Equal(rec.Body.Bytes(), hevcMP4) {
+		t.Fatal("expected transcoded H.264 bytes for v2blob")
+	}
+	if got := rec.Header().Get("X-Content-SHA256"); got == "" || got == ref.Hash {
+		t.Fatalf("X-Content-SHA256 = %q, want transcoded SHA-256 distinct from raw %q", got, ref.Hash)
+	}
+}
+
+func TestV2PrimaryMediaAndAPIV1VideoCompat(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=15:duration=0.4",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-c:a", "aac", "-b:a", "64k",
+		"-f", "mp4",
+	)
+
+	ctx := context.Background()
+	root := t.TempDir()
+	v2, err := sqlite.Open(filepath.Join(root, "v2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = v2.Close() })
+	nowMS := time.Now().UnixMilli()
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: "signal-primary", BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: "v2-conv", AccountID: "signal-primary",
+		RemoteConversationID: "signal:0d6c1f9e-3b8a-4c2e-9f71-5a4e2b8c7d10", Kind: sqlite.ConversationKindDirect,
+		Title: "Oliver", NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(hevcMP4))
+	if err := messages.ImportMessage(ctx, sqlite.MessageProjection{
+		Message: sqlite.Message{
+			MessageID: "v2-hevc-msg", ConversationID: "v2-conv", AccountID: "signal-primary",
+			RemoteMessageID: "remote-v2-hevc", Direction: sqlite.MessageDirectionIncoming,
+			State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+		},
+		Attachments: []sqlite.MessageAttachment{{
+			Ordinal: 0, RemoteID: "clip.mp4", Filename: "clip.mp4", MIME: "video/mp4", SizeBytes: &size,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blobs, err := blob.New(filepath.Join(root, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaService, err := media.NewService(v2, &downloadOnlyRegistry{
+		accountID: "signal-primary",
+		download: mediaDownloaderFunc(func(context.Context, string, bridge.MediaRef) (bridge.MediaStream, error) {
+			return bridge.MediaStream{
+				ReadCloser: io.NopCloser(bytes.NewReader(hevcMP4)),
+				MIME:       "video/mp4",
+				Filename:   "clip.mp4",
+			}, nil
+		}),
+	}, blobs, messaging.SystemClock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2Primary:           true,
+		MediaCompatCacheDir: filepath.Join(root, "video-compat"),
+		V2:                  &V2Options{V2Store: v2, Media: mediaService, Blobs: blobs},
+	})
+
+	for _, path := range []string{"/api/media/v2-hevc-msg?compat=auto", "/api/v1/messages/v2-hevc-msg/attachments/0?compat=h264"} {
+		rec := serveMediaRequest(handler, http.MethodGet, path, nil, http.Header{"Range": {"bytes=0-31"}})
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("GET %s = %d, want 206 (%s)", path, rec.Code, rec.Body.String())
+		}
+		assertMediaSecurityHeaders(t, rec.Header(), "private, no-cache", "video/mp4", "inline;")
+		if bytes.Equal(rec.Body.Bytes(), hevcMP4[:32]) {
+			t.Fatalf("GET %s returned raw HEVC prefix instead of transcoded H.264", path)
+		}
+	}
+}
+
+var _ = media.VideoCompatAuto

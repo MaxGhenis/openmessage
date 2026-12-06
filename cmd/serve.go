@@ -728,6 +728,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				BackfillStatus:        func() any { return a.GetBackfillProgress() },
 				BackfillPhone:         a.BackfillConversationByPhone,
 				SyncGoogleContacts:    a.SyncGoogleContacts,
+				MediaCompatCacheDir:   filepath.Join(a.DataDir, "video-compat"),
 			})
 		} else {
 			httpHandler = web.ProtectLocalControl(controlAuth.Handler(mcpHTTPHandler))

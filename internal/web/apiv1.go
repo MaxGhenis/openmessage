@@ -42,10 +42,11 @@ type V2Options struct {
 }
 
 type v1API struct {
-	legacy  *db.Store
-	logger  zerolog.Logger
-	v2      *V2Options
-	primary bool
+	legacy      *db.Store
+	logger      zerolog.Logger
+	v2          *V2Options
+	primary     bool
+	videoCompat *media.VideoCompatCache
 	// reactSettle bounds how long POST /api/react waits for a reaction to
 	// settle on a v2-primary daemon.
 	reactSettle time.Duration
@@ -528,13 +529,7 @@ func (a *v1API) outboxMedia(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, err)
 		return
 	}
-	reader, err := a.v2.Blobs.Open(blob.BlobRef{Hash: attachment.BlobHash})
-	if err != nil {
-		a.writeError(w, err)
-		return
-	}
-	defer reader.Close()
-	if err := writeBlobMediaReaderResponse(w, r, reader, attachment.Filename, attachment.MIME, attachment.BlobHash); err != nil {
+	if err := serveBlobWithCompat(w, r, a.videoCompat, a.v2.Blobs, attachment.BlobHash, attachment.Filename, attachment.MIME); err != nil {
 		a.writeError(w, err)
 	}
 }
@@ -571,13 +566,12 @@ func (a *v1API) messageAttachment(w http.ResponseWriter, r *http.Request) {
 		a.writeMediaError(w, err)
 		return
 	}
-	reader, err := a.v2.Media.Open(descriptor.Ref)
-	if err != nil {
+	if err := serveV2DescriptorWithCompat(w, r, a.videoCompat, func() (io.ReadCloser, error) {
+		return a.v2.Media.Open(descriptor.Ref)
+	}, descriptor); err != nil {
 		a.writeError(w, err)
 		return
 	}
-	defer reader.Close()
-	writeDescriptorMediaResponse(w, r, reader, descriptor)
 }
 
 // importSHA256Header carries a hex SHA-256: on an attachment import, the

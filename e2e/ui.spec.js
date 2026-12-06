@@ -3584,3 +3584,143 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+const tinyAudioOnlyMP4 = Buffer.from(
+  'AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAyZtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAZAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACUXRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAZAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAAGQAAAQAAAEAAAAAAcltZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAVOlXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAF0bWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAE4c3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAQAQAAAAAKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAH0AAAAKZQWAgIAFEghW5QAGgICAAQIAAAAUYnRydAAAAAAAAH0AAAAKZQAAACBzdHRzAAAAAAAAAAIAAAAFAAAEAAAAAAEAAAE6AAAAHHN0c2MAAAAAAAAAAQAAAAEAAAAGAAAAAQAAACxzdHN6AAAAAAAAAAAAAAAGAAAAFQAAAAQAAAAEAAAABAAAAAQAAAAEAAAAFHN0Y28AAAAAAAAAAQAAA1IAAAAac2dwZAEAAAByb2xsAAAAAgAAAAH//wAAABxzYmdwAAAAAHJvbGwAAAABAAAABgAAAAEAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYyLjMuMTAwAAAACGZyZWUAAAAxbWRhdN4CAExhdmM2Mi4xMS4xMDAAAjBADgEYIAcBGCAHARggBwEYIAcBGCAH',
+  'base64',
+);
+
+async function compatMP4VideoThread(page, messageID, onMediaRequest) {
+  const timestampMS = Date.now();
+  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    messages.unshift({
+      MessageID: messageID,
+      ConversationID: conversationID,
+      SenderName: 'Sarah Chen',
+      SenderNumber: '',
+      Body: '',
+      TimestampMS: timestampMS,
+      Status: '',
+      IsFromMe: false,
+      MediaID: `v2msg:${messageID}:0`,
+      MimeType: 'video/mp4',
+      source_platform: 'sms',
+      media_version: '0123456789ab',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+  const requests = [];
+  await page.route(new RegExp(`/api/media/${messageID}`), async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    requests.push({ method: request.method(), compat: url.searchParams.get('compat') || '' });
+    await onMediaRequest(route, request, url);
+  });
+  await openConversation(page, 'Sarah Chen');
+  return {
+    message: page.locator('#messages-area .msg').filter({ has: page.locator(`video[data-media-src*="/api/media/${messageID}"]`) }),
+    requests,
+  };
+}
+
+test('recovers video playback via compat=h264 when initial MP4 renders zero video dimensions', async ({ page }) => {
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-fallback', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const body = compat === 'h264' ? tinyWebM : tinyAudioOnlyMP4;
+    const contentType = compat === 'h264' ? 'video/webm' : 'video/mp4';
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], body.length);
+    if (byteRange) {
+      const slice = body.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(body.length),
+      },
+      body,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 16, height: 16 });
+  expect(thread.requests.some(r => r.compat === 'h264')).toBe(true);
+});
+
+test('shows unsupported codec message and download link when video has no frames and compat=h264 is unavailable', async ({ page }) => {
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-unavailable', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      await route.fulfill({
+        status: 501,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'ffmpeg unavailable' }),
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  await expect(thread.message.locator('video')).toBeHidden();
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('download', '');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-unavailable\?v=0123456789ab$/);
+});
