@@ -179,6 +179,10 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+
+	// MediaCompatCacheDir overrides where video compatibility transcodes are
+	// cached on disk. Empty uses a private temporary directory created lazily.
+	MediaCompatCacheDir string
 }
 
 func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
@@ -247,6 +251,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
+	videoCompat := media.NewVideoCompatCache(opts.MediaCompatCacheDir)
+	v1.videoCompat = videoCompat
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -2253,7 +2259,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 			messageID, ordinal := parseV2MediaID(msgID)
-			if err := writeV2MessageMediaResponse(r, w, opts.V2, messageID, ordinal); err != nil {
+			if err := writeV2MessageMediaResponse(r, w, opts.V2, videoCompat, messageID, ordinal); err != nil {
 				writeMediaError(w, err)
 			}
 			return
@@ -2272,7 +2278,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "v2 media not available", 404)
 				return
 			}
-			if err := writeV2BlobMediaResponse(w, r, opts.V2.Blobs, msg); err != nil {
+			if err := serveV2BlobWithCompat(w, r, videoCompat, opts.V2.Blobs, msg); err != nil {
 				httpError(w, "v2 media not available", 404)
 			}
 			return
@@ -2282,15 +2288,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "whatsapp media not available", 404)
 				return
 			}
-			data, mimeType, err := opts.DownloadWhatsAppMedia(msg)
-			if err != nil {
-				httpError(w, err.Error(), 502)
-				return
-			}
-			if mimeType == "" {
-				mimeType = msg.MimeType
-			}
-			writeMediaResponse(w, r, data, "", mimeType)
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(context.Context) ([]byte, string, error) {
+				data, mimeType, err := opts.DownloadWhatsAppMedia(msg)
+				if err != nil {
+					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
+				}
+				return data, mimeType, nil
+			})
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
@@ -2298,40 +2302,37 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "signal media not available", 404)
 				return
 			}
-			data, mimeType, err := opts.DownloadSignalMedia(msg)
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(context.Context) ([]byte, string, error) {
+				data, mimeType, err := opts.DownloadSignalMedia(msg)
+				if err != nil {
+					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
+				}
+				return data, mimeType, nil
+			})
+			return
+		}
+		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context) ([]byte, string, error) {
+			cli := getClient()
+			if cli == nil {
+				return nil, "", &legacyMediaHTTPStatusError{status: 503, msg: app.ErrNotConnected}
+			}
+			// Decode hex decryption key
+			key, err := hex.DecodeString(msg.DecryptionKey)
 			if err != nil {
-				httpError(w, err.Error(), 502)
-				return
+				return nil, "", &legacyMediaHTTPStatusError{status: 500, msg: "invalid decryption key"}
 			}
-			if mimeType == "" {
-				mimeType = msg.MimeType
+			rc, err := cli.GM.DownloadMedia(fetchCtx, msg.MediaID, key)
+			var data []byte
+			if err == nil {
+				data, err = io.ReadAll(rc)
+				rc.Close()
 			}
-			writeMediaResponse(w, r, data, "", mimeType)
-			return
-		}
-		cli := getClient()
-		if cli == nil {
-			httpError(w, app.ErrNotConnected, 503)
-			return
-		}
-		// Decode hex decryption key
-		key, err := hex.DecodeString(msg.DecryptionKey)
-		if err != nil {
-			httpError(w, "invalid decryption key", 500)
-			return
-		}
-		rc, err := cli.GM.DownloadMedia(r.Context(), msg.MediaID, key)
-		var data []byte
-		if err == nil {
-			data, err = io.ReadAll(rc)
-			rc.Close()
-		}
-		if err != nil {
-			markGoogleAuthExpired(err)
-			httpError(w, googleAPIErrorMessage("download media", err), 502)
-			return
-		}
-		writeMediaResponse(w, r, data, "", msg.MimeType)
+			if err != nil {
+				markGoogleAuthExpired(err)
+				return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: googleAPIErrorMessage("download media", err)}
+			}
+			return data, msg.MimeType, nil
+		})
 	})
 
 	mux.HandleFunc("/api/react", func(w http.ResponseWriter, r *http.Request) {
@@ -4085,6 +4086,7 @@ func writeV2MessageMediaResponse(
 	r *http.Request,
 	w http.ResponseWriter,
 	v2 *V2Options,
+	compatCache *media.VideoCompatCache,
 	messageID string,
 	ordinal int64,
 ) error {
@@ -4105,13 +4107,9 @@ func writeV2MessageMediaResponse(
 	if err != nil {
 		return err
 	}
-	reader, err := v2.Media.Open(descriptor.Ref)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	writeDescriptorMediaResponse(w, r, reader, descriptor)
-	return nil
+	return serveV2DescriptorWithCompat(w, r, compatCache, func() (io.ReadCloser, error) {
+		return v2.Media.Open(descriptor.Ref)
+	}, descriptor)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
