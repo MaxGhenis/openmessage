@@ -12542,11 +12542,12 @@ body::after {
     });
 
     // Pass 2: Restrict legacy fallback (no explicit ID, e.g., Google legacy /api/send)
-    // to unambiguous 1:1 text matches, including already-mounted real items in the
-    // ambiguity count so a pre-mounted echo + phone send cannot mis-promote.
+    // to unambiguous 1:1 text matches and skip promotion whenever any other
+    // mounted DOM node or loaded outgoing message shares the same content.
     const realTextItems = renderItems.filter(item =>
       item.key.startsWith('msg:')
       && !item.key.startsWith('msg:tmp_')
+      && !existingByKey.has(item.key)
       && !claimedRealKeys.has(item.key)
       && item.message
       && item.message.IsFromMe
@@ -12570,7 +12571,31 @@ body::after {
       );
       if (matchingRealItems.length !== 1) return;
       const targetItem = matchingRealItems[0];
-      if (existingByKey.has(targetItem.key)) return;
+      const targetMsg = targetItem.message;
+      const targetID = String((targetMsg && targetMsg.MessageID) || '');
+      const targetBody = String((targetMsg && targetMsg.Body) || '').trim();
+      const targetPlatform = sourcePlatformOf(targetMsg);
+      const targetReplyTo = String((targetMsg && targetMsg.ReplyToID) || '');
+
+      let hasOtherSameContent = false;
+      existingByKey.forEach((domNode, existingKey) => {
+        if (hasOtherSameContent || existingKey === targetItem.key || !existingKey.startsWith('msg:') || existingKey.startsWith('msg:tmp_')) return;
+        if (domNode.dataset && domNode.dataset.msgContentSignature === sigKey) {
+          hasOtherSameContent = true;
+        }
+      });
+      if (!hasOtherSameContent) {
+        hasOtherSameContent = allMsgs.some(msg => {
+          if (!msg || !msg.IsFromMe || msg._pendingSend || msg.MediaID || msg.MimeType) return false;
+          const msgID = String(msg.MessageID || '');
+          if (!msgID || msgID.startsWith('tmp_') || msgID === targetID) return false;
+          return String(msg.Body || '').trim() === targetBody
+            && sourcePlatformOf(msg) === targetPlatform
+            && String(msg.ReplyToID || '') === targetReplyTo;
+        });
+      }
+      if (hasOtherSameContent) return;
+
       if (promoteTempMessageNode(entry.child, targetItem)) {
         claimedRealKeys.add(targetItem.key);
         existingByKey.set(targetItem.key, entry.child);
