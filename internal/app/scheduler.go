@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/signallive"
 )
 
 const (
@@ -87,7 +88,8 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 	}
 	if err != nil {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
-		if errors.Is(err, errScheduledSendUnconfirmed) {
+		if errors.Is(err, errScheduledSendUnconfirmed) ||
+			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
 			_ = a.Store.MarkScheduledMessageFailed(sm.ID, err.Error())
 			a.emitConversationsChange()
 			return

@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,21 +30,6 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
-
-func TestSelectDaemonEndpoint(t *testing.T) {
-	if ep := selectDaemonEndpoint("linux", "/tmp/openmessage-signal-cli-1000", 42, 7); ep.network != "unix" || ep.address != "/tmp/openmessage-signal-cli-1000/s-42-7.sock" {
-		t.Fatalf("linux short endpoint = %+v", ep)
-	}
-	if ep := selectDaemonEndpoint("darwin", "/var/folders/xx/1234567890abcdef123456/T/openmessage-signal-cli-501", 999999, 3); ep.network != "unix" || len(ep.address) > maxUnixSocketPathLen {
-		t.Fatalf("darwin normal endpoint = %+v (len=%d)", ep, len(ep.address))
-	}
-	if ep := selectDaemonEndpoint("darwin", "/var/folders/xx/"+strings.Repeat("a", 85)+"/T/openmessage-signal-cli-501", 42, 1); ep.network != "tcp" || ep.flagArg != "127.0.0.1:0" {
-		t.Fatalf("long TMPDIR fallback = %+v, want tcp 127.0.0.1:0", ep)
-	}
-	if ep := selectDaemonEndpoint("windows", `C:\Users\u\AppData\Local\Temp\om`, 42, 1); ep.network != "tcp" || ep.flagArg != "127.0.0.1:0" {
-		t.Fatalf("windows endpoint = %+v, want tcp 127.0.0.1:0", ep)
-	}
-}
 
 func TestSweepSignalTmpRootPreservesActiveDaemonDirAndSocket(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
@@ -680,10 +666,10 @@ func TestRealSignalCLIDaemonSmoke(t *testing.T) {
 		}
 	}
 
-	t.Run("unix socket", func(t *testing.T) {
+	t.Run("short TMPDIR", func(t *testing.T) {
 		runSmoke(t, t.TempDir())
 	})
-	t.Run("tcp fallback on long TMPDIR", func(t *testing.T) {
+	t.Run("long TMPDIR exceeding unix sun_path", func(t *testing.T) {
 		longTmp := filepath.Join(t.TempDir(), strings.Repeat("long-tmpdir-", 8))
 		if err := os.MkdirAll(longTmp, 0o700); err != nil {
 			t.Fatal(err)
@@ -934,6 +920,8 @@ func TestDaemonSubscribeFailureShutdownDrainAndWALAttachmentRecovery(t *testing.
 				switch req.Method {
 				case "listAccounts":
 					writeServer(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
+				case "listContacts", "listGroups":
+					writeServer(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []any{}})
 				case "subscribeReceive":
 					writeServer(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 9})
 				case "unsubscribeReceive":
@@ -1046,7 +1034,7 @@ func TestDaemonPreDispatchAccountErrorsAndPoisonDedupe(t *testing.T) {
 	})
 }
 
-func TestProcessDaemonSignalsBeforeClosingSocketAndReapsWaitError(t *testing.T) {
+func TestProcessDaemonSignalsBeforeClosingPipeAndReapsWaitError(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns child helper process")
 	}
@@ -1059,41 +1047,59 @@ func TestProcessDaemonSignalsBeforeClosingSocketAndReapsWaitError(t *testing.T) 
 		"GO_WANT_HELPER_SIGNAL_DAEMON=1",
 		"HELPER_MARKER_PATH="+markerPath,
 	)
-	stdoutPipe, err := cmd.StdoutPipe()
+	configureDaemonCmdSysProcAttr(cmd)
+
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var addr string
-	reader := bufio.NewReader(stdoutPipe)
-	for {
-		line, readErr := reader.ReadString('\n')
-		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "HELPER_ADDR="); ok {
-			addr = after
-			break
-		}
-		if readErr != nil {
-			_ = cmd.Process.Kill()
-			t.Fatalf("helper address: %v (last line=%q)", readErr, line)
-		}
-	}
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		_ = cmd.Process.Kill()
-		t.Fatalf("dial helper: %v", err)
-	}
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
 	waitDone := make(chan struct{})
+	stderrDone := make(chan struct{})
+	tracker := newDaemonStderrTracker()
+	go func() {
+		defer close(stderrDone)
+		tracker.consume(stderrR)
+	}()
+
+	stdio := newStdioTransport(stdoutR, stdinW)
 	pd := &processDaemon{
 		cmd:         cmd,
+		stdio:       stdio,
+		stderrR:     stderrR,
+		stderrDone:  stderrDone,
+		tracker:     tracker,
 		waitDone:    waitDone,
-		jsonRPCConn: newJSONRPCConn(conn, t.TempDir(), newDaemonStderrTracker()),
+		jsonRPCConn: newJSONRPCConn(stdio, t.TempDir(), tracker),
 	}
 	go func() {
 		pd.waitErr = cmd.Wait()
 		close(waitDone)
 	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := pd.Call(ctx, "ping", nil); err != nil {
+		_ = pd.Close(context.Background())
+		t.Fatalf("helper ping failed: %v", err)
+	}
 
 	var raceWG sync.WaitGroup
 	for i := 0; i < 4; i++ {
@@ -1104,14 +1110,14 @@ func TestProcessDaemonSignalsBeforeClosingSocketAndReapsWaitError(t *testing.T) 
 		}()
 	}
 
-	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer closeCancel()
 	closeErr := pd.Close(closeCtx)
 	raceWG.Wait()
 
 	raw, readErr := os.ReadFile(markerPath)
-	if readErr != nil || strings.TrimSpace(string(raw)) != "SIGTERM_WITH_OPEN_SOCKET" {
-		t.Fatalf("helper marker = (%q, %v), want SIGTERM_WITH_OPEN_SOCKET", string(raw), readErr)
+	if readErr != nil || strings.TrimSpace(string(raw)) != "SIGTERM_WITH_OPEN_PIPE" {
+		t.Fatalf("helper marker = (%q, %v), want SIGTERM_WITH_OPEN_PIPE", string(raw), readErr)
 	}
 	if closeErr == nil || pd.WaitError() == nil {
 		t.Fatalf("closeErr=%v waitErr=%v, want non-nil helper exit error 7", closeErr, pd.WaitError())
@@ -1125,31 +1131,31 @@ func TestHelperSignalDaemonProcess(t *testing.T) {
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		os.Exit(2)
-	}
-	defer ln.Close()
-	fmt.Printf("HELPER_ADDR=%s\n", ln.Addr().String())
-	conn, err := ln.Accept()
-	if err != nil {
-		os.Exit(3)
-	}
-	defer conn.Close()
-
-	peerClosed := make(chan struct{})
+	stdinClosed := make(chan struct{})
 	go func() {
-		buf := make([]byte, 1)
-		_, _ = conn.Read(buf)
-		close(peerClosed)
+		reader := bufio.NewReader(os.Stdin)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				close(stdinClosed)
+				return
+			}
+			var req struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(line, &req) == nil && req.ID != "" {
+				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "pong"})
+				_, _ = os.Stdout.Write(append(resp, '\n'))
+			}
+		}
 	}()
 
 	select {
 	case <-sigCh:
-		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("SIGTERM_WITH_OPEN_SOCKET"), 0o600)
+		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("SIGTERM_WITH_OPEN_PIPE"), 0o600)
 		os.Exit(7)
-	case <-peerClosed:
-		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("SOCKET_CLOSED_FIRST"), 0o600)
+	case <-stdinClosed:
+		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("STDIN_CLOSED_FIRST"), 0o600)
 		os.Exit(8)
 	case <-time.After(5 * time.Second):
 		os.Exit(9)
@@ -1319,14 +1325,7 @@ func TestShutdownDrainsToWALWithoutDeletingWhenDurableObserverInstalled(t *testi
 	}
 }
 
-func TestNormalizeBoundTCPAddrStderrEdgeCasesAndPoisonBatchOrder(t *testing.T) {
-	if got := normalizeBoundTCPAddr("localhost/127.0.0.1:4321"); got != "127.0.0.1:4321" {
-		t.Fatalf("normalizeBoundTCPAddr(localhost/127.0.0.1:4321) = %q", got)
-	}
-	if got := normalizeBoundTCPAddr("/0.0.0.0:9000"); got != "127.0.0.1:9000" {
-		t.Fatalf("normalizeBoundTCPAddr(/0.0.0.0:9000) = %q", got)
-	}
-
+func TestDaemonStderrEdgeCasesAndPoisonBatchOrder(t *testing.T) {
 	// Stack trace \tat ...getSender(...) must NOT re-arm sawGetSender after poisonCount++.
 	tracker := newDaemonStderrTracker()
 	tracker.ingestLine(`Cannot invoke "...getSender()" because "content" is null` + "\n")
@@ -1432,6 +1431,9 @@ func TestBuildReceiveNotificationUnescapesExceptionAndTriggersPoisonLimit(t *tes
 			switch req.Method {
 			case "listAccounts":
 				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
+				_, _ = pipeServer.Write(append(resp, '\n'))
+			case "listContacts", "listGroups":
+				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []any{}})
 				_, _ = pipeServer.Write(append(resp, '\n'))
 			case "subscribeReceive":
 				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 1})
@@ -1565,25 +1567,7 @@ func TestDaemonStderrTrackerCompactsFailureOrderAndKeepsHeaderOnDeepStack(t *tes
 	}
 }
 
-func TestDialWhenReadyTCPReportsEarlyExitStderrAndLargeRecoveryStatus(t *testing.T) {
-	waitDone := make(chan struct{})
-	tracker := newDaemonStderrTracker()
-	tracker.ingestLine("ERROR Daemon - Fatal bind failure\n")
-	close(tracker.readyAddrCh)
-	pd := &processDaemon{
-		endpoint: daemonEndpoint{network: "tcp"},
-		tracker:  tracker,
-		waitDone: waitDone,
-		waitErr:  errors.New("exit status 1"),
-	}
-	close(waitDone)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if _, err := pd.dialWhenReady(ctx); err == nil || !strings.Contains(err.Error(), "Fatal bind failure") {
-		t.Fatalf("dialWhenReady(early exit) = %v, want Fatal bind failure", err)
-	}
-
+func TestLargeRecoveryStatus(t *testing.T) {
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
 	huge := strings.Repeat("y", 2*1024*1024+4096)
 	if err := bridge.appendReceiveRecoveryRecord("+15551230000", []byte(`{"raw":"`+huge+`"}`), "test_large", nil); err != nil {
@@ -1687,6 +1671,9 @@ func TestDrainOnShutdownFlushesQueueAfterUnsubscribeTimesOut(t *testing.T) {
 			switch req.Method {
 			case "listAccounts":
 				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
+				_, _ = serverConn.Write(append(resp, '\n'))
+			case "listContacts", "listGroups":
+				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []any{}})
 				_, _ = serverConn.Write(append(resp, '\n'))
 			case "subscribeReceive":
 				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 1})
@@ -2023,6 +2010,375 @@ func TestPreCancelUnregisterAndStaleGenerationPreserveWALForNextStartup(t *testi
 		}
 		if _, statErr := os.Stat(bridge.receiveWALPath()); !os.IsNotExist(statErr) {
 			t.Fatalf("WAL still exists after clean full replay: %v", statErr)
+		}
+	})
+}
+
+func TestPR328ReviewFixesCoverage(t *testing.T) {
+	t.Run("P0-2 newSignalRunTmpDir falls back when shared root is a symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink/uid checks apply on Unix")
+		}
+		baseTmp := t.TempDir()
+		t.Setenv("TMPDIR", baseTmp)
+		victim := filepath.Join(baseTmp, "victim-dir")
+		if err := os.MkdirAll(victim, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, signalTmpRoot()); err != nil {
+			t.Fatal(err)
+		}
+		dir, cleanup, err := newSignalRunTmpDir()
+		if err != nil {
+			t.Fatalf("newSignalRunTmpDir(): %v", err)
+		}
+		defer cleanup()
+		if strings.HasPrefix(dir, signalTmpRoot()) || strings.HasPrefix(dir, victim) {
+			t.Fatalf("run dir %q escaped into squatted symlink target", dir)
+		}
+	})
+
+	t.Run("P0-4 heartbeat failure drains buffered notifications to WAL", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		var obsMu sync.Mutex
+		var observed []IngressLine
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			obsMu.Lock()
+			observed = append(observed, line)
+			obsMu.Unlock()
+		})
+		defer unreg()
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatalf("StartPoller(): %v", err)
+		}
+		<-run.Ready()
+
+		daemon.mu.Lock()
+		daemon.accounts = nil
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			if method == "listAccounts" {
+				// Enqueue a notification right as heartbeat fails.
+				daemon.notifCh <- daemonReceiveNotification{
+					Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000020001,"dataMessage":{"timestamp":1700000020001,"message":"drained-on-hb-fail"}}}`),
+				}
+			}
+			return nil, nil, false
+		}
+		daemon.mu.Unlock()
+
+		exit := <-run.Done()
+		if exit.Kind != PollerFailureTransient {
+			t.Fatalf("heartbeat failure exit = %+v, want transient", exit)
+		}
+		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
+		if err != nil || len(msgs) != 1 || msgs[0].Body != "drained-on-hb-fail" {
+			t.Fatalf("messages after heartbeat failure = (%+v, %v), want drained-on-hb-fail", msgs, err)
+		}
+	})
+
+	t.Run("P1-6 contacts and groups refresh before WAL replay and subscribeReceive", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop(), groupNames: map[string]string{}, contactByACI: map[string]string{}}
+		walEntry := []daemonReceiveNotification{{
+			Line: []byte(`{"account":"+15551230000","envelope":{"sourceUuid":"aci-wal-user","timestamp":1700000021001,"dataMessage":{"timestamp":1700000021001,"message":"wal-aci-resolved"}}}`),
+		}}
+		if wrote, err := appendReceiveWALNotifications(bridge.receiveWALPath(), "+15551230000", walEntry); !wrote || err != nil {
+			t.Fatalf("seed WAL = (%v, %v)", wrote, err)
+		}
+
+		daemon := newFakeSignalDaemon("+15551230000")
+		daemon.contacts = []map[string]any{{"number": "+15557654321", "uuid": "aci-wal-user"}}
+		daemon.groups = []map[string]any{{"id": "grp-cold", "name": "Cold Group"}}
+		var order []string
+		var orderMu sync.Mutex
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			orderMu.Lock()
+			order = append(order, method)
+			orderMu.Unlock()
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		run, err := bridge.StartPoller(ctx)
+		if err != nil {
+			cancel()
+			t.Fatalf("StartPoller(): %v", err)
+		}
+		<-run.Ready()
+		cancel()
+		<-run.Done()
+
+		msgs, err := store.GetMessagesByConversation("signal:+15557654321", 10)
+		if err != nil || len(msgs) != 1 || msgs[0].Body != "wal-aci-resolved" {
+			t.Fatalf("ACI WAL entry not resolved via pre-WAL contact refresh: %+v, %v", msgs, err)
+		}
+		orderMu.Lock()
+		defer orderMu.Unlock()
+		idxContacts := slices.Index(order, "listContacts")
+		idxGroups := slices.Index(order, "listGroups")
+		idxSub := slices.Index(order, "subscribeReceive")
+		if idxContacts == -1 || idxGroups == -1 || idxSub == -1 || idxContacts > idxSub || idxGroups > idxSub {
+			t.Fatalf("RPC call order = %v, want listContacts and listGroups before subscribeReceive", order)
+		}
+	})
+
+	t.Run("P1-7 sweepSignalTmpRoot protects dir with live .daemon.pid and verifies orphan cmdline", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		root := signalTmpRoot()
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origAlive := isProcessAlive
+		liveChildPID := 919191
+		isProcessAlive = func(pid int) bool { return pid == liveChildPID }
+		t.Cleanup(func() { isProcessAlive = origAlive })
+
+		orphanDir := filepath.Join(root, "run-999999-orphan")
+		if err := os.MkdirAll(orphanDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(orphanDir, ".daemon.pid"), []byte(strconv.Itoa(liveChildPID)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * signalRunTmpMaxAge)
+		_ = os.Chtimes(orphanDir, old, old)
+		sweepSignalTmpRoot(zerolog.Nop(), signalRunTmpMaxAge)
+		if _, err := os.Stat(orphanDir); err != nil {
+			t.Fatalf("orphan dir with live .daemon.pid was swept: %v", err)
+		}
+
+		// Current test process pid does not match signal-cli jsonRpc cmdline, so orphan verifier rejects it.
+		if isVerifiedOrphanSignalDaemon(context.Background(), daemonPIDRecord{PID: os.Getpid(), ConfigDir: "/nonexistent"}, "/nonexistent", "signal-cli") {
+			t.Fatal("self PID should not be treated as orphan")
+		}
+		if isVerifiedOrphanSignalDaemon(context.Background(), daemonPIDRecord{PID: liveChildPID, ConfigDir: "/some/cfg"}, "/some/cfg", "signal-cli") {
+			t.Fatal("non-matching/synthetic PID cmdline must not pass orphan verification")
+		}
+	})
+
+	t.Run("P1-8 leaked stderr pipe past child exit does not hang Close", func(t *testing.T) {
+		origGrace := daemonPipeDrainGrace
+		daemonPipeDrainGrace = 40 * time.Millisecond
+		t.Cleanup(func() { daemonPipeDrainGrace = origGrace })
+
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stderrR.Close(); _ = stderrW.Close() })
+
+		tracker := newDaemonStderrTracker()
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			tracker.consume(stderrR)
+		}()
+		waitDone := make(chan struct{})
+		close(waitDone) // Simulate child exited while a descendant still holds stderrW open.
+
+		pd := &processDaemon{
+			stderrR:    stderrR,
+			stderrDone: stderrDone,
+			tracker:    tracker,
+			waitDone:   waitDone,
+		}
+		done := make(chan struct{})
+		go func() {
+			_ = pd.Close(context.Background())
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("processDaemon.Close() hung when descendant held stderr open")
+		}
+	})
+
+	t.Run("P1-10 matchProbedAccount requires exact match and exception streak fails transient", func(t *testing.T) {
+		if got := matchProbedAccount([]string{"+19991112222"}, "+15551230000"); got != "" {
+			t.Fatalf("matchProbedAccount(mismatch) = %q, want empty", got)
+		}
+		if got := matchProbedAccount([]string{"+19991112222"}, ""); got != "+19991112222" {
+			t.Fatalf("matchProbedAccount(empty expected) = %q, want first account", got)
+		}
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatalf("StartPoller(): %v", err)
+		}
+		<-run.Ready()
+		for i := 0; i < receiveExceptionLimit; i++ {
+			daemon.notifCh <- daemonReceiveNotification{Exception: "WebSocket receive loop died unexpectedly"}
+		}
+		exit := <-run.Done()
+		if exit.Kind != PollerFailureTransient || !strings.Contains(exit.Err.Error(), "WebSocket receive loop died") {
+			t.Fatalf("receive exception streak exit = %+v, want transient receive failure", exit)
+		}
+	})
+
+	t.Run("P1-11 WAL retry recovers after transient error and removes WAL", func(t *testing.T) {
+		origRetry := walRetryInitialDelay
+		walRetryInitialDelay = 20 * time.Millisecond
+		t.Cleanup(func() { walRetryInitialDelay = origRetry })
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		var failFirst atomic.Bool
+		failFirst.Store(true)
+		var obsMu sync.Mutex
+		var observed []string
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if failFirst.Load() {
+				bridge.ReportIngressError(errors.New("transient busy"))
+				return
+			}
+			obsMu.Lock()
+			observed = append(observed, string(line.Line))
+			obsMu.Unlock()
+		})
+		defer unreg()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		run, err := bridge.StartPoller(ctx)
+		if err != nil {
+			cancel()
+			t.Fatalf("StartPoller(): %v", err)
+		}
+		defer func() {
+			cancel()
+			<-run.Done()
+		}()
+		<-run.Ready()
+
+		daemon.notifCh <- daemonReceiveNotification{
+			Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000022001,"dataMessage":{"timestamp":1700000022001,"message":"retry-me"}}}`),
+		}
+		waitForCondition(t, time.Second, func() bool {
+			return bridge.walRetained.Load()
+		})
+		failFirst.Store(false)
+		waitForCondition(t, 2*time.Second, func() bool {
+			obsMu.Lock()
+			defer obsMu.Unlock()
+			return !bridge.walRetained.Load() && len(observed) == 1 && strings.Contains(observed[0], "retry-me")
+		})
+		if _, err := os.Stat(bridge.receiveWALPath()); !os.IsNotExist(err) {
+			t.Fatalf("WAL still present after backoff recovery: %v", err)
+		}
+	})
+
+	t.Run("P1-13 Call returns ready response even when readerDoneCh is already closed", func(t *testing.T) {
+		for i := 0; i < 10; i++ {
+			cConn2, sConn2 := net.Pipe()
+			rpc2 := newJSONRPCConn(cConn2, t.TempDir(), nil)
+			go func() {
+				r := bufio.NewReader(sConn2)
+				line, _ := r.ReadBytes('\n')
+				var req struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(line, &req)
+				resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": "ok"})
+				_, _ = sConn2.Write(append(resp, '\n'))
+				_ = sConn2.Close()
+			}()
+			res, err := rpc2.Call(context.Background(), "send", nil)
+			_ = rpc2.Close()
+			if err != nil || string(res) != `"ok"` {
+				t.Fatalf("iter %d Call() = (%s, %v), want \"ok\" with nil err", i, res, err)
+			}
+		}
+	})
+
+	t.Run("P1-14 pre-write writeSem timeout is classified as IsSendNotDispatchedError", func(t *testing.T) {
+		cConn, sConn := net.Pipe()
+		defer cConn.Close()
+		defer sConn.Close()
+		rpc := newJSONRPCConn(cConn, t.TempDir(), nil)
+		defer rpc.Close()
+
+		pd := &processDaemon{jsonRPCConn: rpc}
+		bridge := &Bridge{account: "+15551230000", connected: true, daemon: pd, configDir: t.TempDir(), logger: zerolog.Nop()}
+		rpc.writeSem <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, callErr := rpc.Call(ctx, "send", nil)
+		<-rpc.writeSem
+		if !isDaemonPreWriteError(callErr) {
+			t.Fatalf("writeSem timeout err = %v, want pre-write wrapper", callErr)
+		}
+		_, sendErr := classifySignalSendResult("send Signal message", "parse", []byte(callErr.Error()), callErr, true)
+		if !IsSendNotDispatchedError(sendErr) {
+			t.Fatalf("classifySignalSendResult(pre-write timeout) = %v, want IsSendNotDispatchedError", sendErr)
+		}
+		_ = rpc.Close()
+		if callErr2 := bridge.callDaemonCommand("send Signal reaction", "sendReaction", map[string]any{"account": "+15551230000"}); !IsSendNotDispatchedError(callErr2) {
+			t.Fatalf("callDaemonCommand(closed pre-write) = %v, want IsSendNotDispatchedError", callErr2)
+		}
+	})
+
+	t.Run("P1-15 zero-byte placeholder file still triggers stderr failure lookup", func(t *testing.T) {
+		cfg := t.TempDir()
+		attDir := filepath.Join(cfg, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attDir, "empty-att.png"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rpc := &jsonRPCConn{configDir: cfg}
+		missing := rpc.missingAttachmentIDs([]string{"empty-att.png"})
+		if !slices.Equal(missing, []string{"empty-att.png"}) {
+			t.Fatalf("missingAttachmentIDs(empty file) = %v, want [empty-att.png]", missing)
+		}
+	})
+
+	t.Run("P1-16 maybeSweepTmp does not sweep attachment temps while daemon is running", func(t *testing.T) {
+		cfg := t.TempDir()
+		attDir := filepath.Join(cfg, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		staging := filepath.Join(attDir, "att.12345.tmp")
+		if err := os.WriteFile(staging, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * signalRunTmpMaxAge)
+		_ = os.Chtimes(staging, old, old)
+
+		bridge := &Bridge{configDir: cfg, logger: zerolog.Nop()}
+		bridge.maybeSweepTmp()
+		bridge.wg.Wait()
+		if _, err := os.Stat(staging); err != nil {
+			t.Fatalf("maybeSweepTmp removed attachment staging temp during active run: %v", err)
 		}
 	})
 }

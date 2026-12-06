@@ -84,14 +84,14 @@ func TestParseSignalCLIVersionBoundaryAndMalformedOutput(t *testing.T) {
 	}{
 		{
 			name:       "below minimum",
-			output:     "signal-cli 0.14.4\n",
-			want:       signalCLIVersion{major: 0, minor: 14, patch: 4},
+			output:     "signal-cli 0.14.9\n",
+			want:       signalCLIVersion{major: 0, minor: 14, patch: 9},
 			wantParsed: true,
 			wantBelow:  true,
 		},
 		{
 			name:       "minimum",
-			output:     "signal-cli 0.14.5\n",
+			output:     "signal-cli 0.14.10\n",
 			want:       minimumSignalCLIVersion,
 			wantParsed: true,
 		},
@@ -108,7 +108,7 @@ func TestParseSignalCLIVersionBoundaryAndMalformedOutput(t *testing.T) {
 			wantParsed: true,
 		},
 		{name: "missing patch", output: "signal-cli 0.14\n"},
-		{name: "prefixed version", output: "signal-cli v0.14.5\n"},
+		{name: "prefixed version", output: "signal-cli v0.14.10\n"},
 		{name: "non-numeric version", output: "signal-cli latest\n"},
 		{name: "unrelated output", output: "command not found\n"},
 	}
@@ -144,7 +144,7 @@ func TestSignalCLIVersionGateParksBelowMinimumBeforeAccountOrReceive(t *testing.
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			versionCalls.Add(1)
-			return []byte("signal-cli 0.14.4\n"), nil
+			return []byte("signal-cli 0.14.9\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			daemonStarts.Add(1)
@@ -161,7 +161,7 @@ func TestSignalCLIVersionGateParksBelowMinimumBeforeAccountOrReceive(t *testing.
 	})
 
 	status := bridge.Status()
-	if !strings.Contains(status.LastError, "0.14.4") ||
+	if !strings.Contains(status.LastError, "0.14.9") ||
 		!strings.Contains(status.LastError, minimumSignalCLIVersion.String()) {
 		t.Fatalf("last_error = %q, want detected and minimum versions", status.LastError)
 	}
@@ -190,7 +190,7 @@ func TestSignalCLIVersionGateAllowsMinimumVersionToReceive(t *testing.T) {
 	var daemonStarts atomic.Int32
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			daemonStarts.Add(1)
@@ -208,7 +208,7 @@ func TestSignalCLIVersionGateAllowsMinimumVersionToReceive(t *testing.T) {
 
 	status := bridge.Status()
 	if !status.Connected || status.Connecting || status.UpgradeRequired {
-		t.Fatalf("0.14.5 status = %+v, want connected without upgrade requirement", status)
+		t.Fatalf("0.14.10 status = %+v, want connected without upgrade requirement", status)
 	}
 }
 
@@ -327,7 +327,7 @@ func TestRepeatedSignalReceivePoisonParksAtThresholdAndCannotAutoRestart(t *test
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
 			versionCalls.Add(1)
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			daemonStarts.Add(1)
@@ -394,7 +394,7 @@ func TestSignalReceivePoisonConsecutiveCountResetsAfterHealthyReceive(t *testing
 	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return daemon, nil
@@ -453,7 +453,7 @@ func TestStartPollerPublishesRealReadyActivityAndJoinedDone(t *testing.T) {
 	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return daemon, nil
@@ -510,7 +510,7 @@ func TestStartPollerClassifiesAccountInvalidAtInitialProbe(t *testing.T) {
 	var probeCalls atomic.Int32
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return &failingListAccountsDaemon{
@@ -577,7 +577,7 @@ func TestStartPollerRetriesEmptyAccountProbeBeforeConnecting(t *testing.T) {
 	var probeCalls atomic.Int32
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			if probeCalls.Add(1) == 1 {
@@ -626,7 +626,7 @@ func TestStartPollerEmptyProbeWithStoredAccountStaysTransientUntilStreakParks(t 
 	}
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return newFakeSignalDaemon(""), nil
@@ -681,7 +681,7 @@ func TestStartPollerEmptyProbeStreakResetsAfterSuccessfulProbe(t *testing.T) {
 	var probeHealthy atomic.Bool
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			if probeHealthy.Load() {
@@ -763,7 +763,7 @@ func TestReceiveAccountInvalidGlitchDoesNotParkReauth(t *testing.T) {
 	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return daemon, nil
@@ -810,7 +810,7 @@ func TestReceiveAccountInvalidConsecutiveFailuresParkReauth(t *testing.T) {
 	daemon := newFakeSignalDaemon("+15551230000")
 	installSignalGateStubs(t, bridge,
 		func(context.Context) ([]byte, error) {
-			return []byte("signal-cli 0.14.5\n"), nil
+			return []byte("signal-cli 0.14.10\n"), nil
 		},
 		func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
 			return daemon, nil

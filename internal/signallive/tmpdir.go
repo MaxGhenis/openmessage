@@ -69,10 +69,14 @@ func signalTmpRoot() string {
 // only after the subprocess has exited.
 func newSignalRunTmpDir() (string, func(), error) {
 	root := signalTmpRoot()
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", nil, err
+	if err := ensurePrivateDir(root); err == nil {
+		if dir, mkErr := os.MkdirTemp(root, fmt.Sprintf("run-%d-", os.Getpid())); mkErr == nil {
+			return dir, func() { _ = os.RemoveAll(dir) }, nil
+		}
 	}
-	dir, err := os.MkdirTemp(root, fmt.Sprintf("run-%d-", os.Getpid()))
+	// If the shared per-uid root was squatted or unusable, fall back to an
+	// unpredictable private directory directly inside os.TempDir().
+	dir, err := os.MkdirTemp("", fmt.Sprintf("openmessage-signal-cli-run-%d-", os.Getpid()))
 	if err != nil {
 		return "", nil, err
 	}
@@ -224,6 +228,11 @@ var isProcessAlive = platformIsProcessAlive
 func isLiveDaemonTempEntry(name, path string) bool {
 	if _, active := activeDaemonPaths.Load(path); active {
 		return true
+	}
+	if raw, err := os.ReadFile(filepath.Join(path, ".daemon.pid")); err == nil {
+		if childPID, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && childPID > 0 && isProcessAlive(childPID) {
+			return true
+		}
 	}
 	if pid, ok := daemonPathPID(name); ok && pid != os.Getpid() && isProcessAlive(pid) {
 		return true

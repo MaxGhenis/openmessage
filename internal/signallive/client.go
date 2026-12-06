@@ -68,7 +68,7 @@ const (
 	signalGetSenderPoisonFingerprint = "incoming_message_get_sender_content_null"
 )
 
-var minimumSignalCLIVersion = signalCLIVersion{major: 0, minor: 14, patch: 5}
+var minimumSignalCLIVersion = signalCLIVersion{major: 0, minor: 14, patch: 10}
 
 type signalCLIVersion struct {
 	major int
@@ -425,6 +425,7 @@ type storedReaction struct {
 type Bridge struct {
 	mu         sync.RWMutex
 	recoveryMu sync.Mutex
+	walMu      sync.Mutex
 	daemonMu   sync.RWMutex
 	daemon     SignalDaemon
 
@@ -1189,11 +1190,18 @@ func signalRecipientParams(params map[string]any, target string, isGroup bool) {
 }
 
 func (b *Bridge) callDaemon(timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
+	return b.callDaemonContext(context.Background(), timeout, method, params)
+}
+
+func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration, method string, params map[string]any) (json.RawMessage, []byte, error, bool) {
 	daemon := b.activeDaemon()
 	if daemon == nil {
 		return nil, nil, errSignalDaemonNotRunning, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	result, err := daemon.Call(ctx, method, params)
 	if err != nil {
@@ -1212,7 +1220,7 @@ func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) err
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreDispatchRPCError(err) {
+	if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) || isDaemonPreDispatchRPCError(err) {
 		return commandNotDispatchedError(op, err, errData)
 	}
 	return commandError(op, err, errData)
@@ -1220,8 +1228,8 @@ func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) err
 
 func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (int64, error) {
 	result, errData, commandErr, timedOut := b.callDaemon(sendTimeout, "send", params)
-	if errors.Is(commandErr, errSignalDaemonNotRunning) {
-		return 0, commandNotDispatchedError(sendOp, commandErr, nil)
+	if errors.Is(commandErr, errSignalDaemonNotRunning) || isDaemonPreWriteError(commandErr) {
+		return 0, commandNotDispatchedError(sendOp, commandErr, errData)
 	}
 	output := []byte(result)
 	if commandErr != nil {
@@ -1233,7 +1241,8 @@ func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (
 func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, error) {
 	timestampMS, resultErr := parseSignalSendResult(output)
 	if commandErr != nil {
-		if !timedOut && (signalSendAllRecipientsFailed(resultErr) || isDaemonPreDispatchRPCError(commandErr)) {
+		if isDaemonPreWriteError(commandErr) ||
+			(!timedOut && (signalSendAllRecipientsFailed(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
 			return 0, commandNotDispatchedError(
 				sendOp,
 				errors.Join(commandErr, resultErr),
@@ -1818,7 +1827,7 @@ func (b *Bridge) runReceiveLoop(
 		event.Msg("Unable to detect signal-cli version; continuing receive without version gate")
 	}
 
-	return b.runDaemonReceiveLoop(ctx, token, account, requestSync, run)
+	return b.runDaemonReceiveLoop(ctx, token, account, requestSync, versionDetected && !version.less(minimumSignalCLIVersion), run)
 }
 
 // classifyFailedAccountProbe turns an exhausted account probe into the
@@ -1924,8 +1933,9 @@ func (b *Bridge) parkUpgradeRequired(token uint64, detail string) {
 // maybeSweepTmp runs the crash-backstop sweeps at most once per
 // signalTmpSweepInterval. Normal runs clean up after themselves, so the
 // app-tmp sweep usually finds nothing; the legacy sweep keeps reaping
-// system-temp dirs leaked by older builds as they age past the gate, and the
-// attachments sweep the partial files of receive calls that were killed.
+// system-temp dirs leaked by older builds as they age past the gate. Attachment
+// staging temp files are swept only outside an active daemon lifecycle so
+// in-flight slow downloads cannot have staging files removed mid-transfer.
 func (b *Bridge) maybeSweepTmp() {
 	b.mu.Lock()
 	due := now().Sub(b.lastTmpSweep) >= signalTmpSweepInterval
@@ -1937,15 +1947,8 @@ func (b *Bridge) maybeSweepTmp() {
 		b.goTracked(func() {
 			sweepSignalTmpRoot(b.logger, signalRunTmpMaxAge)
 			sweepLegacyLibsignalTemp(b.logger)
-			sweepSignalAttachmentTemps(b.logger, b.configDir, signalRunTmpMaxAge)
 		})
 	}
-}
-
-func (b *Bridge) refreshMetadata(account string) {
-	b.refreshContacts(account)
-	b.refreshGroupNames(account)
-	b.replayReceiveRecoveryQueue(account)
 }
 
 func (b *Bridge) setDaemon(token uint64, daemon SignalDaemon) {
@@ -2015,7 +2018,6 @@ func (b *Bridge) markReceiveConnected(probedAccount string, requestSync bool, ru
 		run.beat("account_probe")
 		run.markReady()
 	}
-	b.goTracked(func() { b.refreshMetadata(probedAccount) })
 	if requestSync {
 		b.beginHistorySync()
 		b.emitStatusChange()
@@ -2089,7 +2091,7 @@ func (b *Bridge) receiveWALPath() string {
 // appendReceiveWALNotifications writes every notification in batch to the WAL
 // and calls Sync before acknowledging/processing, preserving both raw payload
 // lines and receive-time attachment failure causes across crashes.
-func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNotification) (bool, error) {
+func appendReceiveWALNotificationsLocked(path, account string, batch []daemonReceiveNotification) (bool, error) {
 	if len(batch) == 0 {
 		return false, nil
 	}
@@ -2132,20 +2134,72 @@ func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNo
 	return true, file.Sync()
 }
 
+func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNotification) (bool, error) {
+	return appendReceiveWALNotificationsLocked(path, account, batch)
+}
+
+func rewriteReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {
+	if len(records) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tempPath := path + ".tmp"
+	file, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		encoded, marshalErr := json.Marshal(record)
+		if marshalErr != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return marshalErr
+		}
+		if _, writeErr := file.Write(append(encoded, '\n')); writeErr != nil {
+			_ = file.Close()
+			_ = os.Remove(tempPath)
+			return writeErr
+		}
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return os.Rename(tempPath, path)
+}
+
 // drainReceiveWAL re-processes any WAL entries left over from a prior
-// crash or shutdown. Called synchronously before subscribeReceive so recovery
-// completes before live receive batches touch the WAL.
+// crash, shutdown, or transient ingress rejection, checkpointing committed
+// entries so only still-unaccepted entries stay in the WAL.
 func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
+	b.drainReceiveWALLocked(account)
+}
+
+func (b *Bridge) drainReceiveWALLocked(account string) {
 	path := b.receiveWALPath()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			b.walRetained.Store(true)
-			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
+		if os.IsNotExist(err) {
+			b.walRetained.Store(false)
+			return
 		}
+		b.walRetained.Store(true)
+		b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
 		return
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -2172,9 +2226,10 @@ func (b *Bridge) drainReceiveWAL(account string) {
 		rawLines = append(rawLines, record.Raw)
 	}
 	batchFailures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
-	rejectBefore := b.ingressRejected.Load()
+	retained := make([]signalReceiveRecoveryRecord, 0)
 	replayed := 0
 	for _, record := range records {
+		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
 		failures := batchFailures
 		if len(record.AttachmentErrors) > 0 {
@@ -2185,16 +2240,22 @@ func (b *Bridge) drainReceiveWAL(account string) {
 		if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
 		}
+		if b.shouldPreserveWAL(rejectBefore) {
+			retained = append(retained, record)
+		}
 		replayed++
 	}
-	if b.shouldPreserveWAL(rejectBefore) {
+	if len(retained) > 0 {
+		if err := rewriteReceiveWALRecordsLocked(path, retained); err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records")
+		}
 		b.walRetained.Store(true)
 	} else {
 		_ = os.Remove(path)
 		b.walRetained.Store(false)
 	}
 	if replayed > 0 {
-		b.logger.Info().Int("replayed", replayed).Msg("Drained Signal receive WAL after restart")
+		b.logger.Info().Int("replayed", replayed).Int("retained", len(retained)).Msg("Drained Signal receive WAL")
 	}
 }
 
@@ -3262,6 +3323,7 @@ func matchProbedAccount(accounts []string, expected string) string {
 				return account
 			}
 		}
+		return ""
 	}
 	if len(accounts) > 0 {
 		return accounts[0]
@@ -3296,6 +3358,10 @@ func (b *Bridge) groupName(groupID string) string {
 }
 
 func (b *Bridge) refreshGroupNames(account string) {
+	b.refreshGroupNamesContext(context.Background(), account)
+}
+
+func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) {
 	if b == nil || b.store == nil || b.activeDaemon() == nil {
 		return
 	}
@@ -3305,7 +3371,7 @@ func (b *Bridge) refreshGroupNames(account string) {
 	if account == "" {
 		return
 	}
-	output, errData, err, _ := b.callDaemon(5*time.Second, "listGroups", map[string]any{"account": account})
+	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listGroups", map[string]any{"account": account})
 	if err != nil {
 		b.logger.Debug().Err(commandError("list Signal groups", err, errData)).Msg("Failed to refresh Signal groups")
 		return
@@ -3392,6 +3458,10 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 }
 
 func (b *Bridge) refreshContacts(account string) {
+	b.refreshContactsContext(context.Background(), account)
+}
+
+func (b *Bridge) refreshContactsContext(ctx context.Context, account string) {
 	if b == nil || b.activeDaemon() == nil {
 		return
 	}
@@ -3401,7 +3471,7 @@ func (b *Bridge) refreshContacts(account string) {
 	if account == "" {
 		return
 	}
-	output, errData, err, _ := b.callDaemon(5*time.Second, "listContacts", map[string]any{"account": account})
+	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listContacts", map[string]any{"account": account})
 	if err != nil {
 		b.logger.Debug().Err(commandError("list Signal contacts", err, errData)).Msg("Failed to refresh Signal contacts")
 		return

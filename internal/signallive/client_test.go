@@ -3238,7 +3238,7 @@ func TestConnectEmitsSignalQRCodeAndStoresPairedAccount(t *testing.T) {
 		daemonHeartbeatInterval = originalHeartbeat
 	}()
 	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
-		return []byte("signal-cli 0.14.5"), nil
+		return []byte("signal-cli 0.14.10"), nil
 	}
 	daemonHeartbeatInterval = 30 * time.Millisecond
 	startSignalDaemon = func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {

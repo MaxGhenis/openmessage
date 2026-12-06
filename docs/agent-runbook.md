@@ -2485,12 +2485,14 @@ nothing outside tests calls `messaging.MessageService.MarkRead`.
 
 ## signal-cli
 
-Require **signal-cli ≥ 0.14.5**. 0.14.1 throws
+Require **signal-cli ≥ 0.14.10**. 0.14.1 throws
 `NullPointerException: …getSender() … content is null` on certain inbound
 envelopes, exits non-zero, never ACKs, and re-hits the same poison message every
 poll — a crash loop that flaps the Signal `connected` flag every few seconds and
-makes the whole UI flicker. `brew upgrade signal-cli` fixes it. (PR #41 also
-hardened the UI to ignore redundant status pushes.)
+makes the whole UI flicker; `0.14.5–0.14.9` can also drop in-flight
+acknowledged envelopes during `unsubscribeReceive` (`AsamK/signal-cli#2153`,
+fixed in `0.14.10`). `brew upgrade signal-cli` fixes it. (PR #41 also hardened
+the UI to ignore redundant status pushes.)
 
 ### Re-linking Signal (QR)
 
@@ -2594,32 +2596,34 @@ up the whole `signal-cli/` dir first and restore the media subdirs
 after the new link (recipe proven 2026-07-20; backups live under
 `<datadir>/app-backups/`).
 
-### Persistent daemon receive and shutdown behavior
+### Persistent JSON-RPC receive and shutdown behavior
 
-OpenMessage runs a single persistent `signal-cli daemon` subprocess in JSON-RPC
-mode (`--no-receive-stdout --receive-mode=manual`, `signal-cli >= 0.14.5`) over a
-UNIX domain socket (`--socket`, falling back to `--tcp 127.0.0.1:0` on Windows or
-when `$TMPDIR` pushes the socket path near `sockaddr_un` limits). Once
-`listAccounts` succeeds, it drains any crash-leftover `signal-receive-wal.ndjson`
-entries synchronously, subscribes via `subscribeReceive` (scoped to `account`),
-and processes `receive` notifications in batches alongside concurrent `send`,
-`sendReaction`, `getAttachment`, `listContacts`, and `listGroups` RPCs:
+OpenMessage runs a single persistent `signal-cli jsonRpc --receive-mode=manual`
+subprocess (`signal-cli >= 0.14.10`) communicating via newline-delimited
+JSON-RPC 2.0 over private `stdin`/`stdout` OS pipes (no listening sockets or
+loopback TCP ports). Once `listAccounts` succeeds, it populates contacts and
+group metadata (`listContacts` / `listGroups`), drains any crash-leftover
+`signal-receive-wal.ndjson` and recovery-queue entries synchronously, and only
+then calls `subscribeReceive` (scoped to `account`) and processes `receive`
+notifications in batches alongside concurrent `send`, `sendReaction`,
+`getAttachment`, and `sendSyncRequest` RPCs:
 
 - signal-cli **caches and acks** each envelope before handling it, downloads
   its attachments **while handling it**, and emits the JSON-RPC notification
   only after that.
-- **Daemon shutdown is graceful:** on context cancellation, the bridge calls
-  `unsubscribeReceive` while flushing queued JSON-RPC `receive` notifications
-  and draining in-flight batches into the WAL before sending `SIGTERM` (and waits
-  up to 5 s before escalating to `SIGKILL` and closing the socket). Stopping the
-  daemon abruptly with `SIGKILL` mid-handling can still drop an in-hand message
-  (the Signal session already advanced, so libsignal treats a retried cached copy
-  as a duplicate).
-- **Pre-dispatch send failures:** because commands go directly over the socket
-  instead of serializing behind short-lived `receive` processes, synchronous
-  pre-dispatch JSON-RPC rejections (such as missing daemon or invalid `-32602`
-  parameters/account) return immediately as `signallive.IsSendNotDispatchedError`
-  so the dispatcher retries safely.
+- **Daemon shutdown is graceful:** on cancellation or exit, the bridge calls
+  `unsubscribeReceive` (when `signal-cli >= 0.14.10` is verified), stops the
+  process (`SIGTERM` to its process group on Unix; closing `stdin` on Windows,
+  escalating to hard kill only after grace), and drains all remaining buffered
+  JSON-RPC notifications through pipe EOF to the WAL before returning. Stopping
+  the child abruptly with `SIGKILL` mid-handling can still drop an in-hand
+  message (the Signal session already advanced, so libsignal treats a retried
+  cached copy as a duplicate).
+- **Pre-dispatch send failures:** because commands go directly over the JSON-RPC
+  pipe instead of serializing behind short-lived `receive` processes,
+  pre-write failures (missing daemon, write-semaphore timeouts/cancellations)
+  and pre-dispatch JSON-RPC rejections (`-32600`..`-32602`) return immediately as
+  `signallive.IsSendNotDispatchedError` so the dispatcher retries safely.
 
 **The native signal-cli and temp dirs.** Homebrew's `signal-cli` is a
 GraalVM native image (`file $(which signal-cli)` reports Mach-O). It ignores
@@ -2628,21 +2632,21 @@ both `TMPDIR` and `SIGNAL_CLI_OPTS`, and takes `java.io.tmpdir` from
 `-Djava.io.tmpdir=<run dir>` as the first argument to a native binary
 (Mach-O or ELF), once a `-Djava.io.tmpdir=… --version` run of that build has
 succeeded. A JVM install keeps getting it through `SIGNAL_CLI_OPTS`, as
-before. Unlike repeated one-shot CLI polling, the daemon extracts native
-libraries into `<run dir>` only once per daemon session. A wrapper *script* around
+before. Unlike repeated one-shot CLI polling, the persistent process extracts
+native libraries into `<run dir>` only once per session. A wrapper *script* around
 the native binary gets neither, so if you wrap `signal-cli`, end the wrapper in
-`exec signal-cli "$@"` so `SIGTERM` reaches the daemon rather than leaving an
-orphan process (`OPENMESSAGES_SIGNAL_CLI`). Builds before #259 had each
-call extract libsignal (29 MB) into the Darwin temp dir, and a killed call
+`exec signal-cli "$@"` so `SIGTERM` reaches `signal-cli` cleanly rather than
+leaving an orphan process (`OPENMESSAGES_SIGNAL_CLI`). Builds before #259 had
+each call extract libsignal (29 MB) into the Darwin temp dir, and a killed call
 left it there as `libsignal<digits>/`. The periodic sweep looks only in the
-daemon's own temp dir, which is `/tmp`: the app starts the backend with an
+process's own temp dir, which is `/tmp`: the app starts the backend with an
 environment that has no `TMPDIR` (`BackendLauncherCore.swift`). So those
 leftovers stay until removed by hand: `find "$(getconf DARWIN_USER_TEMP_DIR)" -maxdepth 1 -name
-'libsignal*' -mtime +1`, with no signal-cli running. Active daemon run dirs and
-UNIX sockets (tracked via `activeDaemonPaths` and PID-tagged names) are
-preserved across sweeps; stale `attachments/<name>.<digits>.tmp` files from
-killed processes are swept after 30 min; stored attachment
-whose sender named it `.tmp` (`<id>.tmp`) is not.
+'libsignal*' -mtime +1`, with no signal-cli running. Active run dirs (tracked
+via `activeDaemonPaths`, PID-tagged dir names, and `.daemon.pid`) are preserved
+across sweeps; stale `attachments/<name>.<digits>.tmp` files from killed
+processes are swept only before startup and after daemon exit; a stored
+attachment whose sender named it `.tmp` (`<id>.tmp`) is not.
 
 ### Signal quote-replies on v2-primary
 
