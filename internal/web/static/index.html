@@ -1679,6 +1679,33 @@ html, body {
   display: none;
 }
 
+.msg-media-loading.is-error {
+  padding: 12px;
+  width: 220px;
+  height: auto;
+  min-height: 120px;
+}
+
+.msg-media-download-link {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--bg-surface, var(--bg-primary));
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.msg-media-download-link:hover {
+  border-color: var(--accent);
+}
+
+.msg-media-download-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
@@ -6674,7 +6701,9 @@ body::after {
   const googleAvatarTransientErrors = new Set();
   const AVATAR_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
   const pendingMediaLoaderTimers = new WeakMap();
+  const pendingVideoDimCheckTimers = new WeakMap();
   const observedDeferredVideos = new WeakSet();
+  let cachedSupportsHEVC = null;
   let deferredVideoObserver = null;
   const pdfPreviewObjectURLs = new WeakMap();
 
@@ -7710,7 +7739,59 @@ body::after {
     });
   }
 
+  function clearVideoDimCheckTimer(el) {
+    if (!el) return;
+    const timer = pendingVideoDimCheckTimers.get(el);
+    if (timer) {
+      clearTimeout(timer);
+      pendingVideoDimCheckTimers.delete(el);
+    }
+  }
+
+  function browserSupportsHEVC() {
+    if (cachedSupportsHEVC !== null) return cachedSupportsHEVC;
+    try {
+      const probe = document.createElement('video');
+      if (!probe || typeof probe.canPlayType !== 'function') {
+        cachedSupportsHEVC = false;
+      } else {
+        cachedSupportsHEVC = !!(
+          probe.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+          probe.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+        );
+      }
+    } catch (_) {
+      cachedSupportsHEVC = false;
+    }
+    return cachedSupportsHEVC;
+  }
+
+  function appendMediaQueryParam(rawURL, key, value) {
+    const url = new URL(rawURL, window.location.href);
+    url.searchParams.set(key, value);
+    return url.pathname + url.search;
+  }
+
+  function baseVideoMIME(mime) {
+    return String(mime || '').toLowerCase().trim().split(';')[0].trim();
+  }
+
+  function isWebMVideoMIME(mime) {
+    return baseVideoMIME(mime) === 'video/webm';
+  }
+
+  function initialVideoSrc(rawSrc, mime) {
+    if (!rawSrc || !rawSrc.startsWith('/api/')) return rawSrc;
+    const baseMIME = baseVideoMIME(mime);
+    if (baseMIME === 'video/webm') return rawSrc;
+    if (!browserSupportsHEVC() || baseMIME === 'video/quicktime') {
+      return appendMediaQueryParam(rawSrc, 'compat', 'auto');
+    }
+    return rawSrc;
+  }
+
   function handleMediaLoad(el) {
+    clearVideoDimCheckTimer(el);
     el.dataset.mediaLoaded = 'true';
     delete el.dataset.mediaLoadUnavailable;
     syncMessageDownloadActionState(el.closest('.msg'));
@@ -7753,6 +7834,7 @@ body::after {
     // Hide the browser's broken-image box; the loader says what happened.
     // A failed node stays failed: renders re-hydrate every node, and only a
     // new media_version (a new node) is worth asking again.
+    clearVideoDimCheckTimer(el);
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
     el.dataset.mediaLoadUnavailable = 'true';
@@ -7763,7 +7845,145 @@ body::after {
     if (!loader) return;
     loader.classList.remove('is-deferred', 'show-label');
     loader.classList.add('is-error');
+    const existingDownload = loader.querySelector('.msg-media-download-link');
+    if (existingDownload) existingDownload.remove();
     setMediaLoaderLabel(loader, kind === 'video' ? 'Video unavailable' : 'Image unavailable');
+  }
+
+  function showVideoUnsupported(el, downloadSrc, messageText) {
+    clearVideoDimCheckTimer(el);
+    delete el.dataset.mediaLoaded;
+    el.dataset.mediaFailed = 'true';
+    el.style.display = 'none';
+    const loader = ensureMediaLoader(el, 'video');
+    clearMediaLoaderTimer(loader);
+    if (!loader) return;
+    loader.classList.remove('is-deferred', 'show-label');
+    loader.classList.add('is-error');
+    setMediaLoaderLabel(loader, messageText || 'Video codec not supported in this browser');
+    if (downloadSrc && !loader.querySelector('.msg-media-download-link')) {
+      const link = document.createElement('a');
+      link.className = 'msg-media-download-link';
+      link.href = downloadSrc;
+      link.setAttribute('download', '');
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = 'Download video';
+      link.addEventListener('click', (event) => event.stopPropagation());
+      loader.appendChild(link);
+    }
+  }
+
+  function hasCompatH264Param(src) {
+    try {
+      return new URL(src, window.location.href).searchParams.get('compat') === 'h264';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk = false } = {}) {
+    if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return false;
+    if (!baseSrc || !baseSrc.startsWith('/api/') || el.dataset.mediaCompatTried === 'true') {
+      return false;
+    }
+    const currentSrc = el.getAttribute('src') || '';
+    if (hasCompatH264Param(currentSrc)) {
+      return false;
+    }
+
+    el.dataset.mediaCompatTried = 'true';
+    mediaRetriesInFlight.add(el);
+    delete el.dataset.mediaLoaded;
+    el.style.display = 'none';
+    const loader = ensureMediaLoader(el, 'video');
+    clearMediaLoaderTimer(loader);
+    if (loader) {
+      loader.classList.remove('is-deferred', 'is-error');
+      loader.classList.add('show-label');
+      setMediaLoaderLabel(loader, 'Converting video...');
+    }
+
+    const compatSrc = appendMediaQueryParam(baseSrc, 'compat', 'h264');
+    try {
+      if (requireOriginalHeadOk) {
+        const origResp = await fetch(baseSrc, { method: 'HEAD', cache: 'no-store' });
+        if (!el.isConnected) return true;
+        if (!origResp.ok) {
+          return false;
+        }
+      }
+      const compatResp = await fetch(compatSrc, { method: 'HEAD', cache: 'no-store' });
+      if (!el.isConnected) return true;
+      if (compatResp.ok) {
+        el.src = compatSrc;
+        el.load();
+        return true;
+      }
+      const reason = compatResp.headers.get('X-OpenMessage-Video-Error') || '';
+      if (compatResp.status === 501 || compatResp.status === 422 || compatResp.status === 415) {
+        showVideoUnsupported(
+          el,
+          baseSrc,
+          reason === 'no-video-stream'
+            ? 'Audio-only media (no video track)'
+            : 'Video codec not supported in this browser'
+        );
+        return true;
+      }
+      return false;
+    } catch (_) {
+      if (!el.isConnected) return true;
+      if (!requireOriginalHeadOk) {
+        el.src = compatSrc;
+        el.load();
+        return true;
+      }
+      return false;
+    } finally {
+      mediaRetriesInFlight.delete(el);
+    }
+  }
+
+  async function handleUnrenderedVideo(el) {
+    if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    const baseSrc = el.dataset.mediaSrc || el.getAttribute('src') || '';
+    if (await tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk: false })) {
+      return;
+    }
+    if (el.dataset.mediaFailed !== 'true') {
+      showVideoUnsupported(el, baseSrc, 'Video codec not supported in this browser');
+    }
+  }
+
+  function handleVideoMetadataOrData(el) {
+    if (!el || el.error || el.dataset.mediaFailed === 'true') return;
+    if (el.videoWidth > 0 && el.videoHeight > 0) {
+      clearVideoDimCheckTimer(el);
+      handleMediaLoad(el);
+      return;
+    }
+    // A video whose audio track decoded while its video track could not (e.g.
+    // HEVC + AAC in Electron or Linux Chromium) fires loadedmetadata/loadeddata
+    // with videoWidth === 0 and no error event. Wait briefly in case dimensions
+    // arrive on loadeddata/resize, then fall back to H.264 or a download card.
+    if (el.readyState >= 2) {
+      clearVideoDimCheckTimer(el);
+      handleUnrenderedVideo(el);
+      return;
+    }
+    if (!pendingVideoDimCheckTimers.has(el)) {
+      const timer = setTimeout(() => {
+        pendingVideoDimCheckTimers.delete(el);
+        if (!el.isConnected || el.error || el.dataset.mediaFailed === 'true') return;
+        if (el.videoWidth > 0 && el.videoHeight > 0) {
+          handleMediaLoad(el);
+        } else {
+          handleUnrenderedVideo(el);
+        }
+      }, 200);
+      pendingVideoDimCheckTimers.set(el, timer);
+    }
   }
 
   // mediaRetryDelayMs asks the server about a failed load of el: a delay to
@@ -7804,10 +8024,22 @@ body::after {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
+    clearVideoDimCheckTimer(el);
     const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
     const attempt = Number(el.dataset.mediaRetries || 0);
+    const mime = el.dataset.mediaMime || '';
+    const canTryCompatH264 =
+      kind === 'video' &&
+      src.startsWith('/api/') &&
+      !isWebMVideoMIME(mime) &&
+      el.dataset.mediaCompatTried !== 'true';
     if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
-      showMediaUnavailable(el, kind);
+      if (canTryCompatH264 && await tryVideoCompatFallback(el, src, { requireOriginalHeadOk: true })) {
+        return;
+      }
+      if (el.dataset.mediaFailed !== 'true') {
+        showMediaUnavailable(el, kind);
+      }
       return;
     }
     mediaRetriesInFlight.add(el);
@@ -7823,7 +8055,14 @@ body::after {
     const delay = await mediaRetryDelayMs(el, src, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
-      showMediaUnavailable(el, kind);
+      if (canTryCompatH264 && el.dataset.mediaHeadOk === 'true') {
+        if (await tryVideoCompatFallback(el, src, { requireOriginalHeadOk: false })) {
+          return;
+        }
+      }
+      if (el.dataset.mediaFailed !== 'true') {
+        showMediaUnavailable(el, kind);
+      }
       return;
     }
     setTimeout(() => {
@@ -7876,7 +8115,7 @@ body::after {
       loader.classList.remove('is-deferred');
       scheduleMediaLoaderLabels(loader.parentElement);
     }
-    el.src = src;
+    el.src = initialVideoSrc(src, el.dataset.mediaMime || '');
     el.load();
   }
 
@@ -7892,12 +8131,23 @@ body::after {
         });
         el.addEventListener('loadedmetadata', () => {
           if (el.tagName === 'VIDEO' && !el.error) {
-            handleMediaLoad(el);
+            handleVideoMetadataOrData(el);
           }
         });
         el.addEventListener('loadeddata', () => {
-          if (!el.error) handleMediaLoad(el);
+          if (el.tagName === 'VIDEO') {
+            if (!el.error) handleVideoMetadataOrData(el);
+          } else if (!el.error) {
+            handleMediaLoad(el);
+          }
         });
+        if (el.tagName === 'VIDEO') {
+          el.addEventListener('resize', () => {
+            if (!el.error && el.dataset.mediaFailed !== 'true' && el.videoWidth > 0 && el.videoHeight > 0) {
+              handleMediaLoad(el);
+            }
+          });
+        }
         el.addEventListener('error', () => handleMediaError(el, kind));
       }
       if (el.tagName === 'VIDEO' && !el.getAttribute('src') && el.dataset.mediaSrc && el.dataset.mediaFailed !== 'true') {
@@ -7929,7 +8179,7 @@ body::after {
         // runs once for it at most: the reload's load event marks it loaded.
         handleMediaError(el, kind);
       } else if (el.tagName === 'VIDEO' && el.readyState >= 1 && !el.error && el.dataset.mediaLoaded !== 'true' && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
-        handleMediaLoad(el);
+        handleVideoMetadataOrData(el);
       } else if (el.tagName === 'VIDEO' && el.error && el.dataset.mediaFailed !== 'true' && !mediaRetriesInFlight.has(el)) {
         handleMediaError(el, kind);
       }
@@ -13183,9 +13433,9 @@ body::after {
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(msgID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">${isGifVideo ? 'Fetching GIF...' : 'Fetching video...'}</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
         if (isGifVideo) {
-          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" preload="auto" autoplay loop muted playsinline tabindex="0" role="button" aria-label="View GIF fullscreen" style="display:none"></video>`;
+          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-media-mime="${escapeHtml(mimeType)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" preload="auto" autoplay loop muted playsinline tabindex="0" role="button" aria-label="View GIF fullscreen" style="display:none"></video>`;
         } else {
-          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none"></video>`;
+          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-media-mime="${escapeHtml(mimeType)}" preload="metadata" controls playsinline style="display:none"></video>`;
         }
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
