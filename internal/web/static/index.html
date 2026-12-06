@@ -11451,9 +11451,6 @@ body::after {
   let hasOlderMessages = true;
   let loadingOlderMessages = false;
   let activeThreadToken = 0;
-  let nextThreadRequestSeq = 0;
-  let appliedThreadRequestSeq = 0;
-  let inFlightInitialResetCount = 0;
   let pendingInitialThreadLoad = false;
   let pendingForceBottom = false;
   let latestKnownTempMessageIDs = new Set();
@@ -12725,7 +12722,6 @@ body::after {
         : !canCommitThreadFetch(fetchGeneration)
     );
 
-    let requestCommitted = false;
     try {
       if (reset) {
         const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
@@ -12845,7 +12841,6 @@ body::after {
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
-        requestCommitted = true;
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
