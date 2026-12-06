@@ -3584,3 +3584,1193 @@ test('marks an attachment this app has no copy of as unavailable instead of link
   await expect(card).toHaveAttribute('title', /has no copy of attachment/);
   await expect(message.locator('a[href*="/api/media/"], img[src*="/api/media/"]')).toHaveCount(0);
 });
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+test('promotes tmp_ send to real ID and patches status/reactions in place without metric shift', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const outbound = `In-place promo ${Date.now()}`;
+  const realID = `srv-promo-${Date.now()}`;
+  let capturedKey = '';
+  let phase = 'tmp';
+  let markOutboxStarted;
+  const outboxStarted = new Promise(resolve => { markOutboxStarted = resolve; });
+  let releaseOutbox;
+  const outboxGate = new Promise(resolve => { releaseOutbox = resolve; });
+
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    capturedKey = body.idempotency_key;
+    markOutboxStarted();
+    await outboxGate;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-promo', local_message_id: capturedKey, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    const rows = seeded.slice();
+    if (capturedKey) {
+      if (phase === 'tmp') {
+        rows.unshift({
+          MessageID: capturedKey,
+          ConversationID: conversationID,
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: 'OUTGOING_SENDING',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        });
+      } else {
+        rows.unshift({
+          MessageID: realID,
+          ConversationID: conversationID,
+          SenderName: 'Jonathan Backer',
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: phase,
+          Reactions: phase === 'OUTGOING_READ' ? JSON.stringify([{ emoji: '🔥', count: 2 }]) : '',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        });
+      }
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  await page.evaluate(() => {
+    window.__promoRemovals = 0;
+    const area = document.getElementById('messages-area');
+    const obs = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.removedNodes) {
+          if (n === window.__promoNode) window.__promoRemovals += 1;
+        }
+      }
+    });
+    obs.observe(area, { childList: true });
+    window.__promoObs = obs;
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+  await outboxStarted;
+
+  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(msg).toHaveCount(1);
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(1);
+  await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
+  await expect(msg.locator('.msg-status')).toHaveClass(/status-sending/);
+  await expect(msg.locator('.msg-status')).toHaveText('⏳');
+
+  // Snapshot optimistic DOM node and dimensions while POST is still held in pendingSends.v1.
+  const tmpMetrics = await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__promoNode = node;
+    const statusRect = node.querySelector('.msg-status').getBoundingClientRect();
+    return {
+      timeHeight: node.querySelector('.msg-time').getBoundingClientRect().height,
+      statusWidth: statusRect.width,
+      statusHeight: statusRect.height,
+    };
+  }, outbound);
+
+  releaseOutbox();
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+
+  // Open full emoji panel while still tmp_ and type/focus search input before promoting to realID.
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const tmpSearchInput = msg.locator('.emoji-full-panel.show .emoji-search input');
+  await expect(tmpSearchInput).toBeVisible();
+  await tmpSearchInput.focus();
+  await tmpSearchInput.fill('heart');
+  await expect(tmpSearchInput).toBeFocused();
+  await expect(tmpSearchInput).toHaveValue('heart');
+
+  for (const nextPhase of ['OUTGOING_COMPLETE', 'OUTGOING_DELIVERED', 'OUTGOING_READ']) {
+    phase = nextPhase;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    if (nextPhase === 'OUTGOING_COMPLETE') {
+      await expect(msg).toHaveAttribute('data-msg-id', realID);
+      await expect(msg.locator('.msg-status')).toHaveText('✓');
+      const promotedPanel = page.locator(`#emoji-full-${realID}.show`);
+      const promotedInput = promotedPanel.locator('.emoji-search input');
+      await expect(promotedPanel.locator('.emoji-grid button[data-name*="heart"]').first()).toBeVisible();
+      await expect(promotedPanel.locator('.emoji-grid button[data-emoji="😀"]')).toBeHidden();
+      await expect(promotedInput).toHaveValue('heart');
+      await expect(promotedInput).toBeFocused();
+      const sentStatusRect = await msg.locator('.msg-status').boundingBox();
+      expect(Math.abs(sentStatusRect.width - tmpMetrics.statusWidth)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(sentStatusRect.height - tmpMetrics.statusHeight)).toBeLessThanOrEqual(0.5);
+      await page.locator('#messages-area').click({ position: { x: 10, y: 10 } });
+    } else if (nextPhase === 'OUTGOING_DELIVERED') {
+      await expect(msg.locator('.msg-status')).toHaveClass(/status-delivered/);
+      const deliveredStatusRect = await msg.locator('.msg-status').boundingBox();
+      expect(Math.abs(deliveredStatusRect.width - tmpMetrics.statusWidth)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(deliveredStatusRect.height - tmpMetrics.statusHeight)).toBeLessThanOrEqual(0.5);
+    } else {
+      await expect(msg.locator('.msg-status')).toHaveClass(/status-read/);
+      await expect(msg.locator('.msg-reactions')).toContainText('🔥2');
+    }
+  }
+
+  // Clear reactions in place
+  phase = 'OUTGOING_COMPLETE';
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(msg.locator('.msg-reactions')).toHaveCount(0);
+
+  const finalCheck = await page.evaluate((id) => {
+    window.__promoObs.disconnect();
+    const current = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return {
+      sameNode: current === window.__promoNode && !!current?.isConnected,
+      removals: window.__promoRemovals,
+      realTimeHeight: current?.querySelector('.msg-time')?.getBoundingClientRect().height || -1,
+      hasEmojiPicker: !!document.getElementById(`emoji-${id}`),
+      hasFullEmojiPanel: !!document.getElementById(`emoji-full-${id}`),
+    };
+  }, realID);
+
+  expect(finalCheck.sameNode).toBe(true);
+  expect(finalCheck.removals).toBe(0);
+  expect(Math.abs(finalCheck.realTimeHeight - tmpMetrics.timeHeight)).toBeLessThanOrEqual(0.5);
+  expect(finalCheck.hasEmojiPicker).toBe(true);
+  expect(finalCheck.hasFullEmojiPanel).toBe(true);
+});
+
+test('keeps failed queued send mounted across retry and ignores stale pre-send fetch', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const outbound = `Retry stale fetch ${Date.now()}`;
+  const realID = `srv-retry-${Date.now()}`;
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  let sendAttempts = 0;
+  let retryAccepted = false;
+  let holdNextFetch = false;
+  let staleRequest = null;
+  let releaseStaleFetch;
+  const staleFetchGate = new Promise(resolve => { releaseStaleFetch = resolve; });
+  let markStaleFetchStarted;
+  const staleFetchStarted = new Promise(resolve => { markStaleFetchStarted = resolve; });
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    sendAttempts += 1;
+    if (sendAttempts === 1) {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'local persistence failed' }),
+      });
+      return;
+    }
+    retryAccepted = true;
+    const body = JSON.parse(route.request().postData() || '{}');
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-retry', local_message_id: body.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    if (holdNextFetch) {
+      holdNextFetch = false;
+      staleRequest = route.request();
+      markStaleFetchStarted();
+      await staleFetchGate;
+      // Return obsolete OUTGOING_SENDING for the SAME durable ID so failure to ignore stale generation would visibly downgrade ✓ -> ⏳.
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{
+          MessageID: realID,
+          ConversationID: conversationID,
+          SenderName: 'Jonathan Backer',
+          Body: outbound,
+          TimestampMS: Date.now() - 5000,
+          Status: 'OUTGOING_SENDING',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        }, ...seeded]),
+      });
+      return;
+    }
+    const rows = retryAccepted
+      ? [{
+          MessageID: realID,
+          ConversationID: conversationID,
+          SenderName: 'Jonathan Backer',
+          Body: outbound,
+          TimestampMS: Date.now(),
+          Status: 'OUTGOING_COMPLETE',
+          IsFromMe: true,
+          SourcePlatform: 'sms',
+        }, ...seeded]
+      : seeded;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(msg.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(msg.locator('.msg-retry-send')).toBeVisible();
+
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__retryNode = node;
+  }, outbound);
+
+  // Start a stale pre-retry fetch, wait until it is in flight, then click Retry
+  holdNextFetch = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await staleFetchStarted;
+  await msg.locator('.msg-retry-send').click();
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .toBe(0);
+  await expect(msg).toHaveAttribute('data-msg-id', realID);
+  await expect(msg.locator('.msg-status')).toHaveClass(/status-sent/);
+  await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
+  await expect(msg.locator('.action-react')).toBeEnabled();
+
+  await page.evaluate((id) => {
+    window.__sawObsoleteStatus = false;
+    const node = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    if (!node) throw new Error('missing promoted node');
+    const checkStatus = () => {
+      const statusEl = node.querySelector('.msg-status');
+      if (!statusEl) return;
+      if (statusEl.classList.contains('status-sending') || statusEl.textContent.includes('⏳')) {
+        window.__sawObsoleteStatus = true;
+      }
+    };
+    const obs = new MutationObserver(checkStatus);
+    obs.observe(node, { subtree: true, childList: true, characterData: true, attributes: true });
+    window.__staleStatusObs = obs;
+  }, realID);
+
+  const staleResponsePromise = page.waitForResponse(resp => resp.request() === staleRequest);
+  releaseStaleFetch();
+  await staleResponsePromise;
+  await page.waitForTimeout(50);
+  await expect(msg).toHaveCount(1);
+  await expect(msg).toHaveAttribute('data-msg-id', realID);
+  await expect(msg.locator('.msg-status')).toHaveClass(/status-sent/);
+  await expect(msg.locator('.msg-retry-send')).toHaveCount(0);
+  const finalResult = await page.evaluate((text) => {
+    window.__staleStatusObs?.disconnect();
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    return {
+      sameNode: node === window.__retryNode && !!node?.isConnected,
+      sawObsoleteStatus: Boolean(window.__sawObsoleteStatus),
+    };
+  }, outbound);
+  expect(finalResult.sawObsoleteStatus).toBe(false);
+  expect(finalResult.sameNode).toBe(true);
+});
+
+test('keeps sidebar rows, avatars, favorites rail, tabs, and header chrome mounted across refreshes', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seededConvos = await page.evaluate(async () => {
+    const resp = await fetch('/api/conversations?limit=200');
+    return resp.json();
+  });
+
+  let favorited = false;
+  let previewOverride = '';
+  let tsOverride = 0;
+
+  await page.route('**/api/conversations/*/favorite', async (route) => {
+    favorited = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ IsFavorite: true, is_favorite: true }),
+    });
+  });
+
+  await page.route('**/api/conversations?*', async (route) => {
+    const updated = seededConvos.map(c => c.ConversationID === conversationID
+      ? {
+          ...c,
+          ...(favorited ? { IsFavorite: true, is_favorite: true } : {}),
+          ...(previewOverride ? { LastMessagePreview: previewOverride, LastMessageTS: tsOverride } : {}),
+        }
+      : c);
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(updated) });
+  });
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-chrome', local_message_id: body.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.evaluate(() => {
+    const svg = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="16" fill="#4a9"/></svg>');
+    window.__openMessageTestHooks.installAvatarFetchOverride(async () => svg);
+  });
+
+  const favBtn = page.locator('#chat-header-favorite-btn');
+  if ((await favBtn.getAttribute('aria-pressed')) !== 'true') {
+    await favBtn.click();
+  }
+  const sarahChip = page.locator(`#favorites-rail .favorite-chip[data-conversation-id="${conversationID}"]`);
+  await expect(sarahChip).toBeVisible();
+
+  await page.evaluate(() => {
+    document.querySelectorAll('#conversation-list .convo-avatar, #favorites-rail .favorite-avatar').forEach(el => {
+      delete el.dataset.avatarHydrated;
+    });
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect(sarahChip.locator('.favorite-avatar.has-photo img')).toBeVisible();
+  const sarahRow = page.locator(`#conversation-list .convo-item[data-id="${conversationID}"]`);
+  await expect(sarahRow.locator('.convo-avatar.has-photo img')).toBeVisible();
+
+  await page.evaluate((id) => {
+    window.__chromeRefs = {
+      row: document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`),
+      chip: document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`),
+      tabBtn: document.querySelector('#sidebar-tabs .sidebar-tab'),
+      notifBtn: document.getElementById('chat-header-notification-btn'),
+      initialSourceFilterCount: document.querySelectorAll('#sidebar-source-filters .source-filter-btn').length,
+    };
+    const targets = [
+      ['convoList', document.getElementById('conversation-list')],
+      ['favoritesRail', document.getElementById('favorites-rail')],
+      ['sidebarTabs', document.getElementById('sidebar-tabs')],
+      ['sourceFilters', document.getElementById('sidebar-source-filters')],
+      ['chatHeaderActions', document.getElementById('chat-header-actions')],
+      ['chatHeaderSource', document.getElementById('chat-header-source')],
+    ];
+    window.__chromeRemovals = Object.fromEntries(targets.map(([k]) => [k, 0]));
+    window.__chromeObs = targets.map(([k, el]) => {
+      const obs = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const n of r.removedNodes) {
+            if (n.nodeType === 1) window.__chromeRemovals[k] += 1;
+          }
+        }
+      });
+      if (el) obs.observe(el, { childList: true, subtree: true });
+      return obs;
+    });
+  }, conversationID);
+
+  previewOverride = `Sidebar stable ${Date.now()}`;
+  tsOverride = Date.now() + 1000;
+  await page.locator('#compose-input').fill(previewOverride);
+  await page.locator('#send-btn').click();
+  await expect(sarahRow.locator('.convo-preview')).toContainText(previewOverride);
+
+  const stability = await page.evaluate((id) => {
+    window.__chromeObs.forEach(o => o.disconnect());
+    const row = document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`);
+    const chip = document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`);
+    return {
+      removals: window.__chromeRemovals,
+      sameRow: row === window.__chromeRefs.row,
+      sameChip: chip === window.__chromeRefs.chip,
+      sameTabBtn: document.querySelector('#sidebar-tabs .sidebar-tab') === window.__chromeRefs.tabBtn,
+      sameNotifBtn: document.getElementById('chat-header-notification-btn') === window.__chromeRefs.notifBtn,
+      initialSourceFilterCount: window.__chromeRefs.initialSourceFilterCount,
+      finalSourceFilterCount: document.querySelectorAll('#sidebar-source-filters .source-filter-btn').length,
+      rowHasPhoto: !!row?.querySelector('.convo-avatar.has-photo img'),
+      chipHasPhoto: !!chip?.querySelector('.favorite-avatar.has-photo img'),
+    };
+  }, conversationID);
+
+  expect(stability.initialSourceFilterCount).toBeGreaterThan(0);
+  expect(stability.finalSourceFilterCount).toBe(stability.initialSourceFilterCount);
+  expect(Object.values(stability.removals).every(v => v === 0)).toBe(true);
+  expect(stability.sameRow).toBe(true);
+  expect(stability.sameChip).toBe(true);
+  expect(stability.sameTabBtn).toBe(true);
+  expect(stability.sameNotifBtn).toBe(true);
+  expect(stability.rowHasPhoto).toBe(true);
+  expect(stability.chipHasPhoto).toBe(true);
+});
+
+test('escapes crafted ReplyToID without executing JS when clicking reply preview', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const craftedReplyID = "xss');window.__replyXssTriggered=true;('";
+  const replyText = `Crafted reply ${Date.now()}`;
+  const replyMessageID = `msg-xss-${Date.now()}`;
+  const replyTimestamp = Date.now();
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    const rows = [
+      {
+        MessageID: replyMessageID,
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        Body: replyText,
+        TimestampMS: replyTimestamp,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        ReplyToID: craftedReplyID,
+        SourcePlatform: 'sms',
+      },
+      ...seeded,
+    ];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  await page.evaluate(() => {
+    window.__replyXssTriggered = false;
+    window.dispatchEvent(new Event('online'));
+  });
+
+  const replyMsg = page.locator('#messages-area .msg').filter({ hasText: replyText });
+  await expect(replyMsg).toBeVisible();
+  const preview = replyMsg.locator('.msg-reply-preview');
+  await expect(preview).toHaveAttribute('data-reply-id', craftedReplyID);
+  await preview.click();
+
+  const xssTriggered = await page.evaluate(() => Boolean(window.__replyXssTriggered));
+  expect(xssTriggered).toBe(false);
+});
+
+test('ignores delayed poll for thread A after switching to thread B without getting stuck loading', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const convA = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const davidRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('David Kim', { exact: true }),
+  }).first();
+  const convB = await davidRow.getAttribute('data-id');
+
+  let markReactStarted;
+  const reactStarted = new Promise(resolve => { markReactStarted = resolve; });
+  let releaseReact;
+  const reactGate = new Promise(resolve => { releaseReact = resolve; });
+
+  await page.route('**/api/react', async (route) => {
+    markReactStarted();
+    await reactGate;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+  });
+
+  let markConvBStarted;
+  const convBStarted = new Promise(resolve => { markConvBStarted = resolve; });
+  let releaseConvB;
+  const convBGate = new Promise(resolve => { releaseConvB = resolve; });
+  let convBClicked = false;
+  let gatedConvBOnce = false;
+
+  await page.route('**/api/conversations/*/messages?*', async (route) => {
+    const url = route.request().url();
+    if (convBClicked && !gatedConvBOnce && !url.includes(encodeURIComponent(convA))) {
+      gatedConvBOnce = true;
+      markConvBStarted();
+      await convBGate;
+    }
+    await route.continue();
+  });
+
+  const targetMsg = page.locator('#messages-area .msg').last();
+  await targetMsg.hover();
+  await targetMsg.locator('.action-react').click();
+  await targetMsg.locator('.emoji-picker button[data-emoji]').first().click();
+  await reactStarted;
+
+  // Switch to thread B while A's /api/react is still in flight, and hold B's initial load.
+  convBClicked = true;
+  await davidRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('David Kim');
+  await convBStarted;
+  await expect(page.locator('#messages-area')).toContainText('Loading messages...');
+
+  // Complete A's /api/react -> fires loadMessages(convA, { poll: true }) while B's initial load is pending.
+  const reactRespPromise = page.waitForResponse(
+    resp => resp.url().includes('/api/react') && resp.request().method() === 'POST'
+  );
+  releaseReact();
+  await reactRespPromise;
+  await page.waitForTimeout(50);
+
+  // Release B's initial load and verify B renders cleanly without staying stuck on "Loading messages...".
+  releaseConvB();
+  await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+  await expect(page.locator('#messages-area .thread-placeholder')).toHaveCount(0);
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
+  expect(convA).not.toBe(convB);
+});
+
+test('correlates outbox local_message_id across SSE-before-POST and reverse-ordered identical sends', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const sseBody = `SSE before POST ${Date.now()}`;
+  const sseRealID = `srv-sse-${Date.now()}`;
+  const dupBody = `Identical reverse ${Date.now()}`;
+  const dupRealID1 = `srv-dup1-${Date.now()}`;
+  const dupRealID2 = `srv-dup2-${Date.now()}`;
+
+  let serverRows = seeded.slice();
+  const heldPosts = [];
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const reqBody = JSON.parse(route.request().postData() || '{}');
+    await new Promise((resolve) => {
+      heldPosts.push({ route, reqBody, resolve });
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(serverRows) });
+  });
+
+  // Part A: SSE mounts sseRealID BEFORE POST resolves, while the user has an open emoji search on the tmp_ node.
+  await page.locator('#compose-input').fill(sseBody);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => heldPosts.length).toBe(1);
+
+  const sseMsg = page.locator('#messages-area .msg').filter({ hasText: sseBody });
+  await expect(sseMsg).toHaveCount(1);
+  const sseTmpID = await sseMsg.getAttribute('data-msg-id');
+  expect(sseTmpID).toMatch(/^tmp_/);
+
+  await page.evaluate((id) => {
+    window.__sseOrigNode = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    window.toggleFullEmojiPanel({ stopPropagation() {} }, id);
+  }, sseTmpID);
+  const sseSearch = sseMsg.locator('.emoji-full-panel.show .emoji-search input');
+  await sseSearch.fill('fire');
+  await sseSearch.focus();
+  await expect(sseSearch).toBeFocused();
+
+  // Simulate SSE landing durable sseRealID while POST is still in flight.
+  serverRows = [
+    {
+      MessageID: sseRealID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: sseBody,
+      TimestampMS: Date.now(),
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...seeded,
+  ];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${sseRealID}"]`)).toHaveCount(1);
+
+  // Release POST with local_message_id: sseRealID -> reconciles duplicate into the user's original DOM node.
+  const firstPost = heldPosts.shift();
+  await firstPost.route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ outbox_id: 'ob-sse', local_message_id: sseRealID, state: 'queued', status: 'SUCCESS', success: true }),
+  });
+  firstPost.resolve();
+
+  await expect(sseMsg).toHaveCount(1);
+  await expect(sseMsg).toHaveAttribute('data-msg-id', sseRealID);
+  const ssePreserved = await page.evaluate((id) => {
+    const node = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return node === window.__sseOrigNode && !!node?.isConnected;
+  }, sseRealID);
+  expect(ssePreserved).toBe(true);
+  await expect(page.locator(`#emoji-full-${sseRealID}.show .emoji-search input`)).toHaveValue('fire');
+  await expect(page.locator(`#emoji-full-${sseRealID}.show .emoji-search input`)).toBeFocused();
+  await page.locator('#messages-area').click({ position: { x: 10, y: 10 } });
+
+  // Part B: Two identical text sends queued offline correlate deterministically by local_message_id even when server timestamps reverse order.
+  const dupBase = serverRows.slice();
+  const baseTS = Date.now();
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'));
+  });
+  await page.locator('#compose-input').fill(dupBody);
+  await page.locator('#send-btn').click();
+  await page.locator('#compose-input').fill(dupBody);
+  await page.locator('#send-btn').click();
+
+  const dupNodes = page.locator('#messages-area .msg').filter({ hasText: dupBody });
+  await expect(dupNodes).toHaveCount(2);
+
+  await page.evaluate((body) => {
+    const matches = Array.from(document.querySelectorAll('#messages-area .msg')).filter(el => el.textContent.includes(body));
+    window.__dupNode1 = matches[0];
+    window.__dupNode2 = matches[1];
+    window.__dupId1 = matches[0]?.getAttribute('data-msg-id') || '';
+    window.__dupId2 = matches[1]?.getAttribute('data-msg-id') || '';
+  }, dupBody);
+
+  // Fulfill next two POSTs in queue order, while /messages returns reversed timestamps (dupRealID2 sorted earlier than dupRealID1).
+  let postIndex = 0;
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    postIndex += 1;
+    const realID = postIndex === 1 ? dupRealID1 : dupRealID2;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: `ob-dup-${postIndex}`, local_message_id: realID, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+  serverRows = [
+    {
+      MessageID: dupRealID2,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: dupBody,
+      TimestampMS: baseTS + 50,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    {
+      MessageID: dupRealID1,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: dupBody,
+      TimestampMS: baseTS + 100,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...dupBase,
+  ];
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('online'));
+  });
+
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${dupRealID1}"]`)).toHaveCount(1);
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${dupRealID2}"]`)).toHaveCount(1);
+  const mappedCorrectly = await page.evaluate(([id1, id2]) => {
+    const n1 = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id1)}"]`);
+    const n2 = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id2)}"]`);
+    return n1 === window.__dupNode1 && n2 === window.__dupNode2 && !!n1?.isConnected && !!n2?.isConnected;
+  }, [dupRealID1, dupRealID2]);
+  expect(mappedCorrectly).toBe(true);
+});
+
+test('retries transient avatar 503 failures and hydrates reused sidebar row and favorites chip on 200 recovery', async ({ page }) => {
+  await page.waitForSelector('#conversation-list .convo-item');
+  const seededConvos = await page.evaluate(async () => {
+    const resp = await fetch('/api/conversations?limit=200');
+    return resp.json();
+  });
+  const smsConvo = seededConvos.find(c => c.Name === 'Sarah Chen' || String(c.SourcePlatform || '').toLowerCase() === 'sms');
+  expect(smsConvo).toBeTruthy();
+  const targetID = smsConvo.ConversationID;
+
+  let avatarMode = '503';
+  let avatarRequests = 0;
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+    'base64',
+  );
+
+  await page.route('**/api/conversations?*', async (route) => {
+    const updated = seededConvos.map(c => c.ConversationID === targetID
+      ? { ...c, IsFavorite: true, is_favorite: true }
+      : c);
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(updated) });
+  });
+
+  await page.route('**/api/avatar?*', async (route) => {
+    const url = new URL(route.request().url());
+    const phone = url.searchParams.get('phone') || '';
+    if (phone.includes('4155551234') || url.searchParams.get('source') === 'sms') {
+      avatarRequests += 1;
+      if (avatarMode === '503') {
+        await route.fulfill({ status: 503, body: 'avatar service warming up' });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'image/png', body: tinyPng });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.reload();
+  const row = page.locator(`#conversation-list .convo-item[data-id="${targetID}"]`);
+  const chip = page.locator(`#favorites-rail .favorite-chip[data-conversation-id="${targetID}"]`);
+  await expect(row).toBeVisible();
+  await expect(chip).toBeVisible();
+  await expect.poll(() => avatarRequests).toBeGreaterThanOrEqual(1);
+
+  await expect(row.locator('.convo-avatar.has-photo img')).toHaveCount(0);
+  await expect(chip.locator('.favorite-avatar.has-photo img')).toHaveCount(0);
+
+  await page.evaluate((id) => {
+    window.__avatarRefs = {
+      row: document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`),
+      chip: document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`),
+    };
+  }, targetID);
+
+  // Switch server to 200 and verify automatic backoff / refresh hydrates BOTH the reused sidebar row and unchanged favorites chip.
+  avatarMode = '200';
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  await expect(row.locator('.convo-avatar.has-photo img')).toBeVisible({ timeout: 5000 });
+  await expect(chip.locator('.favorite-avatar.has-photo img')).toBeVisible({ timeout: 5000 });
+
+  const sameContainers = await page.evaluate((id) => {
+    const currentRow = document.querySelector(`#conversation-list .convo-item[data-id="${CSS.escape(id)}"]`);
+    const currentChip = document.querySelector(`#favorites-rail .favorite-chip[data-conversation-id="${CSS.escape(id)}"]`);
+    return {
+      sameRow: currentRow === window.__avatarRefs.row && !!currentRow?.isConnected,
+      sameChip: currentChip === window.__avatarRefs.chip && !!currentChip?.isConnected,
+    };
+  }, targetID);
+  expect(sameContainers.sameRow).toBe(true);
+  expect(sameContainers.sameChip).toBe(true);
+});
+
+test('deletes accepted attachment blob from IndexedDB on settlement and preserves concurrent-tab attachment during startup prune', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  let releaseMessages;
+  const messagesGate = new Promise(resolve => { releaseMessages = resolve; });
+  let markMessagesStarted;
+  const messagesStarted = new Promise(resolve => { markMessagesStarted = resolve; });
+  let holdNextMessages = false;
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    if (holdNextMessages) {
+      holdNextMessages = false;
+      markMessagesStarted();
+      await messagesGate;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(seeded) });
+  });
+
+  await page.route('**/api/v1/outbox/media', async (route) => {
+    holdNextMessages = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-media', local_message_id: `srv-media-${Date.now()}`, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'prune-check.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#send-btn').click();
+
+  await messagesStarted;
+  // While still in settlingQueuedSends (pre-fetch completion), preview img stays mounted on blob: URL while IndexedDB record is already pruned.
+  const settlingCheck = await page.evaluate(async () => {
+    const imgs = Array.from(document.querySelectorAll('#messages-area .msg img'));
+    const hasBlobImg = imgs.some(img => String(img.getAttribute('src') || '').startsWith('blob:'));
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('openmessage-pending-sends', 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const keys = await new Promise((resolve, reject) => {
+      const tx = db.transaction('files', 'readonly');
+      const req = tx.objectStore('files').getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return { hasBlobImg, idbKeyCount: keys.length };
+  });
+  expect(settlingCheck.hasBlobImg).toBe(true);
+  await expect
+    .poll(async () => page.evaluate(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('openmessage-pending-sends', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const keys = await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      return keys.length;
+    }))
+    .toBe(0);
+  releaseMessages();
+
+  // Verify startup prune re-reads localStorage inside the IDB transaction so a concurrent tab's attachment is kept while genuine orphans are deleted.
+  const staleTs = (Date.now() - 120000).toString(36);
+  const tab2ID = `tmp_${staleTs}_tab2live`;
+  const orphanID = 'tmp_0_orphanold';
+  await page.addInitScript(({ liveID, deadID, convID }) => {
+    const origOpen = indexedDB.open.bind(indexedDB);
+    let injected = false;
+    indexedDB.open = function(name, version) {
+      const req = version !== undefined ? origOpen(name, version) : origOpen(name);
+      if (name === 'openmessage-pending-sends' && !injected) {
+        injected = true;
+        req.addEventListener('success', () => {
+          try {
+            const db = req.result;
+            const current = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+            current.push({
+              id: liveID,
+              conversation_id: convID,
+              platform: 'sms',
+              type: 'media',
+              file_name: 'tab2.png',
+              mime_type: 'image/png',
+              timestamp_ms: Date.now(),
+              status: 'pending',
+            });
+            localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(current));
+            const tx = db.transaction('files', 'readwrite');
+            tx.objectStore('files').put(new Blob(['live'], { type: 'image/png' }), liveID);
+            tx.objectStore('files').put(new Blob(['dead'], { type: 'image/png' }), deadID);
+          } catch (_) {}
+        }, { once: true });
+      }
+      return req;
+    };
+  }, { liveID: tab2ID, deadID: orphanID, convID: conversationID });
+
+  await page.reload();
+  await expect
+    .poll(async () => page.evaluate(async (expectedID) => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('openmessage-pending-sends', 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const keys = await new Promise((resolve, reject) => {
+        const tx = db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      return { keys, hasLive: keys.includes(expectedID) };
+    }, tab2ID))
+    .toEqual({ keys: [tab2ID], hasLive: true });
+});
+
+test('does not mis-promote departing tmp_ onto phone send when true echo is already mounted', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(() => new URLSearchParams(location.search).get('conversation'));
+  const seeded = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, conversationID);
+
+  const sharedBody = `Legacy ambiguity ${Date.now()}`;
+  const echoID = `srv-echo-${Date.now()}`;
+  const phoneID = `srv-phone-${Date.now()}`;
+  let serverRows = seeded.slice();
+  let releasePost;
+  const postGate = new Promise(resolve => { releasePost = resolve; });
+  let markPostStarted;
+  const postStarted = new Promise(resolve => { markPostStarted = resolve; });
+
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const reqBody = JSON.parse(route.request().postData() || '{}');
+    markPostStarted();
+    await postGate;
+    // Omit distinct durable ID so Pass 2 legacy fallback handles settlement.
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-leg', local_message_id: reqBody.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(conversationID)}/messages\\?`), async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(serverRows) });
+  });
+
+  await page.locator('#compose-input').fill(sharedBody);
+  await page.locator('#send-btn').click();
+  await postStarted;
+
+  const tmpNode = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: sharedBody });
+  await expect(tmpNode).toHaveCount(1);
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__legacyTmpNode = node;
+  }, sharedBody);
+
+  // Mount the true server echo while tmp_ is still in flight, intentionally 10s earlier
+  // than browser Date.now() (outside the -5s clock-skew window).
+  const baseTS = Date.now();
+  serverRows = [
+    {
+      MessageID: echoID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: sharedBody,
+      TimestampMS: baseTS - 10000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...seeded,
+  ];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${echoID}"]`)).toHaveCount(1);
+
+  // Also test when >140 newer filler messages push a loaded echo outside the render window.
+  serverRows = [
+    {
+      MessageID: phoneID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: sharedBody,
+      TimestampMS: baseTS + 50,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...serverRows,
+  ];
+  releasePost();
+
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${echoID}"]`)).toHaveCount(1);
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${phoneID}"]`)).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: sharedBody })).toHaveCount(0);
+
+  const phoneReusedTmp = await page.evaluate((id) => {
+    const phoneNode = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return phoneNode === window.__legacyTmpNode;
+  }, phoneID);
+  expect(phoneReusedTmp).toBe(false);
+
+  // Part 2: Even when the matching outgoing message sits outside the 140-message render window,
+  // fallback promotion does not attach a departing tmp_ node onto a concurrent phone send.
+  const windowBody = `Window slice ambiguity ${Date.now()}`;
+  const oldEchoID = `srv-old-echo-${Date.now()}`;
+  const bottomPhoneID = `srv-bottom-phone-${Date.now()}`;
+  const fillerBaseTS = Date.now() - 30000;
+  const fillerRows = Array.from({ length: 145 }, (_, idx) => ({
+    MessageID: `srv-filler-${fillerBaseTS}-${idx}`,
+    ConversationID: conversationID,
+    SenderName: 'Sarah Chen',
+    Body: `Filler ${idx}`,
+    TimestampMS: fillerBaseTS + idx,
+    Status: 'INCOMING_COMPLETE',
+    IsFromMe: false,
+    SourcePlatform: 'sms',
+  }));
+  serverRows = [
+    {
+      MessageID: oldEchoID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: windowBody,
+      TimestampMS: fillerBaseTS - 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...fillerRows,
+  ];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Filler 144' })).toBeVisible();
+
+  let releaseSecondPost;
+  const secondPostGate = new Promise(resolve => { releaseSecondPost = resolve; });
+  let markSecondPostStarted;
+  const secondPostStarted = new Promise(resolve => { markSecondPostStarted = resolve; });
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    const reqBody = JSON.parse(route.request().postData() || '{}');
+    markSecondPostStarted();
+    await secondPostGate;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-leg-2', local_message_id: reqBody.idempotency_key, state: 'queued', status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.locator('#compose-input').fill(windowBody);
+  await page.locator('#send-btn').click();
+  await secondPostStarted;
+  await page.evaluate((text) => {
+    const node = Array.from(document.querySelectorAll('#messages-area .msg')).find(el => el.textContent.includes(text));
+    window.__windowTmpNode = node;
+  }, windowBody);
+
+  serverRows = [
+    {
+      MessageID: bottomPhoneID,
+      ConversationID: conversationID,
+      SenderName: 'Jonathan Backer',
+      Body: windowBody,
+      TimestampMS: Date.now(),
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      SourcePlatform: 'sms',
+    },
+    ...serverRows,
+  ];
+  releaseSecondPost();
+
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${bottomPhoneID}"]`)).toHaveCount(1);
+  await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]').filter({ hasText: windowBody })).toHaveCount(0);
+  const windowPhoneReusedTmp = await page.evaluate((id) => {
+    const phoneNode = document.querySelector(`#messages-area .msg[data-msg-id="${CSS.escape(id)}"]`);
+    return phoneNode === window.__windowTmpNode;
+  }, bottomPhoneID);
+  expect(windowPhoneReusedTmp).toBe(false);
+});
+
+test('resets header avatar backoff when switching contacts and applies valid poll after newer poll fails', async ({ page }) => {
+  const tinyPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  let allowDavidAvatar = false;
+  let davidAvatarFetches = 0;
+  await page.route('**/api/avatar?*', async (route) => {
+    const url = new URL(route.request().url());
+    const phone = url.searchParams.get('phone') || '';
+    if (phone.includes('4155551234') || !allowDavidAvatar) {
+      await route.fulfill({ status: 503, body: 'avatar service temporarily down' });
+      return;
+    }
+    davidAvatarFetches += 1;
+    await route.fulfill({ status: 200, contentType: 'image/png', body: tinyPng });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect
+    .poll(() => page.evaluate(() => {
+      const avatar = document.getElementById('chat-header-avatar');
+      return {
+        retries: Number(avatar?.dataset.avatarRetries || 0),
+        retryAt: Number(avatar?.dataset.avatarRetryAt || 0),
+      };
+    }))
+    .toEqual({ retries: 1, retryAt: expect.any(Number) });
+  const sarahRetryAt = await page.evaluate(() => Number(document.getElementById('chat-header-avatar')?.dataset.avatarRetryAt || 0));
+  expect(sarahRetryAt).toBeGreaterThan(Date.now());
+  await expect(page.locator('#chat-header-avatar.has-photo img')).toHaveCount(0);
+
+  // Enable David Kim's avatar only right before switching so it cannot have been cached by sidebar rendering.
+  allowDavidAvatar = true;
+  const davidRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('David Kim', { exact: true }),
+  }).first();
+  const davidID = await davidRow.getAttribute('data-id');
+  await davidRow.click();
+  await expect(page.locator('#chat-header-name')).toHaveText('David Kim');
+  await expect(page.locator('#chat-header-avatar.has-photo img')).toBeVisible({ timeout: 2000 });
+  expect(davidAvatarFetches).toBeGreaterThanOrEqual(1);
+  const davidRetryState = await page.evaluate(() => {
+    const avatar = document.getElementById('chat-header-avatar');
+    return {
+      hasRetryAt: 'avatarRetryAt' in (avatar?.dataset || {}),
+      hasRetries: 'avatarRetries' in (avatar?.dataset || {}),
+    };
+  });
+  expect(davidRetryState).toEqual({ hasRetryAt: false, hasRetries: false });
+
+  // Verify an older valid poll with new messages still commits if a newer poll fails (500).
+  const seededDavid = await page.evaluate(async (id) => {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(id)}/messages?limit=50`);
+    return resp.json();
+  }, davidID);
+  const recoveredBody = `Recovered poll ${Date.now()}`;
+  let pollMode = 'slow-valid';
+  let markSlowStarted;
+  const slowStarted = new Promise(resolve => { markSlowStarted = resolve; });
+  let releaseSlowPoll;
+  const slowGate = new Promise(resolve => { releaseSlowPoll = resolve; });
+
+  await page.route('**/api/conversations/*/messages?*', async (route) => {
+    if (!route.request().url().includes(encodeURIComponent(davidID))) {
+      await route.continue();
+      return;
+    }
+    if (pollMode === 'slow-valid') {
+      pollMode = 'fail-next';
+      markSlowStarted();
+      await slowGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            MessageID: `srv-rec-${Date.now()}`,
+            ConversationID: davidID,
+            SenderName: 'David Kim',
+            Body: recoveredBody,
+            TimestampMS: Date.now(),
+            Status: 'INCOMING_COMPLETE',
+            IsFromMe: false,
+            SourcePlatform: 'sms',
+          },
+          ...seededDavid,
+        ]),
+      });
+      return;
+    }
+    if (pollMode === 'fail-next') {
+      pollMode = 'pass-through';
+      await route.fulfill({ status: 500, body: 'transient poll error' });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await slowStarted;
+
+  // Trigger newer poll that fails 500 while the valid older poll is still in flight.
+  const failedRespPromise = page.waitForResponse(
+    resp => resp.url().includes(`/api/conversations/${encodeURIComponent(davidID)}/messages?`) && resp.status() === 500
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await failedRespPromise;
+
+  releaseSlowPoll();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: recoveredBody })).toBeVisible();
+});
