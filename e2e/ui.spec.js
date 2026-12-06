@@ -9565,8 +9565,21 @@ async function compatMP4VideoThread(page, messageID, onMediaRequest) {
 }
 
 test('recovers video playback via compat=h264 when initial MP4 renders zero video dimensions', async ({ page }) => {
+  let releaseCompatHead;
+  const compatHeadGate = new Promise(resolve => {
+    releaseCompatHead = resolve;
+  });
+  let markCompatHeadSeen;
+  const compatHeadSeen = new Promise(resolve => {
+    markCompatHeadSeen = resolve;
+  });
+
   const thread = await compatMP4VideoThread(page, 'e2e-compat-fallback', async (route, request, url) => {
     const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264' && request.method() === 'HEAD') {
+      markCompatHeadSeen();
+      await compatHeadGate;
+    }
     const body = compat === 'h264' ? tinyWebM : tinyAudioOnlyMP4;
     const contentType = compat === 'h264' ? 'video/webm' : 'video/mp4';
     if (request.method() === 'HEAD') {
@@ -9607,6 +9620,21 @@ test('recovers video playback via compat=h264 when initial MP4 renders zero vide
   });
 
   const video = thread.message.locator('video');
+  await compatHeadSeen;
+  await expect(thread.message.locator('.msg-media-loading.show-label')).toContainText('Converting video...');
+  await expect(video).toBeHidden();
+  const initialState = await video.evaluate(el => ({
+    readyState: el.readyState,
+    videoWidth: el.videoWidth,
+    videoHeight: el.videoHeight,
+    error: el.error,
+  }));
+  expect(initialState.readyState).toBeGreaterThanOrEqual(1);
+  expect(initialState.videoWidth).toBe(0);
+  expect(initialState.videoHeight).toBe(0);
+  expect(initialState.error).toBeNull();
+
+  releaseCompatHead();
   await expect(video).toBeVisible({ timeout: 20_000 });
   await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
@@ -9614,6 +9642,107 @@ test('recovers video playback via compat=h264 when initial MP4 renders zero vide
     .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
     .toEqual({ width: 16, height: 16 });
   expect(thread.requests.some(r => r.compat === 'h264')).toBe(true);
+});
+
+test('preserves compat=h264 across v2 503 retries and keeps download link on terminal decode error', async ({ page }) => {
+  let compatGets = 0;
+  const seenCompatRequests = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-v2-retry', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const retry = url.searchParams.get('retry') || '';
+    if (compat === 'h264') {
+      seenCompatRequests.push({ method: request.method(), compat, retry });
+      if (request.method() === 'HEAD') {
+        if (compatGets === 0 || retry !== '') {
+          await route.fulfill({
+            status: 200,
+            headers: {
+              'Content-Type': 'video/mp4',
+              'Accept-Ranges': 'bytes',
+              'Content-Length': String(tinyWebM.length),
+            },
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      compatGets += 1;
+      if (compatGets === 1) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyWebM.length),
+        },
+        body: tinyWebM,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  expect(seenCompatRequests.some(r => r.method === 'GET' && r.compat === 'h264' && r.retry === '1')).toBe(true);
+
+  // Simulate post-load decode error on the compat=h264 stream while HEAD keeps answering 200.
+  await video.evaluate(el => {
+    let fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+    Object.defineProperty(el, 'error', { configurable: true, get: () => fakeError });
+    const origLoad = el.load.bind(el);
+    el.load = () => {
+      fakeError = null;
+      return origLoad();
+    };
+    el.__triggerDecodeError = () => {
+      fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+      el.dispatchEvent(new Event('error'));
+    };
+    el.dispatchEvent(new Event('error'));
+  });
+  await expect(video).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 10_000 });
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await video.evaluate(el => el.__triggerDecodeError());
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 10_000 });
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-v2-retry\?v=0123456789ab$/);
 });
 
 test('shows unsupported codec message and download link when video has no frames and compat=h264 is unavailable', async ({ page }) => {

@@ -7882,6 +7882,16 @@ body::after {
     }
   }
 
+  function videoUnsupportedMessageForStatus(status, reason) {
+    if (status === 413 || reason === 'too-large') {
+      return 'Video too large to convert in browser';
+    }
+    if (reason === 'no-video-stream') {
+      return 'Audio-only media (no video track)';
+    }
+    return 'Video codec not supported in this browser';
+  }
+
   async function tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk = false } = {}) {
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return false;
     if (!baseSrc || !baseSrc.startsWith('/api/') || el.dataset.mediaCompatTried === 'true') {
@@ -7895,6 +7905,10 @@ body::after {
     el.dataset.mediaCompatTried = 'true';
     mediaRetriesInFlight.add(el);
     delete el.dataset.mediaLoaded;
+    delete el.dataset.mediaRetries;
+    delete el.dataset.mediaHeadOk;
+    delete el.dataset.mediaLastHeadStatus;
+    delete el.dataset.mediaLastVideoError;
     el.style.display = 'none';
     const loader = ensureMediaLoader(el, 'video');
     clearMediaLoaderTimer(loader);
@@ -7921,14 +7935,8 @@ body::after {
         return true;
       }
       const reason = compatResp.headers.get('X-OpenMessage-Video-Error') || '';
-      if (compatResp.status === 501 || compatResp.status === 422 || compatResp.status === 415) {
-        showVideoUnsupported(
-          el,
-          baseSrc,
-          reason === 'no-video-stream'
-            ? 'Audio-only media (no video track)'
-            : 'Video codec not supported in this browser'
-        );
+      if (compatResp.status === 501 || compatResp.status === 422 || compatResp.status === 415 || compatResp.status === 413) {
+        showVideoUnsupported(el, baseSrc, videoUnsupportedMessageForStatus(compatResp.status, reason));
         return true;
       }
       return false;
@@ -7998,8 +8006,12 @@ body::after {
       response = await fetch(src, { method: 'HEAD', cache: 'no-store' });
     } catch (_) {
       delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaLastHeadStatus;
+      delete el.dataset.mediaLastVideoError;
       return backoff;
     }
+    el.dataset.mediaLastHeadStatus = String(response.status);
+    el.dataset.mediaLastVideoError = response.headers.get('X-OpenMessage-Video-Error') || '';
     if (response.ok) {
       if (el.dataset.mediaHeadOk === 'true') return -1;
       el.dataset.mediaHeadOk = 'true';
@@ -8020,22 +8032,42 @@ body::after {
     return url.pathname + url.search;
   }
 
+  function shouldShowVideoDownloadFallback(el) {
+    const status = Number(el.dataset.mediaLastHeadStatus || 0);
+    if (status === 413 || status === 415 || status === 422 || status === 501) {
+      return true;
+    }
+    return el.dataset.mediaCompatTried === 'true' && el.dataset.mediaHeadOk === 'true';
+  }
+
   async function handleMediaError(el, kind) {
     // The error event can reach this twice (a hydrated listener per element
     // plus a re-hydration check); one retry at a time per element.
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return;
     clearVideoDimCheckTimer(el);
-    const src = el.dataset.mediaSrc || el.getAttribute('src') || '';
+    const baseSrc = el.dataset.mediaSrc || el.getAttribute('src') || '';
+    const activeSrc = (kind === 'video' && el.getAttribute('src')) ? el.getAttribute('src') : baseSrc;
     const attempt = Number(el.dataset.mediaRetries || 0);
     const mime = el.dataset.mediaMime || '';
     const canTryCompatH264 =
       kind === 'video' &&
-      src.startsWith('/api/') &&
+      baseSrc.startsWith('/api/') &&
       !isWebMVideoMIME(mime) &&
       el.dataset.mediaCompatTried !== 'true';
-    if (state.v2Primary === false || !src.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
-      if (canTryCompatH264 && await tryVideoCompatFallback(el, src, { requireOriginalHeadOk: true })) {
+    if (state.v2Primary === false || !activeSrc.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
+      if (canTryCompatH264 && await tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk: true })) {
         return;
+      }
+      if (kind === 'video' && el.dataset.mediaCompatTried === 'true' && baseSrc.startsWith('/api/')) {
+        try {
+          const checkResp = await fetch(activeSrc, { method: 'HEAD', cache: 'no-store' });
+          if (!el.isConnected) return;
+          const reason = checkResp.headers.get('X-OpenMessage-Video-Error') || '';
+          if (checkResp.ok || checkResp.status === 413 || checkResp.status === 415 || checkResp.status === 422 || checkResp.status === 501) {
+            showVideoUnsupported(el, baseSrc, videoUnsupportedMessageForStatus(checkResp.status, reason));
+            return;
+          }
+        } catch (_) {}
       }
       if (el.dataset.mediaFailed !== 'true') {
         showMediaUnavailable(el, kind);
@@ -8052,13 +8084,19 @@ body::after {
       loader.classList.add('show-label');
       setMediaLoaderLabel(loader, kind === 'video' ? 'Waiting for video...' : 'Waiting for image...');
     }
-    const delay = await mediaRetryDelayMs(el, src, attempt);
+    const delay = await mediaRetryDelayMs(el, activeSrc, attempt);
     if (delay < 0) {
       mediaRetriesInFlight.delete(el);
       if (canTryCompatH264 && el.dataset.mediaHeadOk === 'true') {
-        if (await tryVideoCompatFallback(el, src, { requireOriginalHeadOk: false })) {
+        if (await tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk: false })) {
           return;
         }
+      }
+      if (kind === 'video' && shouldShowVideoDownloadFallback(el)) {
+        const status = Number(el.dataset.mediaLastHeadStatus || 0);
+        const reason = el.dataset.mediaLastVideoError || '';
+        showVideoUnsupported(el, baseSrc, videoUnsupportedMessageForStatus(status, reason));
+        return;
       }
       if (el.dataset.mediaFailed !== 'true') {
         showMediaUnavailable(el, kind);
@@ -8070,7 +8108,7 @@ body::after {
       if (!el.isConnected) return;
       el.dataset.mediaRetries = String(attempt + 1);
       if (el.tagName === 'IMG') el.style.display = '';
-      el.src = mediaRetrySrc(src, attempt + 1);
+      el.src = mediaRetrySrc(activeSrc, attempt + 1);
       if (el.tagName === 'VIDEO') el.load();
     }, delay);
   }

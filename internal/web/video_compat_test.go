@@ -336,4 +336,62 @@ func TestV2PrimaryMediaAndAPIV1VideoCompat(t *testing.T) {
 	}
 }
 
+func TestWebCompatRejectsPlaylistsCachesPassthroughAndBoundsOversize(t *testing.T) {
+	h264MP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=64x64:rate=15:duration=0.3",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "64k",
+		"-movflags", "+faststart",
+		"-f", "mp4",
+	)
+	playlist := []byte("#EXTM3U\n#EXTINF:5,\n/etc/passwd\n")
+
+	var downloads atomic.Int32
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "video-compat"),
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			downloads.Add(1)
+			if msg.MessageID == "m-playlist" {
+				return playlist, "video/mp4", nil
+			}
+			return h264MP4, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Compat", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []*db.Message{
+		{MessageID: "m-h264-pass", ConversationID: "c1", MediaID: "wa:h264", SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1},
+		{MessageID: "m-playlist", ConversationID: "c1", MediaID: "wa:m3u", SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 2},
+	} {
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Sequential GET + HEAD + Range on compatible legacy H.264 video must only fetch once.
+	g1 := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-h264-pass?compat=auto", nil, nil)
+	if g1.Code != http.StatusOK || !bytes.Equal(g1.Body.Bytes(), h264MP4) {
+		t.Fatalf("passthrough GET = %d len=%d", g1.Code, g1.Body.Len())
+	}
+	h1 := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-h264-pass?compat=auto", nil, nil)
+	r1 := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-h264-pass?compat=auto", nil, http.Header{"Range": {"bytes=0-15"}})
+	if h1.Code != http.StatusOK || r1.Code != http.StatusPartialContent || !bytes.Equal(r1.Body.Bytes(), h264MP4[:16]) {
+		t.Fatalf("cached passthrough HEAD/Range failed: %d / %d", h1.Code, r1.Code)
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("passthrough downloads = %d, want 1", downloads.Load())
+	}
+
+	// Disguised playlist with video/mp4 MIME must fail 422 in strict compat=h264.
+	pl := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-playlist?compat=h264", nil, nil)
+	if pl.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("playlist compat=h264 status = %d, want 422", pl.Code)
+	}
+	if got := pl.Header().Get("X-OpenMessage-Video-Error"); got != "no-video-stream" {
+		t.Fatalf("playlist X-OpenMessage-Video-Error = %q, want no-video-stream", got)
+	}
+}
+
 var _ = media.VideoCompatAuto
