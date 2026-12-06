@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const { test, expect } = require('@playwright/test');
 
 const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?';
@@ -6030,4 +6031,199 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   expect(strips.replyRight).toBeLessThanOrEqual(strips.paneRight + 1);
   expect(strips.attachRight).toBeLessThanOrEqual(strips.paneRight + 1);
   expect(strips.schedRight).toBeLessThanOrEqual(strips.paneRight + 1);
+});
+
+test('downloads images from hover actions and fullscreen viewer, and omits download on text messages', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const textMsg = page.locator('#messages-area .msg').filter({ hasText: 'There is a new Thai place on Valencia' }).first();
+  await textMsg.hover();
+  await expect(textMsg.locator('.action-forward')).toBeVisible();
+  await expect(textMsg.locator('.action-download')).toHaveCount(0);
+
+  await openConversation(page, 'Taylor Price');
+  await page.locator('#file-input').setInputFiles({
+    name: 'download-photo.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#send-btn').click();
+
+  const imgMsg = page.locator('#messages-area .msg').last();
+  const img = imgMsg.locator('img[src*="/api/media/"]');
+  await expect(img).toBeVisible();
+  await expect(imgMsg.locator('.msg-media-loading')).toHaveCount(0);
+
+  // Download via hover action bar.
+  await imgMsg.hover();
+  const downloadBtn = imgMsg.locator('.action-download');
+  await expect(downloadBtn).toBeVisible();
+  await expect(downloadBtn).toBeEnabled();
+  const [hoverDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    downloadBtn.click(),
+  ]);
+  expect(hoverDownload.url()).toContain('download=1');
+  expect(hoverDownload.suggestedFilename()).toBe('download-photo.png');
+  expect(fs.readFileSync(await hoverDownload.path())).toEqual(onePixelPNG);
+
+  // Open fullscreen viewer and download without closing the overlay.
+  await img.click();
+  const overlay = page.locator('.msg-image-fullscreen');
+  await expect(overlay).toBeVisible();
+  const fsDownloadBtn = overlay.locator('.fullscreen-download');
+  await expect(fsDownloadBtn).toBeVisible();
+  const [fsDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    fsDownloadBtn.click(),
+  ]);
+  expect(fsDownload.url()).toContain('download=1');
+  expect(fsDownload.suggestedFilename()).toBe('download-photo.png');
+  expect(fs.readFileSync(await fsDownload.path())).toEqual(onePixelPNG);
+  await expect(overlay).toBeVisible();
+
+  await overlay.locator('.fullscreen-close').click();
+  await expect(overlay).toHaveCount(0);
+});
+
+test('downloads deferred videos before loading, GIF videos, queued pending media, and disables unavailable downloads', async ({ page }) => {
+  // 1. Upload a real video so e2e-server stores it, then reload with IntersectionObserver
+  // stubbed so the video stays deferred (no src hydrated) before download.
+  await openConversation(page, 'Taylor Price');
+  await page.locator('#file-input').setInputFiles({
+    name: 'deferred-clip.webm',
+    mimeType: 'video/webm',
+    buffer: tinyWebM,
+  });
+  await page.locator('#send-btn').click();
+  const sentVideoMsg = page.locator('#messages-area .msg').last();
+  await expect(sentVideoMsg.locator('video[src*="/api/media/"]')).toBeVisible();
+  const uploadedMsgID = await sentVideoMsg.getAttribute('data-msg-id');
+
+  await page.addInitScript(() => {
+    window.IntersectionObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  });
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+
+  const deferredMsg = page.locator(`#messages-area .msg[data-msg-id="${uploadedMsgID}"]`);
+  const video = deferredMsg.locator('video[data-media-src*="/api/media/"]');
+  await expect(deferredMsg.locator('.msg-media-loading.is-deferred')).toBeVisible();
+  await expect(video).not.toHaveAttribute('src', /.+/);
+
+  await deferredMsg.hover();
+  const videoDownloadBtn = deferredMsg.locator('.action-download');
+  await expect(videoDownloadBtn).toBeVisible();
+  await expect(videoDownloadBtn).toBeEnabled();
+  const [deferredDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    videoDownloadBtn.click(),
+  ]);
+  expect(deferredDownload.url()).toContain(`/api/media/${encodeURIComponent(uploadedMsgID)}`);
+  expect(deferredDownload.url()).toContain('download=1');
+  expect(deferredDownload.suggestedFilename()).toBe('deferred-clip.webm');
+  expect(fs.readFileSync(await deferredDownload.path())).toEqual(tinyWebM);
+
+  await deferredMsg.click({ button: 'right' });
+  const ctxDownload = page.locator('#context-menu .context-menu-item[data-action="download-media"]');
+  await expect(ctxDownload).toBeVisible();
+  const [ctxRes] = await Promise.all([
+    page.waitForEvent('download'),
+    ctxDownload.click(),
+  ]);
+  expect(ctxRes.suggestedFilename()).toBe('deferred-clip.webm');
+  expect(fs.readFileSync(await ctxRes.path())).toEqual(tinyWebM);
+
+  // 2. GIF-video (.msg-gif-video) downloads cleanly, and unavailable / missing-MediaID visual media disables download.
+  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages)) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const baseTS = Date.now();
+    const convoID = messages[0]?.ConversationID || 'conv1';
+    messages.push(
+      {
+        MessageID: uploadedMsgID,
+        ConversationID: convoID,
+        Body: '[GIF]',
+        IsFromMe: false,
+        TimestampMS: baseTS + 1,
+        Status: 'RECEIVED',
+        MediaID: uploadedMsgID,
+        MimeType: 'video/mp4; gif=1',
+      },
+      {
+        MessageID: 'e2e-unavailable-img-dl',
+        ConversationID: convoID,
+        Body: '',
+        IsFromMe: false,
+        TimestampMS: baseTS + 2,
+        Status: 'RECEIVED',
+        MediaID: 'missing-1',
+        MimeType: 'image/jpeg',
+        media_unavailable: 'This app has no copy of the file.',
+      },
+      {
+        MessageID: 'e2e-no-media-id-vid-dl',
+        ConversationID: convoID,
+        Body: '',
+        IsFromMe: false,
+        TimestampMS: baseTS + 3,
+        Status: 'RECEIVED',
+        MediaID: '',
+        MimeType: 'video/mp4',
+      },
+    );
+    await route.fulfill({ response, json: messages });
+  });
+
+  await openConversation(page, 'Marcus Johnson');
+  const gifMsg = page.locator(`#messages-area .msg[data-msg-id="${uploadedMsgID}"]`);
+  await expect(gifMsg.locator('video.msg-gif-video')).toHaveCount(1);
+  await gifMsg.hover();
+  const [gifDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    gifMsg.locator('.action-download').click(),
+  ]);
+  expect(gifDownload.url()).toContain('download=1');
+  expect(gifDownload.suggestedFilename()).toBe('deferred-clip.webm');
+  expect(fs.readFileSync(await gifDownload.path())).toEqual(tinyWebM);
+
+  const unavailableMsg = page.locator('#messages-area .msg[data-msg-id="e2e-unavailable-img-dl"]');
+  await unavailableMsg.hover();
+  await expect(unavailableMsg.locator('.action-download')).toBeDisabled();
+
+  const noIDMsg = page.locator('#messages-area .msg[data-msg-id="e2e-no-media-id-vid-dl"]');
+  await noIDMsg.hover();
+  await expect(noIDMsg.locator('.action-download')).toBeDisabled();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // 3. Pending queued media send (blob URL) downloads with its original filename while offline.
+  await openConversation(page, 'Taylor Price');
+  await page.context().setOffline(true);
+  try {
+    await page.locator('#file-input').setInputFiles({
+      name: 'queued-pic.png',
+      mimeType: 'image/png',
+      buffer: onePixelPNG,
+    });
+    await page.locator('#send-btn').click();
+    const pendingMsg = page.locator('#messages-area .msg').last();
+    await expect(pendingMsg.locator('img[src^="blob:"]')).toBeVisible();
+    await pendingMsg.hover();
+    const [blobDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      pendingMsg.locator('.action-download').click(),
+    ]);
+    expect(blobDownload.suggestedFilename()).toBe('queued-pic.png');
+    expect(fs.readFileSync(await blobDownload.path())).toEqual(onePixelPNG);
+  } finally {
+    await page.context().setOffline(false);
+  }
 });

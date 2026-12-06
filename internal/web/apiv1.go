@@ -980,6 +980,7 @@ func writeBlobMediaReaderResponse(
 			return err
 		}
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
+		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 		setBlobValidators(w, blobHash)
 		serveMediaReadSeeker(w, r, rs, size)
@@ -1011,7 +1012,8 @@ func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader
 	// The URL names a message's attachment, not particular bytes (an import
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
-	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	disposition, filename := resolveDownloadDisposition(r, descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, disposition, filename)
 	etag := setBlobValidators(w, descriptor.Ref.Hash)
 	if reader == nil {
 		return

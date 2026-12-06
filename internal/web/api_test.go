@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -4317,5 +4318,125 @@ func TestScheduleMediaRejectsOversizedUpload(t *testing.T) {
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status %d, want 413: %s", resp.StatusCode, b)
+	}
+}
+
+func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	mov := []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  ")
+	webm := []byte("\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01")
+	html := []byte("<html><body><script>alert(1)</script></body></html>")
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
+			switch msg.MessageID {
+			case "img1":
+				return png, "image/png", nil
+			case "vid1":
+				return mov, "video/quicktime", nil
+			case "spoof1":
+				return html, "image/png", nil
+			default:
+				return nil, "", fmt.Errorf("unexpected id %s", msg.MessageID)
+			}
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "A", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []*db.Message{
+		{MessageID: "img1", ConversationID: "c1", MediaID: "wa:1", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 1},
+		{MessageID: "vid1", ConversationID: "c1", MediaID: "wa:2", SourcePlatform: "whatsapp", MimeType: "video/quicktime", TimestampMS: 2},
+		{MessageID: "spoof1", ConversationID: "c1", MediaID: "wa:3", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 3},
+	} {
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without ?download=1, passive media remains inline.
+	inlineResp, err := http.Get(ts.server.URL + "/api/media/img1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inlineResp.Body.Close()
+	if got := inlineResp.Header.Get("Content-Disposition"); !strings.HasPrefix(got, "inline;") {
+		t.Fatalf("inline Content-Disposition = %q, want inline;", got)
+	}
+
+	cases := []struct {
+		path     string
+		wantCT   string
+		wantDisp string
+		wantBody []byte
+	}{
+		{
+			path:     "/api/media/img1?download=1",
+			wantCT:   "image/png",
+			wantDisp: `attachment; filename="image.png"`,
+			wantBody: png,
+		},
+		{
+			path:     "/api/media/img1?download=true",
+			wantCT:   "image/png",
+			wantDisp: `attachment; filename="image.png"`,
+			wantBody: png,
+		},
+		{
+			path:     "/api/media/vid1?download=1",
+			wantCT:   "video/quicktime",
+			wantDisp: `attachment; filename="video.mov"`,
+			wantBody: mov,
+		},
+		{
+			path:     "/api/media/spoof1?download=1",
+			wantCT:   "application/octet-stream",
+			wantDisp: `attachment; filename="attachment"`,
+			wantBody: html,
+		},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(ts.server.URL + tc.path)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status = %d", tc.path, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != tc.wantCT {
+			t.Errorf("%s: Content-Type = %q, want %q", tc.path, got, tc.wantCT)
+		}
+		if got := resp.Header.Get("Content-Disposition"); got != tc.wantDisp {
+			t.Errorf("%s: Content-Disposition = %q, want %q", tc.path, got, tc.wantDisp)
+		}
+		if !bytes.Equal(body, tc.wantBody) {
+			t.Errorf("%s: body mismatch", tc.path)
+		}
+	}
+
+	// Descriptor responses (v2 media) preserve explicit filenames and synthesize extensions when empty/"attachment".
+	descReq := httptest.NewRequest(http.MethodGet, "/api/media/v2m?download=1", nil)
+	descRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(descRec, descReq, bytes.NewReader(png), media.Descriptor{
+		MIME:        "image/jpeg",
+		Disposition: media.DispositionInline,
+		Filename:    "IMG_1583.jpeg",
+		Size:        int64(len(png)),
+	})
+	if got := descRec.Header().Get("Content-Disposition"); got != `attachment; filename="IMG_1583.jpeg"` {
+		t.Errorf("descriptor named Content-Disposition = %q", got)
+	}
+
+	anonRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(anonRec, descReq, bytes.NewReader(webm), media.Descriptor{
+		MIME:        "video/webm",
+		Disposition: media.DispositionInline,
+		Filename:    "attachment",
+		Size:        int64(len(webm)),
+	})
+	if got := anonRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("descriptor fallback Content-Disposition = %q", got)
 	}
 }
