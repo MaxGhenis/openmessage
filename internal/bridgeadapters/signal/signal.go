@@ -27,6 +27,7 @@ type poller interface {
 	StartPoller(context.Context) (signallive.PollerRun, error)
 	SendTextRequest(string, string, signallive.ReplyTarget) (int64, error)
 	SendReactionRequest(string, signallive.ReactionTarget, string, string) error
+	SendReadReceiptRequest(string, []signallive.ReadReceiptTarget) error
 	SendMediaRequest(string, io.Reader, int64, string, string, string, signallive.ReplyTarget) (int64, error)
 	DownloadMediaRef(string, string, string, string, string, bool) ([]byte, string, error)
 	Status() signallive.StatusSnapshot
@@ -80,13 +81,11 @@ func (a *Adapter) AccountID() string { return a.accountID }
 func (a *Adapter) Platform() bridge.Platform { return bridge.PlatformSignal }
 
 func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
-	// ReadReceipts deliberately remains undeclared. A 1:1 signal-cli
-	// sendReceipt adapter is deferred to a follow-up because sendReceipt has no
-	// --group-id and group receipt semantics cannot yet be served honestly.
 	return bridge.CapabilitySet{
 		TextSend:      true,
 		MediaSend:     true,
 		Reactions:     true,
+		ReadReceipts:  true,
 		PairQR:        true,
 		MediaDownload: true,
 	}
@@ -238,6 +237,75 @@ func (a *Adapter) SendReaction(
 	}
 
 	return bridge.SendResult{}, nil
+}
+
+// MarkRead sends Signal read receipts for the incoming messages in req without
+// constructing a signal-cli poller when the bridge is disconnected.
+func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+	if ctx == nil {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal mark-read context is nil"),
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if a == nil || a.poller == nil {
+		return signalNotConnectedError("mark_read")
+	}
+	status := a.poller.Status()
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		return signalNotConnectedError("mark_read")
+	}
+	if len(req.Messages) == 0 {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_no_messages",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal mark-read request has no messages"),
+		}
+	}
+
+	targets := make([]signallive.ReadReceiptTarget, 0, len(req.Messages))
+	for _, msg := range req.Messages {
+		targets = append(targets, signallive.ReadReceiptTarget{
+			RemoteID: msg.RemoteID,
+			AuthorID: msg.AuthorID,
+			Outgoing: msg.Outgoing,
+			SentAt:   msg.SentAt,
+		})
+	}
+	if err := a.poller.SendReadReceiptRequest(req.Conversation.RemoteID, targets); err != nil {
+		if errors.Is(err, signallive.ErrReadReceiptTargetUnsupported) {
+			return bridge.OpError{
+				Class:       bridge.FailureUnsupported,
+				Operation:   "mark_read",
+				Fingerprint: "signal_read_receipt_target_unsupported",
+				Dispatch:    bridge.DispatchNotCalled,
+				Cause:       err,
+			}
+		}
+		a.ReportError(err)
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_failed",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	return nil
 }
 
 func (a *Adapter) SendMedia(
@@ -976,6 +1044,7 @@ var (
 	_ bridge.CapabilityDeclarer = (*Adapter)(nil)
 	_ bridge.TextSender         = (*Adapter)(nil)
 	_ bridge.ReactionSender     = (*Adapter)(nil)
+	_ bridge.ReadReceiptSender  = (*Adapter)(nil)
 	_ bridge.MediaSender        = (*Adapter)(nil)
 	_ bridge.MediaDownloader    = (*Adapter)(nil)
 	_ bridge.Run                = (*run)(nil)

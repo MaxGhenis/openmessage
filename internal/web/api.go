@@ -34,6 +34,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/readsource"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -146,9 +147,11 @@ type APIOptions struct {
 	FetchLinkPreviewImage LinkPreviewImageFetcher
 	SendWhatsAppText      func(conversationID, body, replyToID string) (*db.Message, error)
 	SendWhatsAppReaction  func(conversationID, messageID, emoji, action string) error
+	MarkWhatsAppRead      func(conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	SendSignalText        func(conversationID, body, replyToID string) (*db.Message, error)
 	SendSignalMedia       func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendSignalReaction    func(conversationID, messageID, emoji, action string) error
+	MarkSignalRead        func(conversationID string, targets []signallive.ReadReceiptTarget) error
 	SendWhatsAppMedia     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	DownloadWhatsAppMedia func(msg *db.Message) ([]byte, string, error)
 	DownloadSignalMedia   func(msg *db.Message) ([]byte, string, error)
@@ -357,6 +360,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		return out
 	}
 
+	readReceipts := newReadReceiptDispatcher(
+		store,
+		logger,
+		getClient,
+		markGoogleAuthExpired,
+		opts.MarkWhatsAppRead,
+		opts.MarkSignalRead,
+	)
+
 	statusPayload := func(connected bool) map[string]any {
 		v2IngestPerAccount := map[string]ingest.CounterSnapshot{}
 		if opts.V2IngestCounters != nil {
@@ -365,9 +377,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 		payload := map[string]any{
-			"connected":  connected,
-			"v2_send":    opts.V2 != nil,
-			"v2_primary": opts.V2Primary,
+			"connected":          connected,
+			"send_read_receipts": readReceipts.sendEnabled(),
+			"v2_send":            opts.V2 != nil,
+			"v2_primary":         opts.V2Primary,
 			"v2_ingest": map[string]any{
 				"enabled":     opts.V2IngestCounters != nil,
 				"per_account": v2IngestPerAccount,
@@ -442,6 +455,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"send_text":      opts.SendWhatsAppText != nil,
 				"send_media":     opts.SendWhatsAppMedia != nil,
 				"send_reaction":  opts.SendWhatsAppReaction != nil,
+				"read_receipts":  opts.MarkWhatsAppRead != nil,
 				"download_media": opts.DownloadWhatsAppMedia != nil,
 				"leave_group":    opts.LeaveWhatsAppGroup != nil,
 			},
@@ -453,6 +467,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"send_text":      opts.SendSignalText != nil,
 				"send_media":     opts.SendSignalMedia != nil,
 				"send_reaction":  opts.SendSignalReaction != nil,
+				"read_receipts":  opts.MarkSignalRead != nil,
 				"download_media": opts.DownloadSignalMedia != nil,
 			},
 			"backfill": map[string]bool{
@@ -2600,15 +2615,36 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
+			SendReceipt    *bool  `json:"send_receipt,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
 		if req.ConversationID == "" {
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
+		sendReceipt := readReceipts.sendEnabled()
+		if req.SendReceipt != nil && !*req.SendReceipt {
+			sendReceipt = false
+		}
+
+		if opts.V2Primary && opts.V2 != nil && opts.V2.Service != nil && opts.V2.V2Store != nil && opts.V2.Registry != nil {
+			if err := v2wire.SubmitMarkReadV2(r.Context(), v1.nativeDeps(), req.ConversationID, sendReceipt, time.Now()); err != nil {
+				logger.Warn().
+					Err(err).
+					Str("conv_id", req.ConversationID).
+					Msg("Failed to mark v2 conversation read")
+			}
+			_ = store.MarkConversationRead(req.ConversationID)
+			publishConversations()
+			writeJSON(w, map[string]string{"status": "ok"})
+			return
+		}
+
+		convo, targets, maxTS, latestCanonicalID, targetErr := store.SelectUnreadReceiptTargets(req.ConversationID, 50)
 		if err := store.MarkConversationRead(req.ConversationID); err != nil {
 			httpError(w, "mark read: "+err.Error(), 500)
 			return
@@ -2622,8 +2658,42 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					Msg("Failed to mirror legacy read cursor into v2 store")
 			}
 		}
+		if targetErr == nil {
+			readReceipts.dispatch(req.ConversationID, convo, targets, maxTS, latestCanonicalID, sendReceipt)
+		}
 		publishConversations()
 		writeJSON(w, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, map[string]any{
+				"send_read_receipts": readReceipts.sendEnabled(),
+			})
+		case http.MethodPost:
+			var req struct {
+				SendReadReceipts *bool `json:"send_read_receipts"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				httpError(w, "invalid JSON: "+err.Error(), 400)
+				return
+			}
+			if req.SendReadReceipts == nil {
+				httpError(w, "send_read_receipts is required", 400)
+				return
+			}
+			if err := store.SetSendReadReceiptsEnabled(*req.SendReadReceipts); err != nil {
+				httpError(w, "save settings: "+err.Error(), 500)
+				return
+			}
+			publishStatus(currentConnected())
+			writeJSON(w, map[string]any{
+				"send_read_receipts": *req.SendReadReceipts,
+			})
+		default:
+			httpError(w, "method not allowed", 405)
+		}
 	})
 
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
