@@ -39,6 +39,7 @@ func (c *groupTestContacts) GetContact(_ context.Context, jid watypes.JID) (waty
 
 type groupTestLIDs struct {
 	wastore.NoopStore
+	mu      sync.RWMutex
 	lidToPN map[string]watypes.JID
 	pnToLID map[string]watypes.JID
 }
@@ -47,6 +48,8 @@ func (l *groupTestLIDs) GetPNForLID(_ context.Context, lid watypes.JID) (watypes
 	if l == nil {
 		return watypes.EmptyJID, nil
 	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return l.lidToPN[lid.ToNonAD().String()], nil
 }
 
@@ -54,7 +57,31 @@ func (l *groupTestLIDs) GetLIDForPN(_ context.Context, pn watypes.JID) (watypes.
 	if l == nil {
 		return watypes.EmptyJID, nil
 	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return l.pnToLID[pn.ToNonAD().String()], nil
+}
+
+func (l *groupTestLIDs) PutManyLIDMappings(_ context.Context, mappings []wastore.LIDMapping) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lidToPN == nil {
+		l.lidToPN = make(map[string]watypes.JID)
+	}
+	if l.pnToLID == nil {
+		l.pnToLID = make(map[string]watypes.JID)
+	}
+	for _, m := range mappings {
+		if m.LID.IsEmpty() || m.PN.IsEmpty() {
+			continue
+		}
+		l.lidToPN[m.LID.ToNonAD().String()] = m.PN
+		l.pnToLID[m.PN.ToNonAD().String()] = m.LID
+	}
+	return nil
 }
 
 func newGroupTestBridge(t *testing.T, ownPhone string) (*Bridge, *db.Store) {
