@@ -2585,7 +2585,7 @@ func (b *Bridge) handleLegacyMessageRecovering(evt *waevents.Message, chatJID wa
 			err = fmt.Errorf("legacy message handling panicked: %v", recovered)
 		}
 	}()
-	return b.handleLegacyMessage(evt, chatJID)
+	return b.handleLegacyMessage(evt, chatJID, true)
 }
 
 // legacyAheadRetention bounds legacyAhead: whatsmeow drops buffered
@@ -2638,14 +2638,14 @@ func (b *Bridge) handleMessageWithoutIngress(evt *waevents.Message) {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
-	_ = b.handleLegacyMessage(evt, chatJID)
+	_ = b.handleLegacyMessage(evt, chatJID, false)
 }
 
 // handleLegacyMessage writes one message event to the legacy store. It returns
 // an error only when the message row could not be stored; events it skips on
 // purpose (reactions, protocol messages, unsupported or empty bodies) return
 // nil.
-func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID) error {
+func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID, isLive bool) error {
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
@@ -2683,7 +2683,12 @@ func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID)
 		return nil
 	}
 
-	conv, err := b.upsertConversationForMessage(evt)
+	incrementUnread := false
+	if isLive && !evt.Info.IsFromMe {
+		existingMsg, _ := b.store.GetMessageByID("whatsapp:" + string(evt.Info.ID))
+		incrementUnread = existingMsg == nil
+	}
+	conv, err := b.upsertConversationForMessage(evt, incrementUnread)
 	if err != nil {
 		b.logger.Warn().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to upsert WhatsApp conversation")
 	}
@@ -2944,7 +2949,7 @@ func (b *Bridge) handleHistorySync(evt *waevents.HistorySync) {
 	}
 }
 
-func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conversation, error) {
+func (b *Bridge) upsertConversationForMessage(evt *waevents.Message, incrementUnread bool) (*db.Conversation, error) {
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
 	conversationID := waConversationID(chatJID)
 	existing, _ := b.store.GetConversation(conversationID)
@@ -2962,6 +2967,9 @@ func (b *Bridge) upsertConversationForMessage(evt *waevents.Message) (*db.Conver
 		convo.LastMessageTS = maxInt64(existing.LastMessageTS, lastTS)
 		convo.IsGroup = evt.Info.IsGroup
 		convo.SourcePlatform = "whatsapp"
+	}
+	if incrementUnread {
+		convo.UnreadCount++
 	}
 
 	if evt.Info.IsGroup {

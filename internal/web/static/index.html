@@ -3024,8 +3024,8 @@ body::after {
 
 .sidebar-header {
   align-items: center;
-  gap: 12px;
-  padding: 12px 20px 10px;
+  gap: 8px;
+  padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3043,7 +3043,8 @@ body::after {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .sidebar-brand-copy {
@@ -3080,9 +3081,9 @@ body::after {
 }
 
 .new-msg-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -3096,9 +3097,9 @@ body::after {
 }
 
 .notif-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -5708,6 +5709,9 @@ body::after {
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
+          <button class="new-msg-btn notif-btn active" id="read-receipts-btn" type="button" title="Send read receipts (enabled)" aria-label="Send read receipts" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+          </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
@@ -6066,8 +6070,10 @@ body::after {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
-  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
-  const state = { v2Primary: null };
+  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '', send_read_receipts: true };
+  const state = { v2Primary: null, sendReadReceipts: true };
+  const lastMarkedIncomingKeyByConvo = new Map();
+  const markReadInFlightByConvo = new Set();
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6208,6 +6214,7 @@ body::after {
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
+  const $readReceiptsBtn = document.getElementById('read-receipts-btn');
   const $notifBtn = document.getElementById('notif-btn');
   const $waOverlay = document.getElementById('wa-overlay');
   const $waClose = document.getElementById('wa-close');
@@ -8922,6 +8929,34 @@ body::after {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
+  function syncReadReceiptsButton() {
+    if (!$readReceiptsBtn) return;
+    const enabled = state.sendReadReceipts !== false;
+    $readReceiptsBtn.classList.toggle('active', enabled);
+    $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    const label = enabled
+      ? 'Send read receipts (enabled — click to pause)'
+      : 'Send read receipts (paused — click to enable)';
+    $readReceiptsBtn.title = label;
+    $readReceiptsBtn.setAttribute('aria-label', label);
+  }
+
+  async function toggleReadReceipts() {
+    const nextEnabled = state.sendReadReceipts === false;
+    const res = await fetch(API + '/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ send_read_receipts: nextEnabled }),
+    });
+    if (!res.ok) {
+      throw new Error(await responseError(res));
+    }
+    const data = await res.json();
+    state.sendReadReceipts = data.send_read_receipts !== false;
+    syncReadReceiptsButton();
+    showThreadFeedback(state.sendReadReceipts ? 'Read receipts enabled.' : 'Read receipts paused.');
+  }
+
   function syncNotificationButton() {
     if (!$notifBtn) return;
     const usingNativeNotifications = !!nativeNotificationBridge();
@@ -10729,6 +10764,66 @@ body::after {
 
   function syncActiveClusterState() {}
 
+  function isActiveThreadFocusedAndVisible(conversationID) {
+    return !!conversationID
+      && conversationID === activeConvoId
+      && document.visibilityState === 'visible'
+      && document.hasFocus();
+  }
+
+  function latestIncomingMessageKey(msgs) {
+    if (!Array.isArray(msgs) || !msgs.length) return '';
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.IsFromMe) continue;
+      const id = String(m.MessageID || '');
+      const ts = Number(m.TimestampMS || 0);
+      if (id || ts > 0) {
+        return `${id}:${ts}`;
+      }
+    }
+    return '';
+  }
+
+  function markConversationRead(convo, incomingKey = '') {
+    const convoId = typeof convo === 'string' ? convo : (convo && convo.ConversationID) || '';
+    if (!convoId) return;
+    if (incomingKey && lastMarkedIncomingKeyByConvo.get(convoId) === incomingKey && (!convo || !(convo.UnreadCount > 0))) {
+      return;
+    }
+    if (markReadInFlightByConvo.has(convoId)) {
+      return;
+    }
+    if (incomingKey) {
+      lastMarkedIncomingKeyByConvo.set(convoId, incomingKey);
+    }
+    if (convo && typeof convo === 'object' && convo.UnreadCount > 0) {
+      convo.UnreadCount = 0;
+    }
+    const listConvo = allConversations.find(c => c.ConversationID === convoId);
+    if (listConvo && listConvo.UnreadCount > 0) {
+      listConvo.UnreadCount = 0;
+      updateTitleUnreadCount(allConversations);
+      if (!$searchInput.value.trim()) {
+        renderConversations(allConversations);
+      }
+    }
+    if (activeConversation && activeConversation.ConversationID === convoId && activeConversation.UnreadCount > 0) {
+      activeConversation.UnreadCount = 0;
+    }
+
+    markReadInFlightByConvo.add(convoId);
+    fetch(API + '/api/mark-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: convoId }),
+    })
+      .catch(() => {})
+      .finally(() => {
+        markReadInFlightByConvo.delete(convoId);
+      });
+  }
+
   // ─── Select Conversation ───
   async function selectConversation(convo) {
     const previousConvoId = activeConvoId;
@@ -10743,13 +10838,8 @@ body::after {
     syncConversationURL(convo.ConversationID);
 
     // Mark as read
-    if (convo.UnreadCount > 0) {
-      convo.UnreadCount = 0;
-      fetch(API + '/api/mark-read', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversation_id: convo.ConversationID }),
-      }).catch(() => {});
+    if (convo.UnreadCount > 0 || state.v2Primary === true) {
+      markConversationRead(convo);
     }
 
     syncSidebarSelectionState();
@@ -11629,6 +11719,16 @@ body::after {
 
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      if (!older) {
+        const incomingKey = latestIncomingMessageKey(loadedMessages);
+        if (reset) {
+          if (incomingKey) {
+            lastMarkedIncomingKeyByConvo.set(convoId, incomingKey);
+          }
+        } else if (poll && incomingKey && incomingKey !== lastMarkedIncomingKeyByConvo.get(convoId) && isActiveThreadFocusedAndVisible(convoId)) {
+          markConversationRead(activeConversation || { ConversationID: convoId }, incomingKey);
+        }
+      }
       const shouldStickToBottom = reset
         || forceBottom
         || (!older && !poll)
@@ -11784,6 +11884,16 @@ body::after {
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      if (!older) {
+        const incomingKey = latestIncomingMessageKey(loadedMessages);
+        if (reset) {
+          if (incomingKey) {
+            lastMarkedIncomingKeyByConvo.set(convoId, incomingKey);
+          }
+        } else if (poll && incomingKey && incomingKey !== lastMarkedIncomingKeyByConvo.get(convoId) && isActiveThreadFocusedAndVisible(convoId)) {
+          markConversationRead(activeConversation || { ConversationID: convoId }, incomingKey);
+        }
+      }
       renderLoadedMessages({ stickToBottom: false });
       requestAnimationFrame(() => {
         const el = messageElementByID(messageID);
@@ -14475,6 +14585,8 @@ body::after {
       const status = await fetchJSON('/api/status');
       const v2PrimaryChanged = state.v2Primary !== (status.v2_primary === true);
       state.v2Primary = status.v2_primary === true;
+      state.sendReadReceipts = status.send_read_receipts !== false;
+      syncReadReceiptsButton();
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
       if (v2PrimaryChanged) {
@@ -14625,6 +14737,9 @@ body::after {
           activeConversation = refreshedActive;
           if (activeConvoId === refreshedActive.ConversationID) {
             refreshConversationChrome();
+            if (refreshedActive.UnreadCount > 0 && isActiveThreadFocusedAndVisible(refreshedActive.ConversationID)) {
+              markConversationRead(refreshedActive, latestIncomingMessageKey(loadedMessages));
+            }
           }
         }
       }
@@ -15470,6 +15585,22 @@ body::after {
   if ($copyDiagnosticsBtn) $copyDiagnosticsBtn.addEventListener('click', () => { copyDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to copy diagnostics')); });
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
+  if ($readReceiptsBtn) {
+    $readReceiptsBtn.addEventListener('click', () => {
+      toggleReadReceipts().catch(err => showThreadFeedback(err.message || 'Failed to update read receipts setting.'));
+    });
+  }
+  const markVisibleActiveThreadRead = () => {
+    if (!isActiveThreadFocusedAndVisible(activeConvoId)) return;
+    const incomingKey = latestIncomingMessageKey(loadedMessages);
+    const hasUnread = activeConversation && activeConversation.ConversationID === activeConvoId && activeConversation.UnreadCount > 0;
+    const hasNewIncoming = incomingKey && lastMarkedIncomingKeyByConvo.has(activeConvoId) && incomingKey !== lastMarkedIncomingKeyByConvo.get(activeConvoId);
+    if (hasUnread || hasNewIncoming) {
+      markConversationRead(activeConversation || { ConversationID: activeConvoId }, incomingKey);
+    }
+  };
+  window.addEventListener('focus', markVisibleActiveThreadRead);
+  document.addEventListener('visibilitychange', markVisibleActiveThreadRead);
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));

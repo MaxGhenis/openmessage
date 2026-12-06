@@ -507,6 +507,17 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS read_receipt_cursors (
+		conversation_id TEXT PRIMARY KEY,
+		last_message_ts INTEGER NOT NULL DEFAULT 0,
+		last_message_id TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
 
 	if err := s.enableFTS(); err != nil {
 		return err

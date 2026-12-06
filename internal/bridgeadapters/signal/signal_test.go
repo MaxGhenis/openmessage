@@ -29,14 +29,11 @@ func TestAdapterImplementsReactionSender(t *testing.T) {
 	var _ bridge.ReactionSender = (*Adapter)(nil)
 }
 
-func TestAdapterDoesNotImplementReadReceiptSender(t *testing.T) {
-	var adapter bridge.Adapter = (*Adapter)(nil)
-	if _, ok := adapter.(bridge.ReadReceiptSender); ok {
-		t.Fatal("Signal adapter unexpectedly implements bridge.ReadReceiptSender")
-	}
+func TestAdapterImplementsReadReceiptSender(t *testing.T) {
+	var _ bridge.ReadReceiptSender = (*Adapter)(nil)
 }
 
-func TestRegistryKeepsSignalReadReceiptsUndeclared(t *testing.T) {
+func TestRegistryDeclaresSignalReadReceipts(t *testing.T) {
 	const accountID = "signal-primary"
 
 	registry := bridge.NewRegistry()
@@ -46,8 +43,8 @@ func TestRegistryKeepsSignalReadReceiptsUndeclared(t *testing.T) {
 	if _, ok := registry.Snapshot(accountID); !ok {
 		t.Fatal("registered Signal account was not discovered")
 	}
-	if got := registry.Capabilities(accountID).ReadReceipts; got {
-		t.Fatal("Signal ReadReceipts capability = true, want false")
+	if got := registry.Capabilities(accountID).ReadReceipts; !got {
+		t.Fatal("Signal ReadReceipts capability = false, want true")
 	}
 }
 
@@ -1519,6 +1516,8 @@ type fakePoller struct {
 	textErr                  error
 	reactionCalls            []fakeReactionRequest
 	reactionErr              error
+	readReceiptCalls         []fakeReadReceiptRequest
+	readReceiptErr           error
 	mediaCalls               []fakeMediaRequest
 	mediaTimestamp           int64
 	mediaErr                 error
@@ -1539,6 +1538,11 @@ type fakeReactionRequest struct {
 	target         signallive.ReactionTarget
 	emoji          string
 	action         string
+}
+
+type fakeReadReceiptRequest struct {
+	conversationID string
+	targets        []signallive.ReadReceiptTarget
 }
 
 type fakeMediaRequest struct {
@@ -1744,6 +1748,36 @@ func (p *fakePoller) lastReactionRequest() fakeReactionRequest {
 		return fakeReactionRequest{}
 	}
 	return p.reactionCalls[len(p.reactionCalls)-1]
+}
+
+func (p *fakePoller) SendReadReceiptRequest(
+	conversationID string,
+	targets []signallive.ReadReceiptTarget,
+) error {
+	p.mu.Lock()
+	copied := append([]signallive.ReadReceiptTarget(nil), targets...)
+	p.readReceiptCalls = append(p.readReceiptCalls, fakeReadReceiptRequest{
+		conversationID: conversationID,
+		targets:        copied,
+	})
+	err := p.readReceiptErr
+	p.mu.Unlock()
+	return err
+}
+
+func (p *fakePoller) readReceiptCallCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.readReceiptCalls)
+}
+
+func (p *fakePoller) lastReadReceiptRequest() fakeReadReceiptRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.readReceiptCalls) == 0 {
+		return fakeReadReceiptRequest{}
+	}
+	return p.readReceiptCalls[len(p.readReceiptCalls)-1]
 }
 
 func (p *fakePoller) SendMediaRequest(

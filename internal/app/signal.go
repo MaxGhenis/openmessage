@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -117,4 +118,14 @@ func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init Signal bridge: %w", err)
 	}
 	return bridge.DownloadMedia(msg)
+}
+
+// MarkSignalRead sends outbound Signal read receipts through the active bridge
+// without starting a bridge when Signal is uninitialized.
+func (a *App) MarkSignalRead(conversationID string, targets []signallive.ReadReceiptTarget) error {
+	bridge := a.GetSignal()
+	if bridge == nil {
+		return errors.New("signal bridge is not initialized")
+	}
+	return bridge.SendReadReceiptRequest(conversationID, targets)
 }
