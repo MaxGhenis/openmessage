@@ -7902,6 +7902,14 @@ body::after {
       return false;
     }
 
+    const hadOriginalBytes =
+      el.dataset.mediaHeadOk === 'true' ||
+      el.dataset.mediaOriginalOk === 'true' ||
+      (el.readyState >= 1 && !el.error);
+    if (hadOriginalBytes) {
+      el.dataset.mediaOriginalOk = 'true';
+    }
+
     el.dataset.mediaCompatTried = 'true';
     mediaRetriesInFlight.add(el);
     delete el.dataset.mediaLoaded;
@@ -7919,6 +7927,7 @@ body::after {
     }
 
     const compatSrc = appendMediaQueryParam(baseSrc, 'compat', 'h264');
+    let scheduledRetry = false;
     try {
       if (requireOriginalHeadOk) {
         const origResp = await fetch(baseSrc, { method: 'HEAD', cache: 'no-store' });
@@ -7926,30 +7935,52 @@ body::after {
         if (!origResp.ok) {
           return false;
         }
+        el.dataset.mediaOriginalOk = 'true';
       }
       const compatResp = await fetch(compatSrc, { method: 'HEAD', cache: 'no-store' });
       if (!el.isConnected) return true;
+      el.dataset.mediaLastHeadStatus = String(compatResp.status);
+      el.dataset.mediaLastVideoError = compatResp.headers.get('X-OpenMessage-Video-Error') || '';
       if (compatResp.ok) {
+        el.dataset.mediaHeadOk = 'true';
         el.src = compatSrc;
         el.load();
         return true;
       }
-      const reason = compatResp.headers.get('X-OpenMessage-Video-Error') || '';
       if (compatResp.status === 501 || compatResp.status === 422 || compatResp.status === 415 || compatResp.status === 413) {
-        showVideoUnsupported(el, baseSrc, videoUnsupportedMessageForStatus(compatResp.status, reason));
+        showVideoUnsupported(el, baseSrc, videoUnsupportedMessageForStatus(compatResp.status, el.dataset.mediaLastVideoError));
+        return true;
+      }
+      if (MEDIA_RETRYABLE_STATUSES.has(compatResp.status)) {
+        const backoff = MEDIA_RETRY_DELAYS_MS[0];
+        const retryAfterSeconds = Number(compatResp.headers.get('Retry-After'));
+        const delay = (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0)
+          ? Math.min(Math.max(retryAfterSeconds * 1000, backoff), MEDIA_RETRY_MAX_DELAY_MS)
+          : backoff;
+        scheduledRetry = true;
+        setTimeout(() => {
+          mediaRetriesInFlight.delete(el);
+          if (!el.isConnected || el.dataset.mediaFailed === 'true') return;
+          el.dataset.mediaRetries = '1';
+          el.src = mediaRetrySrc(compatSrc, 1);
+          el.load();
+        }, delay);
+        return true;
+      }
+      if (el.dataset.mediaOriginalOk === 'true') {
+        showVideoUnsupported(el, baseSrc, 'Video codec not supported in this browser');
         return true;
       }
       return false;
     } catch (_) {
       if (!el.isConnected) return true;
-      if (!requireOriginalHeadOk) {
-        el.src = compatSrc;
-        el.load();
-        return true;
-      }
-      return false;
+      el.src = compatSrc;
+      el.load();
+      return true;
     } finally {
-      mediaRetriesInFlight.delete(el);
+      if (!scheduledRetry) {
+        mediaRetriesInFlight.delete(el);
+      }
     }
   }
 
@@ -8037,7 +8068,8 @@ body::after {
     if (status === 413 || status === 415 || status === 422 || status === 501) {
       return true;
     }
-    return el.dataset.mediaCompatTried === 'true' && el.dataset.mediaHeadOk === 'true';
+    return el.dataset.mediaCompatTried === 'true' &&
+      (el.dataset.mediaHeadOk === 'true' || el.dataset.mediaOriginalOk === 'true');
   }
 
   async function handleMediaError(el, kind) {
@@ -8052,9 +8084,10 @@ body::after {
     const canTryCompatH264 =
       kind === 'video' &&
       baseSrc.startsWith('/api/') &&
-      !isWebMVideoMIME(mime) &&
+      (!isWebMVideoMIME(mime) || (el.error && el.error.code === 4) || el.dataset.mediaLoaded !== 'true') &&
       el.dataset.mediaCompatTried !== 'true';
-    if (state.v2Primary === false || !activeSrc.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
+    const isCompatRetry = kind === 'video' && hasCompatH264Param(activeSrc);
+    if ((state.v2Primary === false && !isCompatRetry) || !activeSrc.startsWith('/api/') || attempt >= MEDIA_RETRY_DELAYS_MS.length) {
       if (canTryCompatH264 && await tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk: true })) {
         return;
       }
@@ -8068,6 +8101,14 @@ body::after {
             return;
           }
         } catch (_) {}
+        if (el.dataset.mediaOriginalOk === 'true') {
+          showVideoUnsupported(
+            el,
+            baseSrc,
+            videoUnsupportedMessageForStatus(Number(el.dataset.mediaLastHeadStatus || 0), el.dataset.mediaLastVideoError || ''),
+          );
+          return;
+        }
       }
       if (el.dataset.mediaFailed !== 'true') {
         showMediaUnavailable(el, kind);

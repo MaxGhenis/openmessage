@@ -9523,6 +9523,11 @@ const tinyAudioOnlyMP4 = Buffer.from(
   'base64',
 );
 
+const tinyH264MP4 = Buffer.from(
+  'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMtbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAGQAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlh0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAGQAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAACAAAAAgAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAABkAAAAAAABAAAAAAHQbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAA8AAAABgBVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABe21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAATtzdGJsAAAAt3N0c2QAAAAAAAAAAQAAAKdhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAACAAIABIAAAASAAAAAAAAAABFUxhdmM2Mi4xMS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAALWF2Y0MBQsAp/+EAFWdCwCnZCWwEQAAAAwBAAAAPA8YMkgEABWjLg8sgAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAAzpAAAAAAAAAAGHN0dHMAAAAAAAAAAQAAAAMAAAIAAAAAFHN0c3MAAAAAAAAAAQAAAAEAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAMAAAABAAAAIHN0c3oAAAAAAAAAAAAAAAMAAAKBAAAACgAAAAoAAAAUc3RjbwAAAAAAAAABAAADXQAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjIuMy4xMDAAAAAIZnJlZQAAAp1tZGF0AAACYwYF//9f3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxMTEgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTI1MCBrZXlpbnRfbWluPTI1IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAFmWIhAvxGKAAKHMcAATWo4AAg2yddeAAAAAGQZo4FeWAAAAABkGaVAT5YA==',
+  'base64',
+);
+
 async function compatMP4VideoThread(page, messageID, onMediaRequest) {
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
@@ -9580,8 +9585,8 @@ test('recovers video playback via compat=h264 when initial MP4 renders zero vide
       markCompatHeadSeen();
       await compatHeadGate;
     }
-    const body = compat === 'h264' ? tinyWebM : tinyAudioOnlyMP4;
-    const contentType = compat === 'h264' ? 'video/webm' : 'video/mp4';
+    const body = compat === 'h264' ? tinyH264MP4 : tinyAudioOnlyMP4;
+    const contentType = 'video/mp4';
     if (request.method() === 'HEAD') {
       await route.fulfill({
         status: 200,
@@ -9640,7 +9645,7 @@ test('recovers video playback via compat=h264 when initial MP4 renders zero vide
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
   await expect
     .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
-    .toEqual({ width: 16, height: 16 });
+    .toEqual({ width: 32, height: 32 });
   expect(thread.requests.some(r => r.compat === 'h264')).toBe(true);
 });
 
@@ -9659,7 +9664,7 @@ test('preserves compat=h264 across v2 503 retries and keeps download link on ter
             headers: {
               'Content-Type': 'video/mp4',
               'Accept-Ranges': 'bytes',
-              'Content-Length': String(tinyWebM.length),
+              'Content-Length': String(tinyH264MP4.length),
             },
           });
           return;
@@ -9683,11 +9688,11 @@ test('preserves compat=h264 across v2 503 retries and keeps download link on ter
       await route.fulfill({
         status: 200,
         headers: {
-          'Content-Type': 'video/webm',
+          'Content-Type': 'video/mp4',
           'Accept-Ranges': 'bytes',
-          'Content-Length': String(tinyWebM.length),
+          'Content-Length': String(tinyH264MP4.length),
         },
-        body: tinyWebM,
+        body: tinyH264MP4,
       });
       return;
     }
@@ -9785,4 +9790,114 @@ test('shows unsupported codec message and download link when video has no frames
   await expect(downloadLink).toHaveText('Download video');
   await expect(downloadLink).toHaveAttribute('download', '');
   await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-unavailable\?v=0123456789ab$/);
+});
+
+test('retries initial 503 on strict compat=h264 HEAD and plays H.264 MP4', async ({ page }) => {
+  let compatHeadCalls = 0;
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head-503', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      if (request.method() === 'HEAD') {
+        compatHeadCalls += 1;
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyH264MP4.length),
+        },
+        body: tinyH264MP4,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(compatHeadCalls).toBe(1);
+});
+
+test('keeps original download link when strict compat=h264 503 retries exhaust', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  const compatRetries = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-503-exhaust', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const retry = url.searchParams.get('retry') || '';
+    if (compat === 'h264') {
+      compatRetries.push({ method: request.method(), retry });
+      await route.fulfill({
+        status: 503,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+        body: JSON.stringify({ error: 'transcoder busy' }),
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-503-exhaust\?v=0123456789ab$/);
+  expect(compatRetries.some(r => r.retry === '1')).toBe(true);
 });
