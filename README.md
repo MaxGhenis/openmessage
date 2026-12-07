@@ -18,7 +18,7 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 
 ### Prerequisites
 
-- **Go 1.22+** ([install](https://go.dev/dl/))
+- **Go 1.25+** ([install](https://go.dev/dl/); see `go.mod` for the build requirement)
 - **Google Messages** on your Android phone
 - **FFmpeg with `libx264` (optional, for WhatsApp GIF sending):** WhatsApp requires animated GIFs to be packaged as silent H.264/MP4 (`GifPlayback`). Docker builds include `ffmpeg` automatically; on macOS/desktop installs, run `brew install ffmpeg` (or set `OPENMESSAGE_FFMPEG_PATH`) if not already installed. Without `ffmpeg`, SMS/RCS and Signal GIF sending continue to work while WhatsApp GIF sends fail fast cleanly before queueing.
 
