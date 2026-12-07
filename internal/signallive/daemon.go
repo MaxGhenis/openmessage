@@ -27,17 +27,20 @@ const (
 	daemonStderrRingCapacity   = 256
 	daemonFailureMaxEntries    = 256
 	daemonPIDFileName          = "signal-daemon.pid"
+	signalConfigLockFileName   = "openmessage-signal.lock"
 	receiveExceptionLimit      = 5
 )
 
 var (
-	daemonStopGrace         = 5 * time.Second
-	daemonFlushTimeout      = time.Second
-	daemonPipeDrainGrace    = 250 * time.Millisecond
-	daemonHeartbeatInterval = 15 * time.Second
-	daemonHeartbeatTimeout  = 10 * time.Second
-	daemonSubscribeTimeout  = 10 * time.Second
-	walRetryInitialDelay    = 2 * time.Second
+	daemonStopGrace               = 5 * time.Second
+	daemonStdinCloseGrace         = 2 * time.Second
+	daemonFlushTimeout            = time.Second
+	daemonPipeDrainGrace          = 250 * time.Millisecond
+	daemonHeartbeatInterval       = 15 * time.Second
+	daemonSubscriptionRenewEvery  = 5 * time.Minute
+	daemonHeartbeatTimeout        = 10 * time.Second
+	daemonSubscribeTimeout        = 10 * time.Second
+	walRetryInitialDelay          = 2 * time.Second
 
 	startSignalDaemon = defaultStartSignalDaemon
 )
@@ -87,10 +90,7 @@ func (t *stdioTransport) SetWriteDeadline(deadline time.Time) error {
 	if t.w == nil {
 		return nil
 	}
-	if err := t.w.SetWriteDeadline(deadline); err != nil && !errors.Is(err, os.ErrNoDeadline) {
-		return err
-	}
-	return nil
+	return t.w.SetWriteDeadline(deadline)
 }
 
 func (t *stdioTransport) CloseWrite() error {
@@ -121,8 +121,28 @@ func (t *stdioTransport) Close() error {
 
 type daemonPIDRecord struct {
 	PID        int    `json:"pid"`
+	BackendPID int    `json:"backendPid,omitempty"`
 	ConfigDir  string `json:"configDir"`
 	Executable string `json:"executable"`
+}
+
+type signalConfigLockCtxKey struct{}
+
+func withSignalConfigLock(ctx context.Context, configDir string) context.Context {
+	normalized := filepath.Clean(strings.TrimSpace(configDir))
+	if normalized == "" || normalized == "." {
+		return ctx
+	}
+	return context.WithValue(ctx, signalConfigLockCtxKey{}, normalized)
+}
+
+func hasSignalConfigLock(ctx context.Context, configDir string) bool {
+	if ctx == nil {
+		return false
+	}
+	held, _ := ctx.Value(signalConfigLockCtxKey{}).(string)
+	normalized := filepath.Clean(strings.TrimSpace(configDir))
+	return held != "" && held == normalized
 }
 
 func readDaemonPIDRecord(path string) (daemonPIDRecord, bool) {
@@ -205,11 +225,26 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var ownedConfigLock io.Closer
+	if strings.TrimSpace(configDir) != "" && !hasSignalConfigLock(ctx, configDir) {
+		lock, lockErr := acquireSignalConfigLock(configDir)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		ownedConfigLock = lock
+	}
+	releaseLockOnStartErr := func() {
+		if ownedConfigLock != nil {
+			_ = ownedConfigLock.Close()
+		}
+	}
+
 	executable := signalCLIExecutable()
 	reclaimOrphanSignalDaemon(ctx, configDir, executable, logger)
 
 	tmpDir, cleanupTmp, err := newSignalRunTmpDir()
 	if err != nil {
+		releaseLockOnStartErr()
 		return nil, fmt.Errorf("create signal-cli daemon temp dir: %w", err)
 	}
 	activeDaemonPaths.Store(tmpDir, struct{}{})
@@ -221,10 +256,11 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 	cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
 	configureDaemonCmdSysProcAttr(cmd)
 
-	stdinR, stdinW, err := os.Pipe()
+	stdinR, stdinW, err := createDaemonStdinPipe()
 	if err != nil {
 		activeDaemonPaths.Delete(tmpDir)
 		cleanupTmp()
+		releaseLockOnStartErr()
 		return nil, fmt.Errorf("create signal-cli stdin pipe: %w", err)
 	}
 	stdoutR, stdoutW, err := os.Pipe()
@@ -233,6 +269,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		_ = stdinW.Close()
 		activeDaemonPaths.Delete(tmpDir)
 		cleanupTmp()
+		releaseLockOnStartErr()
 		return nil, fmt.Errorf("create signal-cli stdout pipe: %w", err)
 	}
 	stderrR, stderrW, err := os.Pipe()
@@ -243,6 +280,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		_ = stdoutW.Close()
 		activeDaemonPaths.Delete(tmpDir)
 		cleanupTmp()
+		releaseLockOnStartErr()
 		return nil, fmt.Errorf("create signal-cli stderr pipe: %w", err)
 	}
 
@@ -250,6 +288,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
+	procTree := newDaemonProcessTree()
 	if err := cmd.Start(); err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
@@ -257,10 +296,13 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
+		procTree.close()
 		activeDaemonPaths.Delete(tmpDir)
 		cleanupTmp()
+		releaseLockOnStartErr()
 		return nil, fmt.Errorf("start signal-cli jsonRpc: %w", err)
 	}
+	procTree.attach(cmd)
 
 	_ = stdinR.Close()
 	_ = stdoutW.Close()
@@ -272,6 +314,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		_ = os.WriteFile(filepath.Join(tmpDir, ".daemon.pid"), []byte(strconv.Itoa(childPID)+"\n"), 0o600)
 		writeDaemonPIDRecord(filepath.Join(configDir, daemonPIDFileName), daemonPIDRecord{
 			PID:        childPID,
+			BackendPID: os.Getpid(),
 			ConfigDir:  configDir,
 			Executable: executable,
 		})
@@ -281,6 +324,9 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		removeOwnedDaemonPIDFile(configDir, childPID)
 		activeDaemonPaths.Delete(tmpDir)
 		cleanupTmp()
+		if ownedConfigLock != nil {
+			_ = ownedConfigLock.Close()
+		}
 	}
 
 	tracker := newDaemonStderrTracker()
@@ -295,6 +341,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 	proc := &processDaemon{
 		cmd:         cmd,
 		stdio:       stdio,
+		procTree:    procTree,
 		stderrR:     stderrR,
 		stderrDone:  stderrDone,
 		tracker:     tracker,
@@ -312,15 +359,141 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 
 type processDaemon struct {
 	*jsonRPCConn
-	cmd        *exec.Cmd
-	stdio      *stdioTransport
-	stderrR    *os.File
-	stderrDone chan struct{}
-	tracker    *daemonStderrTracker
-	waitDone   chan struct{}
-	waitErr    error
-	cleanupAll func()
-	closeOnce  sync.Once
+	cmd             *exec.Cmd
+	stdio           *stdioTransport
+	procTree        *daemonProcessTree
+	stderrR         *os.File
+	stderrDone      chan struct{}
+	stderrCloseOnce sync.Once
+	tracker         *daemonStderrTracker
+	waitDone        chan struct{}
+	waitErr         error
+	cleanupAll      func()
+	stopOnce        sync.Once
+	closeOnce       sync.Once
+}
+
+func (d *processDaemon) closeStderrReader() {
+	d.stderrCloseOnce.Do(func() {
+		if d.stderrR != nil {
+			_ = d.stderrR.Close()
+		}
+	})
+}
+
+func (d *processDaemon) closeTransportAndWaitReader(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.stopOnce.Do(func() {
+		alreadyExited := false
+		if d.waitDone != nil {
+			select {
+			case <-d.waitDone:
+				alreadyExited = true
+			default:
+			}
+		}
+
+		// Close stdin first on all platforms so signal-cli jsonRpc exits cleanly
+		// on EOF after flushing in-flight writes; reserve process signals only
+		// for escalation if the child ignores EOF.
+		if d.jsonRPCConn != nil {
+			d.jsonRPCConn.beginWriteShutdown(d.stdio)
+		} else if d.stdio != nil {
+			_ = d.stdio.CloseWrite()
+		}
+
+		var stdinCloser io.Closer
+		if d.stdio != nil {
+			stdinCloser = d.stdio.w
+		}
+
+		if d.waitDone != nil && !alreadyExited {
+			grace := daemonStopGrace
+			timedOutImmediately := false
+			if deadline, ok := ctx.Deadline(); ok {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					timedOutImmediately = true
+				} else if rem < grace {
+					grace = rem
+				}
+			}
+			if timedOutImmediately {
+				_ = signalDaemonKill(d.cmd, d.procTree)
+				<-d.waitDone
+			} else {
+				stdinWait := min(grace, daemonStdinCloseGrace)
+				if grace < 2*daemonStdinCloseGrace {
+					stdinWait = grace / 2
+				}
+				stdinTimer := time.NewTimer(stdinWait)
+				select {
+				case <-d.waitDone:
+					stdinTimer.Stop()
+				case <-stdinTimer.C:
+					if d.cmd != nil && d.cmd.Process != nil {
+						if sigErr := signalDaemonGraceful(d.cmd, stdinCloser); sigErr != nil && !errors.Is(sigErr, os.ErrProcessDone) {
+							_ = signalDaemonKill(d.cmd, d.procTree)
+						}
+					}
+					remGrace := grace - stdinWait
+					if remGrace < 0 {
+						remGrace = 0
+					}
+					killTimer := time.NewTimer(remGrace)
+					select {
+					case <-d.waitDone:
+					case <-killTimer.C:
+						_ = signalDaemonKill(d.cmd, d.procTree)
+						<-d.waitDone
+					}
+					killTimer.Stop()
+				}
+			}
+		}
+
+		if d.procTree != nil {
+			d.procTree.ensureCleaned(time.Now().Add(daemonPipeDrainGrace))
+		}
+
+		// Reaping waitDone must never hang if a grandchild process inherited and
+		// kept stderr open; allow a short drain after exit, then always close stderrR.
+		if d.stderrDone != nil {
+			timer := time.NewTimer(daemonPipeDrainGrace)
+			select {
+			case <-d.stderrDone:
+			case <-timer.C:
+				d.closeStderrReader()
+				<-d.stderrDone
+			}
+			timer.Stop()
+		}
+		d.closeStderrReader()
+
+		if d.jsonRPCConn != nil {
+			drainCtx := ctx
+			drainTimeout := daemonFlushTimeout
+			if d.stdio != nil && d.waitDone != nil {
+				// Child stdout should close immediately on exit; bound the guard
+				// against a leaked grandchild holding stdout open.
+				drainTimeout = max(daemonPipeDrainGrace, daemonFlushTimeout)
+			}
+			var cancelDrain context.CancelFunc
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				drainCtx, cancelDrain = context.WithTimeout(ctx, drainTimeout)
+			}
+			d.jsonRPCConn.waitReaderAndClose(drainCtx, d.stdio)
+			if cancelDrain != nil {
+				cancelDrain()
+			}
+		}
+	})
+	return d.waitErr
 }
 
 func (d *processDaemon) WaitError() error {
@@ -348,82 +521,20 @@ func (d *processDaemon) Close(ctx context.Context) error {
 	}
 	var closeErr error
 	d.closeOnce.Do(func() {
-		alreadyExited := false
-		if d.waitDone != nil {
-			select {
-			case <-d.waitDone:
-				alreadyExited = true
-			default:
-			}
-		}
-
-		var stdinCloser io.Closer
-		if d.stdio != nil {
-			stdinCloser = d.stdio.w
-		}
-		if !alreadyExited && d.cmd != nil && d.cmd.Process != nil {
-			if sigErr := signalDaemonGraceful(d.cmd, stdinCloser); sigErr != nil && !errors.Is(sigErr, os.ErrProcessDone) {
-				_ = signalDaemonKill(d.cmd)
-			}
-		}
-
-		if d.waitDone != nil && !alreadyExited {
-			grace := daemonStopGrace
-			timedOutImmediately := false
-			if deadline, ok := ctx.Deadline(); ok {
-				rem := time.Until(deadline)
-				if rem <= 0 {
-					timedOutImmediately = true
-				} else if rem < grace {
-					grace = rem
-				}
-			}
-			if timedOutImmediately {
-				_ = signalDaemonKill(d.cmd)
-				<-d.waitDone
-			} else {
-				timer := time.NewTimer(grace)
-				select {
-				case <-d.waitDone:
-				case <-timer.C:
-					_ = signalDaemonKill(d.cmd)
-					<-d.waitDone
-				}
-				timer.Stop()
-			}
-		}
-
-		// Reaping waitDone must never hang if a grandchild process inherited and
-		// kept stderr open; allow a short drain after exit, then close stderrR.
-		if d.stderrDone != nil {
-			timer := time.NewTimer(daemonPipeDrainGrace)
-			select {
-			case <-d.stderrDone:
-			case <-timer.C:
-				if d.stderrR != nil {
-					_ = d.stderrR.Close()
-				}
-				<-d.stderrDone
-			}
-			timer.Stop()
-		}
-
+		_ = d.closeTransportAndWaitReader(ctx)
 		if d.jsonRPCConn != nil {
 			drainCtx := ctx
-			drainTimeout := daemonFlushTimeout
-			if d.stdio != nil && d.waitDone != nil {
-				// Child stdout should close immediately on exit; bound the guard
-				// against a leaked grandchild holding stdout open.
-				drainTimeout = max(daemonPipeDrainGrace, daemonFlushTimeout)
-			}
 			var cancelDrain context.CancelFunc
 			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-				drainCtx, cancelDrain = context.WithTimeout(ctx, drainTimeout)
+				drainCtx, cancelDrain = context.WithTimeout(ctx, max(daemonPipeDrainGrace, daemonFlushTimeout))
 			}
-			d.jsonRPCConn.drainAndClose(drainCtx, d.stdio)
+			d.jsonRPCConn.finishForwardAndClose(drainCtx)
 			if cancelDrain != nil {
 				cancelDrain()
 			}
+		}
+		if d.procTree != nil {
+			d.procTree.close()
 		}
 		if d.cleanupAll != nil {
 			d.cleanupAll()
@@ -448,9 +559,21 @@ func (b *Bridge) runDaemonReceiveLoop(
 		return PollerExit{Err: ctx.Err()}
 	}
 
+	configLock, lockErr := acquireSignalConfigLock(b.configDir)
+	if lockErr != nil {
+		return b.failReceiveLoopTransient(token, commandError("acquire Signal config lock", lockErr, nil), lockErr.Error())
+	}
+	if configLock != nil {
+		defer configLock.Close()
+	}
+
+	// Only reclaim orphaned signal-cli processes and sweep interrupted attachment
+	// staging files after exclusive configDir ownership is established.
+	reclaimOrphanSignalDaemon(ctx, b.configDir, signalCLIExecutable(), b.logger)
 	sweepSignalAttachmentTemps(b.logger, b.configDir, signalRunTmpMaxAge)
 
-	daemon, probedAccount, probeErr := b.probeDaemonWithRetry(ctx, account, run)
+	lockCtx := withSignalConfigLock(ctx, b.configDir)
+	daemon, probedAccount, probeErr := b.probeDaemonWithRetry(lockCtx, account, run)
 	if ctx.Err() != nil {
 		if daemon != nil {
 			b.closeDaemon(daemon)
@@ -473,14 +596,18 @@ func (b *Bridge) runDaemonReceiveLoop(
 
 	// Populate contact ACI -> phone and group-name caches synchronously over the
 	// already-running daemon before draining WAL/recovery or subscribing so
-	// cold-start envelopes never resolve to raw UUIDs.
-	b.refreshContactsContext(ctx, probedAccount)
-	if ctx.Err() != nil {
-		return canceledExit()
-	}
-	b.refreshGroupNamesContext(ctx, probedAccount)
-	if ctx.Err() != nil {
-		return canceledExit()
+	// cold-start envelopes never resolve to raw UUIDs. Fail transient rather than
+	// replaying/subscribing with empty metadata if lookup still fails.
+	if metaErr := b.refreshStartupMetadata(ctx, probedAccount); metaErr != nil {
+		if ctx.Err() != nil {
+			return canceledExit()
+		}
+		stderr := daemon.StderrText()
+		return b.failReceiveLoopTransient(
+			token,
+			commandError("refresh Signal metadata", metaErr, []byte(stderr)),
+			cleanSignalCommandOutput(metaErr, []byte(stderr)),
+		)
 	}
 	b.drainReceiveWAL(probedAccount)
 	b.replayReceiveRecoveryQueue(probedAccount)
@@ -504,7 +631,7 @@ func (b *Bridge) runDaemonReceiveLoop(
 				})
 				unsubCancel()
 			}
-			b.closeDaemon(daemon)
+			b.closeDaemonForDrain(daemon)
 		}()
 
 		var pending []daemonReceiveNotification
@@ -512,17 +639,29 @@ func (b *Bridge) runDaemonReceiveLoop(
 			if len(pending) == 0 {
 				return
 			}
-			_, hadIngressObserver := b.ingressObserverState()
+			active, hadIngressObserver := b.ingressObserverState()
 			if ctx.Err() != nil && hadIngressObserver {
 				b.walMu.Lock()
 				wrote, err := appendReceiveWALNotificationsLocked(b.receiveWALPath(), probedAccount, pending)
 				if err != nil {
-					b.walRetained.Store(true)
 					b.logger.Warn().Err(err).Msg("Failed to persist shutdown-drained Signal batch to WAL")
-				} else if wrote {
-					b.walRetained.Store(true)
+					b.walMu.Unlock()
+					if active {
+						if batchErr := b.handleDaemonReceiveBatch(probedAccount, pending); batchErr != nil {
+							b.logger.Debug().Err(batchErr).Msg("Failed fallback processing of shutdown-drained Signal batch")
+						}
+					} else {
+						b.walMu.Lock()
+						b.retainMemoryWALNotificationsLocked(probedAccount, pending)
+						b.walRetained.Store(true)
+						b.walMu.Unlock()
+					}
+				} else {
+					if wrote {
+						b.walRetained.Store(true)
+					}
+					b.walMu.Unlock()
 				}
-				b.walMu.Unlock()
 			} else if err := b.handleDaemonReceiveBatch(probedAccount, pending); err != nil {
 				b.logger.Debug().Err(err).Msg("Failed to process Signal daemon receive batch during exit drain")
 			}
@@ -572,6 +711,7 @@ func (b *Bridge) runDaemonReceiveLoop(
 		return failFn()
 	}
 
+	lastSubscribeAt := time.Now()
 	b.markReceiveConnected(probedAccount, requestSync, run)
 
 	heartbeatTicker := time.NewTicker(daemonHeartbeatInterval)
@@ -583,7 +723,13 @@ func (b *Bridge) runDaemonReceiveLoop(
 	syncWALRetryTimer := func(reset bool) {
 		if !b.walRetained.Load() {
 			if walRetryTimer != nil {
-				walRetryTimer.Stop()
+				if !walRetryTimer.Stop() {
+					select {
+					case <-walRetryTimer.C:
+					default:
+					}
+				}
+				walRetryTimer = nil
 			}
 			walRetryC = nil
 			walRetryDelay = walRetryInitialDelay
@@ -743,6 +889,26 @@ func (b *Bridge) runDaemonReceiveLoop(
 			if hbErr == nil && matchProbedAccount(parseSignalAccounts(res), probedAccount) == "" {
 				hbErr = fmt.Errorf("Signal account %s is no longer active in daemon", probedAccount)
 			}
+			if hbErr == nil && canUnsubscribe && daemonSubscriptionRenewEvery > 0 && time.Since(lastSubscribeAt) >= daemonSubscriptionRenewEvery {
+				nextSubID, channelClosed, renewErr := b.renewDaemonSubscription(ctx, daemon, subID, probedAccount, notifications, syncWALRetryTimer)
+				if ctx.Err() != nil {
+					continue
+				}
+				if channelClosed {
+					waitErr, stderr := daemon.WaitError(), daemon.StderrText()
+					return b.failReceiveLoopTransient(
+						token,
+						commandError("Signal daemon exited", waitErr, []byte(stderr)),
+						cleanSignalCommandOutput(waitErr, []byte(stderr)),
+					)
+				}
+				if renewErr != nil {
+					hbErr = renewErr
+				} else {
+					subID = nextSubID
+					lastSubscribeAt = time.Now()
+				}
+			}
 			if hbErr != nil {
 				stderr := daemon.StderrText()
 				return shutdownAndDrain(func() PollerExit {
@@ -821,10 +987,122 @@ func (b *Bridge) probeDaemonWithRetry(
 	}
 }
 
+func (b *Bridge) renewDaemonSubscription(
+	ctx context.Context,
+	daemon SignalDaemon,
+	subID int,
+	probedAccount string,
+	notifications <-chan daemonReceiveNotification,
+	syncWALRetryTimer func(bool),
+) (int, bool, error) {
+	unsubCtx, unsubCancel := context.WithTimeout(ctx, daemonHeartbeatTimeout)
+	_, renewErr := daemon.Call(unsubCtx, "unsubscribeReceive", map[string]any{
+		"subscription": subID,
+		"account":      probedAccount,
+	})
+	unsubCancel()
+	if ctx.Err() != nil {
+		return subID, false, ctx.Err()
+	}
+
+	flushErrCh := make(chan error, 1)
+	flushCtx, flushCancel := context.WithTimeout(ctx, daemonFlushTimeout)
+	defer flushCancel()
+	go func() {
+		flushErrCh <- daemon.FlushNotifications(flushCtx)
+	}()
+
+	var drained []daemonReceiveNotification
+	for flushing := true; flushing; {
+		select {
+		case notif, ok := <-notifications:
+			if !ok {
+				flushCancel()
+				<-flushErrCh
+				if len(drained) > 0 {
+					_ = b.handleDaemonReceiveBatch(probedAccount, drained)
+					syncWALRetryTimer(false)
+				}
+				return subID, true, nil
+			}
+			drained = append(drained, notif)
+			if len(drained) >= 32 {
+				_ = b.handleDaemonReceiveBatch(probedAccount, drained)
+				syncWALRetryTimer(false)
+				drained = drained[:0]
+			}
+		case flushErr := <-flushErrCh:
+			flushing = false
+			if renewErr == nil && flushErr != nil && ctx.Err() == nil {
+				renewErr = flushErr
+			}
+		}
+	}
+	if len(drained) > 0 {
+		_ = b.handleDaemonReceiveBatch(probedAccount, drained)
+		syncWALRetryTimer(false)
+	}
+	if renewErr != nil || ctx.Err() != nil {
+		return subID, false, renewErr
+	}
+
+	subRenewCtx, subRenewCancel := context.WithTimeout(ctx, daemonSubscribeTimeout)
+	newRes, newSubErr := daemon.Call(subRenewCtx, "subscribeReceive", map[string]any{"account": probedAccount})
+	subRenewCancel()
+	if ctx.Err() != nil {
+		return subID, false, ctx.Err()
+	}
+	var nextSubID int
+	if newSubErr == nil {
+		newSubErr = json.Unmarshal(newRes, &nextSubID)
+	}
+	if newSubErr != nil {
+		return subID, false, newSubErr
+	}
+	return nextSubID, false, nil
+}
+
+func (b *Bridge) refreshStartupMetadata(ctx context.Context, account string) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := b.refreshContactsContext(ctx, account)
+		if err == nil {
+			err = b.refreshGroupNamesContext(ctx, account)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == 0 && ctx.Err() == nil {
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return lastErr
+}
+
 func (b *Bridge) closeDaemon(daemon SignalDaemon) {
 	ctx, cancel := context.WithTimeout(context.Background(), daemonStopGrace+daemonFlushTimeout)
 	_ = daemon.Close(ctx)
 	cancel()
+}
+
+func (b *Bridge) closeDaemonForDrain(daemon SignalDaemon) {
+	ctx, cancel := context.WithTimeout(context.Background(), daemonStopGrace+daemonFlushTimeout)
+	defer cancel()
+	if drainer, ok := daemon.(interface{ closeTransportAndWaitReader(context.Context) error }); ok {
+		_ = drainer.closeTransportAndWaitReader(ctx)
+		return
+	}
+	_ = daemon.Close(ctx)
 }
 
 func drainReceiveNotifications(first daemonReceiveNotification, ch <-chan daemonReceiveNotification, limit int) []daemonReceiveNotification {
@@ -851,22 +1129,26 @@ func (b *Bridge) handleDaemonReceiveBatch(account string, batch []daemonReceiveN
 	defer b.walMu.Unlock()
 
 	walPath := b.receiveWALPath()
-	wrote, err := appendReceiveWALNotificationsLocked(walPath, account, batch)
-	if err != nil {
-		b.logger.Warn().Err(err).Msg("Failed to persist signal-cli daemon batch to WAL — continuing with best-effort processing")
+	wrote, appendErr := appendReceiveWALNotificationsLocked(walPath, account, batch)
+	if appendErr != nil {
+		b.logger.Warn().Err(appendErr).Msg("Failed to persist signal-cli daemon batch to WAL — trying direct ingress with in-memory fallback")
 	}
 	if !wrote {
 		return nil
 	}
 	// If a durable v2 observer was detached ahead of poller Stop (e.g.
 	// run.coordinate unregistering or Supervisor retiring a generation), keep
-	// the batch in the WAL instead of dropping v2 ingress and deleting WAL.
+	// the batch in the WAL (or in-memory fallback if disk WAL append failed).
 	if active, hadObserver := b.ingressObserverState(); hadObserver && !active {
+		if appendErr != nil {
+			b.retainMemoryWALNotificationsLocked(account, batch)
+		}
 		b.walRetained.Store(true)
 		return nil
 	}
-	hadPriorRetained := b.walRetained.Load()
+	hadPriorRetained := b.walRetained.Load() || len(b.walMemory) > 0
 	batchRejected := false
+	var unpersisted []daemonReceiveNotification
 	for _, item := range batch {
 		line := bytes.TrimSpace(item.Line)
 		if len(line) == 0 {
@@ -878,11 +1160,17 @@ func (b *Bridge) handleDaemonReceiveBatch(account string, batch []daemonReceiveN
 		}
 		if b.shouldPreserveWAL(rejectBefore) {
 			batchRejected = true
+			if appendErr != nil {
+				unpersisted = append(unpersisted, item)
+			}
 		}
 	}
-	if batchRejected || hadPriorRetained {
+	if len(unpersisted) > 0 {
+		b.retainMemoryWALNotificationsLocked(account, unpersisted)
+	}
+	if batchRejected || hadPriorRetained || len(b.walMemory) > 0 {
 		b.walRetained.Store(true)
-	} else {
+	} else if appendErr == nil {
 		_ = os.Remove(walPath)
 	}
 	return nil
@@ -956,10 +1244,11 @@ type jsonRPCConn struct {
 	configDir string
 	tracker   *daemonStderrTracker
 
-	writeSem  chan struct{}
-	nextID    atomic.Uint64
-	pendingMu sync.Mutex
-	pending   map[string]chan rpcCallResult
+	writeSem    chan struct{}
+	writeClosed atomic.Bool
+	nextID      atomic.Uint64
+	pendingMu   sync.Mutex
+	pending     map[string]chan rpcCallResult
 
 	// Decouple reading from receiveCh/stderr waits so bursty receive traffic
 	// never blocks concurrent RPC responses on readLoop.
@@ -1048,24 +1337,46 @@ func (c *jsonRPCConn) FlushNotifications(ctx context.Context) error {
 	}
 }
 
-func (c *jsonRPCConn) abortIO() {
+func (c *jsonRPCConn) beginWriteShutdown(stdio *stdioTransport) {
+	c.writeClosed.Store(true)
+	if stdio != nil {
+		_ = stdio.CloseWrite()
+		return
+	}
+	if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
 	if c.conn != nil {
 		_ = c.conn.Close()
 	}
-	c.failPending(net.ErrClosed)
 }
 
-// drainAndClose closes the write stream so no new RPCs are issued, waits for
-// readLoop/forwardLoop to finish delivering queued notifications through EOF
-// (bounded by ctx), and then force-closes the transport and channels.
-func (c *jsonRPCConn) drainAndClose(ctx context.Context, stdio *stdioTransport) {
-	if stdio != nil {
-		_ = stdio.CloseWrite()
-	} else if c.conn != nil {
-		_ = c.conn.Close()
-	}
-	c.failPending(net.ErrClosed)
+func (c *jsonRPCConn) abortWriteStream() {
+	c.beginWriteShutdown(nil)
+}
 
+// waitReaderAndClose stops accepting writes and waits for readLoop to hit EOF
+// so in-flight RPC responses and buffered notifications flush completely
+// before any forced read close (reserved only if ctx expires).
+func (c *jsonRPCConn) waitReaderAndClose(ctx context.Context, stdio *stdioTransport) {
+	c.beginWriteShutdown(stdio)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-c.readerDoneCh:
+	case <-ctx.Done():
+		if stdio != nil {
+			_ = stdio.CloseRead()
+		} else if c.conn != nil {
+			_ = c.conn.Close()
+		}
+		<-c.readerDoneCh
+	}
+}
+
+func (c *jsonRPCConn) finishForwardAndClose(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1079,6 +1390,7 @@ func (c *jsonRPCConn) drainAndClose(ctx context.Context, stdio *stdioTransport) 
 func (c *jsonRPCConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.writeClosed.Store(true)
 		close(c.closedCh)
 		if c.conn != nil {
 			err = c.conn.Close()
@@ -1096,11 +1408,14 @@ func (c *jsonRPCConn) Call(ctx context.Context, method string, params any) (json
 	if err := ctx.Err(); err != nil {
 		return nil, wrapDaemonPreWriteError(err)
 	}
+	if c.writeClosed.Load() {
+		return nil, wrapDaemonPreWriteError(net.ErrClosed)
+	}
 
 	id := strconv.FormatUint(c.nextID.Add(1), 10)
 	respCh := make(chan rpcCallResult, 1)
 	c.pendingMu.Lock()
-	if c.pending == nil {
+	if c.pending == nil || c.writeClosed.Load() {
 		c.pendingMu.Unlock()
 		return nil, wrapDaemonPreWriteError(net.ErrClosed)
 	}
@@ -1156,6 +1471,9 @@ func (c *jsonRPCConn) Call(ctx context.Context, method string, params any) (json
 }
 
 func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
+	if c.writeClosed.Load() {
+		return wrapDaemonPreWriteError(net.ErrClosed)
+	}
 	payload := append(bytes.Clone(reqBytes), '\n')
 	select {
 	case c.writeSem <- struct{}{}:
@@ -1168,6 +1486,9 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	}
 	defer func() { <-c.writeSem }()
 
+	if c.writeClosed.Load() {
+		return wrapDaemonPreWriteError(net.ErrClosed)
+	}
 	if err := ctx.Err(); err != nil {
 		return wrapDaemonPreWriteError(err)
 	}
@@ -1177,41 +1498,79 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	}
 	// Set the initial deadline BEFORE registering AfterFunc so a concurrent
 	// cancel callback setting time.Now() can never be overwritten by deadline.
-	_ = c.conn.SetWriteDeadline(deadline)
-	var armed atomic.Bool
-	armed.Store(true)
-	afterDone := make(chan struct{})
-	stopAfter := context.AfterFunc(ctx, func() {
-		if armed.Swap(false) {
-			_ = c.conn.SetWriteDeadline(time.Now())
-		}
-		close(afterDone)
-	})
-	n, writeErr := c.conn.Write(payload)
-	if !stopAfter() {
-		<-afterDone
-	} else {
-		armed.Store(false)
-	}
-	if writeErr != nil {
-		// Abort I/O so partial NDJSON framing cannot linger, while letting
-		// readLoop exit and forwardLoop drain already-received rawQueue items.
-		c.abortIO()
-		var resolvedErr error
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			resolvedErr = ctxErr
-		} else if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
-			resolvedErr = context.DeadlineExceeded
+	deadlineErr := c.conn.SetWriteDeadline(deadline)
+	var n int
+	var writeErr error
+	if deadlineErr == nil {
+		var armed atomic.Bool
+		armed.Store(true)
+		afterDone := make(chan struct{})
+		stopAfter := context.AfterFunc(ctx, func() {
+			if armed.Swap(false) {
+				_ = c.conn.SetWriteDeadline(time.Now())
+			}
+			close(afterDone)
+		})
+		n, writeErr = c.conn.Write(payload)
+		if !stopAfter() {
+			<-afterDone
 		} else {
-			resolvedErr = writeErr
+			armed.Store(false)
 		}
-		if n == 0 {
-			return wrapDaemonPreWriteError(resolvedErr)
+		if writeErr == nil {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return nil
 		}
-		return resolvedErr
+	} else {
+		type writeRes struct {
+			n   int
+			err error
+		}
+		writeCh := make(chan writeRes, 1)
+		go func() {
+			wn, werr := c.conn.Write(payload)
+			writeCh <- writeRes{n: wn, err: werr}
+		}()
+		rem := time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case res := <-writeCh:
+			timer.Stop()
+			n, writeErr = res.n, res.err
+			if writeErr == nil {
+				return nil
+			}
+		case <-ctx.Done():
+			timer.Stop()
+			c.abortWriteStream()
+			return wrapDaemonPreWriteError(ctx.Err())
+		case <-timer.C:
+			c.abortWriteStream()
+			if hasDeadline {
+				return wrapDaemonPreWriteError(context.DeadlineExceeded)
+			}
+			return wrapDaemonPreWriteError(os.ErrDeadlineExceeded)
+		}
 	}
-	_ = c.conn.SetWriteDeadline(time.Time{})
-	return nil
+
+	// Close only the write side so readLoop keeps draining unread stdout frames
+	// and responses through EOF instead of discarding buffered data.
+	c.abortWriteStream()
+	var resolvedErr error
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		resolvedErr = ctxErr
+	} else if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		resolvedErr = context.DeadlineExceeded
+	} else {
+		resolvedErr = writeErr
+	}
+	if n == 0 {
+		return wrapDaemonPreWriteError(resolvedErr)
+	}
+	return resolvedErr
 }
 
 func (c *jsonRPCConn) readLoop() {
@@ -1401,8 +1760,10 @@ func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonRec
 	notif := daemonReceiveNotification{Line: bytes.Clone(line), Exception: exc}
 	if c.tracker != nil && len(line) > 0 {
 		if _, env, err := ParseReceiveEnvelope("", line); err == nil {
-			if missing := c.missingAttachmentIDs(envelopeAttachmentIDs(&env)); len(missing) > 0 {
+			if missing := c.missingOrIncompleteAttachments(envelopeAttachments(&env)); len(missing) > 0 {
 				notif.AttachmentErrors = c.tracker.waitAndTakeForEnvelope(&env, len(missing), daemonAttachmentStderrWait, c.closedCh)
+			} else if len(envelopeAttachments(&env)) > 0 {
+				notif.AttachmentErrors = c.tracker.takeRecordedForEnvelope(&env)
 			}
 		}
 	}
@@ -1410,29 +1771,40 @@ func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonRec
 }
 
 func (c *jsonRPCConn) missingAttachmentIDs(ids []string) []string {
-	if len(ids) == 0 || c.configDir == "" {
-		return ids
+	atts := make([]signalAttachment, 0, len(ids))
+	for _, id := range ids {
+		atts = append(atts, signalAttachment{ID: id})
+	}
+	return c.missingOrIncompleteAttachments(atts)
+}
+
+func (c *jsonRPCConn) missingOrIncompleteAttachments(atts []signalAttachment) []string {
+	if len(atts) == 0 {
+		return nil
+	}
+	if c.configDir == "" {
+		return envelopeAttachmentIDs(&signalEnvelope{DataMessage: &signalDataMessage{Attachments: atts}})
 	}
 	attachmentsDir := filepath.Join(c.configDir, "attachments")
 	var missing []string
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
+	for _, att := range atts {
+		id := strings.TrimSpace(att.ID)
 		if id == "" {
 			continue
 		}
-		found := false
+		complete := false
 		for _, candidate := range []string{id, sanitizeSignalAttachmentID(id)} {
 			base := filepath.Base(candidate)
 			if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
 				continue
 			}
 			info, err := os.Stat(filepath.Join(attachmentsDir, base))
-			if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-				found = true
+			if err == nil && info.Mode().IsRegular() && info.Size() > 0 && (att.Size == nil || *att.Size <= 0 || info.Size() >= *att.Size) {
+				complete = true
 				break
 			}
 		}
-		if !found {
+		if !complete {
 			missing = append(missing, id)
 		}
 	}
@@ -1644,6 +2016,26 @@ func (t *daemonStderrTracker) waitAndTakeForEnvelope(
 			return matched
 		}
 	}
+}
+
+func (t *daemonStderrTracker) takeRecordedForEnvelope(env *signalEnvelope) map[string]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.attActive && envMatchesAttachmentID(env, t.attID) {
+		t.finalizeAttLocked()
+	}
+	matched := t.failures.forEnvelope(env)
+	if len(matched) == 0 {
+		return nil
+	}
+	for id := range matched {
+		delete(t.failures, id)
+		if dot := strings.LastIndexByte(id, '.'); dot > 0 {
+			delete(t.failures, id[:dot])
+		}
+	}
+	t.compactFailureOrderLocked()
+	return matched
 }
 
 func (t *daemonStderrTracker) tryTakeForEnvelope(

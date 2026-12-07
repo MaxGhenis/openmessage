@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -1034,94 +1035,118 @@ func TestDaemonPreDispatchAccountErrorsAndPoisonDedupe(t *testing.T) {
 	})
 }
 
-func TestProcessDaemonSignalsBeforeClosingPipeAndReapsWaitError(t *testing.T) {
+func TestProcessDaemonClosesStdinFirstAndEscalatesToSIGTERM(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns child helper process")
 	}
 	if runtime.GOOS == "windows" {
 		t.Skip("SIGTERM is Unix-specific")
 	}
-	markerPath := filepath.Join(t.TempDir(), "sigterm-order.txt")
-	cmd := exec.Command(os.Args[0], "-test.run=TestHelperSignalDaemonProcess")
-	cmd.Env = append(os.Environ(),
-		"GO_WANT_HELPER_SIGNAL_DAEMON=1",
-		"HELPER_MARKER_PATH="+markerPath,
-	)
-	configureDaemonCmdSysProcAttr(cmd)
+	runCase := func(t *testing.T, ignoreStdin bool, wantMarker string) {
+		t.Helper()
+		markerPath := filepath.Join(t.TempDir(), "sigterm-order.txt")
+		cmd := exec.Command(os.Args[0], "-test.run=TestHelperSignalDaemonProcess")
+		env := append(os.Environ(),
+			"GO_WANT_HELPER_SIGNAL_DAEMON=1",
+			"HELPER_MARKER_PATH="+markerPath,
+		)
+		if ignoreStdin {
+			env = append(env, "HELPER_IGNORE_STDIN_EOF=1")
+		}
+		cmd.Env = env
+		configureDaemonCmdSysProcAttr(cmd)
 
-	stdinR, stdinW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdin = stdinR
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	_ = stdinR.Close()
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stderrR, stderrW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stdin = stdinR
+		cmd.Stdout = stdoutW
+		cmd.Stderr = stderrW
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
 
-	waitDone := make(chan struct{})
-	stderrDone := make(chan struct{})
-	tracker := newDaemonStderrTracker()
-	go func() {
-		defer close(stderrDone)
-		tracker.consume(stderrR)
-	}()
-
-	stdio := newStdioTransport(stdoutR, stdinW)
-	pd := &processDaemon{
-		cmd:         cmd,
-		stdio:       stdio,
-		stderrR:     stderrR,
-		stderrDone:  stderrDone,
-		tracker:     tracker,
-		waitDone:    waitDone,
-		jsonRPCConn: newJSONRPCConn(stdio, t.TempDir(), tracker),
-	}
-	go func() {
-		pd.waitErr = cmd.Wait()
-		close(waitDone)
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if _, err := pd.Call(ctx, "ping", nil); err != nil {
-		_ = pd.Close(context.Background())
-		t.Fatalf("helper ping failed: %v", err)
-	}
-
-	var raceWG sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		raceWG.Add(1)
+		waitDone := make(chan struct{})
+		stderrDone := make(chan struct{})
+		tracker := newDaemonStderrTracker()
 		go func() {
-			defer raceWG.Done()
-			_ = pd.WaitError()
+			defer close(stderrDone)
+			tracker.consume(stderrR)
 		}()
+
+		procTree := newDaemonProcessTree()
+		procTree.attach(cmd)
+		stdio := newStdioTransport(stdoutR, stdinW)
+		pd := &processDaemon{
+			cmd:         cmd,
+			stdio:       stdio,
+			procTree:    procTree,
+			stderrR:     stderrR,
+			stderrDone:  stderrDone,
+			tracker:     tracker,
+			waitDone:    waitDone,
+			jsonRPCConn: newJSONRPCConn(stdio, t.TempDir(), tracker),
+		}
+		go func() {
+			pd.waitErr = cmd.Wait()
+			close(waitDone)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := pd.Call(ctx, "ping", nil); err != nil {
+			_ = pd.Close(context.Background())
+			t.Fatalf("helper ping failed: %v", err)
+		}
+
+		var raceWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			raceWG.Add(1)
+			go func() {
+				defer raceWG.Done()
+				_ = pd.WaitError()
+			}()
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer closeCancel()
+		closeErr := pd.Close(closeCtx)
+		raceWG.Wait()
+
+		raw, readErr := os.ReadFile(markerPath)
+		if readErr != nil || strings.TrimSpace(string(raw)) != wantMarker {
+			t.Fatalf("helper marker = (%q, %v), want %s", string(raw), readErr, wantMarker)
+		}
+		if closeErr == nil || pd.WaitError() == nil {
+			t.Fatalf("closeErr=%v waitErr=%v, want non-nil helper exit error", closeErr, pd.WaitError())
+		}
+		if _, fdErr := pd.stderrR.Read(make([]byte, 1)); !errors.Is(fdErr, os.ErrClosed) {
+			t.Fatalf("stderrR after Close() read err = %v, want os.ErrClosed (P2-2)", fdErr)
+		}
 	}
 
-	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer closeCancel()
-	closeErr := pd.Close(closeCtx)
-	raceWG.Wait()
+	t.Run("closes stdin first cleanly", func(t *testing.T) {
+		runCase(t, false, "STDIN_CLOSED_FIRST")
+	})
 
-	raw, readErr := os.ReadFile(markerPath)
-	if readErr != nil || strings.TrimSpace(string(raw)) != "SIGTERM_WITH_OPEN_PIPE" {
-		t.Fatalf("helper marker = (%q, %v), want SIGTERM_WITH_OPEN_PIPE", string(raw), readErr)
-	}
-	if closeErr == nil || pd.WaitError() == nil {
-		t.Fatalf("closeErr=%v waitErr=%v, want non-nil helper exit error 7", closeErr, pd.WaitError())
-	}
+	t.Run("escalates to SIGTERM when child ignores stdin EOF", func(t *testing.T) {
+		origStdinGrace := daemonStdinCloseGrace
+		daemonStdinCloseGrace = 25 * time.Millisecond
+		t.Cleanup(func() { daemonStdinCloseGrace = origStdinGrace })
+		runCase(t, true, "SIGTERM_ON_ESCALATION")
+	})
 }
 
 func TestHelperSignalDaemonProcess(t *testing.T) {
@@ -1150,15 +1175,22 @@ func TestHelperSignalDaemonProcess(t *testing.T) {
 		}
 	}()
 
-	select {
-	case <-sigCh:
-		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("SIGTERM_WITH_OPEN_PIPE"), 0o600)
-		os.Exit(7)
-	case <-stdinClosed:
-		_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("STDIN_CLOSED_FIRST"), 0o600)
-		os.Exit(8)
-	case <-time.After(5 * time.Second):
-		os.Exit(9)
+	ignoreStdin := os.Getenv("HELPER_IGNORE_STDIN_EOF") == "1"
+	for {
+		select {
+		case <-sigCh:
+			_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("SIGTERM_ON_ESCALATION"), 0o600)
+			os.Exit(7)
+		case <-stdinClosed:
+			if ignoreStdin {
+				stdinClosed = nil
+				continue
+			}
+			_ = os.WriteFile(os.Getenv("HELPER_MARKER_PATH"), []byte("STDIN_CLOSED_FIRST"), 0o600)
+			os.Exit(8)
+		case <-time.After(5 * time.Second):
+			os.Exit(9)
+		}
 	}
 }
 
@@ -2379,6 +2411,728 @@ func TestPR328ReviewFixesCoverage(t *testing.T) {
 		bridge.wg.Wait()
 		if _, err := os.Stat(staging); err != nil {
 			t.Fatalf("maybeSweepTmp removed attachment staging temp during active run: %v", err)
+		}
+	})
+}
+
+type splitErrNoDeadlineTransport struct {
+	r         *io.PipeReader
+	w         *io.PipeWriter
+	failWrite error
+}
+
+func (t *splitErrNoDeadlineTransport) Read(p []byte) (int, error) { return t.r.Read(p) }
+func (t *splitErrNoDeadlineTransport) Write(p []byte) (int, error) {
+	if t.failWrite != nil {
+		return 0, t.failWrite
+	}
+	return t.w.Write(p)
+}
+func (t *splitErrNoDeadlineTransport) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
+func (t *splitErrNoDeadlineTransport) CloseWrite() error               { return t.w.Close() }
+func (t *splitErrNoDeadlineTransport) CloseRead() error                { return t.r.Close() }
+func (t *splitErrNoDeadlineTransport) Close() error {
+	return errors.Join(t.CloseWrite(), t.CloseRead())
+}
+
+func TestPR328Round2ReviewFixesCoverage(t *testing.T) {
+	t.Run("P0-2a shutdownAndDrain preserves rawQueue frames past flush deadline after stdout EOF", func(t *testing.T) {
+		origFlush, origGrace := daemonFlushTimeout, daemonStopGrace
+		daemonFlushTimeout = 10 * time.Millisecond
+		daemonStopGrace = 30 * time.Millisecond
+		t.Cleanup(func() {
+			daemonFlushTimeout = origFlush
+			daemonStopGrace = origGrace
+		})
+
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+		})
+
+		stdio := newStdioTransport(stdoutR, stdinW)
+		rpc := newJSONRPCConn(stdio, t.TempDir(), newDaemonStderrTracker())
+		pd := &processDaemon{jsonRPCConn: rpc, stdio: stdio, tracker: rpc.tracker}
+
+		const totalFrames = 6
+		go func() {
+			reader := bufio.NewReader(stdinR)
+			for {
+				line, err := reader.ReadBytes('\n')
+				if err != nil {
+					_ = stdoutW.Close()
+					return
+				}
+				var req struct {
+					Method string `json:"method"`
+					ID     string `json:"id"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					continue
+				}
+				switch req.Method {
+				case "listAccounts":
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+				case "listContacts", "listGroups":
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []any{}})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+				case "subscribeReceive":
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 1})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+				case "unsubscribeReceive":
+					for i := 0; i < totalFrames; i++ {
+						// Missing attachment forces forwardLoop to wait daemonAttachmentStderrWait (50ms) per item:
+						// 6 * 50ms = 300ms >> daemonFlushTimeout (10ms) even after stdout EOF.
+						notif, _ := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "receive",
+							"params": map[string]any{
+								"subscription": 1,
+								"result": map[string]any{
+									"account": "+15551230000",
+									"envelope": map[string]any{
+										"source":    "+15557654321",
+										"timestamp": 1700000100000 + int64(i),
+										"dataMessage": map[string]any{
+											"timestamp":   1700000100000 + int64(i),
+											"message":     fmt.Sprintf("slow-wal-%d", i),
+											"attachments": []map[string]any{{"id": fmt.Sprintf("miss-%d.png", i), "contentType": "image/png"}},
+										},
+									},
+								},
+							},
+						})
+						_, _ = stdoutW.Write(append(notif, '\n'))
+					}
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+					_ = stdoutW.Close()
+					return
+				}
+			}
+		}()
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		var obsMu sync.Mutex
+		var obsCount int
+		unreg := bridge.ObserveIngressLine(func(IngressLine) {
+			obsMu.Lock()
+			obsCount++
+			obsMu.Unlock()
+		})
+		defer unreg()
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return pd, nil })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		run, err := bridge.StartPoller(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		<-run.Ready()
+		cancel()
+		<-run.Done()
+
+		bridge.drainReceiveWAL("+15551230000")
+		obsMu.Lock()
+		gotObs := obsCount
+		obsMu.Unlock()
+		if gotObs != totalFrames {
+			t.Fatalf("replayed %d of %d frames after stdout EOF and flush deadline", gotObs, totalFrames)
+		}
+	})
+
+	t.Run("P0-2b write error closes only write side leaving stdout notifications readable", func(t *testing.T) {
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+		tr := &splitErrNoDeadlineTransport{r: stdoutR, w: stdinW, failWrite: errors.New("broken stdin")}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+
+		if _, err := rpc.Call(context.Background(), "send", nil); !isDaemonPreWriteError(err) {
+			t.Fatalf("failed stdin Write err = %v, want pre-write error", err)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "receive",
+			"params": map[string]any{
+				"subscription": 1,
+				"result": map[string]any{
+					"account":  "+15551230000",
+					"envelope": map[string]any{"source": "+15557654321", "timestamp": 1700000101000, "dataMessage": map[string]any{"timestamp": 1700000101000, "message": "still-unread-on-stdout"}},
+				},
+			},
+		})
+		_, _ = stdoutW.Write(append(payload, '\n'))
+		select {
+		case notif := <-rpc.ReceiveNotifications():
+			if !bytes.Contains(notif.Line, []byte("still-unread-on-stdout")) {
+				t.Fatalf("unexpected notification = %s", notif.Line)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("stdout closed prematurely after stdin write error")
+		}
+	})
+
+	t.Run("P1-3 WAL retry timer survives two consecutive failure and recovery cycles", func(t *testing.T) {
+		origRetry := walRetryInitialDelay
+		walRetryInitialDelay = 20 * time.Millisecond
+		t.Cleanup(func() { walRetryInitialDelay = origRetry })
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		var failIngress atomic.Bool
+		var obsMu sync.Mutex
+		var observed []string
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if failIngress.Load() {
+				bridge.ReportIngressError(errors.New("transient cycle failure"))
+				return
+			}
+			obsMu.Lock()
+			observed = append(observed, string(line.Line))
+			obsMu.Unlock()
+		})
+		defer unreg()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		run, err := bridge.StartPoller(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		defer func() { cancel(); <-run.Done() }()
+		<-run.Ready()
+
+		for cycle := 1; cycle <= 2; cycle++ {
+			failIngress.Store(true)
+			msg := fmt.Sprintf("wal-cycle-%d", cycle)
+			daemon.notifCh <- daemonReceiveNotification{
+				Line: []byte(fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":%d,"dataMessage":{"timestamp":%d,"message":%q}}}`, 1700000102000+int64(cycle), 1700000102000+int64(cycle), msg)),
+			}
+			waitForCondition(t, time.Second, func() bool { return bridge.walRetained.Load() })
+			failIngress.Store(false)
+			waitForCondition(t, 2*time.Second, func() bool {
+				obsMu.Lock()
+				defer obsMu.Unlock()
+				return !bridge.walRetained.Load() && len(observed) == cycle && strings.Contains(observed[cycle-1], msg)
+			})
+		}
+	})
+
+	t.Run("P1-4 pending RPC buffered in stdout completes before EOF during shutdown", func(t *testing.T) {
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+		})
+
+		stdio := newStdioTransport(stdoutR, stdinW)
+		rpc := newJSONRPCConn(stdio, t.TempDir(), newDaemonStderrTracker())
+		pd := &processDaemon{jsonRPCConn: rpc, stdio: stdio, tracker: rpc.tracker}
+
+		sendSaw := make(chan struct{})
+		closeProceed := make(chan struct{})
+		go func() {
+			reader := bufio.NewReader(stdinR)
+			var sendID string
+			for {
+				line, err := reader.ReadBytes('\n')
+				if err != nil {
+					if sendID != "" {
+						// Reply to the in-flight send RIGHT before closing stdout on EOF.
+						resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": sendID, "result": map[string]any{"timestamp": 1700000103000}})
+						_, _ = stdoutW.Write(append(resp, '\n'))
+					}
+					_ = stdoutW.Close()
+					return
+				}
+				var req struct {
+					Method string `json:"method"`
+					ID     string `json:"id"`
+				}
+				if json.Unmarshal(line, &req) == nil && req.Method == "send" {
+					sendID = req.ID
+					close(sendSaw)
+					<-closeProceed
+				}
+			}
+		}()
+
+		sendDone := make(chan error, 1)
+		var sendRes json.RawMessage
+		go func() {
+			var err error
+			sendRes, err = pd.Call(context.Background(), "send", map[string]any{"message": "late-response"})
+			sendDone <- err
+		}()
+		<-sendSaw
+		close(closeProceed)
+		if closeErr := pd.Close(context.Background()); closeErr != nil {
+			t.Fatalf("Close(): %v", closeErr)
+		}
+		if callErr := <-sendDone; callErr != nil || !strings.Contains(string(sendRes), "1700000103000") {
+			t.Fatalf("in-flight send across shutdown = (%s, %v), want completed response before EOF", sendRes, callErr)
+		}
+	})
+
+	t.Run("P1-5 failed WAL append retains frames in memory and replays once writable", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		cfgDir := t.TempDir()
+		bridge := &Bridge{account: "+15551230000", configDir: cfgDir, store: store, logger: zerolog.Nop()}
+		// Block WAL writes by creating a directory where the WAL file belongs.
+		if err := os.MkdirAll(bridge.receiveWALPath(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		failObserver := true
+		var obs []string
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if failObserver {
+				bridge.ReportIngressError(errors.New("v2 busy"))
+				return
+			}
+			obs = append(obs, string(line.Line))
+		})
+		defer unreg()
+
+		batch := []daemonReceiveNotification{{
+			Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000104001,"dataMessage":{"timestamp":1700000104001,"message":"memory-retained"}}}`),
+		}}
+		if err := bridge.handleDaemonReceiveBatch("+15551230000", batch); err != nil {
+			t.Fatalf("handleDaemonReceiveBatch(): %v", err)
+		}
+		if !bridge.walRetained.Load() || len(bridge.walMemory) != 1 {
+			t.Fatalf("expected in-memory WAL retention, walRetained=%v walMemory=%d", bridge.walRetained.Load(), len(bridge.walMemory))
+		}
+
+		_ = os.Remove(bridge.receiveWALPath())
+		failObserver = false
+		bridge.drainReceiveWAL("+15551230000")
+		if bridge.walRetained.Load() || len(bridge.walMemory) != 0 || len(obs) != 1 || !strings.Contains(obs[0], "memory-retained") {
+			t.Fatalf("memory WAL recovery = (retained=%v mem=%d obs=%v)", bridge.walRetained.Load(), len(bridge.walMemory), obs)
+		}
+	})
+
+	t.Run("P1-6 recovery queue replay retains record when v2 ingress rejects", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		line := []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000105001,"dataMessage":{"timestamp":1700000105001,"message":"recovery-v2-reject"}}}`)
+		if err := bridge.appendReceiveRecoveryRecord("+15551230000", line, "test", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		failV2 := true
+		unreg := bridge.ObserveIngressLine(func(IngressLine) {
+			if failV2 {
+				bridge.ReportIngressError(errors.New("v2 stale gen"))
+			}
+		})
+		defer unreg()
+
+		bridge.replayReceiveRecoveryQueue("+15551230000")
+		if _, statErr := os.Stat(bridge.receiveRecoveryPath()); statErr != nil {
+			t.Fatalf("recovery queue dropped despite v2 rejection: %v", statErr)
+		}
+
+		failV2 = false
+		bridge.replayReceiveRecoveryQueue("+15551230000")
+		if _, statErr := os.Stat(bridge.receiveRecoveryPath()); !os.IsNotExist(statErr) {
+			t.Fatalf("recovery queue still present after clean replay: %v", statErr)
+		}
+	})
+
+	t.Run("P1-8 exclusive config lock blocks second starter without sweeping or killing", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		lock, err := acquireSignalConfigLock(cfgDir)
+		if err != nil {
+			t.Fatalf("acquireSignalConfigLock(): %v", err)
+		}
+		defer lock.Close()
+
+		pidPath := filepath.Join(cfgDir, daemonPIDFileName)
+		if err := os.WriteFile(pidPath, []byte(`{"pid":999998,"configDir":"`+cfgDir+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		attDir := filepath.Join(cfgDir, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		staging := filepath.Join(attDir, "staging.123.tmp")
+		if err := os.WriteFile(staging, []byte("part"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * signalRunTmpMaxAge)
+		_ = os.Chtimes(staging, old, old)
+
+		bridge := &Bridge{account: "+15551230000", configDir: cfgDir, logger: zerolog.Nop()}
+		var starts atomic.Int32
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			starts.Add(1)
+			return newFakeSignalDaemon("+15551230000"), nil
+		})
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit := <-run.Done()
+		if exit.Kind != PollerFailureTransient || !strings.Contains(exit.Err.Error(), "locked") {
+			t.Fatalf("locked config start = %+v, want transient lock error", exit)
+		}
+		if starts.Load() != 0 {
+			t.Fatalf("starter called %d times despite active config lock", starts.Load())
+		}
+		if _, err := os.Stat(pidPath); err != nil {
+			t.Fatalf("pid file touched by locked contender: %v", err)
+		}
+		if _, err := os.Stat(staging); err != nil {
+			t.Fatalf("attachment staging swept before acquiring exclusive lock: %v", err)
+		}
+	})
+
+	t.Run("P1-8b Close cleans leaked descendant processes after wrapper exit", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX process-group check")
+		}
+		cmd := exec.Command("sh", "-c", "sleep 30 </dev/null >/dev/null 2>&1 & exit 0")
+		configureDaemonCmdSysProcAttr(cmd)
+		procTree := newDaemonProcessTree()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		procTree.attach(cmd)
+		pid := cmd.Process.Pid
+		waitDone := make(chan struct{})
+		pd := &processDaemon{cmd: cmd, procTree: procTree, waitDone: waitDone}
+		go func() {
+			pd.waitErr = cmd.Wait()
+			close(waitDone)
+		}()
+		<-waitDone
+		_ = pd.Close(context.Background())
+		if isProcessGroupAlive(pid) {
+			t.Fatalf("descendant process group -%d survived Close()", pid)
+		}
+	})
+
+	t.Run("P1-9 sweepSignalTmpRoot validates root and ignores unrecognized entries", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink/uid checks apply on Unix")
+		}
+		baseTmp := t.TempDir()
+		t.Setenv("TMPDIR", baseTmp)
+		victim := filepath.Join(baseTmp, "victim-sweep")
+		victimRun := filepath.Join(victim, "run-123-old")
+		if err := os.MkdirAll(victimRun, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * signalRunTmpMaxAge)
+		_ = os.Chtimes(victimRun, old, old)
+		if err := os.Symlink(victim, signalTmpRoot()); err != nil {
+			t.Fatal(err)
+		}
+		sweepSignalTmpRoot(zerolog.Nop(), signalRunTmpMaxAge)
+		if _, err := os.Stat(victimRun); err != nil {
+			t.Fatalf("sweepSignalTmpRoot followed symlink root: %v", err)
+		}
+
+		// Now test real private root with recognized vs unrecognized entries.
+		t.Setenv("TMPDIR", t.TempDir())
+		root := signalTmpRoot()
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		probeOld := filepath.Join(root, "probe-old")
+		unknownDir := filepath.Join(root, "custom-keep-dir")
+		unknownFile := filepath.Join(root, "custom-keep.sock")
+		for _, d := range []string{probeOld, unknownDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(d, old, old)
+		}
+		if err := os.WriteFile(unknownFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(unknownFile, old, old)
+
+		sweepSignalTmpRoot(zerolog.Nop(), signalRunTmpMaxAge)
+		if _, err := os.Stat(probeOld); !os.IsNotExist(err) {
+			t.Fatalf("stale probe dir should be swept: %v", err)
+		}
+		if _, err := os.Stat(unknownDir); err != nil {
+			t.Fatalf("unrecognized dir inside root should not be swept: %v", err)
+		}
+		if _, err := os.Stat(unknownFile); err != nil {
+			t.Fatalf("non-s- prefixed file should not be swept: %v", err)
+		}
+	})
+
+	t.Run("P1-10a startup metadata failure aborts before WAL replay and subscribe", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop(), contactByACI: map[string]string{}}
+		if wrote, err := appendReceiveWALNotifications(bridge.receiveWALPath(), "+15551230000", []daemonReceiveNotification{{
+			Line: []byte(`{"account":"+15551230000","envelope":{"sourceUuid":"aci-meta","timestamp":1700000106001,"dataMessage":{"timestamp":1700000106001,"message":"wait-for-contacts"}}}`),
+		}}); !wrote || err != nil {
+			t.Fatal(err)
+		}
+
+		daemon := newFakeSignalDaemon("+15551230000")
+		var subCalls atomic.Int32
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			switch method {
+			case "listContacts":
+				return nil, errors.New("listContacts timed out"), true
+			case "subscribeReceive":
+				subCalls.Add(1)
+			}
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit := <-run.Done()
+		if exit.Kind != PollerFailureTransient || !strings.Contains(exit.Err.Error(), "refresh Signal metadata") {
+			t.Fatalf("metadata failure exit = %+v, want transient refresh error", exit)
+		}
+		if subCalls.Load() != 0 {
+			t.Fatalf("subscribeReceive called %d times despite metadata error", subCalls.Load())
+		}
+		if _, err := os.Stat(bridge.receiveWALPath()); err != nil {
+			t.Fatalf("WAL should stay un-drained when contact cache failed to load: %v", err)
+		}
+	})
+
+	t.Run("P1-10b heartbeat renews subscription periodically and detects renewal failure", func(t *testing.T) {
+		origRenew := daemonSubscriptionRenewEvery
+		daemonSubscriptionRenewEvery = 25 * time.Millisecond
+		t.Cleanup(func() { daemonSubscriptionRenewEvery = origRenew })
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		var subCount atomic.Int32
+		var unsubCount atomic.Int32
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			switch method {
+			case "unsubscribeReceive":
+				unsubCount.Add(1)
+			case "subscribeReceive":
+				if n := subCount.Add(1); n >= 3 {
+					return nil, errors.New("receive thread dead"), true
+				}
+			}
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit := <-run.Done()
+		if exit.Kind != PollerFailureTransient || !strings.Contains(exit.Err.Error(), "receive thread dead") {
+			t.Fatalf("renewal failure exit = %+v, want transient renewal error", exit)
+		}
+		if subCount.Load() < 3 || unsubCount.Load() < 2 {
+			t.Fatalf("expected periodic renewal sub=%d unsub=%d", subCount.Load(), unsubCount.Load())
+		}
+	})
+
+	t.Run("P1-10c truncated attachment correlates stderr and WAL checkpoint preserves causes", func(t *testing.T) {
+		cfg := t.TempDir()
+		attDir := filepath.Join(cfg, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attDir, "trunc-att.png"), []byte("half"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		declaredSize := int64(100)
+		rpc := &jsonRPCConn{configDir: cfg}
+		missing := rpc.missingOrIncompleteAttachments([]signalAttachment{{ID: "trunc-att.png", Size: &declaredSize}})
+		if !slices.Equal(missing, []string{"trunc-att.png"}) {
+			t.Fatalf("missingOrIncompleteAttachments(truncated) = %v, want [trunc-att.png]", missing)
+		}
+
+		// Verify WAL checkpoint preserves AttachmentErrors after diagnostic line clears.
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: cfg, store: store, logger: zerolog.Nop()}
+		if wrote, err := appendReceiveWALNotifications(bridge.receiveWALPath(), "+15551230000", []daemonReceiveNotification{
+			{Line: []byte("WARN  AttachmentHelper - Failed to download attachment (ckpt-att), ignoring")},
+			{Line: []byte("java.io.IOException: truncated stream")},
+			{Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000107001,"dataMessage":{"timestamp":1700000107001,"message":"has-att","attachments":[{"id":"ckpt-att.png","contentType":"image/png","size":50}]}}}`)},
+		}); !wrote || err != nil {
+			t.Fatal(err)
+		}
+
+		failV2 := true
+		var capturedErrs map[string]string
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if failV2 {
+				bridge.ReportIngressError(errors.New("transient"))
+				return
+			}
+			capturedErrs = maps.Clone(line.AttachmentErrors)
+		})
+		defer unreg()
+
+		bridge.drainReceiveWAL("+15551230000")
+		failV2 = false
+		bridge.drainReceiveWAL("+15551230000")
+		if got := capturedErrs["ckpt-att.png"]; got != "java.io.IOException: truncated stream" {
+			t.Fatalf("checkpointed AttachmentErrors = %#v, want cause preserved", capturedErrs)
+		}
+	})
+
+	t.Run("P1-10d writeRequest with ErrNoDeadline unblocks on cancel without stalling writeSem", func(t *testing.T) {
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+		// Unread stdinR causes Write on stdinW to block while SetWriteDeadline returns ErrNoDeadline.
+		tr := &splitErrNoDeadlineTransport{r: stdoutR, w: stdinW}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := rpc.Call(ctx, "send", nil)
+		elapsed := time.Since(start)
+		if !isDaemonPreWriteError(err) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked ErrNoDeadline write = %v, want pre-write DeadlineExceeded", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("blocked ErrNoDeadline write took %v", elapsed)
+		}
+	})
+
+	t.Run("P1-10e offline local attachment read succeeds while zero-byte stays unavailable", func(t *testing.T) {
+		cfg := t.TempDir()
+		attDir := filepath.Join(cfg, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attDir, "offline-ok.png"), []byte("offline-png-bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attDir, "offline-empty.png"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		bridge := &Bridge{account: "+15551230000", configDir: cfg, logger: zerolog.Nop()}
+		data, mimeType, err := bridge.DownloadMedia(&db.Message{
+			ConversationID: "signal:+15557654321",
+			MediaID:        "signalatt:offline-ok.png",
+			MimeType:       "image/png",
+		})
+		if err != nil || string(data) != "offline-png-bytes" || mimeType != "image/png" {
+			t.Fatalf("offline DownloadMedia = (%q, %q, %v)", data, mimeType, err)
+		}
+		if _, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "offline-empty.png", "", "+15557654321", false); err == nil {
+			t.Fatal("zero-byte offline attachment unexpectedly succeeded")
+		}
+	})
+
+	t.Run("P2-1 concurrent getAttachment RPCs are bounded", func(t *testing.T) {
+		bridge := &Bridge{account: "+15551230000", connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		var active atomic.Int32
+		var maxSeen atomic.Int32
+		installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			active.Add(-1)
+			return json.RawMessage(`{"data":"aGVsbG8="}`), nil
+		})
+
+		var wg sync.WaitGroup
+		const callers = 12
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _, err := bridge.DownloadMediaRef("+15551230000", "remote", "att.bin", "", "+15557654321", false)
+				if err != nil {
+					t.Errorf("DownloadMediaRef(): %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if maxSeen.Load() > maxConcurrentSignalAttachmentDownloads {
+			t.Fatalf("max concurrent getAttachment calls = %d, want <= %d", maxSeen.Load(), maxConcurrentSignalAttachmentDownloads)
 		}
 	})
 }

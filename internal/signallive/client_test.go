@@ -248,9 +248,13 @@ func TestBridgeSendTextRequestIncludesSignalQuoteArguments(t *testing.T) {
 }
 
 func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T) {
-	allFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
+	allFailedWithNetwork, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
 	if err != nil {
 		t.Fatalf("read all-failed fixture: %v", err)
+	}
+	confirmedFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-invalid-pre-key.json"))
+	if err != nil {
+		t.Fatalf("read invalid-pre-key fixture: %v", err)
 	}
 	malformed, err := os.ReadFile(filepath.Join("testdata", "send-media-unparseable.txt"))
 	if err != nil {
@@ -264,10 +268,16 @@ func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T
 		wantDiagnostics   []string
 	}{
 		{
-			name:              "all recipients failed with RPC response",
-			commandErr:        newDaemonRPCError("exit status 1", allFailed),
+			name:              "all recipients failed with NETWORK_FAILURE stays uncertain",
+			commandErr:        newDaemonRPCError("exit status 1", allFailedWithNetwork),
+			wantNotDispatched: false,
+			wantDiagnostics:   []string{"exit status 1", "NETWORK_FAILURE"},
+		},
+		{
+			name:              "all recipients confirmed unsent without NETWORK_FAILURE",
+			commandErr:        newDaemonRPCError("exit status 1", confirmedFailed),
 			wantNotDispatched: true,
-			wantDiagnostics:   []string{"exit status 1", "UNREGISTERED_FAILURE"},
+			wantDiagnostics:   []string{"exit status 1", "INVALID_PRE_KEY_FAILURE"},
 		},
 		{
 			name:            "malformed successful output",
@@ -280,9 +290,9 @@ func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T
 			wantDiagnostics: []string{"exit status 2", "signal-cli transport failed"},
 		},
 		{
-			name:            "timeout despite all-failed output",
-			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), allFailed)),
-			wantDiagnostics: []string{"context deadline exceeded", "UNREGISTERED_FAILURE"},
+			name:            "timeout despite confirmed all-failed output",
+			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), confirmedFailed)),
+			wantDiagnostics: []string{"context deadline exceeded", "INVALID_PRE_KEY_FAILURE"},
 		},
 	}
 
@@ -502,9 +512,13 @@ func TestBridgeSendMediaRequestStreamsAttachmentAndRemovesTempFileOnSuccess(t *t
 }
 
 func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.T) {
-	allFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
+	allFailedWithNetwork, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
 	if err != nil {
 		t.Fatalf("read all-failed fixture: %v", err)
+	}
+	confirmedFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-invalid-pre-key.json"))
+	if err != nil {
+		t.Fatalf("read invalid-pre-key fixture: %v", err)
 	}
 	malformed, err := os.ReadFile(filepath.Join("testdata", "send-media-unparseable.txt"))
 	if err != nil {
@@ -518,10 +532,16 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 		wantDiagnostics   []string
 	}{
 		{
-			name:              "all recipients failed with RPC response",
-			commandErr:        newDaemonRPCError("exit status 1", allFailed),
+			name:              "all recipients failed with NETWORK_FAILURE stays uncertain",
+			commandErr:        newDaemonRPCError("exit status 1", allFailedWithNetwork),
+			wantNotDispatched: false,
+			wantDiagnostics:   []string{"exit status 1", "NETWORK_FAILURE"},
+		},
+		{
+			name:              "all recipients confirmed unsent without NETWORK_FAILURE",
+			commandErr:        newDaemonRPCError("exit status 1", confirmedFailed),
 			wantNotDispatched: true,
-			wantDiagnostics:   []string{"exit status 1", "UNREGISTERED_FAILURE"},
+			wantDiagnostics:   []string{"exit status 1", "INVALID_PRE_KEY_FAILURE"},
 		},
 		{
 			name:            "malformed successful output",
@@ -534,9 +554,9 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 			wantDiagnostics: []string{"exit status 2", "signal-cli transport failed"},
 		},
 		{
-			name:            "timeout despite all-failed output",
-			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), allFailed)),
-			wantDiagnostics: []string{"context deadline exceeded", "UNREGISTERED_FAILURE"},
+			name:            "timeout despite confirmed all-failed output",
+			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), confirmedFailed)),
+			wantDiagnostics: []string{"context deadline exceeded", "INVALID_PRE_KEY_FAILURE"},
 		},
 	}
 

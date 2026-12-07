@@ -133,14 +133,17 @@ func (f attachmentDownloadFailures) forEnvelope(env *signalEnvelope) map[string]
 	return matched
 }
 
-// envelopeAttachmentIDs lists the attachment ids an envelope carries in any
-// of the places the decoders read attachments from.
-func envelopeAttachmentIDs(env *signalEnvelope) []string {
-	var ids []string
+// envelopeAttachments returns the attachment descriptors an envelope carries in
+// any of the places the decoders read attachments from.
+func envelopeAttachments(env *signalEnvelope) []signalAttachment {
+	if env == nil {
+		return nil
+	}
+	var out []signalAttachment
 	add := func(attachments []signalAttachment) {
 		for _, attachment := range attachments {
-			if id := strings.TrimSpace(attachment.ID); id != "" {
-				ids = append(ids, id)
+			if strings.TrimSpace(attachment.ID) != "" {
+				out = append(out, attachment)
 			}
 		}
 	}
@@ -155,6 +158,22 @@ func envelopeAttachmentIDs(env *signalEnvelope) []string {
 		add(sent.Attachments)
 		if sent.EditMessage != nil && sent.EditMessage.DataMessage != nil {
 			add(sent.EditMessage.DataMessage.Attachments)
+		}
+	}
+	return out
+}
+
+// envelopeAttachmentIDs lists the attachment ids an envelope carries in any
+// of the places the decoders read attachments from.
+func envelopeAttachmentIDs(env *signalEnvelope) []string {
+	atts := envelopeAttachments(env)
+	if len(atts) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(atts))
+	for _, attachment := range atts {
+		if id := strings.TrimSpace(attachment.ID); id != "" {
+			ids = append(ids, id)
 		}
 	}
 	return ids

@@ -2599,26 +2599,28 @@ after the new link (recipe proven 2026-07-20; backups live under
 ### Persistent JSON-RPC receive and shutdown behavior
 
 OpenMessage runs a single persistent `signal-cli jsonRpc --receive-mode=manual`
-subprocess (`signal-cli >= 0.14.10`) communicating via newline-delimited
-JSON-RPC 2.0 over private `stdin`/`stdout` OS pipes (no listening sockets or
-loopback TCP ports). Once `listAccounts` succeeds, it populates contacts and
-group metadata (`listContacts` / `listGroups`), drains any crash-leftover
+subprocess (`signal-cli >= 0.14.10`, verified fail-closed before subscribing)
+communicating via newline-delimited JSON-RPC 2.0 over private
+`stdin`/`stdout` OS pipes (no listening sockets or loopback TCP ports). Once
+`listAccounts` succeeds, it populates contacts and group metadata
+(`listContacts` / `listGroups`), drains any crash-leftover
 `signal-receive-wal.ndjson` and recovery-queue entries synchronously, and only
-then calls `subscribeReceive` (scoped to `account`) and processes `receive`
-notifications in batches alongside concurrent `send`, `sendReaction`,
-`getAttachment`, and `sendSyncRequest` RPCs:
+then calls `subscribeReceive` (scoped to `account`, with periodic safe renewal)
+and processes `receive` notifications in batches alongside concurrent `send`,
+`sendReaction`, `getAttachment` (with offline local-disk cache reads), and
+`sendSyncRequest` RPCs:
 
 - signal-cli **caches and acks** each envelope before handling it, downloads
   its attachments **while handling it**, and emits the JSON-RPC notification
   only after that.
 - **Daemon shutdown is graceful:** on cancellation or exit, the bridge calls
-  `unsubscribeReceive` (when `signal-cli >= 0.14.10` is verified), stops the
-  process (`SIGTERM` to its process group on Unix; closing `stdin` on Windows,
-  escalating to hard kill only after grace), and drains all remaining buffered
-  JSON-RPC notifications through pipe EOF to the WAL before returning. Stopping
-  the child abruptly with `SIGKILL` mid-handling can still drop an in-hand
-  message (the Signal session already advanced, so libsignal treats a retried
-  cached copy as a duplicate).
+  `unsubscribeReceive` (since `signal-cli >= 0.14.10` is verified), closes
+  `stdin` first (escalating to process-group `SIGTERM`/`SIGKILL` on Unix or Job
+  Object termination on Windows only after grace), and drains all remaining
+  buffered JSON-RPC notifications through pipe EOF to the WAL independently of
+  process close deadlines. Stopping the child abruptly with `SIGKILL`
+  mid-handling can still drop an in-hand message (the Signal session already
+  advanced, so libsignal treats a retried cached copy as a duplicate).
 - **Pre-dispatch send failures:** because commands go directly over the JSON-RPC
   pipe instead of serializing behind short-lived `receive` processes,
   pre-write failures (missing daemon, write-semaphore timeouts/cancellations)

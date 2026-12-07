@@ -329,13 +329,18 @@ func (a *Adapter) DownloadMedia(
 	}
 	status := a.poller.Status()
 	account := strings.TrimSpace(status.Account)
-	if !status.Connected || account == "" {
-		return bridge.MediaStream{}, signalDownloadNotConnectedError()
+	decoded, decodeErr := decodeSignalDownloadOpaque(ref.Opaque)
+	if decodeErr != nil {
+		if !status.Connected || account == "" {
+			return bridge.MediaStream{}, signalDownloadNotConnectedError()
+		}
+		return bridge.MediaStream{}, decodeErr
 	}
-
-	decoded, err := decodeSignalDownloadOpaque(ref.Opaque)
-	if err != nil {
-		return bridge.MediaStream{}, err
+	// Preserve local-disk attachment reads (both signallocal paths and locally
+	// cached attachments stored under configDir/attachments) even when receive is stopped.
+	canReadOfflineLocal := status.Paired && account != ""
+	if (!status.Connected && !canReadOfflineLocal) || (decoded.payload.Kind != "local" && account == "") {
+		return bridge.MediaStream{}, signalDownloadNotConnectedError()
 	}
 	data, transportMIME, err := a.poller.DownloadMediaRef(
 		account,

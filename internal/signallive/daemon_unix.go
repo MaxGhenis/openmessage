@@ -5,11 +5,16 @@ package signallive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
 func platformIsProcessAlive(pid int) bool {
@@ -20,6 +25,14 @@ func platformIsProcessAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+func isProcessGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func configureDaemonCmdSysProcAttr(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
@@ -27,6 +40,99 @@ func configureDaemonCmdSysProcAttr(cmd *exec.Cmd) {
 	attr := &syscall.SysProcAttr{Setpgid: true}
 	configureDaemonPdeathsig(attr)
 	cmd.SysProcAttr = attr
+}
+
+func createDaemonStdinPipe() (*os.File, *os.File, error) {
+	return os.Pipe()
+}
+
+type daemonProcessTree struct {
+	mu  sync.Mutex
+	pid int
+}
+
+func newDaemonProcessTree() *daemonProcessTree {
+	return &daemonProcessTree{}
+}
+
+func (t *daemonProcessTree) attach(cmd *exec.Cmd) {
+	if t == nil || cmd == nil || cmd.Process == nil {
+		return
+	}
+	t.mu.Lock()
+	t.pid = cmd.Process.Pid
+	t.mu.Unlock()
+}
+
+func (t *daemonProcessTree) ensureCleaned(deadline time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	pid := t.pid
+	t.mu.Unlock()
+	if pid <= 0 || !isProcessGroupAlive(pid) {
+		return
+	}
+	// If a wrapper exited leaving descendants in its process group still
+	// holding the account lock or pipes, terminate the entire group cleanly.
+	killDaemonProcessGroupPID(pid, false)
+	for isProcessGroupAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if isProcessGroupAlive(pid) {
+		killDaemonProcessGroupPID(pid, true)
+		killWait := time.Now().Add(daemonPipeDrainGrace)
+		for isProcessGroupAlive(pid) && time.Now().Before(killWait) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func (t *daemonProcessTree) close() {}
+
+type unixConfigFileLock struct {
+	mu   sync.Mutex
+	file *os.File
+}
+
+func (l *unixConfigFileLock) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	f := l.file
+	l.file = nil
+	l.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	closeErr := f.Close()
+	return errors.Join(unlockErr, closeErr)
+}
+
+func acquireSignalConfigLock(configDir string) (io.Closer, error) {
+	configDir = strings.TrimSpace(configDir)
+	if configDir == "" {
+		return nil, nil
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create Signal config dir for lock: %w", err)
+	}
+	lockPath := filepath.Join(configDir, signalConfigLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open Signal config lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("Signal config directory %s is locked by another live process", configDir)
+		}
+		return nil, fmt.Errorf("lock Signal config %s: %w", lockPath, err)
+	}
+	return &unixConfigFileLock{file: f}, nil
 }
 
 func signalDaemonGraceful(cmd *exec.Cmd, _ io.Closer) error {
@@ -47,7 +153,18 @@ func signalDaemonGraceful(cmd *exec.Cmd, _ io.Closer) error {
 	return err
 }
 
-func signalDaemonKill(cmd *exec.Cmd) error {
+func signalDaemonKill(cmd *exec.Cmd, tree *daemonProcessTree) error {
+	if tree != nil {
+		tree.mu.Lock()
+		pid := tree.pid
+		tree.mu.Unlock()
+		if pid > 0 {
+			err := syscall.Kill(-pid, syscall.SIGKILL)
+			if err == nil || errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+		}
+	}
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}

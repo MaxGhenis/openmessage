@@ -426,8 +426,12 @@ type Bridge struct {
 	mu         sync.RWMutex
 	recoveryMu sync.Mutex
 	walMu      sync.Mutex
+	walMemory  []signalReceiveRecoveryRecord
 	daemonMu   sync.RWMutex
 	daemon     SignalDaemon
+
+	attachmentSemOnce sync.Once
+	attachmentSem     chan struct{}
 
 	store     *db.Store
 	logger    zerolog.Logger
@@ -1242,7 +1246,7 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 	timestampMS, resultErr := parseSignalSendResult(output)
 	if commandErr != nil {
 		if isDaemonPreWriteError(commandErr) ||
-			(!timedOut && (signalSendAllRecipientsFailed(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
+			(!timedOut && (signalSendConfirmedNotDispatched(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
 			return 0, commandNotDispatchedError(
 				sendOp,
 				errors.Join(commandErr, resultErr),
@@ -1252,7 +1256,7 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 		return 0, commandError(sendOp, commandErr, output)
 	}
 	if resultErr != nil {
-		if signalSendAllRecipientsFailed(resultErr) {
+		if signalSendConfirmedNotDispatched(resultErr) {
 			return 0, commandNotDispatchedError(sendOp, resultErr, output)
 		}
 		var partial *signalSendRecipientResultsError
@@ -1432,6 +1436,7 @@ func parseSignalSendResult(output []byte) (int64, error) {
 	}
 
 	successCount := 0
+	hasNetworkFailure := false
 	failures := make([]string, 0, len(result.Results))
 	for index, recipient := range result.Results {
 		address := bytes.TrimSpace(recipient.RecipientAddress)
@@ -1442,7 +1447,10 @@ func parseSignalSendResult(output []byte) (int64, error) {
 		switch resultType {
 		case "SUCCESS":
 			successCount++
-		case "NETWORK_FAILURE", "RATE_LIMIT_FAILURE", "UNREGISTERED_FAILURE",
+		case "NETWORK_FAILURE":
+			hasNetworkFailure = true
+			failures = append(failures, fmt.Sprintf("recipient %d: %s", index, resultType))
+		case "RATE_LIMIT_FAILURE", "UNREGISTERED_FAILURE",
 			"IDENTITY_FAILURE", "INVALID_PRE_KEY_FAILURE":
 			failures = append(failures, fmt.Sprintf("recipient %d: %s", index, resultType))
 		default:
@@ -1456,6 +1464,7 @@ func parseSignalSendResult(output []byte) (int64, error) {
 		return result.Timestamp, &signalSendRecipientResultsError{
 			failures:            failures,
 			allRecipientsFailed: successCount == 0,
+			hasAmbiguousFailure: hasNetworkFailure,
 		}
 	}
 	return result.Timestamp, nil
@@ -1486,6 +1495,7 @@ func decodeSignalSendJSON(output []byte) (signalSendResult, error) {
 type signalSendRecipientResultsError struct {
 	failures            []string
 	allRecipientsFailed bool
+	hasAmbiguousFailure bool
 }
 
 func (e *signalSendRecipientResultsError) Error() string {
@@ -1495,6 +1505,14 @@ func (e *signalSendRecipientResultsError) Error() string {
 func signalSendAllRecipientsFailed(err error) bool {
 	var resultErr *signalSendRecipientResultsError
 	return errors.As(err, &resultErr) && resultErr.allRecipientsFailed
+}
+
+// signalSendConfirmedNotDispatched reports true only when all recipients failed
+// and none failed with NETWORK_FAILURE (which signal-cli also emits on general
+// post-dispatch I/O errors where the server may have accepted the send).
+func signalSendConfirmedNotDispatched(err error) bool {
+	var resultErr *signalSendRecipientResultsError
+	return errors.As(err, &resultErr) && resultErr.allRecipientsFailed && !resultErr.hasAmbiguousFailure
 }
 
 // SendReactionRequest sends a reaction using only the durable request's
@@ -1817,17 +1835,44 @@ func (b *Bridge) runReceiveLoop(
 		}
 	}
 	if !versionDetected {
-		event := b.logger.Warn()
+		detail := fmt.Sprintf(
+			"unable to verify signal-cli >= %s from --version output; refusing to start receive daemon",
+			minimumSignalCLIVersion,
+		)
 		if versionErr != nil {
-			event = event.Err(versionErr)
+			detail = fmt.Sprintf("signal-cli version probe failed (%v); unable to verify >= %s", versionErr, minimumSignalCLIVersion)
+			b.mu.Lock()
+			if b.receiveToken == token {
+				b.connected = false
+				b.connecting = false
+				b.lastError = detail
+			}
+			b.mu.Unlock()
+			b.emitStatusChange()
+			b.logger.Warn().Err(versionErr).Str("output", strings.TrimSpace(string(versionOutput))).Msg("signal-cli version probe failed; failing closed without subscribing")
+			return PollerExit{
+				Kind:        PollerFailureTransient,
+				Operation:   "version_gate",
+				Fingerprint: SignalCLIVersionFingerprint,
+				Err:         errors.New(detail),
+			}
 		}
 		if output := strings.TrimSpace(string(versionOutput)); output != "" {
-			event = event.Str("output", output)
+			detail = fmt.Sprintf(
+				"unable to parse signal-cli version from %q (minimum required %s); upgrade signal-cli to continue receiving messages",
+				output, minimumSignalCLIVersion,
+			)
 		}
-		event.Msg("Unable to detect signal-cli version; continuing receive without version gate")
+		b.parkUpgradeRequired(token, detail)
+		return PollerExit{
+			Kind:        PollerFailureUpgrade,
+			Operation:   "version_gate",
+			Fingerprint: SignalCLIVersionFingerprint,
+			Err:         errors.New(detail),
+		}
 	}
 
-	return b.runDaemonReceiveLoop(ctx, token, account, requestSync, versionDetected && !version.less(minimumSignalCLIVersion), run)
+	return b.runDaemonReceiveLoop(ctx, token, account, requestSync, true, run)
 }
 
 // classifyFailedAccountProbe turns an exhausted account probe into the
@@ -2190,36 +2235,61 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	b.drainReceiveWALLocked(account)
 }
 
-func (b *Bridge) drainReceiveWALLocked(account string) {
-	path := b.receiveWALPath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			b.walRetained.Store(false)
-			return
-		}
-		b.walRetained.Store(true)
-		b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
+func (b *Bridge) retainMemoryWALNotificationsLocked(account string, batch []daemonReceiveNotification) {
+	if b == nil || len(batch) == 0 {
 		return
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		_ = os.Remove(path)
-		b.walRetained.Store(false)
-		return
-	}
-	lines, scanErr := readNDJSONLines(raw)
-	if scanErr != nil {
-		b.walRetained.Store(true)
-		b.logger.Debug().Err(scanErr).Msg("Failed to read Signal receive WAL lines")
-		return
-	}
-	var records []signalReceiveRecoveryRecord
-	for _, line := range lines {
-		var record signalReceiveRecoveryRecord
-		if err := json.Unmarshal(line, &record); err != nil {
+	nowMS := now().UnixMilli()
+	normalized := normalizeSignalAddress(account)
+	for _, item := range batch {
+		line := bytes.TrimSpace(item.Line)
+		if len(line) == 0 {
 			continue
 		}
-		records = append(records, record)
+		b.walMemory = append(b.walMemory, signalReceiveRecoveryRecord{
+			TimestampMS:      nowMS,
+			Account:          normalized,
+			Reason:           "wal",
+			AttachmentErrors: maps.Clone(item.AttachmentErrors),
+			Raw:              string(line),
+		})
+	}
+}
+
+func (b *Bridge) drainReceiveWALLocked(account string) {
+	path := b.receiveWALPath()
+	var records []signalReceiveRecoveryRecord
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			b.walRetained.Store(true)
+			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
+			return
+		}
+	} else if len(bytes.TrimSpace(raw)) == 0 {
+		_ = os.Remove(path)
+	} else {
+		lines, scanErr := readNDJSONLines(raw)
+		if scanErr != nil {
+			b.walRetained.Store(true)
+			b.logger.Debug().Err(scanErr).Msg("Failed to read Signal receive WAL lines")
+			return
+		}
+		for _, line := range lines {
+			var record signalReceiveRecoveryRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				continue
+			}
+			records = append(records, record)
+		}
+	}
+	if len(b.walMemory) > 0 {
+		records = append(records, b.walMemory...)
+		b.walMemory = nil
+	}
+	if len(records) == 0 {
+		b.walRetained.Store(false)
+		return
 	}
 	rawLines := make([]string, 0, len(records))
 	for _, record := range records {
@@ -2241,17 +2311,26 @@ func (b *Bridge) drainReceiveWALLocked(account string) {
 			b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
 		}
 		if b.shouldPreserveWAL(rejectBefore) {
+			if len(record.AttachmentErrors) == 0 && len(failures) > 0 {
+				if _, env, parseErr := ParseReceiveEnvelope(replayAccount, []byte(record.Raw)); parseErr == nil {
+					if matched := failures.forEnvelope(&env); len(matched) > 0 {
+						record.AttachmentErrors = matched
+					}
+				}
+			}
 			retained = append(retained, record)
 		}
 		replayed++
 	}
 	if len(retained) > 0 {
 		if err := rewriteReceiveWALRecordsLocked(path, retained); err != nil {
-			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records")
+			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records — keeping in memory")
+			b.walMemory = retained
 		}
 		b.walRetained.Store(true)
 	} else {
 		_ = os.Remove(path)
+		b.walMemory = nil
 		b.walRetained.Store(false)
 	}
 	if replayed > 0 {
@@ -2446,12 +2525,13 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
 			continue
 		}
+		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
-		resolved, err := b.processReceiveLine(replayAccount, []byte(record.Raw), false)
+		resolved, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), false, record.AttachmentErrors)
 		if err != nil {
 			b.logger.Debug().Err(err).Str("reason", record.Reason).Msg("Failed to replay Signal recovery payload")
 		}
-		if resolved {
+		if resolved && !b.shouldPreserveWAL(rejectBefore) {
 			recovered++
 			continue
 		}
@@ -3358,27 +3438,28 @@ func (b *Bridge) groupName(groupID string) string {
 }
 
 func (b *Bridge) refreshGroupNames(account string) {
-	b.refreshGroupNamesContext(context.Background(), account)
+	_ = b.refreshGroupNamesContext(context.Background(), account)
 }
 
-func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) {
+func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) error {
 	if b == nil || b.store == nil || b.activeDaemon() == nil {
-		return
+		return nil
 	}
 	if account = normalizeSignalAddress(account); account == "" {
 		account, _ = b.usableAccount()
 	}
 	if account == "" {
-		return
+		return nil
 	}
 	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listGroups", map[string]any{"account": account})
 	if err != nil {
-		b.logger.Debug().Err(commandError("list Signal groups", err, errData)).Msg("Failed to refresh Signal groups")
-		return
+		cmdErr := commandError("list Signal groups", err, errData)
+		b.logger.Debug().Err(cmdErr).Msg("Failed to refresh Signal groups")
+		return cmdErr
 	}
 	groups := parseSignalGroups(output)
 	if len(groups) == 0 {
-		return
+		return nil
 	}
 	b.mu.Lock()
 	for id, name := range groups {
@@ -3388,11 +3469,11 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) {
 
 	count, err := b.store.ConversationCount("signal")
 	if err != nil || count == 0 {
-		return
+		return nil
 	}
 	conversations, err := b.store.ListConversationsByPlatform("signal", count)
 	if err != nil {
-		return
+		return nil
 	}
 	changed := false
 	for _, convo := range conversations {
@@ -3414,6 +3495,7 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) {
 	if changed && b.callbacks.OnConversationsChange != nil {
 		b.callbacks.OnConversationsChange()
 	}
+	return nil
 }
 
 func (b *Bridge) resolveContactAddress(value string) string {
@@ -3458,25 +3540,27 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 }
 
 func (b *Bridge) refreshContacts(account string) {
-	b.refreshContactsContext(context.Background(), account)
+	_ = b.refreshContactsContext(context.Background(), account)
 }
 
-func (b *Bridge) refreshContactsContext(ctx context.Context, account string) {
+func (b *Bridge) refreshContactsContext(ctx context.Context, account string) error {
 	if b == nil || b.activeDaemon() == nil {
-		return
+		return nil
 	}
 	if account = normalizeSignalAddress(account); account == "" {
 		account, _ = b.usableAccount()
 	}
 	if account == "" {
-		return
+		return nil
 	}
 	output, errData, err, _ := b.callDaemonContext(ctx, 5*time.Second, "listContacts", map[string]any{"account": account})
 	if err != nil {
-		b.logger.Debug().Err(commandError("list Signal contacts", err, errData)).Msg("Failed to refresh Signal contacts")
-		return
+		cmdErr := commandError("list Signal contacts", err, errData)
+		b.logger.Debug().Err(cmdErr).Msg("Failed to refresh Signal contacts")
+		return cmdErr
 	}
 	b.applyContactsOutput(output)
+	return nil
 }
 
 func (b *Bridge) applyContactsOutput(output []byte) {
@@ -4365,12 +4449,68 @@ func (b *Bridge) DownloadMediaRef(
 	}
 }
 
+const maxConcurrentSignalAttachmentDownloads = 4
+
+func (b *Bridge) acquireAttachmentDownloadSlot(timeout time.Duration) (func(), error) {
+	b.attachmentSemOnce.Do(func() {
+		b.attachmentSem = make(chan struct{}, maxConcurrentSignalAttachmentDownloads)
+	})
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case b.attachmentSem <- struct{}{}:
+		return func() { <-b.attachmentSem }, nil
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
+	}
+}
+
+func (b *Bridge) readStoredLocalAttachment(attachmentID string) ([]byte, bool) {
+	if b == nil || strings.TrimSpace(b.configDir) == "" {
+		return nil, false
+	}
+	attachmentID = strings.TrimSpace(attachmentID)
+	if attachmentID == "" {
+		return nil, false
+	}
+	attachmentsDir := filepath.Join(b.configDir, "attachments")
+	for _, candidate := range []string{attachmentID, sanitizeSignalAttachmentID(attachmentID)} {
+		base := filepath.Base(candidate)
+		if base == "." || base == ".." || base == string(filepath.Separator) || base != candidate {
+			continue
+		}
+		fullPath := filepath.Join(attachmentsDir, base)
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		data, readErr := os.ReadFile(fullPath)
+		if readErr == nil {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
 // downloadSignalAttachment is the store-free signal-cli getAttachment core
 // shared by the legacy db.Message downloader and the ref-shaped M4b path.
 func (b *Bridge) downloadSignalAttachment(
 	account, attachmentID, target string,
 	isGroup bool,
 ) ([]byte, error) {
+	if b.activeDaemon() == nil {
+		if data, ok := b.readStoredLocalAttachment(attachmentID); ok {
+			return data, nil
+		}
+		return nil, commandError("download Signal attachment", errSignalDaemonNotRunning, nil)
+	}
+
+	release, slotErr := b.acquireAttachmentDownloadSlot(sendTimeout)
+	if slotErr != nil {
+		return nil, commandError("download Signal attachment", slotErr, nil)
+	}
+	defer release()
+
 	params := map[string]any{
 		"account": account,
 		"id":      attachmentID,

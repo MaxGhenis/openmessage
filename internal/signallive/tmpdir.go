@@ -153,10 +153,17 @@ func acceptsTmpDirArg(executable string) bool {
 // settled is false when the run itself failed to happen (no temp dir, a
 // timeout, a failed start), so the next call probes again. Swapped by tests.
 var probeTmpDirArg = func(executable string) (supported, settled bool) {
-	if err := os.MkdirAll(signalTmpRoot(), 0o700); err != nil {
-		return false, false
+	root := signalTmpRoot()
+	var (
+		dir string
+		err error
+	)
+	if ensurePrivateDir(root) == nil {
+		dir, err = os.MkdirTemp(root, "probe-")
 	}
-	dir, err := os.MkdirTemp(signalTmpRoot(), "probe-")
+	if err != nil || dir == "" {
+		dir, err = os.MkdirTemp("", fmt.Sprintf("openmessage-signal-cli-probe-%d-", os.Getpid()))
+	}
 	if err != nil {
 		return false, false
 	}
@@ -240,6 +247,17 @@ func isLiveDaemonTempEntry(name, path string) bool {
 	return false
 }
 
+func isRecognizedTmpEntryName(entry os.DirEntry) bool {
+	if entry == nil || entry.Type()&os.ModeSymlink != 0 {
+		return false
+	}
+	name := entry.Name()
+	if entry.IsDir() {
+		return strings.HasPrefix(name, "run-") || strings.HasPrefix(name, "probe-")
+	}
+	return strings.HasPrefix(name, "s-") && strings.HasSuffix(name, ".sock")
+}
+
 // sweepSignalTmpRoot removes entries under the app-owned tmp root older
 // than maxAge, skipping live daemon temp dirs and UNIX sockets (both our own
 // activeDaemonPaths and entries owned by another live openmessage process).
@@ -248,6 +266,9 @@ func sweepSignalTmpRoot(logger zerolog.Logger, maxAge time.Duration) {
 		return
 	}
 	root := signalTmpRoot()
+	if err := validateExistingPrivateDir(root); err != nil {
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
@@ -256,6 +277,9 @@ func sweepSignalTmpRoot(logger zerolog.Logger, maxAge time.Duration) {
 	removedDirs, removedSocks := 0, 0
 	var reclaimed int64
 	for _, entry := range entries {
+		if !isRecognizedTmpEntryName(entry) {
+			continue
+		}
 		name := entry.Name()
 		path := filepath.Join(root, name)
 		if isLiveDaemonTempEntry(name, path) {

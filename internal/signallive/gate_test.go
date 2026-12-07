@@ -212,19 +212,24 @@ func TestSignalCLIVersionGateAllowsMinimumVersionToReceive(t *testing.T) {
 	}
 }
 
-func TestSignalCLIVersionGateFailsOpenWithWarning(t *testing.T) {
+func TestSignalCLIVersionGateFailsClosedWhenUnverified(t *testing.T) {
 	tests := []struct {
-		name   string
-		output []byte
-		err    error
+		name        string
+		output      []byte
+		err         error
+		wantKind    PollerFailureKind
+		wantUpgrade bool
 	}{
 		{
-			name: "probe error",
-			err:  errors.New("signal-cli version probe failed"),
+			name:     "probe error",
+			err:      errors.New("signal-cli version probe failed"),
+			wantKind: PollerFailureTransient,
 		},
 		{
-			name:   "malformed output",
-			output: []byte("signal-cli version unknown\n"),
+			name:        "malformed output",
+			output:      []byte("signal-cli version unknown\n"),
+			wantKind:    PollerFailureUpgrade,
+			wantUpgrade: true,
 		},
 	}
 
@@ -248,21 +253,27 @@ func TestSignalCLIVersionGateFailsOpenWithWarning(t *testing.T) {
 				},
 			)
 
-			if err := bridge.ConnectIfPaired(); err != nil {
-				t.Fatalf("ConnectIfPaired(): %v", err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			run, err := bridge.StartPoller(ctx)
+			if err != nil {
+				t.Fatalf("StartPoller(): %v", err)
 			}
-			waitForCondition(t, 2*time.Second, func() bool {
-				status := bridge.Status()
-				return daemonStarts.Load() > 0 && status.Connected
-			})
+			select {
+			case exit := <-run.Done():
+				if exit.Kind != tc.wantKind {
+					t.Fatalf("unverified version exit = %+v, want kind %q", exit, tc.wantKind)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("StartPoller did not fail closed on unverified version")
+			}
 
 			status := bridge.Status()
-			if !status.Connected || status.UpgradeRequired {
-				t.Fatalf("undetectable version status = %+v, want fail-open connection", status)
+			if status.Connected || status.Connecting || status.UpgradeRequired != tc.wantUpgrade {
+				t.Fatalf("unverified version status = %+v, want not connected and UpgradeRequired=%v", status, tc.wantUpgrade)
 			}
-			if !strings.Contains(log.String(), "Unable to detect signal-cli version") ||
-				!strings.Contains(log.String(), "continuing receive without version gate") {
-				t.Fatalf("warning log missing fail-open explanation: %q", log.String())
+			if got := daemonStarts.Load(); got != 0 {
+				t.Fatalf("daemon starts = %d, want 0 when version cannot be verified", got)
 			}
 		})
 	}
