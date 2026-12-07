@@ -84,6 +84,11 @@ const (
 	videoCompatDirMode           = 0o700
 	videoCompatFileMode          = 0o600
 	videoCompatScaleFilter       = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
+	h264Level41MaxMacroblocks    = 8192
+	h264Level41MaxMBPerSec       = 245760
+	h264Level41MaxBitrateBPS     = 50_000_000
+	h264EncodeMaxBitrateArg      = "25M"
+	h264EncodeBufSizeArg         = "50M"
 )
 
 var (
@@ -139,36 +144,78 @@ type VideoStreamInfo struct {
 	VideoPixFmt      string
 	Width            int
 	Height           int
+	VideoFPS         float64
+	VideoBitRate     int64
 	AudioCodec       string
 	Container        string
+	ContainerBrand   string
 	Demuxer          string
+}
+
+// PinnedMediaFile wraps an open cache file descriptor and keeps unlinked cache
+// bytes accounted against the cache disk budget until Close is called.
+type PinnedMediaFile struct {
+	*os.File
+	closeOnce sync.Once
+	onClose   func()
+}
+
+// Close closes the underlying file descriptor and releases its cache pin reservation.
+func (p *PinnedMediaFile) Close() error {
+	if p == nil {
+		return nil
+	}
+	var err error
+	if p.File != nil {
+		err = p.File.Close()
+	}
+	p.closeOnce.Do(func() {
+		if p.onClose != nil {
+			p.onClose()
+		}
+	})
+	return err
 }
 
 // VideoCompatResult describes the outcome of resolving a video for playback.
 // When File is non-nil, the caller owns it and must Close it after serving.
 type VideoCompatResult struct {
-	Passthrough bool
-	File        *os.File
-	FilePath    string
-	ETag        string
-	Size        int64
-	MIME        string
+	Passthrough       bool
+	TransientFallback bool
+	File              *PinnedMediaFile
+	FilePath          string
+	ETag              string
+	Size              int64
+	MIME              string
 }
 
 // VideoCompatLegacyResolved caches legacy v1 source resolution results in memory.
 type VideoCompatLegacyResolved struct {
-	Passthrough bool
-	SourceHash  string
-	ETag        string
-	Size        int64
-	RawData     []byte
-	MIME        string
+	Passthrough       bool
+	TransientFallback bool
+	SourceHash        string
+	ETag              string
+	Size              int64
+	RawData           []byte
+	MIME              string
 }
 
 type videoCompatRefEntry struct {
 	sourceHash  string
 	mime        string
 	passthrough bool
+}
+
+type activePin struct {
+	id            uint64
+	baseName      string
+	size          int64
+	unlinkedGroup *unlinkedPinGroup
+}
+
+type unlinkedPinGroup struct {
+	size          int64
+	remainingRefs int
 }
 
 // VideoCompatCache probes and transcodes incompatible video payloads into a
@@ -180,8 +227,9 @@ type VideoCompatCache struct {
 	maxInputBytes  int64
 	maxOutputBytes int64
 
-	initOnce sync.Once
-	initErr  error
+	initOnce  sync.Once
+	initErr   error
+	cleanOnce sync.Once
 
 	group    singleflight.Group
 	refGroup singleflight.Group
@@ -191,11 +239,17 @@ type VideoCompatCache struct {
 	fetchSem    chan struct{}
 	queuedFetch atomic.Int32
 
-	mu            sync.RWMutex
-	passthrough   map[string]struct{}
-	hashETags     map[string]string
-	refIndex      map[string]videoCompatRefEntry
-	refTranscoded map[string]string
+	pruneMu sync.Mutex
+	mu      sync.RWMutex
+
+	passthrough          map[string]struct{}
+	hashETags            map[string]string
+	variantFiles         map[string]string
+	refIndex             map[string]videoCompatRefEntry
+	nextPinID            uint64
+	linkedPins           map[string]map[uint64]*activePin
+	unlinkedPinnedBytes  int64
+	reservedStagingBytes int64
 }
 
 // NewVideoCompatCache constructs a cache rooted at dir. When dir is empty, a
@@ -216,9 +270,18 @@ func NewVideoCompatCache(dir string) *VideoCompatCache {
 		fetchSem:       make(chan struct{}, maxConcurrentLegacyFetches),
 		passthrough:    make(map[string]struct{}),
 		hashETags:      make(map[string]string),
+		variantFiles:   make(map[string]string),
 		refIndex:       make(map[string]videoCompatRefEntry),
-		refTranscoded:  make(map[string]string),
+		linkedPins:     make(map[string]map[uint64]*activePin),
 	}
+}
+
+// MaxCacheBytes returns the configured total disk cache budget.
+func (c *VideoCompatCache) MaxCacheBytes() int64 {
+	if c == nil || c.maxBytes <= 0 {
+		return defaultVideoCompatMaxBytes
+	}
+	return c.maxBytes
 }
 
 // MaxInputBytes returns the configured source byte cap for transcoding and
@@ -369,47 +432,142 @@ func findVideoTranscoder() (ffmpegPath, ffprobePath string, err error) {
 // playlists (e.g. #EXTM3U, ffconcat) and unknown formats are rejected before any
 // subprocess is spawned.
 func SniffBinaryVideoDemuxer(header []byte) (string, bool) {
+	demuxer, _, _, ok := InspectBinaryVideoContainer(header)
+	return demuxer, ok
+}
+
+// InspectBinaryVideoContainer validates header as a self-contained binary video
+// container and extracts its FFmpeg demuxer, concrete container ("mp4", "mov",
+// "webm", "matroska", ...), and ISO major brand when applicable.
+func InspectBinaryVideoContainer(header []byte) (demuxer, container, brand string, ok bool) {
 	if len(header) >= 12 {
 		if bytes.Equal(header[4:8], []byte("ftyp")) {
 			boxSize := binary.BigEndian.Uint32(header[:4])
 			if boxSize >= 12 && isPrintableASCII(header[8:12]) {
-				return "mov,mp4,m4a,3gp,3g2,mj2", true
+				brand = strings.ToLower(string(header[8:12]))
+				if brand == "qt  " {
+					container = "mov"
+				} else if isMP4Brand(brand) {
+					container = "mp4"
+				} else if strings.HasPrefix(brand, "3g") {
+					container = "3gp"
+				} else {
+					container = "mov"
+				}
+				return "mov,mp4,m4a,3gp,3g2,mj2", container, brand, true
 			}
 		}
 		// Classic QuickTime MOV files without an initial ftyp atom begin with a
-		// binary 32-bit big-endian size and a known top-level atom tag.
-		if header[0] == 0 && header[1] == 0 {
-			boxSize := binary.BigEndian.Uint32(header[:4])
-			tag := string(header[4:8])
-			if boxSize >= 8 && (tag == "wide" || tag == "moov" || tag == "mdat" || tag == "free") {
-				return "mov,mp4,m4a,3gp,3g2,mj2", true
-			}
+		// 32-bit big-endian size and a known top-level atom tag (even when mdat/moov
+		// exceeds 64 KiB). Reject text/playlists safely.
+		if isClassicQuickTimeHeader(header) {
+			return "mov,mp4,m4a,3gp,3g2,mj2", "mov", "qt  ", true
 		}
 	}
 	// Matroska / WebM EBML header
 	if len(header) >= 4 && bytes.Equal(header[:4], []byte{0x1a, 0x45, 0xdf, 0xa3}) {
-		return "matroska,webm", true
+		docType := inspectEBMLDocType(header)
+		if docType == "webm" {
+			container = "webm"
+		} else if docType != "" {
+			container = docType
+		} else {
+			container = "matroska"
+		}
+		return "matroska,webm", container, "", true
 	}
 	// RIFF AVI
 	if len(header) >= 12 && bytes.Equal(header[0:4], []byte("RIFF")) && bytes.Equal(header[8:12], []byte("AVI ")) {
-		return "avi", true
+		return "avi", "avi", "", true
 	}
 	// Ogg
 	if len(header) >= 4 && bytes.Equal(header[:4], []byte("OggS")) {
-		return "ogg", true
+		return "ogg", "ogg", "", true
 	}
 	// ASF / WMV GUID
 	if len(header) >= 16 && bytes.Equal(header[:16], []byte{
 		0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
 		0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
 	}) {
-		return "asf", true
+		return "asf", "asf", "", true
 	}
 	// FLV
 	if len(header) >= 4 && bytes.Equal(header[:4], []byte{'F', 'L', 'V', 0x01}) {
-		return "flv", true
+		return "flv", "flv", "", true
 	}
-	return "", false
+	return "", "", "", false
+}
+
+func isClassicQuickTimeHeader(header []byte) bool {
+	if len(header) < 8 {
+		return false
+	}
+	boxSize := binary.BigEndian.Uint32(header[:4])
+	tag := string(header[4:8])
+	switch tag {
+	case "wide", "moov", "mdat", "free", "skip", "pnot":
+	default:
+		return false
+	}
+	if boxSize != 1 && (boxSize < 8 || boxSize > (1<<31)) {
+		return false
+	}
+	if boxSize == 1 && len(header) < 16 {
+		return false
+	}
+	// Any real big-endian atom size under 536 MiB begins with byte < 0x20 (non-ASCII),
+	// or a valid QuickTime structure carries a binary/child atom rather than plain text.
+	if header[0] < 0x20 {
+		return true
+	}
+	if tag == "moov" && len(header) >= 16 && isPrintableASCII(header[12:16]) {
+		childSize := binary.BigEndian.Uint32(header[8:12])
+		if childSize >= 8 {
+			return true
+		}
+	}
+	return hasControlOrNonASCII(header[:min(len(header), 64)])
+}
+
+func hasControlOrNonASCII(b []byte) bool {
+	for _, c := range b {
+		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func inspectEBMLDocType(header []byte) string {
+	// Search within the leading EBML header for element ID 0x42 0x82 (DocType).
+	limit := min(len(header), 256)
+	for i := 4; i+3 < limit; i++ {
+		if header[i] != 0x42 || header[i+1] != 0x82 {
+			continue
+		}
+		vint := header[i+2]
+		if vint&0x80 == 0 {
+			continue
+		}
+		strLen := int(vint & 0x7f)
+		if strLen <= 0 || strLen > 32 || i+3+strLen > len(header) {
+			continue
+		}
+		raw := strings.TrimRight(string(header[i+3:i+3+strLen]), "\x00")
+		if isPrintableASCII([]byte(raw)) {
+			return strings.ToLower(strings.TrimSpace(raw))
+		}
+	}
+	return ""
+}
+
+func isMP4Brand(brand string) bool {
+	switch strings.ToLower(strings.TrimSpace(brand)) {
+	case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "m4v", "m4v ", "dash":
+		return true
+	default:
+		return false
+	}
 }
 
 func isPrintableASCII(b []byte) bool {
@@ -431,26 +589,71 @@ func demuxerInputFlags(demuxer string) []string {
 
 type ffprobeJSONOutput struct {
 	Streams []struct {
-		Index       int    `json:"index"`
-		CodecType   string `json:"codec_type"`
-		CodecName   string `json:"codec_name"`
-		Profile     string `json:"profile"`
-		Level       int    `json:"level"`
-		PixFmt      string `json:"pix_fmt"`
-		Width       int    `json:"width"`
-		Height      int    `json:"height"`
-		Disposition struct {
+		Index        int    `json:"index"`
+		CodecType    string `json:"codec_type"`
+		CodecName    string `json:"codec_name"`
+		Profile      string `json:"profile"`
+		Level        int    `json:"level"`
+		PixFmt       string `json:"pix_fmt"`
+		Width        int    `json:"width"`
+		Height       int    `json:"height"`
+		AvgFrameRate string `json:"avg_frame_rate"`
+		RFrameRate   string `json:"r_frame_rate"`
+		BitRate      string `json:"bit_rate"`
+		Disposition  struct {
 			AttachedPic int `json:"attached_pic"`
 		} `json:"disposition"`
 	} `json:"streams"`
 	Format struct {
-		FormatName string `json:"format_name"`
+		FormatName string            `json:"format_name"`
+		BitRate    string            `json:"bit_rate"`
+		Tags       map[string]string `json:"tags"`
 	} `json:"format"`
+}
+
+func parseFFprobeRate(raw string) float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if numStr, denStr, ok := strings.Cut(raw, "/"); ok {
+		num, err1 := strconv.ParseFloat(strings.TrimSpace(numStr), 64)
+		den, err2 := strconv.ParseFloat(strings.TrimSpace(denStr), 64)
+		if err1 != nil || err2 != nil || den <= 0 || num <= 0 {
+			return 0
+		}
+		return num / den
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func inspectFileBinaryContainer(inputPath string) (actualContainer, brand string) {
+	f, err := os.Open(inputPath)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", ""
+	}
+	_, actualContainer, brand, ok := InspectBinaryVideoContainer(buf[:n])
+	if !ok {
+		return "", ""
+	}
+	return actualContainer, brand
 }
 
 func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, inputPath string) (VideoStreamInfo, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, videoProbeTimeout)
 	defer cancel()
+
+	actualContainer, sniffBrand := inspectFileBinaryContainer(inputPath)
 
 	if ffprobePath != "" {
 		args := []string{"-v", "quiet"}
@@ -466,10 +669,25 @@ func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, input
 		if err := json.Unmarshal(outBuf.Bytes(), &parsed); err != nil {
 			return VideoStreamInfo{}, fmt.Errorf("%w: parse ffprobe output: %v", ErrVideoTranscodeFailed, err)
 		}
+		container := actualContainer
+		if container == "" {
+			container = strings.ToLower(strings.TrimSpace(parsed.Format.FormatName))
+		}
+		brand := sniffBrand
+		if tagBrand := strings.ToLower(strings.TrimSpace(parsed.Format.Tags["major_brand"])); tagBrand != "" {
+			brand = tagBrand
+			if brand == "qt  " {
+				container = "mov"
+			} else if isMP4Brand(brand) {
+				container = "mp4"
+			}
+		}
+		formatBitRate, _ := strconv.ParseInt(strings.TrimSpace(parsed.Format.BitRate), 10, 64)
 		info := VideoStreamInfo{
 			VideoStreamIndex: -1,
 			AudioStreamIndex: -1,
-			Container:        strings.ToLower(strings.TrimSpace(parsed.Format.FormatName)),
+			Container:        container,
+			ContainerBrand:   brand,
 			Demuxer:          demuxer,
 		}
 		for _, s := range parsed.Streams {
@@ -479,6 +697,14 @@ func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, input
 					continue
 				}
 				if !info.HasVideo {
+					fps := parseFFprobeRate(s.AvgFrameRate)
+					if fps <= 0 {
+						fps = parseFFprobeRate(s.RFrameRate)
+					}
+					br, _ := strconv.ParseInt(strings.TrimSpace(s.BitRate), 10, 64)
+					if br <= 0 {
+						br = formatBitRate
+					}
 					info.HasVideo = true
 					info.VideoStreamIndex = s.Index
 					info.VideoCodec = strings.ToLower(strings.TrimSpace(s.CodecName))
@@ -487,6 +713,8 @@ func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, input
 					info.VideoPixFmt = strings.ToLower(strings.TrimSpace(s.PixFmt))
 					info.Width = s.Width
 					info.Height = s.Height
+					info.VideoFPS = fps
+					info.VideoBitRate = br
 				}
 			case "audio":
 				if !info.HasAudio {
@@ -511,14 +739,29 @@ func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, input
 	if err != nil {
 		return VideoStreamInfo{}, err
 	}
+	if actualContainer != "" {
+		info.Container = actualContainer
+	}
+	if sniffBrand != "" && info.ContainerBrand == "" {
+		info.ContainerBrand = sniffBrand
+	}
+	if info.ContainerBrand == "qt  " {
+		info.Container = "mov"
+	} else if isMP4Brand(info.ContainerBrand) {
+		info.Container = "mp4"
+	}
 	info.Demuxer = demuxer
 	return info, nil
 }
 
 var (
-	reFFmpegInput = regexp.MustCompile(`(?m)^Input #0,\s*([^,]+(?:,[^,\s]+)*),\s*from\b`)
-	reFFmpegVideo = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Video:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?[^,]*,\s*([A-Za-z0-9_]+)(?:\s*\([^)]*\))?(?:[^,]*,\s*(\d+)x(\d+))?`)
-	reFFmpegAudio = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Audio:\s*([A-Za-z0-9_.-]+)`)
+	reFFmpegInput         = regexp.MustCompile(`(?m)^Input #0,\s*([^,]+(?:,[^,\s]+)*),\s*from\b`)
+	reFFmpegMajorBrand    = regexp.MustCompile(`(?m)^\s*major_brand\s*:\s*([^\r\n]+)`)
+	reFFmpegFormatBitrate = regexp.MustCompile(`bitrate:\s*(\d+)\s*kb/s\b`)
+	reFFmpegVideo         = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Video:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?[^,]*,\s*([A-Za-z0-9_]+)(?:\s*\([^)]*\))?(?:[^,]*,\s*(\d+)x(\d+))?`)
+	reFFmpegVideoFPS      = regexp.MustCompile(`,\s*(\d+(?:\.\d+)?)\s*fps\b`)
+	reFFmpegStreamBitrate = regexp.MustCompile(`,\s*(\d+)\s*kb/s\b`)
+	reFFmpegAudio         = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Audio:\s*([A-Za-z0-9_.-]+)`)
 )
 
 func parseFFmpegInspectOutput(text string) (VideoStreamInfo, error) {
@@ -528,6 +771,20 @@ func parseFFmpegInspectOutput(text string) (VideoStreamInfo, error) {
 	}
 	if m := reFFmpegInput.FindStringSubmatch(text); len(m) >= 2 {
 		info.Container = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	if m := reFFmpegMajorBrand.FindStringSubmatch(text); len(m) >= 2 {
+		info.ContainerBrand = strings.ToLower(strings.TrimSpace(m[1]))
+		if info.ContainerBrand == "qt  " {
+			info.Container = "mov"
+		} else if isMP4Brand(info.ContainerBrand) {
+			info.Container = "mp4"
+		}
+	}
+	var formatBitrate int64
+	if m := reFFmpegFormatBitrate.FindStringSubmatch(text); len(m) >= 2 {
+		if kbps, err := strconv.ParseInt(m[1], 10, 64); err == nil && kbps > 0 {
+			formatBitrate = kbps * 1000
+		}
 	}
 	for _, line := range strings.Split(text, "\n") {
 		if !info.HasVideo {
@@ -547,6 +804,16 @@ func parseFFmpegInspectOutput(text string) (VideoStreamInfo, error) {
 				if len(m) >= 7 && m[5] != "" && m[6] != "" {
 					info.Width, _ = strconv.Atoi(m[5])
 					info.Height, _ = strconv.Atoi(m[6])
+				}
+				if fm := reFFmpegVideoFPS.FindStringSubmatch(line); len(fm) >= 2 {
+					info.VideoFPS, _ = strconv.ParseFloat(fm[1], 64)
+				}
+				if bm := reFFmpegStreamBitrate.FindStringSubmatch(line); len(bm) >= 2 {
+					if kbps, err := strconv.ParseInt(bm[1], 10, 64); err == nil && kbps > 0 {
+						info.VideoBitRate = kbps * 1000
+					}
+				} else if formatBitrate > 0 {
+					info.VideoBitRate = formatBitrate
 				}
 				continue
 			}
@@ -607,6 +874,65 @@ func isSafeH264ForAuto(info VideoStreamInfo) bool {
 	return true
 }
 
+func macroblocksForDimensions(width, height int) int {
+	if width <= 0 || height <= 0 {
+		return 0
+	}
+	mbW := (width + 15) / 16
+	mbH := (height + 15) / 16
+	return mbW * mbH
+}
+
+func maxLevel41FPS(width, height int) int {
+	mbPerFrame := macroblocksForDimensions(width, height)
+	if mbPerFrame <= 0 {
+		return 30
+	}
+	maxFPS := h264Level41MaxMBPerSec / mbPerFrame
+	if maxFPS < 1 {
+		return 1
+	}
+	if maxFPS > 60 {
+		return 60
+	}
+	return maxFPS
+}
+
+func level41TargetDimensions(width, height int) (int, int) {
+	if width <= 0 || height <= 0 {
+		return 0, 0
+	}
+	w, h := width, height
+	if w > 1920 || h > 1920 {
+		if w >= h {
+			h = h * 1920 / w
+			w = 1920
+		} else {
+			w = w * 1920 / h
+			h = 1920
+		}
+	}
+	w &= ^1
+	h &= ^1
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	for macroblocksForDimensions(w, h) > h264Level41MaxMacroblocks && (w > 2 || h > 2) {
+		w -= 2
+		h -= 2
+		if w < 2 {
+			w = 2
+		}
+		if h < 2 {
+			h = 2
+		}
+	}
+	return w, h
+}
+
 func isUniversalH264ForStrict(info VideoStreamInfo) bool {
 	if info.VideoCodec != "h264" || !is8Bit420PixFmt(info.VideoPixFmt) {
 		return false
@@ -623,7 +949,30 @@ func isUniversalH264ForStrict(info VideoStreamInfo) bool {
 	if info.Width%2 != 0 || info.Height%2 != 0 {
 		return false
 	}
+	mbPerFrame := macroblocksForDimensions(info.Width, info.Height)
+	if mbPerFrame <= 0 || mbPerFrame > h264Level41MaxMacroblocks {
+		return false
+	}
+	if info.VideoFPS <= 0 || info.VideoFPS > 60 || info.VideoFPS*float64(mbPerFrame) > float64(h264Level41MaxMBPerSec) {
+		return false
+	}
+	if info.VideoBitRate > h264Level41MaxBitrateBPS {
+		return false
+	}
 	return true
+}
+
+func isVerifiedMP4Container(info VideoStreamInfo) bool {
+	c := strings.ToLower(strings.TrimSpace(info.Container))
+	if c == "mp4" {
+		return true
+	}
+	// Never treat FFprobe's generic "mov,mp4,..." demuxer string as MP4 without an explicit MP4 major brand.
+	return containerHasToken(c, "mp4") && isMP4Brand(info.ContainerBrand)
+}
+
+func isVerifiedWebMContainer(info VideoStreamInfo) bool {
+	return strings.ToLower(strings.TrimSpace(info.Container)) == "webm"
 }
 
 // NeedsTranscode determines whether a probed video should be transcoded (or
@@ -633,11 +982,13 @@ func NeedsTranscode(mode VideoCompatMode, info VideoStreamInfo, resolvedMIME str
 		return false, false, false, ErrNoVideoStream
 	}
 	normMIME := NormalizeMIME(resolvedMIME)
-	isMP4 := containerHasToken(info.Container, "mp4")
-	isWebM := containerHasToken(info.Container, "webm")
+	isMP4 := isVerifiedMP4Container(info)
+	isMOV := strings.ToLower(strings.TrimSpace(info.Container)) == "mov"
+	isWebM := isVerifiedWebMContainer(info)
 
 	isMP4AudioSafe := info.AudioCodec == "" || info.AudioCodec == "aac" || info.AudioCodec == "mp3"
 	canCopyAudio := (info.AudioCodec == "aac" && isMP4) || info.AudioCodec == "mp3"
+	canCopyAudioAuto := (info.AudioCodec == "aac" && (isMP4 || isMOV)) || info.AudioCodec == "mp3"
 
 	switch mode {
 	case VideoCompatAuto:
@@ -647,13 +998,13 @@ func NeedsTranscode(mode VideoCompatMode, info VideoStreamInfo, resolvedMIME str
 		isWebVideoSafe := isH264Auto ||
 			((info.VideoCodec == "vp8" || info.VideoCodec == "vp9" || info.VideoCodec == "av1") &&
 				(isWebM || (isMP4 && normMIME == "video/mp4")))
-		if isWebVideoSafe && isWebAudioSafe && (normMIME == "video/mp4" || normMIME == "video/webm") {
+		if isWebVideoSafe && isWebAudioSafe && ((isMP4 && normMIME == "video/mp4") || (isWebM && normMIME == "video/webm")) {
 			return false, false, false, nil
 		}
-		if isH264Auto && isMP4AudioSafe && isMP4 {
-			return true, true, canCopyAudio, nil
+		if isH264Auto && isMP4AudioSafe && (isMP4 || isMOV) {
+			return true, true, canCopyAudioAuto, nil
 		}
-		return true, false, canCopyAudio, nil
+		return true, false, canCopyAudioAuto, nil
 	case VideoCompatH264:
 		if isUniversalH264ForStrict(info) && isMP4AudioSafe && isMP4 && normMIME == "video/mp4" {
 			return false, false, false, nil
@@ -729,7 +1080,6 @@ func (c *VideoCompatCache) ensureDir() (string, error) {
 				return
 			}
 		}
-		sweepStaleTempFiles(abs, staleTempAge)
 		c.mu.Lock()
 		c.dir = abs
 		c.mu.Unlock()
@@ -741,7 +1091,19 @@ func (c *VideoCompatCache) ensureDir() (string, error) {
 	if err := validateCacheRootDir(abs); err != nil {
 		return "", err
 	}
+	c.cleanOnce.Do(func() {
+		sweepStaleTempFiles(abs, staleTempAge)
+	})
 	return abs, nil
+}
+
+func (c *VideoCompatCache) ensureStartupCleaned(dir string) {
+	if c == nil || dir == "" {
+		return
+	}
+	c.cleanOnce.Do(func() {
+		sweepStaleTempFiles(dir, staleTempAge)
+	})
 }
 
 func sweepStaleTempFiles(cacheDir string, maxAge time.Duration) {
@@ -793,23 +1155,214 @@ func openRegularNoSymlink(cacheDir, baseName string) (*os.File, os.FileInfo, err
 	return f, finfo, nil
 }
 
-func (c *VideoCompatCache) cacheFileName(sourceHash, ext string) (string, error) {
+// VariantCacheKey returns the stable cache namespace key for a
+// (sourceHash, mode, normalizedMIME) policy tuple.
+func VariantCacheKey(sourceHash string, mode VideoCompatMode, normMIME string) string {
+	return HashBytesSHA256([]byte(sourceHash + "\x00" + string(mode) + "\x00" + NormalizeMIME(normMIME)))
+}
+
+func publishedMP4FileName(variantKey, outETag string) (string, error) {
+	if !isValidSHA256Hex(variantKey) || !isValidSHA256Hex(outETag) {
+		return "", fmt.Errorf("invalid published mp4 cache key")
+	}
+	return variantKey + "-" + outETag + ".mp4", nil
+}
+
+func parsePublishedMP4FileName(name string) (variantKey, outETag string, ok bool) {
+	if !strings.HasSuffix(name, ".mp4") {
+		return "", "", false
+	}
+	stem := strings.TrimSuffix(name, ".mp4")
+	if len(stem) != 129 || stem[64] != '-' {
+		return "", "", false
+	}
+	vk, et := stem[:64], stem[65:]
+	if !isValidSHA256Hex(vk) || !isValidSHA256Hex(et) {
+		return "", "", false
+	}
+	return vk, et, true
+}
+
+func isManagedCacheFileName(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return false
+	}
+	if _, _, ok := parsePublishedMP4FileName(name); ok {
+		return true
+	}
+	if strings.HasSuffix(name, ".orig") {
+		return isValidSHA256Hex(strings.TrimSuffix(name, ".orig"))
+	}
+	if strings.HasSuffix(name, ".mp4") {
+		return isValidSHA256Hex(strings.TrimSuffix(name, ".mp4"))
+	}
+	return false
+}
+
+func (c *VideoCompatCache) origFileName(sourceHash string) (string, error) {
 	if !isValidSHA256Hex(sourceHash) {
 		return "", fmt.Errorf("invalid source hash")
 	}
-	if ext != ".mp4" && ext != ".orig" {
-		return "", fmt.Errorf("invalid cache extension %q", ext)
+	return sourceHash + ".orig", nil
+}
+
+func (c *VideoCompatCache) pinFile(baseName string, f *os.File, size int64) *PinnedMediaFile {
+	c.mu.Lock()
+	c.nextPinID++
+	pinID := c.nextPinID
+	pin := &activePin{id: pinID, baseName: baseName, size: size}
+	byName := c.linkedPins[baseName]
+	if byName == nil {
+		byName = make(map[uint64]*activePin)
+		c.linkedPins[baseName] = byName
 	}
-	return sourceHash + ext, nil
+	byName[pinID] = pin
+	c.mu.Unlock()
+
+	return &PinnedMediaFile{
+		File: f,
+		onClose: func() {
+			c.releasePin(pin)
+		},
+	}
 }
 
-// OpenCachedByHash opens an existing cached transcoded MP4 with an independent
-// file descriptor, validating cache root and file identity without following symlinks.
-func (c *VideoCompatCache) OpenCachedByHash(sourceHash string) (VideoCompatResult, bool) {
-	return c.openCachedEntry(sourceHash, ".mp4", "video/mp4")
+func (c *VideoCompatCache) releasePin(pin *activePin) {
+	if c == nil || pin == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pin.unlinkedGroup != nil {
+		pin.unlinkedGroup.remainingRefs--
+		if pin.unlinkedGroup.remainingRefs <= 0 {
+			c.unlinkedPinnedBytes -= pin.unlinkedGroup.size
+			if c.unlinkedPinnedBytes < 0 {
+				c.unlinkedPinnedBytes = 0
+			}
+		}
+		pin.unlinkedGroup = nil
+		return
+	}
+	byName := c.linkedPins[pin.baseName]
+	if byName != nil {
+		delete(byName, pin.id)
+		if len(byName) == 0 {
+			delete(c.linkedPins, pin.baseName)
+		}
+	}
 }
 
-func (c *VideoCompatCache) openCachedEntry(sourceHash, ext, mime string) (VideoCompatResult, bool) {
+// OpenCached opens an existing cached transcoded MP4 matching (sourceHash, mode,
+// resolvedMIME) with an independent pinned file descriptor, verifying root/identity
+// and ensuring the ETag matches the file's content hash.
+func (c *VideoCompatCache) OpenCached(sourceHash string, mode VideoCompatMode, resolvedMIME string) (VideoCompatResult, bool) {
+	if c == nil || !isValidSHA256Hex(sourceHash) || mode == VideoCompatNone {
+		return VideoCompatResult{}, false
+	}
+	dir := c.currentDir()
+	if dir == "" {
+		return VideoCompatResult{}, false
+	}
+	c.ensureStartupCleaned(dir)
+
+	normMIME := NormalizeMIME(resolvedMIME)
+	variantKey := VariantCacheKey(sourceHash, mode, normMIME)
+
+	c.mu.RLock()
+	knownBase := c.variantFiles[variantKey]
+	c.mu.RUnlock()
+
+	if knownBase != "" {
+		if _, outETag, ok := parsePublishedMP4FileName(knownBase); ok {
+			if res, hit := c.openPinnedImmutableMP4(dir, knownBase, outETag, false); hit {
+				return res, true
+			}
+		}
+		c.mu.Lock()
+		if c.variantFiles[variantKey] == knownBase {
+			delete(c.variantFiles, variantKey)
+		}
+		c.mu.Unlock()
+	}
+
+	// Fallback disk discovery (e.g. warm cache across daemon restarts) scans for
+	// <variantKey>-<outETag>.mp4 and verifies its content hash matches outETag.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return VideoCompatResult{}, false
+	}
+	type candidate struct {
+		name    string
+		etag    string
+		modTime time.Time
+	}
+	var matches []candidate
+	prefix := variantKey + "-"
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		vk, etag, ok := parsePublishedMP4FileName(name)
+		if !ok || vk != variantKey {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		matches = append(matches, candidate{name: name, etag: etag, modTime: info.ModTime()})
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		return matches[i].modTime.After(matches[j].modTime)
+	})
+	for _, m := range matches {
+		if res, hit := c.openPinnedImmutableMP4(dir, m.name, m.etag, true); hit {
+			c.mu.Lock()
+			c.variantFiles[variantKey] = m.name
+			c.mu.Unlock()
+			return res, true
+		}
+	}
+	return VideoCompatResult{}, false
+}
+
+func (c *VideoCompatCache) openPinnedImmutableMP4(dir, baseName, outETag string, verifyHash bool) (VideoCompatResult, bool) {
+	f, info, err := openRegularNoSymlink(dir, baseName)
+	if err != nil {
+		return VideoCompatResult{}, false
+	}
+	if info.Size() <= 0 {
+		_ = f.Close()
+		return VideoCompatResult{}, false
+	}
+	if verifyHash {
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			_ = f.Close()
+			return VideoCompatResult{}, false
+		}
+		if hex.EncodeToString(h.Sum(nil)) != outETag {
+			_ = f.Close()
+			return VideoCompatResult{}, false
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return VideoCompatResult{}, false
+		}
+	}
+	pinned := c.pinFile(baseName, f, info.Size())
+	return VideoCompatResult{
+		File:     pinned,
+		FilePath: filepath.Join(dir, baseName),
+		ETag:     outETag,
+		Size:     info.Size(),
+		MIME:     "video/mp4",
+	}, true
+}
+
+func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatResult, bool) {
 	if c == nil || !isValidSHA256Hex(sourceHash) {
 		return VideoCompatResult{}, false
 	}
@@ -817,7 +1370,8 @@ func (c *VideoCompatCache) openCachedEntry(sourceHash, ext, mime string) (VideoC
 	if dir == "" {
 		return VideoCompatResult{}, false
 	}
-	baseName, err := c.cacheFileName(sourceHash, ext)
+	c.ensureStartupCleaned(dir)
+	baseName, err := c.origFileName(sourceHash)
 	if err != nil {
 		return VideoCompatResult{}, false
 	}
@@ -829,50 +1383,15 @@ func (c *VideoCompatCache) openCachedEntry(sourceHash, ext, mime string) (VideoC
 		_ = f.Close()
 		return VideoCompatResult{}, false
 	}
-	etagKey := sourceHash + ext
-	etag := c.getOrComputeFileETag(etagKey, f, sourceHash, ext)
-	if etag == "" {
-		_ = f.Close()
-		return VideoCompatResult{}, false
-	}
-	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-		_ = f.Close()
-		return VideoCompatResult{}, false
-	}
+	pinned := c.pinFile(baseName, f, info.Size())
 	return VideoCompatResult{
-		File:     f,
-		FilePath: filepath.Join(dir, baseName),
-		ETag:     etag,
-		Size:     info.Size(),
-		MIME:     mime,
+		Passthrough: true,
+		File:        pinned,
+		FilePath:    filepath.Join(dir, baseName),
+		ETag:        sourceHash,
+		Size:        info.Size(),
+		MIME:        mime,
 	}, true
-}
-
-func (c *VideoCompatCache) getOrComputeFileETag(etagKey string, f *os.File, sourceHash, ext string) string {
-	c.mu.RLock()
-	etag := c.hashETags[etagKey]
-	c.mu.RUnlock()
-	if etag != "" {
-		return etag
-	}
-	if ext == ".orig" {
-		c.mu.Lock()
-		c.hashETags[etagKey] = sourceHash
-		c.mu.Unlock()
-		return sourceHash
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return ""
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return ""
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
-	c.mu.Lock()
-	c.hashETags[etagKey] = sum
-	c.mu.Unlock()
-	return sum
 }
 
 func hashFileSHA256(path string) (string, int64, error) {
@@ -916,14 +1435,14 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if c == nil || !isValidSHA256Hex(sourceHash) {
 		return fmt.Errorf("invalid source hash")
 	}
-	if int64(len(data)) <= 0 || int64(len(data)) > c.maxInputBytes || int64(len(data)) > c.maxBytes {
+	if int64(len(data)) <= 0 || int64(len(data)) > c.maxBytes {
 		return ErrTooLarge
 	}
 	cacheDir, err := c.ensureDir()
 	if err != nil {
 		return err
 	}
-	baseName, err := c.cacheFileName(sourceHash, ".orig")
+	baseName, err := c.origFileName(sourceHash)
 	if err != nil {
 		return err
 	}
@@ -934,6 +1453,11 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 			return nil
 		}
 	}
+	if !c.reserveBudget(cacheDir, "", int64(len(data))) {
+		return ErrVideoTranscodeBusy
+	}
+	defer c.releaseReservation(int64(len(data)))
+
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
 		return err
@@ -954,61 +1478,137 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.hashETags[sourceHash+".orig"] = sourceHash
-	c.mu.Unlock()
 	c.pruneCacheDir(cacheDir, baseName)
 	return nil
+}
+
+// StoreLegacyRawStream spools prefix + rest into the bounded .orig cache up to
+// maxBytes, returning the computed SHA-256 hash and size, or ErrTooLarge when
+// the stream exceeds the cache budget.
+func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []byte, rest io.Reader) (sourceHash string, totalSize int64, err error) {
+	if c == nil {
+		return "", 0, fmt.Errorf("video compat cache unavailable")
+	}
+	cacheDir, err := c.ensureDir()
+	if err != nil {
+		return "", 0, err
+	}
+	maxCap := c.MaxCacheBytes()
+	if int64(len(prefix)) > maxCap {
+		return "", 0, ErrTooLarge
+	}
+	if !c.reserveBudget(cacheDir, "", maxCap) {
+		return "", 0, ErrVideoTranscodeBusy
+	}
+	reserved := maxCap
+	defer func() {
+		if reserved > 0 {
+			c.releaseReservation(reserved)
+		}
+	}()
+
+	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
+	if err != nil {
+		return "", 0, err
+	}
+	tmpPath := tmpOut.Name()
+	defer os.Remove(tmpPath)
+	_ = tmpOut.Chmod(videoCompatFileMode)
+
+	h := sha256.New()
+	mw := io.MultiWriter(tmpOut, h)
+	if len(prefix) > 0 {
+		n, wErr := mw.Write(prefix)
+		totalSize += int64(n)
+		if wErr != nil {
+			_ = tmpOut.Close()
+			return "", 0, wErr
+		}
+	}
+	if rest != nil {
+		if err := ctx.Err(); err != nil {
+			_ = tmpOut.Close()
+			return "", 0, err
+		}
+		remaining := maxCap - totalSize
+		copied, copyErr := io.Copy(mw, io.LimitReader(rest, remaining+1))
+		totalSize += copied
+		if copyErr != nil {
+			_ = tmpOut.Close()
+			return "", 0, copyErr
+		}
+		if copied > remaining {
+			_ = tmpOut.Close()
+			return "", totalSize, ErrTooLarge
+		}
+	}
+	if closeErr := tmpOut.Close(); closeErr != nil {
+		return "", 0, closeErr
+	}
+	if totalSize <= 0 {
+		return "", 0, ErrNoVideoStream
+	}
+	sourceHash = hex.EncodeToString(h.Sum(nil))
+	baseName, err := c.origFileName(sourceHash)
+	if err != nil {
+		return "", 0, err
+	}
+	finalPath := filepath.Join(cacheDir, baseName)
+	if existing, info, err := openRegularNoSymlink(cacheDir, baseName); err == nil {
+		_ = existing.Close()
+		if info.Size() == totalSize {
+			return sourceHash, totalSize, nil
+		}
+	}
+	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
+		return "", 0, err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return "", 0, err
+	}
+	c.pruneCacheDir(cacheDir, baseName)
+	return sourceHash, totalSize, nil
 }
 
 // LookupLegacyRef checks the bounded in-memory v1 ref index for a previously
 // resolved legacy attachment and returns an independent pinned FD when cached.
 func (c *VideoCompatCache) LookupLegacyRef(refKey string, mode VideoCompatMode) (VideoCompatResult, bool) {
-	if c == nil || refKey == "" {
+	if c == nil || refKey == "" || mode == VideoCompatNone {
 		return VideoCompatResult{}, false
 	}
 	c.mu.RLock()
-	transcodedHash, hasTranscoded := c.refTranscoded[refKey]
 	entry, ok := c.refIndex[refKey+":"+string(mode)]
 	c.mu.RUnlock()
-	if hasTranscoded {
-		if res, hit := c.OpenCachedByHash(transcodedHash); hit {
-			return res, true
-		}
-	}
 	if !ok {
 		return VideoCompatResult{}, false
 	}
 	if entry.passthrough {
-		if res, hit := c.openCachedEntry(entry.sourceHash, ".orig", entry.mime); hit {
+		if res, hit := c.openCachedOrig(entry.sourceHash, entry.mime); hit {
 			res.Passthrough = true
 			return res, true
 		}
+		return VideoCompatResult{}, false
+	}
+	if res, hit := c.OpenCached(entry.sourceHash, mode, entry.mime); hit {
+		return res, true
 	}
 	return VideoCompatResult{}, false
 }
 
 // StoreLegacyRef records a legacy v1 ref resolution in the bounded in-memory index.
 func (c *VideoCompatCache) StoreLegacyRef(refKey string, mode VideoCompatMode, sourceHash, resolvedMIME string, passthrough bool) {
-	if c == nil || refKey == "" {
+	if c == nil || refKey == "" || mode == VideoCompatNone {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !passthrough {
-		if len(c.refTranscoded) >= defaultVideoCompatMaxRefs {
-			c.refTranscoded = make(map[string]string)
-		}
-		c.refTranscoded[refKey] = sourceHash
-		return
-	}
 	if len(c.refIndex) >= defaultVideoCompatMaxRefs {
 		c.refIndex = make(map[string]videoCompatRefEntry)
 	}
 	c.refIndex[refKey+":"+string(mode)] = videoCompatRefEntry{
 		sourceHash:  sourceHash,
-		mime:        resolvedMIME,
-		passthrough: true,
+		mime:        NormalizeMIME(resolvedMIME),
+		passthrough: passthrough,
 	}
 }
 
@@ -1086,7 +1686,7 @@ func (c *VideoCompatCache) DoLegacyRef(
 // ResolveReader inspects and, if needed, transcodes a video opened via openSource.
 // sourceHash must be the lowercase hex SHA-256 of the source bytes, and
 // sourceSizeHint is the known byte size (or <0 if unknown). When a transcoded
-// file is returned, VideoCompatResult.File is an open, caller-owned *os.File.
+// file is returned, VideoCompatResult.File is an open, caller-owned *PinnedMediaFile.
 func (c *VideoCompatCache) ResolveReader(
 	ctx context.Context,
 	openSource func() (io.ReadCloser, error),
@@ -1100,10 +1700,10 @@ func (c *VideoCompatCache) ResolveReader(
 	if !isValidSHA256Hex(sourceHash) {
 		return VideoCompatResult{}, fmt.Errorf("invalid video source hash")
 	}
-	if cached, ok := c.OpenCachedByHash(sourceHash); ok {
+	normMIME := NormalizeMIME(resolvedMIME)
+	if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
 		return cached, nil
 	}
-	normMIME := NormalizeMIME(resolvedMIME)
 	if c.isPassthrough(sourceHash, mode, normMIME) {
 		return VideoCompatResult{Passthrough: true}, nil
 	}
@@ -1120,7 +1720,7 @@ func (c *VideoCompatCache) ResolveReader(
 		if mode == VideoCompatH264 {
 			return VideoCompatResult{}, toolErr
 		}
-		return VideoCompatResult{Passthrough: true}, nil
+		return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return VideoCompatResult{}, err
@@ -1131,7 +1731,7 @@ func (c *VideoCompatCache) ResolveReader(
 	ch := c.group.DoChan(key, func() (any, error) {
 		workCtx, cancel := context.WithTimeout(workBase, videoTranscodeTimeout)
 		defer cancel()
-		return c.resolveUncached(workCtx, openSource, sourceHash, normMIME, mode, ffmpegPath, ffprobePath)
+		return c.resolveUncached(workCtx, openSource, sourceHash, normMIME, sourceSizeHint, mode, ffmpegPath, ffprobePath)
 	})
 	var sfRes VideoCompatResult
 	select {
@@ -1144,11 +1744,11 @@ func (c *VideoCompatCache) ResolveReader(
 		sfRes = res.Val.(VideoCompatResult)
 	}
 	if sfRes.Passthrough {
-		return VideoCompatResult{Passthrough: true}, nil
+		return VideoCompatResult{Passthrough: true, TransientFallback: sfRes.TransientFallback}, nil
 	}
 	// Open an independent pinned file descriptor per caller so concurrent HTTP
 	// Range callers never share one seek offset, and fail cleanly if evicted.
-	if pinned, ok := c.OpenCachedByHash(sourceHash); ok {
+	if pinned, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
 		return pinned, nil
 	}
 	return VideoCompatResult{}, os.ErrNotExist
@@ -1177,10 +1777,11 @@ func (c *VideoCompatCache) resolveUncached(
 	ctx context.Context,
 	openSource func() (io.ReadCloser, error),
 	sourceHash, normMIME string,
+	sourceSizeHint int64,
 	mode VideoCompatMode,
 	ffmpegPath, ffprobePath string,
 ) (VideoCompatResult, error) {
-	if cached, ok := c.OpenCachedByHash(sourceHash); ok {
+	if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
 		_ = cached.File.Close()
 		cached.File = nil
 		return cached, nil
@@ -1195,7 +1796,7 @@ func (c *VideoCompatCache) resolveUncached(
 	}
 	defer releaseWorker()
 
-	if cached, ok := c.OpenCachedByHash(sourceHash); ok {
+	if cached, ok := c.OpenCached(sourceHash, mode, normMIME); ok {
 		_ = cached.File.Close()
 		cached.File = nil
 		return cached, nil
@@ -1207,15 +1808,10 @@ func (c *VideoCompatCache) resolveUncached(
 	cacheDir, err := c.ensureDir()
 	if err != nil {
 		if mode == VideoCompatAuto {
-			return VideoCompatResult{Passthrough: true}, nil
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		return VideoCompatResult{}, err
 	}
-	finalBase, err := c.cacheFileName(sourceHash, ".mp4")
-	if err != nil {
-		return VideoCompatResult{}, err
-	}
-	finalPath := filepath.Join(cacheDir, finalBase)
 
 	rc, err := openSource()
 	if err != nil {
@@ -1236,6 +1832,23 @@ func (c *VideoCompatCache) resolveUncached(
 		}
 		return VideoCompatResult{}, ErrNoVideoStream
 	}
+
+	inReserve := c.maxInputBytes
+	if sourceSizeHint > 0 && sourceSizeHint < inReserve {
+		inReserve = sourceSizeHint
+	}
+	if inReserve > c.maxBytes {
+		inReserve = c.maxBytes
+	}
+	if !c.reserveBudget(cacheDir, "", inReserve) {
+		_ = rc.Close()
+		return VideoCompatResult{}, ErrVideoTranscodeBusy
+	}
+	defer func() {
+		if inReserve > 0 {
+			c.releaseReservation(inReserve)
+		}
+	}()
 
 	tmpIn, err := os.CreateTemp(cacheDir, ".compat-in-*.tmp")
 	if err != nil {
@@ -1273,10 +1886,16 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, ErrTooLarge
 	}
 
+	actualInSize := int64(headN) + copied
+	if actualInSize < inReserve {
+		c.releaseReservation(inReserve - actualInSize)
+		inReserve = actualInSize
+	}
+
 	info, probeErr := probeVideoFile(ctx, ffprobePath, ffmpegPath, demuxer, inPath)
 	if probeErr != nil {
 		if mode == VideoCompatAuto {
-			return VideoCompatResult{Passthrough: true}, nil
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		return VideoCompatResult{}, probeErr
 	}
@@ -1284,8 +1903,11 @@ func (c *VideoCompatCache) resolveUncached(
 	needs, copyVideo, copyAudio, err := NeedsTranscode(mode, info, normMIME)
 	if err != nil {
 		if mode == VideoCompatAuto {
-			c.markPassthrough(sourceHash, mode, normMIME)
-			return VideoCompatResult{Passthrough: true}, nil
+			if errors.Is(err, ErrNoVideoStream) {
+				c.markPassthrough(sourceHash, mode, normMIME)
+				return VideoCompatResult{Passthrough: true}, nil
+			}
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		return VideoCompatResult{}, err
 	}
@@ -1293,6 +1915,24 @@ func (c *VideoCompatCache) resolveUncached(
 		c.markPassthrough(sourceHash, mode, normMIME)
 		return VideoCompatResult{Passthrough: true}, nil
 	}
+
+	// Reserve bounded output staging space alongside live + unlinked pinned + input staging bytes.
+	outBudgetCap := c.maxOutputBytes
+	if rem := c.remainingBudgetForOutput(cacheDir); rem < outBudgetCap {
+		outBudgetCap = rem
+	}
+	if outBudgetCap <= 0 {
+		return VideoCompatResult{}, ErrVideoTranscodeBusy
+	}
+	if !c.reserveBudget(cacheDir, "", outBudgetCap) {
+		return VideoCompatResult{}, ErrVideoTranscodeBusy
+	}
+	outReserve := outBudgetCap
+	defer func() {
+		if outReserve > 0 {
+			c.releaseReservation(outReserve)
+		}
+	}()
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-out-*.tmp")
 	if err != nil {
@@ -1303,13 +1943,13 @@ func (c *VideoCompatCache) resolveUncached(
 	_ = tmpOut.Close()
 	defer os.Remove(outPath)
 
-	args := buildFFmpegCompatArgs(demuxer, inPath, outPath, info.VideoStreamIndex, info.AudioStreamIndex, copyVideo, copyAudio, c.maxOutputBytes)
+	args := buildFFmpegCompatArgs(demuxer, inPath, outPath, info, copyVideo, copyAudio, outBudgetCap)
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	stderr := newLimitedBuffer(maxFFmpegStderrBytes)
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		if mode == VideoCompatAuto {
-			return VideoCompatResult{Passthrough: true}, nil
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		errMsg := strings.TrimSpace(stderr.String())
 		if len(errMsg) > 256 {
@@ -1322,22 +1962,57 @@ func (c *VideoCompatCache) resolveUncached(
 	}
 
 	outETag, outSize, err := hashFileSHA256(outPath)
-	if err != nil || outSize <= 0 || outSize > c.maxOutputBytes || outSize > c.maxBytes {
+	if err != nil || outSize <= 0 || outSize > outBudgetCap || outSize > c.maxOutputBytes || outSize > c.maxBytes {
 		if mode == VideoCompatAuto {
-			return VideoCompatResult{Passthrough: true}, nil
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
 		}
 		return VideoCompatResult{}, fmt.Errorf("%w: invalid or oversized transcoded output", ErrVideoTranscodeFailed)
 	}
+
+	// Validate transcoded/remuxed container & output stream before publishing.
+	outDemuxer, outContainer, _, outSniffOK := inspectPathBinaryContainer(outPath)
+	if !outSniffOK || outContainer != "mp4" {
+		if mode == VideoCompatAuto {
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
+		}
+		return VideoCompatResult{}, fmt.Errorf("%w: transcoded output is not a valid mp4 container", ErrVideoTranscodeFailed)
+	}
+	outInfo, outProbeErr := probeVideoFile(ctx, ffprobePath, ffmpegPath, outDemuxer, outPath)
+	if outProbeErr != nil || !outInfo.HasVideo || outInfo.VideoCodec != "h264" || !is8Bit420PixFmt(outInfo.VideoPixFmt) ||
+		(mode == VideoCompatH264 && !isUniversalH264ForStrict(outInfo)) {
+		if mode == VideoCompatAuto {
+			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
+		}
+		return VideoCompatResult{}, fmt.Errorf("%w: transcoded output failed stream validation", ErrVideoTranscodeFailed)
+	}
+
+	variantKey := VariantCacheKey(sourceHash, mode, normMIME)
+	finalBase, err := publishedMP4FileName(variantKey, outETag)
+	if err != nil {
+		return VideoCompatResult{}, err
+	}
+	finalPath := filepath.Join(cacheDir, finalBase)
 	if err := os.Chmod(outPath, videoCompatFileMode); err != nil {
 		return VideoCompatResult{}, err
 	}
-	if err := os.Rename(outPath, finalPath); err != nil {
+	if _, statErr := os.Lstat(finalPath); statErr == nil {
+		// Content-addressed immutable file with matching SHA-256 already exists.
+		_ = os.Remove(outPath)
+	} else if err := os.Rename(outPath, finalPath); err != nil {
 		return VideoCompatResult{}, err
 	}
 
 	c.mu.Lock()
-	c.hashETags[sourceHash+".mp4"] = outETag
+	prevBase := c.variantFiles[variantKey]
+	c.variantFiles[variantKey] = finalBase
 	c.mu.Unlock()
+	if prevBase != "" && prevBase != finalBase {
+		c.removeCacheEntry(cacheDir, prevBase)
+	}
+	c.releaseReservation(inReserve)
+	inReserve = 0
+	c.releaseReservation(outReserve)
+	outReserve = 0
 	c.pruneCacheDir(cacheDir, finalBase)
 
 	return VideoCompatResult{
@@ -1348,38 +2023,63 @@ func (c *VideoCompatCache) resolveUncached(
 	}, nil
 }
 
+func inspectPathBinaryContainer(inputPath string) (demuxer, container, brand string, ok bool) {
+	f, err := os.Open(inputPath)
+	if err != nil {
+		return "", "", "", false
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", "", "", false
+	}
+	return InspectBinaryVideoContainer(buf[:n])
+}
+
 func buildFFmpegCompatArgs(
 	demuxer, inPath, outPath string,
-	videoStreamIndex, audioStreamIndex int,
+	info VideoStreamInfo,
 	copyVideo, copyAudio bool,
 	maxOutputBytes int64,
 ) []string {
 	args := []string{"-y", "-v", "error"}
 	args = append(args, demuxerInputFlags(demuxer)...)
 	args = append(args, "-i", inPath)
-	if videoStreamIndex >= 0 {
-		args = append(args, "-map", fmt.Sprintf("0:%d", videoStreamIndex))
+	if info.VideoStreamIndex >= 0 {
+		args = append(args, "-map", fmt.Sprintf("0:%d", info.VideoStreamIndex))
 	} else {
 		args = append(args, "-map", "0:V:0")
 	}
-	if audioStreamIndex >= 0 {
-		args = append(args, "-map", fmt.Sprintf("0:%d", audioStreamIndex))
+	if info.AudioStreamIndex >= 0 {
+		args = append(args, "-map", fmt.Sprintf("0:%d", info.AudioStreamIndex))
 	}
 	args = append(args, "-sn", "-dn")
 	if copyVideo {
 		args = append(args, "-c:v", "copy")
 	} else {
+		outW, outH := level41TargetDimensions(info.Width, info.Height)
+		vf := videoCompatScaleFilter
+		if outW > 0 && outH > 0 {
+			vf = fmt.Sprintf("scale=%d:%d,format=yuv420p", outW, outH)
+		}
+		maxFPS := maxLevel41FPS(outW, outH)
+		if info.VideoFPS <= 0 || info.VideoFPS > float64(maxFPS) {
+			vf = fmt.Sprintf("%s,fps=%d", vf, maxFPS)
+		}
 		args = append(args,
 			"-c:v", "libx264",
 			"-profile:v", "high",
 			"-level:v", "4.1",
+			"-maxrate", h264EncodeMaxBitrateArg,
+			"-bufsize", h264EncodeBufSizeArg,
 			"-preset", "veryfast",
 			"-crf", "23",
-			"-vf", videoCompatScaleFilter,
+			"-vf", vf,
 			"-threads", "2",
 		)
 	}
-	if audioStreamIndex >= 0 {
+	if info.AudioStreamIndex >= 0 {
 		if copyAudio {
 			args = append(args, "-c:a", "copy")
 		} else {
@@ -1397,57 +2097,186 @@ func buildFFmpegCompatArgs(
 	return args
 }
 
-func (c *VideoCompatCache) pruneCacheDir(cacheDir, keepBase string) {
-	sweepStaleTempFiles(cacheDir, staleTempAge)
+func (c *VideoCompatCache) scanDiskUsage(cacheDir string) (files []cacheDiskFile, diskBytes int64) {
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return
+		return nil, 0
 	}
-	type cacheFile struct {
-		name    string
-		size    int64
-		modTime time.Time
-	}
-	var files []cacheFile
-	var totalBytes int64
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || (!strings.HasSuffix(name, ".mp4") && !strings.HasSuffix(name, ".orig")) {
+		if !isManagedCacheFileName(name) {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		totalBytes += info.Size()
-		files = append(files, cacheFile{
+		diskBytes += info.Size()
+		files = append(files, cacheDiskFile{
 			name:    name,
 			size:    info.Size(),
 			modTime: info.ModTime(),
 		})
 	}
-	if totalBytes <= c.maxBytes && len(files) <= c.maxEntries {
+	return files, diskBytes
+}
+
+type cacheDiskFile struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fileSize int64) bool {
+	if err := os.Remove(filepath.Join(cacheDir, fileName)); err != nil {
+		return false
+	}
+	c.mu.Lock()
+	delete(c.hashETags, fileName)
+	for vk, mapped := range c.variantFiles {
+		if mapped == fileName {
+			delete(c.variantFiles, vk)
+		}
+	}
+	if pins := c.linkedPins[fileName]; len(pins) > 0 {
+		group := &unlinkedPinGroup{
+			size:          fileSize,
+			remainingRefs: len(pins),
+		}
+		for _, p := range pins {
+			p.unlinkedGroup = group
+		}
+		c.unlinkedPinnedBytes += fileSize
+		delete(c.linkedPins, fileName)
+	}
+	c.mu.Unlock()
+	return true
+}
+
+func (c *VideoCompatCache) removeCacheEntry(cacheDir, fileName string) {
+	info, err := os.Lstat(filepath.Join(cacheDir, fileName))
+	if err != nil {
 		return
 	}
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	_ = c.removeCacheEntryLocked(cacheDir, fileName, info.Size())
+}
+
+func (c *VideoCompatCache) remainingBudgetForOutput(cacheDir string) int64 {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	c.pruneWithTargetLocked(cacheDir, "", c.maxBytes, c.maxEntries)
+	files, _ := c.scanDiskUsage(cacheDir)
+	c.mu.RLock()
+	var pinnedLinkedBytes int64
+	for _, f := range files {
+		if len(c.linkedPins[f.name]) > 0 {
+			pinnedLinkedBytes += f.size
+		}
+	}
+	nonReclaimable := pinnedLinkedBytes + c.unlinkedPinnedBytes + c.reservedStagingBytes
+	c.mu.RUnlock()
+	rem := c.maxBytes - nonReclaimable
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (c *VideoCompatCache) reserveBudget(cacheDir, keepBase string, bytesToReserve int64) bool {
+	if bytesToReserve <= 0 {
+		return true
+	}
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	c.mu.Lock()
+	if c.maxBytes-bytesToReserve-c.reservedStagingBytes-c.unlinkedPinnedBytes < 0 {
+		c.mu.Unlock()
+		return false
+	}
+	targetDisk := c.maxBytes - bytesToReserve - c.reservedStagingBytes - c.unlinkedPinnedBytes
+	c.mu.Unlock()
+
+	if !c.pruneWithTargetLocked(cacheDir, keepBase, targetDisk, c.maxEntries) {
+		return false
+	}
+	c.mu.Lock()
+	c.reservedStagingBytes += bytesToReserve
+	c.mu.Unlock()
+	return true
+}
+
+func (c *VideoCompatCache) releaseReservation(bytesReserved int64) {
+	if bytesReserved <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.reservedStagingBytes -= bytesReserved
+	if c.reservedStagingBytes < 0 {
+		c.reservedStagingBytes = 0
+	}
+	c.mu.Unlock()
+}
+
+func (c *VideoCompatCache) pruneCacheDir(cacheDir, keepBase string) {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	c.mu.RLock()
+	targetDisk := c.maxBytes - c.unlinkedPinnedBytes - c.reservedStagingBytes
+	c.mu.RUnlock()
+	if targetDisk < 0 {
+		targetDisk = 0
+	}
+	c.pruneWithTargetLocked(cacheDir, keepBase, targetDisk, c.maxEntries)
+}
+
+func (c *VideoCompatCache) pruneWithTargetLocked(cacheDir, keepBase string, maxDiskBytes int64, maxEntries int) bool {
+	sweepStaleTempFiles(cacheDir, staleTempAge)
+	files, totalDisk := c.scanDiskUsage(cacheDir)
+	if totalDisk <= maxDiskBytes && len(files) <= maxEntries {
+		return true
+	}
+	c.mu.RLock()
+	pinned := make(map[string]bool, len(files))
+	for _, f := range files {
+		if len(c.linkedPins[f.name]) > 0 {
+			pinned[f.name] = true
+		}
+	}
+	c.mu.RUnlock()
+
+	// Evict unpinned idle files first before unlinking any open pinned FD, because
+	// removing an open FD does not free OS inode space until its HTTP transfer completes.
 	sort.Slice(files, func(i, j int) bool {
+		pi := pinned[files[i].name]
+		pj := pinned[files[j].name]
+		if pi != pj {
+			return !pi
+		}
 		return files[i].modTime.Before(files[j].modTime)
 	})
 	remaining := len(files)
 	for _, f := range files {
-		if totalBytes <= c.maxBytes && remaining <= c.maxEntries {
+		if totalDisk <= maxDiskBytes && remaining <= maxEntries {
 			break
 		}
 		if f.name == keepBase {
 			continue
 		}
-		if err := os.Remove(filepath.Join(cacheDir, f.name)); err == nil {
-			totalBytes -= f.size
+		if pinned[f.name] {
+			// Removing an open pinned file shifts its size into unlinkedPinnedBytes, so
+			// it cannot reduce total disk usage (only entry count).
+			if totalDisk > maxDiskBytes {
+				continue
+			}
+		}
+		if c.removeCacheEntryLocked(cacheDir, f.name, f.size) {
+			totalDisk -= f.size
 			remaining--
-			c.mu.Lock()
-			delete(c.hashETags, f.name)
-			c.mu.Unlock()
 		}
 	}
+	return totalDisk <= maxDiskBytes
 }
 
 // HashBytesSHA256 returns the lowercase hex SHA-256 digest of data.

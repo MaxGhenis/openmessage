@@ -107,7 +107,7 @@ func TestLegacyMediaVideoCompatTranscodeAndCache(t *testing.T) {
 	if !bytes.Equal(compatRange.Body.Bytes(), compatFull.Body.Bytes()[:32]) {
 		t.Fatal("compat Range prefix mismatch")
 	}
-	compatHead := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-hevc?compat=h264", nil, nil)
+	compatHead := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-hevc?compat=auto", nil, nil)
 	if compatHead.Code != http.StatusOK || compatHead.Body.Len() != 0 {
 		t.Fatalf("compat HEAD = %d len=%d, want 200 empty", compatHead.Code, compatHead.Body.Len())
 	}
@@ -392,6 +392,84 @@ func TestWebCompatRejectsPlaylistsCachesPassthroughAndBoundsOversize(t *testing.
 	if got := pl.Header().Get("X-OpenMessage-Video-Error"); got != "no-video-stream" {
 		t.Fatalf("playlist X-OpenMessage-Video-Error = %q, want no-video-stream", got)
 	}
+}
+
+func TestWebCompatWhatsAppSignalContextCapsAndStoreLegacyStreamRange(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=15:duration=0.4",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-f", "mp4",
+	)
+
+	var seenWAMaxBytes atomic.Int64
+	var seenSigMaxBytes atomic.Int64
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "video-compat"),
+		DownloadWhatsAppMediaContext: func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+			seenWAMaxBytes.Store(maxBytes)
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+			if msg.MessageID == "m-wa-big" {
+				return nil, "", media.ErrTooLarge
+			}
+			return hevcMP4, "video/mp4", nil
+		},
+		DownloadSignalMediaContext: func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+			seenSigMaxBytes.Store(maxBytes)
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+			if msg.MessageID == "m-sig-big" {
+				return nil, "", media.ErrTooLarge
+			}
+			return hevcMP4, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "LegacyCaps", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*db.Message{
+		{MessageID: "m-wa-ok", ConversationID: "c1", MediaID: "wa:ok", SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1},
+		{MessageID: "m-wa-big", ConversationID: "c1", MediaID: "wa:big", SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 2},
+		{MessageID: "m-sig-big", ConversationID: "c1", MediaID: "signalatt:big", SourcePlatform: "signal", MimeType: "video/mp4", TimestampMS: 3},
+	} {
+		if err := ts.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	okResp := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-wa-ok?compat=h264", nil, nil)
+	if okResp.Code != http.StatusOK {
+		t.Fatalf("wa compat=h264 = %d, want 200", okResp.Code)
+	}
+	if seenWAMaxBytes.Load() <= 0 {
+		t.Fatalf("expected positive maxBytes passed to DownloadWhatsAppMediaContext, got %d", seenWAMaxBytes.Load())
+	}
+	waBig := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-wa-big?compat=h264", nil, nil)
+	if waBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("wa oversize compat=h264 = %d, want 413", waBig.Code)
+	}
+	sigBig := serveMediaRequest(ts.server.Config.Handler, http.MethodHead, "/api/media/m-sig-big?compat=h264", nil, nil)
+	if sigBig.Code != http.StatusRequestEntityTooLarge || seenSigMaxBytes.Load() <= 0 {
+		t.Fatalf("signal oversize compat=h264 = %d maxBytes=%d, want 413", sigBig.Code, seenSigMaxBytes.Load())
+	}
+
+	// Verify StoreLegacyRawStream preserves Range serving for oversize compat=auto payloads.
+	cacheDir := filepath.Join(t.TempDir(), "stream-cache")
+	streamCache := media.NewVideoCompatCache(cacheDir)
+	prefix := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("A"), 200)...)
+	tail := bytes.Repeat([]byte("B"), 512)
+	hash, sz, err := streamCache.StoreLegacyRawStream(context.Background(), prefix, bytes.NewReader(tail))
+	if err != nil || sz != int64(len(prefix)+len(tail)) {
+		t.Fatalf("StoreLegacyRawStream = (%q, %d, %v)", hash, sz, err)
+	}
+	streamCache.StoreLegacyRef("ref-oversize", media.VideoCompatAuto, hash, "video/mp4", true)
+	pinned, ok := streamCache.LookupLegacyRef("ref-oversize", media.VideoCompatAuto)
+	if !ok || pinned.File == nil || pinned.Size != sz {
+		t.Fatalf("LookupLegacyRef(oversize stream) = (%+v, %v)", pinned, ok)
+	}
+	_ = pinned.File.Close()
 }
 
 var _ = media.VideoCompatAuto

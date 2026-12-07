@@ -56,21 +56,57 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:     "h264 aac mp4 passes through in auto",
 			mode:     VideoCompatAuto,
-			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 31, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 31, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:     "video/mp4",
 			wantNeed: false,
 		},
 		{
 			name:     "h264 aac mp4 passes through in h264",
 			mode:     VideoCompatH264,
-			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 40, VideoPixFmt: "yuvj420p", Width: 1080, Height: 1920, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 40, VideoPixFmt: "yuvj420p", Width: 1080, Height: 1920, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:     "video/mp4",
 			wantNeed: false,
 		},
 		{
+			name:      "h264 1080p60 exceeds level 4.1 mbps in strict h264",
+			mode:      VideoCompatH264,
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 41, VideoPixFmt: "yuv420p", Width: 1920, Height: 1080, VideoFPS: 60, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
+			mime:      "video/mp4",
+			wantNeed:  true,
+			wantCopyV: false,
+			wantCopyA: true,
+		},
+		{
+			name:      "h264 1920x1920 exceeds level 4.1 max macroblocks in strict h264",
+			mode:      VideoCompatH264,
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 41, VideoPixFmt: "yuv420p", Width: 1920, Height: 1920, VideoFPS: 15, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
+			mime:      "video/mp4",
+			wantNeed:  true,
+			wantCopyV: false,
+			wantCopyA: true,
+		},
+		{
+			name:      "h264 in ambiguous mov,mp4 format without mp4 brand does not bypass strict passthrough",
+			mode:      VideoCompatH264,
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 40, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			mime:      "video/mp4",
+			wantNeed:  true,
+			wantCopyV: false,
+			wantCopyA: false,
+		},
+		{
+			name:      "h264 in mov container disguised as video/mp4 remuxes in strict h264",
+			mode:      VideoCompatH264,
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 40, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mov", ContainerBrand: "qt  "},
+			mime:      "video/mp4",
+			wantNeed:  true,
+			wantCopyV: false,
+			wantCopyA: false,
+		},
+		{
 			name:      "h264 4k high level transcodes in strict h264 but passes auto",
 			mode:      VideoCompatH264,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 51, VideoPixFmt: "yuv420p", Width: 3840, Height: 2160, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 51, VideoPixFmt: "yuv420p", Width: 3840, Height: 2160, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:      "video/mp4",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -79,14 +115,14 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:     "h264 4k high level passes auto",
 			mode:     VideoCompatAuto,
-			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 51, VideoPixFmt: "yuv420p", Width: 3840, Height: 2160, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 51, VideoPixFmt: "yuv420p", Width: 3840, Height: 2160, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:     "video/mp4",
 			wantNeed: false,
 		},
 		{
 			name:      "h264 odd dimensions transcodes in strict h264",
 			mode:      VideoCompatH264,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "main", VideoLevel: 30, VideoPixFmt: "yuv420p", Width: 127, Height: 96, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "main", VideoLevel: 30, VideoPixFmt: "yuv420p", Width: 127, Height: 96, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:      "video/mp4",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -95,7 +131,7 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:      "hevc aac mp4 transcodes video copies audio",
 			mode:      VideoCompatAuto,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "hevc", VideoPixFmt: "yuvj420p", HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "hevc", VideoPixFmt: "yuvj420p", HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:      "video/mp4",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -104,7 +140,7 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:      "hevc without audio transcodes video",
 			mode:      VideoCompatH264,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "hevc", VideoPixFmt: "yuv420p", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "hevc", VideoPixFmt: "yuv420p", Container: "mp4"},
 			mime:      "video/mp4",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -113,7 +149,7 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:      "quicktime h264 aac remuxes without reencode",
 			mode:      VideoCompatAuto,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 31, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoProfile: "high", VideoLevel: 31, VideoPixFmt: "yuv420p", Width: 1280, Height: 720, VideoFPS: 30, HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:      "video/quicktime",
 			wantNeed:  true,
 			wantCopyV: true,
@@ -122,14 +158,23 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:     "webm vp9 opus passes through in auto",
 			mode:     VideoCompatAuto,
-			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "vp9", VideoPixFmt: "yuv420p", HasAudio: true, AudioCodec: "opus", Container: "matroska,webm"},
+			info:     VideoStreamInfo{HasVideo: true, VideoCodec: "vp9", VideoPixFmt: "yuv420p", HasAudio: true, AudioCodec: "opus", Container: "webm"},
 			mime:     "video/webm",
 			wantNeed: false,
 		},
 		{
+			name:      "matroska disguised as video/webm remuxes/transcodes",
+			mode:      VideoCompatAuto,
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "vp9", VideoPixFmt: "yuv420p", HasAudio: true, AudioCodec: "opus", Container: "matroska"},
+			mime:      "video/webm",
+			wantNeed:  true,
+			wantCopyV: false,
+			wantCopyA: false,
+		},
+		{
 			name:      "webm vp9 opus transcodes in h264 mode",
 			mode:      VideoCompatH264,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "vp9", VideoPixFmt: "yuv420p", HasAudio: true, AudioCodec: "opus", Container: "matroska,webm"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "vp9", VideoPixFmt: "yuv420p", HasAudio: true, AudioCodec: "opus", Container: "webm"},
 			mime:      "video/webm",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -138,7 +183,7 @@ func TestNeedsTranscode(t *testing.T) {
 		{
 			name:      "h264 10bit transcodes to 8bit",
 			mode:      VideoCompatAuto,
-			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoPixFmt: "yuv420p10le", HasAudio: true, AudioCodec: "aac", Container: "mov,mp4,m4a,3gp,3g2,mj2"},
+			info:      VideoStreamInfo{HasVideo: true, VideoCodec: "h264", VideoPixFmt: "yuv420p10le", HasAudio: true, AudioCodec: "aac", Container: "mp4"},
 			mime:      "video/mp4",
 			wantNeed:  true,
 			wantCopyV: false,
@@ -175,14 +220,14 @@ func TestParseFFmpegInspectOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFFmpegInspectOutput: %v", err)
 	}
-	if !info.HasVideo || info.VideoStreamIndex != 1 || info.VideoCodec != "hevc" || info.VideoPixFmt != "yuvj420p" || info.Width != 1920 || info.Height != 1080 {
+	if !info.HasVideo || info.VideoStreamIndex != 1 || info.VideoCodec != "hevc" || info.VideoPixFmt != "yuvj420p" || info.Width != 1920 || info.Height != 1080 || info.VideoFPS != 30 || info.VideoBitRate != 19875000 {
 		t.Fatalf("unexpected video info: %+v", info)
 	}
 	if !info.HasAudio || info.AudioStreamIndex != 2 || info.AudioCodec != "aac" {
 		t.Fatalf("unexpected audio info: %+v", info)
 	}
-	if !containerHasToken(info.Container, "mp4") {
-		t.Fatalf("container = %q, want mp4 token", info.Container)
+	if info.Container != "mp4" || info.ContainerBrand != "isom" {
+		t.Fatalf("container = %q brand = %q, want mp4 / isom", info.Container, info.ContainerBrand)
 	}
 }
 
@@ -266,8 +311,8 @@ func TestVideoCompatCache_TranscodesHEVCToH264AndCaches(t *testing.T) {
 		t.Fatalf("unexpected transcoded audio stream: %+v", info)
 	}
 
-	// Second resolution must hit disk cache directly without reopening the source.
-	res2, err := cache.ResolveReader(context.Background(), openHEVC, hevcHash, "video/mp4", int64(len(hevcMP4)), VideoCompatH264)
+	// Second resolution with the same policy must hit disk cache directly without reopening the source.
+	res2, err := cache.ResolveReader(context.Background(), openHEVC, hevcHash, "video/mp4", int64(len(hevcMP4)), VideoCompatAuto)
 	if err != nil {
 		t.Fatalf("ResolveReader(cached): %v", err)
 	}
@@ -500,7 +545,7 @@ func TestVideoCompatCache_QueueAdmissionOutputCapOversizeAndSymlink(t *testing.T
 		t.Fatalf("oversize input h264 err = %v, want ErrTooLarge", err)
 	}
 
-	// 4. Symlink cache entry is refused, and eviction removes hashETags + stale temp files.
+	// 4. Symlink cache entry is refused, and eviction removes variant mapping + stale temp files.
 	symDir := filepath.Join(t.TempDir(), "sym")
 	if err := os.MkdirAll(symDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -510,11 +555,12 @@ func TestVideoCompatCache_QueueAdmissionOutputCapOversizeAndSymlink(t *testing.T
 		t.Fatal(err)
 	}
 	symHash := HashBytesSHA256([]byte("sym"))
-	if err := os.Symlink(target, filepath.Join(symDir, symHash+".mp4")); err != nil {
+	symVariant := VariantCacheKey(symHash, VideoCompatH264, "video/mp4")
+	if err := os.Symlink(target, filepath.Join(symDir, symVariant+"-"+symHash+".mp4")); err != nil {
 		t.Fatal(err)
 	}
 	symCache := NewVideoCompatCache(symDir)
-	if _, ok := symCache.OpenCachedByHash(symHash); ok {
+	if _, ok := symCache.OpenCached(symHash, VideoCompatH264, "video/mp4"); ok {
 		t.Fatal("expected symlink cache entry to be rejected")
 	}
 
@@ -529,23 +575,179 @@ func TestVideoCompatCache_QueueAdmissionOutputCapOversizeAndSymlink(t *testing.T
 		t.Fatal(err)
 	}
 	keepHash := HashBytesSHA256([]byte("keep"))
-	keepFile := filepath.Join(symDir, keepHash+".mp4")
+	keepFile := filepath.Join(symDir, keepHash+"-"+keepHash+".mp4")
 	if err := os.WriteFile(keepFile, bytes.Repeat([]byte("b"), 64), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chtimes(evictFile, oldTime, oldTime)
 	symCache.maxBytes = 64
 	symCache.maxEntries = 1
-	symCache.hashETags[symHash+".orig"] = symHash
+	symCache.variantFiles[symHash] = filepath.Base(evictFile)
 	symCache.pruneCacheDir(symDir, filepath.Base(keepFile))
 	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("expected stale temp file to be swept")
 	}
 	symCache.mu.RLock()
-	_, stillHasETag := symCache.hashETags[symHash+".orig"]
+	_, stillHasMapping := symCache.variantFiles[symHash]
 	symCache.mu.RUnlock()
-	if stillHasETag {
-		t.Fatal("expected evicted entry ETag to be removed from hashETags")
+	if stillHasMapping {
+		t.Fatal("expected evicted entry mapping to be removed from variantFiles")
+	}
+}
+
+func TestInspectBinaryVideoContainer_ClassicQuickTimeLargeAtomAndBrands(t *testing.T) {
+	// Classic QuickTime MOV with mdat > 64 KiB (0x00050000 = 327,680 bytes).
+	largeMdat := []byte{0x00, 0x05, 0x00, 0x00, 'm', 'd', 'a', 't', 0x00, 0x00, 0x01, 0x02}
+	demuxer, container, _, ok := InspectBinaryVideoContainer(largeMdat)
+	if !ok || demuxer != "mov,mp4,m4a,3gp,3g2,mj2" || container != "mov" {
+		t.Fatalf("large classic mdat = (%q, %q, %v), want mov", demuxer, container, ok)
+	}
+
+	// QuickTime ftypqt  must classify as mov, not mp4.
+	qtHeader := []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ")
+	_, qtContainer, qtBrand, ok := InspectBinaryVideoContainer(qtHeader)
+	if !ok || qtContainer != "mov" || qtBrand != "qt  " {
+		t.Fatalf("qt ftyp = (%q, %q, %v)", qtContainer, qtBrand, ok)
+	}
+
+	// EBML DocType distinguishing webm vs matroska.
+	ebmlWebM := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+	_, webmCont, _, ok := InspectBinaryVideoContainer(ebmlWebM)
+	if !ok || webmCont != "webm" {
+		t.Fatalf("ebml webm = (%q, %v)", webmCont, ok)
+	}
+	ebmlMKV := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a'}
+	_, mkvCont, _, ok := InspectBinaryVideoContainer(ebmlMKV)
+	if !ok || mkvCont != "matroska" {
+		t.Fatalf("ebml matroska = (%q, %v)", mkvCont, ok)
+	}
+}
+
+func TestVideoCompatCache_PolicyIsolationAndStrictLevel41Bounds(t *testing.T) {
+	ffmpegPath, ffprobePath := requireTestFFmpegWithCodecs(t)
+	// Level 5.1 High H.264 MOV: compat=auto copies/remuxes (retaining level 51),
+	// whereas strict compat=h264 must NOT reuse auto's level-5.1 MP4 and must encode <= level 4.1.
+	high51MOV := generateTestVideo(t, ffmpegPath,
+		"-f", "lavfi", "-i", "testsrc=size=128x96:rate=60:duration=0.2",
+		"-c:v", "libx264", "-profile:v", "high", "-x264-params", "level=5.1", "-pix_fmt", "yuv420p",
+		"-f", "mov",
+	)
+	movHash := HashBytesSHA256(high51MOV)
+	cache := NewVideoCompatCache(filepath.Join(t.TempDir(), "policy-iso"))
+
+	autoRes, err := cache.ResolveBytes(context.Background(), high51MOV, movHash, "video/quicktime", VideoCompatAuto)
+	if err != nil || autoRes.Passthrough || autoRes.File == nil {
+		t.Fatalf("auto resolve = (%+v, %v)", autoRes, err)
+	}
+	_ = autoRes.File.Close()
+	autoInfo, err := probeVideoFile(context.Background(), ffprobePath, ffmpegPath, "mov,mp4,m4a,3gp,3g2,mj2", autoRes.FilePath)
+	if err != nil || autoInfo.VideoLevel != 51 {
+		t.Fatalf("expected auto remux to retain level 51; info=%+v err=%v", autoInfo, err)
+	}
+
+	strictRes, err := cache.ResolveBytes(context.Background(), high51MOV, movHash, "video/mp4", VideoCompatH264)
+	if err != nil || strictRes.Passthrough || strictRes.File == nil {
+		t.Fatalf("strict resolve = (%+v, %v)", strictRes, err)
+	}
+	_ = strictRes.File.Close()
+	if strictRes.FilePath == autoRes.FilePath || strictRes.ETag == autoRes.ETag {
+		t.Fatalf("strict mode reused auto cache artifact: %s == %s", strictRes.FilePath, autoRes.FilePath)
+	}
+	strictInfo, err := probeVideoFile(context.Background(), ffprobePath, ffmpegPath, "mov,mp4,m4a,3gp,3g2,mj2", strictRes.FilePath)
+	if err != nil || !isUniversalH264ForStrict(strictInfo) {
+		t.Fatalf("strict output failed Level 4.1 verification: %+v err=%v", strictInfo, err)
+	}
+
+	// 1080p60 must be capped to <= 30fps on strict transcode to stay within Level 4.1 MaxMBPS.
+	clip1080p60 := generateTestVideo(t, ffmpegPath,
+		"-f", "lavfi", "-i", "color=c=blue:s=1920x1080:r=60:d=0.1",
+		"-c:v", "libx264", "-profile:v", "high", "-level:v", "4.2", "-pix_fmt", "yuv420p",
+		"-f", "mp4",
+	)
+	strict1080, err := cache.ResolveBytes(context.Background(), clip1080p60, HashBytesSHA256(clip1080p60), "video/mp4", VideoCompatH264)
+	if err != nil || strict1080.Passthrough || strict1080.File == nil {
+		t.Fatalf("strict 1080p60 resolve = (%+v, %v)", strict1080, err)
+	}
+	_ = strict1080.File.Close()
+	info1080, err := probeVideoFile(context.Background(), ffprobePath, ffmpegPath, "mov,mp4,m4a,3gp,3g2,mj2", strict1080.FilePath)
+	if err != nil || !isUniversalH264ForStrict(info1080) || info1080.VideoFPS > 30.1 {
+		t.Fatalf("strict 1080p60 output exceeded Level 4.1 FPS/bounds: %+v err=%v", info1080, err)
+	}
+}
+
+func TestVideoCompatCache_WarmCleanupUnlinkedPinBudgetAndTransientFallback(t *testing.T) {
+	// 1. Warm cache hit must sweep stale temp files left across restarts.
+	dir := filepath.Join(t.TempDir(), "warm")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, ".compat-in-abandoned.tmp")
+	if err := os.WriteFile(stale, []byte("abandoned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(stale, oldTime, oldTime)
+
+	srcHash := HashBytesSHA256([]byte("warm-src"))
+	payload := []byte("fake mp4 payload")
+	outETag := HashBytesSHA256(payload)
+	vk := VariantCacheKey(srcHash, VideoCompatH264, "video/mp4")
+	baseName, _ := publishedMP4FileName(vk, outETag)
+	if err := os.WriteFile(filepath.Join(dir, baseName), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	warmCache := NewVideoCompatCache(dir)
+	pinnedRes, ok := warmCache.OpenCached(srcHash, VideoCompatH264, "video/mp4")
+	if !ok || pinnedRes.File == nil || pinnedRes.ETag != outETag {
+		t.Fatalf("warm OpenCached = (%+v, %v)", pinnedRes, ok)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected warm OpenCached to sweep stale temp file, stat err=%v", err)
+	}
+
+	// 2. Unlinked pinned FD continues reserving its size against cache budget until closed.
+	warmCache.maxBytes = int64(len(payload))
+	warmCache.pruneMu.Lock()
+	unlinked := warmCache.removeCacheEntryLocked(dir, baseName, pinnedRes.Size)
+	warmCache.pruneMu.Unlock()
+	if !unlinked {
+		t.Fatal("expected removeCacheEntryLocked to unlink active pinned entry")
+	}
+	if warmCache.reserveBudget(dir, "", int64(len(payload))) {
+		t.Fatal("expected reserveBudget to fail while unlinked pinned FD still holds full maxBytes")
+	}
+	_ = pinnedRes.File.Close()
+	if !warmCache.reserveBudget(dir, "", int64(len(payload))) {
+		t.Fatal("expected reserveBudget to succeed after pinned FD closed")
+	}
+	warmCache.releaseReservation(int64(len(payload)))
+
+	// 3. Probe failure in auto mode sets TransientFallback and does NOT poison passthrough cache.
+	binDir := t.TempDir()
+	failFlag := filepath.Join(binDir, "fail_probe")
+	if err := os.WriteFile(failFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeFFmpeg := filepath.Join(binDir, "ffmpeg")
+	fakeFFprobe := filepath.Join(binDir, "ffprobe")
+	if err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nif [ \"$1\" = \"-v\" ] && [ \"$2\" = \"error\" ] && [ \"$3\" = \"-encoders\" ]; then\n  echo \" V..... libx264\"\n  exit 0\nfi\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeFFprobe, []byte("#!/bin/sh\nif [ -f \""+failFlag+"\" ]; then\n  exit 1\nfi\necho '{\"streams\":[],\"format\":{\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\"}}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", fakeFFmpeg)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", fakeFFprobe)
+
+	mp4Bytes := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x00")
+	transCache := NewVideoCompatCache(filepath.Join(t.TempDir(), "transient"))
+	tRes, err := transCache.ResolveBytes(context.Background(), mp4Bytes, HashBytesSHA256(mp4Bytes), "video/mp4", VideoCompatAuto)
+	if err != nil || !tRes.Passthrough || !tRes.TransientFallback {
+		t.Fatalf("transient auto fallback = (%+v, %v), want Passthrough+TransientFallback", tRes, err)
+	}
+	if transCache.isPassthrough(HashBytesSHA256(mp4Bytes), VideoCompatAuto, "video/mp4") {
+		t.Fatal("transient probe failure must not poison passthrough cache")
 	}
 }
 

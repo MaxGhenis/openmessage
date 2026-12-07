@@ -162,7 +162,9 @@ type APIOptions struct {
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
+	DownloadWhatsAppMediaContext        func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error)
 	DownloadSignalMedia                 func(msg *db.Message) ([]byte, string, error)
+	DownloadSignalMediaContext          func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error)
 	StartDeepBackfill                   func() bool
 	// StartWindowBackfill re-fetches every Google message from the given time
 	// onward (POST /api/backfill with {"since": ...}); false means busy.
@@ -2284,36 +2286,78 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		if msg.SourcePlatform == "whatsapp" || strings.HasPrefix(msg.MessageID, "whatsapp:") || strings.HasPrefix(msg.MediaID, "wa:") {
-			if opts.DownloadWhatsAppMedia == nil {
+			if opts.DownloadWhatsAppMediaContext == nil && opts.DownloadWhatsAppMedia == nil {
 				httpError(w, "whatsapp media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, _ int64) ([]byte, string, error) {
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, _ bool) (legacyMediaFetchResult, error) {
 				if err := fetchCtx.Err(); err != nil {
-					return nil, "", err
+					return legacyMediaFetchResult{}, err
 				}
-				data, mimeType, err := opts.DownloadWhatsAppMedia(msg)
+				var (
+					data     []byte
+					mimeType string
+					err      error
+				)
+				if opts.DownloadWhatsAppMediaContext != nil {
+					data, mimeType, err = opts.DownloadWhatsAppMediaContext(fetchCtx, msg, maxBytes)
+				} else {
+					data, mimeType, err = opts.DownloadWhatsAppMedia(msg)
+				}
 				if err != nil {
-					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
+					if errors.Is(err, media.ErrTooLarge) {
+						return legacyMediaFetchResult{}, media.ErrTooLarge
+					}
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return legacyMediaFetchResult{}, err
+					}
+					return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
 				}
-				return data, mimeType, nil
+				if err := fetchCtx.Err(); err != nil {
+					return legacyMediaFetchResult{}, err
+				}
+				if maxBytes > 0 && int64(len(data)) > maxBytes {
+					return legacyMediaFetchResult{}, media.ErrTooLarge
+				}
+				return legacyMediaFetchResult{data: data, mimeType: mimeType}, nil
 			}, nil)
 			return
 		}
 		if msg.SourcePlatform == "signal" || strings.HasPrefix(msg.MessageID, "signal:") || strings.HasPrefix(msg.MediaID, "signalatt:") {
-			if opts.DownloadSignalMedia == nil {
+			if opts.DownloadSignalMediaContext == nil && opts.DownloadSignalMedia == nil {
 				httpError(w, "signal media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, _ int64) ([]byte, string, error) {
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, _ bool) (legacyMediaFetchResult, error) {
 				if err := fetchCtx.Err(); err != nil {
-					return nil, "", err
+					return legacyMediaFetchResult{}, err
 				}
-				data, mimeType, err := opts.DownloadSignalMedia(msg)
+				var (
+					data     []byte
+					mimeType string
+					err      error
+				)
+				if opts.DownloadSignalMediaContext != nil {
+					data, mimeType, err = opts.DownloadSignalMediaContext(fetchCtx, msg, maxBytes)
+				} else {
+					data, mimeType, err = opts.DownloadSignalMedia(msg)
+				}
 				if err != nil {
-					return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
+					if errors.Is(err, media.ErrTooLarge) {
+						return legacyMediaFetchResult{}, media.ErrTooLarge
+					}
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return legacyMediaFetchResult{}, err
+					}
+					return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: err.Error()}
 				}
-				return data, mimeType, nil
+				if err := fetchCtx.Err(); err != nil {
+					return legacyMediaFetchResult{}, err
+				}
+				if maxBytes > 0 && int64(len(data)) > maxBytes {
+					return legacyMediaFetchResult{}, media.ErrTooLarge
+				}
+				return legacyMediaFetchResult{data: data, mimeType: mimeType}, nil
 			}, nil)
 			return
 		}
@@ -2333,25 +2377,36 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			return rc, 0, ""
 		}
-		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64) ([]byte, string, error) {
+		serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, allowOversizeStream bool) (legacyMediaFetchResult, error) {
 			rc, status, msgErr := openGMStream(fetchCtx)
 			if status != 0 {
-				return nil, "", &legacyMediaHTTPStatusError{status: status, msg: msgErr}
+				return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: status, msg: msgErr}
 			}
-			defer rc.Close()
 			var reader io.Reader = rc
 			if maxBytes > 0 {
 				reader = io.LimitReader(rc, maxBytes+1)
 			}
 			data, err := io.ReadAll(reader)
 			if err != nil {
+				_ = rc.Close()
 				markGoogleAuthExpired(err)
-				return nil, "", &legacyMediaHTTPStatusError{status: 502, msg: googleAPIErrorMessage("download media", err)}
+				return legacyMediaFetchResult{}, &legacyMediaHTTPStatusError{status: 502, msg: googleAPIErrorMessage("download media", err)}
 			}
 			if maxBytes > 0 && int64(len(data)) > maxBytes {
-				return nil, "", media.ErrTooLarge
+				if allowOversizeStream {
+					// Return prefix + already-open stream without discarding read bytes
+					// or reopening cli.GM.DownloadMedia.
+					return legacyMediaFetchResult{
+						data:           data,
+						oversizeStream: rc,
+						mimeType:       msg.MimeType,
+					}, nil
+				}
+				_ = rc.Close()
+				return legacyMediaFetchResult{}, media.ErrTooLarge
 			}
-			return data, msg.MimeType, nil
+			_ = rc.Close()
+			return legacyMediaFetchResult{data: data, mimeType: msg.MimeType}, nil
 		}, func(w http.ResponseWriter, r *http.Request) {
 			rc, status, msgErr := openGMStream(r.Context())
 			if status != 0 {

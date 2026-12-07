@@ -23,6 +23,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
 )
 
@@ -1137,6 +1138,49 @@ func TestDownloadStoredMediaReadsLocalWhatsAppDesktopFile(t *testing.T) {
 	}
 	if mimeType != "audio/ogg" {
 		t.Fatalf("mimeType = %q, want audio/ogg", mimeType)
+	}
+}
+
+func TestDownloadStoredMediaContextEnforcesCapAndCancel(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	root := filepath.Join(tempHome, "Library", "Group Containers", "group.net.whatsapp.WhatsApp.shared", "Message")
+	mediaDir := filepath.Join(root, "Media", "jenn")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatalf("mkdir media dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mediaDir, "big.mp4"), bytes.Repeat([]byte("a"), 32), 0o644); err != nil {
+		t.Fatalf("write local media: %v", err)
+	}
+
+	bridge := &Bridge{}
+	localMsg := &db.Message{
+		MessageID:      "whatsapp:m-local-big",
+		ConversationID: "whatsapp:14695550142@s.whatsapp.net",
+		MediaID:        whatsappmedia.EncodeLocalMediaRef("Media/jenn/big.mp4"),
+		SourcePlatform: "whatsapp",
+	}
+	if _, _, err := bridge.DownloadStoredMediaContext(context.Background(), localMsg, 16); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("local cap err = %v, want media.ErrTooLarge", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := bridge.DownloadStoredMediaContext(canceledCtx, localMsg, 64); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	}
+
+	// Remote ref exceeding declared FileLength must fail fast with media.ErrTooLarge.
+	remoteMsg := &db.Message{
+		MessageID:      "whatsapp:m-remote-big",
+		ConversationID: "whatsapp:14695550142@s.whatsapp.net",
+		MediaID:        encodeStoredMediaRef(storedMediaRef{DirectPath: "/v/t62/1", FileLength: 100}),
+		MimeType:       "video/mp4",
+		SourcePlatform: "whatsapp",
+	}
+	if _, _, err := bridge.DownloadStoredMediaContext(context.Background(), remoteMsg, 64); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("remote declared FileLength cap err = %v, want media.ErrTooLarge", err)
 	}
 }
 

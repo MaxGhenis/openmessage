@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -23,6 +24,12 @@ func (e *legacyMediaHTTPStatusError) Error() string {
 }
 
 var errLegacyAutoOversizePassthrough = errors.New("legacy media exceeds compat transcode cap")
+
+type legacyMediaFetchResult struct {
+	data           []byte
+	oversizeStream io.ReadCloser
+	mimeType       string
+}
 
 func videoCompatModeFromRequest(r *http.Request) media.VideoCompatMode {
 	if r == nil || r.URL == nil {
@@ -61,9 +68,9 @@ func writeVideoCompatError(w http.ResponseWriter, err error) {
 	case errors.Is(err, media.ErrTooLarge):
 		w.Header().Set("X-OpenMessage-Video-Error", "too-large")
 		httpError(w, err.Error(), http.StatusRequestEntityTooLarge)
-	case errors.Is(err, media.ErrVideoTranscodeBusy):
+	case errors.Is(err, media.ErrVideoTranscodeBusy), errors.Is(err, os.ErrNotExist):
 		w.Header().Set("Retry-After", "2")
-		httpError(w, err.Error(), http.StatusServiceUnavailable)
+		httpError(w, media.ErrVideoTranscodeBusy.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		httpError(w, err.Error(), http.StatusGatewayTimeout)
 	default:
@@ -228,20 +235,24 @@ func serveLegacyMediaWithCompat(
 	r *http.Request,
 	compatCache *media.VideoCompatCache,
 	msg *db.Message,
-	fetchFn func(context.Context, int64) ([]byte, string, error),
+	fetchFn func(context.Context, int64, bool) (legacyMediaFetchResult, error),
 	streamOversizeFn func(http.ResponseWriter, *http.Request),
 ) {
 	compatMode := videoCompatModeFromRequest(r)
 	if compatMode == media.VideoCompatNone || compatCache == nil {
-		data, mimeType, err := fetchFn(r.Context(), -1)
+		fetched, err := fetchFn(r.Context(), -1, false)
 		if err != nil {
 			writeVideoCompatError(w, err)
 			return
 		}
+		if fetched.oversizeStream != nil {
+			_ = fetched.oversizeStream.Close()
+		}
+		mimeType := fetched.mimeType
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
-		writeMediaResponse(w, r, data, "", mimeType)
+		writeMediaResponse(w, r, fetched.data, "", mimeType)
 		return
 	}
 
@@ -257,19 +268,22 @@ func serveLegacyMediaWithCompat(
 			_ = cached.File.Close()
 			return media.VideoCompatLegacyResolved{
 				Passthrough: cached.Passthrough,
-				SourceHash:  media.HashBytesSHA256(nil), // unused when reopening via LookupLegacyRef
+				SourceHash:  media.HashBytesSHA256(nil),
 				ETag:        cached.ETag,
 				Size:        cached.Size,
 				MIME:        cached.MIME,
 			}, nil
 		}
 
+		// Hold the legacy fetch permit across staging/resolution so buffered
+		// payloads cannot accumulate unchecked in memory behind the transcoder.
 		releaseFetch, err := compatCache.AcquireLegacyFetch(workCtx)
 		if err != nil {
 			return media.VideoCompatLegacyResolved{}, err
 		}
-		data, mimeType, err := fetchFn(workCtx, maxInput)
-		releaseFetch()
+		defer releaseFetch()
+
+		fetched, err := fetchFn(workCtx, maxInput, compatMode == media.VideoCompatAuto)
 		if err != nil {
 			if errors.Is(err, media.ErrTooLarge) && compatMode == media.VideoCompatAuto {
 				return media.VideoCompatLegacyResolved{}, errLegacyAutoOversizePassthrough
@@ -277,11 +291,45 @@ func serveLegacyMediaWithCompat(
 			return media.VideoCompatLegacyResolved{}, err
 		}
 		if err := workCtx.Err(); err != nil {
+			if fetched.oversizeStream != nil {
+				_ = fetched.oversizeStream.Close()
+			}
 			return media.VideoCompatLegacyResolved{}, err
 		}
+		mimeType := fetched.mimeType
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
+
+		// Oversized stream in compat=auto (already carries prefix + remainder without
+		// discarding bytes or reopening upstream): spool into .orig cache up to MaxCacheBytes.
+		if fetched.oversizeStream != nil {
+			defer fetched.oversizeStream.Close()
+			if compatMode != media.VideoCompatAuto {
+				return media.VideoCompatLegacyResolved{}, media.ErrTooLarge
+			}
+			sniffN := min(len(fetched.data), 512)
+			resolvedMIME, disposition := media.ResolveServing(mimeType, fetched.data[:sniffN])
+			sourceHash, totalSize, storeErr := compatCache.StoreLegacyRawStream(workCtx, fetched.data, fetched.oversizeStream)
+			if storeErr != nil {
+				if errors.Is(storeErr, media.ErrTooLarge) {
+					return media.VideoCompatLegacyResolved{}, errLegacyAutoOversizePassthrough
+				}
+				return media.VideoCompatLegacyResolved{}, storeErr
+			}
+			if disposition == media.DispositionInline && strings.HasPrefix(resolvedMIME, "video/") {
+				compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+			}
+			return media.VideoCompatLegacyResolved{
+				Passthrough: true,
+				SourceHash:  sourceHash,
+				ETag:        sourceHash,
+				Size:        totalSize,
+				MIME:        resolvedMIME,
+			}, nil
+		}
+
+		data := fetched.data
 		if int64(len(data)) > maxInput {
 			if compatMode == media.VideoCompatAuto {
 				return media.VideoCompatLegacyResolved{
@@ -310,25 +358,28 @@ func serveLegacyMediaWithCompat(
 			_ = res.File.Close()
 		}
 		if !res.Passthrough {
-			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, "video/mp4", false)
+			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, false)
 			return media.VideoCompatLegacyResolved{
 				Passthrough: false,
 				SourceHash:  sourceHash,
 				ETag:        res.ETag,
 				Size:        res.Size,
-				MIME:        "video/mp4",
+				MIME:        resolvedMIME,
 			}, nil
 		}
-		if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr == nil {
-			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+		if !res.TransientFallback {
+			if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr == nil {
+				compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+			}
 		}
 		return media.VideoCompatLegacyResolved{
-			Passthrough: true,
-			SourceHash:  sourceHash,
-			ETag:        sourceHash,
-			Size:        int64(len(data)),
-			RawData:     data,
-			MIME:        mimeType,
+			Passthrough:       true,
+			TransientFallback: res.TransientFallback,
+			SourceHash:        sourceHash,
+			ETag:              sourceHash,
+			Size:              int64(len(data)),
+			RawData:           data,
+			MIME:              mimeType,
 		}, nil
 	})
 	if err != nil {
@@ -346,17 +397,15 @@ func serveLegacyMediaWithCompat(
 			return
 		}
 		if resolved.SourceHash != "" {
-			if pinned, ok := compatCache.OpenCachedByHash(resolved.SourceHash); ok && pinned.File != nil {
+			if pinned, ok := compatCache.OpenCached(resolved.SourceHash, compatMode, resolved.MIME); ok && pinned.File != nil {
 				writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 				return
 			}
 		}
 		// Never silently serve raw HEVC/untranscoded bytes in strict compat=h264
 		// if the transcoded file was evicted before open.
-		if compatMode == media.VideoCompatH264 {
-			writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
-			return
-		}
+		writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
+		return
 	}
 	if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
 		writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
@@ -370,13 +419,42 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
 		return
 	}
-	data, mimeType, err := fetchFn(r.Context(), -1)
+
+	// Evicted between DoLegacyRef publish and per-caller open in compat=auto:
+	// re-acquire the bounded permit and cap rather than issuing an unguarded fetch.
+	releaseFetch, acqErr := compatCache.AcquireLegacyFetch(r.Context())
+	if acqErr != nil {
+		writeVideoCompatError(w, acqErr)
+		return
+	}
+	defer releaseFetch()
+	fetched, err := fetchFn(r.Context(), maxInput, true)
 	if err != nil {
+		if errors.Is(err, media.ErrTooLarge) && streamOversizeFn != nil {
+			streamOversizeFn(w, r)
+			return
+		}
 		writeVideoCompatError(w, err)
 		return
 	}
+	if fetched.oversizeStream != nil {
+		defer fetched.oversizeStream.Close()
+		mimeType := fetched.mimeType
+		if mimeType == "" && msg != nil {
+			mimeType = msg.MimeType
+		}
+		sniffN := min(len(fetched.data), 512)
+		contentType, disposition := media.ResolveServing(mimeType, fetched.data[:sniffN])
+		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
+		w.Header().Set("Accept-Ranges", "none")
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, io.MultiReader(bytes.NewReader(fetched.data), fetched.oversizeStream))
+		}
+		return
+	}
+	mimeType := fetched.mimeType
 	if mimeType == "" && msg != nil {
 		mimeType = msg.MimeType
 	}
-	writeMediaResponse(w, r, data, "", mimeType)
+	writeMediaResponse(w, r, fetched.data, "", mimeType)
 }
