@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/media"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -4325,15 +4327,28 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
 	mov := []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  ")
 	webm := []byte("\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01")
+	tiff := []byte("II*\x00\x08\x00\x00\x00")
 	html := []byte("<html><body><script>alert(1)</script></body></html>")
 
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobRef, err := blobs.Put(context.Background(), bytes.NewReader(webm), "video/webm", int64(len(webm)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	ts := newTestServerWithOptions(t, APIOptions{
+		V2: &V2Options{Blobs: blobs},
 		DownloadWhatsAppMedia: func(msg *db.Message) ([]byte, string, error) {
 			switch msg.MessageID {
 			case "img1":
 				return png, "image/png", nil
 			case "vid1":
 				return mov, "video/quicktime", nil
+			case "tiff1":
+				return tiff, "image/tiff", nil
 			case "spoof1":
 				return html, "image/png", nil
 			default:
@@ -4348,6 +4363,8 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 		{MessageID: "img1", ConversationID: "c1", MediaID: "wa:1", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 1},
 		{MessageID: "vid1", ConversationID: "c1", MediaID: "wa:2", SourcePlatform: "whatsapp", MimeType: "video/quicktime", TimestampMS: 2},
 		{MessageID: "spoof1", ConversationID: "c1", MediaID: "wa:3", SourcePlatform: "whatsapp", MimeType: "image/png", TimestampMS: 3},
+		{MessageID: "tiff1", ConversationID: "c1", MediaID: "wa:4", SourcePlatform: "whatsapp", MimeType: "image/tiff", TimestampMS: 4},
+		{MessageID: "blobvid1", ConversationID: "c1", MediaID: "v2blob:" + blobRef.Hash, SourcePlatform: "whatsapp", MimeType: "video/webm", TimestampMS: 5},
 	} {
 		if err := ts.store.UpsertMessage(msg); err != nil {
 			t.Fatal(err)
@@ -4389,6 +4406,18 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 			wantBody: mov,
 		},
 		{
+			path:     "/api/media/tiff1?download=1",
+			wantCT:   "image/tiff",
+			wantDisp: `attachment; filename="image.tiff"`,
+			wantBody: tiff,
+		},
+		{
+			path:     "/api/media/blobvid1?download=1",
+			wantCT:   "video/webm",
+			wantDisp: `attachment; filename="video.webm"`,
+			wantBody: webm,
+		},
+		{
 			path:     "/api/media/spoof1?download=1",
 			wantCT:   "application/octet-stream",
 			wantDisp: `attachment; filename="attachment"`,
@@ -4416,7 +4445,39 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 		}
 	}
 
-	// Descriptor responses (v2 media) preserve explicit filenames and synthesize extensions when empty/"attachment".
+	// HEAD and Range (206) preserve attachment disposition and filename.
+	headResp, err := http.Head(ts.server.URL + "/api/media/blobvid1?download=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD status=%d bodyLen=%d", headResp.StatusCode, len(headBody))
+	}
+	if got := headResp.Header.Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("HEAD Content-Disposition = %q", got)
+	}
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, ts.server.URL+"/api/media/vid1?download=1", nil)
+	rangeReq.Header.Set("Range", "bytes=0-3")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range status = %d, want 206", rangeResp.StatusCode)
+	}
+	if got := rangeResp.Header.Get("Content-Disposition"); got != `attachment; filename="video.mov"` {
+		t.Errorf("range Content-Disposition = %q", got)
+	}
+	if !bytes.Equal(rangeBody, mov[:4]) {
+		t.Errorf("range body = %q, want %q", rangeBody, mov[:4])
+	}
+
+	// Descriptor responses (v2 media) preserve explicit filenames, synthesize extensions when empty/"attachment", and honor 304 ETag validation.
 	descReq := httptest.NewRequest(http.MethodGet, "/api/media/v2m?download=1", nil)
 	descRec := httptest.NewRecorder()
 	writeDescriptorMediaResponse(descRec, descReq, bytes.NewReader(png), media.Descriptor{
@@ -4435,8 +4496,26 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 		Disposition: media.DispositionInline,
 		Filename:    "attachment",
 		Size:        int64(len(webm)),
+		Ref:         blob.BlobRef{Hash: "deadbeef"},
 	})
 	if got := anonRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
 		t.Errorf("descriptor fallback Content-Disposition = %q", got)
+	}
+
+	etagReq := httptest.NewRequest(http.MethodGet, "/api/media/v2m?download=1", nil)
+	etagReq.Header.Set("If-None-Match", `"deadbeef"`)
+	etagRec := httptest.NewRecorder()
+	writeDescriptorMediaResponse(etagRec, etagReq, io.NopCloser(bytes.NewReader(webm)), media.Descriptor{
+		MIME:        "video/webm",
+		Disposition: media.DispositionInline,
+		Filename:    "attachment",
+		Size:        int64(len(webm)),
+		Ref:         blob.BlobRef{Hash: "deadbeef"},
+	})
+	if etagRec.Code != http.StatusNotModified {
+		t.Errorf("304 status = %d, want 304", etagRec.Code)
+	}
+	if got := etagRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
+		t.Errorf("304 Content-Disposition = %q", got)
 	}
 }

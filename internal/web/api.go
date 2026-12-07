@@ -4122,6 +4122,8 @@ func extensionForMediaMIME(mimeType string) string {
 		return ".avif"
 	case "image/bmp":
 		return ".bmp"
+	case "image/tiff":
+		return ".tiff"
 	case "video/mp4":
 		return ".mp4"
 	case "video/quicktime":
