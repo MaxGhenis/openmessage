@@ -113,48 +113,49 @@ type UnpairFunc func() error
 
 // APIOptions holds optional callbacks for the API handler.
 type APIOptions struct {
-	Auth                       *ControlAuth
-	V2                         *V2Options
-	V2IngestCounters           func() map[string]ingest.CounterSnapshot
-	Reads                      readsource.ReadSource
-	V2Primary                  bool
-	Client                     func() *client.Client
-	Events                     *EventBroker
-	EventHeartbeat             time.Duration
-	IdentityName               string
-	IsConnected                StatusChecker
-	GoogleStatus               func() any
-	RecordGoogleSend           func(success bool) // tracks Google send outcomes for stuck-session detection
-	RecordGoogleSendError      func(error)        // tracks auth/dead-session send errors for needs_repair
-	GooglePhoneResponding      func() bool
-	MarkGoogleAuthExpired      func(error) bool
-	ReconnectGoogle            func() error
-	Unpair                     UnpairFunc
-	WhatsAppStatus             func() any
-	ConnectWhatsApp            func() error
-	PairWhatsAppPhone          func(phone string) (string, error)
-	UnpairWhatsApp             func() error
-	SignalStatus               func() any
-	ConnectSignal              func() error
-	ReplaySignalRecovery       func() error
-	UnpairSignal               func() error
-	LeaveWhatsAppGroup         func(conversationID string) error
-	WhatsAppQRCode             func() (any, error)
-	SignalQRCode               func() (any, error)
-	WhatsAppAvatar             func(conversationID string) ([]byte, string, error)
-	FetchLinkPreview           LinkPreviewFetcher
-	FetchLinkPreviewImage      LinkPreviewImageFetcher
-	SendWhatsAppText           func(conversationID, body, replyToID string) (*db.Message, error)
-	SendWhatsAppReaction       func(conversationID, messageID, emoji, action string) error
-	SendSignalText             func(conversationID, body, replyToID string) (*db.Message, error)
-	SendSignalMedia            func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	SendSignalReaction         func(conversationID, messageID, emoji, action string) error
-	SendWhatsAppMedia          func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	SendWhatsAppMediaContext   func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
-	WhatsAppGIFTranscoderReady func() bool
-	DownloadWhatsAppMedia      func(msg *db.Message) ([]byte, string, error)
-	DownloadSignalMedia        func(msg *db.Message) ([]byte, string, error)
-	StartDeepBackfill          func() bool
+	Auth                                *ControlAuth
+	V2                                  *V2Options
+	V2IngestCounters                    func() map[string]ingest.CounterSnapshot
+	Reads                               readsource.ReadSource
+	V2Primary                           bool
+	Client                              func() *client.Client
+	Events                              *EventBroker
+	EventHeartbeat                      time.Duration
+	IdentityName                        string
+	IsConnected                         StatusChecker
+	GoogleStatus                        func() any
+	RecordGoogleSend                    func(success bool) // tracks Google send outcomes for stuck-session detection
+	RecordGoogleSendError               func(error)        // tracks auth/dead-session send errors for needs_repair
+	GooglePhoneResponding               func() bool
+	MarkGoogleAuthExpired               func(error) bool
+	ReconnectGoogle                     func() error
+	Unpair                              UnpairFunc
+	WhatsAppStatus                      func() any
+	ConnectWhatsApp                     func() error
+	PairWhatsAppPhone                   func(phone string) (string, error)
+	UnpairWhatsApp                      func() error
+	SignalStatus                        func() any
+	ConnectSignal                       func() error
+	ReplaySignalRecovery                func() error
+	UnpairSignal                        func() error
+	LeaveWhatsAppGroup                  func(conversationID string) error
+	WhatsAppQRCode                      func() (any, error)
+	SignalQRCode                        func() (any, error)
+	WhatsAppAvatar                      func(conversationID string) ([]byte, string, error)
+	FetchLinkPreview                    LinkPreviewFetcher
+	FetchLinkPreviewImage               LinkPreviewImageFetcher
+	SendWhatsAppText                    func(conversationID, body, replyToID string) (*db.Message, error)
+	SendWhatsAppReaction                func(conversationID, messageID, emoji, action string) error
+	SendSignalText                      func(conversationID, body, replyToID string) (*db.Message, error)
+	SendSignalMedia                     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
+	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	WhatsAppGIFTranscoderReady          func() bool
+	WhatsAppAnimatedWebPTranscoderReady func() bool
+	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
+	DownloadSignalMedia                 func(msg *db.Message) ([]byte, string, error)
+	StartDeepBackfill                   func() bool
 	// StartWindowBackfill re-fetches every Google message from the given time
 	// onward (POST /api/backfill with {"since": ...}); false means busy.
 	StartWindowBackfill func(since time.Time) bool
@@ -170,6 +171,36 @@ type APIOptions struct {
 	// GoogleSMSPath judges whether carrier SMS has stopped reaching the phone
 	// while RCS still flows (freshness.google.sms_path). Nil skips the check.
 	GoogleSMSPath *freshness.SMSPathMonitor
+}
+
+func (o APIOptions) whatsAppMediaReady() (gifReady, animatedWebPReady func() bool) {
+	gifReady = o.WhatsAppGIFTranscoderReady
+	if gifReady == nil {
+		gifReady = whatsapplive.HasGIFTranscoder
+	}
+	animatedWebPReady = o.WhatsAppAnimatedWebPTranscoderReady
+	if animatedWebPReady == nil {
+		if o.WhatsAppGIFTranscoderReady != nil {
+			animatedWebPReady = o.WhatsAppGIFTranscoderReady
+		} else {
+			animatedWebPReady = whatsapplive.HasAnimatedWebPTranscoder
+		}
+	}
+	return gifReady, animatedWebPReady
+}
+
+func (o APIOptions) whatsAppMediaTranscoderReady(data []byte) bool {
+	gifReady, animatedWebPReady := o.whatsAppMediaReady()
+	if whatsapplive.IsAnimatedWebP(data) {
+		if o.WhatsAppAnimatedWebPTranscoderReady == nil && o.WhatsAppGIFTranscoderReady == nil {
+			return true
+		}
+		return animatedWebPReady()
+	}
+	if o.WhatsAppGIFTranscoderReady == nil {
+		return true
+	}
+	return gifReady()
 }
 
 type SearchResult struct {
@@ -399,6 +430,51 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if f := computeFreshness(); f != nil {
 			payload["freshness"] = f
 		}
+		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
+		canSendWhatsAppMedia := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || (opts.V2 != nil && opts.V2Primary)
+		payload["capabilities"] = map[string]any{
+			"google": map[string]bool{
+				"status":    opts.GoogleStatus != nil,
+				"reconnect": opts.ReconnectGoogle != nil,
+				"unpair":    opts.Unpair != nil,
+			},
+			"whatsapp": map[string]bool{
+				"status":         opts.WhatsAppStatus != nil,
+				"connect":        opts.ConnectWhatsApp != nil,
+				"unpair":         opts.UnpairWhatsApp != nil,
+				"qr":             opts.WhatsAppQRCode != nil,
+				"avatar":         opts.WhatsAppAvatar != nil,
+				"send_text":      opts.SendWhatsAppText != nil,
+				"send_media":     opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil,
+				"send_gif":       canSendWhatsAppMedia && whatsAppGIFReady(),
+				"animated_webp":  canSendWhatsAppMedia && whatsAppAnimatedWebPReady(),
+				"send_reaction":  opts.SendWhatsAppReaction != nil,
+				"download_media": opts.DownloadWhatsAppMedia != nil,
+				"leave_group":    opts.LeaveWhatsAppGroup != nil,
+			},
+			"signal": map[string]bool{
+				"status":         opts.SignalStatus != nil,
+				"connect":        opts.ConnectSignal != nil,
+				"unpair":         opts.UnpairSignal != nil,
+				"qr":             opts.SignalQRCode != nil,
+				"send_text":      opts.SendSignalText != nil,
+				"send_media":     opts.SendSignalMedia != nil,
+				"send_reaction":  opts.SendSignalReaction != nil,
+				"download_media": opts.DownloadSignalMedia != nil,
+			},
+			"backfill": map[string]bool{
+				"status":   opts.BackfillStatus != nil,
+				"deep":     opts.StartDeepBackfill != nil,
+				"targeted": opts.BackfillPhone != nil,
+			},
+			"link_preview": map[string]bool{
+				"fetch": opts.FetchLinkPreview != nil,
+			},
+			"events": map[string]bool{
+				"sse":       opts.Events != nil,
+				"heartbeat": opts.EventHeartbeat > 0,
+			},
+		}
 		return payload
 	}
 	diagnosticsPayload := func() map[string]any {
@@ -428,53 +504,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			"next_gc_bytes":       mem.NextGC,
 			"last_gc_unix_ms":     int64(mem.LastGC / uint64(time.Millisecond)),
 			"gc_count":            mem.NumGC,
-		}
-		whatsAppGIFReady := opts.WhatsAppGIFTranscoderReady
-		if whatsAppGIFReady == nil {
-			whatsAppGIFReady = whatsapplive.HasGIFTranscoder
-		}
-		payload["capabilities"] = map[string]any{
-			"google": map[string]bool{
-				"status":    opts.GoogleStatus != nil,
-				"reconnect": opts.ReconnectGoogle != nil,
-				"unpair":    opts.Unpair != nil,
-			},
-			"whatsapp": map[string]bool{
-				"status":         opts.WhatsAppStatus != nil,
-				"connect":        opts.ConnectWhatsApp != nil,
-				"unpair":         opts.UnpairWhatsApp != nil,
-				"qr":             opts.WhatsAppQRCode != nil,
-				"avatar":         opts.WhatsAppAvatar != nil,
-				"send_text":      opts.SendWhatsAppText != nil,
-				"send_media":     opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil,
-				"send_gif":       (opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || (opts.V2 != nil && opts.V2Primary)) && whatsAppGIFReady(),
-				"animated_webp":  false,
-				"send_reaction":  opts.SendWhatsAppReaction != nil,
-				"download_media": opts.DownloadWhatsAppMedia != nil,
-				"leave_group":    opts.LeaveWhatsAppGroup != nil,
-			},
-			"signal": map[string]bool{
-				"status":         opts.SignalStatus != nil,
-				"connect":        opts.ConnectSignal != nil,
-				"unpair":         opts.UnpairSignal != nil,
-				"qr":             opts.SignalQRCode != nil,
-				"send_text":      opts.SendSignalText != nil,
-				"send_media":     opts.SendSignalMedia != nil,
-				"send_reaction":  opts.SendSignalReaction != nil,
-				"download_media": opts.DownloadSignalMedia != nil,
-			},
-			"backfill": map[string]bool{
-				"status":   opts.BackfillStatus != nil,
-				"deep":     opts.StartDeepBackfill != nil,
-				"targeted": opts.BackfillPhone != nil,
-			},
-			"link_preview": map[string]bool{
-				"fetch": opts.FetchLinkPreview != nil,
-			},
-			"events": map[string]bool{
-				"sse":       opts.Events != nil,
-				"heartbeat": opts.EventHeartbeat > 0,
-			},
 		}
 
 		platforms := []string{"sms", "whatsapp", "imessage", "gchat", "signal", "telegram"}
@@ -2112,8 +2141,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		if isWhatsApp && whatsapplive.IsAnimatedWebP(data) {
-			httpError(w, "animated WebP is not supported on WhatsApp without a GIF fallback", http.StatusUnprocessableEntity)
-			return
+			_, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
+			if (opts.WhatsAppAnimatedWebPTranscoderReady != nil || opts.WhatsAppGIFTranscoderReady != nil) && !whatsAppAnimatedWebPReady() {
+				httpError(w, "ffmpeg with WebP decoding is required on the host to send animated WebPs on WhatsApp", http.StatusNotImplemented)
+				return
+			}
 		}
 		if r.Context().Err() != nil {
 			httpError(w, "request canceled", http.StatusRequestTimeout)
@@ -2152,8 +2184,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !ok {
 			return
 		}
-		if isWhatsAppConversation(convID) && whatsapplive.RequiresGIFTranscoder(mime, data) &&
-			opts.WhatsAppGIFTranscoderReady != nil && !opts.WhatsAppGIFTranscoderReady() {
+		if isWhatsAppConversation(convID) && whatsapplive.RequiresGIFTranscoder(mime, data) && !opts.whatsAppMediaTranscoderReady(data) {
 			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
 			return
 		}
