@@ -2210,19 +2210,37 @@ func TestDispatchSpacingSamplesTimeUnderLockAfterContention(t *testing.T) {
 	// Hold groupEnrichMu longer than groupEnrichMinSpacing while caller 1 enters claimGroupRPCDispatch.
 	// If claimGroupRPCDispatch sampled now before locking, caller 1 would record an already-expired
 	// timestamp and caller 2 would dispatch immediately after caller 1 with ~0ms spacing.
-	caller1Done := make(chan time.Time, 1)
+	type claimResult struct {
+		ok bool
+		at time.Time
+	}
+	caller1Entered := make(chan struct{})
+	caller1Done := make(chan claimResult, 1)
 	bridge.groupEnrichMu.Lock()
 	go func() {
-		if !bridge.claimGroupRPCDispatch(tok) {
-			t.Error("caller 1 claimGroupRPCDispatch failed")
-			return
-		}
-		caller1Done <- time.Now()
+		close(caller1Entered)
+		resOK := bridge.claimGroupRPCDispatch(tok)
+		caller1Done <- claimResult{ok: resOK, at: time.Now()}
 	}()
+	select {
+	case <-caller1Entered:
+	case <-time.After(2 * time.Second):
+		bridge.groupEnrichMu.Unlock()
+		t.Fatal("timed out waiting for caller 1 goroutine to start")
+	}
 	time.Sleep(80 * time.Millisecond)
 	bridge.groupEnrichMu.Unlock()
 
-	caller1At := <-caller1Done
+	var caller1Res claimResult
+	select {
+	case caller1Res = <-caller1Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for caller 1 claimGroupRPCDispatch")
+	}
+	if !caller1Res.ok {
+		t.Fatal("caller 1 claimGroupRPCDispatch failed")
+	}
+	caller1At := caller1Res.at
 	if !bridge.claimGroupRPCDispatch(tok) {
 		t.Fatal("caller 2 claimGroupRPCDispatch failed")
 	}
@@ -2296,7 +2314,11 @@ func TestReconcileDeliversReadyBulkV2UpdatesBeforeSerialFallbackLookups(t *testi
 		t.Fatal("timed out waiting for ready bulk v2 frame before fallback RPC completed")
 	}
 
-	<-fallbackEntered
+	select {
+	case <-fallbackEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fallback GetGroupInfo to start")
+	}
 	close(releaseFallback)
 
 	select {
@@ -2306,5 +2328,127 @@ func TestReconcileDeliversReadyBulkV2UpdatesBeforeSerialFallbackLookups(t *testi
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for fallback v2 frame")
+	}
+}
+
+func TestSameGenObserverDetachMarksPendingV2RetryAcrossReconnect(t *testing.T) {
+	stubGroupTestSeams(t)
+
+	for _, immediateSwap := range []bool{false, true} {
+		name := "detach_before_reattach"
+		if immediateSwap {
+			name = "swap_before_deliver"
+		}
+		t.Run(name, func(t *testing.T) {
+			bridge, store := newGroupTestBridge(t, "14155550100")
+			groupJID := watypes.NewJID("120363421977423821", watypes.GroupServer)
+			convID := waConversationID(groupJID)
+			if err := bridge.upsertGroupConversation(groupJID, "Old Name", []watypes.GroupParticipant{
+				{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+			}); err != nil {
+				t.Fatalf("seed group: %v", err)
+			}
+
+			var bulkCalls atomic.Int32
+			var infoCalls atomic.Int32
+			getJoinedGroups = func(_ *whatsmeow.Client, _ context.Context) ([]*watypes.GroupInfo, error) {
+				bulkCalls.Add(1)
+				return []*watypes.GroupInfo{{
+					JID:       groupJID,
+					GroupName: watypes.GroupName{Name: "Old Name"},
+					Participants: []watypes.GroupParticipant{
+						{JID: watypes.NewJID("14155550101", watypes.DefaultUserServer), DisplayName: "Alice"},
+					},
+				}}, nil
+			}
+			getGroupInfo = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID) (*watypes.GroupInfo, error) {
+				infoCalls.Add(1)
+				return nil, errors.New("unexpected fallback RPC")
+			}
+
+			var mu sync.Mutex
+			var obs1Frames, obs2Frames []whatsappConversationIngressEnvelope
+			record := func(dst *[]whatsappConversationIngressEnvelope, frame IngressFrame) error {
+				var env whatsappConversationIngressEnvelope
+				if err := json.Unmarshal(frame.Payload, &env); err == nil && env.Kind == "conversation" {
+					mu.Lock()
+					*dst = append(*dst, env)
+					mu.Unlock()
+				}
+				return nil
+			}
+
+			unsub1 := bridge.ObserveIngress(func(frame IngressFrame) error {
+				return record(&obs1Frames, frame)
+			}, true)
+
+			// Step 1: Populate joinedGroupsCache and consume v2GroupSyncedGen under obs1.
+			bridge.reconcileStoredGroupChats()
+
+			// Step 2: Simulate live rename (evicting group from joinedGroupsCache) where pending frame
+			// is built under obs1 before adapter retirement unregisters obs1.
+			rev := bridge.invalidateGroupCacheAndBumpRevision(convID)
+			changed, pendingFrame, err := bridge.upsertGroupConversationWithIngress(groupJID, "Renamed During Retire", groupUpsertOptions{
+				subjectMode: subjectModeExplicit,
+				expectedRev: rev,
+				checkRev:    true,
+				forceEmitV2: true,
+			}, bridge.clientGeneration)
+			if err != nil || !changed || pendingFrame == nil {
+				t.Fatalf("upsert rename = (changed=%v, frame=%v, err=%v)", changed, pendingFrame != nil, err)
+			}
+			convo, _ := store.GetConversation(convID)
+			if convo == nil || convo.Name != "Renamed During Retire" {
+				t.Fatalf("legacy store = %+v, want Renamed During Retire", convo)
+			}
+
+			// Step 3: Ordinary adapter retirement unregisters obs1 on same clientGeneration.
+			unsub1()
+			var unsub2 func()
+			if immediateSwap {
+				unsub2 = bridge.ObserveIngress(func(frame IngressFrame) error {
+					return record(&obs2Frames, frame)
+				}, true)
+			}
+
+			// Deliver obs1's in-flight frame after retirement: must NOT call obs1 or obs2,
+			// and MUST mark v2GroupNeedsEmit[convID]=true for recovery on next reconcile.
+			if ok := bridge.deliverGroupConversationIngressFrames([]*groupConversationIngressFrame{pendingFrame}); !ok {
+				t.Fatal("expected same-generation observer detach not to mark retired generation")
+			}
+			if !bridge.hasPendingV2GroupEmit(convID, bridge.clientGeneration) {
+				t.Fatal("expected v2GroupNeedsEmit=true after same-generation observer detach")
+			}
+
+			mu.Lock()
+			obs1CountAfterDetach := len(obs1Frames)
+			obs2CountBeforeReconcile := len(obs2Frames)
+			mu.Unlock()
+			if obs1CountAfterDetach != 1 || obs2CountBeforeReconcile != 0 {
+				t.Fatalf("unexpected delivery on detach/swap: obs1=%d obs2=%d", obs1CountAfterDetach, obs2CountBeforeReconcile)
+			}
+
+			// Step 4: New adapter attaches obs2 (if not already attached) and reconnects within bulk cache TTL.
+			if !immediateSwap {
+				unsub2 = bridge.ObserveIngress(func(frame IngressFrame) error {
+					return record(&obs2Frames, frame)
+				}, true)
+			}
+			defer unsub2()
+
+			bridge.reconcileStoredGroupChats()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(obs2Frames) != 1 || obs2Frames[0].Title != "Renamed During Retire" {
+				t.Fatalf("obs2Frames = %+v, want 1 recovered frame with Renamed During Retire", obs2Frames)
+			}
+			if bridge.hasPendingV2GroupEmit(convID, bridge.clientGeneration) {
+				t.Fatal("expected v2GroupNeedsEmit cleared after obs2 received recovered frame")
+			}
+			if bulkCalls.Load() != 1 || infoCalls.Load() != 0 {
+				t.Fatalf("RPC counts = (bulk=%d, info=%d), want (1, 0)", bulkCalls.Load(), infoCalls.Load())
+			}
+		})
 	}
 }

@@ -2374,7 +2374,15 @@ func (b *Bridge) emitIngress(frame IngressFrame) error {
 	return b.invokeIngressObserver(frame, observer, durable, owned)
 }
 
-func (b *Bridge) emitGroupIngressChecked(frame IngressFrame, expectedGen, expectedObserverID uint64) (bool, error) {
+type groupIngressEmitStatus uint8
+
+const (
+	groupIngressEmitOK groupIngressEmitStatus = iota
+	groupIngressEmitRetired
+	groupIngressEmitObserverChanged
+)
+
+func (b *Bridge) emitGroupIngressChecked(frame IngressFrame, expectedGen, expectedObserverID uint64) (groupIngressEmitStatus, error) {
 	b.mu.RLock()
 	closed := b.closed
 	paused := b.groupSyncPaused > 0
@@ -2388,11 +2396,16 @@ func (b *Bridge) emitGroupIngressChecked(frame IngressFrame, expectedGen, expect
 	b.groupEnrichMu.Unlock()
 	b.mu.RUnlock()
 
-	if closed || paused || expectedGen != curGen || expectedGen < enrichGen ||
-		(expectedObserverID != 0 && curObserverID != expectedObserverID) {
-		return false, nil
+	if closed || paused || expectedGen != curGen || expectedGen < enrichGen {
+		return groupIngressEmitRetired, nil
 	}
-	return true, b.invokeIngressObserver(frame, observer, durable, owned)
+	if expectedObserverID != 0 && curObserverID != expectedObserverID {
+		if owned || durable {
+			return groupIngressEmitObserverChanged, nil
+		}
+		return groupIngressEmitOK, nil
+	}
+	return groupIngressEmitOK, b.invokeIngressObserver(frame, observer, durable, owned)
 }
 
 func (b *Bridge) invokeIngressObserver(frame IngressFrame, observer func(IngressFrame) error, durable, owned bool) (err error) {
@@ -5115,24 +5128,25 @@ func (b *Bridge) deliverGroupConversationIngressFrames(frames []*groupConversati
 		if item == nil {
 			continue
 		}
-		if !b.deliverGroupConversationIngress(item.chatJID, item) {
+		if b.deliverGroupConversationIngress(item.chatJID, item) == groupIngressEmitRetired {
 			return false
 		}
 	}
 	return true
 }
 
-func (b *Bridge) deliverGroupConversationIngress(chatJID watypes.JID, item *groupConversationIngressFrame) bool {
+func (b *Bridge) deliverGroupConversationIngress(chatJID watypes.JID, item *groupConversationIngressFrame) groupIngressEmitStatus {
 	if b == nil || item == nil || item.frame == nil {
-		return true
+		return groupIngressEmitOK
 	}
-	emitted, err := b.emitGroupIngressChecked(*item.frame, item.gen, item.observerID)
-	if !emitted {
-		return false
+	status, err := b.emitGroupIngressChecked(*item.frame, item.gen, item.observerID)
+	if status == groupIngressEmitRetired {
+		return status
 	}
+	needsRetry := status == groupIngressEmitObserverChanged || err != nil
 	b.groupEnrichMu.Lock()
 	if item.gen >= b.groupEnrichGen {
-		if err == nil {
+		if !needsRetry {
 			if b.v2GroupSyncedGen == nil {
 				b.v2GroupSyncedGen = make(map[string]uint64)
 			}
@@ -5158,7 +5172,7 @@ func (b *Bridge) deliverGroupConversationIngress(chatJID watypes.JID, item *grou
 	if err != nil {
 		b.logIngressCaptureError("conversation", err)
 	}
-	return true
+	return status
 }
 
 func (b *Bridge) buildConversationIngressFrame(chatJID watypes.JID, convo *db.Conversation, provenance string, participantsSupplied bool) (*IngressFrame, uint64, bool) {
