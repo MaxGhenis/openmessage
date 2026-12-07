@@ -768,6 +768,191 @@ test('renders clickable links with a social preview card', async ({ page, reques
     .toBe(true);
 });
 
+test('extracts full https URL for social preview card with trailing punctuation', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  const tag = `preview-https-${Date.now()}`;
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: `${tag} Check https://example.com/story.`,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+    },
+  });
+
+  const linkedMessage = page.locator('#messages-area .msg').filter({ hasText: tag }).last();
+  const link = linkedMessage.locator('a.msg-link');
+  await expect(link).toHaveAttribute('href', 'https://example.com/story');
+  await expect(link).toHaveText('https://example.com/story');
+  await expect(linkedMessage.locator('.msg-body')).toHaveText(`${tag} Check https://example.com/story.`);
+  await expect(linkedMessage.locator('.msg-link-preview')).toContainText('Example Story');
+  await expect(linkedMessage.locator('.msg-link-preview')).toContainText('Example');
+});
+
+test('linkifies http, https, www, ports, query strings, and parentheses while skipping bare schemes and emails', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  const tag = `url-cases-${Date.now()}`;
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: [
+        `${tag} full`,
+        'https://github.com/jonathan-backer/openmessage?foo=1&bar=2.',
+        'http://127.0.0.1:7007/?conversation=200',
+        'http://localhost:8080/foo!',
+        'https://tr.ac.cab/NzI1Njg:JSWtDu8',
+        '(see https://en.wikipedia.org/wiki/Foo_(bar)).',
+        'www.example.com/path?x=1',
+        'example.com/path;',
+      ].join(' '),
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+    },
+  });
+
+  const msgWithURLs = page.locator('#messages-area .msg').filter({ hasText: `${tag} full` }).last();
+  await expect(msgWithURLs).toBeVisible();
+  const renderedLinks = await msgWithURLs.locator('a.msg-link').evaluateAll((els) =>
+    els.map((el) => ({ href: el.getAttribute('href'), text: el.textContent })),
+  );
+  expect(renderedLinks).toEqual([
+    {
+      href: 'https://github.com/jonathan-backer/openmessage?foo=1&bar=2',
+      text: 'https://github.com/jonathan-backer/openmessage?foo=1&bar=2',
+    },
+    {
+      href: 'http://127.0.0.1:7007/?conversation=200',
+      text: 'http://127.0.0.1:7007/?conversation=200',
+    },
+    {
+      href: 'http://localhost:8080/foo',
+      text: 'http://localhost:8080/foo',
+    },
+    {
+      href: 'https://tr.ac.cab/NzI1Njg:JSWtDu8',
+      text: 'https://tr.ac.cab/NzI1Njg:JSWtDu8',
+    },
+    {
+      href: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+      text: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+    },
+    {
+      href: 'https://www.example.com/path?x=1',
+      text: 'www.example.com/path?x=1',
+    },
+    {
+      href: 'https://example.com/path',
+      text: 'example.com/path',
+    },
+  ]);
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: `${tag} non-urls: https:// and http:// and https://. and foo@example.com and john.doe@www.example.com and foo_bar.com`,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+    },
+  });
+
+  const nonURLMsg = page.locator('#messages-area .msg').filter({ hasText: `${tag} non-urls:` }).last();
+  await expect(nonURLMsg).toBeVisible();
+  await expect(nonURLMsg.locator('a.msg-link')).toHaveCount(0);
+});
+
+test('copies and opens full URLs from message context menu including clicked link and clipboard fallback', async ({ page, request }) => {
+  await page.addInitScript(() => {
+    window.__copiedTexts = [];
+    window.__openedURLs = [];
+    window.__clipboardShouldThrow = false;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          if (window.__clipboardShouldThrow) {
+            throw new Error('clipboard blocked');
+          }
+          window.__copiedTexts.push(text);
+        },
+      },
+    });
+    const origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
+    document.execCommand = (cmd, ...args) => {
+      if (cmd === 'copy') {
+        const active = document.activeElement;
+        window.__copiedTexts.push(`fallback:${active && 'value' in active ? active.value : ''}`);
+        return true;
+      }
+      return origExecCommand ? origExecCommand(cmd, ...args) : false;
+    };
+    window.open = (url, target, features) => {
+      window.__openedURLs.push({ url, target, features });
+      return null;
+    };
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  const tag = `ctx-url-${Date.now()}`;
+  const firstURL = 'https://github.com/jonathan-backer/openmessage?foo=1&bar=2';
+  const secondURL = 'http://127.0.0.1:7007/?conversation=200';
+
+  await request.post('/_e2e/messages', {
+    data: {
+      body: `${tag} first ${firstURL}, second ${secondURL}.`,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+    },
+  });
+
+  const multiMsg = page.locator('#messages-area .msg').filter({ hasText: tag }).last();
+  await expect(multiMsg).toBeVisible();
+
+  // Right-clicking the message bubble (outside a specific link) targets the first full URL.
+  await multiMsg.locator('.msg-time').click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="open-link"] .context-menu-item-meta')).toHaveText(firstURL);
+  await page.locator('#context-menu .context-menu-item[data-action="copy-link"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Link copied.');
+  await expect.poll(() => page.evaluate(() => window.__copiedTexts)).toEqual([firstURL]);
+
+  // Right-clicking directly on the second link targets that second URL for both Open link and Copy link.
+  const secondLink = multiMsg.locator('a.msg-link').nth(1);
+  await secondLink.click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="open-link"] .context-menu-item-meta')).toHaveText(secondURL);
+  await page.locator('#context-menu .context-menu-item[data-action="open-link"]').click();
+  await expect.poll(() => page.evaluate(() => window.__openedURLs)).toEqual([
+    { url: secondURL, target: '_blank', features: 'noopener' },
+  ]);
+
+  // Verify execCommand fallback copies the full URL when navigator.clipboard.writeText fails.
+  await page.evaluate(() => { window.__clipboardShouldThrow = true; });
+  await secondLink.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item[data-action="copy-link"]').click();
+  await expect(page.locator('#thread-feedback')).toContainText('Link copied.');
+  await expect.poll(() => page.evaluate(() => window.__copiedTexts)).toEqual([
+    firstURL,
+    `fallback:${secondURL}`,
+  ]);
+
+  // Bare scheme without host does not expose Open link / Copy link actions.
+  await request.post('/_e2e/messages', {
+    data: {
+      body: `${tag} bare https:// only`,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155551234',
+    },
+  });
+  const bareMsg = page.locator('#messages-area .msg').filter({ hasText: `${tag} bare` }).last();
+  await bareMsg.click({ button: 'right' });
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-message"]')).toBeVisible();
+  await expect(page.locator('#context-menu .context-menu-item[data-action="copy-link"]')).toHaveCount(0);
+  await expect(page.locator('#context-menu .context-menu-item[data-action="open-link"]')).toHaveCount(0);
+});
+
 test('shows latest message previews in sidebar rows', async ({ page, request }) => {
   const now = Date.now();
   const sarahPreview = `Sidebar sent preview ${now}`;
