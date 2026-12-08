@@ -193,12 +193,37 @@ var (
 	signalShutdownNoticePat    = regexp.MustCompile(`^(?:\[[^\]]+\]\s+)?(?:TRACE|DEBUG|INFO)\s+Shutdown\s+-\s+Received SIGTERM signal\b`)
 )
 
+// isTruncatedEnvelopeKeyPrefix reports whether a trimmed line immediately
+// following a lone "{" is a cut-off prefix of a top-level Signal receive
+// payload key ("envelope", "account", or "result"), such as `"enve` or `"env`.
+func isTruncatedEnvelopeKeyPrefix(line []byte) bool {
+	if len(line) < 2 || line[0] != '"' {
+		return false
+	}
+	for _, key := range [][]byte{[]byte(`"envelope":`), []byte(`"account":`), []byte(`"result":`)} {
+		if len(line) < len(key) && bytes.HasPrefix(key, line) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCompleteTopLevelEnvelopeLine reports whether a line is a complete
+// single-line JSON Signal receive payload (even when an extra key appears first,
+// such as `{"extra":true,"envelope":...}`).
+func isCompleteTopLevelEnvelopeLine(line []byte) bool {
+	if len(line) == 0 || line[0] != '{' || !json.Valid(line) {
+		return false
+	}
+	return bytes.Contains(line, []byte(`"envelope"`)) || bytes.Contains(line, []byte(`"result"`))
+}
+
 // coalesceReceiveOutput splits receive output into logical entries. Normally
 // each newline-delimited line is one entry, except when a lone "{" line is
 // followed (skipping blank lines) by a top-level Signal receive payload field
-// ("envelope", "account", or "result"). Coalescing that block keeps multi-line
-// and cut-off envelopes intact instead of discarding the continuation as text
-// and misclassifying the opening "{" as a bare fragment.
+// ("envelope", "account", or "result") or a cut-off prefix of one. Coalescing
+// that block keeps multi-line and cut-off envelopes intact instead of
+// discarding the continuation as text and misclassifying "{" as a bare fragment.
 func coalesceReceiveOutput(output []byte) [][]byte {
 	rawLines := bytes.Split(output, []byte("\n"))
 	entries := make([][]byte, 0, len(rawLines))
@@ -212,7 +237,12 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 		for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
 			next++
 		}
-		if next >= len(rawLines) || !signalEnvelopeFieldLinePat.Match(bytes.TrimSpace(rawLines[next])) {
+		if next >= len(rawLines) {
+			entries = append(entries, rawLines[i])
+			continue
+		}
+		nextTrimmed := bytes.TrimSpace(rawLines[next])
+		if !signalEnvelopeFieldLinePat.Match(nextTrimmed) && !isTruncatedEnvelopeKeyPrefix(nextTrimmed) {
 			entries = append(entries, rawLines[i])
 			continue
 		}
@@ -224,7 +254,11 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 			if len(line) == 0 {
 				continue
 			}
-			if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) || signalTopLevelEnvelopePat.Match(line) {
+			if bytes.Equal(line, []byte("{")) ||
+				signalLogLinePrefix.Match(line) ||
+				signalStackLinePrefix.Match(line) ||
+				signalTopLevelEnvelopePat.Match(line) ||
+				isCompleteTopLevelEnvelopeLine(line) {
 				break
 			}
 			block = append(block, line)
@@ -2146,6 +2180,10 @@ func (b *Bridge) runReceiveLoop(
 		run.beat("account_probe")
 		run.markReady()
 	}
+	// Drain any WAL left by a prior crash BEFORE the first live receive call
+	// runs, so live batch cleanup can never delete un-replayed records from an
+	// earlier process.
+	b.drainReceiveWAL(probedAccount)
 	b.goTracked(func() { b.refreshMetadataAndReplay(probedAccount) })
 	if requestSync {
 		b.beginHistorySync()
@@ -2521,7 +2559,6 @@ func (b *Bridge) maybeSweepTmp() {
 func (b *Bridge) refreshMetadataAndReplay(account string) {
 	b.refreshContacts()
 	b.refreshGroupNames()
-	b.drainReceiveWAL(account)
 	b.replayReceiveRecoveryQueue(account)
 }
 
@@ -2922,14 +2959,12 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		return
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	remaining := make([][]byte, 0)
 	recovered := 0
 	dropped := 0
 	var lastDroppedAt int64
-	for scanner.Scan() {
-		recordLine := bytes.TrimSpace(scanner.Bytes())
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		recordLine := bytes.TrimSpace(rawLine)
 		if len(recordLine) == 0 {
 			continue
 		}
@@ -2955,10 +2990,6 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 			continue
 		}
 		remaining = append(remaining, append([]byte(nil), recordLine...))
-	}
-	if err := scanner.Err(); err != nil {
-		b.logger.Debug().Err(err).Msg("Failed to scan Signal receive recovery queue")
-		return
 	}
 	if err := rewriteRecoveryQueue(path, remaining); err != nil {
 		b.logger.Warn().Err(err).Msg("Failed to rewrite Signal receive recovery queue")
@@ -3019,10 +3050,8 @@ func (b *Bridge) receiveRecoveryStatus() *ReceiveRecoveryStatus {
 		LastFragmentAt: b.lastReceiveFragmentAt.Load(),
 	}
 	if raw, err := os.ReadFile(b.receiveRecoveryPath()); err == nil {
-		scanner := bufio.NewScanner(bytes.NewReader(raw))
-		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
+		for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+			line := bytes.TrimSpace(rawLine)
 			if len(line) == 0 {
 				continue
 			}

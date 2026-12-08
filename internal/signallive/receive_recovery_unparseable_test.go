@@ -249,6 +249,79 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		}
 	})
 
+	t.Run("cut-off multiline envelope outside string does not swallow unknown-first-key or multiline next envelope", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalNow := now
+		defer func() { now = originalNow }()
+		now = func() time.Time { return time.UnixMilli(1700000000905) }
+		bridge.lastReceiveRecoveryAt = now().UnixMilli()
+
+		var seen int
+		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
+
+		output := "{\n\"envelope\": {\n" +
+			`{"extra":true,"envelope":{"source":"+15551234567","timestamp":1700000000906,"dataMessage":{"message":"extra first key"}}}` + "\n" +
+			"{\n\"envelope\":{\"source\":\"+15551234567\",\"timestamp\":1700000000907,\"dataMessage\":{\"message\":\"next multiline\"}}\n}\n"
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		if seen != 2 {
+			t.Fatalf("observed %d complete envelopes, want 2", seen)
+		}
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 0 || status.FragmentCount != 0 {
+			t.Fatalf("receive recovery status = %+v, want 1 truncated, 0 pending, 0 fragments", status)
+		}
+	})
+
+	t.Run("cut-off first key after opening brace is retained as truncated evidence", func(t *testing.T) {
+		bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalNow := now
+		defer func() { now = originalNow }()
+		now = func() time.Time { return time.UnixMilli(1700000000908) }
+		bridge.lastReceiveRecoveryAt = now().UnixMilli()
+
+		output := "{\n\"enve\n"
+		if !receiveOutputHasEnvelopes([]byte(output)) {
+			t.Fatal("receiveOutputHasEnvelopes() = false, want true for cut-off first key")
+		}
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 0 || status.FragmentCount != 0 {
+			t.Fatalf("receive recovery status = %+v, want 1 truncated, 0 pending, 0 fragments", status)
+		}
+	})
+
+	t.Run("oversized recovery queue record does not hide later records in status or replay", func(t *testing.T) {
+		bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalNow := now
+		defer func() { now = originalNow }()
+		now = func() time.Time { return time.UnixMilli(1700000000920) }
+		bridge.lastReceiveRecoveryAt = now().UnixMilli()
+
+		hugeTruncated := `{"envelope":{"dataMessage":{"message":"` + strings.Repeat("y", 2*1024*1024+1024)
+		laterPending := `{"envelope":"not an object"}`
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(hugeTruncated+"\n"+laterPending+"\n")); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 1 {
+			t.Fatalf("receive recovery status = %+v, want 1 truncated and 1 pending past >2 MiB record", status)
+		}
+		bridge.replayReceiveRecoveryQueue("+15551230000")
+		status = bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 1 {
+			t.Fatalf("receive recovery status after replay = %+v, want 1 truncated and 1 pending preserved", status)
+		}
+	})
+
 	t.Run("drainReceiveWAL replays envelopes past an oversized entry", func(t *testing.T) {
 		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 		if err != nil {
