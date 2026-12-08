@@ -329,12 +329,12 @@ func (s *Store) searchMessagesIndexedByTrigram(query, trigram string, f SearchFi
 	q := `SELECT dirty, ` + messageColumns + ` FROM (
 		SELECT 0 AS dirty, ` + qualifiedMessageColumns("m") + `
 		FROM (
-			SELECT DISTINCT message_id
+			SELECT DISTINCT rowid AS msg_rowid, message_id
 			FROM ` + searchIndexTable + `
 			WHERE ` + ftsPredicate + `
 				AND EXISTS (SELECT 1 FROM search_index_state WHERE id = 1 AND version = ? AND dirty = 0)
 		) f
-		CROSS JOIN messages m ON m.message_id = f.message_id
+		CROSS JOIN messages m ON m.rowid = f.msg_rowid
 		WHERE ` + strings.Join(append([]string{"m.body LIKE ?"}, conditions...), " AND ") + `
 		UNION ALL
 		SELECT 1 AS dirty, '', '', '', '', '', 0, '', 0, 0, '', '', '', '', '', '', '', '', 0, ''

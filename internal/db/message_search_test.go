@@ -611,31 +611,23 @@ func TestSearchLogsIndexErrorsAndScans(t *testing.T) {
 	}
 }
 
-// Intended difference: a message stored without a message_id (SQLite lets a
-// TEXT PRIMARY KEY hold NULL) has no ID to join its index entry by, so the
-// index path never returns it. The scan returns it and then fails to read its
-// NULL ID, so on such a store the index path answers where the scan errors.
-func TestSearchIndexPathSkipsAMessageWithoutAnID(t *testing.T) {
+// Joining the external-content search index to messages by rowid preserves
+// exact LIKE parity even when a legacy store contains a matching row with a
+// NULL message_id (both return a scan error).
+func TestSearchIndexPathMatchesLikeOnNullMessageID(t *testing.T) {
 	store := routeStore(t)
 	if _, err := store.db.Exec(`INSERT INTO messages (message_id, conversation_id, body, timestamp_ms) VALUES (NULL, 'c1', 'a zebra without an id', 5000)`); err != nil {
 		t.Fatalf("insert a message without an ID: %v", err)
 	}
-	if _, err := store.db.Exec(`INSERT INTO ` + searchIndexTable + ` (message_id, body) VALUES (NULL, 'a zebra without an id')`); err != nil {
-		t.Fatalf("index it: %v", err)
-	}
-	if _, err := store.db.Exec(`UPDATE search_index_state SET dirty = 0 WHERE id = 1`); err != nil {
-		t.Fatalf("mark index clean: %v", err)
+	if err := store.rebuildFTS(); err != nil {
+		t.Fatalf("rebuildFTS(): %v", err)
 	}
 	f := normalizedSearchFilter(SearchFilter{})
 	if _, err := store.searchMessagesLike("zebra", f); err == nil {
 		t.Errorf("searchMessagesLike(zebra) read a NULL message_id without an error")
 	}
-	got, err := store.searchMessagesIndexed("zebra", f)
-	if err != nil {
-		t.Fatalf("searchMessagesIndexed(zebra): %v", err)
-	}
-	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
-		t.Errorf("searchMessagesIndexed(zebra) = %q, want %q", messageIDs(got), want)
+	if _, err := store.searchMessagesIndexed("zebra", f); err == nil {
+		t.Errorf("searchMessagesIndexed(zebra) read a NULL message_id without an error")
 	}
 }
 
@@ -663,11 +655,11 @@ func TestSearchIndexRebuildsStaleEqualCountAndMissingEntriesOnReopen(t *testing.
 			store.Close()
 			t.Fatalf("UpsertMessage(): %v", err)
 		}
-		// Simulate a pre-PR-#276 store: equal row counts, stale empty body in
-		// messages_fts, and no search_index_state row.
+		// Simulate a stale equal-count index (body indexed as '' while messages
+		// holds 'unique zebra message') and no search_index_state row.
 		for _, stmt := range []string{
-			`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`,
-			`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m1', '')`,
+			`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'`,
+			`INSERT INTO ` + searchIndexTable + `(rowid, message_id, body) SELECT rowid, message_id, '' FROM messages WHERE message_id = 'm1'`,
 			`DELETE FROM search_index_state`,
 		} {
 			if _, err := store.db.Exec(stmt); err != nil {
@@ -716,7 +708,10 @@ func TestSearchIndexRebuildsStaleEqualCountAndMissingEntriesOnReopen(t *testing.
 				t.Fatalf("UpsertMessage(%s): %v", msg.MessageID, err)
 			}
 		}
-		if _, err := store.db.Exec(`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`); err != nil {
+		if _, err := store.db.Exec(`
+			INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body)
+			SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'
+		`); err != nil {
 			store.Close()
 			t.Fatalf("delete fts row: %v", err)
 		}
@@ -760,11 +755,11 @@ func TestSearchFallsBackWhenConcurrentLegacyWriterDirtiesIndex(t *testing.T) {
 	}
 
 	// Simulate an older concurrent writer doing a status-only upsert that keeps
-	// messages.body intact but overwrites messages_fts.body with ''.
+	// messages.body intact but leaves a stale index entry.
 	for _, stmt := range []string{
 		`UPDATE messages SET status = 'delivered' WHERE message_id = 'm1'`,
-		`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`,
-		`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m1', '')`,
+		`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'`,
+		`INSERT INTO ` + searchIndexTable + `(rowid, message_id, body) SELECT rowid, message_id, '' FROM messages WHERE message_id = 'm1'`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
 			t.Fatalf("simulate legacy writer (%s): %v", stmt, err)
@@ -858,8 +853,8 @@ func TestSearchIndexedQueryChecksDirtyInSameSnapshot(t *testing.T) {
 	// Simulate a legacy status-only writer committing between probe and query.
 	for _, stmt := range []string{
 		`UPDATE messages SET status = 'read' WHERE message_id = 'm3999'`,
-		`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm3999'`,
-		`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m3999', '')`,
+		`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm3999'`,
+		`INSERT INTO ` + searchIndexTable + `(rowid, message_id, body) SELECT rowid, message_id, '' FROM messages WHERE message_id = 'm3999'`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
 			t.Fatalf("simulate legacy writer (%s): %v", stmt, err)
@@ -1006,14 +1001,24 @@ func TestSearchOpenSucceedsWithDamagedLegacyFTS(t *testing.T) {
 	}
 }
 
-// Deletes executed by an older v0.2.9 process immediately scrub plaintext from
-// messages_fts_v2_content via the AFTER DELETE trigger while marking the index
-// dirty, and a NULL message_id in messages does not disable orphan scrubbing.
-func TestSearchLegacyDeleteTriggerScrubsV2ContentAndNullIDsDoNotBlockOrphanScrub(t *testing.T) {
+// External-content messages_fts_v2 stores no _content shadow table at all (so
+// legacy v0.2.9 deletes and edits never leave duplicate plaintext in v2, and
+// legacy deletes remain O(1) independent of v2 health). Current-build group
+// deletes also scrub NULL-ID rows cleanly, and a NULL message_id never disables
+// legacy orphan scrubbing.
+func TestSearchExternalContentHasNoContentTableAndHandlesNullIDDeletes(t *testing.T) {
 	store := newTestStore(t)
 	if !store.ftsEnabled {
 		t.Skip("fts index not enabled in this sqlite build")
 	}
+	var v2ContentTable int
+	if err := store.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = '` + searchIndexTable + `_content'`).Scan(&v2ContentTable); err != nil {
+		t.Fatalf("check %s_content: %v", searchIndexTable, err)
+	}
+	if v2ContentTable != 0 {
+		t.Fatalf("%s_content exists, want external-content index with zero duplicate plaintext storage", searchIndexTable)
+	}
+
 	if err := store.UpsertMessage(&Message{
 		MessageID:      "secret-1",
 		ConversationID: "grp1",
@@ -1022,23 +1027,23 @@ func TestSearchLegacyDeleteTriggerScrubsV2ContentAndNullIDsDoNotBlockOrphanScrub
 	}); err != nil {
 		t.Fatalf("UpsertMessage(): %v", err)
 	}
-	// Simulate v0.2.9 leaving a group by deleting directly from messages.
+	// Simulate v0.2.9 deleting a group directly from messages (must succeed even
+	// if v2 shadow tables were damaged, and sets dirty = 1).
 	if _, err := store.db.Exec(`DELETE FROM messages WHERE conversation_id = 'grp1'`); err != nil {
 		t.Fatalf("legacy DELETE FROM messages: %v", err)
 	}
-	var remainingV2Content int
-	if err := store.db.QueryRow(`SELECT count(*) FROM ` + searchIndexTable + `_content WHERE c0 = 'secret-1'`).Scan(&remainingV2Content); err != nil {
-		t.Fatalf("query %s_content: %v", searchIndexTable, err)
-	}
-	if remainingV2Content != 0 {
-		t.Fatalf("deleted plaintext remained in %s_content after legacy delete", searchIndexTable)
+	if clean, err := searchIndexClean(store.db); err != nil || clean {
+		t.Fatalf("searchIndexClean() after legacy delete = %v, %v, want false, nil", clean, err)
 	}
 
-	// Verify NULL message_id in messages does not block legacy orphan scrub.
+	// Verify NULL message_id in messages does not block legacy orphan scrub and
+	// that deleting a conversation containing a NULL message_id cleans both FTS
+	// indexes while preserving clean state.
 	for _, stmt := range []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
 		`INSERT INTO messages_fts(message_id, body) VALUES ('orphan-1', 'stale orphan body')`,
-		`INSERT INTO messages(message_id, conversation_id, body, timestamp_ms) VALUES (NULL, 'c1', 'null id row', 2000)`,
+		`INSERT INTO messages_fts(message_id, body) VALUES (NULL, 'null id secret')`,
+		`INSERT INTO messages(message_id, conversation_id, body, timestamp_ms) VALUES (NULL, 'c-null', 'null id secret', 2000)`,
 		`UPDATE search_index_state SET dirty = 1 WHERE id = 1`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
@@ -1055,55 +1060,98 @@ func TestSearchLegacyDeleteTriggerScrubsV2ContentAndNullIDsDoNotBlockOrphanScrub
 	if remainingOrphans != 0 {
 		t.Fatalf("NULL message_id disabled legacy orphan scrub")
 	}
+
+	// Now delete conversation 'c-null' on a clean store.
+	if err := store.UpsertConversation(&Conversation{ConversationID: "c-null", Name: "Null Conv"}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (NULL, 'null id secret')`); err != nil {
+		t.Fatalf("seed legacy null row: %v", err)
+	}
+	if err := store.DeleteConversation("c-null"); err != nil {
+		t.Fatalf("DeleteConversation(c-null): %v", err)
+	}
+	var remainingLegacyNull int
+	if err := store.db.QueryRow(`SELECT count(*) FROM messages_fts WHERE message_id IS NULL`).Scan(&remainingLegacyNull); err != nil {
+		t.Fatalf("check legacy null deleted: %v", err)
+	}
+	if remainingLegacyNull != 0 {
+		t.Fatalf("NULL message_id row remained in legacy messages_fts after conversation delete")
+	}
+	if _, err := store.db.Exec(`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `) VALUES('integrity-check')`); err != nil {
+		t.Fatalf("FTS5 integrity-check after NULL-ID delete: %v", err)
+	}
+	if clean, err := searchIndexClean(store.db); err != nil || !clean {
+		t.Fatalf("searchIndexClean() after NULL-ID delete = %v, %v, want true, nil", clean, err)
+	}
 }
 
-// A missing messages_fts_v2_config shadow table must be recovered cleanly on
-// open without failing New(path).
-func TestSearchOpenRecoversFromMissingV2Config(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "messages.db")
-	store, err := New(path)
-	if err != nil {
-		t.Fatalf("New(): %v", err)
-	}
-	if !store.ftsEnabled {
-		store.Close()
-		t.Skip("fts index not enabled in this sqlite build")
-	}
-	if err := store.UpsertMessage(&Message{
-		MessageID:      "m1",
-		ConversationID: "c1",
-		Body:           "recoverable zebra message",
-		TimestampMS:    1000,
-	}); err != nil {
-		store.Close()
-		t.Fatalf("UpsertMessage(): %v", err)
-	}
-	for _, stmt := range []string{
-		`PRAGMA writable_schema = ON`,
-		`DELETE FROM sqlite_master WHERE name = '` + searchIndexTable + `_config'`,
-		`PRAGMA writable_schema = OFF`,
-	} {
-		if _, err := store.db.Exec(stmt); err != nil {
-			store.Close()
-			t.Fatalf("damage v2 config (%s): %v", stmt, err)
-		}
-	}
-	if err := store.Close(); err != nil {
-		t.Fatalf("Close(): %v", err)
-	}
+// Missing messages_fts_v2_config or messages_fts_v2_docsize shadow tables must
+// be detected and recovered cleanly on open without failing New(path), and a
+// damaged v2 index must never block legacy deletes on messages.
+func TestSearchOpenRecoversFromMissingV2ShadowTables(t *testing.T) {
+	for _, shadow := range []string{"_config", "_docsize"} {
+		t.Run("missing"+shadow, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := New(path)
+			if err != nil {
+				t.Fatalf("New(): %v", err)
+			}
+			if !store.ftsEnabled {
+				store.Close()
+				t.Skip("fts index not enabled in this sqlite build")
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID:      "m1",
+				ConversationID: "c1",
+				Body:           "recoverable zebra message",
+				TimestampMS:    1000,
+			}); err != nil {
+				store.Close()
+				t.Fatalf("UpsertMessage(): %v", err)
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID:      "m2",
+				ConversationID: "c2",
+				Body:           "to be deleted by legacy writer",
+				TimestampMS:    2000,
+			}); err != nil {
+				store.Close()
+				t.Fatalf("UpsertMessage(m2): %v", err)
+			}
+			for _, stmt := range []string{
+				`PRAGMA writable_schema = ON`,
+				`DELETE FROM sqlite_master WHERE name = '` + searchIndexTable + shadow + `'`,
+				`PRAGMA writable_schema = OFF`,
+			} {
+				if _, err := store.db.Exec(stmt); err != nil {
+					store.Close()
+					t.Fatalf("damage v2 %s (%s): %v", shadow, stmt, err)
+				}
+			}
+			// Even with a missing v2 shadow table, a raw legacy DELETE on messages must succeed.
+			if _, err := store.db.Exec(`DELETE FROM messages WHERE message_id = 'm2'`); err != nil {
+				store.Close()
+				t.Fatalf("legacy DELETE with missing v2 %s failed: %v", shadow, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatalf("Close(): %v", err)
+			}
 
-	reopened, err := New(path)
-	if err != nil {
-		t.Fatalf("New(reopen with missing %s_config): %v", searchIndexTable, err)
-	}
-	defer reopened.Close()
+			reopened, err := New(path)
+			if err != nil {
+				t.Fatalf("New(reopen with missing %s%s): %v", searchIndexTable, shadow, err)
+			}
+			defer reopened.Close()
 
-	got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
-	if err != nil {
-		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
-	}
-	if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
-		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+			got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
+			if err != nil {
+				t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+			}
+			if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+				t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+			}
+		})
 	}
 }
 

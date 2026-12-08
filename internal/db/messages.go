@@ -43,18 +43,18 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 			return err
 		}
 	}
-	before, existed, err := storedMessageBodyTx(tx, m.MessageID)
+	beforeRowID, before, existed, err := storedMessageBodyAndRowIDTx(tx, m.MessageID)
 	if err != nil {
 		return err
 	}
 	if err := upsertMessageTx(tx, m); err != nil {
 		return err
 	}
-	after, err := messageSearchBodyTx(tx, m.MessageID)
+	afterRowID, after, err := messageSearchBodyAndRowIDTx(tx, m.MessageID)
 	if err != nil {
 		return err
 	}
-	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after); err != nil {
+	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, wasClean, beforeRowID, before, afterRowID, after); err != nil {
 		return err
 	}
 	if wasClean {
@@ -154,25 +154,26 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	return tx.Commit()
 }
 
-func messageSearchBodyTx(tx *sql.Tx, messageID string) (string, error) {
+func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
+	var rowID int64
 	var body string
-	if err := tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, messageID).Scan(&body); err != nil {
-		return "", err
+	if err := tx.QueryRow(`SELECT rowid, body FROM messages WHERE message_id = ?`, messageID).Scan(&rowID, &body); err != nil {
+		return 0, "", err
 	}
-	return body, nil
+	return rowID, body, nil
 }
 
-// storedMessageBodyTx returns the body stored for messageID and whether a row
-// exists for it.
-func storedMessageBodyTx(tx *sql.Tx, messageID string) (string, bool, error) {
-	body, err := messageSearchBodyTx(tx, messageID)
+// storedMessageBodyAndRowIDTx returns the rowid and body stored for messageID
+// and whether a row exists for it.
+func storedMessageBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, bool, error) {
+	rowID, body, err := messageSearchBodyAndRowIDTx(tx, messageID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return 0, "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return 0, "", false, err
 	}
-	return body, true, nil
+	return rowID, body, true, nil
 }
 
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
@@ -912,35 +913,38 @@ func ValidateMessageTranscript(transcript string, model *string) error {
 	return nil
 }
 
-// updateMessageSearchIndex brings the search index in line with a message
-// whose stored body went from before (if the row existed) to after.
-//
-// The index can't find a row by message ID: messages_fts declares message_id
-// UNINDEXED, so `DELETE ... WHERE message_id = ?` scans every index row, about
-// 15 ms a save on an 80,000-message store (BenchmarkSaveIntoLargeStore). Most
-// saves re-deliver or re-import a message whose body hasn't changed (the
-// periodic Signal Desktop rescan and the Google recent reconcile re-save
-// thousands of stored messages an hour), so those leave the index alone. A new
-// row has no index entry to remove, so it only inserts one. Only a changed body
-// pays for the scan.
-func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed bool, before, after string) error {
-	if !s.ftsEnabled || (existed && before == after) {
+// updateMessageSearchIndex brings the external-content search index in line
+// with a message whose stored (rowid, body) went from (beforeRowID, before) to
+// (afterRowID, after). When the index is already dirty (from a concurrent older
+// writer), we skip incremental external-content updates on searchIndexTable
+// while still scrubbing any changed body from legacy messages_fts best-effort.
+func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, wasClean bool, beforeRowID int64, before string, afterRowID int64, after string) error {
+	if !s.ftsEnabled || (existed && beforeRowID == afterRowID && before == after) {
 		return nil
 	}
 	legacyOK := false
 	if existed {
-		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id = ?`, messageID); err != nil {
+		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
+		if legacyOK {
+			_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+		}
+	}
+	if !wasClean {
+		return nil
+	}
+	if existed {
+		if _, err := tx.Exec(
+			`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) VALUES('delete', ?, ?, ?)`,
+			beforeRowID, messageID, before,
+		); err != nil {
 			return err
 		}
-		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
 	}
-	if _, err := tx.Exec(`INSERT INTO `+searchIndexTable+`(message_id, body) VALUES (?, ?)`, messageID, after); err != nil {
-		return err
-	}
-	if existed && legacyOK {
-		_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
-	}
-	return nil
+	_, err := tx.Exec(
+		`INSERT INTO `+searchIndexTable+`(rowid, message_id, body) VALUES (?, ?, ?)`,
+		afterRowID, messageID, after,
+	)
+	return err
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
@@ -951,35 +955,22 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
-			return nil, err
-		}
-		if !wasClean {
-			if _, err := tx.Exec(`
-				DELETE FROM ` + searchIndexTable + `
-				WHERE message_id IS NULL
-					OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ` + searchIndexTable + `.message_id)
-			`); err != nil {
+		if wasClean {
+			if _, err := tx.Exec(
+				`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE `+where,
+				args...,
+			); err != nil {
 				return nil, err
 			}
 		}
 		scrubLegacyFTSByWhereTx(tx, where, args...)
-		// Suppress the per-row AFTER DELETE trigger scan during this bulk
-		// synced delete; restored immediately below inside the same transaction.
-		if _, err := tx.Exec(`UPDATE search_index_state SET dirty = -1 WHERE id = 1`); err != nil {
-			return nil, err
-		}
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
-	if s.ftsEnabled {
-		nextDirty := 1
-		if wasClean {
-			nextDirty = 0
-		}
-		if _, err := tx.Exec(`UPDATE search_index_state SET dirty = ? WHERE id = 1`, nextDirty); err != nil {
+	if wasClean {
+		if err := markSearchIndexCleanTx(tx); err != nil {
 			return nil, err
 		}
 	}

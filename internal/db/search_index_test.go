@@ -10,11 +10,16 @@ import (
 	"time"
 )
 
-// searchIndexEntries returns every (message_id, body) pair the search index
-// holds, sorted.
+// searchIndexEntries returns every (message_id, body) pair currently indexed
+// in searchIndexTable (joined via the external-content _docsize table), sorted.
 func searchIndexEntries(t testing.TB, s *Store) []string {
 	t.Helper()
-	return sortedMessagePairs(t, s, `SELECT message_id, body FROM `+searchIndexTable+` ORDER BY message_id, body`)
+	return sortedMessagePairs(t, s, `
+		SELECT m.message_id, m.body
+		FROM `+searchIndexTable+`_docsize d
+		JOIN messages m ON m.rowid = d.id
+		ORDER BY m.message_id, m.body
+	`)
 }
 
 // messageEntries returns every stored (message_id, body) pair, sorted.
@@ -49,7 +54,11 @@ func sortedMessagePairs(t testing.TB, s *Store, query string) []string {
 // re-inserts an entry moves it to a new rowid.
 func searchIndexRowIDs(t testing.TB, s *Store) map[int64]string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT rowid, message_id FROM ` + searchIndexTable)
+	rows, err := s.db.Query(`
+		SELECT d.id, m.message_id
+		FROM ` + searchIndexTable + `_docsize d
+		JOIN messages m ON m.rowid = d.id
+	`)
 	if err != nil {
 		t.Fatalf("read search index rowids: %v", err)
 	}
@@ -458,8 +467,11 @@ func TestSearchIndexRebuildRollsBackWhole(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	// Make the index stale, as a write by an older build can.
-	if _, err := store.db.Exec(`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`); err != nil {
+	// Make the index stale by removing m1's entry from the external-content index.
+	if _, err := store.db.Exec(`
+		INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body)
+		SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'
+	`); err != nil {
 		t.Fatalf("drop an index entry: %v", err)
 	}
 	stale := searchIndexEntries(t, store)

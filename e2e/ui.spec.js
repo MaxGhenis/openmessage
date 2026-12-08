@@ -6353,3 +6353,142 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   await expect(page.locator('#context-menu .context-menu-item[data-action="download-media"]')).toBeDisabled();
   await page.keyboard.press('Escape');
 });
+
+test('retries transient conversation/draft refresh failures and ignores stale conversation responses while SSE stays healthy', async ({ page }) => {
+  // Install a controlled healthy EventSource so background SSE events from
+  // other parallel tests cannot confound retry counts or mask stale renders.
+  await page.addInitScript(() => {
+    window.__mockSSEConnections = 0;
+    window.__mockSSEOpened = false;
+    class HealthyMockEventSource {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.listeners = new Map();
+        this.onopen = null;
+        this.onerror = null;
+        window.__mockSSEConnections += 1;
+        setTimeout(() => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          window.__mockSSEOpened = true;
+          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
+          this._hb = setInterval(() => {
+            if (this.readyState !== 1) return;
+            const handlers = this.listeners.get('heartbeat') || [];
+            handlers.forEach(fn => fn({ data: '{}' }));
+          }, 500);
+        }, 0);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      removeEventListener(type, fn) {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      close() {
+        this.readyState = 2;
+        if (this._hb) clearInterval(this._hb);
+      }
+    }
+    HealthyMockEventSource.CONNECTING = 0;
+    HealthyMockEventSource.OPEN = 1;
+    HealthyMockEventSource.CLOSED = 2;
+    window.EventSource = HealthyMockEventSource;
+  });
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh && window.__mockSSEOpened === true);
+  await openConversation(page, 'Sarah Chen');
+  // Let initial onopen / openConversation fetches settle before intercepting.
+  await page.waitForTimeout(300);
+
+  let convoFetches = 0;
+  let markSecondHeld = null;
+  const secondHeld = new Promise(resolve => { markSecondHeld = resolve; });
+  let releaseDelayedSecond = null;
+  let markSecondFulfilled = null;
+  const secondFulfilled = new Promise(resolve => { markSecondFulfilled = resolve; });
+  let thirdResponded = false;
+  const updatedPreview = `Recovered preview ${Date.now()}`;
+  const stalePreview = `Stale preview ${Date.now()}`;
+
+  await page.route('**/api/conversations?limit=200', async route => {
+    const reqNum = ++convoFetches;
+    if (reqNum === 1) {
+      return route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'transient failure' }),
+      });
+    }
+    const resp = await route.fetch();
+    const list = await resp.json();
+    if (reqNum === 2) {
+      markSecondHeld();
+      await new Promise(resolve => { releaseDelayedSecond = resolve; });
+      const stale = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: stalePreview } : c);
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stale) });
+      markSecondFulfilled();
+      return;
+    }
+    const fresh = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: updatedPreview } : c);
+    thirdResponded = true;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fresh) });
+  });
+
+  // Trigger a conversations refresh (hits 500 -> schedules backoff retry #2).
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
+  await secondHeld;
+  expect(convoFetches).toBe(2);
+
+  // While retry #2 is held in-flight, trigger a fresher #3 refresh and let it commit.
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
+  await expect.poll(() => thirdResponded, { timeout: 5000 }).toBe(true);
+  await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
+
+  // Release the slower older #2 response; generation guard must ignore it and
+  // no extra fetch may mask a stale render.
+  releaseDelayedSecond();
+  await secondFulfilled;
+  await page.waitForTimeout(250);
+  expect(convoFetches).toBe(3);
+  await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
+  await expect(page.locator('#conversation-list')).not.toContainText(stalePreview);
+
+  // Fail the first /api/drafts fetch on thread refresh and verify backoff retry
+  // recovers and populates the draft textarea while SSE stays uninterrupted.
+  let draftFetches = 0;
+  const recoveredDraft = `Recovered draft ${Date.now()}`;
+  await page.route('**/api/drafts?*', async route => {
+    const reqNum = ++draftFetches;
+    if (reqNum === 1) {
+      return route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'transient drafts failure' }),
+      });
+    }
+    const url = new URL(route.request().url());
+    const convoId = url.searchParams.get('conversation_id') || 'conv1';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ DraftID: 'draft-retry-1', ConversationID: convoId, Body: recoveredDraft, CreatedAt: Date.now() }]),
+    });
+  });
+
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+  await expect.poll(() => draftFetches, { timeout: 5000 }).toBe(2);
+  await expect(page.locator('#messages-area textarea.draft-text')).toHaveValue(recoveredDraft);
+  // Wait past the 1 s initial retry interval and re-assert exact counts so any
+  // stray retry on either endpoint is caught.
+  await page.waitForTimeout(1150);
+  expect(convoFetches).toBe(3);
+  expect(draftFetches).toBe(2);
+  expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
+});

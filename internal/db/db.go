@@ -14,6 +14,7 @@ import (
 type Store struct {
 	db         *sql.DB
 	ftsEnabled bool
+	path       string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger
@@ -154,12 +155,35 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	s := &Store{db: db}
+	openedPath := mainDatabaseFile(db)
+	if openedPath == "" {
+		openedPath = dsn
+	}
+	s := &Store{db: db, path: openedPath}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
+}
+
+func mainDatabaseFile(database *sql.DB) string {
+	rows, err := database.Query("PRAGMA database_list")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
 }
 
 // withImmediateWriteTransactions makes modernc.org/sqlite start each writable
@@ -185,6 +209,12 @@ func withImmediateWriteTransactions(dsn string) string {
 
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// Path returns the data source name the store was opened with: the database
+// file path for every on-disk store the app opens.
+func (s *Store) Path() string {
+	return s.path
 }
 
 // SeedDemo populates the database with fake data for screenshots/demos.
@@ -552,13 +582,18 @@ func (s *Store) enableFTS() error {
 }
 
 const (
-	searchIndexVersion = 2
+	searchIndexVersion = 3
 	searchIndexTable   = "messages_fts_v2"
 )
 
+// messages_fts_v2 is an external-content FTS5 trigram index backed directly by
+// messages(rowid). It creates no _content shadow table (storing zero duplicate
+// plaintext bodies) and supports O(1) rowid-keyed incremental updates/deletes.
 const searchIndexDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS ` + searchIndexTable + ` USING fts5(
 	message_id UNINDEXED,
 	body,
+	content='messages',
+	content_rowid='rowid',
 	tokenize='trigram'
 )`
 
@@ -579,61 +614,61 @@ var searchIndexDirtyTriggers = []string{
 	BEGIN
 		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
 	END`,
-	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_delete_v2
+	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_delete_v3
 	AFTER DELETE ON messages
-	WHEN COALESCE((SELECT dirty FROM search_index_state WHERE id = 1), 0) != -1
 	BEGIN
 		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
-		DELETE FROM ` + searchIndexTable + ` WHERE message_id IS OLD.message_id;
 	END`,
 }
 
-// rebuildFTS ensures the FTS table, its sync-state metadata, and its dirty
-// triggers exist and are synchronized with messages. It only pays the cost of
-// a full repopulation when the index has not yet been built at
-// searchIndexVersion, was dirtied by a writer that bypassed the synced write
-// paths (such as an older binary running concurrently), or has a row-count
-// mismatch. Every current write path keeps messages_fts synchronized and
-// preserves dirty = 0, so a normal open does one metadata+count query instead
-// of re-indexing the entire archive on every CLI, MCP, or daemon start.
+// rebuildFTS ensures the external-content FTS table, its sync-state metadata,
+// and its dirty triggers exist and are synchronized with messages. On a healthy
+// store it executes only a single read-only metadata+shadow+count check (zero
+// autocommit DDL and zero write locks). When out of sync or missing tables,
+// creation, repopulation, and clean-marking happen atomically inside one write
+// transaction.
 func (s *Store) rebuildFTS() error {
-	if _, err := s.db.Exec(searchIndexDDL); err != nil {
-		return fmt.Errorf("create messages search index: %w", err)
-	}
-	if _, err := s.db.Exec(searchIndexStateDDL); err != nil {
-		return fmt.Errorf("create messages search index state: %w", err)
-	}
-	for _, stmt := range searchIndexDirtyTriggers {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("create messages search index trigger: %w", err)
+	if inSync, err := searchIndexInSync(s.db); err == nil && inSync {
+		var ok int
+		if probeErr := s.db.QueryRow(`SELECT 1 FROM ` + searchIndexTable + `_config LIMIT 1`).Scan(&ok); probeErr == nil {
+			s.ftsEnabled = true
+			return nil
 		}
-	}
-	s.ftsEnabled = true
-	inSync, err := searchIndexInSync(s.db)
-	if err != nil || inSync {
-		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("rebuild messages search index: %w", err)
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(searchIndexStateDDL); err != nil {
+		return fmt.Errorf("create messages search index state: %w", err)
+	}
+	for _, stmt := range searchIndexDirtyTriggers {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("create messages search index trigger: %w", err)
+		}
+	}
 	// Check again under the write lock: another process may have rebuilt the
 	// index while this one waited for the lock.
-	if inSync, err := searchIndexInSync(tx); err != nil || inSync {
-		return err
+	if inSync, err := searchIndexInSync(tx); err == nil && inSync {
+		s.ftsEnabled = true
+		return tx.Commit()
 	}
 	if err := rebuildSearchIndexTx(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.ftsEnabled = true
+	return nil
 }
 
 // searchIndexInSync reports whether the search index was built at
-// searchIndexVersion, has not been dirtied by an unsynced writer, and holds as
-// many rows as messages. Everything is read in one statement so all values come
-// from one snapshot: separate reads can straddle another process's commit of a
-// message and its index entry and set off a spurious rebuild.
+// searchIndexVersion, has not been dirtied by an unsynced writer, has all
+// required FTS5 shadow tables intact, and indexes as many documents as
+// messages holds rows. Everything is read in one statement so all checks come
+// from one snapshot.
 func searchIndexInSync(q interface {
 	QueryRow(string, ...any) *sql.Row
 }) (bool, error) {
@@ -641,7 +676,19 @@ func searchIndexInSync(q interface {
 	if err := q.QueryRow(`
 		SELECT
 			COALESCE((SELECT version = ? AND dirty = 0 FROM search_index_state WHERE id = 1), 0)
-			AND (SELECT count(*) FROM `+searchIndexTable+`) = (SELECT count(*) FROM messages)
+			AND (SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN (
+				'`+searchIndexTable+`',
+				'`+searchIndexTable+`_data',
+				'`+searchIndexTable+`_idx',
+				'`+searchIndexTable+`_docsize',
+				'`+searchIndexTable+`_config'
+			)) = 5
+			AND (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+				'trg_messages_search_index_insert',
+				'trg_messages_search_index_update',
+				'trg_messages_search_index_delete_v3'
+			)) = 3
+			AND (SELECT count(*) FROM `+searchIndexTable+`_docsize) = (SELECT count(*) FROM messages)
 	`, searchIndexVersion).Scan(&inSync); err != nil {
 		return false, fmt.Errorf("count messages search index: %w", err)
 	}
@@ -686,17 +733,26 @@ func legacyFTSExistsTx(tx *sql.Tx) bool {
 }
 
 // scrubLegacyFTSByWhereTx removes rows matching `messages WHERE <where>` from
-// the legacy messages_fts table, falling back directly to messages_fts_content
-// when the virtual table cannot be opened (for example when messages_fts_config
-// is missing).
+// the legacy messages_fts table (including rows with NULL message_id), falling
+// back directly to messages_fts_content when the virtual table cannot be opened
+// (for example when messages_fts_config is missing).
 func scrubLegacyFTSByWhereTx(tx *sql.Tx, where string, args ...any) {
+	doubleArgs := append(append([]any{}, args...), args...)
 	if legacyFTSExistsTx(tx) {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err == nil {
+		if _, err := tx.Exec(`
+			DELETE FROM messages_fts
+			WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)
+				OR (message_id IS NULL AND EXISTS (SELECT 1 FROM messages WHERE message_id IS NULL AND (`+where+`)))
+		`, doubleArgs...); err == nil {
 			return
 		}
 	}
 	if sqliteTableExistsTx(tx, "messages_fts_content") {
-		_, _ = tx.Exec(`DELETE FROM messages_fts_content WHERE c0 IN (SELECT message_id FROM messages WHERE `+where+`)`, args...)
+		_, _ = tx.Exec(`
+			DELETE FROM messages_fts_content
+			WHERE c0 IN (SELECT message_id FROM messages WHERE `+where+`)
+				OR (c0 IS NULL AND EXISTS (SELECT 1 FROM messages WHERE message_id IS NULL AND (`+where+`)))
+		`, doubleArgs...)
 	}
 }
 
@@ -764,19 +820,18 @@ func dropCorruptSearchIndexTx(tx *sql.Tx) error {
 	return nil
 }
 
-// rebuildSearchIndexTx repopulates the search index from messages inside tx,
-// so no reader, and no later open after a crash, sees it empty or half built.
-// It drops and recreates the table rather than deleting its rows: on 80,000
-// messages the drop takes about 10 ms, the delete about 0.7 s, close to the
-// 1 s that indexing them again takes.
+// rebuildSearchIndexTx repopulates the external-content search index from
+// messages inside tx, so no reader, and no later open after a crash, sees it
+// empty or half built.
 func rebuildSearchIndexTx(tx *sql.Tx) error {
 	if err := dropCorruptSearchIndexTx(tx); err != nil {
 		return fmt.Errorf("rebuild messages search index: %w", err)
 	}
 	for _, stmt := range []string{
 		`DROP TRIGGER IF EXISTS trg_messages_search_index_delete`,
+		`DROP TRIGGER IF EXISTS trg_messages_search_index_delete_v2`,
 		searchIndexDDL,
-		`INSERT INTO ` + searchIndexTable + `(message_id, body) SELECT message_id, body FROM messages`,
+		`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `) VALUES('rebuild')`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("rebuild messages search index: %w", err)
