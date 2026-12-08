@@ -1155,68 +1155,63 @@ func TestSearchOpenRecoversFromMissingV2ShadowTables(t *testing.T) {
 	}
 }
 
-// Empty or invalid _config version and missing triggers must be detected BEFORE
-// recreating triggers so reopen rebuilds the index and keeps writes working.
+// Empty or invalid _config version, missing FTS5 structure blob 10, and
+// missing triggers must be detected BEFORE recreating triggers so reopen
+// rebuilds the index and keeps both FTS MATCH queries and message saves working.
 func TestSearchOpenRecoversBrokenConfigAndMissingTrigger(t *testing.T) {
-	t.Run("empty _config table", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "messages.db")
-		store, err := New(path)
-		if err != nil {
-			t.Fatalf("New(): %v", err)
+	assertRecoveredAndQueryable := func(t *testing.T, reopened *Store) {
+		t.Helper()
+		if !reopened.ftsEnabled {
+			t.Fatalf("reopened.ftsEnabled = false, want true")
 		}
-		if !store.ftsEnabled {
-			store.Close()
-			t.Skip("fts index not enabled in this sqlite build")
-		}
-		if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "zebra one", TimestampMS: 1000}); err != nil {
-			store.Close()
-			t.Fatalf("UpsertMessage(): %v", err)
-		}
-		if _, err := store.db.Exec(`DELETE FROM ` + searchIndexTable + `_config`); err != nil {
-			store.Close()
-			t.Fatalf("empty _config: %v", err)
-		}
-		store.Close()
-
-		reopened, err := New(path)
-		if err != nil {
-			t.Fatalf("New(reopen empty _config): %v", err)
-		}
-		defer reopened.Close()
 		if err := reopened.UpsertMessage(&Message{MessageID: "m2", ConversationID: "c1", Body: "zebra two", TimestampMS: 2000}); err != nil {
-			t.Fatalf("UpsertMessage after empty _config recovery: %v", err)
+			t.Fatalf("UpsertMessage after recovery: %v", err)
 		}
-	})
-
-	t.Run("unsupported _config version", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "messages.db")
-		store, err := New(path)
+		got, err := queryIDs(t, reopened, `SELECT message_id FROM `+searchIndexTable+` WHERE `+searchIndexTable+` MATCH '"zebra"'`)
 		if err != nil {
-			t.Fatalf("New(): %v", err)
+			t.Fatalf("MATCH zebra after recovery: %v", err)
 		}
-		if !store.ftsEnabled {
-			store.Close()
-			t.Skip("fts index not enabled in this sqlite build")
+		if !got["m1"] || !got["m2"] {
+			t.Fatalf("MATCH zebra after recovery = %v, want both m1 and m2", got)
 		}
-		if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "zebra one", TimestampMS: 1000}); err != nil {
-			store.Close()
-			t.Fatalf("UpsertMessage(): %v", err)
-		}
-		if _, err := store.db.Exec(`UPDATE ` + searchIndexTable + `_config SET v = 999 WHERE k = 'version'`); err != nil {
-			store.Close()
-			t.Fatalf("corrupt _config version: %v", err)
-		}
-		store.Close()
+	}
 
-		reopened, err := New(path)
-		if err != nil {
-			t.Fatalf("New(reopen bogus _config version): %v", err)
-		}
-		defer reopened.Close()
-		if err := reopened.UpsertMessage(&Message{MessageID: "m2", ConversationID: "c1", Body: "zebra two", TimestampMS: 2000}); err != nil {
-			t.Fatalf("UpsertMessage after bogus _config version recovery: %v", err)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"empty _config table", `DELETE FROM ` + searchIndexTable + `_config`},
+		{"unsupported _config version", `UPDATE ` + searchIndexTable + `_config SET v = 999 WHERE k = 'version'`},
+		{"missing FTS5 structure blob 10", `DELETE FROM ` + searchIndexTable + `_data WHERE id = 10`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := New(path)
+			if err != nil {
+				t.Fatalf("New(): %v", err)
+			}
+			if !store.ftsEnabled {
+				store.Close()
+				t.Skip("fts index not enabled in this sqlite build")
+			}
+			if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "zebra one", TimestampMS: 1000}); err != nil {
+				store.Close()
+				t.Fatalf("UpsertMessage(): %v", err)
+			}
+			if _, err := store.db.Exec(tc.sql); err != nil {
+				store.Close()
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			store.Close()
+
+			reopened, err := New(path)
+			if err != nil {
+				t.Fatalf("New(reopen %s): %v", tc.name, err)
+			}
+			defer reopened.Close()
+			assertRecoveredAndQueryable(t, reopened)
+		})
+	}
 
 	t.Run("missing update trigger with legacy edit forces rebuild", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "messages.db")
@@ -1248,13 +1243,7 @@ func TestSearchOpenRecoversBrokenConfigAndMissingTrigger(t *testing.T) {
 			t.Fatalf("New(reopen missing trigger): %v", err)
 		}
 		defer reopened.Close()
-		got, err := reopened.searchMessagesIndexed("zebra", normalizedSearchFilter(SearchFilter{}))
-		if err != nil {
-			t.Fatalf("searchMessagesIndexed(zebra): %v", err)
-		}
-		if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
-			t.Fatalf("searchMessagesIndexed(zebra) = %q, want %q", messageIDs(got), want)
-		}
+		assertRecoveredAndQueryable(t, reopened)
 	})
 }
 

@@ -365,6 +365,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 		}
 	}
 	before := searchIndexRowIDs(t, store)
+	beforeData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`)
 
 	resave := &Message{MessageID: "m1", ConversationID: "c1", Body: "needle", TimestampMS: 1000, Status: "received"}
 	if err := store.UpsertMessage(resave); err != nil {
@@ -378,6 +379,9 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	}
 	if got := searchIndexRowIDs(t, store); !reflect.DeepEqual(got, before) {
 		t.Fatalf("search index rowids after unchanged saves = %v, want %v untouched", got, before)
+	}
+	if gotData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`); !reflect.DeepEqual(gotData, beforeData) {
+		t.Fatalf("search index _data blocks changed after unchanged saves")
 	}
 
 	if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "haystack", TimestampMS: 1000}); err != nil {

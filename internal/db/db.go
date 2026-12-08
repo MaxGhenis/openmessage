@@ -688,6 +688,7 @@ func searchIndexInSync(q interface {
 			)) = 3
 			AND EXISTS (SELECT 1 FROM `+searchIndexTable+`_config WHERE k = 'version' AND v = 4)
 			AND (SELECT count(*) FROM `+searchIndexTable+`_docsize) = (SELECT count(*) FROM messages)
+			AND (SELECT count(*) FROM (SELECT 1 FROM `+searchIndexTable+` WHERE `+searchIndexTable+` MATCH '"___"' LIMIT 1)) >= 0
 	`, searchIndexVersion).Scan(&inSync); err != nil {
 		return false, fmt.Errorf("count messages search index: %w", err)
 	}
@@ -893,6 +894,7 @@ func isRecoverableFTSError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "messages_fts") ||
+		strings.Contains(msg, "fts5:") ||
 		strings.Contains(msg, "vtable constructor failed") ||
 		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
