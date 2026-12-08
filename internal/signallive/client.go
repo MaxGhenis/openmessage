@@ -226,6 +226,35 @@ func isCompleteTopLevelEnvelopeLine(line []byte) bool {
 	return hasEnvelope || hasResult
 }
 
+func decodeTopLevelMultilineEnvelope(rawLines [][]byte, idx int) (json.RawMessage, int, []byte, bool) {
+	remaining := bytes.Join(rawLines[idx:], []byte("\n"))
+	dec := json.NewDecoder(bytes.NewReader(remaining))
+	var rawObj json.RawMessage
+	if err := dec.Decode(&rawObj); err != nil {
+		return nil, 0, nil, false
+	}
+	trimmedObj := bytes.TrimSpace(rawObj)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedObj, &top); err != nil {
+		return nil, 0, nil, false
+	}
+	_, hasEnvelope := top["envelope"]
+	_, hasResult := top["result"]
+	if !hasEnvelope && !hasResult {
+		return nil, 0, nil, false
+	}
+	consumed := int(dec.InputOffset())
+	if consumed > len(remaining) {
+		consumed = len(remaining)
+	}
+	newlines := bytes.Count(remaining[:consumed], []byte("\n"))
+	rest := remaining[consumed:]
+	if nlIdx := bytes.IndexByte(rest, '\n'); nlIdx >= 0 {
+		rest = rest[:nlIdx]
+	}
+	return trimmedObj, newlines, bytes.TrimSpace(rest), true
+}
+
 func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 	if !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
 		return false
@@ -238,13 +267,21 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 		return false
 	}
 	nextTrimmed := bytes.TrimSpace(rawLines[next])
-	return signalEnvelopeFieldLinePat.Match(nextTrimmed) || isTruncatedEnvelopeKeyPrefix(nextTrimmed)
+	if signalEnvelopeFieldLinePat.Match(nextTrimmed) || isTruncatedEnvelopeKeyPrefix(nextTrimmed) {
+		return true
+	}
+	// Also recognize a valid pretty-printed Signal envelope whose first key is
+	// an unknown/extra field (e.g. `{\n  "extra": true,\n  "envelope": {...}\n}`)
+	// while still ignoring non-envelope objects such as `{\n  "error": "synthetic"\n}`.
+	_, _, _, ok := decodeTopLevelMultilineEnvelope(rawLines, idx)
+	return ok
 }
 
 // coalesceReceiveOutput splits receive output into logical entries. Normally
 // each newline-delimited line is one entry, except when a lone "{" line is
 // followed (skipping blank lines) by a top-level Signal receive payload field
-// ("envelope", "account", or "result") or a cut-off prefix of one. Valid
+// ("envelope", "account", or "result"), a cut-off prefix of one, or a valid
+// multi-line JSON object containing top-level "envelope"/"result". Valid
 // multi-line JSON objects are framed with json.Decoder so arbitrary nested
 // objects (including nested "{" lines or fields named "result") stay intact;
 // truncated objects stop before the next top-level envelope, log/stack line,
@@ -258,6 +295,18 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 			continue
 		}
 		// Fast exact framing for valid multi-line JSON objects.
+		if rawObj, newlines, trailing, ok := decodeTopLevelMultilineEnvelope(rawLines, i); ok {
+			entries = append(entries, rawObj)
+			if len(trailing) > 0 {
+				rawLines[i+newlines] = trailing
+				i = i + newlines - 1
+			} else {
+				i += newlines
+			}
+			continue
+		}
+		// Valid JSON object whose first key matched "envelope"/"account"/"result"
+		// (e.g. `{"envelope":"not an object"}` failing typed decoding later).
 		remaining := bytes.Join(rawLines[i:], []byte("\n"))
 		dec := json.NewDecoder(bytes.NewReader(remaining))
 		var rawObj json.RawMessage
@@ -2739,8 +2788,16 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	b.walMu.Lock()
 	defer b.walMu.Unlock()
 	paths := []string{b.receiveWALPath()}
-	if batchPaths, err := filepath.Glob(filepath.Join(b.configDir, "signal-receive-wal.*.ndjson")); err == nil {
-		paths = append(paths, batchPaths...)
+	if dirEntries, err := os.ReadDir(b.configDir); err == nil {
+		for _, entry := range dirEntries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, "signal-receive-wal.") && strings.HasSuffix(name, ".ndjson") {
+				paths = append(paths, filepath.Join(b.configDir, name))
+			}
+		}
 	}
 	replayed := 0
 	for _, path := range paths {

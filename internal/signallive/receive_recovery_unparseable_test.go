@@ -293,7 +293,7 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 
 		output := "{\n\"envelope\": {\n" +
 			`{"extra":true,"envelope":{"source":"+15551234567","timestamp":1700000000906,"dataMessage":{"message":"extra first key"}}}` + "\n" +
-			"{\n\"envelope\":{\"source\":\"+15551234567\",\"timestamp\":1700000000907,\"dataMessage\":{\"message\":\"next multiline\"}}\n}\n"
+			"{\n  \"extra\": true,\n  \"envelope\":{\"source\":\"+15551234567\",\"timestamp\":1700000000907,\"dataMessage\":{\"message\":\"next multiline extra\"}}\n}\n"
 		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
 			t.Fatalf("handleReceiveOutput(): %v", err)
 		}
