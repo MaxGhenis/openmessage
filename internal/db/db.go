@@ -11,6 +11,7 @@ import (
 type Store struct {
 	db         *sql.DB
 	ftsEnabled bool
+	path       string
 }
 
 type Conversation struct {
@@ -136,12 +137,35 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	s := &Store{db: db}
+	openedPath := mainDatabaseFile(db)
+	if openedPath == "" {
+		openedPath = dsn
+	}
+	s := &Store{db: db, path: openedPath}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
+}
+
+func mainDatabaseFile(database *sql.DB) string {
+	rows, err := database.Query("PRAGMA database_list")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
 }
 
 // withImmediateWriteTransactions makes modernc.org/sqlite start each writable
@@ -167,6 +191,12 @@ func withImmediateWriteTransactions(dsn string) string {
 
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// Path returns the data source name the store was opened with: the database
+// file path for every on-disk store the app opens.
+func (s *Store) Path() string {
+	return s.path
 }
 
 // SeedDemo populates the database with fake data for screenshots/demos.
