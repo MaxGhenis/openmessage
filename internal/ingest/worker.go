@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime/debug"
@@ -15,6 +16,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 	"github.com/rs/zerolog"
 )
 
@@ -569,7 +571,10 @@ func (w *Worker) applyEvents(
 			case errors.Is(err, errHistoryContradicted):
 				contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Conversation.RemoteConversationID)] = true
 				w.counters.account(accountID).historySkipped.Add(1)
-				w.logger.Info().
+				// Debug: after a phone swap a deep backfill can hit this once
+				// per fetched message of every stale thread; history_skipped
+				// carries the count.
+				w.logger.Debug().
 					Str("account_id", accountID).
 					Str("inbox_id", inboxID).
 					Str("remote_conversation_id", event.Conversation.RemoteConversationID).
@@ -588,10 +593,13 @@ func (w *Worker) applyEvents(
 			}
 			continue
 		}
-		if _, err := w.refreshConversation(accountID, platform, *event.Conversation, true); err != nil {
+		refreshed, err := w.refreshConversation(accountID, platform, *event.Conversation, true)
+		if err != nil {
 			return false, err
 		}
-		changed = true
+		if refreshed.ConversationID != "" {
+			changed = true
+		}
 	}
 
 	messageCount := 0
@@ -981,7 +989,28 @@ func (w *Worker) refreshConversation(
 			err,
 		)
 	}
+	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {
+		return conversation, nil
+	}
+	existed := err == nil
+	var existingParticipants []sqlite.ConversationParticipant
+	var existingTitleDerived bool
+	var existingHasLiveWaState bool
+	if existed && platform == bridge.PlatformWhatsApp {
+		existingHasLiveWaState = whatsAppConversationHasLiveState(conversation)
+		if event.TitleProvenance == "history" || event.TitleProvenance == "derived" {
+			var listErr error
+			if existingParticipants, listErr = w.store.ListParticipants(conversation.ConversationID); listErr == nil {
+				if whatsAppSubjectProvenance(conversation.MetadataJSON) == "" {
+					existingTitleDerived = w.isUnannotatedDerivedWhatsAppTitle(conversation.Title, existingParticipants)
+				}
+			}
+		}
+	}
 	if errors.Is(err, sqlite.ErrNotFound) {
+		if event.UpdateOnlyIfExists {
+			return sqlite.Conversation{}, nil
+		}
 		kind, kindErr := conversationKind(event.Kind, sqlite.ConversationKindDirect)
 		if kindErr != nil {
 			return sqlite.Conversation{}, kindErr
@@ -990,15 +1019,23 @@ func (w *Worker) refreshConversation(
 		if mintErr != nil {
 			return sqlite.Conversation{}, mintErr
 		}
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			"",
+			"{}",
+			event.Title,
+			event.TitleProvenance,
+			false,
+		)
 		conversation = sqlite.Conversation{
 			ConversationID:       conversationID,
 			AccountID:            accountID,
 			RemoteConversationID: remoteID,
 			Kind:                 kind,
-			Title:                event.Title,
+			Title:                title,
 			RemoteRevision:       optionalTrimmed(event.RemoteRevision),
 			NotificationMode:     sqlite.NotificationModeAll,
-			MetadataJSON:         "{}",
+			MetadataJSON:         metadataJSON,
 			CreatedAtMS:          nowMS,
 			UpdatedAtMS:          nowMS,
 		}
@@ -1012,8 +1049,21 @@ func (w *Worker) refreshConversation(
 			}
 			conversation.Kind = kind
 		}
-		conversation.Title = event.Title
-		conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		title, metadataJSON := mergeConversationTitleAndMetadata(
+			remoteID,
+			conversation.Title,
+			conversation.MetadataJSON,
+			event.Title,
+			event.TitleProvenance,
+			existingTitleDerived,
+		)
+		conversation.Title = title
+		conversation.MetadataJSON = metadataJSON
+		if event.TitleProvenance == "" {
+			conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+		} else if rev := optionalTrimmed(event.RemoteRevision); rev != nil {
+			conversation.RemoteRevision = rev
+		}
 		conversation.UpdatedAtMS = nowMS
 	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
@@ -1027,27 +1077,168 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
-	participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
-	for _, item := range prepared {
-		// rebind is false only for history's mint, which never rewrites a
-		// known identity.
-		identity, identityErr := w.resolveIdentityFor(accountID, platform, item.participant.Identity, !rebind)
-		if identityErr != nil {
-			return sqlite.Conversation{}, identityErr
+	isHistorySnapshot := event.TitleProvenance == "history" &&
+		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
+	skipHistoryParticipants := existed &&
+		isHistorySnapshot &&
+		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	if !skipHistoryParticipants {
+		participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
+		createOnlyIdentity := !rebind || isHistorySnapshot
+		for _, item := range prepared {
+			// rebind is false for history mints and delayed HistorySync snapshots
+			// never overwrite live identity names or self flags.
+			identity, identityErr := w.resolveIdentityFor(accountID, platform, item.participant.Identity, createOnlyIdentity)
+			if identityErr != nil {
+				return sqlite.Conversation{}, identityErr
+			}
+			participants = append(participants, sqlite.ConversationParticipant{
+				AccountID:      accountID,
+				ConversationID: conversation.ConversationID,
+				IdentityID:     identity.IdentityID,
+				Role:           item.role,
+				DisplayName:    item.participant.Identity.Name,
+				IsActive:       item.participant.Active,
+			})
 		}
-		participants = append(participants, sqlite.ConversationParticipant{
-			AccountID:      accountID,
-			ConversationID: conversation.ConversationID,
-			IdentityID:     identity.IdentityID,
-			Role:           item.role,
-			DisplayName:    item.participant.Identity.Name,
-			IsActive:       item.participant.Active,
-		})
-	}
-	if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
-		return sqlite.Conversation{}, err
+		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
+			if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
+				return sqlite.Conversation{}, err
+			}
+		}
 	}
 	return conversation, nil
+}
+
+const waSubjectProvenanceKey = "wa_subject_provenance"
+
+func whatsAppSubjectProvenance(metadataJSON string) string {
+	raw := strings.TrimSpace(metadataJSON)
+	if raw == "" || raw == "{}" {
+		return ""
+	}
+	meta := map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return ""
+	}
+	prov, _ := meta[waSubjectProvenanceKey].(string)
+	return prov
+}
+
+func whatsAppConversationHasLiveState(conversation sqlite.Conversation) bool {
+	if conversation.RemoteRevision != nil && strings.HasPrefix(strings.TrimSpace(*conversation.RemoteRevision), "wa:") {
+		return true
+	}
+	switch whatsAppSubjectProvenance(conversation.MetadataJSON) {
+	case "explicit", "cleared", "derived":
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) isUnannotatedDerivedWhatsAppTitle(
+	existingTitle string,
+	existingParticipants []sqlite.ConversationParticipant,
+) bool {
+	if strings.TrimSpace(existingTitle) == "" || len(existingParticipants) == 0 {
+		return false
+	}
+	inputs := make([]whatsapplive.GroupParticipantTitleInput, 0, len(existingParticipants))
+	for _, participant := range existingParticipants {
+		if !participant.IsActive {
+			continue
+		}
+		var name, raw string
+		var isSelf bool
+		if identity, err := w.store.GetIdentity(participant.IdentityID); err == nil {
+			name = strings.TrimSpace(identity.DisplayName)
+			raw = strings.TrimSpace(identity.RawValue)
+			if raw == "" {
+				raw = strings.TrimSpace(identity.CanonicalValue)
+			}
+			isSelf = identity.IsSelf
+		}
+		if disp := strings.TrimSpace(participant.DisplayName); disp != "" && (name == "" || disp != raw) {
+			name = disp
+		}
+		inputs = append(inputs, whatsapplive.GroupParticipantTitleInput{
+			Name:   name,
+			Raw:    raw,
+			IsSelf: isSelf,
+		})
+	}
+	return whatsapplive.IsDerivedWhatsAppGroupTitle(existingTitle, inputs)
+}
+
+func isStaleWhatsAppRevision(existing *string, incoming string) bool {
+	if existing == nil {
+		return false
+	}
+	cur := strings.TrimSpace(*existing)
+	next := strings.TrimSpace(incoming)
+	if !strings.HasPrefix(cur, "wa:") || !strings.HasPrefix(next, "wa:") {
+		return false
+	}
+	return next < cur
+}
+
+func mergeConversationTitleAndMetadata(
+	remoteID string,
+	existingTitle string,
+	existingMeta string,
+	incomingTitle string,
+	provenance string,
+	existingTitleDerived bool,
+) (string, string) {
+	if strings.TrimSpace(provenance) == "" {
+		return incomingTitle, existingMeta
+	}
+	meta := map[string]any{}
+	if raw := strings.TrimSpace(existingMeta); raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	existingProv, _ := meta[waSubjectProvenanceKey].(string)
+	nextTitle := existingTitle
+	nextProv := existingProv
+	rawOrEmpty := whatsapplive.IsRawGroupIDTitle(remoteID, existingTitle)
+
+	switch provenance {
+	case "explicit", "cleared":
+		nextTitle = incomingTitle
+		nextProv = provenance
+	case "history":
+		alreadyKnown := existingProv == "explicit" ||
+			existingProv == "cleared" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !alreadyKnown && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			nextProv = "history"
+		}
+	case "derived":
+		keepExisting := existingProv == "explicit" ||
+			(existingProv == "history" && !rawOrEmpty) ||
+			(existingProv == "" && !rawOrEmpty && !existingTitleDerived)
+		if !keepExisting && strings.TrimSpace(incomingTitle) != "" {
+			nextTitle = incomingTitle
+			if existingProv != "cleared" {
+				nextProv = "derived"
+			}
+		}
+	default:
+		nextTitle = incomingTitle
+	}
+
+	if nextProv == existingProv {
+		return nextTitle, existingMeta
+	}
+	meta[waSubjectProvenanceKey] = nextProv
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return nextTitle, existingMeta
+	}
+	return nextTitle, string(encoded)
 }
 
 func (w *Worker) ensureMessageConversation(
@@ -1118,8 +1309,11 @@ func (w *Worker) existingConversation(
 // remote ID away when the phone simply holds two threads with the same people
 // (an old and a new one, or an SMS and an RCS thread), so the snapshot is
 // skipped (errHistoryUnplaceable). Otherwise a fresh thread is minted from the
-// participants that carry an address; one without (which libgm does deliver)
-// is left off the roster instead of making the whole snapshot unusable.
+// participants that carry a usable address; one without (which libgm does
+// deliver), or with one that cannot be keyed (such as a bare "+"), is left off
+// the roster instead of making the whole snapshot unusable. That also keeps the
+// stale-binding check from failing open on such an entry: an error there would
+// skip the snapshot without marking its remote ID contradicted.
 func (w *Worker) applyHistoryConversation(
 	accountID string,
 	platform bridge.Platform,
@@ -1128,9 +1322,14 @@ func (w *Worker) applyHistoryConversation(
 ) (bool, error) {
 	usable := make([]bridge.Participant, 0, len(event.Participants))
 	for _, participant := range event.Participants {
-		if identityRaw(participant.Identity) != "" {
-			usable = append(usable, participant)
+		raw := identityRaw(participant.Identity)
+		if raw == "" {
+			continue
 		}
+		if _, err := v2keys.IdentityKey(accountID, string(platform), raw); err != nil {
+			continue
+		}
+		usable = append(usable, participant)
 	}
 	event.Participants = usable
 	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)

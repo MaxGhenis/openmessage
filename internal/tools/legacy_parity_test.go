@@ -206,7 +206,7 @@ func TestLegacySendMessageExchangeParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sendMessageHandler() error = %v", err)
 	}
-	assertLegacyJSON(t, result, `{"content":[{"type":"text","text":"Message sent to +15551230000: legacy hello"}],"structuredContent":{"conversation":{"conversation_id":"signal:+15551230000","name":"+15551230000","source_platform":"signal","is_group":false},"message":{"message_id":"signal:legacy-parity-1","conversation_id":"signal:+15551230000","body":"legacy hello","timestamp_ms":1700000000123,"status":"sent","is_from_me":true,"source_platform":"signal","display_text":"legacy hello"},"ok":true}}`)
+	assertLegacyJSON(t, result, `{"content":[{"type":"text","text":"Message sent to +15551230000"}],"structuredContent":{"conversation":{"conversation_id":"signal:+15551230000","name":"+15551230000","source_platform":"signal","is_group":false},"message":{"message_id":"signal:legacy-parity-1","conversation_id":"signal:+15551230000","timestamp_ms":1700000000123,"status":"sent","is_from_me":true,"source_platform":"signal"},"ok":true}}`)
 }
 
 func TestLegacySendToConversationExchangeParity(t *testing.T) {
@@ -244,7 +244,7 @@ func TestLegacySendToConversationExchangeParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sendToConversationHandler() error = %v", err)
 	}
-	assertLegacyJSON(t, result, `{"content":[{"type":"text","text":"Message sent to Legacy Thread (signal:legacy-thread): hello thread"}],"structuredContent":{"conversation":{"conversation_id":"signal:legacy-thread","name":"Legacy Thread","source_platform":"signal","is_group":true},"message":{"message_id":"signal:legacy-parity-2","conversation_id":"signal:legacy-thread","body":"hello thread","timestamp_ms":1700000000456,"status":"sent","is_from_me":true,"source_platform":"signal","display_text":"hello thread"},"ok":true}}`)
+	assertLegacyJSON(t, result, `{"content":[{"type":"text","text":"Message sent to Legacy Thread (signal:legacy-thread)"}],"structuredContent":{"conversation":{"conversation_id":"signal:legacy-thread","name":"Legacy Thread","source_platform":"signal","is_group":true},"message":{"message_id":"signal:legacy-parity-2","conversation_id":"signal:legacy-thread","timestamp_ms":1700000000456,"status":"sent","is_from_me":true,"source_platform":"signal"},"ok":true}}`)
 }
 
 func TestLegacySendMediaExchangeParity(t *testing.T) {

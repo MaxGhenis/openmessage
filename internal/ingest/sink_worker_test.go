@@ -327,6 +327,7 @@ func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {
 
 	secondCounters := &Counters{}
 	secondWorker := i01NewWorker(t, secondStore, secondMessages, secondCounters, decoder, nil)
+	startupDrain := secondWorker.Changes()
 	i01StartWorker(t, secondWorker)
 	i01WaitFor(t, "startup recovery drain", func() bool {
 		first, firstErr := i01GetMessage(secondMessages, "remote-i01-crash-one")
@@ -336,6 +337,8 @@ func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {
 			secondErr == nil && second.Body == "recovered remote-i01-crash-two" &&
 			pendingErr == nil && len(pending) == 0
 	})
+	// The projection transaction commits before the worker updates its counters.
+	assertWorkerChangeClosed(t, startupDrain, "startup recovery drain")
 	snapshot := secondCounters.Snapshot(i01AccountID)
 	if snapshot.Appended != 0 || snapshot.DecodedEvents != 2 || snapshot.Projected != 2 {
 		t.Fatalf("startup-drain counters = %+v", snapshot)
