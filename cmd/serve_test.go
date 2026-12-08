@@ -3,6 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"io"
 	"net"
@@ -10,13 +14,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
+	_ "modernc.org/sqlite"
 
+	"github.com/maxghenis/openmessage/internal/googlecookies"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
@@ -38,6 +46,132 @@ func TestInitializeWhatsAppForServeSkipsSupervisorOnInitializationError(t *testi
 	logOutput := logs.String()
 	if !strings.Contains(logOutput, "WhatsApp live bridge unavailable") || !strings.Contains(logOutput, initErr.Error()) {
 		t.Fatalf("warning log = %q, want unavailable message and initialization error", logOutput)
+	}
+}
+
+func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
+	// Keep the HTTP daemon shapes from blocking if the lock check regresses.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name      string
+		args      []string
+		v2Primary bool
+		omitStore bool
+	}{
+		{"web", []string{"--web"}, false, false},
+		{"sse", []string{"--mcp-sse"}, false, false},
+		{"standalone stdio", []string{"--mcp-stdio", "--transports"}, false, false},
+		{"web without transports", []string{"--web", "--no-transports"}, false, false},
+		{"v2 primary held lock before runtime check", []string{"--web"}, true, false},
+		{"v2 primary held lock with missing store", []string{"--web"}, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			setClientModeTestEnv(t, dataDir)
+			t.Setenv("OPENMESSAGES_HOST", "127.0.0.1")
+			t.Setenv("OPENMESSAGES_PORT", port)
+			t.Setenv("OPENMESSAGES_V2_INGEST", "1")
+			if tt.v2Primary {
+				t.Setenv("OPENMESSAGES_V2_SEND", "1")
+				t.Setenv("OPENMESSAGES_V2_PRIMARY", "1")
+			}
+			v2Dir := filepath.Join(dataDir, "v2")
+			storePath := filepath.Join(v2Dir, "store.sqlite3")
+			if !tt.omitStore {
+				if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				store, err := sqlite.Open(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// Undo the v11 index migration so this store can be upgraded from v10.
+				database, err := sql.Open("sqlite", storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = database.Exec(`
+					DROP INDEX messages_account_direction_time_idx;
+					DROP INDEX messages_time_idx;
+					DROP INDEX outbox_local_message_idx;
+					DELETE FROM schema_migrations WHERE version > 10;
+					PRAGMA user_version = 10;
+				`)
+				if err := errors.Join(err, database.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+				PID: os.Getpid(), Process: "test daemon",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+
+			if err := RunServe(zerolog.Nop(), tt.args...); !errors.Is(err, errInstanceLockHeld) {
+				t.Errorf("RunServe(%v) = %v, want held instance lock", tt.args, err)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "messages.db")); !os.IsNotExist(err) {
+				t.Errorf("refused startup touched the legacy store (stat error: %v)", err)
+			}
+			if !tt.omitStore {
+				if got := ledgerVersionCount(t, storePath); got != 10 {
+					t.Errorf("migration ledger has %d rows after refusal, want 10", got)
+				}
+			} else if _, err := os.Stat(storePath); !os.IsNotExist(err) {
+				t.Errorf("refused startup created missing v2 store (stat error: %v)", err)
+			}
+		})
+	}
+}
+
+func TestAcquireInstanceLockRejectsSymlinkAndSecuresDataDir(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(target, []byte("precious data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dataDir, instanceLockName)
+	if err := os.Symlink(target, lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	setClientModeTestEnv(t, dataDir)
+	t.Setenv("OPENMESSAGES_HOST", "127.0.0.1")
+	t.Setenv("OPENMESSAGES_PORT", "0")
+	if err := RunServe(zerolog.Nop(), "--web"); err == nil {
+		t.Fatal("RunServe() succeeded through symlinked instance.lock, want error")
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read victim file: %v", err)
+	}
+	if string(gotTarget) != "precious data" {
+		t.Fatalf("symlink target was modified: %q", string(gotTarget))
+	}
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatalf("stat dataDir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("dataDir perm = %#o, want 0700", perm)
 	}
 }
 
@@ -310,6 +444,88 @@ func TestRefreshGoogleSessionCookiesSkipsWhenUnconfigured(t *testing.T) {
 	}
 }
 
+func TestCanRefreshGoogleCookies(t *testing.T) {
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", "")
+	emptyProfile := t.TempDir()
+	t.Setenv("OPENMESSAGE_CHROME_PROFILE", emptyProfile)
+	if canRefreshGoogleCookies() {
+		t.Fatal("canRefreshGoogleCookies() = true with no script and empty Chrome profile, want false")
+	}
+
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if err := os.WriteFile(filepath.Join(emptyProfile, "Cookies"), []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !canRefreshGoogleCookies() {
+			t.Fatal("canRefreshGoogleCookies() = false when Chrome Cookies DB is present")
+		}
+	}
+
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", "/tmp/some-refresh-script")
+	if !canRefreshGoogleCookies() {
+		t.Fatal("canRefreshGoogleCookies() = false when OPENMESSAGE_COOKIE_REFRESH_SCRIPT is set")
+	}
+}
+
+func TestRefreshGoogleSessionCookiesNativePath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("native peanuts fallback without keychain prompt is linux-specific")
+	}
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", "")
+	t.Setenv("PATH", t.TempDir())
+
+	profile := filepath.Join(t.TempDir(), "Default")
+	if err := os.MkdirAll(filepath.Join(profile, "Network"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(profile, "Network", "Cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create table cookies (host_key text, name text, encrypted_value blob, value text)`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	key := googlecookies.DeriveKey([]byte("peanuts"), 1)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	for _, name := range []string{"SID", "HSID", "SSID", "APISID", "SAPISID"} {
+		h := sha256.Sum256([]byte(".google.com"))
+		plain := append(h[:], []byte("native-"+name)...)
+		padLen := aes.BlockSize - len(plain)%aes.BlockSize
+		for i := 0; i < padLen; i++ {
+			plain = append(plain, byte(padLen))
+		}
+		ct := make([]byte, len(plain))
+		cipher.NewCBCEncrypter(block, []byte("                ")).CryptBlocks(ct, plain)
+		if _, err := db.Exec(`insert into cookies (host_key, name, encrypted_value, value) values ('.google.com', ?, ?, '')`, name, append([]byte("v10"), ct...)); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	t.Setenv("OPENMESSAGE_CHROME_PROFILE", profile)
+	sessionPath := filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(sessionPath, []byte(`{"auth_data":{"cookies":{"SID":"old"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshGoogleSessionCookies(context.Background(), sessionPath); err != nil {
+		t.Fatalf("refreshGoogleSessionCookies(native): %v", err)
+	}
+	raw, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"SID":"native-SID"`) {
+		t.Fatalf("native refresh did not update session.json: %s", raw)
+	}
+}
+
 func TestRefreshGoogleSessionCookiesUsesEnvScript(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "refresh.sh")
@@ -335,6 +551,90 @@ func TestRefreshGoogleSessionCookiesUsesEnvScript(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(args)); got != "--quiet --no-backup" {
 		t.Fatalf("args = %q, want %q", got, "--quiet --no-backup")
+	}
+}
+
+func TestRefreshGoogleSessionCookiesPropagatesSessionPathToScript(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "refresh.sh")
+	envOut := filepath.Join(dir, "session-env")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s' \"$OPENMESSAGE_SESSION_PATH\" > \"$ENV_OUT\"\n"), 0o700); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", script)
+	t.Setenv("OPENMESSAGE_SESSION_PATH", "")
+	t.Setenv("ENV_OUT", envOut)
+
+	wantSession := filepath.Join(dir, "custom", "session.json")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := refreshGoogleSessionCookies(ctx, wantSession); err != nil {
+		t.Fatalf("refreshGoogleSessionCookies(): %v", err)
+	}
+	got, err := os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read envOut: %v", err)
+	}
+	if string(got) != wantSession {
+		t.Fatalf("OPENMESSAGE_SESSION_PATH = %q, want %q", string(got), wantSession)
+	}
+
+	// Even when OPENMESSAGE_SESSION_PATH is inherited in the daemon's env,
+	// the active daemon's sessionPath must win so the script updates the live file.
+	t.Setenv("OPENMESSAGE_SESSION_PATH", filepath.Join(dir, "stale-inherited", "session.json"))
+	if err := refreshGoogleSessionCookies(ctx, wantSession); err != nil {
+		t.Fatalf("refreshGoogleSessionCookies(inherited env): %v", err)
+	}
+	got, err = os.ReadFile(envOut)
+	if err != nil {
+		t.Fatalf("read envOut after inherited override: %v", err)
+	}
+	if string(got) != wantSession {
+		t.Fatalf("OPENMESSAGE_SESSION_PATH = %q, want daemon active path %q", string(got), wantSession)
+	}
+}
+
+func TestRefreshGoogleSessionCookiesDistinguishesCancelFromTimeout(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "sleep.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 10\n"), 0o700); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", script)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	err := refreshGoogleSessionCookies(ctx, "")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("canceled err misreported as timeout: %v", err)
+	}
+}
+
+func TestRefreshGoogleSessionCookiesDeadlineAndWaitDelay(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "grandchild-pipe.sh")
+	// Spawn a background sleep that inherits stdout/stderr; WaitDelay must close
+	// pipes promptly once ctx expires instead of blocking 30s.
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 30 &\nwait\n"), 0o700); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	t.Setenv("OPENMESSAGE_COOKIE_REFRESH_SCRIPT", script)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := refreshGoogleSessionCookies(ctx, "")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deadline err = %v, want timed out message", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("refreshGoogleSessionCookies took %v on pipe-holding grandchild, WaitDelay failed", elapsed)
 	}
 }
 

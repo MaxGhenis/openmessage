@@ -278,7 +278,10 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			return errorResult(err.Error()), nil
 		}
 
-		var conversationID string
+		var (
+			conversationID  string
+			ensureRecipient string
+		)
 		switch platform {
 		case "whatsapp":
 			id, _, _, _, err := canonicalWhatsAppDirectConversation(recipient)
@@ -286,12 +289,14 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			ensureRecipient = id
 		case "signal":
 			id, _, _, _, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			ensureRecipient = id
 		case "sms":
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
@@ -300,12 +305,10 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			if err != nil {
 				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
 			}
-			if conversation == nil {
-				return errorResult(fmt.Sprintf(
-					"no existing SMS conversation with %s. In transportless client mode, starting a brand-new SMS thread requires the OpenMessage app (send the first message there); replies to existing threads work here — use resolve_contact_routes to find the conversation, then send_to_conversation.", recipient,
-				)), nil
+			if conversation != nil {
+				conversationID = strings.TrimSpace(conversation.ConversationID)
 			}
-			conversationID = conversation.ConversationID
+			ensureRecipient = recipient
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
@@ -313,6 +316,22 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		status, failure := daemonStatusOrResult(ctx, daemon)
 		if failure != nil {
 			return failure, nil
+		}
+		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
+			conversationID = ""
+		}
+		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
+			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
+			if err != nil {
+				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
+			}
+			conversationID = strings.TrimSpace(target.ConversationID)
+		}
+		if strings.TrimSpace(conversationID) == "" {
+			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
+		}
+		if status.V2Primary && !isHexV2ConversationID(conversationID) {
+			return errorResult(fmt.Sprintf("daemon returned non-canonical conversation ID %q while running in v2-primary mode (restart or update the OpenMessage daemon)", conversationID)), nil
 		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message, replyToID), nil
@@ -322,6 +341,30 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
+}
+
+func isUsableCachedSMSConversationID(id string, v2Primary bool) bool {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return false
+	}
+	isV2 := isHexV2ConversationID(trimmed)
+	if v2Primary {
+		return isV2
+	}
+	return !isV2
+}
+
+func isHexV2ConversationID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFunc {

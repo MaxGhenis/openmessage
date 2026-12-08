@@ -20,6 +20,7 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 
 - **Go 1.22+** ([install](https://go.dev/dl/))
 - **Google Messages** on your Android phone
+- **FFmpeg with `libx264` (optional, for WhatsApp GIF sending):** WhatsApp requires animated GIFs to be packaged as silent H.264/MP4 (`GifPlayback`). Docker builds include `ffmpeg` automatically; on macOS/desktop installs, run `brew install ffmpeg` (or set `OPENMESSAGE_FFMPEG_PATH`) if not already installed. Without `ffmpeg`, SMS/RCS and Signal GIF sending continue to work while WhatsApp GIF sends fail fast cleanly before queueing.
 
 ### 1. Clone and build
 
@@ -31,19 +32,29 @@ go build -o openmessage .
 
 ### 2. Pair with your phone
 
+OpenMessage uses **Google Account pairing with emoji confirmation**. QR setup is no longer supported: [Google documents that QR pairing is unavailable in the US](https://support.google.com/messages/answer/9077245?co=GENIE.Platform%3DDesktop&hl=en), and the [upstream transport retired QR login](https://github.com/mautrix/gmessages/releases/tag/v0.2605.0).
+
+On your phone, open **Google Messages > Account menu > Device pairing** and sign in to your Google Account. On your computer, open [Messages for web](https://messages.google.com/web) and sign in to the same account.
+
+For the CLI on any platform:
+
+1. In the browser's developer tools, open **Network**, select a request to `messages.google.com` with a `Cookie` request header, and copy that header's value (or **Copy as cURL** if it includes a `Cookie` header).
+2. Run:
+   ```bash
+   ./openmessage pair --google
+   ```
+3. Paste the cookies, then send end-of-input: **Ctrl-D** on macOS/Linux, or **Ctrl-Z then Enter** on Windows. Tap the matching emoji in Google Messages on your phone when prompted.
+
+The CLI also accepts a JSON object of cookie names and values through stdin or `--google-file path`. Treat this input as a credential; keep it local. The session saves to `~/.local/share/openmessage/session.json` by default, or `OPENMESSAGES_DATA_DIR` when set.
+
+On **macOS** and **Linux**, you can instead read cookies from a signed-in Chrome/Chromium profile:
+
 ```bash
-./openmessage pair
+./openmessage pair --google-chrome             # Default profile
+./openmessage pair --google-chrome "Profile 1" # Another profile
 ```
 
-By default, a QR code appears in your terminal. On your phone, open **Google Messages > Settings > Device pairing > Pair a device** and scan it. The session saves to `~/.local/share/openmessage/session.json`.
-
-If Google only offers account pairing, you can also pair with Google account cookies copied from browser devtools:
-
-```bash
-pbpaste | ./openmessage pair --google
-```
-
-The CLI accepts either a JSON cookie object or a full `curl` command for `messages.google.com/web/config`, then prompts you to confirm an emoji on your phone.
+The native macOS app offers Google sign-in and an advanced cookie-paste method. If embedded sign-in fails, use the advanced method. Running bare `openmessage pair` prints account-pairing instructions before opening a connection or changing a session.
 
 ### 3. Start the server
 
@@ -58,6 +69,22 @@ MCP transports require an explicit opt-in:
 - `./openmessage serve --mcp-sse` starts MCP Streamable HTTP and SSE without the web UI.
 - `./openmessage serve --web --mcp-sse` starts the web UI and both HTTP MCP endpoints.
 - `./openmessage serve --mcp-stdio` starts MCP over stdio for pipe-based clients.
+
+#### The control token
+
+The server answers `/api/*` and `/mcp*` only to requests that carry its control token, and refuses everything else with `401`. That stops another program, or a web page you visit, from reading or sending your messages through it. The token is a random value the server writes to `control.token` in its data directory (readable only by you) on first start.
+
+- **Web UI:** `serve` prints a single-use link (`…/auth/bootstrap?t=…`) when it starts. Open it once and the browser keeps a cookie. A browser without the cookie shows a form where you can paste the contents of `control.token` instead.
+- **macOS app:** handles the token itself.
+- **CLI and stdio MCP:** find the token in `OPENMESSAGES_DATA_DIR`, the macOS app's data directory or `~/.local/share/openmessage`, whichever the running server accepts.
+- **Scripts and HTTP MCP clients:** send `Authorization: Bearer <token>`. Keep the token off command lines, where other users' `ps` can see it; for example:
+
+  ```bash
+  printf 'Authorization: Bearer %s\n' "$(cat ~/.local/share/openmessage/control.token)" \
+    | curl -s -H @- http://127.0.0.1:7007/api/status
+  ```
+
+`GET /healthz` answers without the token, for liveness checks.
 
 ### 3a. Optional: link WhatsApp or Signal
 
@@ -99,7 +126,7 @@ Add to `~/.mcp.json`:
 
 Restart Claude Code. The MCP tools appear automatically.
 
-To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web --mcp-sse` to keep the web UI), then point it at:
+To let a client connect over HTTP, start OpenMessage with `--mcp-sse` (or `--web --mcp-sse` to keep the web UI), then point it at the endpoint below with the header `Authorization: Bearer <contents of control.token>` (see [the control token](#the-control-token)):
 
 - Streamable HTTP: `http://127.0.0.1:7007/mcp`
 - SSE: `http://127.0.0.1:7007/mcp/sse`
@@ -203,18 +230,22 @@ The macOS app target lives under `OpenMessage/`.
 | `OPENMESSAGES_HOST` | `127.0.0.1` | Host/interface to bind the local web server to |
 | `OPENMESSAGES_MY_NAME` | system user name | Display name for outgoing imported iMessage/WhatsApp messages |
 | `OPENMESSAGES_STARTUP_BACKFILL` | `auto` | Startup history sync mode: `auto`, `shallow`, `deep`, or `off` |
+| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` and MCP `import_messages` remain available. |
 | `OPENMESSAGES_BACKFILL_DISCOVER_ORPHANS` | `0` | Opt in to deep backfill's Phase C (contact-based orphan discovery). **Off by default** because it creates an empty SMS thread on your phone for each contact without prior message history. Enable with `1`/`true`/`yes`/`on` only if you understand the side effect. |
 | `OPENMESSAGES_KLIPY_API_KEY` | unset | Optional Klipy API key for the web compose GIF picker. GIF search is unavailable until this is set. `KLIPY_API_KEY` is also accepted as a fallback. |
-| `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional command run before reconnect when Google session cookies expire. If unset, OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
+| `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional override command run before reconnect when Google session cookies expire. When unset, macOS and Linux builds refresh directly from a local Chromium browser profile if available; otherwise OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
+| `OPENMESSAGE_CHROME_BROWSER` | `chrome` | Supported Chromium browser (`chrome`, `chromium`, `brave`, `arc` on macOS, `edge`, `vivaldi`) for standalone CLI `pair --google-chrome` and `serve` native Google cookie refresh; maps to the browser's fixed Keychain/keyring Safe Storage entry and default profile directory. (The packaged macOS app launches `serve` with a fixed environment and does not forward this variable.) |
+| `OPENMESSAGE_CHROME_PROFILE` | selected browser's `Default` profile | Optional path to a specific Chromium profile directory containing `Network/Cookies` (or `Cookies`) for standalone CLI pairing/refresh. Must belong to the browser named by `OPENMESSAGE_CHROME_BROWSER` (set both together for non-Chrome browsers, e.g. `OPENMESSAGE_CHROME_BROWSER=brave OPENMESSAGE_CHROME_PROFILE=...`). |
 | `OPENMESSAGES_MACOS_NOTIFICATIONS` | interactive macOS `serve` sessions only | Enable/disable native macOS notifications for fresh inbound live messages (`1`/`0`). Click-through opens the matching thread when `terminal-notifier` is available. The macOS app sets this to `0` and posts its own notifications (with tap-to-open and active-thread suppression) instead. |
 | `OPENMESSAGES_SIGNAL_TMP_SWEEP` | enabled | Set to `0` to disable the cleanup of stale signal-cli temp directories (the app-owned run dirs plus `libsignal*` dirs older than 24h that pre-v0.2.10 builds leaked into the system temp dir — see #27). |
 | `OPENMESSAGES_SIGNAL_CLI` | auto-detected `signal-cli` | Optional path to a specific `signal-cli` binary. |
+| `OPENMESSAGE_FFMPEG_PATH` | auto-detected `ffmpeg` | Optional path to an `ffmpeg` binary (must include `libx264`) for converting WhatsApp animated GIFs to silent H.264 MP4s. On macOS, `/opt/homebrew/bin/ffmpeg` and `/usr/local/bin/ffmpeg` are also probed automatically. |
 | `OPENMESSAGES_GOOGLE_AVATAR_SYNC` | enabled | Set to `0` to disable Google contact avatar sync. The older singular `OPENMESSAGE_GOOGLE_AVATAR_SYNC` name is also accepted. |
 | `OPENMESSAGES_EXPORT_DIR` | `~/Documents/OpenMessage` | Directory for `generate_viz` / `render_story` HTML outputs and photo inputs when using the default confined export mode. |
 | `OPENMESSAGES_ALLOW_ANY_EXPORT_PATH` | unset (off) | Set to `1`/`true`/`yes`/`on` to allow viz/story tools to read photos from, or write HTML to, arbitrary local paths. |
 | `OPENMESSAGE_TELEMETRY` | unset (off) | Set to `1` to send one anonymous heartbeat per launch (max one per 24h). Reports only: random install ID, version, OS/arch, and which platforms are paired (Google Messages / WhatsApp / Signal). No message content, no contact info, no IP-based identity. See `internal/telemetry/`. |
 
-`OPENMESSAGES_HOST` defaults to localhost for safety. If you bind the server to another interface for LAN testing, keep it on a trusted network; local-control APIs and MCP endpoints are meant for same-origin/local clients.
+`OPENMESSAGES_HOST` defaults to localhost for safety. Every API and MCP request needs the control token on any interface, and the web UI only works when reached through a loopback address, so to use it from another machine forward a port over SSH rather than binding to the network. The Docker Compose file publishes the port on the host's loopback only for the same reason.
 
 ### GIF picker setup
 
@@ -231,7 +262,8 @@ The web compose GIF picker uses Klipy search. To enable it:
 3. Optional: verify the local endpoint can reach Klipy:
 
    ```bash
-   curl "http://127.0.0.1:7007/api/gifs/trending?limit=1"
+   printf 'Authorization: Bearer %s\n' "$(cat ~/.local/share/openmessage/control.token)" \
+     | curl -s -H @- "http://127.0.0.1:7007/api/gifs/trending?limit=1"
    ```
 
 4. Open the web UI and use the `GIF` button in a media-capable conversation. GIF sends use the same media path as other attachments, so they are only enabled for routes that currently support media.
@@ -266,7 +298,7 @@ go build .           # Build binary
 npm install          # Install Playwright test runner
 npx playwright install chromium
 npm run test:e2e     # Run browser-level web UI tests
-./openmessage pair  # Pair with phone
+./openmessage pair --google # Pair via Google Account and emoji
 ./openmessage serve # Start server
 ./openmessage demo  # Start isolated fake-data demo mode
 ```
@@ -277,4 +309,4 @@ Debugging a live install (failing sends, re-pairing, the two-data-dir gotcha, si
 
 ## License
 
-MIT
+See [LICENSE](LICENSE).
