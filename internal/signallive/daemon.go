@@ -32,15 +32,15 @@ const (
 )
 
 var (
-	daemonStopGrace               = 5 * time.Second
-	daemonStdinCloseGrace         = 2 * time.Second
-	daemonFlushTimeout            = time.Second
-	daemonPipeDrainGrace          = 250 * time.Millisecond
-	daemonHeartbeatInterval       = 15 * time.Second
-	daemonSubscriptionRenewEvery  = 5 * time.Minute
-	daemonHeartbeatTimeout        = 10 * time.Second
-	daemonSubscribeTimeout        = 10 * time.Second
-	walRetryInitialDelay          = 2 * time.Second
+	daemonStopGrace              = 5 * time.Second
+	daemonStdinCloseGrace        = 2 * time.Second
+	daemonFlushTimeout           = time.Second
+	daemonPipeDrainGrace         = 250 * time.Millisecond
+	daemonHeartbeatInterval      = 15 * time.Second
+	daemonSubscriptionRenewEvery = 5 * time.Minute
+	daemonHeartbeatTimeout       = 10 * time.Second
+	daemonSubscribeTimeout       = 10 * time.Second
+	walRetryInitialDelay         = 2 * time.Second
 
 	startSignalDaemon = defaultStartSignalDaemon
 )

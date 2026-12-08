@@ -2429,8 +2429,8 @@ func (t *splitErrNoDeadlineTransport) Write(p []byte) (int, error) {
 	return t.w.Write(p)
 }
 func (t *splitErrNoDeadlineTransport) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
-func (t *splitErrNoDeadlineTransport) CloseWrite() error               { return t.w.Close() }
-func (t *splitErrNoDeadlineTransport) CloseRead() error                { return t.r.Close() }
+func (t *splitErrNoDeadlineTransport) CloseWrite() error                { return t.w.Close() }
+func (t *splitErrNoDeadlineTransport) CloseRead() error                 { return t.r.Close() }
 func (t *splitErrNoDeadlineTransport) Close() error {
 	return errors.Join(t.CloseWrite(), t.CloseRead())
 }
