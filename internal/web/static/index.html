@@ -6401,6 +6401,8 @@ body::after {
   let threadRetryUntil = 0;
   let draftsFetchGeneration = 0;
   let latestDraftsThreadGen = 0;
+  let scheduledMessagesFetchGen = 0;
+  let scheduledMessagesCommittedGen = 0;
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -12316,7 +12318,7 @@ body::after {
     } catch (e) {
       console.error('Failed to load drafts:', e);
       if (outcome) outcome.failed = true;
-      if (isLatestDraftsRequest()) {
+      if (isLatestDraftsRequest() && (threadFetchGen === null || threadFetchGen >= threadFailedGen)) {
         if (threadFetchGen !== null) {
           threadFailedGen = Math.max(threadFailedGen, threadFetchGen);
         }
@@ -13509,6 +13511,7 @@ body::after {
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
       resetLoadedThreadState();
+      loadScheduledMessages(activeConvoId);
       await loadMessages(activeConvoId, { reset: true, forceBottom: true });
     }
   }
@@ -13595,7 +13598,11 @@ body::after {
     if (!activeConvoId || !messageID) return;
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
+    const hadPendingThreadRefresh = !!threadRefreshTimer;
     resetLoadedThreadState({ preserveThreadSearch: true });
+    if (hadPendingThreadRefresh) {
+      loadScheduledMessages(activeConvoId);
+    }
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     const threadToken = activeThreadToken;
@@ -14174,12 +14181,20 @@ body::after {
 
   async function loadScheduledMessages(convId) {
     if (!$scheduledStrip) return;
-    if (!convId) { $scheduledStrip.innerHTML = ''; return; }
+    if (!convId) {
+      scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
+      $scheduledStrip.innerHTML = '';
+      return;
+    }
+    const fetchGen = ++scheduledMessagesFetchGen;
+    const threadToken = activeThreadToken;
     try {
-      const list = await fetchJSON(`/api/schedule?conversation_id=${encodeURIComponent(convId)}`);
-      if (activeConvoId !== convId) return;
+      const list = await fetchJSON(`/api/schedule?conversation_id=${encodeURIComponent(convId)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
+      scheduledMessagesCommittedGen = fetchGen;
       renderScheduledStrip(Array.isArray(list) ? list : []);
     } catch (err) {
+      if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
       $scheduledStrip.innerHTML = '';
     }
   }
