@@ -193,15 +193,57 @@ type Lease struct {
 	OutboxItem
 }
 
+// LeaseFailedCode is the error code, with error class transient, of a due row
+// that LeaseDueBatch set aside because its lease failed on the row itself.
+// Like the dispatcher's load_message and load_roster codes, it names the
+// operation that failed.
+const LeaseFailedCode = "lease"
+
+// A row the store sets aside after a failed lease comes due again
+// leaseRetryDelay later, the dispatcher's default delay after its other
+// pre-call failures. The delay doubles while the row's leases keep failing, up
+// to maxLeaseRetryDelay, so a row that can never lease settles at one failed
+// lease every five minutes. After the clock steps back, the delay can restart
+// lower (see setAsideOutboxRow).
+const (
+	leaseRetryDelay    = 5 * time.Second
+	maxLeaseRetryDelay = 5 * time.Minute
+)
+
+// LeaseFailure reports a due row whose lease failed on the row itself.
+type LeaseFailure struct {
+	OutboxID string
+	// Err says why the lease failed.
+	Err error
+	// RetryAt gives the time the row, now not_dispatched with LeaseFailedCode,
+	// comes due again. It stays zero when the call could not set the row aside
+	// either.
+	RetryAt time.Time
+	// SetAsideErr says why the call could not set the row aside. The call
+	// leaves such a row as it was, still due, and the next call meets it again.
+	SetAsideErr error
+}
+
+// LeaseBatch holds one LeaseDueBatch claim: the rows it leased and the due rows
+// whose lease failed, each in due order.
+type LeaseBatch struct {
+	Leases []Lease
+	Failed []LeaseFailure
+}
+
 // Attempt identifies the active lease crossing the transport-call boundary.
 // AttemptToken and ConnectionGeneration are reserved for the dispatcher layer;
 // this repository persists only the lease phase and stable request identity.
+// When ExpectedRemoteConversationID is non-empty, MarkTransportCalled also
+// atomically verifies that the conversation still holds that non-displaced
+// remote binding before committing transport_called_at_ms.
 type Attempt struct {
-	OutboxID             string
-	LeaseToken           string
-	AttemptToken         string
-	ConnectionGeneration uint64
-	StartedAt            time.Time
+	OutboxID                     string
+	LeaseToken                   string
+	AttemptToken                 string
+	ConnectionGeneration         uint64
+	StartedAt                    time.Time
+	ExpectedRemoteConversationID string
 }
 
 // Confirmation records a known remote result for the active lease.
@@ -244,13 +286,40 @@ const (
 	ReconcileOutcomeNotFound   ReconcileOutcome = "notfound"
 )
 
-// RecoveredLeases reports how expired dispatch leases were classified.
+// RecoveredLeases reports how expired dispatch leases were classified, and
+// which expired leases the call could not recover.
 type RecoveredLeases struct {
 	NotDispatched int
 	Uncertain     int
+	// Failed holds the expired leases whose recovery failed on the row itself,
+	// in the order the call met them. The call left each such row as it was.
+	Failed []LeaseRecoveryFailure
+}
+
+// LeaseRecoveryFailure reports an expired lease whose recovery write failed
+// on the row itself (see isRowLeaseFailure).
+type LeaseRecoveryFailure struct {
+	OutboxID string
+	// TransportCalled reports whether the row's transport call had started.
+	// Recovery then makes the row uncertain, and otherwise makes it due again.
+	TransportCalled bool
+	// Err says why the recovery write failed.
+	Err error
 }
 
 // OutboxRepository owns durable outbound intent, leasing, and phase changes.
+//
+// Every write after the insert sets updated_at_ms to MAX(updated_at_ms, now),
+// so a row's updated_at_ms never falls. A writer's clock read can predate the
+// row it changes: SendText reads the clock for scheduled_for_ms and the insert
+// reads it again for created_at_ms, and a dispatcher whose lease time falls
+// between the two still leases the row. A wall clock stepped back does the
+// same to any write. A plain now would then move updated_at_ms below
+// created_at_ms, which the 0005 CHECK refuses, and on 2026-11-03 that refusal
+// in LeaseDue stopped the dispatcher. If a correct clock set the current value,
+// the clamp also keeps the better time: the write commits after the one that
+// set it, so it happened no earlier. If a clock that ran ahead set it, the
+// clamp keeps that time until the local clock passes it.
 type OutboxRepository struct {
 	store *Store
 	now   func() time.Time
@@ -562,6 +631,30 @@ func (r *OutboxRepository) enqueue(
 	if disposition == EnqueueExisting && row.Kind == OutboxKindRead {
 		if err := validateExistingOutboxReadReceipt(ctx, tx, row.OutboxID); err != nil {
 			return OutboxItem{}, "", err
+		}
+	}
+	if disposition == EnqueueInserted {
+		var remoteConversationID string
+		err := tx.QueryRowContext(ctx, `
+			SELECT remote_conversation_id
+			FROM conversations
+			WHERE conversation_id = ? AND account_id = ?
+		`, item.ConversationID, item.AccountID).Scan(&remoteConversationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q: read conversation binding: %w",
+				item.OutboxID,
+				err,
+			)
+		}
+		if err == nil && strings.HasPrefix(strings.TrimSpace(remoteConversationID), DisplacedRemoteIDPrefix) {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q for conversation %q (%s): %w",
+				item.OutboxID,
+				item.ConversationID,
+				remoteConversationID,
+				ErrDisplacedConversation,
+			)
 		}
 	}
 	if disposition == EnqueueInserted && message != nil {
@@ -1148,107 +1241,410 @@ func (r *OutboxRepository) ListConfirmedSince(
 	return items, nil
 }
 
-// LeaseDue atomically claims due queued and retryable rows. An uncertain row is
-// structurally ineligible regardless of its next-attempt value.
+// LeaseDue claims due queued and retryable rows, as LeaseDueBatch does, and
+// returns only the leases. The dispatcher calls LeaseDueBatch, which also
+// reports the due rows whose lease failed.
 func (r *OutboxRepository) LeaseDue(
 	ctx context.Context,
 	req LeaseRequest,
 ) ([]Lease, error) {
+	batch, err := r.LeaseDueBatch(ctx, req)
+	return batch.Leases, err
+}
+
+// LeaseDueBatch atomically claims up to req.Limit due queued and retryable
+// rows, in due order. An uncertain row is structurally ineligible regardless of
+// its next-attempt value.
+//
+// The call leases each row under its own savepoint, so a lease that fails on
+// the row itself undoes only that row's writes and the rows after it still
+// lease. A failure belongs to the row when SQLite refuses the write as a
+// constraint the row cannot meet (a CHECK, NOT NULL, STRICT type or trigger)
+// or a value of the wrong type or size, when a trigger skips the write, or
+// when the leased row's stored values do not read back. LeaseDueBatch then
+// records the error on the row and sets it aside: not_dispatched, error class
+// transient and code LeaseFailedCode, due again after leaseRetryDelay (see
+// setAsideOutboxRow). If that write fails too, the call leaves the row as it
+// was and goes past it. Failed reports both.
+//
+// A due row has state queued or not_dispatched: its transport call never
+// started, or the transport proved the call sent nothing
+// (MarkCalledNotDispatched). Setting it aside keeps its transport_called_at_ms
+// NULL and its attempt_count, and touches no row outside the due set, so
+// neither the set-aside nor its retry calls the transport again for an intent
+// that a call may have sent.
+//
+// The call meets each due row at most once, so rows it can neither lease nor
+// set aside cost it one lease and one set-aside apiece, however many of them
+// come first.
+//
+// Any other failure (busy, locked, I/O, corruption, cancellation) belongs to
+// the store, not the row, and fails the whole call as before, committing
+// nothing.
+func (r *OutboxRepository) LeaseDueBatch(
+	ctx context.Context,
+	req LeaseRequest,
+) (LeaseBatch, error) {
 	if strings.TrimSpace(req.Owner) == "" {
-		return nil, fmt.Errorf("lease due outbox items: owner is empty")
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: owner is empty")
 	}
 	if req.Limit <= 0 {
-		return nil, fmt.Errorf("lease due outbox items: limit must be positive")
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: limit must be positive")
 	}
 	if req.Duration <= 0 {
-		return nil, fmt.Errorf("lease due outbox items: duration must be positive")
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: duration must be positive")
 	}
 	nowMS := req.Now.UnixMilli()
 	if nowMS <= 0 {
-		return nil, fmt.Errorf("lease due outbox items: current Unix time is not positive")
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: current Unix time is not positive")
 	}
 	expiresAtMS := req.Now.Add(req.Duration).UnixMilli()
 	if expiresAtMS <= nowMS {
-		return nil, fmt.Errorf("lease due outbox items: lease expiry must be after now")
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: lease expiry must be after now")
 	}
 
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("lease due outbox items: begin transaction: %w", err)
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: begin transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT outbox_id
+	batch := LeaseBatch{Leases: make([]Lease, 0, req.Limit)}
+	// The due rows come a page at a time, in due order, each page starting
+	// after the last row the call has met. A row the call leases or sets aside
+	// leaves the due set, and a row it leaves as it was keeps its place behind
+	// the next page, so the call meets each due row at most once. Nothing else
+	// writes the store while this transaction holds its write lock. The first
+	// page holds req.Limit rows, and later pages double until they reach
+	// maxDueOutboxPage rows, so a long run of rows that fail costs few selects.
+	var after *dueOutboxRow
+	pageSize := req.Limit
+	for {
+		page, err := selectDueOutboxPage(ctx, tx, nowMS, after, pageSize)
+		if err != nil {
+			return LeaseBatch{}, fmt.Errorf("lease due outbox items: %w", err)
+		}
+		for _, row := range page {
+			if len(batch.Leases) == req.Limit {
+				break
+			}
+			lease, failure, err := leaseCandidate(ctx, tx, row.outboxID, req.Owner, nowMS, expiresAtMS)
+			if err != nil {
+				return LeaseBatch{}, err
+			}
+			if failure != nil {
+				batch.Failed = append(batch.Failed, *failure)
+				continue
+			}
+			batch.Leases = append(batch.Leases, lease)
+		}
+		if len(batch.Leases) == req.Limit || len(page) < pageSize {
+			break
+		}
+		after = &page[len(page)-1]
+		if pageSize < maxDueOutboxPage {
+			pageSize = min(2*pageSize, maxDueOutboxPage)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return LeaseBatch{}, fmt.Errorf("lease due outbox items: commit: %w", err)
+	}
+	return batch, nil
+}
+
+// maxDueOutboxPage stops LeaseDueBatch's pages from doubling past 4,096 rows.
+// A first page above it keeps its size: it holds req.Limit rows, and the batch
+// already makes room for that many leases.
+const maxDueOutboxPage = 4096
+
+// dueOutboxRow holds a due row's id and its place in due order.
+type dueOutboxRow struct {
+	outboxID    string
+	dueAtMS     int64
+	createdAtMS int64
+}
+
+// selectDueOutboxPage returns up to limit due rows in due order, after the row
+// after when it is not nil.
+//
+// The order, the cursor and the scanned key all read created_at_ms through
+// IFNULL(created_at_ms, 0). The schema forbids a NULL there, but a schema
+// edit or a botched table rebuild that drops the NOT NULL lets a row hold
+// one. Scanning that NULL would fail the whole call, and comparing it would
+// hide the row from every page after the first. With IFNULL the row keeps a
+// place in the order and its lease decides its fate: the leased row does not
+// read back, so the call sets it aside like any row that fails on itself.
+func selectDueOutboxPage(
+	ctx context.Context,
+	tx *sql.Tx,
+	nowMS int64,
+	after *dueOutboxRow,
+	limit int,
+) ([]dueOutboxRow, error) {
+	query := `
+		SELECT outbox_id, COALESCE(next_attempt_at_ms, scheduled_for_ms), IFNULL(created_at_ms, 0)
 		FROM outbox
 		WHERE scheduled_for_ms <= ?
 		  AND state IN ('queued', 'not_dispatched')
 		  AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
-		  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
-		ORDER BY COALESCE(next_attempt_at_ms, scheduled_for_ms), created_at_ms, outbox_id
-		LIMIT ?
-	`, nowMS, nowMS, nowMS, req.Limit)
-	if err != nil {
-		return nil, fmt.Errorf("lease due outbox items: select candidates: %w", err)
+		  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)`
+	arguments := []any{nowMS, nowMS, nowMS}
+	if after != nil {
+		query += `
+		  AND (COALESCE(next_attempt_at_ms, scheduled_for_ms), IFNULL(created_at_ms, 0), outbox_id) > (?, ?, ?)`
+		arguments = append(arguments, after.dueAtMS, after.createdAtMS, after.outboxID)
 	}
-	ids, err := collectRows(rows, func(row rowScanner) (string, error) {
-		var id string
-		err := row.Scan(&id)
-		return id, err
+	query += `
+		ORDER BY COALESCE(next_attempt_at_ms, scheduled_for_ms), IFNULL(created_at_ms, 0), outbox_id
+		LIMIT ?`
+	arguments = append(arguments, limit)
+	rows, err := tx.QueryContext(ctx, query, arguments...)
+	if err != nil {
+		return nil, fmt.Errorf("select candidates: %w", err)
+	}
+	page, err := collectRows(rows, func(row rowScanner) (dueOutboxRow, error) {
+		var due dueOutboxRow
+		err := row.Scan(&due.outboxID, &due.dueAtMS, &due.createdAtMS)
+		return due, err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("lease due outbox items: scan candidates: %w", err)
+		return nil, fmt.Errorf("scan candidates: %w", err)
 	}
+	return page, nil
+}
 
-	leases := make([]Lease, 0, len(ids))
-	for _, id := range ids {
-		token, err := newOutboxLeaseToken()
-		if err != nil {
-			return nil, fmt.Errorf("lease outbox item %q: generate token: %w", id, err)
-		}
-		result, err := tx.ExecContext(ctx, `
-			UPDATE outbox
-			SET state = 'dispatching',
-				error_class = NULL,
-				error_code = NULL,
-				error_detail = NULL,
-				lease_owner = ?,
-				lease_token = ?,
-				lease_expires_at_ms = ?,
-				transport_called_at_ms = NULL,
-				next_attempt_at_ms = NULL,
-				updated_at_ms = ?
-			WHERE outbox_id = ?
-			  AND scheduled_for_ms <= ?
-			  AND state IN ('queued', 'not_dispatched')
-			  AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
-			  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
-		`, req.Owner, token, expiresAtMS, nowMS, id, nowMS, nowMS, nowMS)
-		if err != nil {
-			return nil, fmt.Errorf("lease outbox item %q: update: %w", id, err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return nil, fmt.Errorf("lease outbox item %q: read rows affected: %w", id, err)
-		}
-		if affected != 1 {
-			return nil, fmt.Errorf("lease outbox item %q: affected %d rows, want 1", id, affected)
-		}
-		item, err := scanOutboxItem(tx.QueryRowContext(ctx, `
-			SELECT `+outboxColumns+`
-			FROM outbox
-			WHERE outbox_id = ?
-		`, id))
-		if err != nil {
-			return nil, fmt.Errorf("lease outbox item %q: read claimed row: %w", id, err)
-		}
-		leases = append(leases, Lease{OutboxItem: item})
+// leaseCandidate leases one due row under its own savepoint. A lease that
+// fails on the row (isRowLeaseFailure) comes back as a LeaseFailure, after
+// leaseCandidate sets the row aside when that write works. Any other error
+// fails the caller's whole transaction.
+func leaseCandidate(
+	ctx context.Context,
+	tx *sql.Tx,
+	id, owner string,
+	nowMS, expiresAtMS int64,
+) (Lease, *LeaseFailure, error) {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT lease_candidate`); err != nil {
+		return Lease{}, nil, fmt.Errorf("lease outbox item %q: open savepoint: %w", id, err)
 	}
+	lease, leaseErr := leaseOutboxRow(ctx, tx, id, owner, nowMS, expiresAtMS)
+	if leaseErr != nil && !isRowLeaseFailure(leaseErr) {
+		return Lease{}, nil, leaseErr
+	}
+	var failure *LeaseFailure
+	if leaseErr != nil {
+		// ROLLBACK TO keeps the savepoint open, so the set-aside runs under it
+		// too. A trigger's RAISE(ROLLBACK) ends the whole transaction instead;
+		// then no savepoint remains, and this fails the call.
+		if err := rollbackToLeaseCandidate(ctx, tx); err != nil {
+			return Lease{}, nil, errors.Join(leaseErr, err)
+		}
+		failure = &LeaseFailure{OutboxID: id, Err: leaseErr}
+		retryAtMS, setAsideErr := setAsideOutboxRow(ctx, tx, id, leaseErr, nowMS)
+		switch {
+		case setAsideErr == nil:
+			failure.RetryAt = time.UnixMilli(retryAtMS)
+		case isRowLeaseFailure(setAsideErr):
+			if err := rollbackToLeaseCandidate(ctx, tx); err != nil {
+				return Lease{}, nil, errors.Join(leaseErr, setAsideErr, err)
+			}
+			failure.SetAsideErr = setAsideErr
+		default:
+			return Lease{}, nil, errors.Join(leaseErr, setAsideErr)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `RELEASE lease_candidate`); err != nil {
+		return Lease{}, nil, fmt.Errorf("lease outbox item %q: release savepoint: %w", id, err)
+	}
+	return lease, failure, nil
+}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("lease due outbox items: commit: %w", err)
+func rollbackToLeaseCandidate(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO lease_candidate`); err != nil {
+		return fmt.Errorf("roll back to savepoint: %w", err)
 	}
-	return leases, nil
+	return nil
+}
+
+// leaseOutboxRow leases one due row and reads it back.
+func leaseOutboxRow(
+	ctx context.Context,
+	tx *sql.Tx,
+	id, owner string,
+	nowMS, expiresAtMS int64,
+) (Lease, error) {
+	token, err := newOutboxLeaseToken()
+	if err != nil {
+		return Lease{}, fmt.Errorf("lease outbox item %q: generate token: %w", id, err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'dispatching',
+			error_class = NULL,
+			error_code = NULL,
+			error_detail = NULL,
+			lease_owner = ?,
+			lease_token = ?,
+			lease_expires_at_ms = ?,
+			transport_called_at_ms = NULL,
+			next_attempt_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND scheduled_for_ms <= ?
+		  AND state IN ('queued', 'not_dispatched')
+		  AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
+		  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
+	`, owner, token, expiresAtMS, nowMS, id, nowMS, nowMS, nowMS)
+	if err != nil {
+		return Lease{}, fmt.Errorf("lease outbox item %q: update: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return Lease{}, fmt.Errorf("lease outbox item %q: read rows affected: %w", id, err)
+	}
+	if affected == 0 {
+		return Lease{}, fmt.Errorf("lease outbox item %q: %w", id, errOutboxRowUnchanged)
+	}
+	if affected != 1 {
+		return Lease{}, fmt.Errorf("lease outbox item %q: affected %d rows, want 1", id, affected)
+	}
+	item, err := readLeasedOutboxRow(ctx, tx, id)
+	if err != nil {
+		return Lease{}, fmt.Errorf("lease outbox item %q: read claimed row: %w", id, err)
+	}
+	return Lease{OutboxItem: item}, nil
+}
+
+// errOutboxRowUnreadable marks a leased row whose stored values do not scan
+// into an OutboxItem, such as a NULL where the schema says NOT NULL.
+var errOutboxRowUnreadable = errors.New("stored values do not read back")
+
+// errOutboxRowUnchanged marks a lease or set-aside that changed no row,
+// although the same transaction had just selected the row as due under the
+// same predicate. Only a trigger's RAISE(IGNORE) skips such a write.
+var errOutboxRowUnchanged = errors.New("the update changed no row")
+
+// readLeasedOutboxRow reads back the row leaseOutboxRow just leased. The
+// query and the scan run as separate steps, so the caller can tell a value
+// that does not scan (errOutboxRowUnreadable) from a query the store failed.
+func readLeasedOutboxRow(ctx context.Context, tx *sql.Tx, id string) (OutboxItem, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE outbox_id = ?
+	`, id)
+	if err != nil {
+		return OutboxItem{}, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return OutboxItem{}, err
+		}
+		return OutboxItem{}, sql.ErrNoRows
+	}
+	item, err := scanOutboxItem(rows)
+	if err != nil {
+		// database/sql closes the rows when ctx ends, and Scan then fails.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return OutboxItem{}, ctxErr
+		}
+		return OutboxItem{}, fmt.Errorf("%w: %w", errOutboxRowUnreadable, err)
+	}
+	return item, rows.Close()
+}
+
+// setAsideOutboxRow moves a due row whose lease failed out of the due set. It
+// records the error, makes the row not_dispatched, and returns its new
+// next_attempt_at_ms: now plus the row's delay. The delay is leaseRetryDelay,
+// or, when the row's last failure was a failed lease too, twice its previous
+// delay, up to maxLeaseRetryDelay. A manual retry (RetryNotDispatched) sets
+// next_attempt_at_ms to now and updated_at_ms no lower, so the delay starts
+// over. SQLite evaluates every SET expression against the row as it was.
+//
+// The store reads the previous delay back as the row's next_attempt_at_ms
+// less its updated_at_ms; the set-aside that recorded the delay wrote both.
+// That difference matches the delay while the clock runs forward and nothing
+// else writes the row. A set-aside that ran with the clock behind the row's
+// updated_at_ms, which never moves back, left a smaller difference, and so
+// does a later write that moves only updated_at_ms (retargetMessageIntents).
+// Then the next delay comes out less than double, never under
+// leaseRetryDelay: the row retries sooner, never later, and always within
+// maxLeaseRetryDelay of the failure. Counting the retry from updated_at_ms
+// instead would keep the doubling exact, but after a clock step it would hold
+// a row whose lease works again until the clock caught up.
+func setAsideOutboxRow(
+	ctx context.Context,
+	tx *sql.Tx,
+	id string,
+	cause error,
+	nowMS int64,
+) (int64, error) {
+	firstMS, maxMS := leaseRetryDelay.Milliseconds(), maxLeaseRetryDelay.Milliseconds()
+	var retryAtMS int64
+	err := tx.QueryRowContext(ctx, `
+		UPDATE outbox
+		SET state = 'not_dispatched',
+			error_class = ?,
+			error_code = ?,
+			error_detail = ?,
+			next_attempt_at_ms = ? + CASE
+				WHEN error_code = ? AND next_attempt_at_ms > updated_at_ms
+					THEN MIN(MAX(2 * (next_attempt_at_ms - updated_at_ms), ?), ?)
+				ELSE ?
+			END,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND scheduled_for_ms <= ?
+		  AND state IN ('queued', 'not_dispatched')
+		  AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
+		  AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
+		RETURNING next_attempt_at_ms
+	`,
+		string(bridge.FailureTransient),
+		LeaseFailedCode,
+		cause.Error(),
+		nowMS,
+		LeaseFailedCode,
+		firstMS,
+		maxMS,
+		firstMS,
+		nowMS,
+		id,
+		nowMS,
+		nowMS,
+		nowMS,
+	).Scan(&retryAtMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errOutboxRowUnchanged
+	}
+	if err != nil {
+		return 0, fmt.Errorf("set aside outbox item %q: %w", id, err)
+	}
+	return retryAtMS, nil
+}
+
+// isRowLeaseFailure reports whether err, from leasing or setting aside one due
+// row or recovering one expired lease, belongs to that row rather than to the
+// store: SQLite refused the write as a constraint the row cannot meet (CHECK,
+// NOT NULL, STRICT type, a trigger's RAISE) or a value of the wrong type
+// (SQLITE_MISMATCH) or size (SQLITE_TOOBIG), a trigger skipped the write, or
+// the row's stored values do not read back. Busy, locked, I/O, corruption, an
+// interrupted statement and a canceled context are the store's.
+func isRowLeaseFailure(err error) bool {
+	if errors.Is(err, errOutboxRowUnreadable) || errors.Is(err, errOutboxRowUnchanged) {
+		return true
+	}
+	code, ok := sqliteErrorCode(err)
+	if !ok {
+		return false
+	}
+	switch code & 0xff {
+	case sqliteConstraintCode, sqliteMismatchCode, sqliteTooBigCode:
+		return true
+	default:
+		return false
+	}
 }
 
 // MarkTransportCalled durably crosses the boundary after which an unknown
@@ -1269,21 +1665,119 @@ func (r *OutboxRepository) MarkTransportCalled(
 	if err != nil {
 		return err
 	}
-	result, err := r.store.db.ExecContext(ctx, `
+	if attempt.ExpectedRemoteConversationID == "" {
+		result, err := r.store.db.ExecContext(ctx, `
+			UPDATE outbox
+			SET transport_called_at_ms = ?,
+				attempt_count = attempt_count + 1,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+			  AND state = 'dispatching'
+			  AND lease_token = ?
+			  AND lease_expires_at_ms > ?
+			  AND transport_called_at_ms IS NULL
+		`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS)
+		if err != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, err)
+		}
+		return r.requireLeaseMutation(ctx, "mark transport called", attempt.OutboxID, result)
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: begin transaction: %w", attempt.OutboxID, err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET transport_called_at_ms = ?,
 			attempt_count = attempt_count + 1,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND lease_expires_at_ms > ?
 		  AND transport_called_at_ms IS NULL
-	`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS)
+		  AND EXISTS (
+			SELECT 1
+			FROM conversations c
+			WHERE c.conversation_id = outbox.conversation_id
+			  AND c.account_id = outbox.account_id
+			  AND c.remote_conversation_id = ?
+			  AND TRIM(c.remote_conversation_id) NOT LIKE ?
+		  )
+	`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS, attempt.ExpectedRemoteConversationID, DisplacedRemoteIDPrefix+"%")
 	if err != nil {
 		return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, err)
 	}
-	return r.requireLeaseMutation(ctx, "mark transport called", attempt.OutboxID, result)
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: read rows affected: %w", attempt.OutboxID, err)
+	}
+	if affected == 1 {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: commit: %w", attempt.OutboxID, err)
+		}
+		return nil
+	}
+	if affected != 0 {
+		return fmt.Errorf("mark transport called for outbox item %q: affected %d rows, want 1", attempt.OutboxID, affected)
+	}
+
+	var (
+		state               string
+		leaseToken          sql.NullString
+		leaseExpiresAtMS    sql.NullInt64
+		transportCalledAtMS sql.NullInt64
+		conversationID      string
+		remoteConvID        sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT o.state, o.lease_token, o.lease_expires_at_ms, o.transport_called_at_ms,
+		       o.conversation_id, c.remote_conversation_id
+		FROM outbox o
+		LEFT JOIN conversations c
+		  ON c.conversation_id = o.conversation_id
+		 AND c.account_id = o.account_id
+		WHERE o.outbox_id = ?
+	`, attempt.OutboxID).Scan(
+		&state,
+		&leaseToken,
+		&leaseExpiresAtMS,
+		&transportCalledAtMS,
+		&conversationID,
+		&remoteConvID,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return notFound("outbox item", attempt.OutboxID)
+	}
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: inspect binding: %w", attempt.OutboxID, err)
+	}
+	if state != string(OutboxDispatching) ||
+		!leaseToken.Valid || leaseToken.String != attempt.LeaseToken ||
+		!leaseExpiresAtMS.Valid || leaseExpiresAtMS.Int64 <= nowMS ||
+		transportCalledAtMS.Valid {
+		return fmt.Errorf("mark transport called outbox item %q: %w", attempt.OutboxID, ErrLeaseLost)
+	}
+	if strings.HasPrefix(strings.TrimSpace(remoteConvID.String), DisplacedRemoteIDPrefix) {
+		return fmt.Errorf(
+			"mark transport called for outbox item %q: conversation %q (%s): %w",
+			attempt.OutboxID,
+			conversationID,
+			remoteConvID.String,
+			ErrDisplacedConversation,
+		)
+	}
+	return fmt.Errorf(
+		"mark transport called for outbox item %q: conversation %q binding changed from %q to %q: %w",
+		attempt.OutboxID,
+		conversationID,
+		attempt.ExpectedRemoteConversationID,
+		remoteConvID.String,
+		ErrConversationBindingChanged,
+	)
 }
 
 // MarkNotDispatched records a pre-call failure and makes the row safe to retry
@@ -1338,7 +1832,7 @@ func (r *OutboxRepository) markNotDispatched(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1376,7 +1870,7 @@ func (r *OutboxRepository) ReleaseUnavailable(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1406,7 +1900,7 @@ func (r *OutboxRepository) RetryNotDispatched(
 	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET next_attempt_at_ms = ?,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'not_dispatched'
 	`, nowMS, nowMS, outboxID)
@@ -1478,7 +1972,7 @@ func wakeReactionsHeldFor(
 	result, err := execer.ExecContext(ctx, `
 		UPDATE outbox
 		SET next_attempt_at_ms = ?,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE kind = 'reaction'
 		  AND state = 'not_dispatched'
 		  AND error_code = ?
@@ -1512,7 +2006,7 @@ func (r *OutboxRepository) Cancel(ctx context.Context, outboxID string) error {
 		UPDATE outbox
 		SET state = 'canceled',
 			next_attempt_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state IN ('queued', 'not_dispatched')
 	`, nowMS, outboxID)
@@ -1543,7 +2037,7 @@ func (r *OutboxRepository) MarkUncertain(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1583,7 +2077,7 @@ func (r *OutboxRepository) Reject(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1622,7 +2116,7 @@ func (r *OutboxRepository) ConfirmWithoutResult(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1706,7 +2200,7 @@ func (r *OutboxRepository) ConfirmReaction(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND kind = 'reaction'
 		  AND state = 'dispatching'
@@ -1804,7 +2298,7 @@ func (r *OutboxRepository) Confirm(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -1956,7 +2450,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				error_code = NULL,
 				error_detail = NULL,
 				next_attempt_at_ms = NULL,
-				updated_at_ms = ?
+				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
 		`, req.ResultRemoteID, nowMS, outboxID)
@@ -2004,7 +2498,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				error_class = NULL,
 				error_code = NULL,
 				error_detail = NULL,
-				updated_at_ms = ?
+				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state = 'confirmed'
 			  AND result_remote_id = transport_request_id
@@ -2139,7 +2633,7 @@ func (r *OutboxRepository) repointLocalMessage(
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE messages
 		SET remote_message_id = ?,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ?
 	`, realID, nowMS, localMessageID); err != nil {
 		return fmt.Errorf(
@@ -2174,7 +2668,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
+			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
@@ -2192,9 +2686,22 @@ func (r *OutboxRepository) MarkStoreFailed(
 	return r.requireLeaseMutation(ctx, "mark store failed", outboxID, result)
 }
 
-// RecoverExpiredLeases makes expired pre-call leases immediately retryable and
-// makes expired post-call leases uncertain. Both classifications commit in one
-// transaction.
+// RecoverExpiredLeases ends every expired dispatch lease. A lease whose
+// transport call never started makes its row not_dispatched, due at once; a
+// lease whose call started makes its row uncertain, so nothing sends it again.
+//
+// The call recovers each expired lease under its own savepoint, so a recovery
+// write that fails on the row itself (see isRowLeaseFailure) undoes only that
+// row's write, and the call goes on to the other expired leases. It leaves
+// such a row as it was: dispatching, with its lease expired and its
+// transport_called_at_ms and attempt_count unchanged. LeaseDueBatch and
+// RetryNotDispatched pass over a dispatching row, and MarkTransportCalled
+// refuses an expired lease, so the row waits, unsent, and the next call tries
+// its recovery again. Failed reports each such row.
+//
+// Any other failure (busy, locked, I/O, corruption, cancellation) belongs to
+// the store, not the row, and fails the whole call, committing nothing on the
+// single-transaction fast path.
 func (r *OutboxRepository) RecoverExpiredLeases(
 	ctx context.Context,
 	now time.Time,
@@ -2203,13 +2710,271 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	if nowMS <= 0 {
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: current Unix time is not positive")
 	}
-	tx, err := r.store.db.BeginTx(ctx, nil)
+	conn, err := r.store.db.Conn(ctx)
 	if err != nil {
+		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: acquire connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		// If cancellation raced SQLite stepping BEGIN IMMEDIATE, SQLite may
+		// still have opened the write transaction while modernc returns
+		// ctx.Err(). Always roll back before releasing the connection.
+		rollbackConn(conn)
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	txActive := true
+	defer func() {
+		if txActive {
+			rollbackConn(conn)
+		}
+	}()
 
-	preCall, err := tx.ExecContext(ctx, `
+	// The call reads every expired lease before it writes any, and meets each
+	// once. Selecting rowid alongside a nullable outbox_id lets recovery handle
+	// a rebuilt row whose outbox_id is NULL without aborting healthy leases.
+	type expiredLease struct {
+		rowID           int64
+		outboxID        string
+		hasOutboxID     bool
+		transportCalled bool
+	}
+	rows, err := conn.QueryContext(ctx, `
+		SELECT rowid, outbox_id, transport_called_at_ms IS NOT NULL
+		FROM outbox
+		WHERE state = 'dispatching'
+		  AND lease_expires_at_ms <= ?
+		ORDER BY lease_expires_at_ms, outbox_id, rowid
+	`, nowMS)
+	if err != nil {
+		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: select expired leases: %w", err)
+	}
+	expired, err := collectRows(rows, func(row rowScanner) (expiredLease, error) {
+		var (
+			lease    expiredLease
+			outboxID sql.NullString
+		)
+		err := row.Scan(&lease.rowID, &outboxID, &lease.transportCalled)
+		lease.hasOutboxID = outboxID.Valid
+		if outboxID.Valid {
+			lease.outboxID = outboxID.String
+		} else {
+			lease.outboxID = fmt.Sprintf("rowid:%d", lease.rowID)
+		}
+		return lease, err
+	})
+	if err != nil {
+		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: scan expired leases: %w", err)
+	}
+
+	var recovered RecoveredLeases
+	isolatePerRow := false
+	for _, lease := range expired {
+		// A pre-call lease with a NULL outbox_id cannot be safely leased by
+		// LeaseDueBatch (which scans outbox_id into string); leave it
+		// dispatching and report it as a row-scoped failure so it never blocks
+		// fresh sends. Post-call rows move straight to uncertain.
+		if !lease.hasOutboxID && !lease.transportCalled {
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: false,
+				Err:             fmt.Errorf("recover pre-call outbox lease %q: %w: outbox_id is NULL", lease.outboxID, errOutboxRowUnreadable),
+			})
+			continue
+		}
+		failed, txEnded, err := recoverExpiredLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
+		switch {
+		case txEnded:
+			// A row-scoped RAISE(ROLLBACK) ended the shared transaction.
+			// Replay the snapshot with one transaction per lease so healthy
+			// rows still recover and never get held back by the failing row.
+			txActive = false
+			rollbackConn(conn)
+			isolatePerRow = true
+		case err != nil:
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", err)
+		case failed != nil:
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: lease.transportCalled,
+				Err:             failed,
+			})
+		case lease.transportCalled:
+			recovered.Uncertain++
+		default:
+			recovered.NotDispatched++
+		}
+		if isolatePerRow {
+			break
+		}
+	}
+	if !isolatePerRow {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			rollbackConn(conn)
+			txActive = false
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", ctxErr)
+		}
+		if err := commitConn(conn); err != nil {
+			// On a deferred foreign-key violation SQLite leaves the transaction
+			// open and the writer lock held until ROLLBACK runs explicitly.
+			rollbackConn(conn)
+			txActive = false
+			if isRowLeaseFailure(err) {
+				isolatePerRow = true
+			} else {
+				return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", err)
+			}
+		} else {
+			txActive = false
+			return recovered, nil
+		}
+	}
+
+	// Per-row transaction fallback: isolates row-scoped RAISE(ROLLBACK) and
+	// deferred foreign-key violations that cannot be contained by a savepoint
+	// inside a shared transaction. If a later store error aborts the fallback,
+	// return whatever earlier rows already committed or failed alongside the
+	// error so callers publish accurate health and wake notifications.
+	recovered = RecoveredLeases{}
+	for _, lease := range expired {
+		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
+		}
+		// Re-check inside this transaction because another writer could have
+		// confirmed, canceled, or renewed the lease after the shared
+		// transaction rolled back.
+		var stillCalled bool
+		checkErr := conn.QueryRowContext(ctx, `
+			SELECT transport_called_at_ms IS NOT NULL
+			FROM outbox
+			WHERE rowid = ?
+			  AND state = 'dispatching'
+			  AND lease_expires_at_ms <= ?
+		`, lease.rowID, nowMS).Scan(&stillCalled)
+		if errors.Is(checkErr, sql.ErrNoRows) {
+			rollbackConn(conn)
+			continue
+		}
+		if checkErr != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: recheck outbox lease %q: %w", lease.outboxID, checkErr)
+		}
+		lease.transportCalled = stillCalled
+		if !lease.hasOutboxID && !lease.transportCalled {
+			rollbackConn(conn)
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: false,
+				Err:             fmt.Errorf("recover pre-call outbox lease %q: %w: outbox_id is NULL", lease.outboxID, errOutboxRowUnreadable),
+			})
+			continue
+		}
+		recoverErr := recoverOutboxLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
+		if recoverErr != nil {
+			rollbackConn(conn)
+			if isRowLeaseFailure(recoverErr) {
+				recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+					OutboxID:        lease.outboxID,
+					TransportCalled: lease.transportCalled,
+					Err:             recoverErr,
+				})
+				continue
+			}
+			return recovered, fmt.Errorf("recover expired outbox leases: %w", recoverErr)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: %w", ctxErr)
+		}
+		if commitErr := commitConn(conn); commitErr != nil {
+			rollbackConn(conn)
+			if isRowLeaseFailure(commitErr) {
+				recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+					OutboxID:        lease.outboxID,
+					TransportCalled: lease.transportCalled,
+					Err:             fmt.Errorf("recover outbox lease %q: commit: %w", lease.outboxID, commitErr),
+				})
+				continue
+			}
+			return recovered, fmt.Errorf("recover expired outbox leases: commit: %w", commitErr)
+		}
+		if lease.transportCalled {
+			recovered.Uncertain++
+		} else {
+			recovered.NotDispatched++
+		}
+	}
+	return recovered, nil
+}
+
+// commitConn executes COMMIT on a pinned connection with context.Background()
+// (no deadline) so neither caller cancellation nor a slow post-commit WAL
+// checkpoint can replace a durable SQLite commit with a context error and hide
+// committed recoveries from dispatch. Callers check ctx.Err() before calling
+// commitConn.
+func commitConn(conn *sql.Conn) error {
+	_, err := conn.ExecContext(context.Background(), `COMMIT`)
+	return err
+}
+
+// rollbackConn issues a best-effort ROLLBACK on a pinned connection using an
+// uncanceled context so a failed COMMIT (such as a deferred foreign-key check)
+// or canceled caller never returns the connection to the pool holding SQLite's
+// writer lock.
+func rollbackConn(conn *sql.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+}
+
+// recoverExpiredLease recovers one expired lease under its own savepoint. A
+// recovery write that fails on the row (isRowLeaseFailure) comes back as
+// failed, after recoverExpiredLease undoes it. If a row-scoped RAISE(ROLLBACK)
+// destroys the enclosing transaction, txEnded is reported true so the caller
+// can isolate each lease in its own transaction. Any other error fails the
+// caller's whole transaction.
+func recoverExpiredLease(
+	ctx context.Context,
+	conn *sql.Conn,
+	rowID int64,
+	id string,
+	transportCalled bool,
+	nowMS int64,
+) (failed error, txEnded bool, err error) {
+	if _, err := conn.ExecContext(ctx, `SAVEPOINT recover_lease`); err != nil {
+		return nil, false, fmt.Errorf("recover outbox item %q: open savepoint: %w", id, err)
+	}
+	recoverErr := recoverOutboxLease(ctx, conn, rowID, id, transportCalled, nowMS)
+	if recoverErr != nil {
+		if !isRowLeaseFailure(recoverErr) {
+			return nil, false, recoverErr
+		}
+		// A trigger's RAISE(ROLLBACK) ends the whole transaction instead; then
+		// no savepoint remains, so signal the caller to isolate each row in its
+		// own transaction.
+		if _, rbErr := conn.ExecContext(ctx, `ROLLBACK TO recover_lease`); rbErr != nil {
+			return recoverErr, true, nil
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `RELEASE recover_lease`); err != nil {
+		return nil, false, errors.Join(recoverErr, fmt.Errorf("recover outbox item %q: release savepoint: %w", id, err))
+	}
+	return recoverErr, false, nil
+}
+
+// recoverOutboxLease ends one expired lease with the outcome its transport
+// call allows: not_dispatched and due at once before the call started,
+// uncertain after it.
+func recoverOutboxLease(
+	ctx context.Context,
+	conn *sql.Conn,
+	rowID int64,
+	id string,
+	transportCalled bool,
+	nowMS int64,
+) error {
+	query := `
 		UPDATE outbox
 		SET state = 'not_dispatched',
 			next_attempt_at_ms = ?,
@@ -2217,15 +2982,15 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
-		WHERE state = 'dispatching'
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE rowid = ?
+		  AND state = 'dispatching'
 		  AND lease_expires_at_ms <= ?
-		  AND transport_called_at_ms IS NULL
-	`, nowMS, nowMS, nowMS)
-	if err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired pre-call outbox leases: %w", err)
-	}
-	postCall, err := tx.ExecContext(ctx, `
+		  AND transport_called_at_ms IS NULL`
+	arguments := []any{nowMS, nowMS, rowID, nowMS}
+	phase := "pre-call"
+	if transportCalled {
+		query = `
 		UPDATE outbox
 		SET state = 'uncertain',
 			next_attempt_at_ms = NULL,
@@ -2233,29 +2998,33 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
-			updated_at_ms = ?
-		WHERE state = 'dispatching'
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE rowid = ?
+		  AND state = 'dispatching'
 		  AND lease_expires_at_ms <= ?
-		  AND transport_called_at_ms IS NOT NULL
-	`, nowMS, nowMS)
+		  AND transport_called_at_ms IS NOT NULL`
+		arguments = []any{nowMS, rowID, nowMS}
+		phase = "post-call"
+	}
+	result, err := conn.ExecContext(ctx, query, arguments...)
 	if err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired post-call outbox leases: %w", err)
+		return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, err)
 	}
-	preCallCount, err := preCall.RowsAffected()
+	affected, err := result.RowsAffected()
 	if err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired pre-call outbox leases: read rows affected: %w", err)
+		return fmt.Errorf("recover %s outbox lease %q: read rows affected: %w", phase, id, err)
 	}
-	postCallCount, err := postCall.RowsAffected()
-	if err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired post-call outbox leases: read rows affected: %w", err)
+	switch affected {
+	case 1:
+		return nil
+	case 0:
+		// The transaction holds the write lock and just read the row as an
+		// expired lease in this phase, so only a trigger's RAISE(IGNORE) skips
+		// the write.
+		return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, errOutboxRowUnchanged)
+	default:
+		return fmt.Errorf("recover %s outbox lease %q: affected %d rows, want 1", phase, id, affected)
 	}
-	if err := tx.Commit(); err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", err)
-	}
-	return RecoveredLeases{
-		NotDispatched: int(preCallCount),
-		Uncertain:     int(postCallCount),
-	}, nil
 }
 
 // FindByID returns an outbox row by its globally unique ID.

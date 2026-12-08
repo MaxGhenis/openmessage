@@ -25,11 +25,13 @@ package app
 //
 //	D2 occurred ms <= 0: legacy stores the row (timestamp_ms 0); v2
 //	   quarantines the frame because occurred_at_ms must be positive.
-//	D1 a contentless message with a nil MessageStatus: legacy reads the status
-//	   as "unknown" and skips it as an empty stub; the decoder reads "" and
-//	   keeps an empty-body row. This is tracked separately.
 //	Placement: v2 may file a 1:1 message by sender identity (#176), so messages
 //	   are matched by remote message ID. Placement is asserted only for groups.
+//
+// Former divergence D1 (contentless message with nil MessageStatus) is closed:
+// both legacy and the v2 decoder read nil status as "unknown" and skip it as an
+// empty stub. The generator still produces nil-status contentless messages and
+// verifies both stores drop them (coverage.nilStatusStub).
 //
 // The generator also keeps away from #176's roster-merge design, which is
 // not under test here. Every group roster includes a member unique to that
@@ -697,8 +699,9 @@ func hcdIsStub(msg *gmproto.Message, nilStatus string) bool {
 // hcdLegacyStub is storeMessage's policy (backfill.go: nil status is "unknown").
 func hcdLegacyStub(msg *gmproto.Message) bool { return hcdIsStub(msg, "unknown") }
 
-// hcdDecoderStub is googleMessageIsEmptyStub's policy (nil status is "").
-func hcdDecoderStub(msg *gmproto.Message) bool { return hcdIsStub(msg, "") }
+// hcdDecoderStub is googleMessageIsEmptyStub's policy (nil status is "unknown",
+// matching legacy storeMessage).
+func hcdDecoderStub(msg *gmproto.Message) bool { return hcdIsStub(msg, "unknown") }
 
 func hcdOccurredMS(msg *gmproto.Message) int64 { return msg.GetTimestamp() / 1000 }
 
@@ -1074,7 +1077,7 @@ func (r *hcdReport) errorf(format string, args ...any) {
 
 type hcdCoverage struct {
 	compared, groups, outgoing, incomingWithSender, incomingNoSender, media,
-	replies, reactions, d1, d2, shortCode, echoes int
+	replies, reactions, nilStatusStub, d2, shortCode, echoes int
 }
 
 func hcdCheckDifferential(
@@ -1210,7 +1213,7 @@ func hcdCheckDifferential(
 		}
 	}
 
-	// v2 holds no Google message legacy lacks, except D1.
+	// v2 holds no Google message legacy lacks.
 	wantInV2 := 0
 	quarantined := 0
 	decoderStubs := 0
@@ -1219,6 +1222,9 @@ func hcdCheckDifferential(
 		decoderStub := hcdDecoderStub(msg)
 		if decoderStub {
 			decoderStubs++
+			if msg.GetMessageStatus() == nil {
+				coverage.nilStatusStub++
+			}
 		}
 		if !decoderStub && hcdOccurredMS(msg) > 0 {
 			wantInV2++
@@ -1230,25 +1236,15 @@ func hcdCheckDifferential(
 			echoes++
 		}
 	}
-	for id, v := range stored {
+	for id := range stored {
 		if _, inLegacy := legacy[id]; inLegacy {
 			continue
 		}
-		msg, wasFetched := fetched[id]
-		if !wasFetched {
+		if _, wasFetched := fetched[id]; !wasFetched {
 			report.errorf("v2 holds %s, which no catch-up fetched", id)
 			continue
 		}
-		// INTENDED DIVERGENCE D1: a contentless nil-status message is a
-		// legacy stub ("unknown") but not a decoder stub ("").
-		if !(hcdLegacyStub(msg) && !hcdDecoderStub(msg)) {
-			report.errorf("v2 holds %s, which legacy lacks, and it is not a D1 contentless nil-status message", id)
-			continue
-		}
-		coverage.d1++
-		if strings.TrimSpace(v.Body) != "" || v.HasAttachment {
-			report.errorf("D1 message %s holds body %q / attachment %t in v2, want contentless", id, v.Body, v.HasAttachment)
-		}
+		report.errorf("v2 holds %s, which legacy lacks", id)
 	}
 	if len(stored) != wantInV2 {
 		report.errorf("v2 holds %d Google messages, want %d (fetched, non-stub by the decoder, positive time)", len(stored), wantInV2)
@@ -1350,7 +1346,7 @@ func TestHistoryCatchUpDifferentialLegacyAndV2AgreeOnFetchedContent(t *testing.T
 		"compared": coverage.compared, "group placement": coverage.groups, "outgoing": coverage.outgoing,
 		"incoming with sender": coverage.incomingWithSender, "incoming without sender": coverage.incomingNoSender,
 		"media": coverage.media, "reply": coverage.replies, "reactions": coverage.reactions,
-		"D1": coverage.d1, "D2": coverage.d2, "short code sender": coverage.shortCode, "echo": coverage.echoes,
+		"nil-status stub": coverage.nilStatusStub, "D2": coverage.d2, "short code sender": coverage.shortCode, "echo": coverage.echoes,
 	} {
 		if n == 0 {
 			t.Errorf("generator never produced a compared %s case; widen it", name)

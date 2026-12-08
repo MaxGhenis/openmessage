@@ -31,11 +31,11 @@ type hookedText struct {
 	hook func()
 }
 
-func (h *hookedText) GetConversation(id string) (*gmproto.Conversation, error) {
+func (h *hookedText) GetConversation(ctx context.Context, id string) (*gmproto.Conversation, error) {
 	if h.hook != nil {
 		h.hook()
 	}
-	return h.fakeTextSendClient.GetConversation(id)
+	return h.fakeTextSendClient.GetConversation(ctx, id)
 }
 
 type hookedReaction struct {
@@ -43,11 +43,11 @@ type hookedReaction struct {
 	hook func()
 }
 
-func (h *hookedReaction) GetConversation(id string) (*gmproto.Conversation, error) {
+func (h *hookedReaction) GetConversation(ctx context.Context, id string) (*gmproto.Conversation, error) {
 	if h.hook != nil {
 		h.hook()
 	}
-	return h.fakeReactionSendClient.GetConversation(id)
+	return h.fakeReactionSendClient.GetConversation(ctx, id)
 }
 
 type hookedMedia struct {
@@ -57,19 +57,19 @@ type hookedMedia struct {
 	lookups    int
 }
 
-func (h *hookedMedia) UploadMedia(data []byte, filename, mime string) (*gmproto.MediaContent, error) {
+func (h *hookedMedia) UploadMedia(ctx context.Context, data []byte, filename, mime string) (*gmproto.MediaContent, error) {
 	if h.uploadHook != nil {
 		h.uploadHook()
 	}
-	return h.fakeMediaSendClient.UploadMedia(data, filename, mime)
+	return h.fakeMediaSendClient.UploadMedia(ctx, data, filename, mime)
 }
 
-func (h *hookedMedia) GetConversation(id string) (*gmproto.Conversation, error) {
+func (h *hookedMedia) GetConversation(ctx context.Context, id string) (*gmproto.Conversation, error) {
 	h.lookups++
 	if h.hook != nil {
 		h.hook()
 	}
-	return h.fakeMediaSendClient.GetConversation(id)
+	return h.fakeMediaSendClient.GetConversation(ctx, id)
 }
 
 func lookupResult(err error) *gmproto.Conversation {
