@@ -6403,6 +6403,8 @@ body::after {
   let latestDraftsThreadGen = 0;
   let scheduledMessagesFetchGen = 0;
   let scheduledMessagesCommittedGen = 0;
+  let scheduledMessagesRetryTimer = null;
+  let scheduledMessagesRefreshFailures = 0;
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -11951,6 +11953,9 @@ body::after {
     threadRefreshFailures = 0;
     threadRetryUntil = 0;
     latestDraftsThreadGen = 0;
+    clearTimeout(scheduledMessagesRetryTimer);
+    scheduledMessagesRetryTimer = null;
+    scheduledMessagesRefreshFailures = 0;
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
     latestKnownTempMessageIDs = new Set();
@@ -13598,11 +13603,8 @@ body::after {
     if (!activeConvoId || !messageID) return;
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
-    const hadPendingThreadRefresh = !!threadRefreshTimer;
     resetLoadedThreadState({ preserveThreadSearch: true });
-    if (hadPendingThreadRefresh) {
-      loadScheduledMessages(activeConvoId);
-    }
+    loadScheduledMessages(activeConvoId);
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     const threadToken = activeThreadToken;
@@ -14182,6 +14184,9 @@ body::after {
   async function loadScheduledMessages(convId) {
     if (!$scheduledStrip) return;
     if (!convId) {
+      clearTimeout(scheduledMessagesRetryTimer);
+      scheduledMessagesRetryTimer = null;
+      scheduledMessagesRefreshFailures = 0;
       scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
       $scheduledStrip.innerHTML = '';
       return;
@@ -14192,10 +14197,26 @@ body::after {
       const list = await fetchJSON(`/api/schedule?conversation_id=${encodeURIComponent(convId)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
       scheduledMessagesCommittedGen = fetchGen;
+      if (fetchGen === scheduledMessagesFetchGen) {
+        scheduledMessagesRefreshFailures = 0;
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = null;
+      }
       renderScheduledStrip(Array.isArray(list) ? list : []);
     } catch (err) {
       if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
-      $scheduledStrip.innerHTML = '';
+      scheduledMessagesCommittedGen = fetchGen;
+      if (fetchGen === scheduledMessagesFetchGen) {
+        scheduledMessagesRefreshFailures = Math.min(scheduledMessagesRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(scheduledMessagesRefreshFailures);
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = setTimeout(() => {
+          scheduledMessagesRetryTimer = null;
+          if (activeConvoId === convId && activeThreadToken === threadToken) {
+            loadScheduledMessages(convId);
+          }
+        }, retryDelay);
+      }
     }
   }
 
