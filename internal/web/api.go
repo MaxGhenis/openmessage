@@ -161,6 +161,7 @@ type APIOptions struct {
 	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendTyping                          func(ctx context.Context, platform, conversationID string, typing bool) error
+	SendTypingTarget                    func(ctx context.Context, req app.TypingTargetRequest) error
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -516,11 +517,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"heartbeat": opts.EventHeartbeat > 0,
 			},
 			"typing": map[string]bool{
-				"send": opts.SendTyping != nil,
+				"send": opts.SendTyping != nil || opts.SendTypingTarget != nil,
 			},
 		}
 		return payload
 	}
+	typingCoord := newTypingDispatchCoordinator()
 	diagnosticsPayload := func() map[string]any {
 		now := time.Now()
 		var mem runtime.MemStats
@@ -1007,7 +1009,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		for {
 			select {
 			case evt := <-ch:
-				if err := writeSSEEvent(w, evt); err != nil {
+				prepared, keep := prepareTypingSSEEvent(evt, time.Now().UnixMilli())
+				if !keep {
+					continue
+				}
+				if err := writeSSEEvent(w, prepared); err != nil {
 					return
 				}
 				flusher.Flush()
@@ -3331,14 +3337,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			var req struct {
 				SendTypingIndicators *bool `json:"send_typing_indicators"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				httpError(w, "invalid JSON: "+err.Error(), 400)
+			if !decodeBoundedControlJSON(w, r, &req) {
 				return
 			}
 			if req.SendTypingIndicators != nil {
 				if err := store.SetSendTypingIndicatorsEnabled(*req.SendTypingIndicators); err != nil {
 					httpError(w, "save settings: "+err.Error(), 500)
 					return
+				}
+				if !*req.SendTypingIndicators {
+					typingCoord.CancelAll()
 				}
 			}
 			enabled, err := store.SendTypingIndicatorsEnabled()
@@ -3364,8 +3372,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			ConversationID string `json:"conversation_id"`
 			Typing         bool   `json:"typing"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			httpError(w, "invalid JSON: "+err.Error(), 400)
+		if !decodeBoundedControlJSON(w, r, &req) {
 			return
 		}
 		convID := strings.TrimSpace(req.ConversationID)
@@ -3377,6 +3384,84 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
 			return
 		}
+		if opts.SendTyping == nil && opts.SendTypingTarget == nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+			return
+		}
+
+		resolveEligibleTarget := func() (dispatchReq app.TypingTargetRequest, targetKey string, skipReason string) {
+			if opts.V2Primary {
+				if opts.V2 == nil || opts.V2.V2Store == nil {
+					return app.TypingTargetRequest{}, "", "unavailable"
+				}
+				target, err := v2read.ResolveTypingTarget(opts.V2.V2Store, convID)
+				if err != nil {
+					if errors.Is(err, sqlite.ErrNotFound) {
+						return app.TypingTargetRequest{}, "", "not_found"
+					}
+					logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve v2 conversation for typing")
+					return app.TypingTargetRequest{}, "", "error"
+				}
+				if target.Displaced {
+					return app.TypingTargetRequest{}, "", "displaced"
+				}
+				if target.Archived {
+					return app.TypingTargetRequest{}, "", "archived"
+				}
+				if target.AccountMode != sqlite.AccountModeLive {
+					return app.TypingTargetRequest{}, "", "account_archive"
+				}
+				if !target.AccountEnabled {
+					return app.TypingTargetRequest{}, "", "account_disabled"
+				}
+				if !isSupportedV2TypingKind(target.Kind) {
+					return app.TypingTargetRequest{}, "", "unsupported"
+				}
+				if !isSupportedTypingPlatform(target.Platform) || target.RemoteConversationID == "" {
+					return app.TypingTargetRequest{}, "", "unsupported"
+				}
+				if opts.V2.Registry != nil {
+					if _, registered := opts.V2.Registry.Snapshot(target.AccountID); !registered {
+						return app.TypingTargetRequest{}, "", "unavailable"
+					}
+				}
+				return app.TypingTargetRequest{
+					AccountID:      target.AccountID,
+					ConversationID: target.ConversationID,
+					Platform:       target.Platform,
+					RemoteID:       target.RemoteConversationID,
+					Conversation:   target.ConversationRef,
+					Typing:         req.Typing,
+				}, target.AccountID + "\x00" + target.Platform + "\x00" + target.RemoteConversationID, ""
+			}
+
+			legacyConv, err := store.GetConversation(convID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return app.TypingTargetRequest{}, "", "not_found"
+				}
+				logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve legacy conversation for typing")
+				return app.TypingTargetRequest{}, "", "error"
+			}
+			if legacyConv == nil {
+				return app.TypingTargetRequest{}, "", "not_found"
+			}
+			if strings.EqualFold(strings.TrimSpace(legacyConv.Tab), db.TabArchive) {
+				return app.TypingTargetRequest{}, "", "archived"
+			}
+			platform, ok := isLegacyTypingPlatform(legacyConv)
+			if !ok {
+				return app.TypingTargetRequest{}, "", "unsupported"
+			}
+			return app.TypingTargetRequest{
+				ConversationID: legacyConv.ConversationID,
+				Platform:       platform,
+				RemoteID:       legacyConv.ConversationID,
+				Typing:         req.Typing,
+			}, "legacy\x00" + platform + "\x00" + legacyConv.ConversationID, ""
+		}
+
+		epoch := typingCoord.currentEpoch()
 		enabled, err := store.SendTypingIndicatorsEnabled()
 		if err != nil {
 			logger.Warn().Err(err).Msg("Failed to check send_typing_indicators setting; failing closed")
@@ -3387,71 +3472,62 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
 			return
 		}
-		if opts.SendTyping == nil {
-			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+
+		dispatchReq, targetKey, skipReason := resolveEligibleTarget()
+		if skipReason != "" {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": skipReason})
 			return
 		}
-		targetID := convID
-		platform := ""
-		if opts.V2Primary {
-			if opts.V2 == nil || opts.V2.V2Store == nil {
-				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
-				return
-			}
-			target, err := v2read.ResolveTypingTarget(opts.V2.V2Store, convID)
-			if err != nil {
-				if errors.Is(err, sqlite.ErrNotFound) {
-					writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "not_found"})
-					return
-				}
-				logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve v2 conversation for typing")
-				writeJSON(w, map[string]any{"ok": true, "sent": false})
-				return
-			}
-			if strings.HasPrefix(target.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
-				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "displaced"})
-				return
-			}
-			if target.Platform == "" || target.RemoteConversationID == "" {
-				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
-				return
-			}
-			targetID = target.RemoteConversationID
-			platform = target.Platform
-		} else {
-			if store != nil {
-				if legacyConv, err := store.GetConversation(targetID); err == nil && legacyConv != nil {
-					platform = legacyConv.SourcePlatform
-					if strings.TrimSpace(platform) == "" {
-						platform = "sms"
-					}
-				}
-			}
-			if platform == "" {
-				switch {
-				case strings.HasPrefix(targetID, "whatsapp:"):
-					platform = "whatsapp"
-				case strings.HasPrefix(targetID, "signal:") || strings.HasPrefix(targetID, "signal-group:"):
-					platform = "signal"
-				default:
-					writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "not_found"})
-					return
-				}
-			}
+
+		lease, acquireSkip := typingCoord.acquire(r.Context(), targetKey, req.Typing, epoch)
+		if acquireSkip != "" {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": acquireSkip})
+			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		if err := opts.SendTyping(ctx, platform, targetID, req.Typing); err != nil {
+		delivered := false
+		defer func() {
+			lease.finish(delivered)
+		}()
+
+		// Re-check opt-out fence and conversation eligibility after acquiring the
+		// per-target slot so concurrent settings opt-out or archive/displacement wins.
+		enabled, err = store.SendTypingIndicatorsEnabled()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
+			return
+		}
+		if !enabled || typingCoord.currentEpoch() != lease.epoch {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+			return
+		}
+		dispatchReq, _, skipReason = resolveEligibleTarget()
+		if skipReason != "" {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": skipReason})
+			return
+		}
+
+		var sendErr error
+		if opts.SendTypingTarget != nil {
+			sendErr = opts.SendTypingTarget(lease.ctx, dispatchReq)
+		} else {
+			sendErr = opts.SendTyping(lease.ctx, dispatchReq.Platform, dispatchReq.RemoteID, dispatchReq.Typing)
+		}
+		if sendErr != nil {
+			if reason, ok := typingSkipReasonFromError(sendErr); ok {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": reason})
+				return
+			}
 			logger.Debug().
-				Err(err).
+				Err(sendErr).
 				Str("conversation_id", convID).
-				Str("target_id", targetID).
-				Str("platform", platform).
-				Bool("typing", req.Typing).
+				Str("target_id", dispatchReq.RemoteID).
+				Str("platform", dispatchReq.Platform).
+				Bool("typing", dispatchReq.Typing).
 				Msg("Best-effort outbound typing notification failed")
 			writeJSON(w, map[string]any{"ok": true, "sent": false})
 			return
 		}
+		delivered = true
 		writeJSON(w, map[string]any{"ok": true, "sent": true})
 	})
 

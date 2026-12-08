@@ -3,6 +3,8 @@ package app
 import (
 	"os"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
 	"github.com/maxghenis/openmessage/internal/client"
 )
 
@@ -10,9 +12,10 @@ import (
 // supervisor-owned Google connection generation. Every mutating method first
 // verifies that the generation is still current.
 type GoogleGeneration struct {
-	app     *App
-	Client  *client.Client
-	Handler *client.EventHandler
+	app           *App
+	Client        *client.Client
+	Handler       *client.EventHandler
+	clientVersion uint64
 	// history is fixed at birth (BeginGoogleGenerationWithHistory).
 	history GoogleHistoryIngress
 }
@@ -30,7 +33,8 @@ func (a *App) BeginGoogleGeneration(cli *client.Client) *GoogleGeneration {
 // so no catch-up can capture the new client without it. Catch-ups that fetch
 // with this client hand what they fetch to history.
 func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history GoogleHistoryIngress) *GoogleGeneration {
-	generation := &GoogleGeneration{app: a, Client: cli, history: history}
+	clientVer := a.bumpGoogleTypingGeneration()
+	generation := &GoogleGeneration{app: a, Client: cli, clientVersion: clientVer, history: history}
 	generation.Handler = &client.EventHandler{
 		Store:       a.Store,
 		Logger:      a.Logger,
@@ -46,8 +50,16 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:           a.emitLegacyTypingChange,
-		OnGoogleConversationMeta: a.SetGoogleConversationMeta,
+		OnTypingChange: func(conversationID, senderName, senderNumber string, typing bool) {
+			if generation.current() {
+				a.emitLegacyTypingChange(conversationID, senderName, senderNumber, typing)
+			}
+		},
+		OnGoogleConversationMeta: func(conversationID string, isRCS bool, sim *gmproto.SIMPayload) {
+			if generation.current() {
+				a.setGoogleConversationMeta(conversationID, "", generation.clientVersion, isRCS, sim, false)
+			}
+		},
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
@@ -144,6 +156,7 @@ func (g *GoogleGeneration) SessionInvalid() {
 		a.EventHandler = nil
 	}
 	a.clientMu.Unlock()
+	a.bumpGoogleTypingGeneration()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
@@ -182,6 +195,9 @@ func (g *GoogleGeneration) Release() {
 		released = true
 	}
 	a.clientMu.Unlock()
+	if released {
+		a.bumpGoogleTypingGeneration()
+	}
 	if released && a.Connected.Swap(false) {
 		a.emitStatusChange(false)
 	}

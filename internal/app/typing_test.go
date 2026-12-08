@@ -8,6 +8,8 @@ import (
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -101,15 +103,16 @@ func TestSendTypingGoogleRCSCacheSkipsSMSAndAvoidsRepeatedLookups(t *testing.T) 
 	if err := a.SendTypingPlatform(context.Background(), "rcs", "rcs-conv", true); err != nil {
 		t.Fatalf("second SendTypingPlatform(rcs, true): %v", err)
 	}
-	// typing=false is a no-op for Google Messages (auto-expires server-side).
-	if err := a.SendTypingPlatform(context.Background(), "sms", "rcs-conv", false); err != nil {
-		t.Fatalf("SendTypingPlatform(rcs, false): %v", err)
+	// typing=false and plain SMS report explicit unsupported skips (no libgm stop / no SMS typing).
+	var skipErr *TypingSkipError
+	if err := a.SendTypingPlatform(context.Background(), "sms", "rcs-conv", false); !errors.As(err, &skipErr) || skipErr.Reason != "unsupported" {
+		t.Fatalf("SendTypingPlatform(rcs, false) err = %v, want TypingSkipError(unsupported)", err)
 	}
-	if err := a.SendTypingPlatform(context.Background(), "sms", "sms-conv", true); err != nil {
-		t.Fatalf("SendTypingPlatform(sms, true): %v", err)
+	if err := a.SendTypingPlatform(context.Background(), "sms", "sms-conv", true); !errors.As(err, &skipErr) || skipErr.Reason != "unsupported" {
+		t.Fatalf("SendTypingPlatform(sms, true) err = %v, want TypingSkipError(unsupported)", err)
 	}
-	if err := a.SendTypingPlatform(context.Background(), "sms", "sms-conv", true); err != nil {
-		t.Fatalf("second SendTypingPlatform(sms, true): %v", err)
+	if err := a.SendTypingPlatform(context.Background(), "sms", "sms-conv", true); !errors.As(err, &skipErr) || skipErr.Reason != "unsupported" {
+		t.Fatalf("second SendTypingPlatform(sms, true) err = %v, want TypingSkipError(unsupported)", err)
 	}
 
 	if getCalls != 2 {
@@ -231,5 +234,145 @@ func TestSendTypingRoutesWhatsAppAndSignal(t *testing.T) {
 	}
 	if err := a.SendTypingPlatform(context.Background(), "imessage", "imessage:+15551234567", true); err == nil {
 		t.Fatal("SendTypingPlatform with unsupported platform succeeded, want error")
+	}
+}
+
+func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptOut(t *testing.T) {
+	a := testSendApp(t)
+	a.Connected.Store(true)
+
+	origGet := getGoogleConversationForTyping
+	origSend := sendGoogleTyping
+	t.Cleanup(func() {
+		getGoogleConversationForTyping = origGet
+		sendGoogleTyping = origSend
+	})
+
+	var getCalls int
+	var sendCalls int
+	var returnedParticipants []*gmproto.Participant
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+		getCalls++
+		return &gmproto.Conversation{
+			ConversationID: "42",
+			Type:           gmproto.ConversationType_RCS,
+			Participants:   returnedParticipants,
+		}, nil
+	}
+	sendGoogleTyping = func(_ context.Context, _ *App, _ string, _ *gmproto.SIMPayload) error {
+		sendCalls++
+		return nil
+	}
+
+	cli1 := &client.Client{}
+	gen1 := a.BeginGoogleGeneration(cli1)
+	defer gen1.Release()
+
+	target := TypingTargetRequest{
+		AccountID:      "google-primary",
+		ConversationID: "v2-conv-42",
+		Platform:       "google_messages",
+		RemoteID:       "42",
+		Typing:         true,
+		Conversation: bridge.ConversationRef{
+			RemoteID: "42",
+			Kind:     "direct",
+			Peers: []bridge.IdentityRef{{
+				Kind:      "e164",
+				Canonical: "+15551234567",
+			}},
+			Self: []bridge.IdentityRef{{
+				Kind:      "e164",
+				Canonical: "+15550001111",
+				IsSelf:    true,
+			}},
+		},
+	}
+
+	// Prepopulating unverified legacy metadata does not bypass binding verification.
+	a.SetGoogleConversationMeta("42", true, &gmproto.SIMPayload{SIMNumber: 1})
+
+	// 1. Mismatched remote peer must be refused without caching or calling SetTyping.
+	returnedParticipants = []*gmproto.Participant{
+		{ID: &gmproto.SmallInfo{Number: "+15550001111"}, IsMe: true},
+		{ID: &gmproto.SmallInfo{Number: "+15559990000"}, FormattedNumber: "+15559990000"},
+	}
+	if err := a.SendTypingTarget(context.Background(), target); err == nil {
+		t.Fatal("SendTypingTarget() succeeded on mismatched roster, want refusal")
+	}
+	if sendCalls != 0 || getCalls != 1 {
+		t.Fatalf("after mismatch: getCalls=%d sendCalls=%d, want 1/0", getCalls, sendCalls)
+	}
+
+	// 2. Matching peer verifies roster and caches under gen1.
+	returnedParticipants = []*gmproto.Participant{
+		{ID: &gmproto.SmallInfo{Number: "+15550001111"}, IsMe: true, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}},
+		{ID: &gmproto.SmallInfo{Number: "+15551234567"}, FormattedNumber: "+15551234567"},
+	}
+	if err := a.SendTypingTarget(context.Background(), target); err != nil {
+		t.Fatalf("SendTypingTarget(matching): %v", err)
+	}
+	if err := a.SendTypingTarget(context.Background(), target); err != nil {
+		t.Fatalf("second SendTypingTarget(cached): %v", err)
+	}
+	if getCalls != 2 || sendCalls != 2 {
+		t.Fatalf("after cache hit: getCalls=%d sendCalls=%d, want 2/2", getCalls, sendCalls)
+	}
+
+	// 3. Switching Google client generation invalidates cached metadata so the new generation re-checks.
+	cli2 := &client.Client{}
+	gen2 := a.BeginGoogleGeneration(cli2)
+	defer gen2.Release()
+	if err := a.SendTypingTarget(context.Background(), target); err != nil {
+		t.Fatalf("SendTypingTarget(gen2): %v", err)
+	}
+	if getCalls != 3 || sendCalls != 3 {
+		t.Fatalf("after generation change: getCalls=%d sendCalls=%d, want 3/3", getCalls, sendCalls)
+	}
+
+	// 4. Mid-lookup opt-out in store aborts before calling SetTyping.
+	getCalls = 0
+	sendCalls = 0
+	cli3 := &client.Client{}
+	gen3 := a.BeginGoogleGeneration(cli3)
+	defer gen3.Release()
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+		getCalls++
+		if err := a.Store.SetSendTypingIndicatorsEnabled(false); err != nil {
+			t.Fatal(err)
+		}
+		return &gmproto.Conversation{
+			ConversationID: "42",
+			Type:           gmproto.ConversationType_RCS,
+			Participants:   returnedParticipants,
+		}, nil
+	}
+	var skipErr *TypingSkipError
+	if err := a.SendTypingTarget(context.Background(), target); !errors.As(err, &skipErr) || skipErr.Reason != "disabled" {
+		t.Fatalf("mid-lookup opt-out err = %v, want TypingSkipError(disabled)", err)
+	}
+	if sendCalls != 0 {
+		t.Fatalf("sendCalls = %d after mid-lookup opt-out, want 0", sendCalls)
+	}
+
+	// 5. Re-enabling settings and releasing generation mid-lookup aborts before SetTyping.
+	if err := a.Store.SetSendTypingIndicatorsEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	cli4 := &client.Client{}
+	gen4 := a.BeginGoogleGeneration(cli4)
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+		gen4.Release()
+		return &gmproto.Conversation{
+			ConversationID: "42",
+			Type:           gmproto.ConversationType_RCS,
+			Participants:   returnedParticipants,
+		}, nil
+	}
+	if err := a.SendTypingTarget(context.Background(), target); !errors.As(err, &skipErr) || skipErr.Reason != "not_connected" {
+		t.Fatalf("mid-lookup generation release err = %v, want TypingSkipError(not_connected)", err)
+	}
+	if sendCalls != 0 {
+		t.Fatalf("sendCalls = %d after generation release, want 0", sendCalls)
 	}
 }

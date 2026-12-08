@@ -113,8 +113,9 @@ func BuildSignalIngressWithAttachmentErrors(
 					Raw:  source,
 					Name: strings.TrimSpace(env.SourceName),
 				},
-				Typing:    strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started"),
-				ExpiresAt: receivedAt.Add(signalTypingLifetime),
+				Typing:     strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started"),
+				OccurredAt: receivedAt,
+				ExpiresAt:  receivedAt.Add(signalTypingLifetime),
 			},
 		}, nil
 	}

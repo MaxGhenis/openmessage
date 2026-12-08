@@ -3,6 +3,7 @@ package web
 import (
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -16,6 +17,10 @@ const (
 	subscriberChannelBuffer = 8
 	subscriberMaxPending    = 128
 	maxEventSubscribers     = 32
+
+	defaultTypingEventTTL      = 12 * time.Second
+	typingWatermarkMaxEntries  = 256
+	typingWatermarkRetentionMS = 60_000
 )
 
 // StreamEvent is a small invalidation payload pushed to connected browsers.
@@ -26,6 +31,8 @@ type StreamEvent struct {
 	SenderName     string `json:"sender_name,omitempty"`
 	SenderNumber   string `json:"sender_number,omitempty"`
 	Timestamp      int64  `json:"timestamp,omitempty"`
+	ExpiresAt      int64  `json:"expires_at,omitempty"`
+	TTLMS          int64  `json:"ttl_ms,omitempty"`
 	Typing         *bool  `json:"typing,omitempty"`
 	Media          string `json:"media,omitempty"`
 }
@@ -213,16 +220,30 @@ func normalizeTypingActorKey(senderNumber, senderName string) string {
 	return "__peer__"
 }
 
+type typingWatermark struct {
+	lastEventMS int64
+	lastStartMS int64
+	clearedAtMS int64
+	updatedAtMS int64
+}
+
 // EventBroker fans out lightweight invalidation events to SSE subscribers.
 type EventBroker struct {
 	mu          sync.RWMutex
 	nextID      int
 	subscribers map[int]*eventSubscriber
+
+	typingMu          sync.Mutex
+	typingGlobalClear int64
+	typingConvClears  map[string]int64
+	typingActors      map[string]typingWatermark
 }
 
 func NewEventBroker() *EventBroker {
 	return &EventBroker{
-		subscribers: make(map[int]*eventSubscriber),
+		subscribers:      make(map[int]*eventSubscriber),
+		typingConvClears: make(map[string]int64),
+		typingActors:     make(map[string]typingWatermark),
 	}
 }
 
@@ -319,12 +340,136 @@ func (b *EventBroker) PublishTypingWithMedia(conversationID, senderName, senderN
 	if b == nil {
 		return
 	}
-	b.Publish(StreamEvent{
+	now := time.Now()
+	var expiresAtMS int64
+	if typing {
+		expiresAtMS = now.Add(defaultTypingEventTTL).UnixMilli()
+	}
+	b.PublishTypingState(conversationID, senderName, senderNumber, typing, media, now.UnixMilli(), expiresAtMS)
+}
+
+// PublishTypingState broadcasts a typing start/stop event after dropping
+// already-expired starts and out-of-order or superseded updates.
+func (b *EventBroker) PublishTypingState(
+	conversationID string,
+	senderName string,
+	senderNumber string,
+	typing bool,
+	media string,
+	timestampMS int64,
+	expiresAtMS int64,
+) {
+	if b == nil {
+		return
+	}
+	nowMS := time.Now().UnixMilli()
+	if timestampMS <= 0 {
+		timestampMS = nowMS
+	}
+	if typing && expiresAtMS > 0 && nowMS >= expiresAtMS {
+		return
+	}
+	if !b.acceptTypingEvent(conversationID, senderName, senderNumber, typing, timestampMS, nowMS) {
+		return
+	}
+	evt := StreamEvent{
 		Type:           EventTypeTyping,
 		ConversationID: conversationID,
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
+		Timestamp:      timestampMS,
+		ExpiresAt:      expiresAtMS,
 		Typing:         &typing,
 		Media:          media,
-	})
+	}
+	if typing && expiresAtMS > 0 {
+		evt.TTLMS = expiresAtMS - nowMS
+	}
+	b.Publish(evt)
+}
+
+func (b *EventBroker) acceptTypingEvent(
+	conversationID string,
+	senderName string,
+	senderNumber string,
+	typing bool,
+	timestampMS int64,
+	nowMS int64,
+) bool {
+	convKey := strings.TrimSpace(conversationID)
+	actorKey := convKey + "\x00" + normalizeTypingActorKey(senderNumber, senderName)
+	hasSpecificSender := strings.TrimSpace(senderNumber) != "" || strings.TrimSpace(senderName) != ""
+
+	b.typingMu.Lock()
+	defer b.typingMu.Unlock()
+
+	if b.typingConvClears == nil {
+		b.typingConvClears = make(map[string]int64)
+	}
+	if b.typingActors == nil {
+		b.typingActors = make(map[string]typingWatermark)
+	}
+
+	if convKey == "" {
+		if !typing && timestampMS > b.typingGlobalClear {
+			b.typingGlobalClear = timestampMS
+		}
+		return true
+	}
+
+	state := b.typingActors[actorKey]
+	convClear := b.typingConvClears[convKey]
+
+	if typing {
+		if timestampMS < b.typingGlobalClear || timestampMS < convClear ||
+			timestampMS < state.clearedAtMS || timestampMS < state.lastEventMS {
+			return false
+		}
+		state.lastEventMS = timestampMS
+		state.lastStartMS = timestampMS
+		state.updatedAtMS = nowMS
+		b.typingActors[actorKey] = state
+	} else {
+		if timestampMS < state.lastStartMS || timestampMS < state.lastEventMS {
+			return false
+		}
+		if !hasSpecificSender && timestampMS > convClear {
+			b.typingConvClears[convKey] = timestampMS
+		}
+		if timestampMS > state.clearedAtMS {
+			state.clearedAtMS = timestampMS
+		}
+		state.lastEventMS = timestampMS
+		state.updatedAtMS = nowMS
+		b.typingActors[actorKey] = state
+	}
+
+	if len(b.typingActors) > typingWatermarkMaxEntries {
+		cutoff := nowMS - typingWatermarkRetentionMS
+		for k, entry := range b.typingActors {
+			if entry.updatedAtMS < cutoff {
+				delete(b.typingActors, k)
+			}
+		}
+		for k, clearedAt := range b.typingConvClears {
+			if clearedAt < cutoff {
+				delete(b.typingConvClears, k)
+			}
+		}
+	}
+	return true
+}
+
+func prepareTypingSSEEvent(evt StreamEvent, nowMS int64) (StreamEvent, bool) {
+	if evt.Type != EventTypeTyping {
+		return evt, true
+	}
+	if evt.Typing != nil && *evt.Typing && evt.ExpiresAt > 0 {
+		remaining := evt.ExpiresAt - nowMS
+		if remaining <= 0 {
+			return StreamEvent{}, false
+		}
+		evt.TTLMS = remaining
+	}
+	return evt, true
 }

@@ -219,3 +219,53 @@ func TestEventSubscriberOverflowWithTypingEmitsGlobalTypingClear(t *testing.T) {
 		t.Fatalf("overflow events = %+v, want global typing reset event", events)
 	}
 }
+
+func TestPublishTypingStateDropsExpiredAndSupersededUpdates(t *testing.T) {
+	broker := NewEventBroker()
+	id, ch := broker.Subscribe()
+	defer broker.Unsubscribe(id)
+
+	nowMS := time.Now().UnixMilli()
+
+	// Already expired typing start is dropped.
+	broker.PublishTypingState("c1", "Alice", "+15551110001", true, "", nowMS-15_000, nowMS-1000)
+
+	// Valid stop at t=nowMS-500 clears Alice, so a delayed start from t=nowMS-1000 must not resurrect.
+	broker.PublishTypingState("c1", "Alice", "+15551110001", false, "", nowMS-500, 0)
+	// Delayed start superseded by stop is dropped.
+	broker.PublishTypingState("c1", "Alice", "+15551110001", true, "", nowMS-1000, nowMS+8000)
+	stopEvents := collectBrokerEvents(ch, 50*time.Millisecond)
+	if len(stopEvents) != 1 || stopEvents[0].Typing == nil || *stopEvents[0].Typing {
+		t.Fatalf("after stop + delayed start captured %+v, want 1 clear event", stopEvents)
+	}
+
+	// A fresher start after clear is delivered with remaining TTL, and an older stop does not kill it.
+	broker.PublishTypingState("c1", "Alice", "+15551110001", true, "audio", nowMS, nowMS+9000)
+	broker.PublishTypingState("c1", "Alice", "+15551110001", false, "", nowMS-100, 0)
+
+	events := collectBrokerEvents(ch, 50*time.Millisecond)
+	if len(events) != 1 {
+		t.Fatalf("captured %d events (%+v), want 1 (fresh audio start only)", len(events), events)
+	}
+	if events[0].Typing == nil || !*events[0].Typing || events[0].Media != "audio" || events[0].TTLMS <= 0 {
+		t.Fatalf("events[0] = %+v, want fresh audio start with positive TTLMS", events[0])
+	}
+
+	// prepareTypingSSEEvent drops frames that expired while queued in subscriber buffer.
+	typingTrue := true
+	if _, keep := prepareTypingSSEEvent(StreamEvent{
+		Type:      EventTypeTyping,
+		Typing:    &typingTrue,
+		ExpiresAt: nowMS - 1,
+	}, nowMS); keep {
+		t.Fatal("prepareTypingSSEEvent kept expired typing start")
+	}
+	prepared, keep := prepareTypingSSEEvent(StreamEvent{
+		Type:      EventTypeTyping,
+		Typing:    &typingTrue,
+		ExpiresAt: nowMS + 4500,
+	}, nowMS)
+	if !keep || prepared.TTLMS != 4500 {
+		t.Fatalf("prepareTypingSSEEvent() = (%+v, %v), want TTLMS=4500, keep=true", prepared, keep)
+	}
+}

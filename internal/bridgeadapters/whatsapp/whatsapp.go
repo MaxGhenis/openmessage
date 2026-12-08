@@ -1024,9 +1024,10 @@ func (r *run) handleEvent(event whatsapplive.LifecycleEvent) {
 							Raw:  senderNumber,
 							Name: senderName,
 						},
-						Typing:    typing,
-						Media:     media,
-						ExpiresAt: event.At.Add(15 * time.Second),
+						Typing:     typing,
+						Media:      media,
+						OccurredAt: event.At,
+						ExpiresAt:  event.At.Add(15 * time.Second),
 					},
 				})
 			}

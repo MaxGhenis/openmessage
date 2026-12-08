@@ -601,6 +601,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderNumber   string `json:"sender_number"`
 			Typing         bool   `json:"typing"`
 			Media          string `json:"media"`
+			Timestamp      int64  `json:"timestamp"`
+			ExpiresAt      int64  `json:"expires_at"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -610,7 +612,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, "conversation_id is required", http.StatusBadRequest)
 			return
 		}
-		events.PublishTypingWithMedia(v2ConversationIDForLegacy(store, req.ConversationID), req.SenderName, req.SenderNumber, req.Typing, req.Media)
+		convID := v2ConversationIDForLegacy(store, req.ConversationID)
+		if req.Timestamp != 0 || req.ExpiresAt != 0 {
+			events.PublishTypingState(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media, req.Timestamp, req.ExpiresAt)
+		} else {
+			events.PublishTypingWithMedia(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media)
+		}
 		writeJSON(w, map[string]any{"success": true})
 	})
 

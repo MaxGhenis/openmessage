@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -341,5 +343,102 @@ func TestPublishV2TypingEphemeralSuppressesSelfAndResolvesPeerName(t *testing.T)
 	}
 	if got[5].convID != "v2-wa-grp" || got[5].name != "Dana JID" {
 		t.Fatalf("whatsmeow participant E164->JID resolved event = %+v, want conv=v2-wa-grp name=Dana JID", got[5])
+	}
+}
+
+func TestAsyncV2TypingPublisherDropsExpiredPreservesTimestampsAndClosesCleanly(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now()
+	nowMS := now.UnixMilli()
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   "signal-primary",
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: nowMS,
+		UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "v2-sig-1",
+		AccountID:            "signal-primary",
+		RemoteConversationID: "signal:+15551234567",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Sam",
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type published struct {
+		convID      string
+		typing      bool
+		timestampMS int64
+		expiresAtMS int64
+	}
+	var mu sync.Mutex
+	var events []published
+	delivered := make(chan struct{}, 2)
+
+	pub := newAsyncV2TypingPublisher(context.Background(), store, func(conversationID, _, _ string, typing bool, _ string, timestampMS, expiresAtMS int64) {
+		mu.Lock()
+		events = append(events, published{conversationID, typing, timestampMS, expiresAtMS})
+		mu.Unlock()
+		delivered <- struct{}{}
+	})
+	defer pub.Close()
+
+	// Already expired typing start must be dropped before DB lookup/publish.
+	pub.Enqueue(bridge.EphemeralEvent{
+		AccountID: "signal-primary",
+		Typing: &bridge.TypingEvent{
+			RemoteConversationID: "signal:+15551234567",
+			Actor:                bridge.IdentityRef{Raw: "+15551234567"},
+			Typing:               true,
+			OccurredAt:           now.Add(-15 * time.Second),
+			ExpiresAt:            now.Add(-1 * time.Second),
+		},
+	})
+
+	// Fresh typing start delivers off-thread with preserved timestamps.
+	occurred := now.Add(-500 * time.Millisecond)
+	expires := now.Add(9500 * time.Millisecond)
+	pub.Enqueue(bridge.EphemeralEvent{
+		AccountID: "signal-primary",
+		Typing: &bridge.TypingEvent{
+			RemoteConversationID: "signal:+15551234567",
+			Actor:                bridge.IdentityRef{Raw: "+15551234567"},
+			Typing:               true,
+			OccurredAt:           occurred,
+			ExpiresAt:            expires,
+		},
+	})
+
+	select {
+	case <-delivered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async v2 typing publisher")
+	}
+	pub.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("events = %+v, want 1", events)
+	}
+	if events[0].convID != "v2-sig-1" || !events[0].typing ||
+		events[0].timestampMS != occurred.UnixMilli() || events[0].expiresAtMS != expires.UnixMilli() {
+		t.Fatalf("published event = %+v, want occurred=%d expires=%d", events[0], occurred.UnixMilli(), expires.UnixMilli())
 	}
 }
