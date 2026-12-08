@@ -17,9 +17,9 @@ import (
 const (
 	gmessagesModule            = "go.mau.fi/mautrix-gmessages"
 	gmessagesFork              = "github.com/MaxGhenis/gmessages"
-	minimumGMessagesFork       = "v0.2602.1-0.20261009001900-100192cb3078"
-	minimumGMessagesForkTime   = "20261009001900"
-	gmessagesAuthRetryContract = "libgm/longpoll auth-refresh network retry and payload-less response rejection"
+	minimumGMessagesFork       = "v0.2611.1-0.20261204221859-e9eecc33d04a"
+	minimumGMessagesForkTime   = "20261204221859"
+	gmessagesAuthRetryContract = "mautrix-gmessages v0.2611.0 base, payload-less response guard, configurable ResponseHardTimeout, and relay/phone-wait outcome preservation"
 )
 
 var pseudoVersionSuffix = regexp.MustCompile(`[.-]([0-9]{14})-[0-9a-f]{12}$`)
@@ -112,8 +112,9 @@ func envWithGOWorkOff() []string {
 }
 
 // gmessagesAcceptanceTests are the pinned fork's own behavioural tests for its
-// second carried patch. They drive synthetic frames through libgm's receive
-// path, which OpenMessage can't reach from outside the package.
+// carried payload-less frame rejection patch. They drive synthetic frames
+// through libgm's receive path, which OpenMessage can't reach from outside the
+// package.
 var gmessagesAcceptanceTests = []string{
 	"TestAccountContainerOnlyFrameFailsInsteadOfReturningEmpty",
 	"TestHeaderOnlyFrameFails",
@@ -123,13 +124,27 @@ var gmessagesAcceptanceTests = []string{
 	"TestEncryptedEmptyPayloadIsALegitimateEmptyAnswer",
 	"TestNonDataActionsKeepFirstFrameSemantics",
 	"TestAcceptanceInvariantOverRandomFrameSequences",
+	"TestGraceSetterIsSafeDuringReceipt",
+	"TestDisconnectStopsPayloadGraceTimers",
+	"TestContextCancelDuringPayloadGrace",
+	"TestTerminalRacesCompleteExactlyOnce",
+	"TestResponseHardTimeoutDefaultAndOverride",
+	"TestAccountContainerThenBareHeaderThenRealPage",
+	"TestDeadlineDuringPayloadGracePreservesPayloadError",
+	"TestClaimedResponseDeliversBeforeCallback",
+	"TestRelayRetryExpiryReturnsTypedHTTPError",
+	"TestStalled401BodyRetainsHTTPErrorStatus",
+	"TestRelayAcceptedHookAndPhoneWaitCanceledError",
+	"TestDisconnectClosesPingWithoutCallingOnRespond",
+	"TestGaiaPairingCancelUnregistersWaiter",
+	"TestWaitResultPrecedenceOnTimerAndCancelTies",
 }
 
-// TestGMessagesForkRejectsPayloadlessResponses pins the fork's second carried
-// patch. Without it, a phone that answers a pull with a frame lacking the
-// encrypted payload (on 2026-10-07/08: one GAIA_1 frame holding only the
-// field-11 account container, after the phone switched to Google-account
-// pairing) reaches backfill and sends as an empty success.
+// TestGMessagesForkRejectsPayloadlessResponses pins the fork's carried patch.
+// Without it, a phone that answers a pull with a frame lacking the encrypted
+// payload (on 2026-10-07/08: one GAIA_1 frame holding only the field-11
+// account container, after the phone switched to Google-account pairing)
+// reaches backfill and sends as an empty success.
 //
 // The API checks alone would stay green if a rebase kept the exported names
 // but lost the rejection in receiveResponse, so this also runs the pinned
@@ -153,7 +168,15 @@ func TestGMessagesForkRejectsPayloadlessResponses(t *testing.T) {
 		t.Error("ResponsePayloadError must match ErrNoResponsePayload")
 	}
 
-	args := []string{"test", "-count=1", "-v", "-run", "^(" + strings.Join(gmessagesAcceptanceTests, "|") + ")$"}
+	runPinnedForkTests(t, gmessagesAcceptanceTests, "payload-less response patch")
+}
+
+// runPinnedForkTests runs the named tests of the pinned fork's libgm package
+// and requires each one to have run and passed: the API checks alone would
+// stay green if a rebase kept the exported names but lost the behaviour.
+func runPinnedForkTests(t *testing.T, names []string, patch string) {
+	t.Helper()
+	args := []string{"test", "-race", "-count=1", "-v", "-run", "^(" + strings.Join(names, "|") + ")$"}
 	if modfile := os.Getenv("OPENMESSAGE_CONTRACT_MODFILE"); modfile != "" {
 		// Lets a mutation check point the contract at a modified fork copy.
 		// Run the outer test with -count=1: Go's test cache does not see
@@ -165,11 +188,11 @@ func TestGMessagesForkRejectsPayloadlessResponses(t *testing.T) {
 	cmd.Env = envWithGOWorkOff()
 	output, runErr := cmd.CombinedOutput()
 	if runErr != nil {
-		t.Fatalf("the pinned gmessages fork fails its response-acceptance tests: %v\n%s", runErr, output)
+		t.Fatalf("the pinned gmessages fork fails its %s tests: %v\n%s", patch, runErr, output)
 	}
-	for _, name := range gmessagesAcceptanceTests {
+	for _, name := range names {
 		if !strings.Contains(string(output), "--- PASS: "+name+" ") {
-			t.Errorf("the pinned gmessages fork did not run and pass %s; a rebase may have dropped the payload-less response patch\n%s", name, output)
+			t.Errorf("the pinned gmessages fork did not run and pass %s; a rebase may have dropped the %s\n%s", name, patch, output)
 		}
 	}
 }

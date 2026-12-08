@@ -72,6 +72,28 @@ func TestEventFailureClassification(t *testing.T) {
 			wantClass: bridge.FailureTransient,
 		},
 		{
+			name: "first ping rejected with 401 requires credential repair",
+			event: &events.PingFailed{
+				ErrorCount: 1,
+				Error:      errors.New("failed to notify ditto activity: HTTP 401: 16: Request had invalid authentication credentials."),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureCredentialsExpired,
+		},
+		{
+			name: "set-active-session 401 requires credential repair",
+			event: &events.PingFailed{
+				Error: errors.New("failed to set active session: HTTP 401: 16: Request had invalid authentication credentials."),
+			},
+			terminal:  true,
+			wantClass: bridge.FailureCredentialsExpired,
+		},
+		{
+			name:     "first ping network failure is tolerated",
+			event:    &events.PingFailed{ErrorCount: 1, Error: errors.New("dial tcp: i/o timeout")},
+			terminal: false,
+		},
+		{
 			name:     "phone offline is not credential failure",
 			event:    &events.PhoneNotResponding{},
 			terminal: false,
@@ -848,7 +870,7 @@ func (f *fakeTransport) SetEventHandler(handler libgm.EventHandler) {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) Connect() error { return f.connectErr }
+func (f *fakeTransport) Connect(_ context.Context) error { return f.connectErr }
 
 func (f *fakeTransport) Disconnect() {
 	f.mu.Lock()
@@ -856,12 +878,27 @@ func (f *fakeTransport) Disconnect() {
 	f.mu.Unlock()
 }
 
-func (f *fakeTransport) NotifyDittoActivity() (<-chan *libgm.IncomingRPCMessage, error) {
+func (f *fakeTransport) Probe(ctx context.Context) error {
 	f.mu.Lock()
 	f.probes++
 	response, err := f.probeResponse, f.probeErr
 	f.mu.Unlock()
-	return response, err
+	if err != nil {
+		return err
+	}
+	if response == nil {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	select {
+	case _, ok := <-response:
+		if !ok {
+			return libgm.ErrConnectionClosed
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f *fakeTransport) emit(event any) {

@@ -14,13 +14,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,8 +44,8 @@ func DefaultBaseURL() string {
 }
 
 // LoadControlToken reads the local control token from dataDir. A missing or
-// unreadable token yields "" so callers degrade to unauthenticated requests
-// (the daemon decides whether those are acceptable).
+// unreadable token yields "": the daemon refuses unauthenticated requests
+// with 401, and Status then looks for the token in CandidateDataDirs.
 func LoadControlToken(dataDir string) string {
 	b, err := os.ReadFile(filepath.Join(dataDir, ControlTokenFile))
 	if err != nil {
@@ -49,12 +54,34 @@ func LoadControlToken(dataDir string) string {
 	return strings.TrimSpace(string(b))
 }
 
+// CandidateDataDirs lists the data directories a daemon on this machine may
+// be serving, most specific first: OPENMESSAGES_DATA_DIR when set, the macOS
+// app's directory (BackendManager.dataDir in the Swift wrapper), then the CLI
+// default. A terminal usually runs with the CLI default while the app's
+// daemon serves the macOS directory, so the default token alone is refused.
+func CandidateDataDirs() []string {
+	var dirs []string
+	if dir := strings.TrimSpace(os.Getenv("OPENMESSAGES_DATA_DIR")); dir != "" {
+		dirs = append(dirs, dir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if runtime.GOOS == "darwin" {
+			dirs = append(dirs, filepath.Join(home, "Library", "Application Support", "OpenMessage"))
+		}
+		dirs = append(dirs, filepath.Join(home, ".local", "share", "openmessage"))
+	}
+	return dirs
+}
+
 // Client talks to one OpenMessage daemon. The zero value is not usable; call
 // NewClient or populate BaseURL and HTTP explicitly.
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
 	Token   string
+	// TokenDirs are the data directories whose control tokens Status tries
+	// when the daemon refuses Token. Nil means CandidateDataDirs().
+	TokenDirs []string
 }
 
 // NewClient returns a Client for baseURL with a conservative default timeout.
@@ -93,24 +120,103 @@ func (s DaemonStatus) SendsViaOutbox() bool {
 	return s.V2Send || s.V2Primary
 }
 
+// ReactionsViaOutbox reports whether the daemon takes reactions on the durable
+// /api/v1/outbox/reactions surface. Only a v2-primary daemon does: the route
+// addresses messages by v2 ID, which a legacy-primary daemon does not hand
+// out, even with v2 send enabled.
+func (s DaemonStatus) ReactionsViaOutbox() bool {
+	return s.V2Primary
+}
+
 // Status probes /api/status. The second result reports reachability: false
 // means no daemon answered at all (connection refused/timeout), while true
 // with a non-nil error means something answered but the response was not a
-// usable status document.
+// usable status document. When the daemon refuses Token with 401, Status
+// adopts the first token from TokenDirs that it accepts, so later calls on
+// this client authenticate too.
 func (c *Client) Status(ctx context.Context) (DaemonStatus, bool, error) {
 	var status DaemonStatus
 	reachable, err := c.getJSON(ctx, "/api/status", &status)
+	if IsUnauthorized(err) {
+		var adopted DaemonStatus
+		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted); ok {
+			return adopted, true, adoptErr
+		}
+	}
 	return status, reachable, err
 }
 
 // RawStatus returns the daemon's /api/status document verbatim, for callers
 // that surface daemon state to a human or agent rather than branching on it.
+// It finds an accepted token the same way Status does.
 func (c *Client) RawStatus(ctx context.Context) (map[string]any, error) {
 	raw := map[string]any{}
-	if _, err := c.getJSON(ctx, "/api/status", &raw); err != nil {
+	_, err := c.getJSON(ctx, "/api/status", &raw)
+	if IsUnauthorized(err) {
+		adopted := map[string]any{}
+		if ok, adoptErr := c.adoptAcceptedToken(ctx, &adopted); ok {
+			if adoptErr != nil {
+				return nil, adoptErr
+			}
+			return adopted, nil
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	return raw, nil
+}
+
+// adoptAcceptedToken tries the control token of each TokenDirs entry against
+// /api/status and keeps the first the daemon accepts, decoding that status
+// response into target. Tokens only ever go to a daemon on this machine: a
+// non-loopback BaseURL is never offered one.
+func (c *Client) adoptAcceptedToken(ctx context.Context, target any) (bool, error) {
+	if !c.baseURLIsLoopback() {
+		return false, nil
+	}
+	dirs := c.TokenDirs
+	if dirs == nil {
+		dirs = CandidateDataDirs()
+	}
+	tried := map[string]bool{c.Token: true}
+	for _, dir := range dirs {
+		token := LoadControlToken(dir)
+		if token == "" || tried[token] {
+			continue
+		}
+		tried[token] = true
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/status", nil)
+		if err != nil {
+			return false, nil
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := c.HTTP.Do(request)
+		if err != nil {
+			return false, nil
+		}
+		if response.StatusCode == http.StatusUnauthorized {
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+			response.Body.Close()
+			continue
+		}
+		c.Token = token
+		return true, decodeResponse(response, target)
+	}
+	return false, nil
+}
+
+func (c *Client) baseURLIsLoopback() bool {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // TextSubmission is a durable text send routed at POST /api/v1/outbox/messages.
@@ -133,6 +239,18 @@ type MediaSubmission struct {
 	IdempotencyKey string
 	NotBeforeMS    *int64
 	Content        io.Reader
+}
+
+// ReactionSubmission is a durable reaction routed at
+// POST /api/v1/outbox/reactions. MessageID is the target's v2 message ID.
+// ConversationID is optional; when set it must name the target's conversation.
+// Action is "add", "remove", or "switch", and empty means add.
+type ReactionSubmission struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	MessageID      string `json:"message_id"`
+	Emoji          string `json:"emoji"`
+	Action         string `json:"action,omitempty"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 // Submission mirrors the daemon's v1 submission response.
@@ -187,6 +305,20 @@ func (c *Client) SubmitText(ctx context.Context, submission TextSubmission) (Sub
 	}
 	var result Submission
 	if err := decodeResponse(response, &result); err != nil {
+		return Submission{}, err
+	}
+	if result.OutboxID == "" {
+		return Submission{}, fmt.Errorf("submission response omitted outbox_id")
+	}
+	return result, nil
+}
+
+// SubmitReaction enqueues a reaction on a v2-primary daemon's durable outbox.
+// Like SubmitText it returns once the intent is stored; Delivery and
+// WaitDelivery report what became of it.
+func (c *Client) SubmitReaction(ctx context.Context, submission ReactionSubmission) (Submission, error) {
+	var result Submission
+	if err := c.postJSON(ctx, "/api/v1/outbox/reactions", submission, &result); err != nil {
 		return Submission{}, err
 	}
 	if result.OutboxID == "" {
@@ -325,6 +457,44 @@ func (c *Client) WaitDelivery(ctx context.Context, outboxID string, settleTimeou
 	}
 }
 
+// ensureConversationTimeout exceeds the daemon's bounded Google lookup
+// (client.WholeCallTimeout = 45s, covering libgm's 35s phone wait plus relay
+// overhead) so MCP receives typed daemon errors instead of timing out first,
+// while preserving caller context cancellation.
+const ensureConversationTimeout = 55 * time.Second
+
+// ConversationTarget mirrors the daemon's /api/new-conversation response.
+type ConversationTarget struct {
+	ConversationID string `json:"conversation_id"`
+	Name           string `json:"name"`
+	SourcePlatform string `json:"source_platform,omitempty"`
+}
+
+// EnsureConversation resolves or creates a conversation on the running daemon
+// via POST /api/new-conversation. recipient may be a phone number or a typed
+// platform address (WhatsApp JID/LID/group, Signal UUID/ACI/group).
+func (c *Client) EnsureConversation(
+	ctx context.Context,
+	recipient string,
+	platform string,
+) (ConversationTarget, error) {
+	recipient = strings.TrimSpace(recipient)
+	payload := map[string]string{
+		"phone_number": recipient,
+		"recipient":    recipient,
+		"platform":     platform,
+	}
+	var result ConversationTarget
+	if err := c.postJSONWithClient(ctx, c.ensureConversationHTTP(), "/api/new-conversation", payload, &result); err != nil {
+		return ConversationTarget{}, err
+	}
+	result.ConversationID = strings.TrimSpace(result.ConversationID)
+	if result.ConversationID == "" {
+		return ConversationTarget{}, fmt.Errorf("new conversation response omitted conversation_id")
+	}
+	return result, nil
+}
+
 // LegacySendResult is the daemon's legacy /api/send response.
 type LegacySendResult struct {
 	MessageID string `json:"message_id"`
@@ -372,19 +542,231 @@ func (c *Client) LegacySendMedia(ctx context.Context, submission MediaSubmission
 	return result, nil
 }
 
+// ReactResult is the daemon's answer on /api/react.
+//
+// A legacy-primary daemon answers only after the transport call, and sets
+// Success alone. A v2-primary daemon queues the reaction on its durable outbox
+// and waits a few seconds for it to settle, so its answer also carries the
+// intent: Queued is true (HTTP 202) when the reaction is stored but not yet
+// delivered, in which case the daemon keeps retrying it and the caller must
+// not react again. OutboxID and State identify the intent for Delivery, and
+// ErrorClass and ErrorCode, when set, say why the outbox did not deliver it.
+type ReactResult struct {
+	Success    bool   `json:"success"`
+	Queued     bool   `json:"queued"`
+	OutboxID   string `json:"outbox_id"`
+	State      string `json:"state"`
+	ErrorClass string `json:"error_class"`
+	ErrorCode  string `json:"error_code"`
+}
+
 // React routes a reaction through the daemon's /api/react surface, which
 // works in every daemon mode. Action is "add", "remove", or "switch".
-func (c *Client) React(ctx context.Context, conversationID, messageID, emoji, action string) error {
+// idempotencyKey, when set, lets a v2-primary daemon recognise a repeat of
+// the same reaction; a legacy-primary daemon ignores it. A reaction the
+// daemon could not deliver is a ResponseError. When a v2-primary daemon had
+// already stored it on its outbox, the returned ReactResult still carries
+// that outbox_id and state alongside the error. On a v2-primary daemon prefer
+// SubmitReaction.
+func (c *Client) React(ctx context.Context, conversationID, messageID, emoji, action, idempotencyKey string) (ReactResult, error) {
 	payload := struct {
 		ConversationID string `json:"conversation_id"`
 		MessageID      string `json:"message_id"`
 		Emoji          string `json:"emoji"`
 		Action         string `json:"action"`
-	}{conversationID, messageID, emoji, action}
-	return c.postJSON(ctx, "/api/react", payload, &map[string]any{})
+		IdempotencyKey string `json:"idempotency_key,omitempty"`
+	}{conversationID, messageID, emoji, action, idempotencyKey}
+	var result ReactResult
+	if err := c.postJSON(ctx, "/api/react", payload, &result); err != nil {
+		if responseErr, ok := AsResponseError(err); ok {
+			var stored ReactResult
+			if json.Unmarshal([]byte(responseErr.Body), &stored) == nil && stored.OutboxID != "" {
+				return stored, err
+			}
+		}
+		return ReactResult{}, err
+	}
+	return result, nil
+}
+
+// TranscriptResult is the daemon's answer on /api/transcript.
+// TranscriptModel is the model the message carries after the save; a daemon
+// that predates the field leaves it nil.
+type TranscriptResult struct {
+	Success          bool    `json:"success"`
+	MessageID        string  `json:"message_id"`
+	TranscriptLength int     `json:"transcript_length"`
+	TranscriptModel  *string `json:"transcript_model"`
+}
+
+// SetTranscript saves a transcript for a message through the daemon's
+// /api/transcript surface, under the legacy store's rules: an empty
+// transcript clears the transcript and its model, and a nil model keeps the
+// stored one. Only a legacy-primary daemon saves it. A v2-primary daemon
+// refuses with HTTP 409, because the v2 store keeps no transcripts; an unknown
+// message is HTTP 404.
+func (c *Client) SetTranscript(ctx context.Context, messageID, transcript string, model *string) (TranscriptResult, error) {
+	payload := struct {
+		MessageID  string  `json:"message_id"`
+		Transcript string  `json:"transcript"`
+		Model      *string `json:"model,omitempty"`
+	}{messageID, transcript, model}
+	var result TranscriptResult
+	if err := c.postJSON(ctx, "/api/transcript", payload, &result); err != nil {
+		return TranscriptResult{}, err
+	}
+	return result, nil
+}
+
+// Attachment is one message attachment's bytes as the daemon served them.
+type Attachment struct {
+	Data     []byte
+	MIME     string
+	Filename string
+	// SHA256 is the daemon's hex digest of Data, when it sent one.
+	SHA256 string
+}
+
+// AttachmentImport is the daemon's answer to ImportMessageAttachment.
+type AttachmentImport struct {
+	MessageID string `json:"message_id"`
+	Ordinal   int64  `json:"ordinal"`
+	State     string `json:"state"`
+	BlobHash  string `json:"blob_hash"`
+	SizeBytes int64  `json:"size_bytes"`
+	MIME      string `json:"mime"`
+	Filename  string `json:"filename"`
+	Imported  bool   `json:"imported"`
+}
+
+// attachmentTimeout bounds one attachment request. The daemon downloads a
+// pending attachment from its platform before it answers, which can take far
+// longer than the default request timeout.
+const attachmentTimeout = 2 * time.Minute
+
+// contentSHA256Header mirrors the daemon's digest header on attachment
+// downloads and imports.
+const contentSHA256Header = "X-Content-SHA256"
+
+// MessageAttachment fetches attachment ordinal of v2 message messageID,
+// which the daemon first downloads from its platform when it is still
+// pending. A body longer than maxBytes is an error.
+func (c *Client) MessageAttachment(ctx context.Context, messageID string, ordinal int64, maxBytes int64) (Attachment, error) {
+	path := "/api/v1/messages/" + url.PathEscape(messageID) + "/attachments/" + strconv.FormatInt(ordinal, 10)
+	return c.getAttachment(ctx, path, maxBytes)
+}
+
+// LegacyMedia fetches a legacy-primary daemon's /api/media/<message-id>.
+func (c *Client) LegacyMedia(ctx context.Context, messageID string, maxBytes int64) (Attachment, error) {
+	return c.getAttachment(ctx, "/api/media/"+url.PathEscape(messageID), maxBytes)
+}
+
+// ImportMessageAttachment hands the daemon the bytes of a pending attachment
+// its platform can no longer deliver. sha256, when not empty, is the hex
+// digest the daemon must find. replace lets it swap the bytes of an
+// attachment that is already downloaded.
+func (c *Client) ImportMessageAttachment(
+	ctx context.Context,
+	messageID string,
+	ordinal int64,
+	content io.Reader,
+	sha256 string,
+	replace bool,
+) (AttachmentImport, error) {
+	path := "/api/v1/messages/" + url.PathEscape(messageID) + "/attachments/" + strconv.FormatInt(ordinal, 10)
+	if replace {
+		path += "?replace=true"
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL+path, content)
+	if err != nil {
+		return AttachmentImport{}, err
+	}
+	request.Header.Set("Content-Type", "application/octet-stream")
+	if sha256 = strings.TrimSpace(sha256); sha256 != "" {
+		request.Header.Set(contentSHA256Header, sha256)
+	}
+	c.authorize(request)
+	response, err := c.attachmentHTTP().Do(request)
+	if err != nil {
+		return AttachmentImport{}, err
+	}
+	var result AttachmentImport
+	if err := decodeResponse(response, &result); err != nil {
+		return AttachmentImport{}, err
+	}
+	return result, nil
+}
+
+func (c *Client) getAttachment(ctx context.Context, path string, maxBytes int64) (Attachment, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	if err != nil {
+		return Attachment{}, err
+	}
+	c.authorize(request)
+	response, err := c.attachmentHTTP().Do(request)
+	if err != nil {
+		return Attachment{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return Attachment{}, &ResponseError{StatusCode: response.StatusCode, Body: strings.TrimSpace(string(body))}
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+	if err != nil {
+		return Attachment{}, fmt.Errorf("read local API attachment: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return Attachment{}, fmt.Errorf("local API attachment exceeds %d bytes", maxBytes)
+	}
+	attachment := Attachment{
+		Data:   data,
+		MIME:   strings.TrimSpace(response.Header.Get("Content-Type")),
+		SHA256: strings.ToLower(strings.TrimSpace(response.Header.Get(contentSHA256Header))),
+	}
+	if _, params, err := mime.ParseMediaType(response.Header.Get("Content-Disposition")); err == nil {
+		attachment.Filename = strings.TrimSpace(params["filename"])
+	}
+	return attachment, nil
+}
+
+// attachmentHTTP is c.HTTP with the longer attachment timeout.
+func (c *Client) attachmentHTTP() *http.Client {
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	if client.Timeout < attachmentTimeout {
+		client.Timeout = attachmentTimeout
+	}
+	return &client
+}
+
+// ensureConversationHTTP is c.HTTP with the conversation-lookup timeout.
+func (c *Client) ensureConversationHTTP() *http.Client {
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	if client.Timeout > 0 && client.Timeout < ensureConversationTimeout {
+		client.Timeout = ensureConversationTimeout
+	} else if client.Timeout == 0 {
+		client.Timeout = ensureConversationTimeout
+	}
+	return &client
+}
+
+// IsConnectionRefused reports whether err means nothing was listening, so a
+// request certainly did not reach the daemon.
+func IsConnectionRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, payload any, target any) error {
+	return c.postJSONWithClient(ctx, c.HTTP, path, payload, target)
+}
+
+func (c *Client) postJSONWithClient(ctx context.Context, httpClient *http.Client, path string, payload any, target any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode local API request: %w", err)
@@ -395,7 +777,10 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, target 
 	}
 	request.Header.Set("Content-Type", "application/json")
 	c.authorize(request)
-	response, err := c.HTTP.Do(request)
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -471,6 +856,13 @@ func IsDeterministicRejection(err error) bool {
 	default:
 		return false
 	}
+}
+
+// IsUnauthorized reports whether err is the daemon's 401: no control token,
+// or the wrong one.
+func IsUnauthorized(err error) bool {
+	responseErr, ok := AsResponseError(err)
+	return ok && responseErr.StatusCode == http.StatusUnauthorized
 }
 
 // IsAuthError reports whether err is the daemon refusing our control token.

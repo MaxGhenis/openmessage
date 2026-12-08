@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +21,140 @@ func testClient(t *testing.T, handler http.Handler) *Client {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return &Client{BaseURL: server.URL, HTTP: server.Client()}
+	// An empty, non-nil TokenDirs keeps a 401 from reading the real home
+	// directory's control tokens.
+	return &Client{BaseURL: server.URL, HTTP: server.Client(), TokenDirs: []string{}}
+}
+
+func writeToken(t *testing.T, token string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ControlTokenFile), []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// tokenDaemon accepts only want and records the Authorization header of
+// every request.
+func tokenDaemon(t *testing.T, want string, seen *[]string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*seen = append(*seen, r.URL.Path+" "+r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer "+want {
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		io.WriteString(w, `{"connected":true,"v2_primary":true}`)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestStatusAdoptsTheFirstAcceptedCandidateToken(t *testing.T) {
+	var seen []string
+	server := tokenDaemon(t, "app-token", &seen)
+	client := &Client{
+		BaseURL:   server.URL,
+		HTTP:      server.Client(),
+		Token:     "cli-default-token",
+		TokenDirs: []string{t.TempDir(), writeToken(t, "cli-default-token"), writeToken(t, "stale-token"), writeToken(t, "app-token"), writeToken(t, "later-token")},
+	}
+	status, reachable, err := client.Status(context.Background())
+	if err != nil || !reachable || !status.V2Primary {
+		t.Fatalf("status = %+v reachable %t err %v", status, reachable, err)
+	}
+	if client.Token != "app-token" {
+		t.Fatalf("adopted token = %q, want app-token", client.Token)
+	}
+	want := []string{
+		"/api/status Bearer cli-default-token",
+		"/api/status Bearer stale-token",
+		"/api/status Bearer app-token",
+	}
+	if strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests = %q, want %q (empty dir and duplicate token skipped, stops at the first accepted)", seen, want)
+	}
+}
+
+func TestStatusReportsUnauthorizedWhenNoCandidateIsAccepted(t *testing.T) {
+	var seen []string
+	server := tokenDaemon(t, "app-token", &seen)
+	client := &Client{BaseURL: server.URL, HTTP: server.Client(), TokenDirs: []string{writeToken(t, "wrong")}}
+	_, reachable, err := client.Status(context.Background())
+	if !reachable || !IsUnauthorized(err) || !IsAuthError(err) {
+		t.Fatalf("reachable %t err %v, want reachable 401", reachable, err)
+	}
+	if client.Token != "" {
+		t.Fatalf("token = %q, want unchanged", client.Token)
+	}
+	if _, err := client.RawStatus(context.Background()); !IsUnauthorized(err) {
+		t.Fatalf("RawStatus err = %v, want 401", err)
+	}
+}
+
+func TestRawStatusAdoptsAcceptedToken(t *testing.T) {
+	var seen []string
+	server := tokenDaemon(t, "app-token", &seen)
+	client := &Client{BaseURL: server.URL, HTTP: server.Client(), TokenDirs: []string{writeToken(t, "app-token")}}
+	raw, err := client.RawStatus(context.Background())
+	if err != nil || raw["connected"] != true || client.Token != "app-token" {
+		t.Fatalf("raw = %v err %v token %q", raw, err, client.Token)
+	}
+}
+
+func TestStatusNeverOffersTokensToANonLoopbackDaemon(t *testing.T) {
+	var offered []string
+	client := &Client{
+		BaseURL: "http://daemon.example:7007",
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			offered = append(offered, r.Header.Get("Authorization"))
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}}, nil
+		})},
+		TokenDirs: []string{writeToken(t, "app-token")},
+	}
+	if _, _, err := client.Status(context.Background()); !IsUnauthorized(err) {
+		t.Fatalf("err = %v, want 401", err)
+	}
+	if len(offered) != 1 || offered[0] != "" {
+		t.Fatalf("Authorization headers sent = %q; a remote daemon must never be offered a local token", offered)
+	}
+}
+
+func TestStatusDoesNotRetryAForbiddenOrigin(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	client := &Client{BaseURL: server.URL, HTTP: server.Client(), TokenDirs: []string{writeToken(t, "app-token")}}
+	if _, _, err := client.Status(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	if len(seen) != 1 {
+		t.Fatalf("requests = %d; a 403 is the origin guard, which no token fixes", len(seen))
+	}
+}
+
+func TestCandidateDataDirsOrder(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OPENMESSAGES_DATA_DIR", "/pinned")
+	got := CandidateDataDirs()
+	want := []string{"/pinned"}
+	if runtime.GOOS == "darwin" {
+		want = append(want, filepath.Join(home, "Library", "Application Support", "OpenMessage"))
+	}
+	want = append(want, filepath.Join(home, ".local", "share", "openmessage"))
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("CandidateDataDirs = %q, want %q", got, want)
+	}
+	t.Setenv("OPENMESSAGES_DATA_DIR", "")
+	if got := CandidateDataDirs(); got[0] == "" || got[0] == "/pinned" {
+		t.Fatalf("unset OPENMESSAGES_DATA_DIR still listed: %q", got)
+	}
 }
 
 func TestStatusReachability(t *testing.T) {
@@ -320,3 +455,189 @@ func TestDefaultBaseURLHonorsPortEnv(t *testing.T) {
 		t.Fatalf("DefaultBaseURL() = %q", got)
 	}
 }
+
+func TestReactionsViaOutboxNeedsV2Primary(t *testing.T) {
+	for _, status := range []DaemonStatus{
+		{}, {V2Send: true}, {V2Primary: true}, {V2Send: true, V2Primary: true},
+	} {
+		if got := status.ReactionsViaOutbox(); got != status.V2Primary {
+			t.Fatalf("%+v.ReactionsViaOutbox() = %v, want %v", status, got, status.V2Primary)
+		}
+	}
+}
+
+func TestSubmitReactionPostsToTheOutbox(t *testing.T) {
+	var path string
+	var body map[string]any
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.Method + " " + r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out", "state": "queued", "deduplicated": true})
+	}))
+	submission, err := client.SubmitReaction(context.Background(), ReactionSubmission{
+		MessageID: "msg", Emoji: "👍", IdempotencyKey: "key",
+	})
+	if err != nil || submission.OutboxID != "out" || !submission.Deduplicated {
+		t.Fatalf("SubmitReaction() = %+v, %v", submission, err)
+	}
+	if path != "POST /api/v1/outbox/reactions" {
+		t.Fatalf("request = %s", path)
+	}
+	// conversation_id and action are optional and omitted when empty.
+	if len(body) != 3 || body["message_id"] != "msg" || body["emoji"] != "👍" || body["idempotency_key"] != "key" {
+		t.Fatalf("body = %v", body)
+	}
+
+	empty := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"state": "queued"})
+	}))
+	if _, err := empty.SubmitReaction(context.Background(), ReactionSubmission{MessageID: "m", Emoji: "👍", IdempotencyKey: "k"}); err == nil {
+		t.Fatal("expected an error for a response without outbox_id")
+	}
+}
+
+// SetTranscript keeps the legacy store's rules on the wire: a nil model is
+// left out so the daemon keeps the stored one, an empty model is sent so the
+// daemon clears it, and an empty transcript is sent rather than dropped.
+func TestSetTranscriptKeepsTheModelRulesOnTheWire(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != http.MethodPost || r.URL.Path != "/api/transcript" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer secret" {
+			t.Errorf("Authorization = %q", got)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		bodies = append(bodies, body)
+		answer := map[string]any{"success": true, "message_id": body["message_id"], "transcript_length": 2}
+		if len(bodies) == 1 {
+			answer["transcript_model"] = "whisper"
+		}
+		json.NewEncoder(w).Encode(answer)
+	}))
+	client.Token = "secret"
+
+	empty := ""
+	saved, err := client.SetTranscript(context.Background(), "msg", "hi", nil)
+	if err != nil {
+		t.Fatalf("SetTranscript(nil model): %v", err)
+	}
+	if !saved.Success || saved.MessageID != "msg" || saved.TranscriptLength != 2 || saved.TranscriptModel == nil || *saved.TranscriptModel != "whisper" {
+		t.Fatalf("SetTranscript(nil model) = %+v", saved)
+	}
+	older, err := client.SetTranscript(context.Background(), "msg", "", &empty)
+	if err != nil {
+		t.Fatalf("SetTranscript(empty model): %v", err)
+	}
+	if older.TranscriptModel != nil {
+		t.Fatalf("an answer without transcript_model decoded as %q, want nil", *older.TranscriptModel)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if _, sent := bodies[0]["model"]; sent {
+		t.Fatalf("a nil model was sent: %v", bodies[0])
+	}
+	if model, sent := bodies[1]["model"]; !sent || model != "" {
+		t.Fatalf("an empty model was not sent as \"\": %v", bodies[1])
+	}
+	if transcript, sent := bodies[1]["transcript"]; !sent || transcript != "" {
+		t.Fatalf("an empty transcript was not sent as \"\": %v", bodies[1])
+	}
+
+	refused := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"error": "transcripts are not available while v2 is the serving store"})
+	}))
+	if _, err := refused.SetTranscript(context.Background(), "msg", "hi", nil); err == nil {
+		t.Fatal("expected a ResponseError for a refused transcript")
+	} else if responseErr, ok := AsResponseError(err); !ok || responseErr.StatusCode != http.StatusConflict {
+		t.Fatalf("SetTranscript() error = %v", err)
+	}
+}
+
+func TestReactDecodesTheQueuedAnswer(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "queued": true, "outbox_id": "out", "state": "not_dispatched"})
+	}))
+	result, err := client.React(context.Background(), "conv", "msg", "👍", "add", "")
+	if err != nil || result != (ReactResult{Success: true, Queued: true, OutboxID: "out", State: "not_dispatched"}) {
+		t.Fatalf("React() = %+v, %v", result, err)
+	}
+
+	refused := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]any{"success": false, "error": "send reaction: the transport refused the reaction"})
+	}))
+	if _, err := refused.React(context.Background(), "conv", "msg", "👍", "add", ""); err == nil {
+		t.Fatal("expected a ResponseError for a refused reaction")
+	} else if responseErr, ok := AsResponseError(err); !ok || responseErr.StatusCode != http.StatusBadGateway {
+		t.Fatalf("React() error = %v", err)
+	}
+
+	// A v2-primary daemon that stored the reaction and then rejected it says
+	// why; the caller gets that alongside the error.
+	rejected := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": false, "outbox_id": "out-rejected", "state": "rejected",
+			"error_class": "recipient_mismatch", "error_code": "send_reaction",
+			"error": "send reaction: the phone's thread for this conversation now names other people, so the app sent nothing",
+		})
+	}))
+	stored, err := rejected.React(context.Background(), "conv", "msg", "👍", "add", "")
+	if _, ok := AsResponseError(err); !ok ||
+		stored != (ReactResult{OutboxID: "out-rejected", State: "rejected", ErrorClass: "recipient_mismatch", ErrorCode: "send_reaction"}) {
+		t.Fatalf("React(rejected) = %+v, %v; want the stored intent with its error class and code", stored, err)
+	}
+}
+
+func TestMessageAttachmentReadsBytesHeadersAndLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != "/api/v1/messages/msg%2F1/attachments/3" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="Report.html"`)
+		w.Header().Set("X-Content-SHA256", "ABCDEF")
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "")
+
+	attachment, err := client.MessageAttachment(context.Background(), "msg/1", 3, 10)
+	if err != nil {
+		t.Fatalf("MessageAttachment(): %v", err)
+	}
+	if string(attachment.Data) != "0123456789" || attachment.Filename != "Report.html" ||
+		attachment.MIME != "application/octet-stream" || attachment.SHA256 != "abcdef" {
+		t.Fatalf("MessageAttachment() = %+v", attachment)
+	}
+	if _, err := client.MessageAttachment(context.Background(), "msg/1", 3, 9); err == nil || !strings.Contains(err.Error(), "exceeds 9 bytes") {
+		t.Fatalf("MessageAttachment(limit 9) error = %v, want the size limit", err)
+	}
+	if _, err := client.MessageAttachment(context.Background(), "other", 0, 10); !IsDeterministicRejection(err) {
+		t.Fatalf("MessageAttachment(unknown) error = %v, want a 404 ResponseError", err)
+	}
+	if got := client.attachmentHTTP().Timeout; got < attachmentTimeout {
+		t.Fatalf("attachment timeout = %v, want at least %v", got, attachmentTimeout)
+	}
+	if client.HTTP.Timeout != 10*time.Second {
+		t.Fatalf("attachment requests changed the client's default timeout to %v", client.HTTP.Timeout)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

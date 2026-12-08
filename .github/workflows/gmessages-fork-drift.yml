@@ -11,18 +11,23 @@ permissions:
 env:
   UPSTREAM_REPOSITORY: mautrix/gmessages
   UPSTREAM_BRANCH: main
-  UPSTREAM_BASE: 3433cc07d5ea9522309adad3a8c92ed5b08dc11d
+  UPSTREAM_BASE: 3c3a87849d0a1bebc415493927be0314ec7e245b
+  UPSTREAM_TAG: v0.2611.0
   AUTH_REFRESH_RETRY_COMMIT: 0b54a8fe65207f81d353ffe63f4d2549c2eb7976
   FORK_REPOSITORY: MaxGhenis/gmessages
   FORK_MODULE: github.com/MaxGhenis/gmessages
-  FORK_BRANCH: main
-  FORK_VERSION: v0.2602.1-0.20261009001900-100192cb3078
-  FORK_COMMIT: 100192cb3078739f7ed925730f7248eb18b6c340
-  EXPECTED_PATCH_COUNT: "2"
+  FORK_BRANCH: v0.2611-openmessage
+  FORK_VERSION: v0.2611.1-0.20261204221859-e9eecc33d04a
+  FORK_COMMIT: e9eecc33d04aa652f809bd9e1dcc0213f6bfcbca
+  EXPECTED_PATCH_COUNT: "6"
   # Subjects of the carried patches, oldest first, one per line.
   EXPECTED_PATCHES: |-
-    Add ListConversationsWithCursor for paginated conversation listing
     libgm: don't complete data requests with payload-less frames
+    libgm: allow configuring ResponseHardTimeout per client
+    libgm: preserve relay/phone-wait outcomes, ping/gaia cleanup, and response handoff
+    libgm: update random-sequence oracle for post-account bare headers
+    libgm: centralize wait result precedence and surface 401 before body read
+    libgm: scope fast-fail 401 to relay RPCs and guard nil waiter in tie test
 
 jobs:
   drift:
@@ -58,6 +63,19 @@ jobs:
             "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
           git fetch --quiet --no-tags fork \
             "+refs/heads/${FORK_BRANCH}:refs/remotes/fork/${FORK_BRANCH}"
+
+          # Go's module fetcher validates the pseudo-version's preceding tag
+          # (e.g. v0.2611.0 for v0.2611.1-0.*) against tags on the fork repo.
+          # Prefer the peeled commit SHA for annotated tags; fall back to the
+          # direct ref for lightweight tags.
+          fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}^{}" | awk 'NR==1{print $1}')"
+          if [ -z "${fork_tag_target}" ]; then
+            fork_tag_target="$(git ls-remote fork "refs/tags/${UPSTREAM_TAG}" | awk 'NR==1{print $1}')"
+          fi
+          if [ "${fork_tag_target}" != "${UPSTREAM_BASE}" ]; then
+            echo "::error::Fork ${FORK_REPOSITORY} tag ${UPSTREAM_TAG} resolved to '${fork_tag_target:-<missing>}', want ${UPSTREAM_BASE}."
+            exit 1
+          fi
 
           upstream_ref="refs/remotes/upstream/${UPSTREAM_BRANCH}"
           for commit in "${UPSTREAM_BASE}" "${AUTH_REFRESH_RETRY_COMMIT}" "${FORK_COMMIT}"; do

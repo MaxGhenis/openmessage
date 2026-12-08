@@ -601,7 +601,7 @@ type instanceLock struct {
 }
 
 func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +609,14 @@ func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock,
 		_ = file.Close()
 		return nil, lockErr
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	info, err := file.Stat()
+	if err != nil {
+		return closeWithError(err)
+	}
+	if !info.Mode().IsRegular() {
+		return closeWithError(fmt.Errorf("instance lock path %s is not a regular file", path))
+	}
+	if err := file.Chmod(0o600); err != nil {
 		return closeWithError(err)
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {

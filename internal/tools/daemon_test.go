@@ -31,6 +31,21 @@ func v2DaemonHandler(t *testing.T, deliveryState string) http.Handler {
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
 	})
+	mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode new-conversation: %v", err)
+		}
+		if request["phone_number"] == "" {
+			http.Error(w, `{"error":"phone_number is required"}`, http.StatusBadRequest)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"conversation_id": "11111111111111111111111111111111",
+			"name":            request["phone_number"],
+			"source_platform": request["platform"],
+		})
+	})
 	mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -206,13 +221,260 @@ func TestDaemonSendToConversationLegacyDaemon(t *testing.T) {
 
 func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 	options := Options{Daemon: daemonClientFor(t, v2DaemonHandler(t, "confirmed"))}
-	handler := daemonSendMessageHandler(options)
 
-	t.Run("whatsapp recipient", func(t *testing.T) {
+	t.Run("whatsapp and signal typed recipients resolve canonical v2 ids via daemon", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			platform      string
+			recipient     string
+			wantEnsureArg string
+			wantV2ID      string
+		}{
+			{
+				name:          "whatsapp phone",
+				platform:      "whatsapp",
+				recipient:     "+15555550100",
+				wantEnsureArg: "whatsapp:15555550100@s.whatsapp.net",
+				wantV2ID:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			},
+			{
+				name:          "whatsapp lid",
+				platform:      "whatsapp",
+				recipient:     "whatsapp:999000111@lid",
+				wantEnsureArg: "whatsapp:999000111@lid",
+				wantV2ID:      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			},
+			{
+				name:          "whatsapp group",
+				platform:      "whatsapp",
+				recipient:     "whatsapp:1203630000@g.us",
+				wantEnsureArg: "whatsapp:1203630000@g.us",
+				wantV2ID:      "cccccccccccccccccccccccccccccccc",
+			},
+			{
+				name:          "signal aci",
+				platform:      "signal",
+				recipient:     "8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
+				wantEnsureArg: "signal:8f31e572-719f-4e4a-a77c-d5f4b8607ce6",
+				wantV2ID:      "dddddddddddddddddddddddddddddddd",
+			},
+			{
+				name:          "signal group",
+				platform:      "signal",
+				recipient:     "signal-group:group-alpha=",
+				wantEnsureArg: "signal-group:group-alpha=",
+				wantV2ID:      "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotEnsureRecipient, gotEnsurePlatform, submittedConvID string
+				mux := http.NewServeMux()
+				mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+				})
+				mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+					var req map[string]string
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Errorf("decode new-conversation: %v", err)
+					}
+					gotEnsureRecipient = req["recipient"]
+					gotEnsurePlatform = req["platform"]
+					json.NewEncoder(w).Encode(map[string]any{
+						"conversation_id": tc.wantV2ID,
+						"name":            tc.name,
+						"source_platform": tc.platform,
+					})
+				})
+				mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+					var req map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Errorf("decode submission: %v", err)
+					}
+					submittedConvID, _ = req["conversation_id"].(string)
+					if submittedConvID != tc.wantV2ID {
+						http.Error(w, "raw remote ID rejected", http.StatusNotFound)
+						return
+					}
+					json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+				})
+				mux.HandleFunc("/api/v1/outbox/out-1", func(w http.ResponseWriter, r *http.Request) {
+					json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "confirmed"})
+				})
+
+				h := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux)})
+				req := mcp.CallToolRequest{}
+				req.Params.Arguments = map[string]any{
+					"recipient": tc.recipient,
+					"platform":  tc.platform,
+					"message":   "hi",
+				}
+				result, err := h(context.Background(), req)
+				if err != nil {
+					t.Fatalf("handler: %v", err)
+				}
+				if result.IsError {
+					t.Fatalf("expected success, got %+v", result)
+				}
+				if gotEnsureRecipient != tc.wantEnsureArg || gotEnsurePlatform != tc.platform {
+					t.Fatalf("ensure = (%q, %q), want (%q, %q)", gotEnsureRecipient, gotEnsurePlatform, tc.wantEnsureArg, tc.platform)
+				}
+				if submittedConvID != tc.wantV2ID {
+					t.Fatalf("submitted conversation_id = %q, want %q", submittedConvID, tc.wantV2ID)
+				}
+			})
+		}
+	})
+
+	t.Run("sms resolves mode-incompatible cached legacy id through daemon in v2-primary mode", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("create db: %v", err)
+		}
+		t.Cleanup(func() { store.Close() })
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: "2655",
+			Name:           "Alex Rivera",
+			Participants:   `[{"name":"Alex Rivera","number":"+15555550101"}]`,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed legacy sms conversation: %v", err)
+		}
+		const canonicalV2ID = "0123456789abcdef0123456789abcdef"
+		var submittedConvID string
+		var ensured bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			ensured = true
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": canonicalV2ID, "name": "Alex Rivera", "source_platform": "sms"})
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			submittedConvID, _ = req["conversation_id"].(string)
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+		})
+		mux.HandleFunc("/api/v1/outbox/out-1", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "confirmed"})
+		})
+
+		h := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux), Reads: store})
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"recipient": "+15555550101", "message": "hi"}
+		result, err := h(context.Background(), req)
+		if err != nil {
+			t.Fatalf("handler: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("expected success, got %+v", result)
+		}
+		if !ensured || submittedConvID != canonicalV2ID {
+			t.Fatalf("ensured=%v submittedConvID=%q, want true/%q", ensured, submittedConvID, canonicalV2ID)
+		}
+	})
+
+	t.Run("empty daemon ensure response sends zero outbox requests", func(t *testing.T) {
+		sendCalls := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": "", "name": "Empty"})
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			sendCalls++
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+		})
+
+		h := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux)})
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"recipient": "+15555550101", "platform": "whatsapp", "message": "hi"}
+		result, err := h(context.Background(), req)
+		if err != nil {
+			t.Fatalf("handler: %v", err)
+		}
+		if !result.IsError {
+			t.Fatalf("expected error on empty conversation_id, got %+v", result)
+		}
+		if sendCalls != 0 {
+			t.Fatalf("sendCalls = %d, want 0", sendCalls)
+		}
+	})
+
+	t.Run("non-canonical daemon ensure response in v2-primary mode sends zero outbox requests", func(t *testing.T) {
+		sendCalls := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": "2655", "name": "Pre-PR Daemon Legacy ID"})
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			sendCalls++
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+		})
+
+		h := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux)})
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = map[string]any{"recipient": "+15555550101", "platform": "whatsapp", "message": "hi"}
+		result, err := h(context.Background(), req)
+		if err != nil {
+			t.Fatalf("handler: %v", err)
+		}
+		if !result.IsError {
+			t.Fatalf("expected error on non-canonical conversation_id in v2-primary mode, got %+v", result)
+		}
+		if sendCalls != 0 {
+			t.Fatalf("sendCalls = %d, want 0", sendCalls)
+		}
+	})
+
+	t.Run("sms without existing conversation creates via daemon", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("create db: %v", err)
+		}
+		t.Cleanup(func() { store.Close() })
+		const wantNewV2ID = "22222222222222222222222222222222"
+		var submittedConvID string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode new-conversation: %v", err)
+			}
+			if req["phone_number"] != "+16505550100" || req["platform"] != "sms" {
+				t.Errorf("new-conversation payload = %v", req)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": wantNewV2ID, "name": "New Contact"})
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode submission: %v", err)
+			}
+			submittedConvID, _ = req["conversation_id"].(string)
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "queued"})
+		})
+		mux.HandleFunc("/api/v1/outbox/out-1", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"outbox_id": "out-1", "state": "confirmed"})
+		})
+		handler := daemonSendMessageHandler(Options{
+			Daemon: daemonClientFor(t, mux),
+			Reads:  store,
+		})
+
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{
 			"recipient": "+16505550100",
-			"platform":  "whatsapp",
 			"message":   "hi",
 		}
 		result, err := handler(context.Background(), req)
@@ -220,36 +482,10 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 			t.Fatalf("handler: %v", err)
 		}
 		if result.IsError {
-			t.Fatalf("expected success, got %+v", result)
+			t.Fatalf("expected brand-new SMS send to succeed via daemon /api/new-conversation, got %+v", result)
 		}
-	})
-
-	t.Run("sms without existing conversation", func(t *testing.T) {
-		store, err := db.New(":memory:")
-		if err != nil {
-			t.Fatalf("create db: %v", err)
-		}
-		t.Cleanup(func() { store.Close() })
-		withReads := options
-		withReads.Reads = store
-		handler := daemonSendMessageHandler(withReads)
-
-		req := mcp.CallToolRequest{}
-		req.Params.Arguments = map[string]any{
-			"recipient": "+16505550100",
-			"message":   "hi",
-		}
-		result, err := handler(context.Background(), req)
-		if err != nil {
-			t.Fatalf("handler: %v", err)
-		}
-		if !result.IsError {
-			t.Fatal("expected error result for a brand-new SMS thread in client mode")
-		}
-		payload := structuredMap(t, result)
-		message, _ := payload["error"].(string)
-		if !strings.Contains(message, "no existing SMS conversation") {
-			t.Fatalf("sms error = %q", message)
+		if submittedConvID != wantNewV2ID {
+			t.Fatalf("submitted conversation_id = %q, want %s", submittedConvID, wantNewV2ID)
 		}
 	})
 
@@ -271,9 +507,21 @@ func TestDaemonSendMessageResolvesPlatformsWithoutTransports(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seed conversation: %v", err)
 		}
-		withReads := options
-		withReads.Reads = store
-		handler := daemonSendMessageHandler(withReads)
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true, "connected": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"error":"not connected"}`, http.StatusServiceUnavailable)
+		})
+		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("must not send to straddling conversation")
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		})
+		handler := daemonSendMessageHandler(Options{
+			Daemon: daemonClientFor(t, mux),
+			Reads:  store,
+		})
 
 		req := mcp.CallToolRequest{}
 		req.Params.Arguments = map[string]any{
