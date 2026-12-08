@@ -5584,7 +5584,7 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
     ...fillerRows,
   ];
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Filler 144' })).toBeVisible();
+  await expect(page.locator('#messages-area .msg .msg-body', { hasText: /^Filler 144$/ })).toBeVisible();
 
   let releaseSecondPost;
   const secondPostGate = new Promise(resolve => { releaseSecondPost = resolve; });
@@ -6095,13 +6095,16 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   // 1. Upload a real video so e2e-server stores it, then reload with IntersectionObserver
   // stubbed so the video stays deferred (no src hydrated) before download.
   await openConversation(page, 'Taylor Price');
+  const initialMsgCount = await page.locator('#messages-area .msg').count();
   await page.locator('#file-input').setInputFiles({
     name: 'deferred-clip.webm',
     mimeType: 'video/webm',
     buffer: tinyWebM,
   });
   await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg')).toHaveCount(initialMsgCount + 1);
   const sentVideoMsg = page.locator('#messages-area .msg').last();
+  await expect(sentVideoMsg).toHaveAttribute('data-msg-id', /^(?!tmp_).+/);
   await expect(sentVideoMsg.locator('video[src*="/api/media/"]')).toBeVisible();
   const uploadedWebmMsgID = await sentVideoMsg.getAttribute('data-msg-id');
 
@@ -6112,7 +6115,9 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
     buffer: tinyMP4,
   });
   await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg')).toHaveCount(initialMsgCount + 2);
   const sentMP4Msg = page.locator('#messages-area .msg').last();
+  await expect(sentMP4Msg).toHaveAttribute('data-msg-id', /^(?!tmp_).+/);
   await expect(sentMP4Msg.locator('video[src*="/api/media/"]')).toBeVisible();
   const uploadedMP4MsgID = await sentMP4Msg.getAttribute('data-msg-id');
 
