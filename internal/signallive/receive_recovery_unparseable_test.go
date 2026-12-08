@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -443,6 +444,9 @@ func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *test
 	}
 
 	exit := bridge.runReceiveLoop(ctx, "+15551230000", false, nil)
+	// Join background startup goroutines (e.g. refreshContacts) before
+	// inspecting logBuf or restoring package-level stubs.
+	bridge.Close()
 	if exit.Kind != "" || !errors.Is(exit.Err, context.Canceled) {
 		t.Fatalf("runReceiveLoop exit = %+v, want clean cancel (no forced reconnect on idle lone-brace timeouts)", exit)
 	}
@@ -452,5 +456,77 @@ func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *test
 	}
 	if !strings.Contains(logBuf.String(), `"stderr_shapes":["WARN ReceiveHelper"]`) {
 		t.Fatalf("expected stderr_shapes in fragment warning log, got: %s", logBuf.String())
+	}
+}
+
+func TestCoalesceReceiveOutputHandlesSameLineExtraKeyAndEnvelope(t *testing.T) {
+	// Complete multi-line object with an extra key and "envelope" on the same line.
+	complete := "{\n  \"extra\": true, \"envelope\": {\"sourceNumber\": \"+15551230001\", \"timestamp\": 1700000000123, \"dataMessage\": {\"message\": \"hello\"}}\n}\n"
+	entries := coalesceReceiveOutput([]byte(complete))
+	var found bool
+	for _, entry := range entries {
+		trimmed := bytes.TrimSpace(entry)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if bytes.HasPrefix(trimmed, []byte("{")) && bytes.Contains(trimmed, []byte(`"envelope"`)) && bytes.HasSuffix(trimmed, []byte("}")) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected coalesced complete multi-line envelope with same-line extra key, got %q", entries)
+	}
+
+	// Truncated multi-line object with an extra key and "envelope" on the same line.
+	truncated := "{\n  \"extra\": true, \"envelope\": {\"sourceNumber\": \"+15551230001\", \"timestamp\": 1700"
+	truncEntries := coalesceReceiveOutput([]byte(truncated))
+	if len(truncEntries) != 1 || !bytes.Contains(truncEntries[0], []byte(`"envelope"`)) {
+		t.Fatalf("expected coalesced truncated multi-line envelope with same-line extra key, got %q", truncEntries)
+	}
+
+	// Non-envelope object with nested "envelope" field must still NOT coalesce.
+	nonEnvelope := "{\n  \"nested\": {\"envelope\": true}\n}\n"
+	nonEntries := coalesceReceiveOutput([]byte(nonEnvelope))
+	if len(nonEntries) < 3 {
+		t.Fatalf("nested non-envelope object should not coalesce, got %q", nonEntries)
+	}
+}
+
+func TestConcurrentDrainReceiveWALDoesNotDuplicateAbandonedBatch(t *testing.T) {
+	configDir := t.TempDir()
+	bridge := &Bridge{
+		logger:    zerolog.Nop(),
+		configDir: configDir,
+		account:   "+15551230000",
+	}
+	batchPath := filepath.Join(configDir, "signal-receive-wal.1700000000000000000.1.ndjson")
+	rec := signalReceiveRecoveryRecord{
+		Account: "+15551230000",
+		Raw:     `{"envelope":{"sourceNumber":"+15551230001","timestamp":1700000000123`,
+	}
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	if err := os.WriteFile(batchPath, append(encoded, '\n'), 0o600); err != nil {
+		t.Fatalf("write batch WAL: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bridge.drainReceiveWAL("+15551230000")
+		}()
+	}
+	wg.Wait()
+
+	status := bridge.receiveRecoveryStatus()
+	if status == nil || status.TruncatedCount != 1 {
+		t.Fatalf("concurrent drainReceiveWAL recorded TruncatedCount = %+v, want exactly 1", status)
+	}
+	if _, err := os.Stat(batchPath); !os.IsNotExist(err) {
+		t.Fatalf("expected batch WAL to be removed after drain, stat err = %v", err)
 	}
 }

@@ -256,6 +256,10 @@ func decodeTopLevelMultilineEnvelope(rawLines [][]byte, idx int) (json.RawMessag
 	return trimmedObj, newlines, bytes.TrimSpace(rest), true
 }
 
+func isSignalEnvelopeTopLevelKey(key string) bool {
+	return key == "envelope" || key == "account" || key == "result"
+}
+
 func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 	if !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
 		return false
@@ -267,57 +271,127 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 	if next >= len(rawLines) {
 		return false
 	}
-	nextTrimmed := bytes.TrimSpace(rawLines[next])
-	if signalEnvelopeFieldLinePat.Match(nextTrimmed) || isTruncatedEnvelopeKeyPrefix(nextTrimmed) {
-		return true
+	// Collect contiguous candidate lines up to the first log/stack/top-level-envelope
+	// boundary, then scan top-level JSON keys at depth 1 across arbitrary line
+	// layouts (e.g. `{\n  "extra": true, "envelope": {"timestamp": 1700` or
+	// `{\n  "extra": true, "env`) while still ignoring non-envelope objects such
+	// as `{\n  "error": "synthetic"\n}` or nested `"envelope"` fields.
+	var buf bytes.Buffer
+	for k := next; k < len(rawLines); k++ {
+		trimmed := bytes.TrimSpace(rawLines[k])
+		if len(trimmed) == 0 {
+			continue
+		}
+		if signalLogLinePrefix.Match(trimmed) || signalStackLinePrefix.Match(trimmed) ||
+			signalTopLevelEnvelopePat.Match(trimmed) || isCompleteTopLevelEnvelopeLine(trimmed) {
+			break
+		}
+		if buf.Len() > 0 {
+			buf.WriteByte('\n')
+		}
+		buf.Write(trimmed)
 	}
-	// Also recognize a pretty-printed Signal envelope (complete or cut off)
-	// whose first key is an unknown/extra field (e.g.
-	// `{\n  "extra": true,\n  "envelope": {"timestamp": 1700`) while still
-	// ignoring non-envelope objects such as `{\n  "error": "synthetic"\n}`.
-	if len(nextTrimmed) == 0 || nextTrimmed[0] != '"' {
+	data := buf.Bytes()
+	if len(data) == 0 {
 		return false
 	}
 	depth := 1
-	for k := next; k < len(rawLines); k++ {
-		line := bytes.TrimSpace(rawLines[k])
-		if len(line) == 0 {
-			continue
-		}
-		if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) ||
-			signalTopLevelEnvelopePat.Match(line) || isCompleteTopLevelEnvelopeLine(line) {
-			return false
-		}
-		if depth == 1 && (signalEnvelopeFieldLinePat.Match(line) || isTruncatedEnvelopeKeyPrefix(line)) {
-			return true
-		}
-		delta, inString, _ := jsonBraceDelta(line, false, false)
-		depth += delta
-		if inString || depth <= 0 {
-			return false
+	expectKey := true
+	for i := 0; i < len(data); {
+		b := data[i]
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '{', '[':
+			depth++
+			expectKey = b == '{'
+			i++
+		case '}', ']':
+			depth--
+			if depth <= 0 {
+				return false
+			}
+			expectKey = false
+			i++
+		case ',':
+			if depth == 1 {
+				expectKey = true
+			}
+			i++
+		case ':':
+			if depth == 1 {
+				expectKey = false
+			}
+			i++
+		case '"':
+			start := i
+			i++
+			escaped := false
+			closed := false
+			for i < len(data) {
+				c := data[i]
+				if c == '\n' {
+					break
+				}
+				i++
+				if escaped {
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				// Truncated mid-string: only counts as a truncated envelope key
+				// when expecting a top-level object key at depth 1.
+				return depth == 1 && expectKey && isTruncatedEnvelopeKeyPrefix(data[start:i])
+			}
+			if depth == 1 && expectKey {
+				var key string
+				if err := json.Unmarshal(data[start:i], &key); err == nil && isSignalEnvelopeTopLevelKey(key) {
+					j := i
+					for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
+						j++
+					}
+					if j >= len(data) || data[j] == ':' {
+						return true
+					}
+				}
+				expectKey = false
+			}
+		default:
+			if depth == 1 && expectKey {
+				return false
+			}
+			i++
 		}
 	}
 	return false
 }
 
 // coalesceReceiveOutput splits receive output into logical entries. Normally
-// each newline-delimited line is one entry, except when a lone "{" line is
-// followed (skipping blank lines) by a top-level Signal receive payload field
-// ("envelope", "account", or "result"), a cut-off prefix of one, or a valid
-// multi-line JSON object containing top-level "envelope"/"result". Valid
-// multi-line JSON objects are framed with json.Decoder so arbitrary nested
-// objects (including nested "{" lines or fields named "result") stay intact;
-// truncated objects stop before the next top-level envelope, log/stack line,
-// or after an unterminated JSON string.
+// each newline-delimited line is one entry, except when a lone "{" line starts
+// a valid multi-line JSON object containing top-level "envelope"/"result" or
+// a cut-off/malformed multi-line Signal receive payload ("envelope", "account",
+// or "result"). Valid multi-line JSON objects are framed directly with
+// json.Decoder regardless of line layout so arbitrary nested objects and
+// multi-key lines stay intact; truncated objects stop before the next top-level
+// envelope, log/stack line, or after an unterminated JSON string.
 func coalesceReceiveOutput(output []byte) [][]byte {
 	rawLines := bytes.Split(output, []byte("\n"))
 	entries := make([][]byte, 0, len(rawLines))
 	for i := 0; i < len(rawLines); i++ {
-		if !startsMultilineEnvelopeAt(rawLines, i) {
+		if !bytes.Equal(bytes.TrimSpace(rawLines[i]), []byte("{")) {
 			entries = append(entries, rawLines[i])
 			continue
 		}
-		// Fast exact framing for valid multi-line JSON objects.
+		// Fast exact framing for valid multi-line JSON objects regardless of line layout.
 		if rawObj, newlines, trailing, ok := decodeTopLevelMultilineEnvelope(rawLines, i); ok {
 			entries = append(entries, rawObj)
 			if len(trailing) > 0 {
@@ -326,6 +400,10 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 			} else {
 				i += newlines
 			}
+			continue
+		}
+		if !startsMultilineEnvelopeAt(rawLines, i) {
+			entries = append(entries, rawLines[i])
 			continue
 		}
 		// Valid JSON object whose first key matched "envelope"/"account"/"result"
@@ -887,6 +965,7 @@ type Bridge struct {
 	commandMu   commandGate
 	recoveryMu  sync.Mutex
 	walActiveMu sync.Mutex
+	walReplayMu sync.Mutex
 	activeWALs  map[string]struct{}
 
 	store     *db.Store
@@ -2831,6 +2910,12 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
+	// Serialize startup WAL drains across reconnect generations without
+	// blocking live batch WAL writes (which only touch walActiveMu), so two
+	// overlapping drains can never replay and remove the same abandoned batch
+	// WAL twice.
+	b.walReplayMu.Lock()
+	defer b.walReplayMu.Unlock()
 	paths := []string{b.receiveWALPath()}
 	if dirEntries, err := os.ReadDir(b.configDir); err == nil {
 		for _, entry := range dirEntries {
