@@ -6377,6 +6377,7 @@ body::after {
   let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
   let outboxRefreshTimerIsRetry = false;
+  let outboxClockTimer = null;
   let outboxRefreshNeedSeq = 0;
   let outboxFailedGen = 0;
   let outboxRequestID = 0;
@@ -14102,9 +14103,9 @@ body::after {
     ], { type: 'schedule' });
   }
 
-  function formatScheduledWhen(ts) {
+  function formatScheduledWhen(ts, nowMs = Date.now()) {
     const d = new Date(ts);
-    const now = new Date();
+    const now = new Date(nowMs);
     const opts = { hour: 'numeric', minute: '2-digit' };
     const tomorrow = new Date(now); tomorrow.setDate(now.getDate() + 1);
     if (d.toDateString() === now.toDateString()) return `Today ${d.toLocaleTimeString([], opts)}`;
@@ -14262,11 +14263,16 @@ body::after {
     const convoId = activeConvoId;
     try {
       const resp = await fetch(API + `/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      if (resp.ok && $scheduledStrip && activeConvoId === convoId) {
-        const btn = Array.from($scheduledStrip.querySelectorAll('.scheduled-item-cancel'))
-          .find(el => el.dataset.id === String(id));
-        const itemEl = btn && btn.closest ? btn.closest('.scheduled-item') : null;
-        if (itemEl) itemEl.remove();
+      if (resp.ok && activeConvoId === convoId) {
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = null;
+        scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
+        if ($scheduledStrip) {
+          const btn = Array.from($scheduledStrip.querySelectorAll('.scheduled-item-cancel'))
+            .find(el => el.dataset.id === String(id));
+          const itemEl = btn && btn.closest ? btn.closest('.scheduled-item') : null;
+          if (itemEl) itemEl.remove();
+        }
       }
     } catch (err) { /* ignore */ }
     if (activeConvoId === convoId) {
@@ -14375,7 +14381,7 @@ body::after {
       ? `Reaction ${String(row && row.summary || '').trim()}`.trim()
       : (String(row && row.summary || '').trim() || (kind === 'media' ? 'Attachment' : 'Message'));
     const time = view.timeMS > 0
-      ? `${view.timePrefix} ${formatScheduledWhen(view.timeMS)}`
+      ? `${view.timePrefix} ${formatScheduledWhen(view.timeMS, now)}`
       : '';
     const attemptCount = Number(row && row.attempt_count || 0);
     const errorClass = String(row && row.error_class || '').trim();
@@ -14409,8 +14415,30 @@ body::after {
     </section>`;
   }
 
+  function scheduleOutboxClockRefresh(rows, now) {
+    clearTimeout(outboxClockTimer);
+    outboxClockTimer = null;
+    if (!rows.length || state.v2Primary !== true) return;
+    const nowDate = new Date(now);
+    const nextMidnight = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1).getTime() + 50;
+    let nextTickAt = nextMidnight;
+    for (const row of rows) {
+      const scheduledForMS = Number(row && row.scheduled_for_ms || 0);
+      if (String(row && row.state || '').trim().toLowerCase() === 'queued' && scheduledForMS > now) {
+        nextTickAt = Math.min(nextTickAt, scheduledForMS + 50);
+      }
+    }
+    const delay = Math.max(250, Math.min(nextTickAt - now, 60000));
+    outboxClockTimer = setTimeout(() => {
+      outboxClockTimer = null;
+      renderOutboxTray();
+    }, delay);
+  }
+
   function renderOutboxTray() {
+    const now = Date.now();
     const rows = visibleOutboxRows();
+    scheduleOutboxClockRefresh(rows, now);
     if ($outboxToggleBtn) {
       const expanded = $outboxToggleBtn.getAttribute('aria-expanded') === 'true';
       $outboxToggleBtn.title = expanded
@@ -14429,7 +14457,6 @@ body::after {
     }
     if (!$outboxTrayContent) return;
 
-    const now = Date.now();
     const scheduled = [];
     const inflight = [];
     rows.forEach(row => {
