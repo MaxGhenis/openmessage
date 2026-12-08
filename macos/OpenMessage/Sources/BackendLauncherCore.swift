@@ -151,14 +151,13 @@ final class BackendLauncherCore {
         }
     }
 
-    /// Non-blocking SIGTERM used by BackendManager.stop(), preserving its
-    /// existing UI behavior.
+    /// Sends SIGTERM without blocking. Keep the handle so a subsequent launch
+    /// can wait for the process to exit.
     func terminate() {
         guard let process else { return }
         if process.isRunning {
             process.terminate()
         }
-        self.process = nil
     }
 
     /// Sends SIGTERM and waits only until the supplied deadline. A timeout does
