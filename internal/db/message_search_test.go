@@ -879,8 +879,10 @@ func TestSearchIndexedQueryChecksDirtyInSameSnapshot(t *testing.T) {
 
 // An older binary (such as v0.2.9) rebuilding the legacy messages_fts table in
 // separate commits must never touch messages_fts_v2 or drop search results.
-// On upgrade/rebuild, the legacy messages_fts table is dropped so revoked or
-// deleted plaintext bodies are not retained in messages_fts_content.
+// Legacy messages_fts is preserved so a concurrently running v0.2.9 daemon
+// keeps saving messages, while current-build deletes/edits and rebuilds scrub
+// stale plaintext from legacy messages_fts best-effort without letting a
+// damaged legacy index block store open.
 func TestSearchIsolatedFromLegacyFTSTableRebuild(t *testing.T) {
 	store := routeStore(t)
 	// Simulate v0.2.9 creating and emptying the old messages_fts table without
@@ -888,32 +890,106 @@ func TestSearchIsolatedFromLegacyFTSTableRebuild(t *testing.T) {
 	for _, stmt := range []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
 		`INSERT INTO messages_fts(message_id, body) VALUES ('revoked', 'secret revoked body')`,
-		`DELETE FROM messages_fts`,
+		`INSERT INTO messages_fts(message_id, body) VALUES ('m3999', 'filler text number 3999 zebra')`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
-			t.Fatalf("simulate legacy messages_fts clear (%s): %v", stmt, err)
+			t.Fatalf("simulate legacy messages_fts (%s): %v", stmt, err)
 		}
 	}
-	got, err := store.SearchMessagesFiltered("zebra", SearchFilter{})
-	if err != nil {
-		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	// Deleting a message scrubs it from both messages_fts_v2 and legacy messages_fts.
+	if err := store.DeleteMessageByID("m3999"); err != nil {
+		t.Fatalf("DeleteMessageByID(m3999): %v", err)
 	}
-	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
-		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	var legacyM3999 int
+	if err := store.db.QueryRow(`SELECT count(*) FROM messages_fts WHERE message_id = 'm3999'`).Scan(&legacyM3999); err != nil {
+		t.Fatalf("check legacy messages_fts delete: %v", err)
 	}
-	// Rebuilding retires the legacy messages_fts table cleanly.
+	if legacyM3999 != 0 {
+		t.Fatalf("deleted m3999 still present in legacy messages_fts")
+	}
+	// Rebuilding preserves legacy messages_fts for concurrent v0.2.9 writers while
+	// scrubbing orphaned rows whose message_id is no longer in messages.
 	if _, err := store.db.Exec(`UPDATE search_index_state SET dirty = 1 WHERE id = 1`); err != nil {
 		t.Fatalf("mark dirty: %v", err)
 	}
 	if err := store.rebuildFTS(); err != nil {
 		t.Fatalf("rebuildFTS(): %v", err)
 	}
-	var legacyExists int
+	var legacyExists, legacyOrphan int
 	if err := store.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'messages_fts'`).Scan(&legacyExists); err != nil {
-		t.Fatalf("check legacy messages_fts: %v", err)
+		t.Fatalf("check legacy messages_fts exists: %v", err)
 	}
-	if legacyExists != 0 {
-		t.Fatalf("legacy messages_fts still exists after rebuild")
+	if legacyExists != 1 {
+		t.Fatalf("legacy messages_fts was dropped, breaking concurrent v0.2.9 writers")
+	}
+	if err := store.db.QueryRow(`SELECT count(*) FROM messages_fts WHERE message_id = 'revoked'`).Scan(&legacyOrphan); err != nil {
+		t.Fatalf("check legacy orphan scrubbed: %v", err)
+	}
+	if legacyOrphan != 0 {
+		t.Fatalf("orphaned revoked body still present in legacy messages_fts after rebuild")
+	}
+	// Search on messages_fts_v2 remains intact even when legacy messages_fts is cleared.
+	if _, err := store.db.Exec(`DELETE FROM messages_fts`); err != nil {
+		t.Fatalf("clear legacy messages_fts: %v", err)
+	}
+	got, err := store.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	}
+	if want := []string{"m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	}
+}
+
+// A damaged legacy messages_fts table (e.g. missing messages_fts_config) must
+// never block opening the store or rebuilding messages_fts_v2.
+func TestSearchOpenSucceedsWithDamagedLegacyFTS(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if !store.ftsEnabled {
+		store.Close()
+		t.Skip("fts index not enabled in this sqlite build")
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           "intact zebra message",
+		TimestampMS:    1000,
+	}); err != nil {
+		store.Close()
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
+		`PRAGMA writable_schema = ON`,
+		`DELETE FROM sqlite_master WHERE name = 'messages_fts_config'`,
+		`PRAGMA writable_schema = OFF`,
+		`UPDATE search_index_state SET dirty = 1 WHERE id = 1`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			store.Close()
+			t.Fatalf("damage legacy fts (%s): %v", stmt, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	reopened, err := New(path)
+	if err != nil {
+		t.Fatalf("New(reopen with damaged legacy messages_fts): %v", err)
+	}
+	defer reopened.Close()
+
+	got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	}
+	if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
 	}
 }
 

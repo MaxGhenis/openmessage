@@ -544,11 +544,8 @@ func (s *Store) enableFTS() error {
 		if !isRecoverableFTSError(err) {
 			return nil
 		}
-		if dropErr := s.dropFTSArtifacts(); dropErr != nil {
-			return fmt.Errorf("recover messages search index: %w", dropErr)
-		}
-		if rebuildErr := s.rebuildFTS(); rebuildErr != nil {
-			return fmt.Errorf("recover messages search index: %w", rebuildErr)
+		if recoverErr := s.recoverFTS(); recoverErr != nil {
+			return fmt.Errorf("recover messages search index: %w", recoverErr)
 		}
 	}
 	return nil
@@ -669,6 +666,19 @@ func markSearchIndexCleanTx(tx *sql.Tx) error {
 	return err
 }
 
+// legacyFTSExistsTx reports whether the legacy v0.2.9 messages_fts virtual
+// table is present in sqlite_master. We never drop it (a running v0.2.9 daemon
+// still writes to it inside message transactions), and we scrub edits/deletes
+// from it on a best-effort basis so revoked/deleted plaintext does not linger
+// in messages_fts_content while damaged legacy artifacts can never block open.
+func legacyFTSExistsTx(tx *sql.Tx) bool {
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'`).Scan(&exists); err != nil {
+		return false
+	}
+	return exists == 1
+}
+
 // rebuildSearchIndexTx repopulates the search index from messages inside tx,
 // so no reader, and no later open after a crash, sees it empty or half built.
 // It drops and recreates the table rather than deleting its rows: on 80,000
@@ -676,7 +686,6 @@ func markSearchIndexCleanTx(tx *sql.Tx) error {
 // 1 s that indexing them again takes.
 func rebuildSearchIndexTx(tx *sql.Tx) error {
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS messages_fts`,
 		`DROP TABLE IF EXISTS ` + searchIndexTable,
 		searchIndexDDL,
 		`INSERT INTO ` + searchIndexTable + `(message_id, body) SELECT message_id, body FROM messages`,
@@ -684,6 +693,12 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("rebuild messages search index: %w", err)
 		}
+	}
+	// Best-effort scrub of any orphaned/revoked rows in the legacy v0.2.9
+	// messages_fts table without dropping it (keeping concurrent v0.2.9 writers
+	// working and never failing if legacy FTS artifacts are damaged).
+	if legacyFTSExistsTx(tx) {
+		_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id NOT IN (SELECT message_id FROM messages)`)
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO search_index_state (id, version, dirty) VALUES (1, ?, 0)
@@ -694,14 +709,33 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 	return nil
 }
 
-func (s *Store) dropFTSArtifacts() error {
-	// Invalidate search_index_state BEFORE dropping the index tables so a
-	// concurrent opener can never observe an empty replacement table paired
-	// with a clean marker, even if a subsequent drop fails.
-	if _, err := s.db.Exec(`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "no such table") {
-			return err
+// recoverFTS serializes marker invalidation, corrupt artifact removal, and
+// full repopulation inside a single write transaction so no concurrent opener
+// or reader can ever observe an empty replacement table paired with a clean
+// marker.
+func (s *Store) recoverFTS() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(searchIndexStateDDL); err != nil {
+		return fmt.Errorf("create messages search index state: %w", err)
+	}
+	for _, stmt := range searchIndexDirtyTriggers {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("create messages search index trigger: %w", err)
 		}
+	}
+	// Another process may have already recovered and rebuilt the index while
+	// this opener waited for the write lock.
+	if inSync, syncErr := searchIndexInSync(tx); syncErr == nil && inSync {
+		s.ftsEnabled = true
+		return tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`); err != nil {
+		return err
 	}
 	for _, stmt := range []string{
 		`DROP TABLE IF EXISTS ` + searchIndexTable,
@@ -711,11 +745,17 @@ func (s *Store) dropFTSArtifacts() error {
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_docsize`,
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_config`,
 	} {
-		if _, err := s.db.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return err
 		}
 	}
-	s.ftsEnabled = false
+	if err := rebuildSearchIndexTx(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.ftsEnabled = true
 	return nil
 }
 

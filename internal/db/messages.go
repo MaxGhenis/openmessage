@@ -931,9 +931,17 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed b
 		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id = ?`, messageID); err != nil {
 			return err
 		}
+		if legacyFTSExistsTx(tx) {
+			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID)
+		}
 	}
-	_, err := tx.Exec(`INSERT INTO `+searchIndexTable+`(message_id, body) VALUES (?, ?)`, messageID, after)
-	return err
+	if _, err := tx.Exec(`INSERT INTO `+searchIndexTable+`(message_id, body) VALUES (?, ?)`, messageID, after); err != nil {
+		return err
+	}
+	if existed && legacyFTSExistsTx(tx) {
+		_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+	}
+	return nil
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
@@ -946,6 +954,9 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		}
 		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 			return nil, err
+		}
+		if legacyFTSExistsTx(tx) {
+			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...)
 		}
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
