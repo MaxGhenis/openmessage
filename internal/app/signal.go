@@ -24,7 +24,7 @@ func (a *App) ensureSignal() (*signallive.Bridge, error) {
 				a.OnSignalStatusChange()
 			}
 		},
-		OnTypingChange: a.OnTypingChange,
+		OnTypingChange: a.emitLegacyTypingChange,
 	})
 	if err != nil {
 		return nil, err

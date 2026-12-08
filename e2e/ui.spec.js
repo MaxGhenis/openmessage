@@ -7965,6 +7965,434 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
 
+test('shows animated typing bubble, audio indicator, sidebar preview, and clears on incoming message', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+
+  const sarahRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Sarah Chen', { exact: true }),
+  }).first();
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+    },
+  });
+
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+  await expect(page.locator('#chat-header-status')).toHaveClass(/typing/);
+  await expect(page.locator('#chat-header-status')).toHaveCSS('text-transform', 'none');
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#thread-typing-indicator .typing-dots span')).toHaveCount(3);
+  await expect(sarahRow.locator('.convo-preview.is-typing')).toContainText('Typing...');
+
+  // Audio recording typing presence switches to audio UI in header, thread bubble, and sidebar.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      media: 'audio',
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Recording audio...');
+  await expect(page.locator('#thread-typing-indicator .typing-audio-indicator')).toContainText('Recording audio...');
+  await expect(sarahRow.locator('.convo-preview.is-typing')).toContainText('Recording audio...');
+
+  // An incoming message from that sender clears typing immediately without waiting for timeout.
+  const inbound = `Typing clear inbound ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+    },
+  });
+
+  await expect(page.locator('#messages-area .msg').filter({ hasText: inbound })).toBeVisible();
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+  await expect(page.locator('#chat-header-status')).not.toHaveClass(/typing/);
+  await expect(sarahRow.locator('.convo-preview.is-typing')).toHaveCount(0);
+});
+
+test('shows typing on merged contact rows and cross-route header tabs', async ({ page, request }) => {
+  const jordanRows = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  });
+  const mergedJordan = jordanRows.first();
+  await mergedJordan.click();
+  await expect(page.locator('#chat-header-source .chat-route-tab')).toHaveCount(2);
+
+  // Switch to SMS route first, then fire typing on sibling WhatsApp route.
+  await page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'SMS' }).click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('SMS');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'wa1',
+      sender_name: 'Jordan Rivera',
+      sender_number: '+14695550142',
+      typing: true,
+    },
+  });
+
+  await expect(mergedJordan.locator('.convo-preview.is-typing')).toContainText('Typing on WhatsApp...');
+  await expect(page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'WhatsApp' })).toHaveClass(/is-typing/);
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing on WhatsApp...');
+  await expect(page.locator('#chat-header-status')).toHaveClass(/cross-route/);
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // An incoming message on the sibling WhatsApp route clears its cross-route typing badge immediately.
+  const waInbound = `Sibling route clear ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: waInbound,
+      conversation_id: 'wa1',
+      sender_name: 'Jordan Rivera',
+      sender_number: '+14695550142',
+    },
+  });
+  await expect(mergedJordan.locator('.convo-preview.is-typing')).toHaveCount(0);
+  await expect(page.locator('#chat-header-status')).not.toHaveClass(/typing/);
+  await expect(page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'WhatsApp' })).not.toHaveClass(/is-typing/);
+
+  // Re-trigger sibling typing and click badge to switch straight to the active WhatsApp thread.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'wa1',
+      sender_name: 'Jordan Rivera',
+      sender_number: '+14695550142',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing on WhatsApp...');
+
+  // Clicking the cross-route typing badge switches straight to the active WhatsApp thread.
+  await page.locator('#chat-header-status').click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('WhatsApp');
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'wa1',
+      sender_name: 'Jordan Rivera',
+      sender_number: '+14695550142',
+      typing: false,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+});
+
+test('keeps typing indicator and sidebar toggles visible without overflow at narrow and desktop widths', async ({ page, request }) => {
+  for (const viewport of [
+    { width: 800, height: 720 },
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.goto('/');
+    await expect(page.locator('#typing-indicators-btn')).toBeVisible();
+
+    const headerOverflow = await page.locator('.sidebar-header').evaluate((el) => {
+      const btn = document.getElementById('new-msg-btn');
+      const headerRect = el.getBoundingClientRect();
+      const btnRect = btn ? btn.getBoundingClientRect() : null;
+      return {
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        newMsgRight: btnRect ? btnRect.right : 0,
+        headerRight: headerRect.right,
+      };
+    });
+    expect(headerOverflow.scrollWidth).toBeLessThanOrEqual(headerOverflow.clientWidth + 1);
+    expect(headerOverflow.newMsgRight).toBeLessThanOrEqual(headerOverflow.headerRight + 1);
+  }
+
+  await openConversation(page, 'Sarah Chen');
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+    },
+  });
+
+  await expect(page.locator('#chat-header-status')).toBeVisible();
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+
+  const headerStatusBox = await page.locator('#chat-header-status').boundingBox();
+  expect(headerStatusBox).not.toBeNull();
+  expect(headerStatusBox.x).toBeGreaterThanOrEqual(0);
+  expect(headerStatusBox.x + headerStatusBox.width).toBeLessThanOrEqual(390);
+});
+
+test('sends outbound typing notifications while composing and honors opt-out setting', async ({ page, request }) => {
+  await request.post('/api/settings', { data: { send_typing_indicators: true } });
+  await request.delete('/_e2e/sent-typing');
+
+  try {
+    await openConversation(page, 'Sarah Chen');
+
+    await page.locator('#compose-input').fill('Hello');
+    await expect.poll(async () => {
+      const resp = await request.get('/_e2e/sent-typing');
+      return await resp.json();
+    }).toEqual(expect.arrayContaining([
+      expect.objectContaining({ conversation_id: 'conv1', typing: true }),
+    ]));
+
+    // Clearing the input stops typing immediately.
+    await page.locator('#compose-input').fill('');
+    await expect.poll(async () => {
+      const resp = await request.get('/_e2e/sent-typing');
+      const items = await resp.json();
+      return items.some(item => item.conversation_id === 'conv1' && item.typing === false);
+    }).toBe(true);
+
+    // Sending a message also clears active composing state.
+    await request.delete('/_e2e/sent-typing');
+    await page.locator('#compose-input').fill(`Outbound typing send ${Date.now()}`);
+    await page.locator('#send-btn').click();
+    await expect.poll(async () => {
+      const resp = await request.get('/_e2e/sent-typing');
+      const items = await resp.json();
+      return items.map(item => item.typing);
+    }).toEqual([true, false]);
+
+    // Closing the thread via Back/Escape also stops active composing state.
+    await request.delete('/_e2e/sent-typing');
+    await page.locator('#compose-input').fill('Typing before close');
+    await expect.poll(async () => {
+      const resp = await request.get('/_e2e/sent-typing');
+      return (await resp.json()).map(item => item.typing);
+    }).toEqual([true]);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await expect.poll(async () => {
+      const resp = await request.get('/_e2e/sent-typing');
+      return (await resp.json()).map(item => item.typing);
+    }).toEqual([true, false]);
+    await openConversation(page, 'Sarah Chen');
+
+    // Turn off via sidebar toggle and verify persistence + opt-out gating.
+    await request.delete('/_e2e/sent-typing');
+    await page.locator('#typing-indicators-btn').click();
+    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'false');
+
+    await page.locator('#compose-input').fill('Should stay private');
+    await page.waitForTimeout(250);
+    const afterOptOut = await (await request.get('/_e2e/sent-typing')).json();
+    expect(afterOptOut).toEqual([]);
+
+    await page.reload();
+    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'false');
+    await openPlatforms(page);
+    await expect(page.locator('#platforms-typing-toggle')).toHaveAttribute('aria-checked', 'false');
+    await page.locator('#platforms-typing-toggle').click();
+    await expect(page.locator('#platforms-typing-toggle')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
+  } finally {
+    await request.post('/api/settings', { data: { send_typing_indicators: true } });
+    await request.delete('/_e2e/sent-typing');
+  }
+});
+
+test('resolves group typing names from participant numbers, handles multi-typer clears, and rolls back failed settings toggle', async ({ page, request }) => {
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  await openConversation(page, 'Weekend Hiking Group');
+
+  // Empty sender_name + punctuated phone number must resolve participant name cleanly.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: '',
+      sender_number: '(310) 555-0107',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park is typing...');
+  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('Emily Park');
+
+  // Re-sending the same group participant in JID/E.164 format must coalesce rather than duplicating.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Emily Park',
+      sender_number: '13105550107@s.whatsapp.net',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park is typing...');
+  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('Emily Park');
+
+  // Add second group typer and verify partial clear via differently formatted number.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'David Kim',
+      sender_number: '+14085550108',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Emily Park & David Kim typing...');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: '',
+      sender_number: '310-555-0107',
+      typing: false,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('David Kim is typing...');
+  await expect(page.locator('#thread-typing-indicator .msg-sender')).toHaveText('David Kim');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'David Kim',
+      sender_number: '+14085550108',
+      typing: false,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // Two distinct group members sharing a display name (or @hosted.lid vs phone, or colon IDs) must not collide or clear each other.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Alex',
+      sender_number: '+15550190001',
+      typing: true,
+    },
+  });
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Alex',
+      sender_number: '15550190001@hosted.lid',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Alex & Alex typing...');
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Alex',
+      sender_number: 'scheme:bob',
+      typing: true,
+    },
+  });
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Alex',
+      sender_number: 'scheme:alice',
+      typing: true,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Alex, Alex + 2 typing...');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv3',
+      sender_name: 'Alex',
+      sender_number: '+15550190001',
+      typing: false,
+    },
+  });
+  await expect(page.locator('#chat-header-status')).toHaveText('Alex, Alex + 1 typing...');
+  for (const num of ['15550190001@hosted.lid', 'scheme:bob', 'scheme:alice']) {
+    await request.post('/_e2e/typing', {
+      data: {
+        conversation_id: 'conv3',
+        sender_name: 'Alex',
+        sender_number: num,
+        typing: false,
+      },
+    });
+  }
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // Failed POST /api/settings rolls back toggle state instead of drifting out of sync.
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'POST') {
+      await route.fulfill({ status: 500, body: 'settings save error' });
+      return;
+    }
+    await route.continue();
+  });
+  await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
+  await page.locator('#typing-indicators-btn').click();
+  await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
+  expect(pageErrors).toEqual([]);
+});
+
+test('ignores expired and superseded delayed typing events over SSE', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  const now = Date.now();
+
+  // Expired typing event must never surface.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: now - 15_000,
+      expires_at: now - 1000,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // Stop at t = now - 500 supersedes a delayed start stamped at t = now - 2000.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: false,
+      timestamp: now - 500,
+    },
+  });
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: now - 2000,
+      expires_at: now + 8000,
+    },
+  });
+  await page.waitForTimeout(200);
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
+
+  // A fresher typing start after the clear does render, and respects a short remaining TTL.
+  const freshNow = Date.now();
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: freshNow,
+      expires_at: freshNow + 650,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0, { timeout: 2500 });
+});
+
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
   // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
   const originalBody = `WhatsApp draft typo ${Date.now()}`;

@@ -43,20 +43,21 @@ func (s *Store) SetLogger(logger zerolog.Logger) {
 }
 
 type Conversation struct {
-	ConversationID     string
-	Name               string
-	IsGroup            bool
-	Participants       string // JSON array
-	LastMessageTS      int64
-	UnreadCount        int
-	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
-	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
-	LastMessagePreview string `json:"last_message_preview,omitempty"`
-	UnifiedID          string `json:"unified_id,omitempty"`
-	UnifiedName        string `json:"unified_name,omitempty"`
-	IsFavorite         bool   `json:"is_favorite,omitempty"`
-	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
-	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	ConversationID      string
+	Name                string
+	IsGroup             bool
+	Participants        string // JSON array
+	LastMessageTS       int64
+	UnreadCount         int
+	SourcePlatform      string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
+	DisplayProtocol     string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
+	LastMessagePreview  string `json:"last_message_preview,omitempty"`
+	UnifiedID           string `json:"unified_id,omitempty"`
+	UnifiedName         string `json:"unified_name,omitempty"`
+	IsFavorite          bool   `json:"is_favorite,omitempty"`
+	NotificationMode    string `json:"notification_mode,omitempty"` // all, mentions, muted
+	Tab                 string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	LastMessageIsFromMe *bool  `json:"last_message_is_from_me,omitempty"`
 }
 
 type Message struct {
@@ -796,6 +797,13 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		return fmt.Errorf("create settings table: %w", err)
+	}
 
 	if err := s.enableFTS(); err != nil {
 		return err

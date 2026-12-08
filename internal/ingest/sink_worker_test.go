@@ -348,6 +348,228 @@ func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {
 	}
 }
 
+func TestSinkOnEphemeralForwardsTypingEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite3")
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	i01SeedAccount(t, store)
+	messages := i01NewMessageRepository(t, store)
+	counters := &Counters{}
+	worker := i01NewWorker(t, store, messages, counters, i01DecoderFunc(func(context.Context, bridge.RawIngressRecord) ([]bridge.Event, error) {
+		return nil, nil
+	}), nil)
+
+	var got []bridge.EphemeralEvent
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+		OnEphemeral: func(ev bridge.EphemeralEvent) {
+			got = append(got, ev)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSink(): %v", err)
+	}
+
+	want := bridge.EphemeralEvent{
+		AccountID:  i01AccountID,
+		Generation: 3,
+		Typing: &bridge.TypingEvent{
+			RemoteConversationID: "whatsapp:15551234567@s.whatsapp.net",
+			Actor: bridge.IdentityRef{
+				Raw:       "15551234567@s.whatsapp.net",
+				Canonical: "+15551234567",
+				Name:      "Alice",
+			},
+			Typing: true,
+			Media:  "audio",
+		},
+	}
+	if err := sink.EmitEphemeral(context.Background(), want); err != nil {
+		t.Fatalf("EmitEphemeral(): %v", err)
+	}
+	if len(got) != 1 || got[0].Typing == nil {
+		t.Fatalf("captured ephemeral events = %+v, want 1 typing event", got)
+	}
+	if got[0].AccountID != want.AccountID ||
+		got[0].Typing.RemoteConversationID != want.Typing.RemoteConversationID ||
+		!got[0].Typing.Typing ||
+		got[0].Typing.Media != "audio" ||
+		got[0].Typing.Actor.Name != "Alice" {
+		t.Fatalf("captured typing event = %+v, want %+v", got[0], want)
+	}
+	if snapshot := counters.Snapshot(i01AccountID); snapshot.Ephemeral != 1 {
+		t.Fatalf("ephemeral counter = %d, want 1", snapshot.Ephemeral)
+	}
+}
+
+func TestWorkerOnIncomingProjectedFiresOnlyForLiveIncomingMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite3")
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	i01SeedAccount(t, store)
+	messages := i01NewMessageRepository(t, store)
+	counters := &Counters{}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return i01TestTime })
+	if err != nil {
+		t.Fatalf("sqlite.NewReactionRepository(): %v", err)
+	}
+
+	const (
+		historyCodec = "test.i01.history"
+		waLiveCodec  = "test.wa.live"
+	)
+	decoder := i01DecoderFunc(func(_ context.Context, record bridge.RawIngressRecord) ([]bridge.Event, error) {
+		switch string(record.Payload) {
+		case "live-incoming":
+			return []bridge.Event{{
+				Kind: bridge.EventMessage,
+				Message: &bridge.MessageEvent{
+					RemoteConversationID: i01RemoteConversationID,
+					RemoteMessageID:      "msg-live-in",
+					Direction:            string(sqlite.MessageDirectionIncoming),
+					Sender:               bridge.IdentityRef{Raw: "+15551234567", Canonical: "+15551234567", Name: "Alice"},
+					Body:                 "hi",
+					OccurredAt:           i01TestTime,
+				},
+			}}, nil
+		case "live-outgoing":
+			return []bridge.Event{{
+				Kind: bridge.EventMessage,
+				Message: &bridge.MessageEvent{
+					RemoteConversationID: i01RemoteConversationID,
+					RemoteMessageID:      "msg-live-out",
+					Direction:            string(sqlite.MessageDirectionOutgoing),
+					Sender:               bridge.IdentityRef{Raw: "+15550001111", IsSelf: true},
+					Body:                 "yo",
+					OccurredAt:           i01TestTime.Add(time.Second),
+				},
+			}}, nil
+		case "history-incoming":
+			return []bridge.Event{{
+				Kind: bridge.EventMessage,
+				Message: &bridge.MessageEvent{
+					RemoteConversationID: i01RemoteConversationID,
+					RemoteMessageID:      "msg-hist-in",
+					Direction:            string(sqlite.MessageDirectionIncoming),
+					Sender:               bridge.IdentityRef{Raw: "+15551234567", Canonical: "+15551234567", Name: "Alice"},
+					Body:                 "old",
+					OccurredAt:           i01TestTime.Add(-time.Hour),
+				},
+			}}, nil
+		case "wa-live-1":
+			return []bridge.Event{{
+				Kind: bridge.EventMessage,
+				Message: &bridge.MessageEvent{
+					RemoteConversationID: "whatsapp:15551234567@s.whatsapp.net",
+					RemoteMessageID:      "msg-wa-1",
+					Direction:            string(sqlite.MessageDirectionIncoming),
+					Sender:               bridge.IdentityRef{Raw: "15551234567@s.whatsapp.net", Canonical: "+15551234567", Name: "Alice"},
+					Body:                 "wa hello",
+					OccurredAt:           i01TestTime.Add(2 * time.Second),
+				},
+			}}, nil
+		default:
+			return nil, nil
+		}
+	})
+
+	const waAccountID = "account-wa-proj"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   waAccountID,
+		BridgeKey:   "whatsapp",
+		DisplayName: "WA test",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  `{}`,
+		CreatedAtMS: i01TestTime.UnixMilli(),
+		UpdatedAtMS: i01TestTime.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("UpsertAccount(wa): %v", err)
+	}
+
+	type projectedCall struct {
+		convID string
+		name   string
+		num    string
+	}
+	var mu sync.Mutex
+	var calls []projectedCall
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Now:       func() time.Time { return i01TestTime },
+		OnIncomingProjected: func(conversationID, senderName, senderNumber string) {
+			mu.Lock()
+			calls = append(calls, projectedCall{conversationID, senderName, senderNumber})
+			mu.Unlock()
+		},
+		Decoders: []DecoderRegistration{
+			{Codec: i01Codec, Platform: bridge.PlatformGoogle, Decoder: decoder},
+			{Codec: historyCodec, Platform: bridge.PlatformGoogle, Decoder: decoder, History: true},
+			{Codec: waLiveCodec, Platform: bridge.PlatformWhatsApp, Decoder: decoder},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker(): %v", err)
+	}
+	sink := i01NewSink(t, messages, worker, counters, "inbox-proj")
+	i01StartWorker(t, worker)
+
+	liveRec := i01IngressRecord("k-live-in", []byte("live-incoming"))
+	i01MustAppend(t, sink, liveRec)
+	// Exact duplicate message under a new inbox key must not re-fire OnIncomingProjected.
+	dupRec := i01IngressRecord("k-live-in-dup", []byte("live-incoming"))
+	i01MustAppend(t, sink, dupRec)
+	outRec := i01IngressRecord("k-live-out", []byte("live-outgoing"))
+	i01MustAppend(t, sink, outRec)
+	histRec := i01IngressRecord("k-hist-in", []byte("history-incoming"))
+	histRec.Codec = historyCodec
+	i01MustAppend(t, sink, histRec)
+
+	i01MustAppend(t, sink, bridge.RawIngressRecord{
+		AccountID: waAccountID, Generation: 1, DedupeKey: "k-wa-1", Codec: waLiveCodec, CodecVersion: 1, ReceivedAt: i01TestTime, Payload: []byte("wa-live-1"),
+	})
+	i01MustAppend(t, sink, bridge.RawIngressRecord{
+		AccountID: waAccountID, Generation: 2, DedupeKey: "k-wa-1-dup", Codec: waLiveCodec, CodecVersion: 1, ReceivedAt: i01TestTime, Payload: []byte("wa-live-1"),
+	})
+
+	i01WaitFor(t, "worker projection drain", func() bool {
+		return i01QueryInt64(t, path, `SELECT COUNT(*) FROM inbox WHERE processed_at_ms IS NOT NULL`) == 6
+	})
+	i01AssertNoPending(t, messages)
+
+	snap := counters.Snapshot(i01AccountID)
+	if snap.Projected != 3 || snap.HistoryImported != 1 {
+		t.Fatalf("counters = %+v, want Projected=3 HistoryImported=1", snap)
+	}
+
+	mu.Lock()
+	gotCalls := append([]projectedCall(nil), calls...)
+	mu.Unlock()
+	if len(gotCalls) != 2 {
+		t.Fatalf("OnIncomingProjected calls = %+v, want exactly 2 calls (1 google + 1 wa)", gotCalls)
+	}
+	wantConvID := v2keys.DeriveID("conversation", i01AccountID, i01RemoteConversationID)
+	if gotCalls[0].convID != wantConvID || gotCalls[0].name != "Alice" || gotCalls[0].num != "+15551234567" {
+		t.Fatalf("first OnIncomingProjected call = %+v, want conv=%q name=Alice num=+15551234567", gotCalls[0], wantConvID)
+	}
+	wantWAConvID := v2keys.DeriveID("conversation", waAccountID, "whatsapp:15551234567@s.whatsapp.net")
+	if gotCalls[1].convID != wantWAConvID || gotCalls[1].name != "Alice" {
+		t.Fatalf("second OnIncomingProjected call = %+v, want conv=%q name=Alice", gotCalls[1], wantWAConvID)
+	}
+}
+
 func i01NewHarness(
 	t *testing.T,
 	decoder bridge.Decoder,

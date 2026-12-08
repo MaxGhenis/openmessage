@@ -39,6 +39,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -159,6 +160,7 @@ type APIOptions struct {
 	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
 	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendTyping                          func(ctx context.Context, platform, conversationID string, typing bool) error
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -405,10 +407,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				v2IngestPerAccount = snapshots
 			}
 		}
+		sendTypingEnabled := false
+		if store != nil {
+			if enabled, err := store.SendTypingIndicatorsEnabled(); err == nil {
+				sendTypingEnabled = enabled
+			} else {
+				logger.Warn().Err(err).Msg("Failed to read send_typing_indicators setting; failing closed")
+			}
+		}
 		payload := map[string]any{
-			"connected":  connected,
-			"v2_send":    opts.V2 != nil,
-			"v2_primary": opts.V2Primary,
+			"connected":              connected,
+			"v2_send":                opts.V2 != nil,
+			"v2_primary":             opts.V2Primary,
+			"send_typing_indicators": sendTypingEnabled,
 			"v2_ingest": map[string]any{
 				"enabled":     opts.V2IngestCounters != nil,
 				"per_account": v2IngestPerAccount,
@@ -503,6 +514,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			"events": map[string]bool{
 				"sse":       opts.Events != nil,
 				"heartbeat": opts.EventHeartbeat > 0,
+			},
+			"typing": map[string]bool{
+				"send": opts.SendTyping != nil,
 			},
 		}
 		return payload
@@ -3298,6 +3312,149 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, payload)
 	})
 
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			httpError(w, "settings store unavailable", 500)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			enabled, err := store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				httpError(w, "load settings: "+err.Error(), 500)
+				return
+			}
+			writeJSON(w, map[string]any{
+				"send_typing_indicators": enabled,
+			})
+		case http.MethodPost:
+			var req struct {
+				SendTypingIndicators *bool `json:"send_typing_indicators"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				httpError(w, "invalid JSON: "+err.Error(), 400)
+				return
+			}
+			if req.SendTypingIndicators != nil {
+				if err := store.SetSendTypingIndicatorsEnabled(*req.SendTypingIndicators); err != nil {
+					httpError(w, "save settings: "+err.Error(), 500)
+					return
+				}
+			}
+			enabled, err := store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				httpError(w, "load settings: "+err.Error(), 500)
+				return
+			}
+			publishStatus(currentConnected())
+			writeJSON(w, map[string]any{
+				"send_typing_indicators": enabled,
+			})
+		default:
+			httpError(w, "method not allowed", 405)
+		}
+	})
+
+	mux.HandleFunc("/api/typing", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", 405)
+			return
+		}
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+			Typing         bool   `json:"typing"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, "invalid JSON: "+err.Error(), 400)
+			return
+		}
+		convID := strings.TrimSpace(req.ConversationID)
+		if convID == "" {
+			httpError(w, "conversation_id is required", 400)
+			return
+		}
+		if store == nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+			return
+		}
+		enabled, err := store.SendTypingIndicatorsEnabled()
+		if err != nil {
+			logger.Warn().Err(err).Msg("Failed to check send_typing_indicators setting; failing closed")
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
+			return
+		}
+		if !enabled {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+			return
+		}
+		if opts.SendTyping == nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+			return
+		}
+		targetID := convID
+		platform := ""
+		if opts.V2Primary {
+			if opts.V2 == nil || opts.V2.V2Store == nil {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+				return
+			}
+			target, err := v2read.ResolveTypingTarget(opts.V2.V2Store, convID)
+			if err != nil {
+				if errors.Is(err, sqlite.ErrNotFound) {
+					writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "not_found"})
+					return
+				}
+				logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve v2 conversation for typing")
+				writeJSON(w, map[string]any{"ok": true, "sent": false})
+				return
+			}
+			if strings.HasPrefix(target.RemoteConversationID, sqlite.DisplacedRemoteIDPrefix) {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "displaced"})
+				return
+			}
+			if target.Platform == "" || target.RemoteConversationID == "" {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+				return
+			}
+			targetID = target.RemoteConversationID
+			platform = target.Platform
+		} else {
+			if store != nil {
+				if legacyConv, err := store.GetConversation(targetID); err == nil && legacyConv != nil {
+					platform = legacyConv.SourcePlatform
+					if strings.TrimSpace(platform) == "" {
+						platform = "sms"
+					}
+				}
+			}
+			if platform == "" {
+				switch {
+				case strings.HasPrefix(targetID, "whatsapp:"):
+					platform = "whatsapp"
+				case strings.HasPrefix(targetID, "signal:") || strings.HasPrefix(targetID, "signal-group:"):
+					platform = "signal"
+				default:
+					writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "not_found"})
+					return
+				}
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := opts.SendTyping(ctx, platform, targetID, req.Typing); err != nil {
+			logger.Debug().
+				Err(err).
+				Str("conversation_id", convID).
+				Str("target_id", targetID).
+				Str("platform", platform).
+				Bool("typing", req.Typing).
+				Msg("Best-effort outbound typing notification failed")
+			writeJSON(w, map[string]any{"ok": true, "sent": false})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "sent": true})
+	})
+
 	mux.HandleFunc("/api/diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, diagnosticsPayload())
 	})
@@ -3836,6 +3993,10 @@ type conversationParticipant struct {
 	IsMeCamel bool   `json:"isMe"`
 }
 
+type conversationSummarySource interface {
+	LatestConversationSummaries(ids []string) (map[string]db.ConversationSummary, error)
+}
+
 func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conversation) error {
 	ids := make([]string, 0, len(convos))
 	for _, conv := range convos {
@@ -3843,6 +4004,25 @@ func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conver
 			continue
 		}
 		ids = append(ids, conv.ConversationID)
+	}
+	if summarySource, ok := reads.(conversationSummarySource); ok {
+		summaries, err := summarySource.LatestConversationSummaries(ids)
+		if err != nil {
+			return err
+		}
+		for _, conv := range convos {
+			if conv == nil {
+				continue
+			}
+			if summary, exists := summaries[conv.ConversationID]; exists {
+				conv.LastMessagePreview = summary.Preview
+				flag := summary.IsFromMe
+				conv.LastMessageIsFromMe = &flag
+			} else {
+				conv.LastMessagePreview = ""
+			}
+		}
+		return nil
 	}
 	previews, err := reads.LatestConversationPreviews(ids)
 	if err != nil {

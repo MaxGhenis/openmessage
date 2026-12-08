@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -63,21 +64,7 @@ func NewContactNumbers(phones []string) []*gmproto.ContactNumber {
 // ExtractSIMAndParticipant finds the current user's participant ID and SIM
 // payload from a conversation, falling back to the conversation's SIM card.
 func ExtractSIMAndParticipant(conv *gmproto.Conversation) (participantID string, sim *gmproto.SIMPayload) {
-	for _, p := range conv.GetParticipants() {
-		if p.GetIsMe() {
-			if id := p.GetID(); id != nil {
-				participantID = id.GetNumber()
-			}
-			sim = p.GetSimPayload()
-			break
-		}
-	}
-	if sim == nil {
-		if sc := conv.GetSimCard(); sc != nil {
-			sim = sc.GetSIMData().GetSIMPayload()
-		}
-	}
-	return
+	return client.ExtractSIMAndParticipant(conv)
 }
 
 // BuildSendPayload constructs a SendMessageRequest matching the format used by

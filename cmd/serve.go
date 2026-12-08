@@ -255,7 +255,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	a.OnConversationsChange = events.PublishConversations
 	a.OnMessagesChange = events.PublishMessages
 	a.OnStatusChange = func(bool) { publishOverallStatus() }
-	a.OnTypingChange = events.PublishTyping
+	if !v2Primary {
+		a.OnTypingState = events.PublishTypingWithMedia
+		a.OnTypingChange = events.PublishTyping
+	}
 	a.OnWhatsAppStatusChange = func() {
 		publishOverallStatus()
 	}
@@ -267,7 +270,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	if macNotifier.Enabled() {
 		logger.Info().Msg("Native macOS notifications enabled for fresh inbound messages")
 	}
-	a.OnIncomingMessage = macNotifier.NotifyIncomingMessage
+	a.OnIncomingMessage = func(msg *db.Message) {
+		if !v2Primary && msg != nil {
+			events.PublishTypingWithMedia(msg.ConversationID, msg.SenderName, msg.SenderNumber, false, "")
+		}
+		macNotifier.NotifyIncomingMessage(msg)
+	}
 
 	var googleLifecycle *googleadapter.Adapter
 	var googleSupervisor *bridge.Supervisor
@@ -291,6 +299,18 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Logger:  logger,
 				DataDir: a.DataDir,
 				Google:  googleLifecycle,
+				OnEphemeral: func(event bridge.EphemeralEvent) {
+					if !v2Primary || stack == nil || stack.Store == nil {
+						return
+					}
+					publishV2TypingEphemeral(stack.Store, events.PublishTypingWithMedia, event)
+				},
+				OnIncomingProjected: func(conversationID, senderName, senderNumber string) {
+					if !v2Primary || strings.TrimSpace(conversationID) == "" {
+						return
+					}
+					events.PublishTypingWithMedia(conversationID, senderName, senderNumber, false, "")
+				},
 			})
 			if err != nil {
 				return fmt.Errorf("init v2 stack: %w", err)
@@ -809,6 +829,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				SendTyping:                          a.SendTypingPlatform,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
