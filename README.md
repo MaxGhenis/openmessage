@@ -20,6 +20,7 @@ Built on [mautrix/gmessages](https://github.com/mautrix/gmessages) (libgm) for t
 
 - **Go 1.22+** ([install](https://go.dev/dl/))
 - **Google Messages** on your Android phone
+- **FFmpeg with `libx264` (optional, for WhatsApp GIF sending):** WhatsApp requires animated GIFs to be packaged as silent H.264/MP4 (`GifPlayback`). Docker builds include `ffmpeg` automatically; on macOS/desktop installs, run `brew install ffmpeg` (or set `OPENMESSAGE_FFMPEG_PATH`) if not already installed. Without `ffmpeg`, SMS/RCS and Signal GIF sending continue to work while WhatsApp GIF sends fail fast cleanly before queueing.
 
 ### 1. Clone and build
 
@@ -46,7 +47,7 @@ For the CLI on any platform:
 
 The CLI also accepts a JSON object of cookie names and values through stdin or `--google-file path`. Treat this input as a credential; keep it local. The session saves to `~/.local/share/openmessage/session.json` by default, or `OPENMESSAGES_DATA_DIR` when set.
 
-On **macOS**, you can instead read cookies from a signed-in Chrome profile:
+On **macOS** and **Linux**, you can instead read cookies from a signed-in Chrome/Chromium profile:
 
 ```bash
 ./openmessage pair --google-chrome             # Default profile
@@ -212,12 +213,16 @@ The macOS app target lives under `OpenMessage/`.
 | `OPENMESSAGES_HOST` | `127.0.0.1` | Host/interface to bind the local web server to |
 | `OPENMESSAGES_MY_NAME` | system user name | Display name for outgoing imported iMessage/WhatsApp messages |
 | `OPENMESSAGES_STARTUP_BACKFILL` | `auto` | Startup history sync mode: `auto`, `shallow`, `deep`, or `off` |
+| `OPENMESSAGES_DISABLE_LOCAL_IMPORT` | unset | Comma-separated platforms (`whatsapp`, `signal`, `imessage`) or `all` to skip automatic local desktop app DB imports during `serve` (30s incremental sync, Signal's 30m full rescan, and startup WhatsApp desktop-media repair). Explicit `openmessage import` and MCP `import_messages` remain available. |
 | `OPENMESSAGES_BACKFILL_DISCOVER_ORPHANS` | `0` | Opt in to deep backfill's Phase C (contact-based orphan discovery). **Off by default** because it creates an empty SMS thread on your phone for each contact without prior message history. Enable with `1`/`true`/`yes`/`on` only if you understand the side effect. |
 | `OPENMESSAGES_KLIPY_API_KEY` | unset | Optional Klipy API key for the web compose GIF picker. GIF search is unavailable until this is set. `KLIPY_API_KEY` is also accepted as a fallback. |
-| `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional command run before reconnect when Google session cookies expire. If unset, OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
+| `OPENMESSAGE_COOKIE_REFRESH_SCRIPT` | unset | Optional override command run before reconnect when Google session cookies expire. When unset, macOS and Linux builds refresh directly from a local Chromium browser profile if available; otherwise OpenMessage backs off and prompts for manual re-pair instead of hammering Google's auth endpoint. |
+| `OPENMESSAGE_CHROME_BROWSER` | `chrome` | Supported Chromium browser (`chrome`, `chromium`, `brave`, `arc` on macOS, `edge`, `vivaldi`) for standalone CLI `pair --google-chrome` and `serve` native Google cookie refresh; maps to the browser's fixed Keychain/keyring Safe Storage entry and default profile directory. (The packaged macOS app launches `serve` with a fixed environment and does not forward this variable.) |
+| `OPENMESSAGE_CHROME_PROFILE` | selected browser's `Default` profile | Optional path to a specific Chromium profile directory containing `Network/Cookies` (or `Cookies`) for standalone CLI pairing/refresh. Must belong to the browser named by `OPENMESSAGE_CHROME_BROWSER` (set both together for non-Chrome browsers, e.g. `OPENMESSAGE_CHROME_BROWSER=brave OPENMESSAGE_CHROME_PROFILE=...`). |
 | `OPENMESSAGES_MACOS_NOTIFICATIONS` | interactive macOS `serve` sessions only | Enable/disable native macOS notifications for fresh inbound live messages (`1`/`0`). Click-through opens the matching thread when `terminal-notifier` is available. The macOS app sets this to `0` and posts its own notifications (with tap-to-open and active-thread suppression) instead. |
 | `OPENMESSAGES_SIGNAL_TMP_SWEEP` | enabled | Set to `0` to disable the cleanup of stale signal-cli temp directories (the app-owned run dirs plus `libsignal*` dirs older than 24h that pre-v0.2.10 builds leaked into the system temp dir — see #27). |
 | `OPENMESSAGES_SIGNAL_CLI` | auto-detected `signal-cli` | Optional path to a specific `signal-cli` binary. |
+| `OPENMESSAGE_FFMPEG_PATH` | auto-detected `ffmpeg` | Optional path to an `ffmpeg` binary (must include `libx264`) for converting WhatsApp animated GIFs to silent H.264 MP4s. On macOS, `/opt/homebrew/bin/ffmpeg` and `/usr/local/bin/ffmpeg` are also probed automatically. |
 | `OPENMESSAGES_GOOGLE_AVATAR_SYNC` | enabled | Set to `0` to disable Google contact avatar sync. The older singular `OPENMESSAGE_GOOGLE_AVATAR_SYNC` name is also accepted. |
 | `OPENMESSAGES_EXPORT_DIR` | `~/Documents/OpenMessage` | Directory for `generate_viz` / `render_story` HTML outputs and photo inputs when using the default confined export mode. |
 | `OPENMESSAGES_ALLOW_ANY_EXPORT_PATH` | unset (off) | Set to `1`/`true`/`yes`/`on` to allow viz/story tools to read photos from, or write HTML to, arbitrary local paths. |
@@ -286,4 +291,4 @@ Debugging a live install (failing sends, re-pairing, the two-data-dir gotcha, si
 
 ## License
 
-MIT
+See [LICENSE](LICENSE).
