@@ -2213,57 +2213,36 @@ func (b *Bridge) sendEditRequest(conversationID, targetRemoteID, replyToID, newB
 // EditMessage sends an edit for an existing outgoing WhatsApp text message and
 // persists the updated body in the legacy store.
 func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
-	targetMessageID = strings.TrimSpace(targetMessageID)
-	newBody = strings.TrimSpace(newBody)
-	if targetMessageID == "" || newBody == "" {
-		return nil, errors.New("message_id and body are required")
+	var store *db.Store
+	var onMessages func(string)
+	var onConversations func()
+	if b != nil {
+		store = b.store
+		onMessages = b.callbacks.OnMessagesChange
+		onConversations = b.callbacks.OnConversationsChange
 	}
-	if b == nil || b.store == nil {
-		return nil, errors.New("whatsapp store is unavailable")
-	}
-
-	target, err := b.store.GetMessageByID(targetMessageID)
-	if err != nil {
-		return nil, fmt.Errorf("load WhatsApp edit target: %w", err)
-	}
-	if target == nil && !strings.HasPrefix(targetMessageID, "whatsapp:") {
-		target, err = b.store.GetMessageByID("whatsapp:" + targetMessageID)
-		if err != nil {
-			return nil, fmt.Errorf("load WhatsApp edit target: %w", err)
-		}
-	}
-	if target == nil || target.SourcePlatform != "whatsapp" {
-		return nil, ErrEditTargetNotFound
-	}
-	if conversationID = strings.TrimSpace(conversationID); conversationID != "" && target.ConversationID != conversationID {
-		return nil, ErrEditTargetNotFound
-	}
-	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || bridge.IsNonEditableSendStatus(target.Status) {
-		return nil, ErrEditNotEditable
-	}
-	if target.TimestampMS <= 0 || nowFunc().Sub(time.UnixMilli(target.TimestampMS)) > WhatsAppEditWindow {
-		return nil, ErrEditWindowExpired
-	}
-
-	targetSourceID := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
-	if targetSourceID == "" {
-		return nil, ErrEditNotEditable
-	}
-	if _, err := b.sendEditRequest(target.ConversationID, targetSourceID, target.ReplyToID, newBody, "", false); err != nil {
-		return nil, err
-	}
-	if err := b.store.EditMessage(target.MessageID, newBody); err != nil {
-		return nil, fmt.Errorf("store WhatsApp edit: %w", err)
-	}
-	target.Body = newBody
-	target.Edited = true
-	if b.callbacks.OnMessagesChange != nil {
-		b.callbacks.OnMessagesChange(target.ConversationID)
-	}
-	if b.callbacks.OnConversationsChange != nil {
-		b.callbacks.OnConversationsChange()
-	}
-	return target, nil
+	return store.EditPlatformMessage(db.PlatformEditParams{
+		ConversationID:        conversationID,
+		TargetMessageID:       targetMessageID,
+		NewBody:               newBody,
+		Platform:              "whatsapp",
+		EditWindow:            WhatsAppEditWindow,
+		Now:                   nowFunc,
+		NonEditableSendStatus: bridge.IsNonEditableSendStatus,
+		TargetNotFoundErr:     ErrEditTargetNotFound,
+		NotEditableErr:        ErrEditNotEditable,
+		WindowExpiredErr:      ErrEditWindowExpired,
+		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			id := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
+			return id, id != ""
+		},
+		SendEdit: func(target *db.Message, remoteID, body string) error {
+			_, err := b.sendEditRequest(target.ConversationID, remoteID, target.ReplyToID, body, "", false)
+			return err
+		},
+		OnMessagesChange:      onMessages,
+		OnConversationsChange: onConversations,
+	})
 }
 
 func (b *Bridge) LeaveGroup(conversationID string) error {

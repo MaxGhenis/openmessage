@@ -7933,15 +7933,10 @@ body::after {
 
     const platform = sourcePlatformOf(convo);
     if (platform === 'signal') {
-      const sourceID = String(message.SourceID || '').trim();
-      if (
-        msgID.startsWith('signal:local:') ||
-        msgID.startsWith('signal:missing-edit:') ||
-        msgID.startsWith('signal:received:') ||
-        sourceID.startsWith('local:') ||
-        sourceID.startsWith('missing-edit:') ||
-        sourceID.startsWith('received:')
-      ) {
+      const sourceID = String(message.source_id || message.SourceID || '').trim();
+      const msgTS = msgID.startsWith('signal:') ? msgID.slice('signal:'.length) : msgID;
+      const isSignalTimestamp = value => /^[1-9]\d*$/.test(value);
+      if (!isSignalTimestamp(msgTS) && !isSignalTimestamp(sourceID)) {
         return false;
       }
     }
@@ -9723,12 +9718,10 @@ body::after {
       clearReply();
     }
     if (!canCompose) {
-      closeComposeEmojiPanel();
+      closeComposePopovers({ schedule: false, emoji: true, gif: false });
     }
     if (!canQueueMedia) {
-      hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+      closeComposePopovers({ schedule: true, emoji: false, gif: true });
     }
     $composeBar.classList.toggle('is-queueing-route', canCompose && !conversationCanSendNow(activeConversation));
     autoResize();
@@ -12939,7 +12932,7 @@ body::after {
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
-    html += `<button class="action-edit" title="Edit" aria-label="Edit message" ${patchable.editable ? '' : 'hidden disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>`;
+    html += `<button type="button" class="action-edit" title="Edit" aria-label="Edit message" ${patchable.editable ? '' : 'hidden disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>`;
     html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
     html += downloadActionButtonHTML(downloadInfo);
     html += `</div>`;
@@ -15062,13 +15055,17 @@ body::after {
     if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
   }
 
+  function closeComposePopovers({ schedule = true, emoji = true, gif = true } = {}) {
+    if (schedule) hideScheduleCustom();
+    if (emoji) closeComposeEmojiPanel();
+    if (gif) closeComposeGifPanel();
+  }
+
 	  function toggleComposeEmojiPanel() {
 	    if (!$composeEmojiPanel || !$composeEmojiBtn) return;
 	    buildComposeEmojiPanel();
 	    const willOpen = !$composeEmojiPanel.classList.contains('show');
-	    hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+	    closeComposePopovers({ schedule: true, emoji: !willOpen, gif: true });
 	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
 	      if (p !== $composeEmojiPanel) p.classList.remove('show');
@@ -15270,7 +15267,7 @@ body::after {
 	    }
 	    buildComposeGifPanel();
 	    const willOpen = !$composeGifPanel.classList.contains('show');
-	    closeComposeEmojiPanel();
+	    closeComposePopovers({ schedule: true, emoji: true, gif: !willOpen });
 	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
 	    $composeGifPanel.classList.toggle('show', willOpen);
@@ -15565,9 +15562,7 @@ body::after {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }
 
-	      hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+	      closeComposePopovers();
 	    } catch (err) {
 	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
 	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
@@ -16906,6 +16901,12 @@ body::after {
   async function checkStatus() {
     const wasWAConnected = !!whatsAppStatus.connected;
     const wasSignalConnected = !!signalStatus.connected;
+    const refreshActiveThreadForStatusChange = () => {
+      refreshComposeRouteUI();
+      if (activeConvoId && loadedMessages.length) {
+        renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
+      }
+    };
     try {
       const status = await fetchJSON('/api/status');
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
@@ -16935,20 +16936,14 @@ body::after {
         || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
         if (v2PrimaryChanged) syncOutboxMode();
-        refreshComposeRouteUI();
-        if (activeConvoId && loadedMessages.length) {
-          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
-        }
+        refreshActiveThreadForStatusChange();
       }
     } catch {
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
-        refreshComposeRouteUI();
-        if (activeConvoId && loadedMessages.length) {
-          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
-        }
+        refreshActiveThreadForStatusChange();
       }
     }
   }
@@ -17207,9 +17202,7 @@ body::after {
     // Close pickers
     document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-    hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+    closeComposePopovers();
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
@@ -17320,9 +17313,7 @@ body::after {
 	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
 	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
-	      hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+	      closeComposePopovers();
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
       clearThreadSearchResults();
@@ -17503,9 +17494,7 @@ body::after {
     if (pendingFile) {
       clearAttachment();
     }
-    hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+    closeComposePopovers();
     if (!editingMsg) {
       editingComposeRestoreText = $composeInput.value;
     }
@@ -17542,9 +17531,7 @@ body::after {
 	    if (pendingFile) {
 	      clearAttachment();
 	    }
-	    hideScheduleCustom();
-    closeComposeEmojiPanel();
-    closeComposeGifPanel();
+	    closeComposePopovers();
 	  }
 
   $replyClose.addEventListener('click', clearReply);

@@ -133,6 +133,13 @@ func EditMessageV2(
 	if !namesConversation(input.ConversationID, conversation) {
 		return EditResult{}, fmt.Errorf("%w: v2 message %q is not in conversation %q", ErrEditTargetUnavailable, messageID, strings.TrimSpace(input.ConversationID))
 	}
+	account, err := deps.V2.GetAccount(target.AccountID)
+	if err != nil {
+		return EditResult{}, fmt.Errorf("resolve v2 account %q for edit target %q: %w", target.AccountID, messageID, err)
+	}
+	if !account.Enabled || account.Mode != sqlite.AccountModeLive {
+		return EditResult{}, fmt.Errorf("%w: account %q is not active for message edits", ErrPlatformNotSendable, target.AccountID)
+	}
 	if !deps.Registry.Capabilities(target.AccountID).EditMessage {
 		return EditResult{}, fmt.Errorf("%w: account %q does not support message edits", ErrPlatformNotSendable, target.AccountID)
 	}
@@ -150,14 +157,18 @@ func EditMessageV2(
 		return EditResult{}, fmt.Errorf("create outbox repository for edit target %q: %w", messageID, err)
 	}
 	sentAtMS := target.OccurredAtMS
-	if state, confirmedAtMS, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, target.AccountID, target.MessageID); err != nil {
+	targetRemoteID := target.RemoteMessageID
+	if delivery, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, target.AccountID, target.MessageID); err != nil {
 		return EditResult{}, fmt.Errorf("check send state for edit target %q: %w", messageID, err)
 	} else if ok {
-		if state != sqlite.OutboxConfirmed && state != sqlite.OutboxStoreFailed {
+		if delivery.State != sqlite.OutboxConfirmed && delivery.State != sqlite.OutboxStoreFailed {
 			return EditResult{}, fmt.Errorf("%w: message has not finished sending", ErrEditNotEditable)
 		}
-		if confirmedAtMS > sentAtMS {
-			sentAtMS = confirmedAtMS
+		if delivery.UpdatedAtMS > sentAtMS {
+			sentAtMS = delivery.UpdatedAtMS
+		}
+		if delivery.State == sqlite.OutboxStoreFailed && strings.TrimSpace(delivery.ResultRemoteID) != "" {
+			targetRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
 	}
 
@@ -183,7 +194,7 @@ func EditMessageV2(
 			Kind:     string(conversation.Kind),
 		},
 		Target: bridge.MessageRef{
-			RemoteID: target.RemoteMessageID,
+			RemoteID: targetRemoteID,
 			Outgoing: true,
 			SentAt:   time.UnixMilli(sentAtMS),
 		},

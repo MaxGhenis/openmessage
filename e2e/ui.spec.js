@@ -6587,8 +6587,75 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await compose.fill(secondEdit);
   await compose.press('Enter');
-  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: secondEdit })).toBeVisible();
+  const secondEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: secondEdit });
+  await expect(secondEditedMsg).toBeVisible();
+  await expect(secondEditedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(secondEditedMsg.locator('.msg-edited')).toHaveText('Edited');
   await expect(compose).toHaveValue('keep my unsent draft');
+
+  // Context-menu "Edit" enters edit mode and updates in place.
+  const thirdEdit = `WhatsApp context-edit ${Date.now()}`;
+  await secondEditedMsg.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Edit', { exact: true }).click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(secondEdit);
+  await compose.fill(thirdEdit);
+  await compose.press('Enter');
+  const thirdEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: thirdEdit });
+  await expect(thirdEditedMsg).toBeVisible();
+  await expect(thirdEditedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(compose).toHaveValue('keep my unsent draft');
+
+  // Out-of-band edit publishes SSE messages event and patches the existing rendered node in place.
+  const sseEdit = `WhatsApp SSE patch ${Date.now()}`;
+  const targetMsgID = await thirdEditedMsg.getAttribute('data-msg-id');
+  const targetConvoID = new URL(page.url()).searchParams.get('conversation');
+  const sseEditResp = await request.post('/api/edit', {
+    data: { conversation_id: targetConvoID, message_id: targetMsgID, body: sseEdit },
+  });
+  expect(sseEditResp.ok()).toBe(true);
+  const ssePatchedMsg = page.locator(`#messages-area .msg[data-msg-id="${targetMsgID}"]`);
+  await expect(ssePatchedMsg).toContainText(sseEdit);
+  await expect(ssePatchedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(ssePatchedMsg.locator('.msg-edited')).toHaveText('Edited');
+
+  // Narrow split-pane viewport: #edit-indicator stays clipped within .chat-pane without overflow.
+  const prevViewport = page.viewportSize();
+  await page.setViewportSize({ width: 340, height: 720 });
+  await ssePatchedMsg.hover();
+  await ssePatchedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  const editBounds = await page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane');
+    const paneRect = pane.getBoundingClientRect();
+    const editRect = document.querySelector('#edit-indicator').getBoundingClientRect();
+    return {
+      paneOverflow: pane.scrollWidth - pane.clientWidth,
+      paneRight: paneRect.right,
+      editRight: editRect.right,
+    };
+  });
+  expect(editBounds.paneOverflow).toBeLessThanOrEqual(1);
+  expect(editBounds.editRight).toBeLessThanOrEqual(editBounds.paneRight + 1);
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  if (prevViewport) {
+    await page.setViewportSize(prevViewport);
+  }
+
+  // checkStatus() disconnect flips WhatsApp edit capability off and hides .action-edit.
+  await page.route('**/api/status', async route => {
+    const resp = await route.fetch();
+    const json = await resp.json();
+    if (json.whatsapp) json.whatsapp.connected = false;
+    await route.fulfill({ response: resp, json });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(ssePatchedMsg.locator('.action-edit')).toBeHidden();
+  await page.unroute('**/api/status');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await ssePatchedMsg.hover();
+  await expect(ssePatchedMsg.locator('.action-edit')).toBeVisible();
 });
 
 test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {

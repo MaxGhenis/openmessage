@@ -3125,36 +3125,46 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, updated_at_ms
+	SELECT state, updated_at_ms, COALESCE(result_remote_id, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
 	LIMIT 1
 `
 
-// LatestDeliveryForLocalMessage returns the delivery state and last update
-// timestamp (for confirmed sends, the dispatch confirmation time) of the most
-// recent outbox row for an optimistic outgoing message.
+// LocalMessageDelivery describes the most recent outbox delivery state for a
+// local outgoing message.
+type LocalMessageDelivery struct {
+	State          OutboxState
+	UpdatedAtMS    int64
+	ResultRemoteID string
+}
+
+// LatestDeliveryForLocalMessage returns the delivery state, last update
+// timestamp (for confirmed sends, the dispatch confirmation time), and
+// transport result remote ID (populated on confirmed and store-failed sends) of
+// the most recent outbox row for an optimistic outgoing message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
-) (state OutboxState, updatedAtMS int64, ok bool, err error) {
+) (delivery LocalMessageDelivery, ok bool, err error) {
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &updatedAtMS)
+	).Scan(&value, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
 	if errors.Is(scanErr, sql.ErrNoRows) {
-		return "", 0, false, nil
+		return LocalMessageDelivery{}, false, nil
 	}
 	if scanErr != nil {
-		return "", 0, false, fmt.Errorf(
+		return LocalMessageDelivery{}, false, fmt.Errorf(
 			"outbox state for message %q (account %q): %w",
 			localMessageID,
 			accountID,
 			scanErr,
 		)
 	}
-	return OutboxState(value), updatedAtMS, true, nil
+	delivery.State = OutboxState(value)
+	return delivery, true, nil
 }
 
 // LatestStateForLocalMessage returns the delivery state of the most recent
@@ -3166,8 +3176,8 @@ func (r *OutboxRepository) LatestStateForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
 ) (state OutboxState, ok bool, err error) {
-	state, _, ok, err = r.LatestDeliveryForLocalMessage(ctx, accountID, localMessageID)
-	return state, ok, err
+	delivery, ok, err := r.LatestDeliveryForLocalMessage(ctx, accountID, localMessageID)
+	return delivery.State, ok, err
 }
 
 // FindByTransportRequestID returns the account-scoped row carrying the stable

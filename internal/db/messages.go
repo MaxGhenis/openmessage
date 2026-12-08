@@ -159,6 +159,88 @@ func (s *Store) EditMessage(messageID, body string) error {
 	return tx.Commit()
 }
 
+// PlatformEditParams configures validation, transport dispatch, and store
+// persistence for an outgoing platform message edit.
+type PlatformEditParams struct {
+	ConversationID        string
+	TargetMessageID       string
+	NewBody               string
+	Platform              string
+	EditWindow            time.Duration
+	Now                   func() time.Time
+	NonEditableSendStatus func(string) bool
+	TargetNotFoundErr     error
+	NotEditableErr        error
+	WindowExpiredErr      error
+	ResolveRemoteID       func(*Message) (string, bool)
+	SendEdit              func(target *Message, remoteID, newBody string) error
+	OnMessagesChange      func(string)
+	OnConversationsChange func()
+}
+
+// EditPlatformMessage validates target ownership, editability, remote ID, and
+// platform edit window, dispatches SendEdit, persists the edited body, and fires
+// UI change callbacks.
+func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error) {
+	targetMessageID := strings.TrimSpace(params.TargetMessageID)
+	newBody := strings.TrimSpace(params.NewBody)
+	if targetMessageID == "" || newBody == "" {
+		return nil, errors.New("message_id and body are required")
+	}
+	if s == nil {
+		return nil, fmt.Errorf("%s store is unavailable", params.Platform)
+	}
+
+	target, err := s.GetMessageByID(targetMessageID)
+	if err != nil {
+		return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
+	}
+	prefix := params.Platform + ":"
+	if target == nil && !strings.HasPrefix(targetMessageID, prefix) {
+		target, err = s.GetMessageByID(prefix + targetMessageID)
+		if err != nil {
+			return nil, fmt.Errorf("load %s edit target: %w", params.Platform, err)
+		}
+	}
+	if target == nil || target.SourcePlatform != params.Platform {
+		return nil, params.TargetNotFoundErr
+	}
+	if conversationID := strings.TrimSpace(params.ConversationID); conversationID != "" && target.ConversationID != conversationID {
+		return nil, params.TargetNotFoundErr
+	}
+	nonEditableStatus := params.NonEditableSendStatus != nil && params.NonEditableSendStatus(target.Status)
+	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || nonEditableStatus {
+		return nil, params.NotEditableErr
+	}
+	remoteID, ok := params.ResolveRemoteID(target)
+	if !ok || strings.TrimSpace(remoteID) == "" {
+		return nil, params.NotEditableErr
+	}
+	nowFn := params.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if target.TimestampMS <= 0 || nowFn().Sub(time.UnixMilli(target.TimestampMS)) > params.EditWindow {
+		return nil, params.WindowExpiredErr
+	}
+
+	if err := params.SendEdit(target, remoteID, newBody); err != nil {
+		return nil, err
+	}
+	if err := s.EditMessage(target.MessageID, newBody); err != nil {
+		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
+	}
+	target.Body = newBody
+	target.Edited = true
+	if params.OnMessagesChange != nil {
+		params.OnMessagesChange(target.ConversationID)
+	}
+	if params.OnConversationsChange != nil {
+		params.OnConversationsChange()
+	}
+	return target, nil
+}
+
 func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {

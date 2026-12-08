@@ -225,6 +225,93 @@ func TestEditMessageV2UpdatesMessageAndEnforcesCapabilitiesAndConstraints(t *tes
 	}); !errors.Is(err, messaging.ErrInvalidCommand) {
 		t.Fatalf("empty body err = %v, want ErrInvalidCommand", err)
 	}
+
+	// Failed wire edit must leave stored Body and State untouched.
+	sender.err = errors.New("transport rejected")
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-out", Body: "should not stick",
+	}); err == nil {
+		t.Fatalf("EditMessageV2() expected transport error, got nil")
+	}
+	sender.err = nil
+	afterFail, err := repo.GetMessage(context.Background(), "msg-wa-out")
+	if err != nil || afterFail.Body != "updated body" || afterFail.State != sqlite.MessageStateEdited {
+		t.Fatalf("stored message mutated on failed wire edit: %+v, err=%v", afterFail, err)
+	}
+
+	// OutboxQueued (unsent) message must reject edit without dispatching on wire.
+	if _, _, err := outboxRepo.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID: "outbox-queued-1", AccountID: "account-whatsapp", ConversationID: "conv-wa",
+		Kind: sqlite.OutboxKindText, IdempotencyKey: "req-queued-1", PayloadHash: "hash-queued-1",
+		Operation: "send_text", LocalMessageID: "msg-wa-queued",
+		TransportRequestID: "wa-queued-req-1", ScheduledFor: time.UnixMilli(nowMS),
+	}, sqlite.Message{
+		MessageID: "msg-wa-queued", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-queued-req-1", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "queued body", State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(queued): %v", err)
+	}
+	reqBeforeQueued := len(sender.requests)
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-queued", Body: "edit queued",
+	}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("queued edit err = %v, want ErrEditNotEditable", err)
+	}
+	if len(sender.requests) != reqBeforeQueued {
+		t.Fatalf("queued edit dispatched wire request: got %d requests, want %d", len(sender.requests), reqBeforeQueued)
+	}
+
+	// OutboxStoreFailed preserves result_remote_id as Target.RemoteID before local repair completes.
+	sfOccurredMS := nowMS - 90*60*1000
+	sfConfirmedMS := nowMS - 30*1000
+	sfEnqueueRepo, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(sfOccurredMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(sf enqueue): %v", err)
+	}
+	if _, _, err := sfEnqueueRepo.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID: "outbox-sf-1", AccountID: "account-whatsapp", ConversationID: "conv-wa",
+		Kind: sqlite.OutboxKindText, IdempotencyKey: "req-sf-1", PayloadHash: "hash-sf-1",
+		Operation: "send_text", LocalMessageID: "msg-wa-storefailed",
+		TransportRequestID: "wa-sf-req-provisional", ScheduledFor: time.UnixMilli(sfConfirmedMS),
+	}, sqlite.Message{
+		MessageID: "msg-wa-storefailed", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-sf-req-provisional", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "store failed before", State: sqlite.MessageStateActive, OccurredAtMS: sfOccurredMS,
+	}); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(store_failed): %v", err)
+	}
+	sfRepo, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(sfConfirmedMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(sf): %v", err)
+	}
+	sfLeased, err := sfRepo.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "worker-sf", Now: time.UnixMilli(sfConfirmedMS), Duration: time.Minute, Limit: 10,
+	})
+	if err != nil || len(sfLeased) != 1 || sfLeased[0].OutboxID != "outbox-sf-1" {
+		t.Fatalf("LeaseDue(sf) = (%+v, %v)", sfLeased, err)
+	}
+	if err := sfRepo.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID: sfLeased[0].OutboxID, LeaseToken: *sfLeased[0].LeaseToken,
+		AttemptToken: "att-sf-1", StartedAt: time.UnixMilli(sfConfirmedMS),
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(sf): %v", err)
+	}
+	if err := sfRepo.MarkStoreFailed(context.Background(), sfLeased[0].OutboxID, *sfLeased[0].LeaseToken, "wa-sf-remote-confirmed", "projection boom"); err != nil {
+		t.Fatalf("MarkStoreFailed(sf): %v", err)
+	}
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-storefailed", Body: "store failed edited",
+	}); err != nil {
+		t.Fatalf("EditMessageV2(store_failed) error = %v", err)
+	}
+	lastReq := sender.requests[len(sender.requests)-1]
+	if lastReq.Target.RemoteID != "wa-sf-remote-confirmed" {
+		t.Fatalf("store_failed Target.RemoteID = %q, want %q", lastReq.Target.RemoteID, "wa-sf-remote-confirmed")
+	}
+	if lastReq.Target.SentAt.UnixMilli() != sfConfirmedMS {
+		t.Fatalf("store_failed Target.SentAt = %d, want %d", lastReq.Target.SentAt.UnixMilli(), sfConfirmedMS)
+	}
 }
 
 type hookEditSender struct {

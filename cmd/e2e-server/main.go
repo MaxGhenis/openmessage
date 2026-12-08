@@ -643,7 +643,11 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		case "uncertain":
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
-			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: fmt.Sprintf("e2e-remote-%d", nextID.Add(1)), AcceptedAt: time.Now()})
+			remoteID := fmt.Sprintf("e2e-remote-%d", nextID.Add(1))
+			if adapter.Platform() == bridge.PlatformSignal {
+				remoteID = fmt.Sprintf("%d", nextID.Add(1))
+			}
+			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: remoteID, AcceptedAt: time.Now()})
 		default:
 			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
 			return
@@ -1133,6 +1137,11 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 	if strings.TrimSpace(status) == "" {
 		status = syntheticStatus(isFromMe)
 	}
+	sourceID := ""
+	if platform == "signal" {
+		// Signal edits require a positive base-10 timestamp-style remote ID.
+		sourceID = fmt.Sprintf("%d", id)
+	}
 	msg := &db.Message{
 		MessageID:      fmt.Sprintf("e2e-%d", id),
 		ConversationID: conversationID,
@@ -1144,6 +1153,7 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 		IsFromMe:       isFromMe,
 		MentionsMe:     mentionsMe,
 		SourcePlatform: platform,
+		SourceID:       sourceID,
 	}
 	if err := store.UpsertMessage(msg); err != nil {
 		return nil, err

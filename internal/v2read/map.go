@@ -235,12 +235,15 @@ func (s *Source) mapMessage(
 		dto.ReplyToID = *message.ReplyToRemoteID
 	}
 	if dto.IsFromMe {
-		status, sentAtMS, err := s.sendInfoForMessage(message)
+		status, sentAtMS, repairedRemoteID, err := s.sendInfoForMessage(message)
 		if err != nil {
 			return nil, err
 		}
 		dto.Status = status
 		dto.SentAtMS = sentAtMS
+		if repairedRemoteID != "" {
+			dto.SourceID = repairedRemoteID
+		}
 	}
 	attachment, ok, err := s.messageAttachment(context.Background(), message.MessageID)
 	if err != nil {
@@ -354,33 +357,37 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // (the transport delivered; only the local record needs repair). Terminal
 // rejected/canceled read "failed". A message with no outbox row (received, or
 // pre-outbox) carries no status.
-func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, error) {
+func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
-		return "", 0, nil
+		return "", 0, "", nil
 	}
-	state, updatedAtMS, ok, err := s.outbox.LatestDeliveryForLocalMessage(
+	delivery, ok, err := s.outbox.LatestDeliveryForLocalMessage(
 		context.Background(),
 		message.AccountID,
 		message.MessageID,
 	)
 	if err != nil {
-		return "", 0, fmt.Errorf("map message %q send status: %w", message.MessageID, err)
+		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
-		return "", 0, nil
+		return "", 0, "", nil
 	}
-	switch state {
+	switch delivery.State {
 	case sqlite.OutboxQueued, sqlite.OutboxDispatching, sqlite.OutboxNotDispatched, sqlite.OutboxUncertain:
-		return db.OutgoingSendStatusSending, 0, nil
+		return db.OutgoingSendStatusSending, 0, "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
-		if updatedAtMS > message.OccurredAtMS {
-			sentAtMS = updatedAtMS
+		if delivery.UpdatedAtMS > message.OccurredAtMS {
+			sentAtMS = delivery.UpdatedAtMS
 		}
-		return db.OutgoingSendStatusSent, sentAtMS, nil
+		repairedRemoteID := ""
+		if delivery.State == sqlite.OutboxStoreFailed {
+			repairedRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
+		}
+		return db.OutgoingSendStatusSent, sentAtMS, repairedRemoteID, nil
 	case sqlite.OutboxRejected, sqlite.OutboxCanceled:
-		return db.OutgoingSendStatusFailed, 0, nil
+		return db.OutgoingSendStatusFailed, 0, "", nil
 	default:
-		return "", 0, nil
+		return "", 0, "", nil
 	}
 }

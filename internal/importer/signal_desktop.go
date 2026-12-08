@@ -235,10 +235,6 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				existing = canon
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
-				if canon.Edited {
-					msg.Body = canon.Body
-					msg.Edited = true
-				}
 			}
 		}
 		if existing == nil {

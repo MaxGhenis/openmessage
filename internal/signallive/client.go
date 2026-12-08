@@ -1320,60 +1320,42 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 // EditMessage sends an edit for an existing outgoing Signal text message and
 // persists the updated body in the legacy store.
 func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
-	targetMessageID = strings.TrimSpace(targetMessageID)
-	newBody = strings.TrimSpace(newBody)
-	if targetMessageID == "" || newBody == "" {
-		return nil, errors.New("message_id and body are required")
+	var store *db.Store
+	var onMessages func(string)
+	var onConversations func()
+	if b != nil {
+		store = b.store
+		onMessages = b.callbacks.OnMessagesChange
+		onConversations = b.callbacks.OnConversationsChange
 	}
-	if b == nil || b.store == nil {
-		return nil, errors.New("signal store is unavailable")
-	}
-
-	target, err := b.store.GetMessageByID(targetMessageID)
-	if err != nil {
-		return nil, fmt.Errorf("load Signal edit target: %w", err)
-	}
-	if target == nil && !strings.HasPrefix(targetMessageID, "signal:") {
-		target, err = b.store.GetMessageByID("signal:" + targetMessageID)
-		if err != nil {
-			return nil, fmt.Errorf("load Signal edit target: %w", err)
-		}
-	}
-	if target == nil || target.SourcePlatform != "signal" {
-		return nil, ErrEditTargetNotFound
-	}
-	if conversationID = strings.TrimSpace(conversationID); conversationID != "" && target.ConversationID != conversationID {
-		return nil, ErrEditTargetNotFound
-	}
-	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || bridge.IsNonEditableSendStatus(target.Status) {
-		return nil, ErrEditNotEditable
-	}
-	targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
-	if !ok {
-		targetTS, ok = signalTimestampID(target.SourceID)
-	}
-	if !ok {
-		return nil, ErrEditNotEditable
-	}
-	if target.TimestampMS <= 0 || now().Sub(time.UnixMilli(target.TimestampMS)) > SignalEditWindow {
-		return nil, ErrEditWindowExpired
-	}
-
-	if _, err := b.SendEditRequest(target.ConversationID, strconv.FormatInt(targetTS, 10), newBody, ReplyTarget{RemoteID: target.ReplyToID}); err != nil {
-		return nil, err
-	}
-	if err := b.store.EditMessage(target.MessageID, newBody); err != nil {
-		return nil, fmt.Errorf("store Signal edit: %w", err)
-	}
-	target.Body = newBody
-	target.Edited = true
-	if b.callbacks.OnMessagesChange != nil {
-		b.callbacks.OnMessagesChange(target.ConversationID)
-	}
-	if b.callbacks.OnConversationsChange != nil {
-		b.callbacks.OnConversationsChange()
-	}
-	return target, nil
+	return store.EditPlatformMessage(db.PlatformEditParams{
+		ConversationID:        conversationID,
+		TargetMessageID:       targetMessageID,
+		NewBody:               newBody,
+		Platform:              "signal",
+		EditWindow:            SignalEditWindow,
+		Now:                   now,
+		NonEditableSendStatus: bridge.IsNonEditableSendStatus,
+		TargetNotFoundErr:     ErrEditTargetNotFound,
+		NotEditableErr:        ErrEditNotEditable,
+		WindowExpiredErr:      ErrEditWindowExpired,
+		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
+			if !ok {
+				targetTS, ok = signalTimestampID(target.SourceID)
+			}
+			if !ok {
+				return "", false
+			}
+			return strconv.FormatInt(targetTS, 10), true
+		},
+		SendEdit: func(target *db.Message, remoteID, body string) error {
+			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			return err
+		},
+		OnMessagesChange:      onMessages,
+		OnConversationsChange: onConversations,
+	})
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
