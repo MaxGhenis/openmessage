@@ -6378,6 +6378,9 @@ body::after {
   let outboxRefreshTimer = null;
   let outboxRefreshTimerIsRetry = false;
   let outboxClockTimer = null;
+  const outboxPendingActions = new Set();
+  const outboxSettledPendingActions = new Map();
+  let threadDateDividerTimer = null;
   let outboxRefreshNeedSeq = 0;
   let outboxFailedGen = 0;
   let outboxRequestID = 0;
@@ -10083,6 +10086,9 @@ body::after {
       deselectConversation();
     }
     await loadConversations();
+    if ($searchInput.value.trim()) {
+      await renderConversationListPreservingSearch();
+    }
     showThreadFeedback('Left WhatsApp group.');
   }
 
@@ -11957,6 +11963,8 @@ body::after {
     latestDraftsThreadGen = 0;
     clearTimeout(scheduledMessagesRetryTimer);
     scheduledMessagesRetryTimer = null;
+    clearTimeout(threadDateDividerTimer);
+    threadDateDividerTimer = null;
     scheduledMessagesRefreshFailures = 0;
     if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
       $scheduledStrip.innerHTML = '';
@@ -12405,6 +12413,27 @@ body::after {
     return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
   }
 
+  function scheduleThreadDateDividerRefresh() {
+    clearTimeout(threadDateDividerTimer);
+    threadDateDividerTimer = null;
+    if (!activeConvoId || !loadedMessages.length || !$messagesArea) return;
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() + 50;
+    const delay = Math.max(250, Math.min(nextMidnight - now.getTime(), 60000));
+    threadDateDividerTimer = setTimeout(() => {
+      threadDateDividerTimer = null;
+      if (!activeConvoId || !loadedMessages.length || !$messagesArea) return;
+      $messagesArea.querySelectorAll('.date-divider[data-timestamp-ms]').forEach(el => {
+        const ts = Number(el.dataset.timestampMs);
+        if (Number.isFinite(ts)) {
+          const next = formatDateDivider(ts);
+          if (el.textContent !== next) el.textContent = next;
+        }
+      });
+      scheduleThreadDateDividerRefresh();
+    }, delay);
+  }
+
   function threadDateDividerRenderItem(timestampMS) {
     const key = `date:${threadDateBucket(timestampMS)}`;
     const label = formatDateDivider(timestampMS);
@@ -12414,6 +12443,7 @@ body::after {
       create: () => {
         const divider = document.createElement('div');
         divider.className = 'date-divider';
+        divider.dataset.timestampMs = String(timestampMS);
         divider.textContent = label;
         return divider;
       },
@@ -13257,8 +13287,9 @@ body::after {
   async function partitionDeletedServerPlaceholders(convoId, candidates, isStaleRequest) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
+    let failedCount = 0;
     if (!candidates.length) {
-      return { deletedIDs, verifiedIDs, stale: false };
+      return { deletedIDs, verifiedIDs, failedCount, stale: false };
     }
     await Promise.all(candidates.map(async candidate => {
       const id = messageIDString(candidate);
@@ -13269,10 +13300,11 @@ body::after {
           deletedIDs.add(id);
         }
       } catch (err) {
+        failedCount += 1;
         console.warn('Placeholder verification failed:', err);
       }
     }));
-    return { deletedIDs, verifiedIDs, stale: isStaleRequest() };
+    return { deletedIDs, verifiedIDs, failedCount, stale: isStaleRequest() };
   }
 
   async function loadMessages(convoId, options = {}) {
@@ -13318,6 +13350,7 @@ body::after {
     );
 
     const draftsOutcome = { failed: false };
+    let placeholderCheckFailed = false;
     try {
       if (reset) {
         const msgs = await fetchJSON(
@@ -13354,9 +13387,13 @@ body::after {
         const {
           deletedIDs: deletedOlderIDs,
           verifiedIDs: verifiedOlderIDs,
+          failedCount: olderCheckFailed,
           stale: olderCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, olderTempCandidates, isStaleRequest);
         if (olderCheckStale) return;
+        if (olderCheckFailed > 0) {
+          placeholderCheckFailed = true;
+        }
         deletedOlderIDs.forEach(id => prunedTempMessageIDs.add(id));
         verifiedOlderIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
         const survivingOlderMsgs = filteredOlderMsgs.filter(m => !deletedOlderIDs.has(messageIDString(m)));
@@ -13395,9 +13432,13 @@ body::after {
         const {
           deletedIDs: deletedBoundaryIDs,
           verifiedIDs: verifiedExistingIDs,
+          failedCount: boundaryCheckFailed,
           stale: boundaryCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
+        if (boundaryCheckFailed > 0) {
+          placeholderCheckFailed = true;
+        }
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
@@ -13440,10 +13481,23 @@ body::after {
         || (!older && pendingForceBottom)
         || (!older && !poll)
         || (!older && wasNearBottom);
-      if (!older) {
+      if (older && placeholderCheckFailed) {
+        threadRefreshNeedSeq += 1;
+        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
+        threadRetryUntil = Date.now() + retryDelay;
+        scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
+      } else if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
-        if (!draftsOutcome.failed && fetchGeneration >= threadFailedGen) {
+        if (placeholderCheckFailed) {
+          threadFailedGen = Math.max(threadFailedGen, fetchGeneration);
+          threadRefreshNeedSeq += 1;
+          threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+          const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
+          threadRetryUntil = Date.now() + retryDelay;
+          scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
+        } else if (!draftsOutcome.failed && fetchGeneration >= threadFailedGen) {
           threadRefreshFailures = 0;
           threadRetryUntil = 0;
           threadFailedGen = 0;
@@ -13468,6 +13522,7 @@ body::after {
         stickToBottom: shouldStickToBottom,
         preserveAnchor: previousAnchor,
       });
+      scheduleThreadDateDividerRefresh();
     } catch (err) {
       console.error('Failed to load messages:', err);
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -14390,8 +14445,9 @@ body::after {
       metadata.push(`${attemptCount} attempt${attemptCount === 1 ? '' : 's'}`);
     }
     if (errorClass) metadata.push(`Error class: ${errorClass}`);
+    const actionDisabled = outboxPendingActions.has(row.outbox_id);
     const action = view.action
-      ? `<button class="outbox-row-action" type="button" data-outbox-id="${escapeHtml(row.outbox_id)}" data-action="${escapeHtml(view.action)}" title="${escapeHtml(view.actionTitle)}">${escapeHtml(view.actionLabel)}</button>`
+      ? `<button class="outbox-row-action" type="button" data-outbox-id="${escapeHtml(row.outbox_id)}" data-action="${escapeHtml(view.action)}" title="${escapeHtml(view.actionTitle)}"${actionDisabled ? ' disabled' : ''}>${escapeHtml(view.actionLabel)}</button>`
       : '';
     return `<article class="outbox-row" data-outbox-id="${escapeHtml(row.outbox_id)}" data-state="${escapeHtml(row.state)}">
       <div class="outbox-row-head">
@@ -14485,6 +14541,12 @@ body::after {
       const response = await fetchJSON('/api/v1/outbox?limit=500', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       outboxRows = Array.isArray(response) ? response : [];
+      for (const [id, minRequestID] of outboxSettledPendingActions.entries()) {
+        if (requestID > minRequestID) {
+          outboxPendingActions.delete(id);
+          outboxSettledPendingActions.delete(id);
+        }
+      }
       if (requestID >= outboxFailedGen) {
         outboxRefreshFailures = 0;
         outboxRetryUntil = 0;
@@ -14584,11 +14646,13 @@ body::after {
   async function performOutboxAction(outboxID, action, button) {
     const row = outboxRows.find(item => item && item.outbox_id === outboxID);
     const view = outboxRowView(row);
-    if (!row || !view.visible || view.action !== action || !button || button.disabled) {
+    if (!row || !view.visible || view.action !== action || !button || button.disabled || outboxPendingActions.has(outboxID)) {
       scheduleOutboxRefresh(0);
       return;
     }
 
+    outboxPendingActions.add(outboxID);
+    outboxSettledPendingActions.delete(outboxID);
     button.disabled = true;
     let successMessage = '';
     let actionError = null;
@@ -14609,11 +14673,15 @@ body::after {
         await postJSON(`/api/v1/outbox/${encodeURIComponent(outboxID)}/repair`, {});
         successMessage = 'Local repair requested. This does not resend.';
       }
+      outboxSettledPendingActions.set(outboxID, outboxRequestID);
     } catch (err) {
       actionError = err;
     }
     await loadOutboxRows();
     if (actionError) {
+      outboxPendingActions.delete(outboxID);
+      outboxSettledPendingActions.delete(outboxID);
+      renderOutboxTray();
       setOutboxStatus(userFacingErrorMessage(actionError, 'update outbox') || "Couldn't update that send.", true);
     } else if (successMessage) {
       setOutboxStatus(successMessage);
@@ -16715,6 +16783,7 @@ body::after {
       if ($searchInput.value.trim()) {
         allConversations = convos;
         conversationsRefreshPendingAfterSearch = true;
+        renderTabs();
         if (activeConversation) {
           const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
           if (refreshedActive) {
