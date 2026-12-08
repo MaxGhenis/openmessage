@@ -1437,6 +1437,16 @@ html, body {
   object-fit: cover;
 }
 
+.msg-media video.msg-gif-video {
+  cursor: pointer;
+}
+
+.msg-media img:focus-visible,
+.msg-media video.msg-gif-video:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .msg-media audio {
   width: min(320px, 100%);
   display: block;
@@ -1689,22 +1699,43 @@ html, body {
   border-radius: var(--radius-md);
 }
 
-.msg-image-fullscreen .fullscreen-close {
+.msg-image-fullscreen .fullscreen-close,
+.msg-image-fullscreen .fullscreen-download {
   position: absolute;
   top: 20px;
-  right: 24px;
-  background: none;
-  border: none;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 50%;
   color: #fff;
-  font-size: 32px;
   cursor: pointer;
-  opacity: 0.7;
-  transition: opacity 0.15s;
+  opacity: 0.85;
+  transition: opacity 0.15s, background 0.15s;
+}
+
+.msg-image-fullscreen .fullscreen-close {
+  right: 24px;
+  font-size: 28px;
   line-height: 1;
 }
 
-.msg-image-fullscreen .fullscreen-close:hover {
+.msg-image-fullscreen .fullscreen-download {
+  right: 76px;
+}
+
+.msg-image-fullscreen .fullscreen-download svg {
+  width: 18px;
+  height: 18px;
+}
+
+.msg-image-fullscreen .fullscreen-close:hover,
+.msg-image-fullscreen .fullscreen-download:hover {
   opacity: 1;
+  background: rgba(0, 0, 0, 0.72);
 }
 
 /* ─── Reactions ─── */
@@ -1770,7 +1801,8 @@ html, body {
 .msg.sent .msg-actions { right: 8px; }
 .msg.received .msg-actions { left: 8px; }
 
-.msg:hover .msg-actions { display: flex; }
+.msg:hover .msg-actions,
+.msg:focus-within .msg-actions { display: flex; }
 
 .msg-actions button {
   background: none;
@@ -1789,6 +1821,15 @@ html, body {
 
 .msg-actions button:hover {
   background: var(--accent-dim);
+}
+
+.msg-actions button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.msg-actions button:disabled:hover {
+  background: none;
 }
 
 .msg-actions button svg {
@@ -7442,6 +7483,8 @@ body::after {
 
   function handleMediaLoad(el) {
     el.dataset.mediaLoaded = 'true';
+    delete el.dataset.mediaLoadUnavailable;
+    syncMessageDownloadActionState(el.closest('.msg'));
     if (el.tagName !== 'VIDEO') {
       // Keep video retry/HEAD budget on the node so post-metadata decode errors
       // (where headers re-parse on ?retry=1) still hit the retry cap instead of
@@ -7483,7 +7526,9 @@ body::after {
     // new media_version (a new node) is worth asking again.
     delete el.dataset.mediaLoaded;
     el.dataset.mediaFailed = 'true';
+    el.dataset.mediaLoadUnavailable = 'true';
     el.style.display = 'none';
+    syncMessageDownloadActionState(el.closest('.msg'));
     const loader = ensureMediaLoader(el, kind);
     clearMediaLoaderTimer(loader);
     if (!loader) return;
@@ -7861,18 +7906,143 @@ body::after {
     if (mime.startsWith('audio/mp4') || mime.startsWith('audio/m4a')) return '.m4a';
     if (mime.startsWith('audio/mpeg')) return '.mp3';
     if (mime.startsWith('audio/amr')) return '.amr';
+    if (mime.startsWith('audio/wav') || mime.startsWith('audio/x-wav')) return '.wav';
     if (mime.startsWith('audio/')) return '.audio';
     if (mime.startsWith('image/jpeg')) return '.jpg';
     if (mime.startsWith('image/png')) return '.png';
     if (mime.startsWith('image/gif')) return '.gif';
     if (mime.startsWith('image/webp')) return '.webp';
+    if (mime.startsWith('image/heic')) return '.heic';
+    if (mime.startsWith('image/heif')) return '.heif';
+    if (mime.startsWith('image/avif')) return '.avif';
+    if (mime.startsWith('image/bmp')) return '.bmp';
+    if (mime.startsWith('image/tiff')) return '.tiff';
     if (mime.startsWith('image/')) return '.img';
     if (mime.startsWith('video/mp4')) return '.mp4';
+    if (mime.startsWith('video/quicktime')) return '.mov';
+    if (mime.startsWith('video/webm')) return '.webm';
     if (mime.startsWith('video/3gpp')) return '.3gp';
+    if (mime.startsWith('video/x-matroska')) return '.mkv';
     if (mime.startsWith('video/')) return '.video';
     if (mime.startsWith('text/plain')) return '.txt';
     if (mime.startsWith('application/pdf')) return '.pdf';
     return '.bin';
+  }
+
+  const DOWNLOAD_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+  function sanitizeDownloadFilename(name) {
+    const base = String(name || '').split(/[\\/]/).pop() || '';
+    return base.replace(/[\x00-\x1f\x7f"]/g, '').trim();
+  }
+
+  function mediaDownloadFilename(message, mimeType) {
+    const ext = extensionForMime(mimeType);
+    const pendingName = sanitizeDownloadFilename(message && message._pendingFileName);
+    if (pendingName) {
+      return /\.[a-z0-9]{1,8}$/i.test(pendingName) || !ext ? pendingName : `${pendingName}${ext}`;
+    }
+    const rawID = String(message && message.MessageID || 'media')
+      .replace(/[^a-z0-9._-]+/gi, '_')
+      .replace(/^_+|_+$/g, '')
+      .substring(0, 80) || 'media';
+    const mime = String(mimeType || '').toLowerCase();
+    const prefix = mime.startsWith('video/') ? 'video' : (mime.startsWith('image/') ? 'image' : 'media');
+    return `${prefix}-${rawID}${ext}`;
+  }
+
+  function messageMediaDownloadInfo(message, msgEl = null) {
+    if (!message || !(message.MediaID || message.MimeType)) {
+      return { isVisualMedia: false, canDownload: false, src: '', filename: '', kind: '', reason: '' };
+    }
+    const mimeType = String(message.MimeType || '').toLowerCase();
+    const isImage = mimeType.startsWith('image/');
+    const isVideo = mimeType.startsWith('video/');
+    if (!isImage && !isVideo) {
+      return { isVisualMedia: false, canDownload: false, src: '', filename: '', kind: '', reason: '' };
+    }
+    const kind = isVideo ? 'video' : 'image';
+    const hasMediaID = !!message.MediaID;
+    const pendingSend = !!message._pendingSend;
+    const isQueuedGifPreview = pendingSend && message._pendingSendItem && message._pendingSendItem.type === 'gif';
+    const mediaUnavailable = String(message.media_unavailable || '').trim();
+    const mediaVersion = String(message.media_version || '');
+    const mediaSrc = pendingSend
+      ? (message._pendingFileURL || '')
+      : (hasMediaID ? `/api/media/${encodeURIComponent(String(message.MessageID || ''))}${mediaVersion ? `?v=${encodeURIComponent(mediaVersion)}` : ''}` : '');
+    if (isQueuedGifPreview) {
+      return { isVisualMedia: true, canDownload: false, src: '', filename: '', kind, reason: 'Download available once sent' };
+    }
+    if (!pendingSend && mediaUnavailable) {
+      return { isVisualMedia: true, canDownload: false, src: '', filename: '', kind, reason: mediaUnavailable };
+    }
+    if (!pendingSend && msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]')) {
+      return { isVisualMedia: true, canDownload: false, src: '', filename: '', kind, reason: `${isVideo ? 'Video' : 'Image'} unavailable` };
+    }
+    if (!hasMediaID || !mediaSrc) {
+      return { isVisualMedia: true, canDownload: false, src: '', filename: '', kind, reason: `${isVideo ? 'Video' : 'Image'} unavailable` };
+    }
+    return {
+      isVisualMedia: true,
+      canDownload: true,
+      src: mediaSrc,
+      filename: mediaDownloadFilename(message, message.MimeType),
+      kind,
+      reason: '',
+    };
+  }
+
+  function syncMessageDownloadActionState(msgEl, message = null) {
+    if (!msgEl) return;
+    const resolvedMsg = message || msgEl._renderedMessage;
+    const downloadBtn = msgEl.querySelector(':scope > .msg-actions .action-download');
+    if (!resolvedMsg || !downloadBtn) return;
+    const info = messageMediaDownloadInfo(resolvedMsg, msgEl);
+    downloadBtn.disabled = !info.canDownload;
+    const title = info.canDownload ? `Download ${info.kind}` : (info.reason || 'Download unavailable');
+    downloadBtn.title = title;
+    downloadBtn.setAttribute('aria-label', title);
+  }
+
+  function mediaDownloadURL(rawSrc) {
+    const src = String(rawSrc || '').trim();
+    if (!src) return '';
+    if (src.startsWith('blob:') || src.startsWith('data:')) return src;
+    try {
+      const url = new URL(src, window.location.href);
+      url.searchParams.delete('retry');
+      url.searchParams.delete('compat');
+      url.searchParams.set('download', '1');
+      return url.pathname + url.search;
+    } catch (_) {
+      return src;
+    }
+  }
+
+  function triggerMediaDownload(rawSrc, filename = '', kind = '') {
+    const href = mediaDownloadURL(rawSrc);
+    if (!href) return false;
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = sanitizeDownloadFilename(filename) || (kind === 'video' ? 'video.mp4' : 'image');
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return true;
+  }
+
+  function triggerMessageMediaDownload(message, msgEl = null) {
+    const info = messageMediaDownloadInfo(message, msgEl);
+    if (!info.canDownload) return false;
+    return triggerMediaDownload(info.src, info.filename, info.kind);
+  }
+
+  function downloadActionButtonHTML(info) {
+    if (!info || !info.isVisualMedia) return '';
+    const title = info.canDownload ? `Download ${info.kind}` : (info.reason || 'Download unavailable');
+    const disabledAttr = info.canDownload ? '' : ' disabled';
+    return `<button type="button" class="action-download" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"${disabledAttr}>${DOWNLOAD_ICON_SVG}</button>`;
   }
 
   function forwardFilename(message, mimeType) {
@@ -10029,10 +10199,13 @@ body::after {
     return items;
   }
 
-  function messageContextMenuItems(message, targetURL = '') {
+  function messageContextMenuItems(message, targetURL = '', msgEl = null) {
     const urls = extractMessageURLs(message && message.Body ? message.Body : '');
     const primaryURL = targetURL || urls[0] || '';
     const failedQueuedSend = message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed';
+    const downloadInfo = messageMediaDownloadInfo(message, msgEl);
+    const loadUnavailable = !!(msgEl && msgEl.querySelector('.msg-media [data-media-load-unavailable="true"]'));
+    const canViewFullscreen = downloadInfo.isVisualMedia && !loadUnavailable && (downloadInfo.canDownload || !!(message && message._pendingSend && message._pendingFileURL));
     return [
       failedQueuedSend ? {
         label: 'Retry send',
@@ -10049,6 +10222,16 @@ body::after {
         action: 'forward-message',
         disabled: !!(message && message._pendingSend) || !messageHasForwardableContent(message),
       },
+      downloadInfo.isVisualMedia ? {
+        label: 'View fullscreen',
+        action: 'view-fullscreen',
+        disabled: !canViewFullscreen,
+      } : null,
+      downloadInfo.isVisualMedia ? {
+        label: `Download ${downloadInfo.kind}`,
+        action: 'download-media',
+        disabled: !downloadInfo.canDownload,
+      } : null,
       {
         label: 'Copy text',
         action: 'copy-message',
@@ -10697,6 +10880,15 @@ body::after {
     });
   }
 
+  const deferredRevokedFullscreenBlobURLs = new Set();
+
+  function isFullscreenUsingBlobURL(url) {
+    if (!url) return false;
+    const overlay = document.querySelector('.msg-image-fullscreen');
+    if (!overlay) return false;
+    return overlay.dataset.sourceBlobUrl === url || overlay.dataset.downloadBlobUrl === url;
+  }
+
   function rememberPendingSendObjectURL(id, blob) {
     if (!id || !blob || pendingSendObjectURLs.has(id) || !window.URL?.createObjectURL) return;
     try {
@@ -10709,7 +10901,11 @@ body::after {
   function forgetPendingSendObjectURL(id) {
     const url = pendingSendObjectURLs.get(id);
     if (url && window.URL?.revokeObjectURL) {
-      URL.revokeObjectURL(url);
+      if (isFullscreenUsingBlobURL(url)) {
+        deferredRevokedFullscreenBlobURLs.add(url);
+      } else {
+        URL.revokeObjectURL(url);
+      }
     }
     pendingSendObjectURLs.delete(id);
   }
@@ -12393,6 +12589,7 @@ body::after {
     if (reactBtn) reactBtn.disabled = pendingSend;
     if (replyBtn) replyBtn.disabled = pendingSend;
     if (forwardBtn) forwardBtn.disabled = !(!pendingSend && messageHasForwardableContent(message));
+    syncMessageDownloadActionState(msgEl, message);
 
     return existing;
   }
@@ -12417,6 +12614,7 @@ body::after {
     if (content.showMixedSourceChips) {
       html += `<div class="msg-source-row">${platformBadgeHTML(content.platform)}</div>`;
     }
+    const downloadInfo = messageMediaDownloadInfo(message, el);
     if (structural.hasAttachment) {
       const mimeType = structural.mimeType.toLowerCase();
       const isImage = mimeType.startsWith('image/');
@@ -12430,9 +12628,10 @@ body::after {
       if (structural.mediaUnavailable && !patchable.pendingSend) {
         html += renderUnavailableAttachmentHTML(message, structural.mediaUnavailable);
       } else if (hasMediaID && isImage && mediaSrc) {
+        const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(msgID)}" data-kind="image"><div class="spinner"></div><span class="msg-media-loading-text">Fetching image...</span></div>`;
-        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" alt="Image" loading="lazy" decoding="async">`;
+        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" alt="Image" loading="lazy" decoding="async" tabindex="0" role="button" aria-label="View image fullscreen">`;
         html += `</div>`;
       } else if (hasMediaID && isAudio && mediaSrc) {
         html += `<div class="msg-media">`;
@@ -12447,10 +12646,11 @@ body::after {
       } else if (hasMediaID && isVideo && mediaSrc) {
         const isGifVideo = mimeType.includes('gif=1') || String(content.body || '').trim() === '[GIF]';
         const eagerVideo = !!patchable.pendingSend || isGifVideo;
+        const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(msgID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">${isGifVideo ? 'Fetching GIF...' : 'Fetching video...'}</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
         if (isGifVideo) {
-          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="auto" autoplay loop muted playsinline style="display:none"></video>`;
+          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" preload="auto" autoplay loop muted playsinline tabindex="0" role="button" aria-label="View GIF fullscreen" style="display:none"></video>`;
         } else {
           html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none"></video>`;
         }
@@ -12498,6 +12698,7 @@ body::after {
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
     html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
+    html += downloadActionButtonHTML(downloadInfo);
     html += `</div>`;
 
     const safeMsgId = escapeHtml(msgID);
@@ -12515,10 +12716,7 @@ body::after {
     el.dataset.lastReactionsHtml = reactionsHTML;
     const timeEl = el.querySelector(':scope > .msg-time');
     if (timeEl) timeEl.dataset.lastTimeHtml = timeHTML;
-    el.querySelectorAll('.msg-media img').forEach(img => {
-      img.addEventListener('click', () => showFullscreen(img.src, 'image'));
-    });
-    el.querySelectorAll('.msg-media video').forEach(video => {
+    el.querySelectorAll('.msg-media video:not(.msg-gif-video)').forEach(video => {
       video.addEventListener('click', (e) => e.stopPropagation());
     });
 
@@ -12574,6 +12772,36 @@ body::after {
       e.stopPropagation();
       openForwardDialog(el._renderedMessage || message);
     });
+    const fullscreenTriggerEl = el.querySelector('.msg-media img, .msg-media video.msg-gif-video');
+    if (fullscreenTriggerEl) {
+      const fsKind = fullscreenTriggerEl.tagName === 'VIDEO' ? 'video' : 'image';
+      const openTriggeredFullscreen = (e) => {
+        e.stopPropagation();
+        const activeSrc = fullscreenTriggerEl.currentSrc || fullscreenTriggerEl.src || fullscreenTriggerEl.dataset.mediaSrc || '';
+        if (!activeSrc) return;
+        const currentMsg = el._renderedMessage || message;
+        const currentInfo = messageMediaDownloadInfo(currentMsg, el);
+        showFullscreen(activeSrc, fsKind, {
+          downloadSrc: currentInfo.canDownload ? currentInfo.src : (fullscreenTriggerEl.dataset.downloadSrc || ''),
+          filename: currentInfo.filename || fullscreenTriggerEl.dataset.downloadFilename || '',
+          loop: fsKind === 'video' && fullscreenTriggerEl.classList.contains('msg-gif-video'),
+        });
+      };
+      fullscreenTriggerEl.addEventListener('click', openTriggeredFullscreen);
+      fullscreenTriggerEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openTriggeredFullscreen(e);
+        }
+      });
+    }
+    const downloadActionBtn = el.querySelector('.action-download');
+    if (downloadActionBtn) {
+      downloadActionBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerMessageMediaDownload(el._renderedMessage || message, el);
+      });
+    }
     el.addEventListener('contextmenu', (event) => {
       const currentMsg = el._renderedMessage || message;
       const clickedLink = event.target && event.target.closest
@@ -12581,10 +12809,11 @@ body::after {
         : null;
       const rawHref = clickedLink ? (clickedLink.getAttribute('href') || '') : '';
       const targetURL = /^https?:\/\//i.test(rawHref) ? rawHref : '';
-      openContextMenu(event, messageContextMenuItems(currentMsg, targetURL), {
+      openContextMenu(event, messageContextMenuItems(currentMsg, targetURL, el), {
         type: 'message',
         message: currentMsg,
         targetURL,
+        msgEl: el,
       });
     });
 
@@ -16462,6 +16691,24 @@ body::after {
             openForwardDialog(message);
             return;
           }
+          if (action === 'view-fullscreen') {
+            const msgEl = context.msgEl || null;
+            const info = messageMediaDownloadInfo(message, msgEl);
+            const activeMediaEl = msgEl ? msgEl.querySelector('.msg-media img, .msg-media video') : null;
+            const previewSrc = (activeMediaEl && (activeMediaEl.currentSrc || activeMediaEl.src || activeMediaEl.dataset.mediaSrc)) || info.src || (message._pendingSend ? message._pendingFileURL : '');
+            if (previewSrc && info.isVisualMedia) {
+              showFullscreen(previewSrc, info.kind, {
+                downloadSrc: info.canDownload ? info.src : '',
+                filename: info.filename,
+                loop: !!(activeMediaEl && activeMediaEl.classList.contains('msg-gif-video')),
+              });
+            }
+            return;
+          }
+          if (action === 'download-media') {
+            triggerMessageMediaDownload(message, context.msgEl || null);
+            return;
+          }
           if (action === 'copy-message') {
             await copyTextToClipboard(message.Body || '');
             showThreadFeedback('Message copied.');
@@ -16543,34 +16790,86 @@ body::after {
   };
 
   // ─── Fullscreen Media Viewer ───
-  window.showFullscreen = function(src, type) {
+  function closeFullscreenOverlay(overlay) {
+    if (!overlay) return;
+    const vid = overlay.querySelector('video');
+    if (vid) vid.pause();
+    const sourceBlob = overlay.dataset.sourceBlobUrl || '';
+    const downloadBlob = overlay.dataset.downloadBlobUrl || '';
+    overlay.remove();
+    [sourceBlob, downloadBlob].forEach(url => {
+      if (url && deferredRevokedFullscreenBlobURLs.has(url)) {
+        deferredRevokedFullscreenBlobURLs.delete(url);
+        if (!isFullscreenUsingBlobURL(url) && window.URL?.revokeObjectURL) {
+          URL.revokeObjectURL(url);
+        }
+      }
+    });
+  }
+
+  window.showFullscreen = function(src, type, options = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
-    const closeButton = document.createElement('button');
-    closeButton.className = 'fullscreen-close';
-    closeButton.textContent = '×';
+    const isVideo = type === 'video';
+    const mediaEl = document.createElement(isVideo ? 'video' : 'img');
+    mediaEl.src = src;
+    if (isVideo) {
+      mediaEl.controls = true;
+      mediaEl.autoplay = true;
+      mediaEl.playsInline = true;
+      if (options && options.loop) {
+        mediaEl.loop = true;
+        mediaEl.muted = true;
+      }
+    } else {
+      mediaEl.alt = 'Full size';
+    }
 
-    if (type === 'video') {
-      const video = document.createElement('video');
-      video.src = src;
-      video.controls = true;
-      video.autoplay = true;
-      video.playsInline = true;
-      overlay.append(video, closeButton);
-      overlay.addEventListener('click', (e) => {
-        if (e.target === overlay || e.target.classList.contains('fullscreen-close')) {
-          const vid = overlay.querySelector('video');
-          if (vid) vid.pause();
-          overlay.remove();
-        }
+    const hasExplicitDownloadSrc = !!(options && Object.prototype.hasOwnProperty.call(options, 'downloadSrc'));
+    const downloadSrc = hasExplicitDownloadSrc ? (options.downloadSrc || '') : src;
+    const downloadFilename = (options && options.filename) ? options.filename : '';
+    if (String(src || '').startsWith('blob:')) {
+      overlay.dataset.sourceBlobUrl = src;
+    }
+    if (String(downloadSrc || '').startsWith('blob:')) {
+      overlay.dataset.downloadBlobUrl = downloadSrc;
+    }
+
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.className = 'fullscreen-download';
+    downloadBtn.innerHTML = DOWNLOAD_ICON_SVG;
+    if (downloadSrc) {
+      downloadBtn.title = 'Download';
+      downloadBtn.setAttribute('aria-label', 'Download media');
+      downloadBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerMediaDownload(downloadSrc, downloadFilename, isVideo ? 'video' : 'image');
       });
     } else {
-      const img = document.createElement('img');
-      img.src = src;
-      img.alt = 'Full size';
-      overlay.append(img, closeButton);
-      overlay.addEventListener('click', () => overlay.remove());
+      downloadBtn.disabled = true;
+      downloadBtn.hidden = true;
+      downloadBtn.setAttribute('aria-label', 'Download unavailable');
     }
+
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'fullscreen-close';
+    closeButton.setAttribute('aria-label', 'Close fullscreen preview');
+    closeButton.textContent = '×';
+
+    overlay.append(mediaEl, downloadBtn, closeButton);
+    overlay.addEventListener('click', (e) => {
+      if (isVideo) {
+        if (e.target === overlay || e.target === closeButton) {
+          closeFullscreenOverlay(overlay);
+        }
+        return;
+      }
+      if (e.target !== downloadBtn && !downloadBtn.contains(e.target)) {
+        closeFullscreenOverlay(overlay);
+      }
+    });
 
     document.body.appendChild(overlay);
   };
@@ -16686,7 +16985,10 @@ body::after {
       }
       // Close fullscreen image viewer if open
       const fullscreen = document.querySelector('.msg-image-fullscreen');
-      if (fullscreen) { fullscreen.remove(); return; }
+      if (fullscreen) {
+        closeFullscreenOverlay(fullscreen);
+        return;
+      }
       if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(); return; }
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');

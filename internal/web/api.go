@@ -4096,6 +4096,113 @@ func isZeroSuffixRange(part string) bool {
 	return true
 }
 
+func requestForcesDownload(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("download"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func extensionForMediaMIME(mimeType string) string {
+	switch media.NormalizeMIME(mimeType) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	case "image/avif":
+		return ".avif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/tiff":
+		return ".tiff"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "video/webm":
+		return ".webm"
+	case "video/3gpp":
+		return ".3gp"
+	case "video/x-matroska":
+		return ".mkv"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/aac":
+		return ".aac"
+	case "audio/mp4", "audio/m4a":
+		return ".m4a"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/amr":
+		return ".amr"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	}
+	m := media.NormalizeMIME(mimeType)
+	switch {
+	case strings.HasPrefix(m, "image/"):
+		return ".img"
+	case strings.HasPrefix(m, "video/"):
+		return ".video"
+	case strings.HasPrefix(m, "audio/"):
+		return ".audio"
+	case m == "application/pdf":
+		return ".pdf"
+	case m == "text/plain":
+		return ".txt"
+	default:
+		return ""
+	}
+}
+
+func defaultDownloadFilename(contentType string) string {
+	m := media.NormalizeMIME(contentType)
+	if m == "" || !media.IsPassiveInlineMIME(m) {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(m, "image/"):
+		return "image" + extensionForMediaMIME(m)
+	case strings.HasPrefix(m, "video/"):
+		return "video" + extensionForMediaMIME(m)
+	case strings.HasPrefix(m, "audio/"):
+		return "audio" + extensionForMediaMIME(m)
+	case m == "application/pdf":
+		return "document.pdf"
+	case m == "text/plain":
+		return "attachment.txt"
+	default:
+		return ""
+	}
+}
+
+func resolveDownloadDisposition(
+	r *http.Request,
+	contentType string,
+	disposition media.Disposition,
+	filename string,
+) (media.Disposition, string) {
+	if !requestForcesDownload(r) {
+		return disposition, filename
+	}
+	resolvedName := strings.TrimSpace(filename)
+	if resolvedName == "" || resolvedName == "attachment" {
+		if fallback := defaultDownloadFilename(contentType); fallback != "" {
+			resolvedName = fallback
+		}
+	}
+	return media.DispositionForcedDownload, resolvedName
+}
+
 // writeMediaResponse serves attachment bytes so a sender-controlled file cannot
 // execute script on the API origin. Only a passive allowlist (image/audio/video/
 // pdf/plain text, never SVG) is served inline with its real type; everything
@@ -4104,6 +4211,7 @@ func isZeroSuffixRange(part string) bool {
 // defense in depth. This is the single choke point for /api/media/ serving.
 func writeMediaResponse(w http.ResponseWriter, r *http.Request, data []byte, filename, declaredMIME string) {
 	contentType, disposition := media.ResolveServing(declaredMIME, data)
+	disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 	serveMediaReadSeeker(w, r, bytes.NewReader(data), int64(len(data)))
 }
