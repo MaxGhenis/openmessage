@@ -316,6 +316,66 @@ func (request reactionRequest) input(idempotencyKey string) v2wire.ReactionInput
 	}
 }
 
+type editRequest struct {
+	ConversationID string `json:"conversation_id"`
+	MessageID      string `json:"message_id"`
+	Body           string `json:"body"`
+}
+
+func (a *v1API) edit(w http.ResponseWriter, r *http.Request, request editRequest) (string, bool) {
+	if !a.enabled(w) {
+		return "", false
+	}
+	if a.v2.V2Store == nil || a.v2.Registry == nil {
+		a.internalUnavailable(w, "v2 edit dependencies are not configured")
+		return "", false
+	}
+	result, err := v2wire.EditMessageV2(r.Context(), a.nativeDeps(), v2wire.EditInput{
+		ConversationID: request.ConversationID,
+		MessageID:      request.MessageID,
+		Body:           request.Body,
+	})
+	if err != nil {
+		a.writeEditError(w, err)
+		return "", false
+	}
+	writeJSON(w, map[string]any{
+		"success":         true,
+		"conversation_id": result.ConversationID,
+		"message_id":      result.MessageID,
+		"body":            result.Body,
+		"edited":          true,
+	})
+	return result.ConversationID, true
+}
+
+func (a *v1API) writeEditError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, v2wire.ErrEditTargetUnavailable):
+		httpError(w, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, v2wire.ErrEditNotEditable):
+		httpError(w, err.Error(), http.StatusBadRequest)
+		return
+	case errors.Is(err, bridge.ErrCapabilityUnavailable):
+		httpError(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	var opErr bridge.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Class {
+		case bridge.FailureUnsupported:
+			httpError(w, opErr.Error(), http.StatusBadRequest)
+		case bridge.FailureTransient, bridge.FailureRateLimited:
+			httpError(w, opErr.Error(), http.StatusBadGateway)
+		default:
+			httpError(w, opErr.Error(), http.StatusBadGateway)
+		}
+		return
+	}
+	a.writeError(w, err)
+}
+
 // submitReaction queues a reaction on the durable outbox and returns as soon
 // as the intent is stored, like the other outbox submissions: the response
 // says nothing about delivery, which GET /api/v1/outbox/{id} reports. It

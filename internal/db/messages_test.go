@@ -1611,3 +1611,72 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 		t.Fatalf("wrong conversation err = %v, want ErrMessageNotFound", err)
 	}
 }
+
+func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{ConversationID: "c1", Name: "Alice", LastMessageTS: 500}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           "before edit needle",
+		TimestampMS:    500,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+
+	if err := store.EditMessage("m1", "after replacement"); err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+
+	got, err := store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID(): %v", err)
+	}
+	if got.Body != "after replacement" || !got.Edited {
+		t.Fatalf("edited message = %+v, want body=%q edited=true", got, "after replacement")
+	}
+
+	// Status-only redelivery must preserve Edited=true.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Status:         "read",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("status upsert: %v", err)
+	}
+	got, err = store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID() after status: %v", err)
+	}
+	if !got.Edited || got.Body != "after replacement" {
+		t.Fatalf("message after status upsert = %+v, want edited=true and body preserved", got)
+	}
+
+	// FTS index must reflect the new body and drop the old body.
+	oldHits, err := store.SearchMessages("needle", "", 10)
+	if err != nil {
+		t.Fatalf("SearchMessages(old): %v", err)
+	}
+	if len(oldHits) != 0 {
+		t.Fatalf("old body still matched in search: %+v", oldHits)
+	}
+	newHits, err := store.SearchMessages("replacement", "", 10)
+	if err != nil {
+		t.Fatalf("SearchMessages(new): %v", err)
+	}
+	if len(newHits) != 1 || newHits[0].MessageID != "m1" {
+		t.Fatalf("new body search hits = %+v, want m1", newHits)
+	}
+
+	if err := store.EditMessage("missing", "body"); !errors.Is(err, ErrMessageNotFound) {
+		t.Fatalf("EditMessage(missing) err = %v, want ErrMessageNotFound", err)
+	}
+}

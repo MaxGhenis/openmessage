@@ -170,6 +170,39 @@ func (r *MessageRepository) ApplyMessageMutation(
 	return affected == 1, nil
 }
 
+// ApplyOutboundEdit updates an existing message's body and marks its state as
+// 'edited' after a successful outbound edit dispatch.
+func (r *MessageRepository) ApplyOutboundEdit(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	messageID string,
+	body string,
+) error {
+	nowMS, err := r.nowMS("apply outbound edit")
+	if err != nil {
+		return err
+	}
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET body = ?, state = 'edited', updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE message_id = ?
+		  AND account_id = ?
+		  AND conversation_id = ?
+	`, body, nowMS, messageID, accountID, conversationID)
+	if err != nil {
+		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("apply outbound edit to message %q: read rows affected: %w", messageID, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrNotFound)
+	}
+	return nil
+}
+
 // GetLocalInstallationDevice resolves the account's persisted local device by
 // its natural role instead of assuming a particular derived device ID.
 func (s *Store) GetLocalInstallationDevice(

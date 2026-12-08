@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -882,5 +883,65 @@ func TestNewWiresSendMediaRequestContextAndPropagatesContext(t *testing.T) {
 	}
 	if res.RemoteMessageID != "wa-ctx-id" {
 		t.Fatalf("RemoteMessageID = %q, want wa-ctx-id", res.RemoteMessageID)
+	}
+}
+
+func TestEditMessageValidatesTargetWindowAndForwardsRequest(t *testing.T) {
+	wired := New("whatsapp-primary", &whatsapplive.Bridge{})
+	if wired.sendEditRequest == nil {
+		t.Fatal("New() did not wire SendEditRequest")
+	}
+	if !wired.DeclaredCapabilities().EditMessage {
+		t.Fatal("DeclaredCapabilities().EditMessage = false, want true")
+	}
+
+	fixedNow := time.Date(2026, time.December, 7, 12, 0, 0, 0, time.UTC)
+	var gotArgs []string
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		now:        func() time.Time { return fixedNow },
+		sendEditRequest: func(conversationID, targetRemoteID, replyToID, body, requestID string) (time.Time, error) {
+			gotArgs = []string{conversationID, targetRemoteID, replyToID, body, requestID}
+			return fixedNow, nil
+		},
+	}
+
+	res, err := a.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Target: bridge.MessageRef{
+			RemoteID: "wa-msg-1",
+			Outgoing: true,
+			SentAt:   fixedNow.Add(-5 * time.Minute),
+		},
+		ReplyToID: "wa-reply-1",
+		Body:      "edited text",
+		RequestID: "req-edit-1",
+	})
+	if err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+	if res.RemoteMessageID != "wa-msg-1" || !res.AcceptedAt.Equal(fixedNow) {
+		t.Fatalf("result = %+v", res)
+	}
+	want := []string{"whatsapp:15551234567@s.whatsapp.net", "wa-msg-1", "wa-reply-1", "edited text", "req-edit-1"}
+	if !reflect.DeepEqual(gotArgs, want) {
+		t.Fatalf("sendEditRequest args = %v, want %v", gotArgs, want)
+	}
+
+	_, err = a.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Target: bridge.MessageRef{
+			RemoteID: "wa-msg-old",
+			Outgoing: true,
+			SentAt:   fixedNow.Add(-16 * time.Minute),
+		},
+		Body: "too late",
+	})
+	var opErr bridge.OpError
+	if !errors.As(err, &opErr) || opErr.Class != bridge.FailureUnsupported || opErr.Dispatch != bridge.DispatchNotCalled {
+		t.Fatalf("expired EditMessage() err = %+v, want unsupported not-dispatched OpError", err)
 	}
 }

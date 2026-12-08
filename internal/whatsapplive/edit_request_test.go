@@ -1,0 +1,173 @@
+package whatsapplive
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow"
+	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
+	watypes "go.mau.fi/whatsmeow/types"
+
+	"github.com/maxghenis/openmessage/internal/db"
+)
+
+func TestSendEditRequestBuildsProtocolEditAndPreservesReply(t *testing.T) {
+	bridge := connectedMediaTestBridge()
+
+	originalSend := sendTextMessage
+	originalIsConnected := clientIsConnected
+	defer func() {
+		sendTextMessage = originalSend
+		clientIsConnected = originalIsConnected
+	}()
+	clientIsConnected = func(*whatsmeow.Client) bool { return true }
+
+	wantTimestamp := time.UnixMilli(1700000001234)
+	var gotTo watypes.JID
+	var gotMessage *waE2E.Message
+	var gotRequestID string
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, to watypes.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		gotTo = to
+		gotMessage = message
+		if len(extra) != 1 {
+			t.Fatalf("SendMessage extras = %d, want 1", len(extra))
+		}
+		gotRequestID = string(extra[0].ID)
+		return whatsmeow.SendResponse{ID: "edit-stanza-1", Timestamp: wantTimestamp}, nil
+	}
+
+	acceptedAt, err := bridge.SendEditRequest(
+		"whatsapp:15551234567@s.whatsapp.net",
+		"whatsapp:target-msg-1",
+		"whatsapp:reply-9",
+		"  edited body  ",
+		"edit-req-1",
+	)
+	if err != nil {
+		t.Fatalf("SendEditRequest() error = %v", err)
+	}
+	if !acceptedAt.Equal(wantTimestamp) {
+		t.Fatalf("acceptedAt = %s, want %s", acceptedAt, wantTimestamp)
+	}
+	if gotTo.String() != "15551234567@s.whatsapp.net" {
+		t.Fatalf("recipient = %q", gotTo.String())
+	}
+	if gotRequestID == "" {
+		t.Fatal("expected non-empty request ID")
+	}
+	pm := gotMessage.GetEditedMessage().GetMessage().GetProtocolMessage()
+	if pm == nil || pm.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT {
+		t.Fatalf("unexpected edit protocol message: %+v", gotMessage)
+	}
+	if pm.GetKey().GetID() != "target-msg-1" || !pm.GetKey().GetFromMe() {
+		t.Fatalf("edit key = %+v, want target-msg-1 fromMe=true", pm.GetKey())
+	}
+	if pm.GetEditedMessage().GetExtendedTextMessage().GetText() != "edited body" {
+		t.Fatalf("edited text = %q, want trimmed body", pm.GetEditedMessage().GetExtendedTextMessage().GetText())
+	}
+	if pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID() != "reply-9" {
+		t.Fatalf("reply stanza = %q, want reply-9", pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID())
+	}
+}
+
+func TestLegacyEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	convoID := "whatsapp:15551234567@s.whatsapp.net"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID,
+		Name:           "Alice",
+		SourcePlatform: "whatsapp",
+		LastMessageTS:  1700000000000,
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	fixedNow := time.UnixMilli(1700000900000)
+	originalNow := nowFunc
+	originalSend := sendTextMessage
+	originalIsConnected := clientIsConnected
+	defer func() {
+		nowFunc = originalNow
+		sendTextMessage = originalSend
+		clientIsConnected = originalIsConnected
+	}()
+	nowFunc = func() time.Time { return fixedNow }
+	clientIsConnected = func(*whatsmeow.Client) bool { return true }
+
+	sendCalls := 0
+	sendTextMessage = func(_ *whatsmeow.Client, _ context.Context, _ watypes.JID, _ *waE2E.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		sendCalls++
+		return whatsmeow.SendResponse{ID: "edit-ok", Timestamp: fixedNow}, nil
+	}
+
+	var changed []string
+	bridge := connectedMediaTestBridge()
+	bridge.store = store
+	bridge.logger = zerolog.Nop()
+	bridge.callbacks = Callbacks{
+		OnMessagesChange: func(id string) { changed = append(changed, id) },
+	}
+
+	for _, m := range []*db.Message{
+		{
+			MessageID: "whatsapp:recent", ConversationID: convoID, Body: "original",
+			TimestampMS: fixedNow.Add(-5 * time.Minute).UnixMilli(), Status: "sent",
+			IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "recent",
+		},
+		{
+			MessageID: "whatsapp:expired", ConversationID: convoID, Body: "too old",
+			TimestampMS: fixedNow.Add(-16 * time.Minute).UnixMilli(), Status: "sent",
+			IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "expired",
+		},
+		{
+			MessageID: "whatsapp:incoming", ConversationID: convoID, Body: "theirs",
+			TimestampMS: fixedNow.Add(-1 * time.Minute).UnixMilli(), Status: "delivered",
+			IsFromMe: false, SourcePlatform: "whatsapp", SourceID: "incoming",
+		},
+		{
+			MessageID: "whatsapp:media", ConversationID: convoID, Body: "photo caption",
+			TimestampMS: fixedNow.Add(-1 * time.Minute).UnixMilli(), Status: "sent",
+			IsFromMe: true, MediaID: "wa:m1", MimeType: "image/jpeg", SourcePlatform: "whatsapp", SourceID: "media",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+
+	updated, err := bridge.EditMessage(convoID, "whatsapp:recent", "updated text")
+	if err != nil {
+		t.Fatalf("EditMessage(recent) error = %v", err)
+	}
+	if updated.Body != "updated text" || !updated.Edited {
+		t.Fatalf("updated message = %+v", updated)
+	}
+	if sendCalls != 1 {
+		t.Fatalf("sendCalls = %d, want 1", sendCalls)
+	}
+	if len(changed) != 1 || changed[0] != convoID {
+		t.Fatalf("OnMessagesChange = %v, want [%s]", changed, convoID)
+	}
+
+	if _, err := bridge.EditMessage(convoID, "whatsapp:expired", "nope"); !errors.Is(err, ErrEditWindowExpired) {
+		t.Fatalf("expired err = %v, want ErrEditWindowExpired", err)
+	}
+	if _, err := bridge.EditMessage(convoID, "whatsapp:incoming", "nope"); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("incoming err = %v, want ErrEditNotEditable", err)
+	}
+	if _, err := bridge.EditMessage(convoID, "whatsapp:media", "nope"); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("media err = %v, want ErrEditNotEditable", err)
+	}
+	if _, err := bridge.EditMessage(convoID, "whatsapp:missing", "nope"); !errors.Is(err, ErrEditTargetNotFound) {
+		t.Fatalf("missing err = %v, want ErrEditTargetNotFound", err)
+	}
+}

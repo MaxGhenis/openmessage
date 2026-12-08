@@ -1355,6 +1355,12 @@ html, body {
 
 .msg.sent .msg-time { color: rgba(250, 246, 241, 0.35); }
 
+.msg-edited {
+  margin-left: 6px;
+  font-style: italic;
+  opacity: 0.85;
+}
+
 /* ─── Message Status Indicators ─── */
 .msg-status {
   display: inline-flex;
@@ -6243,6 +6249,10 @@ body::after {
       <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
       <button class="reply-close" id="reply-close" aria-label="Cancel reply">&times;</button>
     </div>
+    <div class="reply-indicator edit-indicator" id="edit-indicator">
+      <div class="reply-preview">Editing message: <span id="edit-preview-text"></span></div>
+      <button class="reply-close" id="edit-close" type="button" aria-label="Cancel edit">&times;</button>
+    </div>
     <div class="attach-preview" id="attach-preview">
       <img id="attach-thumb" alt="Preview">
       <span class="attach-name" id="attach-name"></span>
@@ -6421,7 +6431,12 @@ body::after {
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
   let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
-  const state = { v2Primary: null, whatsappGifSend: true, whatsappAnimatedWebP: false };
+  const state = {
+    v2Primary: null,
+    whatsappGifSend: true,
+    whatsappAnimatedWebP: false,
+    editCapabilities: { google: false, whatsapp: true, signal: true },
+  };
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6573,6 +6588,9 @@ body::after {
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
+  const $editIndicator = document.getElementById('edit-indicator');
+  const $editPreviewText = document.getElementById('edit-preview-text');
+  const $editClose = document.getElementById('edit-close');
   const $notifBtn = document.getElementById('notif-btn');
   const $waOverlay = document.getElementById('wa-overlay');
   const $waClose = document.getElementById('wa-close');
@@ -6644,6 +6662,8 @@ body::after {
   const $emptyStateCta = document.getElementById('empty-state-cta');
 
   let replyToMsg = null; // {MessageID, SenderName, Body}
+  let editingMsg = null; // {MessageID, ConversationID, Body, TimestampMS, ...}
+  let editingComposeRestoreText = '';
   let forwardMessage = null;
   let forwarding = false;
   const forwardSendKeys = new Map();
@@ -7876,6 +7896,66 @@ body::after {
       return signalStatus.connected || signalStatus.paired;
     }
     return false;
+  }
+
+  const WHATSAPP_EDIT_WINDOW_MS = 15 * 60 * 1000;
+  const SIGNAL_EDIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+  function platformEditWindowMS(platform) {
+    if (platform === 'whatsapp') return WHATSAPP_EDIT_WINDOW_MS;
+    if (platform === 'signal') return SIGNAL_EDIT_WINDOW_MS;
+    return 0;
+  }
+
+  function conversationSupportsEdit(convo) {
+    if (!convo) return false;
+    const platform = sourcePlatformOf(convo);
+    if (platform === 'whatsapp') {
+      return !!whatsAppStatus.connected && state.editCapabilities.whatsapp !== false;
+    }
+    if (platform === 'signal') {
+      return !!signalStatus.connected && state.editCapabilities.signal !== false;
+    }
+    return false;
+  }
+
+  function isMessageEditable(message, convo = activeConversation) {
+    if (!message || !convo || !conversationSupportsEdit(convo)) return false;
+    if (!message.IsFromMe || message._pendingSend) return false;
+    if (isFailedMessageStatus(message.Status) || isSendingMessageStatus(message.Status)) return false;
+    if (message.MediaID || message.MimeType) return false;
+    if (!String(message.Body || '').trim()) return false;
+    const msgID = String(message.MessageID || '').trim();
+    if (!msgID || msgID.startsWith('pending-')) return false;
+
+    const platform = sourcePlatformOf(convo);
+    if (platform === 'signal') {
+      const sourceID = String(message.SourceID || '').trim();
+      if (
+        msgID.startsWith('signal:local:') ||
+        msgID.startsWith('signal:missing-edit:') ||
+        msgID.startsWith('signal:received:') ||
+        sourceID.startsWith('local:') ||
+        sourceID.startsWith('missing-edit:') ||
+        sourceID.startsWith('received:')
+      ) {
+        return false;
+      }
+    }
+
+    const windowMS = platformEditWindowMS(platform);
+    const ts = Number(message.TimestampMS || 0);
+    if (!windowMS || !Number.isFinite(ts) || ts <= 0) return false;
+    return Date.now() - ts <= windowMS;
+  }
+
+  function latestEditableMessage(convo = activeConversation, messages = loadedMessages) {
+    if (!convo || !Array.isArray(messages) || !conversationSupportsEdit(convo)) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (isMessageEditable(message, convo)) return message;
+    }
+    return null;
   }
 
   function isLeaveableWhatsAppGroup(convo) {
@@ -9611,10 +9691,11 @@ body::after {
 
     const canCompose = conversationCanQueueOutbound(activeConversation);
     const canQueueMedia = conversationCanQueueMediaOutbound(activeConversation);
+    const isEditing = !!editingMsg;
     $composeInput.disabled = !canCompose;
     if ($composeEmojiBtn) $composeEmojiBtn.disabled = !canCompose;
-    if ($composeGifBtn) $composeGifBtn.disabled = composeSendInFlight || !canQueueMedia;
-    $attachBtn.disabled = composeSendInFlight || !canQueueMedia;
+    if ($composeGifBtn) $composeGifBtn.disabled = composeSendInFlight || !canQueueMedia || isEditing;
+    $attachBtn.disabled = composeSendInFlight || !canQueueMedia || isEditing;
     $attachBtn.title = canQueueMedia
       ? 'Attach media'
       : (sourcePlatformOf(activeConversation) === 'whatsapp'
@@ -10274,6 +10355,10 @@ body::after {
         action: 'reply-message',
         disabled: !!(message && message._pendingSend),
       },
+      isMessageEditable(message, activeConversation) ? {
+        label: 'Edit',
+        action: 'edit-message',
+      } : null,
       {
         label: 'Forward',
         action: 'forward-message',
@@ -12596,6 +12681,8 @@ body::after {
       senderName: (message && message.SenderName) || '',
       senderNumber: (message && message.SenderNumber) || '',
       reactions: (message && message.Reactions) || '',
+      edited: !!(message && message.edited),
+      editable: isMessageEditable(message, activeConversation),
       pendingSend,
       pendingStatus: pendingSend ? (message._pendingSendItem && message._pendingSendItem.status || 'pending') : '',
       failedQueuedSend: isFailedQueuedSend(message),
@@ -12634,7 +12721,8 @@ body::after {
 
   function messageTimeInnerHTML(message) {
     const failedQueuedSend = isFailedQueuedSend(message);
-    return `${formatMessageTime(message.TimestampMS)}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}`;
+    const editedHTML = message && message.edited ? '<span class="msg-edited">Edited</span>' : '';
+    return `${formatMessageTime(message.TimestampMS)}${editedHTML}${message.IsFromMe ? formatStatusIndicator(message.Status) : ''}${failedQueuedSend ? '<button type="button" class="msg-retry-send">Retry</button>' : ''}`;
   }
 
   function retryActionButtonHTML() {
@@ -12720,7 +12808,7 @@ body::after {
       bindRetrySendClick(timeEl.querySelector('.msg-retry-send'), msgEl);
     }
 
-    const { failedQueuedSend, pendingSend } = model.patchable;
+    const { failedQueuedSend, pendingSend, editable } = model.patchable;
     const existingRetryBtn = actionsEl.querySelector('.action-retry-send');
     if (failedQueuedSend && !existingRetryBtn) {
       actionsEl.insertBefore(createRetryActionButton(msgEl), actionsEl.firstElementChild);
@@ -12729,9 +12817,14 @@ body::after {
     }
     const reactBtn = actionsEl.querySelector('.action-react');
     const replyBtn = actionsEl.querySelector('.action-reply');
+    const editBtn = actionsEl.querySelector('.action-edit');
     const forwardBtn = actionsEl.querySelector('.action-forward');
     if (reactBtn) reactBtn.disabled = pendingSend;
     if (replyBtn) replyBtn.disabled = pendingSend;
+    if (editBtn) {
+      editBtn.hidden = !editable;
+      editBtn.disabled = !editable;
+    }
     if (forwardBtn) forwardBtn.disabled = !(!pendingSend && messageHasForwardableContent(message));
     syncMessageDownloadActionState(msgEl, message);
 
@@ -12841,6 +12934,7 @@ body::after {
     }
     html += `<button class="action-react" title="React" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>`;
     html += `<button class="action-reply" title="Reply" ${pendingActionDisabled}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></button>`;
+    html += `<button class="action-edit" title="Edit" aria-label="Edit message" ${patchable.editable ? '' : 'hidden disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>`;
     html += `<button class="action-forward" title="Forward" aria-label="Forward message" ${!patchable.pendingSend && messageHasForwardableContent(message) ? '' : 'disabled'}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/><polyline points="13 6 18 1 23 6"/><path d="M11 12h7"/></svg></button>`;
     html += downloadActionButtonHTML(downloadInfo);
     html += `</div>`;
@@ -12912,6 +13006,13 @@ body::after {
       e.stopPropagation();
       setReplyTo(el._renderedMessage || message);
     });
+    const editBtn = el.querySelector('.action-edit');
+    if (editBtn) {
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        startEditingMessage(el._renderedMessage || message);
+      });
+    }
     el.querySelector('.action-forward').addEventListener('click', (e) => {
       e.stopPropagation();
       openForwardDialog(el._renderedMessage || message);
@@ -13913,8 +14014,65 @@ body::after {
   }
 
   // ─── Send Message ───
+  async function submitEditedMessage() {
+    if (!editingMsg || composeSendInFlight || !activeConversation) return;
+    const targetMsg = editingMsg;
+    const sendConvoId = activeConvoId;
+    const newBody = $composeInput.value.trim();
+    if (!newBody) {
+      showThreadFeedback('Edited message cannot be empty.', 'send');
+      return;
+    }
+    if (!conversationSupportsEdit(activeConversation)) {
+      showThreadFeedback('Message editing is unavailable on this route right now.', 'send');
+      return;
+    }
+    if (newBody === String(targetMsg.Body || '').trim()) {
+      clearEdit({ restoreCompose: false });
+      $composeInput.focus();
+      return;
+    }
+
+    composeSendInFlight = true;
+    clearThreadFeedback();
+    refreshComposeRouteUI();
+    autoResize();
+    try {
+      const resp = await postJSON('/api/edit', {
+        conversation_id: sendConvoId,
+        message_id: String(targetMsg.MessageID || ''),
+        body: newBody,
+      });
+      if (!resp || resp.success === false) {
+        throw new Error((resp && resp.error) || 'Failed to edit message.');
+      }
+      if (activeConvoId === sendConvoId) {
+        clearEdit({ restoreCompose: false });
+        const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
+        if (idx >= 0) {
+          loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
+          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop });
+        }
+        $composeInput.focus();
+        await loadMessages(sendConvoId, { poll: true });
+      }
+      await loadConversations();
+    } catch (err) {
+      showThreadFeedback(err.message || 'Failed to edit message.', 'send');
+      console.error('Failed to edit message:', err);
+    } finally {
+      composeSendInFlight = false;
+      refreshComposeRouteUI();
+      autoResize();
+    }
+  }
+
   async function sendMessage() {
     if (composeSendInFlight) {
+      return;
+    }
+    if (editingMsg) {
+      await submitEditedMessage();
       return;
     }
     if (!activeConversation) {
@@ -14154,6 +14312,12 @@ body::after {
   // edited it since it last synced with the store. An unedited box can hold
   // text another tab has since sent, and storing it would bring it back.
   function rememberEditedComposeText(convoId) {
+    if (editingMsg) {
+      if (editingComposeRestoreText !== composeSyncedText) {
+        rememberComposeText(convoId, editingComposeRestoreText);
+      }
+      return;
+    }
     if ($composeInput.value !== composeSyncedText) rememberActiveComposeText(convoId);
   }
 
@@ -14212,6 +14376,16 @@ body::after {
       $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
     }
     const hasText = !!$composeInput.value.trim();
+    if (editingMsg) {
+      $sendBtn.disabled = !activeConversation
+        || composeSendInFlight
+        || !hasText
+        || !conversationSupportsEdit(activeConversation);
+      $sendBtn.setAttribute('aria-label', 'Save edit');
+      if ($scheduleBtn) $scheduleBtn.disabled = true;
+      return;
+    }
+    $sendBtn.setAttribute('aria-label', 'Send message');
     const hasMedia = !!pendingFile;
     $sendBtn.disabled = !activeConversation
       || composeSendInFlight
@@ -14241,10 +14415,28 @@ body::after {
   }
 
   $composeInput.addEventListener('input', () => {
-    rememberActiveComposeText();
+    if (!editingMsg) rememberActiveComposeText();
     autoResize();
   });
   $composeInput.addEventListener('keydown', e => {
+    if (
+      e.key === 'ArrowUp' &&
+      !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey &&
+      !e.isComposing &&
+      !editingMsg &&
+      !replyToMsg &&
+      !pendingFile &&
+      !$composeInput.disabled &&
+      !composeSendInFlight &&
+      $composeInput.value === ''
+    ) {
+      const editable = latestEditableMessage(activeConversation, loadedMessages);
+      if (editable) {
+        e.preventDefault();
+        startEditingMessage(editable);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
@@ -16697,14 +16889,26 @@ body::after {
   async function checkStatus() {
     try {
       const status = await fetchJSON('/api/status');
+      const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
       const whatsappCaps = status.capabilities && status.capabilities.whatsapp ? status.capabilities.whatsapp : null;
+      const signalCaps = status.capabilities && status.capabilities.signal ? status.capabilities.signal : null;
       const nextWhatsAppGifSend = whatsappCaps ? (whatsappCaps.send_gif !== false) : true;
       const nextWhatsAppAnimatedWebP = !!(whatsappCaps && whatsappCaps.animated_webp === true);
-      const capabilitiesChanged = state.whatsappGifSend !== nextWhatsAppGifSend || state.whatsappAnimatedWebP !== nextWhatsAppAnimatedWebP;
+      const nextEditCaps = {
+        google: !!(googleCaps && googleCaps.edit_message === true),
+        whatsapp: whatsappCaps ? (whatsappCaps.edit_message !== false) : true,
+        signal: signalCaps ? (signalCaps.edit_message !== false) : true,
+      };
+      const capabilitiesChanged = state.whatsappGifSend !== nextWhatsAppGifSend
+        || state.whatsappAnimatedWebP !== nextWhatsAppAnimatedWebP
+        || state.editCapabilities.google !== nextEditCaps.google
+        || state.editCapabilities.whatsapp !== nextEditCaps.whatsapp
+        || state.editCapabilities.signal !== nextEditCaps.signal;
       const v2PrimaryChanged = state.v2Primary !== (status.v2_primary === true);
       state.v2Primary = status.v2_primary === true;
       state.whatsappGifSend = nextWhatsAppGifSend;
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
+      state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
       if (v2PrimaryChanged || capabilitiesChanged) {
@@ -17165,6 +17369,10 @@ body::after {
             setReplyTo(message);
             return;
           }
+          if (action === 'edit-message') {
+            startEditingMessage(message);
+            return;
+          }
           if (action === 'forward-message') {
             openForwardDialog(message);
             return;
@@ -17236,6 +17444,9 @@ body::after {
       showThreadFeedback(routeUnavailableMessage('reply', activeConversation));
       return;
     }
+    if (editingMsg) {
+      clearEdit({ restoreCompose: true });
+    }
     replyToMsg = msg;
     $replyToName.textContent = msg.SenderName || 'You';
     $replyToText.textContent = (msg.Body || 'Media').substring(0, 80);
@@ -17248,8 +17459,51 @@ body::after {
     $replyIndicator.classList.remove('show');
   }
 
+  // ─── Edit Previous Message ───
+  function startEditingMessage(msg) {
+    if (!isMessageEditable(msg, activeConversation)) {
+      return;
+    }
+    if (replyToMsg) {
+      clearReply();
+    }
+    if (pendingFile) {
+      clearAttachment();
+    }
+    closeComposeGifPanel();
+    if (!editingMsg) {
+      editingComposeRestoreText = $composeInput.value;
+    }
+    editingMsg = msg;
+    $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
+    $editIndicator.classList.add('show');
+    $composeInput.value = msg.Body || '';
+    refreshComposeRouteUI();
+    autoResize();
+    $composeInput.focus();
+    const len = $composeInput.value.length;
+    $composeInput.setSelectionRange(len, len);
+  }
+
+  function clearEdit({ restoreCompose = true } = {}) {
+    if (!editingMsg && !$editIndicator.classList.contains('show')) return;
+    const restoreText = editingComposeRestoreText;
+    editingMsg = null;
+    editingComposeRestoreText = '';
+    $editIndicator.classList.remove('show');
+    $editPreviewText.textContent = '';
+    if (restoreCompose) {
+      $composeInput.value = restoreText;
+    } else {
+      $composeInput.value = '';
+    }
+    refreshComposeRouteUI();
+    autoResize();
+  }
+
 	  function clearTransientComposerState() {
 	    clearReply();
+	    clearEdit({ restoreCompose: false });
 	    if (pendingFile) {
 	      clearAttachment();
 	    }
@@ -17257,6 +17511,10 @@ body::after {
 	  }
 
   $replyClose.addEventListener('click', clearReply);
+  $editClose.addEventListener('click', () => {
+    clearEdit({ restoreCompose: true });
+    $composeInput.focus();
+  });
 
   window.scrollToMessage = function(msgId) {
     const el = messageElementByID(msgId);
@@ -17491,6 +17749,12 @@ body::after {
         conversationsRefreshPendingAfterSearch = false;
         loadConversations();
         $searchInput.blur();
+        return;
+      }
+      // Clear edit mode if active
+      if (editingMsg) {
+        clearEdit({ restoreCompose: true });
+        $composeInput.focus();
         return;
       }
       // Clear reply indicator if showing

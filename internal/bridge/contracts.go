@@ -220,6 +220,19 @@ type ReactionSender interface {
 	SendReaction(ctx context.Context, req ReactionRequest) (SendResult, error)
 }
 
+type EditRequest struct {
+	AccountID    string
+	Conversation ConversationRef
+	Target       MessageRef
+	ReplyToID    string
+	Body         string
+	RequestID    string
+}
+
+type EditSender interface {
+	EditMessage(ctx context.Context, req EditRequest) (SendResult, error)
+}
+
 type ReadReceiptRequest struct {
 	AccountID    string
 	Conversation ConversationRef

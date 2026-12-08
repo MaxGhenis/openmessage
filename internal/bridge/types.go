@@ -197,6 +197,7 @@ const (
 	CapabilityReactions         Capability = "reactions"
 	CapabilityReadReceipts      Capability = "read_receipts"
 	CapabilityMediaDownload     Capability = "media_download"
+	CapabilityEditMessage       Capability = "edit_message"
 )
 
 type CapabilitySet struct {
@@ -208,4 +209,5 @@ type CapabilitySet struct {
 	PairQR            bool `json:"pair_qr"`
 	PairPhone         bool `json:"pair_phone"`
 	MediaDownload     bool `json:"media_download"`
+	EditMessage       bool `json:"edit_message"`
 }

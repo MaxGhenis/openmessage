@@ -26,6 +26,7 @@ type poller interface {
 	ObserveIngressLine(func(signallive.IngressLine)) func()
 	StartPoller(context.Context) (signallive.PollerRun, error)
 	SendTextRequest(string, string, signallive.ReplyTarget) (int64, error)
+	SendEditRequest(string, string, string, signallive.ReplyTarget) (int64, error)
 	SendReactionRequest(string, signallive.ReactionTarget, string, string) error
 	SendMediaRequest(string, io.Reader, int64, string, string, string, signallive.ReplyTarget) (int64, error)
 	DownloadMediaRef(string, string, string, string, string, bool) ([]byte, string, error)
@@ -89,6 +90,7 @@ func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
 		Reactions:     true,
 		PairQR:        true,
 		MediaDownload: true,
+		EditMessage:   true,
 	}
 }
 
@@ -239,6 +241,101 @@ func (a *Adapter) SendReaction(
 
 	return bridge.SendResult{}, nil
 }
+
+// EditMessage adapts an edit request to Signal's --edit-timestamp command path.
+func (a *Adapter) EditMessage(
+	ctx context.Context,
+	req bridge.EditRequest,
+) (bridge.SendResult, error) {
+	if ctx == nil {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_context_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal edit context is nil"),
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if a == nil || a.poller == nil {
+		return bridge.SendResult{}, signalNotConnectedError("edit_message")
+	}
+	status := a.poller.Status()
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		return bridge.SendResult{}, signalNotConnectedError("edit_message")
+	}
+	if !req.Target.Outgoing || req.Target.HasAttachment || strings.TrimSpace(req.Target.RemoteID) == "" {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_target_invalid",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       signallive.ErrEditNotEditable,
+		}
+	}
+	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > signallive.SignalEditWindow {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_window_expired",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       signallive.ErrEditWindowExpired,
+		}
+	}
+
+	var quote signallive.ReplyTarget
+	if strings.TrimSpace(req.ReplyToID) != "" {
+		quote = signallive.ReplyTarget{RemoteID: req.ReplyToID}
+	}
+	timestampMS, err := a.poller.SendEditRequest(
+		req.Conversation.RemoteID,
+		req.Target.RemoteID,
+		req.Body,
+		quote,
+	)
+	if errors.Is(err, signallive.ErrEditNotEditable) {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_target_invalid",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if err != nil {
+		a.ReportError(err)
+		failure := bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_failed",
+			Cause:       err,
+		}
+		if !signallive.IsCommandError(err) || signallive.IsSendNotDispatchedError(err) {
+			failure.Dispatch = bridge.DispatchNotCalled
+		}
+		return bridge.SendResult{}, failure
+	}
+
+	acceptedAt := time.Time{}
+	if timestampMS > 0 {
+		acceptedAt = time.UnixMilli(timestampMS)
+	}
+	return bridge.SendResult{
+		RemoteMessageID: req.Target.RemoteID,
+		AcceptedAt:      acceptedAt,
+		EchoExpected:    false,
+	}, nil
+}
+
+var _ bridge.EditSender = (*Adapter)(nil)
 
 func (a *Adapter) SendMedia(
 	ctx context.Context,

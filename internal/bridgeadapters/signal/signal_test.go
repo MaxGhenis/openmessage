@@ -1699,6 +1699,18 @@ func (p *fakePoller) SendTextRequest(conversationID, body string, reply signalli
 	return timestamp, err
 }
 
+func (p *fakePoller) SendEditRequest(conversationID, targetRemoteID, body string, reply signallive.ReplyTarget) (int64, error) {
+	p.mu.Lock()
+	p.textCalls = append(p.textCalls, fakeTextRequest{
+		conversationID: conversationID,
+		body:           body,
+		reply:          reply,
+	})
+	timestamp, err := p.textTimestamp, p.textErr
+	p.mu.Unlock()
+	return timestamp, err
+}
+
 func (p *fakePoller) textCallCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -2180,6 +2192,52 @@ func receiveValue[T any](t *testing.T, channel <-chan T, description string) T {
 		t.Fatalf("timed out waiting for %s", description)
 		return zero
 	}
+}
+
+func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
+	poller := &fakePoller{
+		status: signallive.StatusSnapshot{
+			Connected: true,
+			Account:   "+15551230000",
+		},
+		textTimestamp: 1700000005000,
+	}
+	adapter := &Adapter{accountID: "signal-primary", poller: poller}
+	if !adapter.DeclaredCapabilities().EditMessage {
+		t.Fatal("DeclaredCapabilities().EditMessage = false, want true")
+	}
+
+	res, err := adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   time.Now().Add(-10 * time.Minute),
+		},
+		Body: "updated signal text",
+	})
+	if err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+	if res.RemoteMessageID != "1700000001000" {
+		t.Fatalf("RemoteMessageID = %q, want 1700000001000", res.RemoteMessageID)
+	}
+	if poller.lastTextRequest().body != "updated signal text" {
+		t.Fatalf("forwarded body = %q", poller.lastTextRequest().body)
+	}
+
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   time.Now().Add(-25 * time.Hour),
+		},
+		Body: "expired",
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_window_expired")
 }
 
 var (

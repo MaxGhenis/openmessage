@@ -62,8 +62,67 @@ type e2eAdapter struct {
 	reactions *e2eReactionScript
 }
 
+type e2eEditableAdapter struct {
+	e2eAdapter
+	edits *e2eEditScript
+}
+
 func (e2eAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true}
+}
+
+func (e2eEditableAdapter) DeclaredCapabilities() bridge.CapabilitySet {
+	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true, EditMessage: true}
+}
+
+type e2eEditCall struct {
+	AccountID      string `json:"account_id"`
+	ConversationID string `json:"conversation_id"`
+	TargetRemoteID string `json:"target_remote_id"`
+	Body           string `json:"body"`
+}
+
+type e2eEditScript struct {
+	mu    sync.Mutex
+	calls []e2eEditCall
+}
+
+func (s *e2eEditScript) record(call e2eEditCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, call)
+}
+
+func (s *e2eEditScript) snapshot() []e2eEditCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]e2eEditCall(nil), s.calls...)
+}
+
+func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	window := 24 * time.Hour
+	if a.Platform() == bridge.PlatformWhatsApp {
+		window = 15 * time.Minute
+	}
+	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > window {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "e2e_edit_window_expired",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       fmt.Errorf("edit window expired"),
+		}
+	}
+	a.edits.record(e2eEditCall{
+		AccountID:      req.AccountID,
+		ConversationID: req.Conversation.RemoteID,
+		TargetRemoteID: req.Target.RemoteID,
+		Body:           req.Body,
+	})
+	return bridge.SendResult{
+		RemoteMessageID: req.Target.RemoteID,
+		AcceptedAt:      time.Now(),
+	}, nil
 }
 
 // SendReaction gives a scripted account the reaction sender the scripted
@@ -174,6 +233,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		"signal-primary":   scripted.New("signal-primary", bridge.PlatformSignal),
 	}
 	reactionScripts := map[string]*e2eReactionScript{}
+	editScript := &e2eEditScript{}
 	for _, adapter := range adapters {
 		for i := 0; i < 128; i++ {
 			adapter.EnqueueMediaResult(bridge.SendResult{
@@ -182,7 +242,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			})
 		}
 		reactionScripts[adapter.AccountID()] = &e2eReactionScript{}
-		if err := registry.Register(e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}); err != nil {
+		baseAdapter := e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}
+		var regAdapter bridge.Adapter = baseAdapter
+		if adapter.Platform() == bridge.PlatformWhatsApp || adapter.Platform() == bridge.PlatformSignal {
+			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
+		}
+		if err := registry.Register(regAdapter); err != nil {
 			_ = v2Store.Close()
 			_ = store.Close()
 			_ = os.RemoveAll(dataDir)
@@ -617,6 +682,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		script.enqueueFailure(failure)
 		writeJSON(w, map[string]any{"success": true})
+	})
+
+	mux.HandleFunc("GET /_e2e/edits", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, editScript.snapshot())
 	})
 
 	mux.Handle("/", withPrimaryFixtureProjection(

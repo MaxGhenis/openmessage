@@ -10,7 +10,7 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
 
 var ErrMessageNotFound = errors.New("message not found")
 
@@ -77,8 +77,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -94,8 +94,9 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
-			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID)
+			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
 	if err != nil {
 		return err
 	}
@@ -131,6 +132,31 @@ func DisplayProtocolFromStatus(status string) string {
 func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
 	return err
+}
+
+// EditMessage updates an existing message's body, marks it edited, and keeps
+// the FTS index in sync.
+func (s *Store) EditMessage(messageID, body string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	before, existed, err := storedMessageBodyTx(tx, messageID)
+	if err != nil {
+		return err
+	}
+	if !existed {
+		return ErrMessageNotFound
+	}
+	if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+		return err
+	}
+	if err := s.updateMessageSearchIndex(tx, messageID, true, before, body); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
@@ -316,8 +342,7 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
-	m := &Message{}
-	err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel)
+	m, err := scanMessageRow(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -832,6 +857,16 @@ func (s *Store) IncomingMessageTimestampsBetween(ctx context.Context, platforms 
 	return timestamps, rows.Err()
 }
 
+func scanMessageRow(row interface {
+	Scan(...any) error
+}) (*Message, error) {
+	m := &Message{}
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func scanMessages(rows interface {
 	Next() bool
 	Scan(...any) error
@@ -839,8 +874,8 @@ func scanMessages(rows interface {
 }) ([]*Message, error) {
 	var msgs []*Message
 	for rows.Next() {
-		m := &Message{}
-		if err := rows.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel); err != nil {
+		m, err := scanMessageRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, m)

@@ -143,6 +143,14 @@ func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action stri
 	return bridge.SendReaction(conversationID, messageID, emoji, action)
 }
 
+func (a *App) EditWhatsAppMessage(conversationID, messageID, body string) (*db.Message, error) {
+	bridge, err := a.ensureWhatsApp()
+	if err != nil {
+		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
+	}
+	return bridge.EditMessage(conversationID, messageID, body)
+}
+
 func (a *App) LeaveWhatsAppGroup(conversationID string) error {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {

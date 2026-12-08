@@ -6492,3 +6492,128 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(draftFetches).toBe(2);
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
+
+test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
+  // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
+  const originalBody = `WhatsApp draft typo ${Date.now()}`;
+  const editedBody = `WhatsApp fixed message ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'wa3',
+      body: originalBody,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+
+  await openConversation(page, 'Mia Torres');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: originalBody })).toBeVisible();
+
+  const compose = page.locator('#compose-input');
+  await compose.click();
+
+  // Non-empty compose box: ArrowUp must NOT enter edit mode.
+  await compose.fill('in-progress message');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('in-progress message');
+
+  // Empty compose box: ArrowUp enters edit mode for the latest editable message.
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(page.locator('#edit-preview-text')).toContainText(originalBody.slice(0, 40));
+  await expect(compose).toHaveValue(originalBody);
+
+  // Escape exits edit mode cleanly without modifying the message.
+  await compose.press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+  await expect(page.locator('#chat-header-name')).toHaveText('Mia Torres');
+
+  // Trigger ArrowUp again, edit text, and press Enter to submit.
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await compose.fill(editedBody);
+  await compose.press('Enter');
+
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+  const editedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: editedBody });
+  await expect(editedMsg).toBeVisible();
+  await expect(editedMsg.locator('.msg-edited')).toHaveText('Edited');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: originalBody })).toHaveCount(0);
+
+  const editsResp = await request.get('/_e2e/edits');
+  const edits = await editsResp.json();
+  expect(edits.some(e => e.account_id === 'whatsapp-primary' && e.body === editedBody)).toBe(true);
+});
+
+test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {
+  // 1. Google Messages (SMS/RCS): ArrowUp in empty compose box must be a harmless no-op.
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv1',
+      body: `Google recent msg ${Date.now()}`,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+  await openConversation(page, 'Sarah Chen');
+  const compose = page.locator('#compose-input');
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+
+  // 2. WhatsApp expired message (> 15m old) when no recent editable message exists: no-op.
+  const expiredBody = `Old WhatsApp msg ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'wa1',
+      body: expiredBody,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now() - 20 * 60 * 1000,
+      status: 'sent',
+    },
+  });
+  const waRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).filter({ hasText: 'WhatsApp' }).first();
+  await waRow.click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: expiredBody })).toBeVisible();
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+
+  // 3. Signal: recent outgoing message is editable via ArrowUp.
+  const sigOrig = `Signal typo ${Date.now()}`;
+  const sigFixed = `Signal corrected ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: sigOrig,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+  await openConversation(page, 'Priya Shah');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: sigOrig })).toBeVisible();
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(sigOrig);
+  await compose.fill(sigFixed);
+  await compose.press('Enter');
+  const sigEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: sigFixed });
+  await expect(sigEditedMsg).toBeVisible();
+  await expect(sigEditedMsg.locator('.msg-edited')).toHaveText('Edited');
+});

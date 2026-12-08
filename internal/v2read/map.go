@@ -211,6 +211,7 @@ func (s *Source) mapMessage(
 		IsFromMe:       message.Direction == sqlite.MessageDirectionOutgoing,
 		SourcePlatform: platformForBridgeKey(account.BridgeKey),
 		SourceID:       message.RemoteMessageID,
+		Edited:         message.State == sqlite.MessageStateEdited,
 	}
 	reactionJSON, err := mapReactions(reactionRows)
 	if err != nil {

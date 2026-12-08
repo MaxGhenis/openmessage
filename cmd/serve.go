@@ -758,8 +758,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					return a.SignalQRCode()
 				},
 				SendWhatsAppText:                    a.SendWhatsAppText,
+				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
 				SendWhatsAppReaction:                a.SendWhatsAppReaction,
 				SendSignalText:                      a.SendSignalText,
+				EditSignalMessage:                   a.EditSignalMessage,
 				SendSignalMedia:                     a.SendSignalMedia,
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
