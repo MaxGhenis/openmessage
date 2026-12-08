@@ -24,6 +24,10 @@ const (
 	// backfill (50 messages a page), so a reply that never crosses the window
 	// boundary cannot page forever.
 	windowBackfillMaxPages = 400
+	// deepBackfillMaxPages bounds one conversation's paging in an unwindowed
+	// deep or phone backfill (50 messages a page), so a reply stream that never
+	// exhausts or keeps advancing cursors cannot page forever.
+	deepBackfillMaxPages = 2000
 )
 
 // orphanContactDiscoveryEnabled reports whether deep backfill should run
@@ -46,12 +50,12 @@ func orphanContactDiscoveryEnabled() bool {
 	}
 }
 
-func (a *App) abortBackfillForGoogleAuthError(err error, phase, detail string) bool {
+func (a *App) abortBackfillForGoogleAuthError(progress *BackfillProgress, err error, phase, detail string) bool {
 	if !a.HandleGoogleAuthExpiredError(err) {
 		return false
 	}
-	if detail != "" {
-		a.BackfillProgress.addError(detail)
+	if progress != nil && detail != "" {
+		progress.addError(detail)
 	}
 	a.Logger.Warn().Err(err).Str("phase", phase).Msg("Deep backfill aborted because Google auth expired")
 	return true
@@ -319,7 +323,7 @@ func (a *App) paginateFolder(
 		resp, err := catchUp.gm.ListConversationsWithCursor(100, folder, cursor)
 		a.recordGoogleListPull(catchUp.token, catchUp.reason, folder, cursor == nil, resp, err)
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(err, "folders", fmt.Sprintf("list %s: %v", folder.String(), err)) {
+			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "folders", fmt.Sprintf("list %s: %v", folder.String(), err)) {
 				return found, true
 			}
 			a.Logger.Error().Err(err).Str("folder", folder.String()).Msg("Deep backfill: list conversations failed")
@@ -384,62 +388,100 @@ func (a *App) paginateFolder(
 
 // deepBackfillConversationWithToken fetches a conversation's messages newest
 // first with cursor pagination. With stopBeforeMS > 0 (a window backfill) it
-// stops after the first page that reaches a message older than stopBeforeMS,
-// and when a reply carries no cursor it continues from the oldest message it
-// has seen, as libgm's own bridge does, because a missing cursor does not mean
-// the conversation is exhausted. With stopBeforeMS == 0 it fetches every page
-// the phone hands a cursor for. conv is the conversation's listed snapshot
-// (nil when the caller has none). It reports the number of messages fetched
-// and whether the catch-up must abort.
+// stops after the first page that reaches a message older than stopBeforeMS.
+// Whenever a reply carries no cursor, it continues from the oldest timestamped
+// anchor on the page (preferring unseen anchors at the same millisecond),
+// because a missing cursor does not mean the conversation is exhausted; paging
+// stops when a page yields no unseen messages, repeats a cursor, has no
+// timestamped anchor, or hits the per-conversation page cap. conv is the
+// conversation's listed snapshot (nil when the caller has none). It reports
+// the number of messages fetched and whether the catch-up must abort.
 func (a *App) deepBackfillConversationWithToken(
 	catchUp *googleCatchUp,
 	convID string,
 	conv *gmproto.Conversation,
 	stopBeforeMS int64,
 ) (int, bool) {
+	total, aborted, _ := a.deepBackfillConversationWithTokenResult(catchUp, convID, conv, stopBeforeMS)
+	return total, aborted
+}
+
+// deepBackfillConversationWithTokenResult runs message pagination for one
+// conversation and additionally returns any fetch or page-limit error. aborted
+// is true when catchUp.shouldAbort, catchUp.closed (ErrGoogleHistoryClosed,
+// with nil error), or Google auth expiry (with the raw auth error) stops the
+// run.
+func (a *App) deepBackfillConversationWithTokenResult(
+	catchUp *googleCatchUp,
+	convID string,
+	conv *gmproto.Conversation,
+	stopBeforeMS int64,
+) (int, bool, error) {
+	type cursorKey struct {
+		id string
+		ts int64
+	}
+
 	total := 0
 	var cursor *gmproto.Cursor
+	var fetchErr error
+	recordErr := func(err error) {
+		fetchErr = err
+		if catchUp.progress != nil {
+			catchUp.progress.addError(err.Error())
+		}
+	}
 	windowed := stopBeforeMS > 0
-	// seen holds the IDs a windowed run has already stored; synthesized marks
-	// a cursor this loop built because the reply had none.
+	maxPages := deepBackfillMaxPages
+	if windowed {
+		maxPages = windowBackfillMaxPages
+	}
+	// seen holds non-empty message IDs already processed in this run;
+	// seenCursors tracks pagination cursors already requested.
 	seen := map[string]bool{}
-	synthesized := false
+	seenCursors := map[cursorKey]bool{}
 
 	for page := 0; ; page++ {
 		if catchUp.shouldAbort("messages") {
-			return total, true
+			return total, true, nil
 		}
-		if windowed && page >= windowBackfillMaxPages {
-			a.Logger.Warn().Str("conv_id", convID).Int("pages", page).Msg("Window backfill: page limit reached before the window boundary")
-			a.BackfillProgress.addError(fmt.Sprintf("fetch messages %s: page limit reached before the window boundary", convID))
+		if page >= maxPages {
+			if windowed {
+				a.Logger.Warn().Str("conv_id", convID).Int("pages", page).Msg("Window backfill: page limit reached before the window boundary")
+				recordErr(fmt.Errorf("fetch messages %s: page limit reached before the window boundary", convID))
+			} else {
+				a.Logger.Warn().Str("conv_id", convID).Int("pages", page).Msg("Deep backfill: page limit reached")
+				recordErr(fmt.Errorf("fetch messages %s: page limit reached", convID))
+			}
 			break
 		}
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
-				return total, true
+			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
+				return total, true, err
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Deep backfill: fetch messages failed")
-			a.BackfillProgress.addError(fmt.Sprintf("fetch messages %s: %v", convID, err))
+			recordErr(fmt.Errorf("fetch messages %s: %w", convID, err))
 			break
 		}
 
-		msgs := resp.GetMessages()
-		if windowed {
-			fresh := make([]*gmproto.Message, 0, len(msgs))
-			for _, msg := range msgs {
-				if !seen[msg.GetMessageID()] {
-					fresh = append(fresh, msg)
+		rawMsgs := resp.GetMessages()
+		msgs := make([]*gmproto.Message, 0, len(rawMsgs))
+		for _, msg := range rawMsgs {
+			if msg == nil {
+				continue
+			}
+			if id := msg.GetMessageID(); id != "" {
+				if seen[id] {
+					continue
 				}
+				seen[id] = true
 			}
-			if synthesized && len(fresh) == 0 {
-				// The page fetched below the oldest message holds nothing new:
-				// the conversation is exhausted, or the cursor was not honoured.
-				break
-			}
-			msgs = fresh
+			msgs = append(msgs, msg)
 		}
 		if len(msgs) == 0 {
+			// Either the page itself was empty or it held nothing unseen (the
+			// conversation is exhausted, or the cursor was not honoured).
 			break
 		}
 
@@ -448,12 +490,9 @@ func (a *App) deepBackfillConversationWithToken(
 			catchUp.storeMessage(convID, conv, msg)
 			if catchUp.closed {
 				// Refused: its generation ended, so it is in neither store.
-				break
+				return total, true, nil
 			}
 			total++
-			if windowed {
-				seen[msg.GetMessageID()] = true
-			}
 			// Only a real (positive) timestamp can place a message before the
 			// window; a message with no timestamp says nothing about where
 			// the page is.
@@ -466,10 +505,12 @@ func (a *App) deepBackfillConversationWithToken(
 		}
 
 		cursor = resp.GetCursor()
-		synthesized = false
+		if cursor != nil && cursor.GetLastItemID() == "" && cursor.GetLastItemTimestamp() == 0 {
+			cursor = nil
+		}
 		if cursor == nil {
-			oldest := oldestOnPage(msgs)
-			if !windowed || oldest == nil {
+			oldest := oldestCursorAnchor(rawMsgs, msgs)
+			if oldest == nil {
 				break
 			}
 			// No cursor, boundary not reached: a missing cursor does not mean
@@ -479,8 +520,17 @@ func (a *App) deepBackfillConversationWithToken(
 				LastItemID:        oldest.GetMessageID(),
 				LastItemTimestamp: oldest.GetTimestamp() / 1000,
 			}
-			synthesized = true
 		}
+		key := cursorKey{id: cursor.GetLastItemID(), ts: cursor.GetLastItemTimestamp()}
+		if seenCursors[key] {
+			a.Logger.Debug().
+				Str("conv_id", convID).
+				Str("cursor_id", key.id).
+				Int64("cursor_ts", key.ts).
+				Msg("Deep backfill: stopping on repeated pagination cursor")
+			break
+		}
+		seenCursors[key] = true
 
 		a.Logger.Debug().
 			Str("conv_id", convID).
@@ -496,20 +546,55 @@ func (a *App) deepBackfillConversationWithToken(
 			Msg("Deep backfill: conversation complete")
 	}
 
-	return total, false
+	return total, false, fetchErr
 }
 
-// oldestOnPage returns the page's oldest message with a timestamp, the later
-// one on the page when two share the oldest millisecond (pages come newest
-// first), or nil when no message has a timestamp.
+// isPreferredCursorAnchor reports whether candidate is a better oldest-message
+// anchor than current (assuming candidate has a positive millisecond timestamp).
+// Older timestamps always win; on the same millisecond, a non-empty MessageID
+// beats an empty one and otherwise the later entry on the newest-first page wins.
+func isPreferredCursorAnchor(candidate, current *gmproto.Message) bool {
+	if current == nil {
+		return true
+	}
+	candTS := candidate.GetTimestamp() / 1000
+	currTS := current.GetTimestamp() / 1000
+	if candTS != currTS {
+		return candTS < currTS
+	}
+	if candidate.GetMessageID() == "" && current.GetMessageID() != "" {
+		return false
+	}
+	return true
+}
+
+// oldestCursorAnchor picks the fallback pagination anchor when resp.GetCursor()
+// is omitted. It prefers the oldest timestamped unseen message when
+// isPreferredCursorAnchor prefers it over the raw page bottom (so a non-empty
+// unseen tie at that millisecond wins over a seen inclusive cursor message),
+// and falls back to the raw page's oldest timestamped message when unseen
+// messages lack timestamps, sit newer than the page bottom, or have an empty
+// MessageID tying a seen non-empty-ID anchor.
+func oldestCursorAnchor(rawMsgs, freshMsgs []*gmproto.Message) *gmproto.Message {
+	oldestRaw := oldestOnPage(rawMsgs)
+	oldestFresh := oldestOnPage(freshMsgs)
+	if oldestFresh != nil && isPreferredCursorAnchor(oldestFresh, oldestRaw) {
+		return oldestFresh
+	}
+	return oldestRaw
+}
+
+// oldestOnPage returns the page's oldest message with a positive millisecond
+// timestamp, the later non-empty-ID message on the page when two share the
+// oldest millisecond (pages come newest first), or nil when no message has a
+// positive timestamp.
 func oldestOnPage(msgs []*gmproto.Message) *gmproto.Message {
 	var oldest *gmproto.Message
 	for _, msg := range msgs {
-		ts := msg.GetTimestamp() / 1000
-		if ts <= 0 {
+		if msg == nil || msg.GetTimestamp()/1000 <= 0 {
 			continue
 		}
-		if oldest == nil || ts <= oldest.GetTimestamp()/1000 {
+		if isPreferredCursorAnchor(msg, oldest) {
 			oldest = msg
 		}
 	}
@@ -544,7 +629,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 	}
 	contactsResp, err := catchUp.gm.ListContacts()
 	if err != nil {
-		if a.abortBackfillForGoogleAuthError(err, "contacts", fmt.Sprintf("list contacts: %v", err)) {
+		if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("list contacts: %v", err)) {
 			return true
 		}
 		a.Logger.Warn().Err(err).Msg("Deep backfill: list contacts failed")
@@ -577,7 +662,7 @@ func (a *App) discoverFromContacts(catchUp *googleCatchUp, seen map[string]*gmpr
 			},
 		})
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(err, "contacts", fmt.Sprintf("get or create conversation %s: %v", phone, err)) {
+			if a.abortBackfillForGoogleAuthError(&a.BackfillProgress, err, "contacts", fmt.Sprintf("get or create conversation %s: %v", phone, err)) {
 				return true
 			}
 			a.Logger.Debug().Err(err).Str("phone", phone).Msg("Deep backfill: GetOrCreateConversation failed for contact")
@@ -647,16 +732,25 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 	// client reconnects meanwhile (the fetched rows are still valid history),
 	// so drop the client-change token its message paging would abort on.
 	catchUp.token = nil
-	n, _ := a.deepBackfillConversationWithToken(catchUp, conv.GetConversationID(), conv, 0)
-	a.Logger.Info().
-		Str("phone", phone).
-		Str("conv_id", conv.GetConversationID()).
-		Int("messages", n).
-		Msg("Phone backfill complete")
+	n, _, fetchErr := a.deepBackfillConversationWithTokenResult(catchUp, conv.GetConversationID(), conv, 0)
+	if fetchErr != nil {
+		a.Logger.Warn().
+			Err(fetchErr).
+			Str("phone", phone).
+			Str("conv_id", conv.GetConversationID()).
+			Int("messages", n).
+			Msg("Phone backfill finished with error")
+	} else {
+		a.Logger.Info().
+			Str("phone", phone).
+			Str("conv_id", conv.GetConversationID()).
+			Int("messages", n).
+			Msg("Phone backfill complete")
+	}
 	a.emitConversationsChange()
 	a.emitMessagesChange(conv.GetConversationID())
 
-	return nil
+	return fetchErr
 }
 
 func (a *App) reconcileRecentConversations(reason string) {

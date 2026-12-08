@@ -372,26 +372,48 @@ func TestHistoryWindowBackfillScansAConversationLastActiveAtSince(t *testing.T) 
 	}
 }
 
-// endlessGM always has one more in-window page and a cursor to it, as a phone
-// that keeps re-serving a cursor might.
+// endlessGM always has one more page and a cursor to it, as a phone that keeps
+// re-serving a cursor might. Zero-value config fields default to the window
+// backfill test settings.
 type endlessGM struct {
 	*mockGMClient
-	mu    sync.Mutex
-	pages int
+	convID           string
+	maxPages         int
+	baseTS           int64
+	includeTimestamp bool
+	mu               sync.Mutex
+	pages            int
 }
 
 func (g *endlessGM) FetchMessages(_ string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.pages++
-	if g.pages > 2*windowBackfillMaxPages {
+	limit := g.maxPages
+	if limit <= 0 {
+		limit = 2 * windowBackfillMaxPages
+	}
+	if g.pages > limit {
 		// A backstop for the test itself, should the limit stop working.
 		return &gmproto.ListMessagesResponse{}, nil
 	}
+	convID := g.convID
+	if convID == "" {
+		convID = "w"
+	}
+	baseTS := g.baseTS
+	if baseTS <= 0 {
+		baseTS = 400_000
+	}
+	ts := baseTS - int64(g.pages)
 	id := fmt.Sprintf("e%d", g.pages)
+	cursor := &gmproto.Cursor{LastItemID: id}
+	if g.includeTimestamp {
+		cursor.LastItemTimestamp = ts
+	}
 	return &gmproto.ListMessagesResponse{
-		Messages: []*gmproto.Message{makeMsg(id, "w", id, 400_000-int64(g.pages))},
-		Cursor:   &gmproto.Cursor{LastItemID: id},
+		Messages: []*gmproto.Message{makeMsg(id, convID, id, ts)},
+		Cursor:   cursor,
 	}, nil
 }
 
