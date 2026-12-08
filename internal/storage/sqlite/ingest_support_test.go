@@ -449,3 +449,82 @@ func TestBumpConversationRecencyIsMonotoneAndMissingRowIsNoOp(t *testing.T) {
 		t.Fatal("BumpConversationRecency(0) = nil, want error for non-positive time")
 	}
 }
+
+func TestProjectAndImportPreserveEditedState(t *testing.T) {
+	clock := newMessageTestClock(messageTestTimeMS)
+	store, repository := openMessageTestRepository(t, clock.Now)
+	seedMessageProjectionGraph(t, store)
+
+	initialInbox := messageTestInbox("inbox-initial", "account-a", "event-initial", []byte("init"))
+	if _, err := repository.AppendInbox(context.Background(), initialInbox); err != nil {
+		t.Fatalf("AppendInbox(initial): %v", err)
+	}
+	original := messageTestMessage("message-preserved", "conversation-a", "account-a", "remote-preserved", pointer("identity-a"))
+	original.Direction = MessageDirectionOutgoing
+	original.Body = "original text"
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: initialInbox.InboxID,
+		Message: original,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(initial): %v", err)
+	}
+
+	clock.Set(messageTestTimeMS + 100)
+	if err := repository.ApplyOutboundEdit(
+		context.Background(),
+		original.AccountID,
+		original.ConversationID,
+		original.MessageID,
+		"edited text",
+	); err != nil {
+		t.Fatalf("ApplyOutboundEdit(): %v", err)
+	}
+
+	// Late active frame via ProjectMessage or ImportMessage must not revert edited body/state.
+	echoInbox := messageTestInbox("inbox-echo-active", "account-a", "event-echo-active", []byte("echo"))
+	if _, err := repository.AppendInbox(context.Background(), echoInbox); err != nil {
+		t.Fatalf("AppendInbox(echo): %v", err)
+	}
+	lateEcho := original
+	lateEcho.MessageID = "message-echo-ignored"
+	clock.Set(messageTestTimeMS + 200)
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: echoInbox.InboxID,
+		Message: lateEcho,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(late active echo): %v", err)
+	}
+	assertInboxProcessedAt(t, store, echoInbox.InboxID, messageTestTimeMS+200)
+
+	clock.Set(messageTestTimeMS + 300)
+	if err := repository.ImportMessage(context.Background(), MessageProjection{
+		Message: lateEcho,
+	}); err != nil {
+		t.Fatalf("ImportMessage(late active echo): %v", err)
+	}
+	got, err := repository.GetMessage(context.Background(), original.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(after active echoes): %v", err)
+	}
+	if got.Body != "edited text" || got.State != MessageStateEdited {
+		t.Fatalf("after active echoes = %+v, want body=\"edited text\" state=%q", got, MessageStateEdited)
+	}
+
+	// Newer edit still supersedes an earlier edit cleanly.
+	newerEdit := lateEcho
+	newerEdit.State = MessageStateEdited
+	newerEdit.Body = "newer edited text"
+	clock.Set(messageTestTimeMS + 400)
+	if err := repository.ImportMessage(context.Background(), MessageProjection{
+		Message: newerEdit,
+	}); err != nil {
+		t.Fatalf("ImportMessage(newer edit): %v", err)
+	}
+	afterNewer, err := repository.GetMessage(context.Background(), original.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(after newer edit): %v", err)
+	}
+	if afterNewer.State != MessageStateEdited || afterNewer.Body != "newer edited text" {
+		t.Fatalf("after newer edit = %+v, want state=%q body=\"newer edited text\"", afterNewer, MessageStateEdited)
+	}
+}

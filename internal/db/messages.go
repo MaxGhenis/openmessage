@@ -83,7 +83,7 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
 			sender_number=CASE WHEN excluded.sender_number != '' THEN excluded.sender_number ELSE messages.sender_number END,
-			body=CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
+			body=CASE WHEN excluded.body != '' AND (messages.edited = 0 OR excluded.edited != 0) THEN excluded.body ELSE messages.body END,
 			timestamp_ms=CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE messages.timestamp_ms END,
 			status=excluded.status,
 			is_from_me=excluded.is_from_me,

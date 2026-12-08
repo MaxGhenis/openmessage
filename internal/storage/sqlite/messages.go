@@ -578,40 +578,8 @@ func (r *MessageRepository) ImportMessage(
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// repeated import cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"import message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Historical bridge attachments do not carry a trusted v2 message ID.
-		// Bind every row to the parent selected by this import.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"import message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -813,41 +781,8 @@ func (r *MessageRepository) ProjectMessage(
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
 		return err
 	}
-	attachmentMessageID := message.MessageID
-	if len(projection.Attachments) > 0 {
-		// upsertMessage preserves the first local message_id on a natural-key
-		// conflict. Resolve that effective parent inside this transaction so a
-		// duplicate inbound frame cannot point attachments at a discarded ID.
-		if err := tx.QueryRowContext(ctx, `
-			SELECT message_id
-			FROM messages
-			WHERE account_id = ?
-			  AND conversation_id = ?
-			  AND remote_message_id = ?
-		`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
-			&attachmentMessageID,
-		); err != nil {
-			return fmt.Errorf(
-				"project message %q: resolve attachment parent: %w",
-				message.MessageID,
-				err,
-			)
-		}
-	}
-	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
-	for _, attachment := range projection.Attachments {
-		// Normalized bridge attachments do not carry a local message ID. Bind
-		// every row to the parent selected by this projection rather than
-		// trusting caller-supplied attachment ownership.
-		attachment.MessageID = attachmentMessageID
-		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
-			return fmt.Errorf(
-				"project message %q: record attachment ordinal %d: %w",
-				message.MessageID,
-				attachment.Ordinal,
-				err,
-			)
-		}
+	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
+		return err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -905,6 +840,9 @@ func (r *MessageRepository) upsertMessage(
 	message Message,
 	nowMS int64,
 ) error {
+	// Edited rows must not revert when a delayed or redelivered original frame
+	// arrives with state='active'. (Deleted-row live re-delivery semantics are
+	// governed by ingest's TestHistoryWorkerNeverRewritesExistingRow.)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (
 			message_id,
@@ -928,12 +866,15 @@ func (r *MessageRepository) upsertMessage(
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
-		WHERE messages.sender_identity_id IS NOT excluded.sender_identity_id
-		   OR messages.direction IS NOT excluded.direction
-		   OR messages.body IS NOT excluded.body
-		   OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
-		   OR messages.state IS NOT excluded.state
-		   OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+		WHERE (messages.state != 'edited' OR excluded.state != 'active')
+		  AND (
+			messages.sender_identity_id IS NOT excluded.sender_identity_id
+			OR messages.direction IS NOT excluded.direction
+			OR messages.body IS NOT excluded.body
+			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR messages.state IS NOT excluded.state
+			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+		  )
 	`,
 		message.MessageID,
 		message.ConversationID,
@@ -996,6 +937,47 @@ func keepSentCaption(ctx context.Context, tx *sql.Tx, message *Message) error {
 	message.Body = body
 	if message.ReplyToRemoteID == nil && replyTo.Valid {
 		message.ReplyToRemoteID = &replyTo.String
+	}
+	return nil
+}
+
+func (r *MessageRepository) recordProjectionAttachments(
+	ctx context.Context,
+	tx *sql.Tx,
+	message Message,
+	attachments []MessageAttachment,
+	op string,
+) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	// upsertMessage preserves the first local message_id on a natural-key
+	// conflict. Resolve that effective parent inside this transaction so a
+	// duplicate inbound frame cannot point attachments at a discarded ID.
+	var attachmentMessageID string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT message_id
+		FROM messages
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND remote_message_id = ?
+	`, message.AccountID, message.ConversationID, message.RemoteMessageID).Scan(
+		&attachmentMessageID,
+	); err != nil {
+		return fmt.Errorf("%s %q: resolve attachment parent: %w", op, message.MessageID, err)
+	}
+	attachmentRepository := &MessageAttachmentRepository{store: r.store, now: r.now}
+	for _, attachment := range attachments {
+		attachment.MessageID = attachmentMessageID
+		if err := attachmentRepository.RecordInboundAttachment(ctx, tx, attachment); err != nil {
+			return fmt.Errorf(
+				"%s %q: record attachment ordinal %d: %w",
+				op,
+				message.MessageID,
+				attachment.Ordinal,
+				err,
+			)
+		}
 	}
 	return nil
 }

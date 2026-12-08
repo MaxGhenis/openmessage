@@ -1660,6 +1660,28 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 		t.Fatalf("message after status upsert = %+v, want edited=true and body preserved", got)
 	}
 
+	// Non-empty unedited redelivery (history sync / transport echo) must preserve edited body and Edited=true.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		SenderName:     "Me",
+		Body:           "before original needle",
+		TimestampMS:    1000,
+		Status:         "delivered",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+		Edited:         false,
+	}); err != nil {
+		t.Fatalf("unedited redelivery upsert: %v", err)
+	}
+	got, err = store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID() after redelivery: %v", err)
+	}
+	if !got.Edited || got.Body != "after replacement" || got.Status != "delivered" {
+		t.Fatalf("message after unedited redelivery = %+v, want edited=true, body=\"after replacement\", status=\"delivered\"", got)
+	}
+
 	// FTS index must reflect the new body and drop the old body.
 	oldHits, err := store.SearchMessages("needle", "", 10)
 	if err != nil {
