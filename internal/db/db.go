@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -11,8 +12,11 @@ import (
 )
 
 type Store struct {
-	db         *sql.DB
-	ftsEnabled bool
+	db              *sql.DB
+	ftsEnabled      bool
+	filePath        string
+	maintDSN        string
+	afterVacuumHook func(context.Context, *sql.Conn) error
 }
 
 type Conversation struct {
@@ -144,7 +148,11 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	s := &Store{db: db}
+	s := &Store{
+		db:       db,
+		filePath: sqliteFilePathFromDSN(dsn),
+		maintDSN: sqliteMaintenanceDSNFromInput(dsn),
+	}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -176,25 +184,65 @@ func OpenMaintenance(path string) (*Store, error) {
 		database.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	return &Store{db: database}, nil
+	return &Store{
+		db:       database,
+		filePath: path,
+		maintDSN: dsn,
+	}, nil
+}
+
+// FilePath returns the store's filesystem path, or empty for in-memory stores.
+func (s *Store) FilePath() string {
+	if s == nil {
+		return ""
+	}
+	return s.filePath
 }
 
 func sqliteMaintenanceDSN(path string) string {
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rw"}).String()
 }
 
-// withImmediateWriteTransactions makes modernc.org/sqlite start each writable
-// database/sql transaction with BEGIN IMMEDIATE, so the transaction takes the
-// write lock, waiting under busy_timeout, before its first statement. A
-// deferred transaction that reads before it writes can't wait: when another
-// process holds the write lock, or committed after the read, its first write
-// fails at once with SQLITE_BUSY. Saving a message reads the stored body
-// before it writes, and the daemon shares this file with CLI and MCP
-// processes. An empty DSN, SQLite's private temporary database, stays empty:
-// the driver reads options only after a file name, so "?_txlock=immediate"
-// would name a file.
+func sqliteFilePathFromDSN(dsn string) string {
+	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, ":memory:?") {
+		return ""
+	}
+	if strings.HasPrefix(dsn, "file:") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return ""
+		}
+		if u.Query().Get("mode") == "memory" {
+			return ""
+		}
+		p := u.Path
+		if p == "" {
+			p = u.Opaque
+		}
+		if p == "" || p == ":memory:" {
+			return ""
+		}
+		return filepath.FromSlash(p)
+	}
+	if idx := strings.IndexByte(dsn, '?'); idx >= 0 {
+		dsn = dsn[:idx]
+	}
+	if dsn == "" || dsn == ":memory:" {
+		return ""
+	}
+	return dsn
+}
+
+func sqliteMaintenanceDSNFromInput(dsn string) string {
+	p := sqliteFilePathFromDSN(dsn)
+	if p == "" {
+		return ""
+	}
+	return sqliteMaintenanceDSN(p)
+}
+
 func withImmediateWriteTransactions(dsn string) string {
-	if dsn == "" || strings.Contains(dsn, "_txlock=") {
+	if dsn == "" || hasQueryParam(dsn, "_txlock") {
 		return dsn
 	}
 	return withDSNOption(dsn, "_txlock=immediate")
@@ -216,10 +264,40 @@ const JournalSizeLimitBytes = 64 << 20
 // connection; a PRAGMA run once after sql.Open reaches only the first. An
 // empty DSN stays empty, as in withImmediateWriteTransactions.
 func withJournalSizeLimit(dsn string) string {
-	if dsn == "" || strings.Contains(dsn, "journal_size_limit") {
+	if dsn == "" || hasJournalSizeLimitPragma(dsn) {
 		return dsn
 	}
 	return withDSNOption(dsn, fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes))
+}
+
+func hasQueryParam(dsn, key string) bool {
+	idx := strings.IndexByte(dsn, '?')
+	if idx < 0 {
+		return false
+	}
+	q, err := url.ParseQuery(dsn[idx+1:])
+	if err != nil {
+		return false
+	}
+	_, ok := q[key]
+	return ok
+}
+
+func hasJournalSizeLimitPragma(dsn string) bool {
+	idx := strings.IndexByte(dsn, '?')
+	if idx < 0 {
+		return false
+	}
+	q, err := url.ParseQuery(dsn[idx+1:])
+	if err != nil {
+		return false
+	}
+	for _, pragma := range q["_pragma"] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pragma)), "journal_size_limit") {
+			return true
+		}
+	}
+	return false
 }
 
 func withDSNOption(dsn, option string) string {

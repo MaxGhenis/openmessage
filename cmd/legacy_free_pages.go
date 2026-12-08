@@ -103,7 +103,8 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	if stats.PageSize <= 0 || stats.FreeBytes() < r.minFree {
-		if r.checkpointPending {
+		needsShrink, _ := r.physicalExceedsLogical(stats)
+		if r.checkpointPending || needsShrink {
 			if completed, cpErr := r.tryPassiveCheckpoint(ctx); cpErr != nil {
 				return 0, cpErr
 			} else if completed {
@@ -150,7 +151,7 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 		} else if !completed {
 			r.logger.Info().
 				Int64("freed_bytes", freedPages*stats.PageSize).
-				Msg("reclaimed legacy store free pages; passive checkpoint deferred by active reader and will retry next interval")
+				Msg("reclaimed legacy store free pages; passive checkpoint deferred and will retry next interval")
 		} else {
 			r.logger.Info().
 				Int64("freed_bytes", freedPages*stats.PageSize).
@@ -160,6 +161,18 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 	return freedPages * stats.PageSize, nil
 }
 
+func (r *legacyFreePageReclaimer) physicalExceedsLogical(stats db.StorageStats) (bool, error) {
+	path := r.store.FilePath()
+	if path == "" || stats.PageSize <= 0 {
+		return false, nil
+	}
+	physSize, err := fileSizeOrZero(path)
+	if err != nil {
+		return false, err
+	}
+	return physSize > stats.FileBytes(), nil
+}
+
 func (r *legacyFreePageReclaimer) tryPassiveCheckpoint(ctx context.Context) (bool, error) {
 	cp, err := r.store.CheckpointPassive(ctx)
 	if err != nil {
@@ -167,6 +180,25 @@ func (r *legacyFreePageReclaimer) tryPassiveCheckpoint(ctx context.Context) (boo
 		return false, err
 	}
 	completed := !cp.Busy && cp.Checkpointed == cp.LogFrames
+	if completed {
+		// A concurrent commit can advance the WAL during PASSIVE checkpoint so
+		// SQLite reports equal frame counts for its earlier snapshot without
+		// truncating the main file. Check physical file size vs logical page
+		// count to be sure the file actually shrank on disk.
+		afterStats, statsErr := r.store.StorageStats(ctx)
+		if statsErr != nil {
+			r.checkpointPending = true
+			return false, statsErr
+		}
+		exceeds, sizeErr := r.physicalExceedsLogical(afterStats)
+		if sizeErr != nil {
+			r.checkpointPending = true
+			return false, sizeErr
+		}
+		if exceeds {
+			completed = false
+		}
+	}
 	r.checkpointPending = !completed
 	return completed, nil
 }

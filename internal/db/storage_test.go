@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -17,10 +18,11 @@ import (
 func TestWithJournalSizeLimit(t *testing.T) {
 	limit := fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes)
 	for dsn, want := range map[string]string{
-		"":                                   "",
-		":memory:":                           ":memory:?" + limit,
-		"/tmp/messages.db":                   "/tmp/messages.db?" + limit,
-		"/tmp/messages.db?_txlock=immediate": "/tmp/messages.db?_txlock=immediate&" + limit,
+		"":                                               "",
+		":memory:":                                       ":memory:?" + limit,
+		"/tmp/messages.db":                               "/tmp/messages.db?" + limit,
+		"/tmp/journal_size_limit/messages.db":            "/tmp/journal_size_limit/messages.db?" + limit,
+		"/tmp/messages.db?_txlock=immediate":             "/tmp/messages.db?_txlock=immediate&" + limit,
 		"file:messages.db?_pragma=journal_size_limit(0)": "file:messages.db?_pragma=journal_size_limit(0)",
 	} {
 		if got := withJournalSizeLimit(dsn); got != want {
@@ -644,5 +646,54 @@ func TestReclaimFreePagesUsesShortLockWaitAndRestoresBusyTimeout(t *testing.T) {
 	}
 	if timeout != defaultBusyTimeoutMS {
 		t.Fatalf("busy_timeout after reclaim = %d, want %d", timeout, defaultBusyTimeoutMS)
+	}
+}
+
+func TestCompactReportsRewrittenWhenPostVacuumStepFails(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store := openStoreWithoutAutoVacuum(t, path)
+	defer store.Close()
+	fillAndThin(t, store, 30, 1500, 5)
+	store.afterVacuumHook = func(context.Context, *sql.Conn) error {
+		return errors.New("injected post-vacuum checkpoint failure")
+	}
+
+	report, err := store.Compact(ctx)
+	if err == nil {
+		t.Fatal("Compact() succeeded despite injected post-vacuum failure")
+	}
+	if !report.Rewritten {
+		t.Fatalf("report.Rewritten = false after VACUUM committed; want true (%+v)", report)
+	}
+}
+
+func TestCheckpointPassiveUsesSeparateMaintenanceConnection(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer store.Close()
+	writeBlobs(t, store, []int{9000, 9000}, []bool{false, false})
+
+	// Occupy the store's sole pooled connection with an active read transaction;
+	// CheckpointPassive must still return immediately using its dedicated
+	// maintenance connection rather than deadlocking on s.db.
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM blobs`).Scan(&count); err != nil {
+		t.Fatalf("query in tx: %v", err)
+	}
+
+	cpCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := store.CheckpointPassive(cpCtx); err != nil {
+		t.Fatalf("CheckpointPassive blocked or failed while sole pooled conn was busy: %v", err)
 	}
 }

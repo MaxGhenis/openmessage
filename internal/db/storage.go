@@ -113,6 +113,16 @@ type CompactReport struct {
 	Rewritten bool
 }
 
+// DigestMismatchError reports that the live store's content diverged from the
+// verified backup before VACUUM ran, so nothing was rewritten.
+type DigestMismatchError struct {
+	Tables []string
+}
+
+func (e *DigestMismatchError) Error() string {
+	return fmt.Sprintf("store digest differs from expected backup in %d tables (%s)", len(e.Tables), strings.Join(e.Tables, ", "))
+}
+
 // Compact rewrites the store with VACUUM, which leaves no free pages, and
 // switches it to incremental auto-vacuum, so ReclaimFreePages can hand back
 // the pages that later deletes free without another rewrite. A TRUNCATE
@@ -126,44 +136,101 @@ type CompactReport struct {
 // row keeps its content; VACUUM may renumber the rowids of tables without an
 // INTEGER PRIMARY KEY, and nothing reads this store's rowids.
 func (s *Store) Compact(ctx context.Context) (CompactReport, error) {
+	report, _, err := s.CompactVerified(ctx, nil)
+	return report, err
+}
+
+// CompactVerified acquires SQLite's EXCLUSIVE locking mode on a pinned
+// connection before reading the pre-rewrite digest so no external writer can
+// commit between verifying expectedDigest and executing VACUUM. If
+// expectedDigest is non-nil and any table differs, it returns a
+// *DigestMismatchError before rewriting anything. It returns the post-rewrite
+// content digest read under the same exclusive lock.
+func (s *Store) CompactVerified(ctx context.Context, expectedDigest map[string]TableDigest) (CompactReport, map[string]TableDigest, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return CompactReport{}, fmt.Errorf("compact: %w", err)
+		return CompactReport{}, nil, fmt.Errorf("compact: %w", err)
 	}
 	defer conn.Close()
 
+	if expectedDigest != nil {
+		var mode string
+		if err := conn.QueryRowContext(ctx, "PRAGMA locking_mode=EXCLUSIVE").Scan(&mode); err != nil {
+			return CompactReport{}, nil, fmt.Errorf("compact: set exclusive locking mode: %w", err)
+		}
+		if strings.ToLower(strings.TrimSpace(mode)) != "exclusive" {
+			return CompactReport{}, nil, fmt.Errorf("compact: locking_mode = %q, want exclusive", mode)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "PRAGMA locking_mode=NORMAL")
+			// A statement after locking_mode=NORMAL releases the exclusive lock
+			// immediately even before conn closes.
+			_, _ = conn.ExecContext(context.Background(), "SELECT 1 FROM sqlite_schema LIMIT 1")
+		}()
+		// Acquire the EXCLUSIVE lock on the DB/WAL right now; under
+		// locking_mode=EXCLUSIVE SQLite holds it across subsequent transactions
+		// until locking_mode returns to NORMAL or conn closes.
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return CompactReport{}, nil, fmt.Errorf("compact: acquire exclusive lock: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			return CompactReport{}, nil, fmt.Errorf("compact: acquire exclusive lock: %w", err)
+		}
+		digestBefore, err := contentDigestOnConn(ctx, conn)
+		if err != nil {
+			return CompactReport{}, nil, fmt.Errorf("compact: digest before rewrite: %w", err)
+		}
+		if changed := ChangedTables(expectedDigest, digestBefore); len(changed) > 0 {
+			return CompactReport{}, nil, &DigestMismatchError{Tables: changed}
+		}
+	}
+
 	var report CompactReport
 	if report.Before, err = storageStats(ctx, conn); err != nil {
-		return CompactReport{}, fmt.Errorf("compact: %w", err)
+		return CompactReport{}, nil, fmt.Errorf("compact: %w", err)
 	}
 	// On a store that already has tables, the new mode waits for the next
 	// VACUUM on this same connection.
 	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
-		return CompactReport{}, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
+		return CompactReport{}, nil, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
-		return report, fmt.Errorf("compact: vacuum: %w", err)
+		return report, nil, fmt.Errorf("compact: vacuum: %w", err)
 	}
 	report.Rewritten = true
+	if s.afterVacuumHook != nil {
+		if err := s.afterVacuumHook(ctx, conn); err != nil {
+			return report, nil, fmt.Errorf("compact: after vacuum: %w", err)
+		}
+	}
 	// A reader in another process that still holds an older snapshot keeps
 	// the checkpoint from finishing. Each attempt waits busy_timeout for it,
 	// so a few attempts ride out a slow reader; if one is still busy, the
 	// next checkpoint copies the rest and shrinks the file then.
 	for attempt := 1; ; attempt++ {
 		if report.Checkpoint, err = checkpoint(ctx, conn, "TRUNCATE"); err != nil {
-			return report, fmt.Errorf("compact: checkpoint: %w", err)
+			return report, nil, fmt.Errorf("compact: checkpoint: %w", err)
 		}
 		if !report.Checkpoint.Busy || attempt == compactCheckpointAttempts {
 			break
 		}
 	}
 	if report.After, err = storageStats(ctx, conn); err != nil {
-		return report, fmt.Errorf("compact: %w", err)
+		return report, nil, fmt.Errorf("compact: %w", err)
 	}
 	if report.After.AutoVacuum != AutoVacuumIncremental {
-		return report, fmt.Errorf("compact: VACUUM left auto_vacuum %s, want incremental", report.After.AutoVacuum)
+		return report, nil, fmt.Errorf("compact: VACUUM left auto_vacuum %s, want incremental", report.After.AutoVacuum)
 	}
-	return report, nil
+	var digestAfter map[string]TableDigest
+	if expectedDigest != nil {
+		digestAfter, err = contentDigestOnConn(ctx, conn)
+		if err != nil {
+			return report, nil, fmt.Errorf("compact: digest after rewrite: %w", err)
+		}
+	}
+	return report, digestAfter, nil
 }
 
 const (
@@ -171,11 +238,31 @@ const (
 	reclaimBusyTimeoutMS      = 100
 )
 
-// CheckpointPassive runs a non-blocking PASSIVE WAL checkpoint so pages
-// truncated by incremental_vacuum are reflected in the main database file
-// without blocking live readers or writers.
+func (s *Store) openMaintenanceDB(busyTimeoutMS int) (*sql.DB, error) {
+	dsn := withJournalSizeLimit(withImmediateWriteTransactions(s.maintDSN))
+	dsn = withDSNOption(dsn, fmt.Sprintf("_pragma=busy_timeout(%d)", busyTimeoutMS))
+	maintDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	maintDB.SetMaxOpenConns(1)
+	return maintDB, nil
+}
+
+// CheckpointPassive runs a non-blocking PASSIVE WAL checkpoint on a dedicated
+// maintenance connection (for file-backed stores) so backfill and fsync I/O
+// never stall the daemon's sole pooled legacy connection.
 func (s *Store) CheckpointPassive(ctx context.Context) (Checkpoint, error) {
-	conn, err := s.db.Conn(ctx)
+	targetDB := s.db
+	if s.maintDSN != "" {
+		maintDB, err := s.openMaintenanceDB(reclaimBusyTimeoutMS)
+		if err != nil {
+			return Checkpoint{}, fmt.Errorf("passive checkpoint: open maintenance connection: %w", err)
+		}
+		defer maintDB.Close()
+		targetDB = maintDB
+	}
+	conn, err := targetDB.Conn(ctx)
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("passive checkpoint: %w", err)
 	}
@@ -200,45 +287,33 @@ func checkpoint(ctx context.Context, conn *sql.Conn, mode string) (Checkpoint, e
 // ReclaimFreePages hands up to maxPages free pages back to the filesystem
 // with PRAGMA incremental_vacuum, which moves pages from the end of the file
 // into free slots and truncates the file behind them, and returns how many
-// pages left the freelist. Each call runs inside one BEGIN IMMEDIATE write
-// transaction with a short maintenance lock wait so it never stalls the
-// daemon's sole legacy connection for long and cannot miscount pages against
-// concurrent external writes. A store that is not in incremental mode is left
-// alone: only a VACUUM (Compact) can hand its free pages back.
+// pages left the freelist. For file-backed stores it runs inside a managed
+// BEGIN IMMEDIATE transaction on a dedicated short-lived maintenance
+// connection with a short lock wait (100 ms), so cancellation or lock
+// contention can never stall or leave state behind on the daemon's sole pooled
+// legacy connection, and freelist counting stays atomic with the vacuum.
 func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, error) {
 	// incremental_vacuum with a count of zero or less empties the whole
 	// freelist in one statement.
 	if maxPages <= 0 {
 		return 0, nil
 	}
-	conn, err := s.db.Conn(ctx)
+	targetDB := s.db
+	if s.maintDSN != "" {
+		maintDB, err := s.openMaintenanceDB(reclaimBusyTimeoutMS)
+		if err != nil {
+			return 0, fmt.Errorf("reclaim free pages: open maintenance connection: %w", err)
+		}
+		defer maintDB.Close()
+		targetDB = maintDB
+	}
+	tx, err := targetDB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("reclaim free pages: %w", err)
-	}
-	defer conn.Close()
-
-	// Temporarily shorten busy_timeout on the daemon's sole pooled connection
-	// so waiting on an external writer never stalls live daemon writes for 5s.
-	var prevBusyTimeout int64 = defaultBusyTimeoutMS
-	_ = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&prevBusyTimeout)
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", reclaimBusyTimeoutMS)); err != nil {
-		return 0, fmt.Errorf("reclaim free pages: set maintenance busy_timeout: %w", err)
-	}
-	defer func() {
-		_, _ = conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", prevBusyTimeout))
-	}()
-
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return 0, fmt.Errorf("reclaim free pages: begin immediate: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		}
-	}()
+	defer tx.Rollback()
 
-	before, err := storageStats(ctx, conn)
+	before, err := storageStats(ctx, tx)
 	if err != nil {
 		return 0, fmt.Errorf("reclaim free pages: %w", err)
 	}
@@ -248,7 +323,7 @@ func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, er
 	// The pragma returns a row after each page it frees and frees the next
 	// one only when stepped again. The driver's Exec steps a statement once,
 	// so it would free a single page; reading every row frees them all.
-	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", maxPages))
 	if err != nil {
 		return 0, fmt.Errorf("reclaim free pages: %w", err)
 	}
@@ -262,13 +337,12 @@ func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, er
 		return 0, fmt.Errorf("reclaim free pages: %w", err)
 	}
 	var after int64
-	if err := conn.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&after); err != nil {
+	if err := tx.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&after); err != nil {
 		return 0, fmt.Errorf("reclaim free pages: read freelist_count: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("reclaim free pages: commit: %w", err)
 	}
-	committed = true
 	return before.FreePages - after, nil
 }
 
@@ -296,6 +370,19 @@ func ContentDigestOf(ctx context.Context, database *sql.DB) (map[string]TableDig
 		return nil, fmt.Errorf("digest store content: %w", err)
 	}
 	defer tx.Rollback()
+	return contentDigestFromQuerier(ctx, tx)
+}
+
+func contentDigestOnConn(ctx context.Context, conn *sql.Conn) (map[string]TableDigest, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("digest store content: %w", err)
+	}
+	defer tx.Rollback()
+	return contentDigestFromQuerier(ctx, tx)
+}
+
+func contentDigestFromQuerier(ctx context.Context, tx rowQuerier) (map[string]TableDigest, error) {
 
 	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_schema
 		WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name`)

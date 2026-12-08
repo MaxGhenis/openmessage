@@ -535,18 +535,19 @@ func TestCompactReportsAppliedWhenPostVacuumCheckFails(t *testing.T) {
 	ctx := context.Background()
 	dataDir, _ := buildBloatedLegacyStore(t)
 	deps := testCompactDependencies(t)
-	calls := 0
-	deps.quickCheck = func(p string) (string, error) {
-		calls++
-		if calls == 2 {
-			return "corrupt-simulated", nil
+	deps.compactStore = func(ctx context.Context, s *db.Store, expected map[string]db.TableDigest) (db.CompactReport, map[string]db.TableDigest, error) {
+		report, _, err := s.CompactVerified(ctx, expected)
+		if err != nil {
+			return report, nil, err
 		}
-		return sqliteQuickCheck(p)
+		// Simulate a post-VACUUM checkpoint/stats failure inside Store.Compact
+		// after VACUUM has already committed.
+		return report, nil, fmt.Errorf("compact: checkpoint: simulated failure after vacuum")
 	}
 
 	out, err := executeCompact(ctx, compactOptions{dataDir: dataDir, apply: true}, deps)
-	if got := ExitCode(err); got != verificationFailureExitCode {
-		t.Fatalf("ExitCode = %d, want %d (%v)", got, verificationFailureExitCode, err)
+	if got := ExitCode(err); got != rewriteFailureExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, rewriteFailureExitCode, err)
 	}
 	if !out.Applied {
 		t.Fatalf("Applied = false after VACUUM committed; want true (%+v)", out)
@@ -555,5 +556,79 @@ func TestCompactReportsAppliedWhenPostVacuumCheckFails(t *testing.T) {
 	writeCompactSummary(&summary, out)
 	if strings.Contains(summary.String(), "Nothing was rewritten") {
 		t.Fatalf("summary falsely claims nothing was rewritten:\n%s", summary.String())
+	}
+}
+
+func TestCompactRefusesHardLinkedInstanceLockWithoutTruncatingDatabase(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	before := fileSHA256(t, path)
+	lockPath := filepath.Join(dataDir, instanceLockName)
+	if err := os.Link(path, lockPath); err != nil {
+		t.Fatalf("hard-link instance.lock -> messages.db: %v", err)
+	}
+
+	_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: true}, testCompactDependencies(t))
+	if got := ExitCode(err); got != preflightExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, preflightExitCode, err)
+	}
+	if fileSHA256(t, path) != before {
+		t.Fatal("hard-linked instance.lock caused messages.db to be modified or truncated")
+	}
+}
+
+func TestCompactStopsWhenStoreChangesRightBeforeExclusiveRewrite(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	before := legacyStoreStats(t, path)
+	deps := testCompactDependencies(t)
+	deps.beforeRewrite = func() error {
+		store, err := db.OpenMaintenance(path)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		return store.UpsertMessage(&db.Message{
+			MessageID:      "boundary-write",
+			ConversationID: "c1",
+			Body:           "late write " + compactTestBodyMarker,
+			TimestampMS:    1_800_000_000_001,
+			SourcePlatform: "sms",
+		})
+	}
+
+	out, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: true}, deps)
+	if got := ExitCode(err); got != verificationFailureExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, verificationFailureExitCode, err)
+	}
+	if out.Applied {
+		t.Fatal("compact rewrote the store despite a write at the pre-VACUUM boundary")
+	}
+	after := legacyStoreStats(t, path)
+	if after.AutoVacuum != "none" {
+		t.Fatalf("auto_vacuum changed to %s despite refused rewrite", after.AutoVacuum)
+	}
+	if after.FreePages == 0 || after.FreePages > before.FreePages {
+		t.Fatalf("unexpected store stats after refused rewrite: %+v vs before %+v", after, before)
+	}
+}
+
+func TestCompactRejectsNonStickyGroupWritableBackupParent(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	untrustedParent := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(untrustedParent, 0o775); err != nil {
+		t.Fatalf("mkdir shared: %v", err)
+	}
+	if err := os.Chmod(untrustedParent, 0o775); err != nil {
+		t.Fatalf("chmod shared: %v", err)
+	}
+	backupDir := filepath.Join(untrustedParent, "backup")
+
+	_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, backupDir: backupDir, apply: true}, testCompactDependencies(t))
+	if got := ExitCode(err); got != preflightExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, preflightExitCode, err)
+	}
+	if _, statErr := os.Lstat(backupDir); !os.IsNotExist(statErr) {
+		t.Fatalf("backup directory should not have been created under untrusted parent: %v", statErr)
 	}
 }

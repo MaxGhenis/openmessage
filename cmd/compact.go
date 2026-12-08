@@ -43,6 +43,12 @@ type compactDependencies struct {
 	// afterBackup runs once the backup has passed quick_check, before the
 	// store is compared with it. Tests write to the store here.
 	afterBackup func() error
+	// beforeRewrite runs after sourceDigest matched backupDigest, just before
+	// opening the store for exclusive rewrite verification. Tests write here
+	// to verify CompactVerified catches late writers before VACUUM.
+	beforeRewrite func() error
+	// compactStore overrides store.CompactVerified in tests.
+	compactStore func(context.Context, *db.Store, map[string]db.TableDigest) (db.CompactReport, map[string]db.TableDigest, error)
 }
 
 // compactFiles is the legacy store's files and pages at one moment. It holds
@@ -216,7 +222,8 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 		return out, newBackupError(preflightExitCode, "read the legacy store's pages: %w", err)
 	}
 	out.Before = &before
-	if before.FreePages == 0 && before.AutoVacuum == db.AutoVacuumIncremental.String() {
+	if before.FreePages == 0 && before.AutoVacuum == db.AutoVacuumIncremental.String() &&
+		before.FileBytes <= before.Pages*before.PageSize && before.WALBytes == 0 {
 		out.NothingToDo = true
 		return out, nil
 	}
@@ -246,11 +253,17 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	}
 
 	// The backup comes first, read from the store without writing to it, so
-	// it holds the store as the app left it. Create the backup directory
-	// exclusively with os.Mkdir so a directory or symlink created between
-	// Lstat and creation is never adopted.
-	if err := os.MkdirAll(filepath.Dir(backupDir), 0o700); err != nil {
-		return out, newBackupError(backupFailureExitCode, "create backup parent directory %s: %w", filepath.Dir(backupDir), err)
+	// it holds the store as the app left it. Require a trusted parent
+	// directory (owned by the current user or sticky, never non-sticky
+	// group/world-writable), create backupDir exclusively with os.Mkdir, and
+	// keep an anchored directory descriptor across VACUUM INTO and verification
+	// so backupDir cannot be swapped underneath us.
+	parentDir := filepath.Dir(backupDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return out, newBackupError(backupFailureExitCode, "create backup parent directory %s: %w", parentDir, err)
+	}
+	if err := verifyTrustedBackupParent(parentDir); err != nil {
+		return out, newBackupError(preflightExitCode, "%w", err)
 	}
 	if err := os.Mkdir(backupDir, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -258,12 +271,17 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 		}
 		return out, newBackupError(backupFailureExitCode, "create backup directory %s: %w", backupDir, err)
 	}
-	if err := chmodNoFollowDir(backupDir, 0o700); err != nil {
+	backupDirFile, backupDirInfo, err := openAnchoredDir(backupDir, 0o700)
+	if err != nil {
 		return out, newBackupError(backupFailureExitCode, "secure backup directory %s: %w", backupDir, err)
 	}
+	defer backupDirFile.Close()
 	backupDB := filepath.Join(backupDir, legacyDatabaseName)
 	if err := vacuumInto(ctx, path, backupDB); err != nil {
 		return out, newBackupError(backupFailureExitCode, "back up the legacy store with VACUUM INTO: %w", err)
+	}
+	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+		return out, newBackupError(verificationFailureExitCode, "backup directory changed during backup: %w", err)
 	}
 	if err := chmodNoFollowFile(backupDB, 0o600); err != nil {
 		return out, newBackupError(backupFailureExitCode, "secure the backup: %w", err)
@@ -277,6 +295,9 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	backupDigest, err := readOnlyContentDigest(ctx, backupDB)
 	if err != nil {
 		return out, newBackupError(verificationFailureExitCode, "digest the backup: %w", err)
+	}
+	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+		return out, newBackupError(verificationFailureExitCode, "backup directory changed during verification: %w", err)
 	}
 	if deps.afterBackup != nil {
 		if err := deps.afterBackup(); err != nil {
@@ -292,39 +313,45 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 			"the backup does not match the store in %d tables (%s), so nothing was rewritten: another process wrote to the store; quit every OpenMessage process and retry",
 			len(changed), strings.Join(changed, ", "))
 	}
+	if deps.beforeRewrite != nil {
+		if err := deps.beforeRewrite(); err != nil {
+			return out, newBackupError(backupFailureExitCode, "compact interrupted before rewrite: %w", err)
+		}
+	}
 
 	// OpenMaintenance skips migrations and deduplication so compact never
 	// modifies or deletes rows before rewriting, and URI-encodes the path
 	// with mode=rw so special path characters (such as '?') target the exact
-	// file that was backed up.
+	// file that was backed up. CompactVerified acquires SQLite's EXCLUSIVE
+	// locking mode before re-checking backupDigest and holds it through VACUUM
+	// and digestAfter so no external writer can commit at the boundary.
 	store, err := db.OpenMaintenance(path)
 	if err != nil {
 		return out, newBackupError(rewriteFailureExitCode, "open the legacy store: %w", err)
 	}
 	defer store.Close()
-	digestBefore, err := store.ContentDigest(ctx)
-	if err != nil {
-		return out, newBackupError(verificationFailureExitCode, "digest the legacy store before the rewrite: %w", err)
-	}
-	if changed := db.ChangedTables(backupDigest, digestBefore); len(changed) > 0 {
-		return out, newBackupError(verificationFailureExitCode,
-			"the legacy store changed after the backup in %d tables (%s), so nothing was rewritten: another process wrote to the store; quit every OpenMessage process and retry",
-			len(changed), strings.Join(changed, ", "))
+	compactFn := deps.compactStore
+	if compactFn == nil {
+		compactFn = func(ctx context.Context, s *db.Store, expected map[string]db.TableDigest) (db.CompactReport, map[string]db.TableDigest, error) {
+			return s.CompactVerified(ctx, expected)
+		}
 	}
 	started := deps.now()
-	report, err := store.Compact(ctx)
+	report, digestAfter, err := compactFn(ctx, store, backupDigest)
 	if report.Rewritten {
 		out.Applied = true
 		out.RewriteSeconds = deps.now().Sub(started).Seconds()
 	}
 	if err != nil {
+		var mismatch *db.DigestMismatchError
+		if errors.As(err, &mismatch) {
+			return out, newBackupError(verificationFailureExitCode,
+				"the legacy store changed after the backup in %d tables (%s), so nothing was rewritten: another process wrote to the store; quit every OpenMessage process and retry",
+				len(mismatch.Tables), strings.Join(mismatch.Tables, ", "))
+		}
 		return out, newBackupError(rewriteFailureExitCode, "rewrite the legacy store: %w (the backup is at %s)", err, backupDB)
 	}
 	out.CheckpointBusy = report.Checkpoint.Busy
-	digestAfter, err := store.ContentDigest(ctx)
-	if err != nil {
-		return out, newBackupError(verificationFailureExitCode, "digest the rewritten store: %w (the backup is at %s)", err, backupDB)
-	}
 	if changed := db.ChangedTables(backupDigest, digestAfter); len(changed) > 0 {
 		return out, newBackupError(verificationFailureExitCode,
 			"rows changed during the rewrite in %d tables (%s); the backup is at %s", len(changed), strings.Join(changed, ", "), backupDB)
@@ -399,20 +426,62 @@ func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
 	return database, nil
 }
 
-func chmodNoFollowDir(path string, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func verifyTrustedBackupParent(parentDir string) error {
+	resolved, err := filepath.EvalSymlinks(parentDir)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
 	}
-	defer f.Close()
-	info, err := f.Stat()
+	info, err := os.Stat(resolved)
 	if err != nil {
-		return err
+		return fmt.Errorf("stat backup parent directory %s: %w", resolved, err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", path)
+		return fmt.Errorf("backup parent path %s is not a directory", resolved)
 	}
-	return f.Chmod(mode)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	sticky := info.Mode()&os.ModeSticky != 0
+	if !sticky && info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("backup parent directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", resolved, info.Mode().Perm())
+	}
+	if !sticky && stat.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("backup parent directory %s is not owned by the current user; choose a private --backup-dir", resolved)
+	}
+	return nil
+}
+
+func openAnchoredDir(path string, mode os.FileMode) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !info.IsDir() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%s is not a directory", path)
+	}
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func verifySameDir(path string, expected os.FileInfo) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || !os.SameFile(expected, info) {
+		return fmt.Errorf("%s was replaced during compaction", path)
+	}
+	return nil
 }
 
 func chmodNoFollowFile(path string, mode os.FileMode) error {

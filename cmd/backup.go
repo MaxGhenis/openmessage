@@ -616,6 +616,9 @@ func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock,
 	if !info.Mode().IsRegular() {
 		return closeWithError(fmt.Errorf("instance lock path %s is not a regular file", path))
 	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
+		return closeWithError(fmt.Errorf("instance lock path %s has %d hard links; refusing to overwrite aliased file", path, stat.Nlink))
+	}
 	if err := file.Chmod(0o600); err != nil {
 		return closeWithError(err)
 	}
