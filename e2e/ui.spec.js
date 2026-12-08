@@ -6359,20 +6359,27 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh);
   await openConversation(page, 'Sarah Chen');
 
-  // Keep SSE connected and healthy, then fail the first post-invalidation
-  // conversations fetch and verify exponential-backoff retry recovers the
-  // updated preview without waiting for SSE reconnect. Also verify an
-  // out-of-order delayed response cannot overwrite fresher data, and that a
-  // transient /api/drafts 500 retries and renders the recovered draft.
+  // Track SSE reconnects — the stream must remain healthy without reconnecting
+  // throughout both retry flows so follow-up fetches come strictly from retry
+  // backoff rather than SSE reconnect recovery.
+  let sseReconnects = 0;
+  page.on('request', req => {
+    if (req.url().includes('/api/events')) sseReconnects += 1;
+  });
+
   let convoFetches = 0;
+  let markSecondHeld = null;
+  const secondHeld = new Promise(resolve => { markSecondHeld = resolve; });
   let releaseDelayedSecond = null;
+  let markSecondFulfilled = null;
+  const secondFulfilled = new Promise(resolve => { markSecondFulfilled = resolve; });
   let thirdResponded = false;
   const updatedPreview = `Recovered preview ${Date.now()}`;
   const stalePreview = `Stale preview ${Date.now()}`;
 
   await page.route('**/api/conversations?limit=200', async route => {
-    convoFetches += 1;
-    if (convoFetches === 1) {
+    const reqNum = ++convoFetches;
+    if (reqNum === 1) {
       return route.fulfill({
         status: 500,
         contentType: 'application/json',
@@ -6381,38 +6388,43 @@ test('retries transient conversation/draft refresh failures and ignores stale co
     }
     const resp = await route.fetch();
     const list = await resp.json();
-    if (convoFetches === 2) {
+    if (reqNum === 2) {
+      markSecondHeld();
       await new Promise(resolve => { releaseDelayedSecond = resolve; });
       const stale = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: stalePreview } : c);
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stale) });
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stale) });
+      markSecondFulfilled();
+      return;
     }
     const fresh = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: updatedPreview } : c);
     thirdResponded = true;
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fresh) });
   });
 
-  // Trigger an SSE-style conversations refresh (hits 500 -> schedules retry #2).
+  // Trigger a conversations refresh (hits 500 -> schedules backoff retry #2).
   await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
-  await expect.poll(() => convoFetches, { timeout: 5000 }).toBe(2);
+  await secondHeld;
+  expect(convoFetches).toBe(2);
 
-  // While retry #2 is in-flight, trigger a fresher #3 refresh and let it commit.
+  // While retry #2 is held in-flight, trigger a fresher #3 refresh and let it commit.
   await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
   await expect.poll(() => thirdResponded, { timeout: 5000 }).toBe(true);
-  await expect(page.locator('#convo-list')).toContainText(updatedPreview);
+  await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
 
   // Release the slower older #2 response; generation guard must ignore it.
-  if (releaseDelayedSecond) releaseDelayedSecond();
+  releaseDelayedSecond();
+  await secondFulfilled;
   await page.waitForTimeout(200);
-  await expect(page.locator('#convo-list')).toContainText(updatedPreview);
-  await expect(page.locator('#convo-list')).not.toContainText(stalePreview);
+  await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
+  await expect(page.locator('#conversation-list')).not.toContainText(stalePreview);
 
-  // Now fail the first /api/drafts fetch on thread refresh and verify backoff
-  // retry recovers and renders the draft while SSE stays uninterrupted.
+  // Fail the first /api/drafts fetch on thread refresh and verify backoff retry
+  // recovers and populates the draft textarea while SSE stays uninterrupted.
   let draftFetches = 0;
   const recoveredDraft = `Recovered draft ${Date.now()}`;
   await page.route('**/api/drafts?*', async route => {
-    draftFetches += 1;
-    if (draftFetches === 1) {
+    const reqNum = ++draftFetches;
+    if (reqNum === 1) {
       return route.fulfill({
         status: 500,
         contentType: 'application/json',
@@ -6430,5 +6442,6 @@ test('retries transient conversation/draft refresh failures and ignores stale co
 
   await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
   await expect.poll(() => draftFetches, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
-  await expect(page.locator('#messages-area')).toContainText(recoveredDraft);
+  await expect(page.locator('#messages-area textarea.draft-text')).toHaveValue(recoveredDraft);
+  expect(sseReconnects).toBe(0);
 });

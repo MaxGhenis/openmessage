@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -121,7 +122,7 @@ func (p *Probe) disconnectLocked() error {
 // readOnlyDSN opens path read-only, so the probe cannot write even by
 // mistake. A writing probe would hide its own commits from itself.
 func readOnlyDSN(path string) string {
-	normalizedPath := strings.ReplaceAll(path, `\`, "/")
+	normalizedPath := filepath.ToSlash(path)
 	if isWindowsAbsolutePath(normalizedPath) {
 		normalizedPath = "/" + normalizedPath
 	}
