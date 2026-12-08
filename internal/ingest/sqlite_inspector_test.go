@@ -37,11 +37,16 @@ func openSQLiteInspector(t *testing.T, path string) *sql.DB {
 // holding URI characters (t.TempDir keeps '#', '%', '&' and spaces from test
 // names) still names the file.
 func inspectorDSN(path string) string {
+	normalizedPath := strings.ReplaceAll(path, `\`, "/")
+	if len(normalizedPath) >= 2 && normalizedPath[1] == ':' &&
+		((normalizedPath[0] >= 'a' && normalizedPath[0] <= 'z') || (normalizedPath[0] >= 'A' && normalizedPath[0] <= 'Z')) {
+		normalizedPath = "/" + normalizedPath
+	}
 	query := make(url.Values)
 	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", inspectorBusyTimeoutMS))
 	return (&url.URL{
 		Scheme:   "file",
-		Path:     strings.ReplaceAll(path, `\`, "/"),
+		Path:     normalizedPath,
 		RawQuery: query.Encode(),
 	}).String()
 }

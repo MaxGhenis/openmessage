@@ -992,9 +992,8 @@ func TestReactionToAnOwnMessageFollowsItsSend(t *testing.T) {
 		"confirmed under the platform's ID", "rejected", "canceled",
 	}
 	window := provisionalTargetWindow.Milliseconds()
-	property := func(seed int64) bool {
+	checkState := func(state string, seed int64) bool {
 		r := rand.New(rand.NewSource(seed))
-		state := states[r.Intn(len(states))]
 		// How long after the send's last change the reaction is tried,
 		// often right at the window's end.
 		var afterMS int64
@@ -1133,6 +1132,15 @@ func TestReactionToAnOwnMessageFollowsItsSend(t *testing.T) {
 			return false
 		}
 		return true
+	}
+	for i, state := range states {
+		if !checkState(state, 20261021+int64(i)) {
+			t.Fatalf("explicit state %q failed", state)
+		}
+	}
+	property := func(seed int64) bool {
+		r := rand.New(rand.NewSource(seed))
+		return checkState(states[r.Intn(len(states))], seed)
 	}
 	if err := quick.Check(property, &quick.Config{MaxCount: propertyCases(150, 30), Rand: rand.New(rand.NewSource(20261021))}); err != nil {
 		t.Fatal(err)
