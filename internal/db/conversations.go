@@ -75,6 +75,30 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 	return err
 }
 
+// InsertConversationIfAbsent inserts a legacy conversation only when no row
+// with the same conversation_id exists, preserving existing participants,
+// unread counts, and recency untouched. Reports whether a row was inserted.
+func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
+	res, err := s.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		ON CONFLICT(conversation_id) DO NOTHING
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 func (s *Store) GetConversation(id string) (*Conversation, error) {
 	c := &Conversation{}
 	err := s.db.QueryRow(`
@@ -94,6 +118,47 @@ func (s *Store) UpdateConversationTimestamp(id string, ts int64) error {
 	return err
 }
 
+// UpdateConversationMetadata updates conversation display metadata without
+// overwriting message recency timestamps, unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadata(id, name string, isGroup bool, participants, sourcePlatform string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, nil)
+}
+
+// UpdateConversationMetadataWithSubjectState updates conversation display metadata
+// and WhatsApp subject provenance without overwriting message recency timestamps,
+// unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadataWithSubjectState(id, name string, isGroup bool, participants, sourcePlatform, subjectState string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, &subjectState)
+}
+
+func (s *Store) execConversationMetadataUpdate(id, name string, isGroup bool, participants, sourcePlatform string, subjectState *string) error {
+	if sourcePlatform == "" {
+		sourcePlatform = "sms"
+	}
+	setClause := "name = ?, is_group = ?, participants = ?, source_platform = ?"
+	args := []any{name, isGroup, participants, sourcePlatform}
+	if subjectState != nil {
+		setClause += ", subject_state = ?"
+		args = append(args, *subjectState)
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE conversations SET `+setClause+` WHERE conversation_id = ?`, args...)
+	return err
+}
+
+// GetConversationSubjectState returns the stored subject provenance marker for a conversation.
+func (s *Store) GetConversationSubjectState(id string) (string, error) {
+	var state string
+	err := s.db.QueryRow(`SELECT subject_state FROM conversations WHERE conversation_id = ?`, id).Scan(&state)
+	return state, err
+}
+
+// SetConversationSubjectState updates the stored subject provenance marker for a conversation.
+func (s *Store) SetConversationSubjectState(id, subjectState string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET subject_state = ? WHERE conversation_id = ?`, subjectState, id)
+	return err
+}
+
 func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 	_, err := s.db.Exec(`
 		UPDATE conversations
@@ -109,6 +174,13 @@ func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
 func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if sourceID == "" || targetID == "" || sourceID == targetID {
 		return nil
+	}
+	// Most calls find nothing to merge, so look before beginning: a write
+	// transaction starts with BEGIN IMMEDIATE and waits for any other
+	// process's writer.
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM conversations WHERE conversation_id = ?)`, sourceID).Scan(&exists); err != nil || !exists {
+		return err
 	}
 
 	tx, err := s.db.Begin()
@@ -158,7 +230,7 @@ func (s *Store) DeleteConversation(id string) error {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`DELETE FROM messages WHERE conversation_id = ?`, id); err != nil {
+	if _, err := s.deleteMessages(tx, `conversation_id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM drafts WHERE conversation_id = ?`, id); err != nil {

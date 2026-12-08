@@ -1,9 +1,11 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,12 +77,15 @@ func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 		s.AddTool(sendToConversationTool(true), sendToConversationHandler(a, configuredV2))
 		s.AddTool(sendMediaToConversationTool(true), sendMediaToConversationHandler(a, configuredV2))
 	}
-	if options.Daemon != nil {
-		s.AddTool(reactToMessageTool(), daemonReactToMessageHandler(options))
-	} else {
+	switch {
+	case options.Daemon != nil:
+		s.AddTool(reactToMessageTool(true), daemonReactToMessageHandler(options))
+	case v2Primary:
+		s.AddTool(reactToMessageTool(true), reactToMessageHandler(a, options))
+	default:
 		s.AddTool(reactToMessageTool(), reactToMessageHandler(a))
 	}
-	s.AddTool(setMessageTranscriptTool(), setMessageTranscriptHandler(a))
+	s.AddTool(setMessageTranscriptTool(), setMessageTranscriptHandler(a, options))
 	s.AddTool(listConversationsTool(), listConversationsHandler(a, options))
 	s.AddTool(listContactsTool(), listContactsHandler(a))
 	s.AddTool(resolveContactRoutesTool(), resolveContactRoutesHandler(a))
@@ -90,7 +95,7 @@ func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 		s.AddTool(getStatusTool(), getStatusHandler(a, options))
 	}
 	s.AddTool(draftMessageTool(), draftMessageHandler(a))
-	s.AddTool(downloadMediaTool(), downloadMediaHandler(a))
+	s.AddTool(downloadMediaTool(), downloadMediaHandler(a, options))
 	s.AddTool(importMessagesTool(), importMessagesHandler(a))
 	s.AddTool(getPersonMessagesTool(), getPersonMessagesHandler(a, options))
 	s.AddTool(getPersonMessagesRangeTool(), getPersonMessagesRangeHandler(a, options))
@@ -111,13 +116,16 @@ func RegisterWithOptions(s *server.MCPServer, a *app.App, options Options) {
 }
 
 // unavailableWhileV2Serving explains the gate on the stats/story/viz tools:
-// they load complete conversation histories from the legacy store, which froze
-// at the v2 cutover, and the v2 read path maps messages row-by-row (identity,
-// attachment, send-status lookups per message) — pathological at full-history
-// scale. The error names the tools that DO serve v2 reads so agents don't
-// dead-end here.
+// they load complete conversation histories from the legacy store, which the
+// message-read tools stopped using at the v2 cutover and which no longer
+// matches the v2 store (live transports and local imports still write it, and
+// no projector mirrors v2 into it), and the v2 read path maps messages
+// row-by-row (identity, attachment, send-status lookups per message) —
+// pathological at full-history scale. The error names the tools that DO serve
+// v2 reads so agents don't dead-end here.
 const unavailableWhileV2Serving = "not available while v2 is the serving store: " +
-	"this tool still reads the legacy store, which froze at the v2 cutover. " +
+	"this tool still reads the legacy store, which the read tools stopped using " +
+	"at the v2 cutover and which no longer matches what they return. " +
 	"To read messages, use get_person_messages, get_person_messages_range, " +
 	"search_messages, or get_messages instead."
 
@@ -257,14 +265,79 @@ func textResult(text string) *mcp.CallToolResult {
 	return mcp.NewToolResultText(text)
 }
 
+// untrustedWarningKey names the structured-content field that carries the
+// untrusted-content warning.
+const untrustedWarningKey = "untrusted_content_warning"
+
+// structuredResult returns text plus a structured payload. A payload that
+// sets contains_untrusted_text also carries the warning itself, first:
+// some MCP clients, Claude Code among them, give the model only the
+// structured content and drop the text block that starts with
+// messagePreamble.
 func structuredResult(structured any, text string) *mcp.CallToolResult {
+	if payload, ok := structured.(map[string]any); ok && payload["contains_untrusted_text"] == true {
+		warned := make(warnedPayload, len(payload)+1)
+		for key, value := range payload {
+			warned[key] = value
+		}
+		warned[untrustedWarningKey] = strings.TrimSpace(messagePreamble)
+		structured = warned
+	}
 	return mcp.NewToolResultStructured(structured, text)
+}
+
+// warnedPayload is a structured payload that carries message text. It
+// marshals like a map (keys sorted) except that untrustedWarningKey comes
+// first, so a reader of the JSON meets the warning before any message text.
+type warnedPayload map[string]any
+
+func (p warnedPayload) MarshalJSON() ([]byte, error) {
+	keys := make([]string, 0, len(p))
+	for key := range p {
+		if key != untrustedWarningKey {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if _, ok := p[untrustedWarningKey]; ok {
+		keys = append([]string{untrustedWarningKey}, keys...)
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, key := range keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		name, err := json.Marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		value, err := json.Marshal(p[key])
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(name)
+		buf.WriteByte(':')
+		buf.Write(value)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 // formatMessageBody returns the display text for a message, annotating media
 // attachments when present. The message_id is included for media messages so
 // the user can call download_media.
 func formatMessageBody(body, mediaID, mimeType, messageID, transcript string) string {
+	return formatMessageBodyWithMedia(body, mediaID, mimeType, messageID, transcript, "")
+}
+
+// formatMessageDisplay is formatMessageBody for a message read from the
+// store, marking an attachment this app has no copy of.
+func formatMessageDisplay(m *db.Message) string {
+	return formatMessageBodyWithMedia(m.Body, m.MediaID, m.MimeType, m.MessageID, m.Transcript, m.MediaUnavailable)
+}
+
+func formatMessageBodyWithMedia(body, mediaID, mimeType, messageID, transcript, mediaUnavailable string) string {
 	appendTranscript := func(base string) string {
 		if transcript == "" {
 			return base
@@ -289,6 +362,9 @@ func formatMessageBody(body, mediaID, mimeType, messageID, transcript string) st
 		tag = "attachment"
 	}
 	label := fmt.Sprintf("[%s, message_id: %s]", tag, messageID)
+	if strings.TrimSpace(mediaUnavailable) != "" {
+		label = fmt.Sprintf("[%s unavailable: this app has no copy, ask the sender to resend; message_id: %s]", tag, messageID)
+	}
 	if body != "" {
 		return appendTranscript(body + " " + label)
 	}
@@ -316,7 +392,7 @@ func formatMessageLine(m *db.Message) string {
 	if m.IsFromMe {
 		direction = "→"
 	}
-	display := formatMessageBody(m.Body, m.MediaID, m.MimeType, m.MessageID, m.Transcript)
+	display := formatMessageDisplay(m)
 	return fmt.Sprintf("[%s] %s %s: «%s»", ts, direction, resolveSender(m), display)
 }
 
@@ -356,6 +432,9 @@ type messageSummary struct {
 	SourcePlatform string `json:"source_platform"`
 	SourceID       string `json:"source_id,omitempty"`
 	DisplayText    string `json:"display_text,omitempty"`
+
+	// MediaUnavailable is why the attachment cannot be downloaded.
+	MediaUnavailable string `json:"media_unavailable,omitempty"`
 }
 
 type contactSummary struct {
@@ -380,11 +459,57 @@ func summarizeConversation(c *db.Conversation) conversationSummary {
 	}
 }
 
+type sentMessageSummary struct {
+	MessageID      string `json:"message_id"`
+	ConversationID string `json:"conversation_id"`
+	TimestampMS    int64  `json:"timestamp_ms"`
+	Status         string `json:"status,omitempty"`
+	IsFromMe       bool   `json:"is_from_me"`
+	MediaID        string `json:"media_id,omitempty"`
+	MimeType       string `json:"mime_type,omitempty"`
+	ReplyToID      string `json:"reply_to_id,omitempty"`
+	SourcePlatform string `json:"source_platform"`
+	SourceID       string `json:"source_id,omitempty"`
+}
+
+func summarizeSentMessage(m *db.Message) sentMessageSummary {
+	if m == nil {
+		return sentMessageSummary{}
+	}
+	return sentMessageSummary{
+		MessageID:      m.MessageID,
+		ConversationID: m.ConversationID,
+		TimestampMS:    m.TimestampMS,
+		Status:         m.Status,
+		IsFromMe:       m.IsFromMe,
+		MediaID:        m.MediaID,
+		MimeType:       m.MimeType,
+		ReplyToID:      m.ReplyToID,
+		SourcePlatform: normalizedPlatform(m.SourcePlatform),
+		SourceID:       m.SourceID,
+	}
+}
+
+func summarizeSentMessageSummary(m messageSummary) sentMessageSummary {
+	return sentMessageSummary{
+		MessageID:      m.MessageID,
+		ConversationID: m.ConversationID,
+		TimestampMS:    m.TimestampMS,
+		Status:         m.Status,
+		IsFromMe:       m.IsFromMe,
+		MediaID:        m.MediaID,
+		MimeType:       m.MimeType,
+		ReplyToID:      m.ReplyToID,
+		SourcePlatform: normalizedPlatform(m.SourcePlatform),
+		SourceID:       m.SourceID,
+	}
+}
+
 func summarizeMessage(m *db.Message) messageSummary {
 	if m == nil {
 		return messageSummary{}
 	}
-	return messageSummary{
+	summary := messageSummary{
 		MessageID:      m.MessageID,
 		ConversationID: m.ConversationID,
 		SenderName:     m.SenderName,
@@ -399,8 +524,10 @@ func summarizeMessage(m *db.Message) messageSummary {
 		ReplyToID:      m.ReplyToID,
 		SourcePlatform: normalizedPlatform(m.SourcePlatform),
 		SourceID:       m.SourceID,
-		DisplayText:    formatMessageBody(m.Body, m.MediaID, m.MimeType, m.MessageID, m.Transcript),
+		DisplayText:    formatMessageDisplay(m),
 	}
+	summary.MediaUnavailable = m.MediaUnavailable
+	return summary
 }
 
 func summarizeContact(c *db.Contact) contactSummary {

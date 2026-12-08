@@ -454,16 +454,60 @@ func TestResolveCanceledTransportStillRecordsFailure(t *testing.T) {
 	}}}
 	service := newMediaTestService(t, env, availableDownloadRegistry(downloader))
 
-	_, err := service.Resolve(ctx, DownloadCommand{
-		AccountID: "account-1", MessageID: "message-canceled", Ordinal: 0,
-	})
+	row, err := service.attachments.GetForDownload(context.Background(), "message-canceled", 0)
+	if err != nil {
+		t.Fatalf("GetForDownload() error = %v", err)
+	}
+	_, err = service.download(ctx, row)
 	if !errors.Is(err, transportErr) {
-		t.Fatalf("Resolve() error = %v, want transport error", err)
+		t.Fatalf("download() error = %v, want transport error", err)
 	}
 	assertPendingWithoutBlob(t, env, "message-canceled", 0)
 	lastError := attachmentLastError(t, env.dbPath, "message-canceled", 0)
 	if !lastError.Valid || !strings.Contains(lastError.String, transportErr.Error()) {
 		t.Fatalf("canceled transport last_error = %+v", lastError)
+	}
+}
+
+func TestResolveTransportContextCanceledDoesNotRecordFailure(t *testing.T) {
+	env := newMediaTestEnvironment(t)
+	seedMediaMessage(t, env, "message-ctx-canceled", []sqlite.MessageAttachment{{
+		Ordinal: 0, RemoteID: "remote-ctx-canceled", Filename: "canceled.bin", MIME: "application/octet-stream",
+	}})
+	downloader := &scriptedDownloader{steps: []downloadStep{{
+		err: fmt.Errorf("transport aborted: %w", context.Canceled),
+	}}}
+	service := newMediaTestService(t, env, availableDownloadRegistry(downloader))
+
+	_, err := service.Resolve(context.Background(), DownloadCommand{
+		AccountID: "account-1", MessageID: "message-ctx-canceled", Ordinal: 0,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resolve() error = %v, want context.Canceled", err)
+	}
+	assertPendingWithoutBlob(t, env, "message-ctx-canceled", 0)
+	lastError := attachmentLastError(t, env.dbPath, "message-ctx-canceled", 0)
+	if lastError.Valid {
+		t.Fatalf("context.Canceled recorded last_error = %q, want NULL", lastError.String)
+	}
+
+	seedMediaMessage(t, env, "message-operr-canceled", []sqlite.MessageAttachment{{
+		Ordinal: 0, RemoteID: "remote-operr-canceled", Filename: "operr-canceled.bin", MIME: "application/octet-stream",
+	}})
+	opDownloader := &scriptedDownloader{steps: []downloadStep{{
+		err: bridge.OpError{Class: bridge.FailureTransient, Operation: "download_media", Cause: context.Canceled},
+	}}}
+	opService := newMediaTestService(t, env, availableDownloadRegistry(opDownloader))
+	_, err = opService.Resolve(context.Background(), DownloadCommand{
+		AccountID: "account-1", MessageID: "message-operr-canceled", Ordinal: 0,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resolve(OpError) error = %v, want context.Canceled", err)
+	}
+	assertPendingWithoutBlob(t, env, "message-operr-canceled", 0)
+	lastError = attachmentLastError(t, env.dbPath, "message-operr-canceled", 0)
+	if lastError.Valid {
+		t.Fatalf("OpError wrapping context.Canceled recorded last_error = %q, want NULL", lastError.String)
 	}
 }
 

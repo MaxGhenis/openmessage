@@ -4,15 +4,51 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 )
+
+// RequestTimeout bounds how long libgm waits for the phone to answer after
+// Google's relay accepts a request (configured via gm.SetResponseHardTimeout).
+// It stays well inside the outbox dispatcher's 60 s transport call bound
+// (internal/messaging) and the Google supervisor's 75 s probe timeout so an
+// unanswered GetConversation, MarkRead, SendMessage, SendReaction, or probe
+// returns libgm.ErrPhoneNotResponding before the outer bound expires.
+const RequestTimeout = 35 * time.Second
+
+// WholeCallTimeout bounds a single adapter-managed libgm RPC (HTTP relay POST
+// plus phone wait) via context.WithTimeout so even a slow relay POST followed
+// by a silent phone still finishes strictly inside the outbox dispatcher's
+// 60 s transport call bound with margin. Because WholeCallTimeout exceeds
+// RequestTimeout, normal silent-phone calls hit libgm.ErrPhoneNotResponding
+// naturally at RequestTimeout first.
+const WholeCallTimeout = RequestTimeout + 10*time.Second
 
 type Client struct {
 	GM     *libgm.Client
 	Logger zerolog.Logger
+}
+
+// httpSettings mirrors the fork's HTTP client timeouts: 2-minute whole-request
+// timeout (GlobalTimeout, covering stalled response bodies), 10 s TCP dialer
+// installed via WithDialTimeout, 10 s TLS handshake, 20 s response-header
+// timeout, and 90 s idle connection timeout. libgm's NewClient derives its
+// long-poll client with WithGlobalTimeout(30 * time.Minute).
+var httpSettings = exhttp.ClientSettings{
+	GlobalTimeout:         2 * time.Minute,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 20 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+}.WithDialTimeout(10 * time.Second)
+
+func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
+	cli := libgm.NewClient(authData, pushKeys, logger, httpSettings)
+	cli.SetResponseHardTimeout(RequestTimeout)
+	return cli
 }
 
 func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, error) {
@@ -29,13 +65,13 @@ func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, e
 		}
 	}
 
-	cli := libgm.NewClient(authData, pushKeys, logger)
+	cli := newGMClient(authData, pushKeys, logger)
 	return &Client{GM: cli, Logger: logger}, nil
 }
 
 func NewForPairing(logger zerolog.Logger) *Client {
 	authData := libgm.NewAuthData()
-	cli := libgm.NewClient(authData, nil, logger)
+	cli := newGMClient(authData, nil, logger)
 	return &Client{GM: cli, Logger: logger}
 }
 
@@ -178,6 +214,23 @@ func ExtractSenderInfo(msg *gmproto.Message) (name, number string) {
 		}
 	}
 	return
+}
+
+// UnknownMessageStatus is the status recorded for a Google message whose frame
+// carries no MessageStatus.
+const UnknownMessageStatus = "unknown"
+
+// MessageStatusString returns the status string recorded for a Google message:
+// the MessageStatus enum name, or UnknownMessageStatus when the frame has none.
+// The empty-stub policy (db.IsEmptyStubMessage) reads this string, so the
+// legacy live and backfill paths and the v2 decoder all derive it here; a
+// separate default on any one path makes them disagree on which contentless
+// messages to drop.
+func MessageStatusString(msg *gmproto.Message) string {
+	if ms := msg.GetMessageStatus(); ms != nil {
+		return ms.GetStatus().String()
+	}
+	return UnknownMessageStatus
 }
 
 // MessageIsFromMe infers whether a Google Messages/RCS message was sent by the

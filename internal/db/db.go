@@ -51,6 +51,17 @@ type Message struct {
 	Transcript      string `json:"transcript,omitempty"`
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
+
+	// MediaUnavailable is why the attachment cannot be downloaded: a
+	// download attempt found its platform client has no copy. Empty when it
+	// can be. Set by v2 reads only; not a legacy-store column.
+	MediaUnavailable string `json:"media_unavailable,omitempty"`
+
+	// MediaVersion changes when the attachment points at different transport
+	// media, such as a media ID that arrived after its message. A client
+	// that showed a failed load can fetch again when it changes. Set by v2
+	// reads only; not a legacy-store column.
+	MediaVersion string `json:"media_version,omitempty"`
 }
 
 type Contact struct {
@@ -97,7 +108,7 @@ type Draft struct {
 }
 
 func New(dsn string) (*Store, error) {
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", withImmediateWriteTransactions(dsn))
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -134,6 +145,27 @@ func New(dsn string) (*Store, error) {
 	return s, nil
 }
 
+// withImmediateWriteTransactions makes modernc.org/sqlite start each writable
+// database/sql transaction with BEGIN IMMEDIATE, so the transaction takes the
+// write lock, waiting under busy_timeout, before its first statement. A
+// deferred transaction that reads before it writes can't wait: when another
+// process holds the write lock, or committed after the read, its first write
+// fails at once with SQLITE_BUSY. Saving a message reads the stored body
+// before it writes, and the daemon shares this file with CLI and MCP
+// processes. An empty DSN, SQLite's private temporary database, stays empty:
+// the driver reads options only after a file name, so "?_txlock=immediate"
+// would name a file.
+func withImmediateWriteTransactions(dsn string) string {
+	if dsn == "" || strings.Contains(dsn, "_txlock=") {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + "_txlock=immediate"
+}
+
 func (s *Store) Close() error {
 	return s.db.Close()
 }
@@ -147,60 +179,60 @@ func (s *Store) Path() string {
 // SeedDemo populates the database with fake data for screenshots/demos.
 func (s *Store) SeedDemo() error {
 	inserts := `
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv3','Weekend Hiking Group',1,'[{"name":"Emily Park","number":"+13105553456"},{"name":"David Kim","number":"+14085557890"},{"name":"Alex Thompson","number":"+17185552222"}]',1738960200000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv1','Sarah Chen',0,'[{"name":"Sarah Chen","number":"+14155551234"}]',1738958400000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv2','Marcus Johnson',0,'[{"name":"Marcus Johnson","number":"+12125559876"}]',1738956600000,2,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv4','Emily Park',0,'[{"name":"Emily Park","number":"+13105553456"}]',1738951200000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv5','Lisa Rodriguez',0,'[{"name":"Lisa Rodriguez","number":"+12025551111"}]',1738947600000,1,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv6','David Kim',0,'[{"name":"David Kim","number":"+14085557890"}]',1738944000000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv7','Rachel Green',0,'[{"name":"Rachel Green","number":"+16505553333"}]',1738940400000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv8','Alex Thompson',0,'[{"name":"Alex Thompson","number":"+17185552222"}]',1738936800000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv3','Weekend Hiking Group',1,'[{"name":"Emily Park","number":"+13105550107"},{"name":"David Kim","number":"+14085550108"},{"name":"Alex Thompson","number":"+17185550110"}]',1738960200000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv1','Sarah Chen',0,'[{"name":"Sarah Chen","number":"+14155550105"}]',1738958400000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv2','Marcus Johnson',0,'[{"name":"Marcus Johnson","number":"+12125550106"}]',1738956600000,2,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv4','Emily Park',0,'[{"name":"Emily Park","number":"+13105550107"}]',1738951200000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv5','Lisa Rodriguez',0,'[{"name":"Lisa Rodriguez","number":"+12025550109"}]',1738947600000,1,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv6','David Kim',0,'[{"name":"David Kim","number":"+14085550108"}]',1738944000000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv7','Rachel Green',0,'[{"name":"Rachel Green","number":"+16505550111"}]',1738940400000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv8','Alex Thompson',0,'[{"name":"Alex Thompson","number":"+17185550110"}]',1738936800000,0,'sms');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3a','conv3','Emily Park','+13105553456','Anyone up for a hike this Saturday? Weather looks amazing',1738951200000,'delivered',0,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3b','conv3','David Kim','+14085557890','I''m in! Lands End or Battery to Bluffs?',1738953000000,'delivered',0,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3c','conv3','Alex Thompson','+17185552222','Lands End! The wildflowers should be gorgeous right now',1738955400000,'delivered',0,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3d','conv3','Emily Park','+13105553456','Lands End it is! 9am at the trailhead?',1738957800000,'delivered',0,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3e','conv3','David Kim','+14085557890','Perfect. I''ll bring coffee for everyone',1738960200000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3a','conv3','Emily Park','+13105550107','Anyone up for a hike this Saturday? Weather looks amazing',1738951200000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3b','conv3','David Kim','+14085550108','I''m in! Lands End or Battery to Bluffs?',1738953000000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3c','conv3','Alex Thompson','+17185550110','Lands End! The wildflowers should be gorgeous right now',1738955400000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3d','conv3','Emily Park','+13105550107','Lands End it is! 9am at the trailhead?',1738957800000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m3e','conv3','David Kim','+14085550108','Perfect. I''ll bring coffee for everyone',1738960200000,'delivered',0,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1a','conv1','Sarah Chen','+14155551234','Hey! Are you free for dinner tonight?',1738951200000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1a','conv1','Sarah Chen','+14155550105','Hey! Are you free for dinner tonight?',1738951200000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1b','conv1','Me','+15551234567','Yes! What did you have in mind?',1738952100000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1c','conv1','Sarah Chen','+14155551234','There is a new Thai place on Valencia that just opened. Heard great things about their pad see ew',1738953000000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1c','conv1','Sarah Chen','+14155550105','There is a new Thai place on Valencia that just opened. Heard great things about their pad see ew',1738953000000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1d','conv1','Me','+15551234567','That sounds perfect! What time works for you?',1738954800000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1e','conv1','Sarah Chen','+14155551234','How about 7:30? I can make a reservation',1738956600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1e','conv1','Sarah Chen','+14155550105','How about 7:30? I can make a reservation',1738956600000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m1f','conv1','Me','+15551234567','Perfect, see you there!',1738958400000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2a','conv2','Marcus Johnson','+12125559876','Quick update on the project - we hit our Q1 milestone early!',1738944000000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2a','conv2','Marcus Johnson','+12125550106','Quick update on the project - we hit our Q1 milestone early!',1738944000000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2b','conv2','Me','+15551234567','That is awesome news! The team did a great job.',1738945800000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2c','conv2','Marcus Johnson','+12125559876','Agreed. Want to hop on a call Monday to discuss next steps?',1738947600000,'delivered',0,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2d','conv2','Marcus Johnson','+12125559876','Also, I sent over the slide deck to review when you get a chance',1738956600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2c','conv2','Marcus Johnson','+12125550106','Agreed. Want to hop on a call Monday to discuss next steps?',1738947600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m2d','conv2','Marcus Johnson','+12125550106','Also, I sent over the slide deck to review when you get a chance',1738956600000,'delivered',0,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m4a','conv4','Emily Park','+13105553456','Thanks for the book recommendation! I am already halfway through it',1738940400000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m4a','conv4','Emily Park','+13105550107','Thanks for the book recommendation! I am already halfway through it',1738940400000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m4b','conv4','Me','+15551234567','Glad you are enjoying it! The second half gets even better',1738951200000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m5a','conv5','Lisa Rodriguez','+12025551111','Are we still on for coffee tomorrow morning?',1738936800000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m5a','conv5','Lisa Rodriguez','+12025550109','Are we still on for coffee tomorrow morning?',1738936800000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m5b','conv5','Me','+15551234567','Absolutely! Blue Bottle at 10?',1738938600000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m5c','conv5','Lisa Rodriguez','+12025551111','Sounds great! I have some exciting news to share',1738947600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m5c','conv5','Lisa Rodriguez','+12025550109','Sounds great! I have some exciting news to share',1738947600000,'delivered',0,'','','','','','sms','');
 
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m6a','conv6','Me','+15551234567','Hey, did you see the Warriors game last night?',1738933200000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m6b','conv6','David Kim','+14085557890','Incredible comeback! Curry was unreal in the 4th quarter',1738936800000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m6b','conv6','David Kim','+14085550108','Incredible comeback! Curry was unreal in the 4th quarter',1738936800000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m6c','conv6','Me','+15551234567','We should catch the next home game together',1738944000000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m7a','conv7','Rachel Green','+16505553333','Just landed! Flight was smooth. Thanks for the ride to the airport',1738929600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m7a','conv7','Rachel Green','+16505550111','Just landed! Flight was smooth. Thanks for the ride to the airport',1738929600000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m7b','conv7','Me','+15551234567','Anytime! Have an amazing trip',1738940400000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m8a','conv8','Alex Thompson','+17185552222','Found that restaurant we were talking about - it is called Nopa',1738929600000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m8a','conv8','Alex Thompson','+17185550110','Found that restaurant we were talking about - it is called Nopa',1738929600000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m8b','conv8','Me','+15551234567','Nice find! Let us go next week',1738936800000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa1','Jordan Rivera',0,'[{"name":"Jordan Rivera","number":"+14699991654"}]',1738959600000,0,'whatsapp');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv9','Jordan Rivera',0,'[{"name":"Jordan Rivera","number":"+14699991654"}]',1738959000000,0,'sms');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa2','Weekend Plans',1,'[{"name":"Mia Torres","number":"+12025557777"},{"name":"Noah Patel","number":"+13105558888"}]',1738957200000,0,'whatsapp');
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa3','Mia Torres',0,'[{"name":"Mia Torres","number":"+12025557777"}]',1738950000000,0,'whatsapp');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa1','Jordan Rivera',0,'[{"name":"Jordan Rivera","number":"+14695550142"}]',1738959600000,0,'whatsapp');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('conv9','Jordan Rivera',0,'[{"name":"Jordan Rivera","number":"+14695550142"}]',1738959000000,0,'sms');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa2','Weekend Plans',1,'[{"name":"Mia Torres","number":"+12025550112"},{"name":"Noah Patel","number":"+13105550113"}]',1738957200000,0,'whatsapp');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa3','Mia Torres',0,'[{"name":"Mia Torres","number":"+12025550112"}]',1738950000000,0,'whatsapp');
 
 -- Large WhatsApp group: exercises the group-members panel (member count,
 -- "You" pinned first, alphabetical sort, number-only members last, filter
 -- input above 8 members). Participant order is deliberately scrambled so the
 -- UI sort is observable.
-INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa4','Dolores Park Picnic',1,'[{"name":"Noah Patel","number":"+13105558888"},{"name":"+14155550123","number":"+14155550123"},{"name":"Mia Torres","number":"+12025557777"},{"name":"Me","number":"+15551234567","is_me":true},{"name":"Sarah Chen","number":"+14155551234"},{"name":"Rachel Green","number":"+16505553333"},{"name":"David Kim","number":"+14085557890"},{"name":"+12065550188","number":"+12065550188"},{"name":"Emily Park","number":"+13105553456"},{"name":"Marcus Johnson","number":"+12125559876"},{"name":"Alex Thompson","number":"+17185552222"},{"name":"Lisa Rodriguez","number":"+12025551111"}]',1738930800000,0,'whatsapp');
+INSERT OR IGNORE INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform) VALUES('wa4','Dolores Park Picnic',1,'[{"name":"Noah Patel","number":"+13105550113"},{"name":"+14155550123","number":"+14155550123"},{"name":"Mia Torres","number":"+12025550112"},{"name":"Me","number":"+15551234567","is_me":true},{"name":"Sarah Chen","number":"+14155550105"},{"name":"Rachel Green","number":"+16505550111"},{"name":"David Kim","number":"+14085550108"},{"name":"+12065550188","number":"+12065550188"},{"name":"Emily Park","number":"+13105550107"},{"name":"Marcus Johnson","number":"+12125550106"},{"name":"Alex Thompson","number":"+17185550110"},{"name":"Lisa Rodriguez","number":"+12025550109"}]',1738930800000,0,'whatsapp');
 
 -- Signal conversations. Signal contacts are keyed by ACI (account identifier)
 -- UUID rather than phone number — participants.number holds the ACI. Some
@@ -229,43 +261,43 @@ INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender
 
 -- Jordan Rivera — WhatsApp thread. Casual side of the relationship: photos
 -- from a Lisbon trip, where they're eating tonight, asking about dessert.
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1a','wa1','Jordan Rivera','+14699991654','just landed! Lisbon was unreal',1738867200000,'delivered',0,'','','','','','whatsapp','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1b','wa1','Jordan Rivera','+14699991654','the Alfama photo is for you specifically',1738867500000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1a','wa1','Jordan Rivera','+14695550142','just landed! Lisbon was unreal',1738867200000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1b','wa1','Jordan Rivera','+14695550142','the Alfama photo is for you specifically',1738867500000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1c','wa1','Me','+15551234567','that light 😍 welcome back. dinner this week?',1738871100000,'delivered',1,'','','','','','whatsapp','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1d','wa1','Jordan Rivera','+14699991654','thursday works. you pick the place',1738876800000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1d','wa1','Jordan Rivera','+14695550142','thursday works. you pick the place',1738876800000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1e','wa1','Me','+15551234567','Nopa. 7:30. they have that short-rib thing you liked',1738884600000,'delivered',1,'','','','','','whatsapp','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1f','wa1','Jordan Rivera','+14699991654','sold. sending you the menu in case WhatsApp is easier than their pdf',1738955400000,'delivered',0,'','','','','','whatsapp','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1g','wa1','Jordan Rivera','+14699991654','also: want me to bring dessert or are we doing their olive oil cake situation?',1738959600000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1f','wa1','Jordan Rivera','+14695550142','sold. sending you the menu in case WhatsApp is easier than their pdf',1738955400000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa1g','wa1','Jordan Rivera','+14695550142','also: want me to bring dessert or are we doing their olive oil cake situation?',1738959600000,'delivered',0,'','','','','','whatsapp','');
 
 -- Jordan Rivera — SMS thread. Day-of logistics that hop to SMS because it
 -- works when someone's on airplane wifi / data-only / just faster. Short,
 -- transactional.
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9a','conv9','Jordan Rivera','+14699991654','we still on for 7:30?',1738950000000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9a','conv9','Jordan Rivera','+14695550142','we still on for 7:30?',1738950000000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9b','conv9','Me','+15551234567','yes. running 10 min late',1738951200000,'delivered',1,'','','','','','sms','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9c','conv9','Jordan Rivera','+14699991654','no rush, just got a table',1738952400000,'delivered',0,'','','','','','sms','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9c','conv9','Jordan Rivera','+14695550142','no rush, just got a table',1738952400000,'delivered',0,'','','','','','sms','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('m9d','conv9','Me','+15551234567','walking up now',1738959000000,'delivered',1,'','','','','','sms','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa2a','wa2','Mia Torres','+12025557777','Should we do brunch or dinner Saturday?',1738951200000,'delivered',0,'','','','','','whatsapp','');
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa2b','wa2','Noah Patel','+13105558888','Brunch! That new place on 14th has a great patio',1738953000000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa2a','wa2','Mia Torres','+12025550112','Should we do brunch or dinner Saturday?',1738951200000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa2b','wa2','Noah Patel','+13105550113','Brunch! That new place on 14th has a great patio',1738953000000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa2c','wa2','Me','+15551234567','I am in for brunch. 11am?',1738957200000,'delivered',1,'','','','','','whatsapp','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa3a','wa3','Mia Torres','+12025557777','Hey, can you send me that article you mentioned?',1738944000000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa3a','wa3','Mia Torres','+12025550112','Hey, can you send me that article you mentioned?',1738944000000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa3b','wa3','Me','+15551234567','Just sent it! Let me know what you think',1738950000000,'delivered',1,'','','','','','whatsapp','');
 
-INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa4a','wa4','Mia Torres','+12025557777','Picnic is on for Sunday, usual spot by the palm trees',1738926000000,'delivered',0,'','','','','','whatsapp','');
+INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa4a','wa4','Mia Torres','+12025550112','Picnic is on for Sunday, usual spot by the palm trees',1738926000000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa4b','wa4','+14155550123','+14155550123','I can bring a cooler and blankets',1738928400000,'delivered',0,'','','','','','whatsapp','');
 INSERT OR IGNORE INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id) VALUES('wa4c','wa4','Me','+15551234567','I will grab tacos on my way over',1738930800000,'delivered',1,'','','','','','whatsapp','');
 
-INSERT OR IGNORE INTO contacts VALUES('c1','Sarah Chen','+14155551234');
-INSERT OR IGNORE INTO contacts VALUES('c2','Marcus Johnson','+12125559876');
-INSERT OR IGNORE INTO contacts VALUES('c3','Emily Park','+13105553456');
-INSERT OR IGNORE INTO contacts VALUES('c4','David Kim','+14085557890');
-INSERT OR IGNORE INTO contacts VALUES('c5','Lisa Rodriguez','+12025551111');
-INSERT OR IGNORE INTO contacts VALUES('c6','Alex Thompson','+17185552222');
-INSERT OR IGNORE INTO contacts VALUES('c7','Rachel Green','+16505553333');
-INSERT OR IGNORE INTO contacts VALUES('c8','Jordan Rivera','+14699991654');
-INSERT OR IGNORE INTO contacts VALUES('c9','Mia Torres','+12025557777');
-INSERT OR IGNORE INTO contacts VALUES('c10','Noah Patel','+13105558888');
+INSERT OR IGNORE INTO contacts VALUES('c1','Sarah Chen','+14155550105');
+INSERT OR IGNORE INTO contacts VALUES('c2','Marcus Johnson','+12125550106');
+INSERT OR IGNORE INTO contacts VALUES('c3','Emily Park','+13105550107');
+INSERT OR IGNORE INTO contacts VALUES('c4','David Kim','+14085550108');
+INSERT OR IGNORE INTO contacts VALUES('c5','Lisa Rodriguez','+12025550109');
+INSERT OR IGNORE INTO contacts VALUES('c6','Alex Thompson','+17185550110');
+INSERT OR IGNORE INTO contacts VALUES('c7','Rachel Green','+16505550111');
+INSERT OR IGNORE INTO contacts VALUES('c8','Jordan Rivera','+14695550142');
+INSERT OR IGNORE INTO contacts VALUES('c9','Mia Torres','+12025550112');
+INSERT OR IGNORE INTO contacts VALUES('c10','Noah Patel','+13105550113');
 INSERT OR IGNORE INTO contacts VALUES('c11','Priya Shah','b2b98e48-2222-4000-a000-000000000002');
 INSERT OR IGNORE INTO contacts VALUES('c12','Theo Nakamura','d4d98e48-4444-4000-a000-000000000004');
 
@@ -276,13 +308,27 @@ INSERT OR IGNORE INTO contacts VALUES('c12','Theo Nakamura','d4d98e48-4444-4000-
 INSERT OR IGNORE INTO unified_contacts (unified_id, display_name, identifiers) VALUES(
   'u-jordan',
   'Jordan Rivera',
-  '[{"platform":"sms","value":"+14699991654"},{"platform":"whatsapp","value":"+14699991654"},{"platform":"signal","value":"a1a98e48-1111-4000-a000-000000000001"}]'
+  '[{"platform":"sms","value":"+14695550142"},{"platform":"whatsapp","value":"+14695550142"},{"platform":"signal","value":"a1a98e48-1111-4000-a000-000000000001"}]'
 );
 
 INSERT OR IGNORE INTO drafts VALUES('draft1','conv3','Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?',1738961000000);
 	`
-	_, err := s.db.Exec(inserts)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(inserts); err != nil {
+		return err
+	}
+	// The inserts bypass the save path, so the search index learns of them
+	// here. Demo stores are small; a rebuild is exact whatever they held.
+	if s.ftsEnabled {
+		if err := rebuildSearchIndexTx(tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrate() error {
@@ -386,6 +432,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
@@ -405,6 +452,10 @@ func (s *Store) migrate() error {
 
 	// Index for dedup on import
 	s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_source ON messages(source_platform, source_id) WHERE source_id != ''`)
+	// Orders Signal rows by the identity dedupeSignalMessages groups them by,
+	// so its check on every open scans this index instead of sorting every
+	// Signal message.
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
 
 	// Index for platform-filtered conversation queries
@@ -431,26 +482,6 @@ func (s *Store) migrate() error {
 	`); err != nil {
 		return err
 	}
-
-	// One-shot: consolidate any Signal duplicate clusters left over from
-	// the pre-v0.2.9 schema where the message_id hash included body. Now
-	// that hash is body-independent, (conv, sender, timestamp) is the true
-	// identity. Keep the row with the most reactions / longest body per
-	// cluster; delete the rest. Idempotent — no-op when run again.
-	s.db.Exec(`
-		WITH ranked AS (
-			SELECT
-				rowid,
-				ROW_NUMBER() OVER (
-					PARTITION BY conversation_id, sender_number, timestamp_ms
-					ORDER BY length(reactions) DESC, length(body) DESC, message_id ASC
-				) AS rn
-			FROM messages
-			WHERE source_platform = 'signal' AND timestamp_ms > 0
-		)
-		DELETE FROM messages
-		WHERE rowid IN (SELECT rowid FROM ranked WHERE rn > 1)
-	`)
 
 	// Scheduled ("send later") messages.
 	s.db.Exec(`CREATE TABLE IF NOT EXISTS scheduled_messages (
@@ -489,6 +520,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 
+	// After enableFTS, so the cleanup deletes the search index entries of the
+	// rows it removes. A failed cleanup rolls back whole; it never blocks
+	// opening the store.
+	s.dedupeSignalMessages()
+
 	return nil
 }
 
@@ -507,42 +543,72 @@ func (s *Store) enableFTS() error {
 	return nil
 }
 
+const searchIndexDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+	message_id UNINDEXED,
+	body,
+	tokenize='trigram'
+)`
+
 // rebuildFTS ensures the FTS table exists and is populated. It only pays the
 // cost of a full repopulation when the index is actually out of sync with the
-// messages table (row counts differ). On a normal start the incremental
-// maintenance in syncMessageSearchIndex keeps them equal, so this is just a
-// cheap count check instead of re-indexing the entire archive on every CLI
-// invocation and daemon start.
+// messages table (row counts differ). Every write path keeps them equal (see
+// updateMessageSearchIndex and deleteMessages), so on a normal open this is
+// one count query instead of re-indexing the entire archive on every CLI
+// invocation, MCP server start and daemon start.
 func (s *Store) rebuildFTS() error {
-	if _, err := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-		message_id UNINDEXED,
-		body,
-		tokenize='trigram'
-	)`); err != nil {
+	if _, err := s.db.Exec(searchIndexDDL); err != nil {
 		return fmt.Errorf("create messages search index: %w", err)
 	}
 	s.ftsEnabled = true
-	var ftsCount, msgCount int
-	if err := s.db.QueryRow(`SELECT count(*) FROM messages_fts`).Scan(&ftsCount); err != nil {
-		return fmt.Errorf("count messages search index: %w", err)
+	inSync, err := searchIndexInSync(s.db)
+	if err != nil || inSync {
+		return err
 	}
-	if err := s.db.QueryRow(`SELECT count(*) FROM messages`).Scan(&msgCount); err != nil {
-		return fmt.Errorf("count messages: %w", err)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("rebuild messages search index: %w", err)
 	}
-	if ftsCount == msgCount {
-		return nil
+	defer tx.Rollback()
+	// Check again under the write lock: another process may have rebuilt the
+	// index while this one waited for the lock.
+	if inSync, err := searchIndexInSync(tx); err != nil || inSync {
+		return err
 	}
-	return s.forceRebuildFTS()
+	if err := rebuildSearchIndexTx(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// forceRebuildFTS unconditionally repopulates the FTS index from messages.
-// Assumes the messages_fts table already exists.
-func (s *Store) forceRebuildFTS() error {
-	if _, err := s.db.Exec(`DELETE FROM messages_fts`); err != nil {
-		return fmt.Errorf("reset messages search index: %w", err)
+// searchIndexInSync reports whether the search index holds as many rows as
+// messages. It counts both tables in one statement so both counts come from
+// one snapshot: two separate reads can straddle another process's commit of a
+// message and its index entry, see a difference that isn't there, and set off
+// a full rebuild.
+func searchIndexInSync(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (bool, error) {
+	var inSync bool
+	if err := q.QueryRow(`SELECT (SELECT count(*) FROM messages_fts) = (SELECT count(*) FROM messages)`).Scan(&inSync); err != nil {
+		return false, fmt.Errorf("count messages search index: %w", err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO messages_fts(message_id, body) SELECT message_id, body FROM messages`); err != nil {
-		return fmt.Errorf("rebuild messages search index: %w", err)
+	return inSync, nil
+}
+
+// rebuildSearchIndexTx repopulates the search index from messages inside tx,
+// so no reader, and no later open after a crash, sees it empty or half built.
+// It drops and recreates the table rather than deleting its rows: on 80,000
+// messages the drop takes about 10 ms, the delete about 0.7 s, close to the
+// 1 s that indexing them again takes.
+func rebuildSearchIndexTx(tx *sql.Tx) error {
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS messages_fts`,
+		searchIndexDDL,
+		`INSERT INTO messages_fts(message_id, body) SELECT message_id, body FROM messages`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("rebuild messages search index: %w", err)
+		}
 	}
 	return nil
 }
