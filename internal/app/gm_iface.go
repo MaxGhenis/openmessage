@@ -31,6 +31,10 @@ func (r *realGMClient) ListConversationsWithCursor(count int, folder gmproto.Lis
 	return r.gm.ListConversations(context.Background(), &gmproto.ListConversationsRequest{Count: int64(count), Folder: folder, Cursor: cursor})
 }
 
+func (r *realGMClient) getHistoryConversation(id string) (*gmproto.Conversation, error) {
+	return r.gm.GetConversation(context.Background(), id)
+}
+
 func (r *realGMClient) FetchMessages(conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 	return r.gm.FetchMessages(context.Background(), conversationID, count, cursor)
 }

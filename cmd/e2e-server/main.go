@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/migration"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
+	"github.com/maxghenis/openmessage/internal/storage/dataversion"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/v2read"
@@ -111,6 +112,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	dataDir, err := os.MkdirTemp("", "openmessage-e2e-")
 	if err != nil {
 		return nil, nil, err
+	}
+	// Playwright puts this fixed test token in its contexts' cookie jar, so
+	// the suite runs against the same enforced auth as a real daemon.
+	if token := strings.TrimSpace(os.Getenv("OPENMESSAGES_E2E_CONTROL_TOKEN")); token != "" {
+		if err := os.WriteFile(filepath.Join(dataDir, web.ControlTokenFile), []byte(token+"\n"), 0o600); err != nil {
+			_ = os.RemoveAll(dataDir)
+			return nil, nil, err
+		}
 	}
 	controlAuth, err := web.NewControlAuth(dataDir, logger)
 	if err != nil {
@@ -205,9 +214,18 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}()
 	go func() {
 		defer runWG.Done()
+		// Same revision gate as production (cmd/v2stack.go), so the suite
+		// runs against a notifier that publishes only for real changes.
+		v2Revision := dataversion.New(v2StorePath)
+		defer v2Revision.Close()
+		legacyRevision := dataversion.New(legacyPath)
+		defer legacyRevision.Close()
 		notifier := &v2wire.PrimaryNotifier{Sources: []func() <-chan struct{}{
 			messageService.Changes,
 			func() <-chan struct{} { return e2eChanges },
+		}, Revisions: []v2wire.PrimaryNotifierRevision{
+			{Name: "v2", Read: v2Revision.Read},
+			{Name: "legacy", Read: legacyRevision.Read},
 		}, Events: events, Logger: logger}
 		_ = notifier.Run(runCtx)
 	}()
@@ -1010,7 +1028,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv11",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14155550999"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14155550114"}]`,
 		LastMessageTS:  1738959000000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -1018,7 +1036,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m11a",
 			ConversationID: "conv11",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14155550999",
+			SenderNumber:   "+14155550114",
 			Body:           "Wrong Jordan, different line.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -1028,18 +1046,18 @@ func seedFixture(store *db.Store) error {
 		return err
 	}
 	if err := seedSyntheticConversation(store, &db.Conversation{
-		ConversationID: "signal:+14155550333",
+		ConversationID: "signal:+14155550115",
 		Name:           "Taylor Price",
-		Participants:   `[{"name":"Taylor Price","number":"+14155550333"}]`,
+		Participants:   `[{"name":"Taylor Price","number":"+14155550115"}]`,
 		LastMessageTS:  1738959605000,
 		UnreadCount:    0,
 		SourcePlatform: "signal",
 	}, []*db.Message{
 		{
 			MessageID:      "signal:seed-1",
-			ConversationID: "signal:+14155550333",
+			ConversationID: "signal:+14155550115",
 			SenderName:     "Taylor Price",
-			SenderNumber:   "+14155550333",
+			SenderNumber:   "+14155550115",
 			Body:           "Signal is easier for me if you want to reply here.",
 			TimestampMS:    1738959605000,
 			Status:         "received",

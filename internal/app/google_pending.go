@@ -78,6 +78,27 @@ func (a *App) RecoverGooglePendingTexts() {
 		if !a.Connected.Load() || !pull.stillCurrent() {
 			return
 		}
+		var snapshot *gmproto.Conversation
+		if pull.history != nil && len(messages) != 0 {
+			// Pending recovery can get here before v2 knows this thread. A
+			// message-only frame can be acknowledged by raw ingest without
+			// ever being placed in v2 history. Do not settle without context.
+			if !didFetch {
+				return
+			}
+			if lookup, ok := pull.gm.(historyConversationClient); ok {
+				snapshot, err = lookup.getHistoryConversation(thread)
+			}
+			if err != nil || snapshot.GetConversationID() != thread {
+				a.deferPendingGoogleThread(thread, now, time.Minute)
+				if err != nil {
+					a.HandleGoogleAuthExpiredError(err)
+					a.Logger.Debug().Err(err).Str("conv_id", thread).Msg("Pending Google conversation lookup failed")
+					return
+				}
+				continue
+			}
+		}
 		changed := false
 		for _, msg := range oldestFirst(messages) {
 			if !pull.stillCurrent() {
@@ -85,7 +106,10 @@ func (a *App) RecoverGooglePendingTexts() {
 			}
 			dbMsg := legacyGoogleMessage(msg)
 			if coveredLocalBoundary {
-				pull.storeMessage(thread, nil, msg)
+				if err := offerPendingGoogleHistory(pull, thread, snapshot, msg); err != nil {
+					continue
+				}
+				a.storeMessage(msg)
 				if !pull.stillCurrent() {
 					return
 				}
@@ -98,18 +122,7 @@ func (a *App) RecoverGooglePendingTexts() {
 				changed = true
 			} else {
 				matched, err := a.Store.RecoverGoogleEcho(dbMsg, msg.GetTmpID(), func() error {
-					if !pull.stillCurrent() {
-						return ErrGoogleHistoryClosed
-					}
-					if pull.history == nil {
-						return nil
-					}
-					err := pull.history.AppendHistoryMessage(context.Background(), thread, nil, msg)
-					pull.record(err)
-					if errors.Is(err, ErrGoogleHistoryDisabled) {
-						return nil
-					}
-					return err
+					return offerPendingGoogleHistory(pull, thread, snapshot, msg)
 				})
 				if err != nil {
 					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not reconcile pending Google text")
@@ -128,6 +141,21 @@ func (a *App) RecoverGooglePendingTexts() {
 		}
 		a.deferPendingGoogleThread(thread, now, 5*time.Minute)
 	}
+}
+
+func offerPendingGoogleHistory(pull *googleCatchUp, thread string, snapshot *gmproto.Conversation, msg *gmproto.Message) error {
+	if !pull.stillCurrent() {
+		return ErrGoogleHistoryClosed
+	}
+	if pull.history == nil {
+		return nil
+	}
+	err := pull.history.AppendHistoryMessage(context.Background(), thread, snapshot, msg)
+	pull.record(err)
+	if errors.Is(err, ErrGoogleHistoryDisabled) {
+		return nil
+	}
+	return err
 }
 
 func (a *App) deferPendingGoogleThread(thread string, now time.Time, delay time.Duration) {

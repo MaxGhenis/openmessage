@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -93,11 +92,20 @@ func TestRecoverGooglePendingTextRetainsMatchWhenHistoryExceedsBudget(t *testing
 	v2 := hcdNewV2(t)
 	defer v2.stop()
 	ingress := &hcdIngress{sink: v2.sink}
-	if err := ingress.AppendHistoryConversation(context.Background(), makeConv("thread", "Test thread")); err != nil {
-		t.Fatal(err)
-	}
 	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: mock, gmHistory: ingress}
 	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 1 {
+		t.Fatalf("settled without a conversation snapshot: %v %v", rows, err)
+	}
+	if row, err := s.GetMessageByID("103"); err != nil || row != nil {
+		t.Fatalf("saved an echo that could not be placed: %v %v", row, err)
+	}
+	if err := s.DeferGooglePendingPull("thread", time.Now().Add(2*time.Minute), time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	mock.fetchCalls = make(map[string]int)
+	a.gmClient = &pendingSnapshotClient{mock}
 	a.RecoverGooglePendingTexts()
 	v2.drain(t)
 	if rows := hcdV2Messages(t, v2.inspect); len(rows) != 1 || rows["103"].Body != "queued" {
@@ -163,4 +171,12 @@ func stageDueGoogleText(t *testing.T, s *db.Store, thread string) {
 	if err := s.DeferGooglePendingPull(thread, time.Now().Add(time.Minute), time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// This fixture starts with no v2 binding: only the recovered echo's snapshot
+// can make the raw history frame placeable.
+type pendingSnapshotClient struct{ *mockGMClient }
+
+func (c *pendingSnapshotClient) getHistoryConversation(id string) (*gmproto.Conversation, error) {
+	return makeConv(id, "Test thread"), nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2wire"
+	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
 
 // V2Options contains the opt-in Wave-3 send stack. A nil value means the v2
@@ -184,6 +185,36 @@ func (a *v1API) submitText(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, submissionResponse(submission))
 }
 
+func (a *v1API) isWhatsAppConversation(conversationID string) bool {
+	if strings.HasPrefix(conversationID, "whatsapp:") {
+		return true
+	}
+	if a.v2 != nil && a.v2.V2Store != nil {
+		if conv, err := a.v2.V2Store.GetConversation(conversationID); err == nil {
+			if a.v2.Registry != nil {
+				if snap, ok := a.v2.Registry.Snapshot(conv.AccountID); ok {
+					return snap.Platform == bridge.PlatformWhatsApp
+				}
+			}
+			if acct, err := a.v2.V2Store.GetAccount(conv.AccountID); err == nil {
+				if acct.BridgeKey == "whatsmeow" || acct.BridgeKey == "whatsapp" {
+					return true
+				}
+			}
+			return conv.AccountID == "whatsapp" ||
+				conv.AccountID == "whatsapp-primary" ||
+				strings.HasPrefix(conv.AccountID, "whatsapp:") ||
+				strings.HasPrefix(conv.AccountID, "whatsapp-")
+		}
+	}
+	if a.legacy != nil {
+		if conv, err := a.legacy.GetConversation(conversationID); err == nil && conv != nil {
+			return conv.SourcePlatform == "whatsapp"
+		}
+	}
+	return false
+}
+
 func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled(w) {
 		return
@@ -223,6 +254,22 @@ func (a *v1API) submitMedia(w http.ResponseWriter, r *http.Request) {
 	mimeType := strings.TrimSpace(header.Header.Get("Content-Type"))
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
+	}
+	if a.isWhatsAppConversation(conversationID) {
+		sniff := make([]byte, 64)
+		n, readErr := file.Read(sniff)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			httpError(w, "read uploaded file: "+readErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+			httpError(w, "rewind uploaded file: "+seekErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if whatsapplive.RequiresGIFTranscoder(mimeType, sniff[:n]) && !whatsapplive.HasMediaTranscoder(mimeType, sniff[:n]) {
+			httpError(w, "ffmpeg is required on the host to send animated GIFs on WhatsApp", http.StatusNotImplemented)
+			return
+		}
 	}
 
 	input := v2wire.MediaInput{
@@ -774,6 +821,10 @@ func v1ErrorResponse(err error) (int, string) {
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, messaging.ErrInvalidState):
 		return http.StatusConflict, err.Error()
+	case errors.Is(err, sqlite.ErrConversationIdentityConflict):
+		// The legacy mirror refuses a thread a migrated v2 store already keys
+		// by hash; the message names that v2 conversation.
+		return http.StatusConflict, err.Error()
 	case errors.Is(err, v2wire.ErrPlatformNotSendable),
 		errors.Is(err, messaging.ErrUnsupported),
 		errors.Is(err, media.ErrUnsupported):
@@ -929,6 +980,7 @@ func writeBlobMediaReaderResponse(
 			return err
 		}
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
+		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
 		setBlobValidators(w, blobHash)
 		serveMediaReadSeeker(w, r, rs, size)
@@ -960,7 +1012,8 @@ func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader
 	// The URL names a message's attachment, not particular bytes (an import
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
-	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	disposition, filename := resolveDownloadDisposition(r, descriptor.MIME, descriptor.Disposition, descriptor.Filename)
+	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, disposition, filename)
 	etag := setBlobValidators(w, descriptor.Ref.Hash)
 	if reader == nil {
 		return

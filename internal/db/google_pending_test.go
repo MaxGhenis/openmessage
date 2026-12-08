@@ -197,3 +197,74 @@ func TestGoogleTaggedEchoCorrectsInferredPair(t *testing.T) {
 		})
 	}
 }
+
+func TestSlowPhoneUntaggedEchoDoesNotLeavePermanentOverlay(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const tmp = "tmp_slow_phone"
+	if err := s.StageGoogleText(tmp, "thread", "slow phone", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText(tmp, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	echo := &Message{MessageID: "123", ConversationID: "thread", Body: "slow phone", IsFromMe: true, TimestampMS: now.Add(-45 * time.Second).UnixMilli()}
+	if err := s.StoreGoogleEcho(echo, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.LatestWebMessages("thread", 10); err != nil || len(rows) != 2 {
+		t.Fatalf("initial rows = %+v, %v; do not guess an old untagged echo", rows, err)
+	}
+	if _, err := s.db.Exec(`UPDATE google_pending_texts SET started_at = ? WHERE tmp_id = ?`, now.Add(-25*time.Hour).UnixMilli(), tmp); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.LatestWebMessages("thread", 10); err != nil || len(rows) != 1 || rows[0].MessageID != echo.MessageID {
+		t.Fatalf("expired receipt obscured canonical history: %+v, %v", rows, err)
+	}
+	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 0 {
+		t.Fatalf("expired overlay = %+v, %v", rows, err)
+	}
+	if due, err := s.DueGooglePendingThreads(now, 10); err != nil || len(due) != 0 {
+		t.Fatalf("expired recovery = %+v, %v", due, err)
+	}
+}
+
+func TestTaggedCorrectionPreservesDisplacedReceiptBody(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for id, body := range map[string]string{"tmp_original": "original body", "tmp_tagged": "tagged body"} {
+		if err := s.StageGoogleText(id, "thread", body, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AcknowledgeGoogleText(id, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := &Message{MessageID: "123", ConversationID: "thread", Body: "original body", IsFromMe: true, TimestampMS: time.Now().UnixMilli()}
+	if err := s.StoreGoogleEcho(original, ""); err != nil {
+		t.Fatal(err)
+	}
+	correction := *original
+	correction.Body = "tagged body"
+	if err := s.StoreGoogleEcho(&correction, "tmp_tagged"); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.GooglePendingTexts("thread")
+	if err != nil || len(pending) != 1 || pending[0].MessageID != "tmp_original" || pending[0].Body != "original body" {
+		t.Fatalf("displaced receipt was not restored: %+v, %v", pending, err)
+	}
+	original.MessageID = "124"
+	if err := s.StoreGoogleEcho(original, "tmp_original"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 0 {
+		t.Fatalf("later exact echo did not settle receipt: %+v, %v", rows, err)
+	}
+}

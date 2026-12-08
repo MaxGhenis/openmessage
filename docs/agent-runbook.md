@@ -30,8 +30,21 @@ Consequences:
 
 The running app holds `messages.db` open in WAL mode, so a second SQLite reader
 often fails with `unable to open database file (14)`, and `?immutable=1` opens
-but misses WAL-only (recent) writes. **Prefer the running app's HTTP API**
-(loopback-guarded; `curl` from localhost passes the origin check):
+but misses WAL-only (recent) writes. **Prefer the running app's HTTP API.**
+Every `/api/` and `/mcp` request needs the daemon's control token, or it
+answers `401` (since #261). The token is `control.token` in the data dir the
+daemon serves (the app's: `~/Library/Application Support/OpenMessage`). Send
+it from stdin so it never sits on a command line, where any local user's
+`ps` can read it; the examples in this runbook use this helper:
+
+```bash
+om_curl() { printf 'Authorization: Bearer %s\n' "$(cat "$HOME/Library/Application Support/OpenMessage/control.token")" | curl -s -H @- "$@"; }
+```
+
+`GET /healthz` answers `200` without the token and says only that a daemon
+is listening. The CLI and the stdio MCP client find the token themselves:
+they try `OPENMESSAGES_DATA_DIR`, then the app's data dir, then the CLI
+default, and keep the first one the daemon accepts.
 
 ```
 GET /api/status
@@ -70,7 +83,7 @@ placeholder timestamp means the reader used the wrong key. Check the raw JSON
 before chasing the bridge:
 
 ```bash
-curl -s "http://127.0.0.1:7007/api/conversations/<id>/messages?limit=1" | jq '.[0]|keys'
+om_curl "http://127.0.0.1:7007/api/conversations/<id>/messages?limit=1" | jq '.[0]|keys'
 ```
 
 The web UI reads `TimestampMS` throughout, so these names are a stable contract
@@ -304,6 +317,65 @@ makes the row due at once instead of at its retry time, and
 `POST /api/v1/outbox/<id>/cancel` drops it. If the cause remains, the next
 lease fails again and the delay starts over at 5 s.
 
+**An expired lease whose recovery fails no longer holds back every send.**
+Each dispatch pass starts by ending the leases that have expired. A lease
+whose transport call never started makes its row `not_dispatched`, due at
+once; a lease whose call started makes its row `uncertain`. Before
+PR #280, one UPDATE rewrote every expired lease whose call never started,
+and another every expired lease whose call had started. So when SQLite
+refused the write for one row, the whole recovery failed, and the pass
+failed before it sent anything. Every later pass met that row again, so
+nothing due went out while the cause remained: `consecutive_failed_passes`
+climbed, and the `error` of `last_failed_pass` read `run message service:
+recover expired leases: recover expired pre-call outbox leases: …` (or
+`post-call`). Now the store recovers each expired lease under its own savepoint (and
+falls back to one transaction per lease if a row trigger runs
+`RAISE(ROLLBACK)` or a deferred foreign-key violation fails at commit).
+When the failure belongs to the row (SQLite refuses the write as a
+constraint or a value of the wrong type or size, or a trigger skips or
+rolls back it), the store undoes everything that row's write did, leaves
+the row as it was and recovers the rest. The pass then sends as usual.
+What you see:
+
+- The row stays `dispatching`, its lease expired and every column
+  unchanged. `GET /api/v1/outbox` lists it as `dispatching` (the API returns
+  no lease fields), and the UI's outbox tray shows a text, media or reaction
+  row as `Sending…`, with no action.
+- `v2_dispatch` counts each failed recovery attempt in `failed_recoveries`
+  and shows the latest in `last_failed_recovery` (`outbox_id`, `at_ms`,
+  `error`, `transport_called`). Every pass tries the row again and counts it
+  again — once at pass start, and again if a later lease expires during a
+  slow send in the same pass — across each pass a new send wakes, and while
+  nothing is due, one every 30 s, since `Run` polls that often. The pass
+  itself succeeds, so `failed_passes` stays where it was.
+- The backend logs `Failed to recover expired lease of V2 outbox item;
+  retrying it next pass` (a zerolog error, with `outbox_id`, `error` and
+  `transport_called`) on each of those attempts.
+- A failure that belongs to the store, not the row (busy, locked, I/O,
+  corruption, or cancellation), still fails the whole recovery and the pass,
+  as before.
+
+The stuck row never goes out, and it holds back no other row.
+`LeaseDueBatch` leases only `queued` and `not_dispatched` rows, so it passes
+over this one and leases the rows behind it, in its conversation and any
+other, as usual. No call can start under the expired lease either:
+`MarkTransportCalled`, which commits before every transport call, refuses
+it. A row whose call started can only become `uncertain`, so recovering it
+never resends it.
+
+To clear the row, find out why its write fails and fix that. `error` carries
+the reason: the constraint SQLite names, a trigger's message, or
+`the update changed no row` when a trigger skipped the write. The next pass
+then recovers the row: within 30 s while nothing is due, sooner when a send
+wakes the loop. A row with `transport_called` false becomes
+`not_dispatched`, due at once, and goes out like any due row. A row with
+`transport_called` true becomes `uncertain`; for a text or media row, the
+tray then shows `Sent — unconfirmed`, with `Send again (may duplicate)`.
+Cancel, retry and send-again answer 409 for a `dispatching` row, so none of
+them clears it. On a build without the fix, restarting the app doesn't help
+either: the first pass after the restart runs the same recovery and fails
+the same way, so fix the cause there too.
+
 ## v2 cutover: conversation IDs re-key (issue #155)
 
 On a **v2-primary** install the API serves the v2 store, where a conversation's
@@ -321,7 +393,7 @@ fix (this PR) makes v2 reads accept **either** key: unknown ids fall back to a
 carries the canonical v2 id. Prefer storing the **v2 id** for anything durable;
 the alias exists so old references keep working.
 
-Two more cutover artifacts worth knowing:
+Three more cutover artifacts worth knowing:
 
 - **Only the Google decoder emits `ConversationEvent` frames.** Signal and
   WhatsApp conversations are minted from message frames, which carry no kind and
@@ -343,7 +415,29 @@ Two more cutover artifacts worth knowing:
   while connected" below):
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.freshness'
+om_curl http://127.0.0.1:7007/api/status | jq '.freshness'
+```
+
+- **The legacy→v2 mirror never rewrites migrated rows.** A legacy-primary
+  daemon with `OPENMESSAGES_V2_SEND=1` (for example after rolling back from
+  v2-primary) mirrors each `/api/v1/outbox` send and each `/api/mark-read`
+  into the v2 store (`internal/v2wire/mirror.go`). On a migrated store it
+  reuses the account's migrated local device, whose id is a derived hash
+  (`9bcc1343…` for Google), not `local-primary:<account>`. It also leaves the
+  account row alone. A thread the migration already keyed by hash fails with
+  `natural key belongs to v2 conversation <id>`, and the migrated row is left
+  unchanged. Before
+  2026-10-09 every mirror call on a migrated store failed with
+  `UNIQUE constraint failed: devices.account_id`. Each call first rewrote the
+  account's `bridge_key` (`google_messages` → `google`), and v2 reads derive a
+  thread's platform from that key, so Google threads would then read as
+  `google` instead of `sms`. A v2-primary daemon no longer runs the mirror on
+  `/api/mark-read`. The keys should read `google_messages`, `whatsmeow` and
+  `signal_cli` (the live store was clean on 2026-10-09):
+
+```bash
+sqlite3 -readonly "$HOME/Library/Application Support/OpenMessage/v2/store.sqlite3" \
+  "SELECT account_id, bridge_key, display_name FROM accounts"
 ```
 
 ### The legacy store keeps taking writes on v2-primary
@@ -407,13 +501,11 @@ up there. On a v2-primary daemon:
   matches a v2 one, so favorite answers 404, notification mode and tab answer
   500, and move and mark-read answer 200 and change nothing. The UI never
   posts mark-read there anyway, since v2 reads always report an unread count
-  of 0. Don't post mark-read with a legacy ID there either. Its copy into v2
-  (`v2wire.MirrorReadCursor`) rewrites the v2 account's bridge key and
-  display name before it fails. Google's `google_messages` becomes `google`,
-  so v2 reads then report `google` instead of `sms` as each Google thread's
-  platform, and the Google echo-duplicate repair
-  (`RepairUncorrelatedEchoDuplicates`) skips the account. PR #217 proposes
-  the fix.
+  of 0. On v2-primary, `/api/mark-read` writes only to the legacy store.
+  Before PR #217, the v2 mirror rewrote the account's bridge key and display
+  name before failing. That made Google threads read as `google` instead of
+  `sms` and caused the Google echo-duplicate repair
+  (`RepairUncorrelatedEchoDuplicates`) to skip the account.
 - **Nothing copies v2 into legacy.** The v2 → legacy projector runs only on
   legacy-primary (`cmd/v2stack.go`). A send through the v2 outbox reaches
   `messages.db` only if another writer brings it back, such as Google's echo
@@ -446,6 +538,33 @@ proposes a v2 feed for Signal Desktop history, but as written it appends
 only while signal-cli has no account, has stayed offline for five minutes or
 has gone silent, so while signal-cli keeps receiving it won't back-fill this
 span. Draft #231 proposes keeping the local imports off on v2-primary.
+
+## How open web UIs learn about changes (v2-primary)
+
+Every open tab, the macOS app's embedded UI included, listens on `/api/events`.
+A `conversations` event refetches the conversation list and outbox; the paired
+`messages` event refetches the conversation list, outbox, and open thread with
+its drafts (failed refreshes retry with exponential backoff even while the SSE
+stream stays healthy). On a v2-primary install `PrimaryNotifier`
+(`internal/v2wire/notifier.go`) sends those events:
+
+- at once, when a send changes state or an ingest batch lands;
+- otherwise on a 5 s tick, but only if `PRAGMA data_version` moved on
+  `v2/store.sqlite3` or `messages.db`. `internal/storage/dataversion` reads it
+  over a read-only connection of its own. It moves on any commit from any
+  process, so a draft the `draft_message` MCP tool writes from an MCP client
+  appears within about 5 s, and an idle install sends nothing.
+
+Until 2026-10-09 the notifier published on every 5 s tick whether or not
+anything had changed, so each open tab refetched everything every 5 s while
+idle. The stream does not depend on those events to stay alive: the handler
+sends its own `heartbeat` every 25 s, and the UI reconnects after 45 s on a
+silent stream (or sooner on an explicit SSE error).
+
+If a tab stays stale well past 5 s after a write, look in the daemon log for
+`cannot read a store revision`. A probe that cannot read fails open: it
+publishes on every tick, which is the old behaviour, until it can read again
+(`reads the store revision again`).
 
 ## Google thread ids are device-local: phone swaps re-key everything
 
@@ -630,7 +749,7 @@ applied again. A silence whose baseline can't be read is judged without one on
 every refresh (`baseline_unavailable`), so only the 72-hour floor can fire.
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.freshness.google | {stale, stale_reason, silence}'
+om_curl http://127.0.0.1:7007/api/status | jq '.freshness.google | {stale, stale_reason, silence}'
 ```
 
 From a terminal, `openmessage status` flags the same stall in its AGE column
@@ -760,9 +879,9 @@ above the hole once push resumes; unlike a deep backfill it does not re-fetch
 (and store a frame for) every message the phone has ever held.
 
 ```bash
-curl -s -X POST http://127.0.0.1:7007/api/backfill -d '{"since":"2026-10-05T22:00:00-04:00"}'
-curl -s http://127.0.0.1:7007/api/backfill/status | jq
-curl -s http://127.0.0.1:7007/api/status | jq '.v2_ingest.per_account["google-primary"] | with_entries(select(.key|startswith("history")))'
+om_curl -X POST http://127.0.0.1:7007/api/backfill -d '{"since":"2026-10-05T22:00:00-04:00"}'
+om_curl http://127.0.0.1:7007/api/backfill/status | jq
+om_curl http://127.0.0.1:7007/api/status | jq '.v2_ingest.per_account["google-primary"] | with_entries(select(.key|startswith("history")))'
 ```
 
 `since` also accepts a `YYYY-MM-DD` local date or Unix milliseconds. A body
@@ -1216,11 +1335,17 @@ A skipped run doesn't probe the daemon and leaves the fail count and the
 episode counters where they were, but it deletes `down_since`, the outage
 clock: nothing watches the daemon while runs skip, so the next failed probe
 starts a new outage. Otherwise it fetches
-`http://127.0.0.1:7007/api/status` with a 5 s timeout. The probe fails when the
-reply doesn't contain the string `"connected"`: connection refused, no answer
-within 5 s, or an error body. Any real status payload passes, even with every
-platform down. The probe tests that the daemon answers, not that platforms are
-up.
+`http://127.0.0.1:7007/api/status` with a 5 s timeout, sending the app's
+`control.token` as a Bearer header that curl reads from stdin
+(`OPENMESSAGE_WATCHDOG_TOKEN_FILE` overrides the path). A `401` means the
+daemon answers but refused the token: the run resets the fail count and the
+outage clock, never relaunches, names the problem in health.txt (`answered
+/api/status with 401: …`), posts "Watchdog can't read OpenMessage status"
+at most once per 6 h, and skips the staleness checks. Otherwise the probe
+fails when the reply doesn't contain the string `"connected"`: connection
+refused, no answer within 5 s, or an error body. Any real status payload
+passes, even with every platform down. The probe tests that the daemon
+answers, not that platforms are up.
 
 - **No app process** (`pgrep -x OpenMessage`, the Swift wrapper): on the 2nd
   consecutive failure it runs `open -ga OpenMessage`. That launches by name,
@@ -1241,8 +1366,9 @@ It relaunches at most once per 30 minutes, counted from its own last relaunch
 (manual restarts don't count), to stay clear of Google's reconnect throttling
 ([don't over-reconnect](#dont-over-reconnect)). Every relaunch posts "Daemon
 was down - relaunched the app", in both cases; `quitting hung app` in the log
-tells them apart. The probe sends no control token. That works only while
-`/api/` auth is accept-and-log: if enforcement ships, every probe will fail.
+tells them apart. Before the token change (dotfiles `012c4d7`), the probe
+sent no token, so against an enforcing daemon every probe would have read as
+an outage and relaunched a healthy app every 30 minutes.
 
 The outage clock, `down_since` (`daemon_down_since` in health.txt), starts at
 an outage's first failed probe and survives relaunches and throttled runs. An
@@ -1355,7 +1481,7 @@ in-app supervisors. It alerts on:
     `silence` block.
 
   To see which applies, run
-  `curl -s http://127.0.0.1:7007/api/status | jq '.freshness.google.silence'`.
+  `om_curl http://127.0.0.1:7007/api/status | jq '.freshness.google.silence'`.
   With the daemon answering, `null` almost always means it predates #190 (a
   #190 daemon also omits the block when Google has no recorded activity or its
   first activity query fails), and then the watchdog's estimate and
@@ -1630,7 +1756,7 @@ A dry run still obeys the real `watchdog-disabled` flag (its path is fixed)
 and probes the live daemon. To exercise the staleness checks against a crafted
 payload, set `OPENMESSAGE_WATCHDOG_PORT` to a stub server that serves it at
 `/api/status`; the body must contain `"connected"`, or the run takes the
-relaunch path. Repeated dry runs of the relaunch path count past the threshold
+relaunch path (a `401` from the stub takes the refused-token path instead). Repeated dry runs of the relaunch path count past the threshold
 (`4/3`, `5/3`, …), because only a real relaunch or an answered probe resets
 the counter.
 
@@ -1909,7 +2035,7 @@ waiting a full one.
 `google.repairs_paced` in `/api/status`:
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google.repairs_paced'
+om_curl http://127.0.0.1:7007/api/status | jq '.google.repairs_paced'
 ```
 
 The counter records exactly one thing: **how many repair requests were delayed
@@ -1973,7 +2099,7 @@ reconnect will likely 401 again. The supervisor's own view is in
 `/api/status`:
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google | {connected, auth_expired, reconnecting, needs_repair, supervisor}'
+om_curl http://127.0.0.1:7007/api/status | jq '.google | {connected, auth_expired, reconnecting, needs_repair, supervisor}'
 ```
 
 `supervisor.state` is the lifecycle state (`online`, `connecting`, `backoff`,
@@ -2144,7 +2270,7 @@ account pairing, please log in to continue using SMS/RCS").
   notification (key `pull_empty`; see [staleness alerts](#staleness-alerts)).
 
 ```bash
-curl -s http://127.0.0.1:7007/api/status | jq '.google.pull_health'
+om_curl http://127.0.0.1:7007/api/status | jq '.google.pull_health'
 ```
 
 **Fix:** not a reconnect, a restart, or a cookie refresh: none of them
@@ -3055,7 +3181,7 @@ ID (Google's TmpID) depends on how far that send has got
 Find the reactions still retrying with:
 
 ```bash
-curl -s "http://127.0.0.1:7007/api/v1/outbox?limit=100" | jq '.[] | select(.kind=="reaction")'
+om_curl "http://127.0.0.1:7007/api/v1/outbox?limit=100" | jq '.[] | select(.kind=="reaction")'
 ```
 
 and cancel one with `POST /api/v1/outbox/<id>/cancel`.
@@ -3233,7 +3359,7 @@ briefly show "reconnecting" before it settles (see throttling note above).
 
 ### Ingest smoke
 
-Read `curl -s http://127.0.0.1:7007/api/status | jq '.v2_ingest'`. A healthy
+Read `om_curl http://127.0.0.1:7007/api/status | jq '.v2_ingest'`. A healthy
 enabled stack reports `enabled: true`; under `per_account`, `appended` grows as
 receive frames arrive, message-bearing frames advance `projected`, and
 `quarantined` remains `0`. Catch-up history never moves `appended`,

@@ -71,6 +71,20 @@ func (c *failFastGMClient) ListConversationsWithCursor(count int, folder gmproto
 	})
 }
 
+type historyConversationClient interface {
+	getHistoryConversation(string) (*gmproto.Conversation, error)
+}
+
+func (c *failFastGMClient) getHistoryConversation(id string) (*gmproto.Conversation, error) {
+	client, ok := c.inner.(historyConversationClient)
+	if !ok {
+		return nil, nil
+	}
+	return failFast(c, "GetConversation", func() (*gmproto.Conversation, error) {
+		return client.getHistoryConversation(id)
+	})
+}
+
 func (c *failFastGMClient) FetchMessages(conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 	return failFast(c, "fetch messages", func() (*gmproto.ListMessagesResponse, error) {
 		return c.inner.FetchMessages(conversationID, count, cursor)

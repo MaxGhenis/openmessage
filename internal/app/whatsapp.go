@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -123,11 +124,15 @@ func (a *App) SendWhatsAppText(conversationID, body, replyToID string) (*db.Mess
 }
 
 func (a *App) SendWhatsAppMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
+	return a.SendWhatsAppMediaContext(context.Background(), conversationID, data, filename, mime, caption, replyToID)
+}
+
+func (a *App) SendWhatsAppMediaContext(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
 		return nil, fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
-	return bridge.SendMedia(conversationID, data, filename, mime, caption, replyToID)
+	return bridge.SendMediaContext(ctx, conversationID, data, filename, mime, caption, replyToID)
 }
 
 func (a *App) SendWhatsAppReaction(conversationID, messageID, emoji, action string) error {

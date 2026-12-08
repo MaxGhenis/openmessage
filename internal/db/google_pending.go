@@ -39,7 +39,7 @@ func (s *Store) StageGoogleText(tmpID, thread, body, replyTo string) error {
 	defer tx.Rollback()
 	now := time.Now()
 	if _, err := tx.Exec(`DELETE FROM google_pending_texts WHERE started_at < ?
-		AND (acknowledged = 0 OR canonical_id != '')`, now.Add(-24*time.Hour).UnixMilli()); err != nil {
+		AND (acknowledged = 0 OR canonical_id != '')`, now.Add(-googlePendingRecoveryWindow).UnixMilli()); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM google_pending_inferred_echoes WHERE NOT EXISTS (
@@ -69,7 +69,9 @@ func (s *Store) AcknowledgeGoogleText(tmpID, draftID, key string) error {
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
 	result, err := tx.Exec(`UPDATE google_pending_texts SET acknowledged = 1,
-		body = CASE WHEN canonical_id = '' THEN body ELSE '' END, next_pull = ?
+		body = CASE WHEN canonical_id = '' OR EXISTS (
+			SELECT 1 FROM google_pending_inferred_echoes WHERE canonical_id = google_pending_texts.canonical_id
+		) THEN body ELSE '' END, next_pull = ?
 		WHERE tmp_id = ?`, now+5000, tmpID)
 	if err != nil {
 		return err
@@ -166,10 +168,10 @@ func (s *Store) storeGoogleEcho(m *Message, tmpID string, recoveryOnly bool, off
 			}
 		}
 		result, err := tx.Exec(`UPDATE google_pending_texts
-			SET canonical_id = ?, body = CASE WHEN acknowledged = 1 THEN '' ELSE body END
+			SET canonical_id = ?, body = CASE WHEN acknowledged = 1 AND ? THEN '' ELSE body END
 			WHERE tmp_id = ? AND conversation_id = ? AND body = ? AND canonical_id = ''
 			AND NOT EXISTS (SELECT 1 FROM google_pending_texts WHERE canonical_id = ?)`,
-			m.MessageID, match, m.ConversationID, body, m.MessageID)
+			m.MessageID, tmpID != "", match, m.ConversationID, body, m.MessageID)
 		if err != nil {
 			return false, err
 		}
@@ -248,7 +250,16 @@ func reconcileTaggedGoogleEcho(tx *sql.Tx, m *Message, tmpID string) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE google_pending_texts SET canonical_id = '', body = ? WHERE tmp_id IN (?, ?)`, m.Body, tmpID, displaced); err != nil {
+	// Existing databases may have cleared the inferred receipt's body. Restore
+	// it from the previously stored canonical row, not the incoming tag's body.
+	if displaced != "" {
+		if _, err := tx.Exec(`UPDATE google_pending_texts SET body = COALESCE(NULLIF(body, ''),
+			(SELECT body FROM messages WHERE message_id = canonical_id), ''), canonical_id = ''
+			WHERE tmp_id = ?`, displaced); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE google_pending_texts SET canonical_id = '', body = ? WHERE tmp_id = ?`, m.Body, tmpID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM google_pending_inferred_echoes WHERE canonical_id = ?`, m.MessageID); err != nil {
@@ -287,7 +298,10 @@ func (s *Store) ClearGoogleHistoryGap(messageID string) error {
 	return err
 }
 
-const googleAckPendingStatus = "GOOGLE_ACK_PENDING"
+const (
+	googleAckPendingStatus      = "GOOGLE_ACK_PENDING"
+	googlePendingRecoveryWindow = 24 * time.Hour
+)
 
 // LatestWebMessages reads the history page and acknowledged overlay in one
 // SQLite snapshot, so an echo racing a refresh cannot produce a gap or a
@@ -299,8 +313,8 @@ func (s *Store) LatestWebMessages(thread string, limit int) ([]*Message, error) 
 		UNION ALL
 		SELECT tmp_id, conversation_id, '', '', body, started_at, ?, 1, 0,
 			'', '', '', '', reply_to_id, 'sms', '', '', 0, ''
-		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = ''
-		ORDER BY timestamp_ms DESC, message_id DESC`, thread, limit, googleAckPendingStatus, thread)
+		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = '' AND started_at >= ?
+		ORDER BY timestamp_ms DESC, message_id DESC`, thread, limit, googleAckPendingStatus, thread, time.Now().Add(-googlePendingRecoveryWindow).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -315,8 +329,8 @@ func (s *Store) LatestWebMessages(thread string, limit int) ([]*Message, error) 
 // GooglePendingTexts is a presentation-only overlay, never FTS/history.
 func (s *Store) GooglePendingTexts(thread string) ([]*Message, error) {
 	rows, err := s.db.Query(`SELECT tmp_id, body, reply_to_id, started_at
-		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = ''
-		ORDER BY started_at DESC, tmp_id DESC`, thread)
+		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = '' AND started_at >= ?
+		ORDER BY started_at DESC, tmp_id DESC`, thread, time.Now().Add(-googlePendingRecoveryWindow).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +348,7 @@ func (s *Store) GooglePendingTexts(thread string) ([]*Message, error) {
 
 // DueGooglePendingThreads bounds recovery to recent unresolved attempts.
 func (s *Store) DueGooglePendingThreads(now time.Time, limit int) ([]string, error) {
-	cutoff := now.Add(-24 * time.Hour).UnixMilli()
+	cutoff := now.Add(-googlePendingRecoveryWindow).UnixMilli()
 	rows, err := s.db.Query(`SELECT conversation_id FROM google_pending_texts
 		WHERE acknowledged = 1 AND canonical_id = '' AND started_at >= ? AND next_pull <= ?
 		GROUP BY conversation_id ORDER BY MIN(next_pull), conversation_id LIMIT ?`,

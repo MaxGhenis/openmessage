@@ -191,7 +191,32 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	}
 	transports := opts.transportsEnabled()
 
-	v2Mode, err := resolveV2RuntimeMode(isDemo, app.DefaultDataDir())
+	dataDir := app.DefaultDataDir()
+	// Demo gets a private temporary store. Every shared-store daemon must
+	// hold the instance lock before opening either database and through cleanup.
+	if !isDemo {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			return fmt.Errorf("secure data dir: %w", err)
+		}
+		lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+			PID:       os.Getpid(),
+			Process:   "openmessage serve",
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
+			BuildID:   buildVersion,
+		})
+		if errors.Is(err, errInstanceLockHeld) {
+			return fmt.Errorf("OpenMessage state is in use. Stop the other backend or wait for maintenance to finish: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("acquire OpenMessage instance lock: %w", err)
+		}
+		defer lock.Close()
+	}
+
+	v2Mode, err := resolveV2RuntimeMode(isDemo, dataDir)
 	if err != nil {
 		return err
 	}
@@ -733,25 +758,31 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SignalQRCode: func() (any, error) {
 					return a.SignalQRCode()
 				},
-				SendWhatsAppText:      a.SendWhatsAppText,
-				SendWhatsAppReaction:  a.SendWhatsAppReaction,
-				SendSignalText:        a.SendSignalText,
-				SendSignalMedia:       a.SendSignalMedia,
-				SendSignalReaction:    a.SendSignalReaction,
-				SendWhatsAppMedia:     a.SendWhatsAppMedia,
-				WhatsAppAvatar:        a.WhatsAppAvatar,
-				DownloadWhatsAppMedia: a.DownloadWhatsAppMedia,
-				DownloadSignalMedia:   a.DownloadSignalMedia,
-				StartDeepBackfill:     a.StartDeepBackfill,
-				StartWindowBackfill:   a.StartGoogleWindowBackfill,
-				BackfillStatus:        func() any { return a.GetBackfillProgress() },
-				BackfillPhone:         a.BackfillConversationByPhone,
-				SyncGoogleContacts:    a.SyncGoogleContacts,
+				SendWhatsAppText:                    a.SendWhatsAppText,
+				SendWhatsAppReaction:                a.SendWhatsAppReaction,
+				SendSignalText:                      a.SendSignalText,
+				SendSignalMedia:                     a.SendSignalMedia,
+				SendSignalReaction:                  a.SendSignalReaction,
+				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
+				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
+				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
+				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
+				WhatsAppAvatar:                      a.WhatsAppAvatar,
+				DownloadWhatsAppMedia:               a.DownloadWhatsAppMedia,
+				DownloadSignalMedia:                 a.DownloadSignalMedia,
+				StartDeepBackfill:                   a.StartDeepBackfill,
+				StartWindowBackfill:                 a.StartGoogleWindowBackfill,
+				BackfillStatus:                      func() any { return a.GetBackfillProgress() },
+				BackfillPhone:                       a.BackfillConversationByPhone,
+				SyncGoogleContacts:                  a.SyncGoogleContacts,
 			})
 		} else {
 			httpHandler = web.ProtectLocalControl(controlAuth.Handler(mcpHTTPHandler))
 		}
 
+		if !isLoopbackListenHost(host) {
+			logger.Warn().Str("addr", listenAddr).Msg("Listening beyond loopback: every API and MCP request needs the control token, and the web UI needs a loopback Host, so reach it through a loopback port forward")
+		}
 		ln, err := net.Listen("tcp", listenAddr)
 		if err != nil {
 			return fmt.Errorf("listen on %s: %w", listenAddr, err)
@@ -941,6 +972,17 @@ func initializeWhatsAppForServe(
 		return nil, false
 	}
 	return whatsappBridge, true
+}
+
+// isLoopbackListenHost reports whether OPENMESSAGES_HOST binds only this
+// machine's loopback interface.
+func isLoopbackListenHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func newMCPHTTPHandler(mcpSrv *mcpserver.MCPServer, baseURL string) http.Handler {

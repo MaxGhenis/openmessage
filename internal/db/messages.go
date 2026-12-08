@@ -35,18 +35,32 @@ func (s *Store) UpsertMessage(m *Message) error {
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
-	before, existed, err := storedMessageBodyTx(tx, m.MessageID)
+	wasClean := false
+	if s.ftsEnabled {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return err
+		}
+	}
+	beforeRowID, before, existed, err := storedMessageBodyAndRowIDTx(tx, m.MessageID)
 	if err != nil {
 		return err
 	}
 	if err := upsertMessageTx(tx, m); err != nil {
 		return err
 	}
-	after, err := messageSearchBodyTx(tx, m.MessageID)
+	afterRowID, after, err := messageSearchBodyAndRowIDTx(tx, m.MessageID)
 	if err != nil {
 		return err
 	}
-	return s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after)
+	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, wasClean, beforeRowID, before, afterRowID, after); err != nil {
+		return err
+	}
+	if wasClean {
+		return markSearchIndexCleanTx(tx)
+	}
+	return nil
 }
 
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
@@ -140,25 +154,26 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	return tx.Commit()
 }
 
-func messageSearchBodyTx(tx *sql.Tx, messageID string) (string, error) {
+func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
+	var rowID int64
 	var body string
-	if err := tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, messageID).Scan(&body); err != nil {
-		return "", err
+	if err := tx.QueryRow(`SELECT rowid, body FROM messages WHERE message_id = ?`, messageID).Scan(&rowID, &body); err != nil {
+		return 0, "", err
 	}
-	return body, nil
+	return rowID, body, nil
 }
 
-// storedMessageBodyTx returns the body stored for messageID and whether a row
-// exists for it.
-func storedMessageBodyTx(tx *sql.Tx, messageID string) (string, bool, error) {
-	body, err := messageSearchBodyTx(tx, messageID)
+// storedMessageBodyAndRowIDTx returns the rowid and body stored for messageID
+// and whether a row exists for it.
+func storedMessageBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, bool, error) {
+	rowID, body, err := messageSearchBodyAndRowIDTx(tx, messageID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return 0, "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return 0, "", false, err
 	}
-	return body, true, nil
+	return rowID, body, true, nil
 }
 
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
@@ -294,101 +309,6 @@ func ParseDayBound(s string, endOfDay bool) (int64, error) {
 		}
 	}
 	return 0, fmt.Errorf("invalid date %q (use YYYY-MM-DD)", s)
-}
-
-func (s *Store) SearchMessages(query, phoneNumber string, limit int) ([]*Message, error) {
-	return s.SearchMessagesFiltered(query, SearchFilter{Phone: phoneNumber, Limit: limit})
-}
-
-// SearchMessagesFiltered runs a text search constrained by f. It tries FTS first
-// (when enabled) and falls back to a LIKE scan if FTS is unavailable or finds
-// nothing. The same filter conditions are applied on both paths so results are
-// consistent regardless of which backend answers.
-func (s *Store) SearchMessagesFiltered(query string, f SearchFilter) ([]*Message, error) {
-	if f.Limit <= 0 {
-		f.Limit = 20
-	}
-	if f.SinceMS > 0 && f.UntilMS > 0 && f.UntilMS < f.SinceMS {
-		f.SinceMS, f.UntilMS = f.UntilMS, f.SinceMS
-	}
-	if s.ftsEnabled {
-		msgs, err := s.searchMessagesFTS(query, f)
-		if err == nil && len(msgs) > 0 {
-			return msgs, nil
-		}
-	}
-	return s.searchMessagesLike(query, f)
-}
-
-func (s *Store) searchMessagesFTS(query string, f SearchFilter) ([]*Message, error) {
-	conditions := []string{"f.body MATCH ?"}
-	args := []any{`"` + strings.ReplaceAll(query, `"`, `""`) + `"`}
-
-	if f.Phone != "" {
-		conditions = append(conditions, "m.sender_number = ?")
-		args = append(args, f.Phone)
-	}
-	if f.ConversationID != "" {
-		conditions = append(conditions, "m.conversation_id = ?")
-		args = append(args, f.ConversationID)
-	}
-	if f.SinceMS > 0 {
-		conditions = append(conditions, "m.timestamp_ms >= ?")
-		args = append(args, f.SinceMS)
-	}
-	if f.UntilMS > 0 {
-		conditions = append(conditions, "m.timestamp_ms <= ?")
-		args = append(args, f.UntilMS)
-	}
-	args = append(args, f.Limit)
-
-	q := `SELECT m.` + messageColumns + `
-		FROM messages_fts f
-		JOIN messages m ON m.message_id = f.message_id
-		WHERE ` + strings.Join(conditions, " AND ") + `
-		ORDER BY m.timestamp_ms DESC, m.message_id DESC
-		LIMIT ?`
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
-}
-
-func (s *Store) searchMessagesLike(query string, f SearchFilter) ([]*Message, error) {
-	conditions := []string{"body LIKE ?"}
-	args := []any{"%" + query + "%"}
-
-	if f.Phone != "" {
-		conditions = append(conditions, "sender_number = ?")
-		args = append(args, f.Phone)
-	}
-	if f.ConversationID != "" {
-		conditions = append(conditions, "conversation_id = ?")
-		args = append(args, f.ConversationID)
-	}
-	if f.SinceMS > 0 {
-		conditions = append(conditions, "timestamp_ms >= ?")
-		args = append(args, f.SinceMS)
-	}
-	if f.UntilMS > 0 {
-		conditions = append(conditions, "timestamp_ms <= ?")
-		args = append(args, f.UntilMS)
-	}
-
-	q := `SELECT ` + messageColumns + ` FROM messages WHERE ` +
-		strings.Join(conditions, " AND ") +
-		` ORDER BY timestamp_ms DESC, message_id DESC LIMIT ?`
-	args = append(args, f.Limit)
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
 }
 
 func (s *Store) GetMessageByID(messageID string) (*Message, error) {
@@ -993,35 +913,66 @@ func ValidateMessageTranscript(transcript string, model *string) error {
 	return nil
 }
 
-// updateMessageSearchIndex brings the search index in line with a message
-// whose stored body went from before (if the row existed) to after.
-//
-// The index can't find a row by message ID: messages_fts declares message_id
-// UNINDEXED, so `DELETE ... WHERE message_id = ?` scans every index row, about
-// 15 ms a save on an 80,000-message store (BenchmarkSaveIntoLargeStore). Most
-// saves re-deliver or re-import a message whose body hasn't changed (the
-// periodic Signal Desktop rescan and the Google recent reconcile re-save
-// thousands of stored messages an hour), so those leave the index alone. A new
-// row has no index entry to remove, so it only inserts one. Only a changed body
-// pays for the scan.
-func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed bool, before, after string) error {
-	if !s.ftsEnabled || (existed && before == after) {
+// updateMessageSearchIndex brings the external-content search index in line
+// with a message whose stored (rowid, body) went from (beforeRowID, before) to
+// (afterRowID, after). When the index is already dirty (from a concurrent older
+// writer), we skip incremental external-content updates on searchIndexTable
+// while still scrubbing any changed body from legacy messages_fts best-effort.
+func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed, wasClean bool, beforeRowID int64, before string, afterRowID int64, after string) error {
+	if !s.ftsEnabled || (existed && beforeRowID == afterRowID && before == after) {
+		return nil
+	}
+	legacyOK := false
+	if existed {
+		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
+		if legacyOK {
+			_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+		}
+	}
+	if !wasClean {
 		return nil
 	}
 	if existed {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err != nil {
+		if _, err := tx.Exec(
+			`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) VALUES('delete', ?, ?, ?)`,
+			beforeRowID, messageID, before,
+		); err != nil {
 			return err
 		}
 	}
-	_, err := tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+	_, err := tx.Exec(
+		`INSERT INTO `+searchIndexTable+`(rowid, message_id, body) VALUES (?, ?, ?)`,
+		afterRowID, messageID, after,
+	)
 	return err
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	wasClean := false
 	if s.ftsEnabled {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return nil, err
+		}
+		if wasClean {
+			if _, err := tx.Exec(
+				`INSERT INTO `+searchIndexTable+`(`+searchIndexTable+`, rowid, message_id, body) SELECT 'delete', rowid, message_id, body FROM messages WHERE `+where,
+				args...,
+			); err != nil {
+				return nil, err
+			}
+		}
+		scrubLegacyFTSByWhereTx(tx, where, args...)
+	}
+	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	if wasClean {
+		if err := markSearchIndexCleanTx(tx); err != nil {
 			return nil, err
 		}
 	}
-	return tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	return res, nil
 }

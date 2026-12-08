@@ -130,8 +130,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 					SourcePlatform: "whatsapp",
 					IsGroup:        isGroup,
 				},
-				"message": summarizeMessage(msg),
-			}, fmt.Sprintf("Message sent to %s: %s", name, message)), nil
+				"message": summarizeSentMessage(msg),
+			}, fmt.Sprintf("Message sent to %s", name)), nil
 		case "signal":
 			conversationID, name, number, isGroup, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
@@ -178,8 +178,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 					SourcePlatform: "signal",
 					IsGroup:        isGroup,
 				},
-				"message": summarizeMessage(msg),
-			}, fmt.Sprintf("Message sent to %s: %s", name, message)), nil
+				"message": summarizeSentMessage(msg),
+			}, fmt.Sprintf("Message sent to %s", name)), nil
 		case "sms":
 			// Validate the recipient is a phone number before resolving it.
 			// Google's GetOrCreateConversation will otherwise normalize an
@@ -251,8 +251,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			return structuredResult(map[string]any{
 				"ok":           true,
 				"conversation": summarizeConversation(persistedConv),
-				"message":      summarizeMessage(storedMsg),
-			}, fmt.Sprintf("Message sent to %s: %s", firstNonEmpty(conv.GetName(), recipient), message)), nil
+				"message":      summarizeSentMessage(storedMsg),
+			}, fmt.Sprintf("Message sent to %s", firstNonEmpty(conv.GetName(), recipient))), nil
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
