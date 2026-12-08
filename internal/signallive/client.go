@@ -191,6 +191,7 @@ var (
 	signalEnvelopeFieldLinePat = regexp.MustCompile(`^"(envelope|account|result)"\s*:`)
 	signalTopLevelEnvelopePat  = regexp.MustCompile(`^\{\s*"(envelope|account|result)"\s*:`)
 	signalShutdownNoticePat    = regexp.MustCompile(`^(?:\[[^\]]+\]\s+)?(?:TRACE|DEBUG|INFO)\s+Shutdown\s+-\s+Received SIGTERM signal\b`)
+	signalBatchWALFilePat      = regexp.MustCompile(`^signal-receive-wal\.[0-9]+\.[0-9]+\.ndjson$`)
 )
 
 // isTruncatedEnvelopeKeyPrefix reports whether a trimmed line immediately
@@ -270,11 +271,33 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 	if signalEnvelopeFieldLinePat.Match(nextTrimmed) || isTruncatedEnvelopeKeyPrefix(nextTrimmed) {
 		return true
 	}
-	// Also recognize a valid pretty-printed Signal envelope whose first key is
-	// an unknown/extra field (e.g. `{\n  "extra": true,\n  "envelope": {...}\n}`)
-	// while still ignoring non-envelope objects such as `{\n  "error": "synthetic"\n}`.
-	_, _, _, ok := decodeTopLevelMultilineEnvelope(rawLines, idx)
-	return ok
+	// Also recognize a pretty-printed Signal envelope (complete or cut off)
+	// whose first key is an unknown/extra field (e.g.
+	// `{\n  "extra": true,\n  "envelope": {"timestamp": 1700`) while still
+	// ignoring non-envelope objects such as `{\n  "error": "synthetic"\n}`.
+	if len(nextTrimmed) == 0 || nextTrimmed[0] != '"' {
+		return false
+	}
+	depth := 1
+	for k := next; k < len(rawLines); k++ {
+		line := bytes.TrimSpace(rawLines[k])
+		if len(line) == 0 {
+			continue
+		}
+		if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) ||
+			signalTopLevelEnvelopePat.Match(line) || isCompleteTopLevelEnvelopeLine(line) {
+			return false
+		}
+		if depth == 1 && (signalEnvelopeFieldLinePat.Match(line) || isTruncatedEnvelopeKeyPrefix(line)) {
+			return true
+		}
+		delta, inString, _ := jsonBraceDelta(line, false, false)
+		depth += delta
+		if inString || depth <= 0 {
+			return false
+		}
+	}
+	return false
 }
 
 // coalesceReceiveOutput splits receive output into logical entries. Normally
@@ -860,10 +883,11 @@ type storedReaction struct {
 }
 
 type Bridge struct {
-	mu         sync.RWMutex
-	commandMu  commandGate
-	recoveryMu sync.Mutex
-	walMu      sync.Mutex
+	mu          sync.RWMutex
+	commandMu   commandGate
+	recoveryMu  sync.Mutex
+	walActiveMu sync.Mutex
+	activeWALs  map[string]struct{}
 
 	store     *db.Store
 	logger    zerolog.Logger
@@ -2671,17 +2695,39 @@ func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
 	return b.handleReceiveOutputWithStderr(account, output, nil)
 }
 
+func (b *Bridge) registerActiveWAL(path string) {
+	b.walActiveMu.Lock()
+	if b.activeWALs == nil {
+		b.activeWALs = make(map[string]struct{})
+	}
+	b.activeWALs[path] = struct{}{}
+	b.walActiveMu.Unlock()
+}
+
+func (b *Bridge) unregisterActiveWAL(path string) {
+	b.walActiveMu.Lock()
+	delete(b.activeWALs, path)
+	b.walActiveMu.Unlock()
+}
+
+func (b *Bridge) isActiveWAL(path string) bool {
+	b.walActiveMu.Lock()
+	_, ok := b.activeWALs[path]
+	b.walActiveMu.Unlock()
+	return ok
+}
+
 func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []byte) error {
-	b.walMu.Lock()
-	defer b.walMu.Unlock()
 	// Durability: signal-cli ACKs the batch to Signal's servers as it
-	// streams it to stdout. Persist each batch with envelopes to its own
-	// per-batch WAL file so live processing never appends to or deletes a
-	// prior process's startup WAL (even if startup replay is still waiting for
-	// contacts or hit a read error). Bare-fragment-only batches skip the WAL.
+	// streams it to stdout. Register and persist each batch with envelopes to
+	// its own per-batch WAL file immediately (never blocking behind startup
+	// WAL replay, and never appending to or deleting a prior process's WAL).
+	// Bare-fragment-only batches skip the WAL.
 	walPath := b.newBatchWALPath()
 	wroteWAL := false
 	if receiveOutputHasEnvelopes(output) {
+		b.registerActiveWAL(walPath)
+		defer b.unregisterActiveWAL(walPath)
 		if err := appendReceiveWAL(walPath, account, output); err != nil {
 			b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
 		} else {
@@ -2785,22 +2831,23 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
-	b.walMu.Lock()
-	defer b.walMu.Unlock()
 	paths := []string{b.receiveWALPath()}
 	if dirEntries, err := os.ReadDir(b.configDir); err == nil {
 		for _, entry := range dirEntries {
-			if entry.IsDir() {
+			if !entry.Type().IsRegular() {
 				continue
 			}
 			name := entry.Name()
-			if strings.HasPrefix(name, "signal-receive-wal.") && strings.HasSuffix(name, ".ndjson") {
+			if signalBatchWALFilePat.MatchString(name) {
 				paths = append(paths, filepath.Join(b.configDir, name))
 			}
 		}
 	}
 	replayed := 0
 	for _, path := range paths {
+		if b.isActiveWAL(path) {
+			continue
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			if !os.IsNotExist(err) {

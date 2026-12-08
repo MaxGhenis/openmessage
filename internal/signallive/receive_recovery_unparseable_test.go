@@ -325,6 +325,17 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		if status == nil || status.TruncatedCount != 2 || status.PendingCount != 0 || status.FragmentCount != 0 {
 			t.Fatalf("receive recovery status = %+v, want 2 truncated, 0 pending, 0 fragments", status)
 		}
+		extraCutoff := "{\n  \"extra\": true,\n  \"envelope\": {\"timestamp\": 1700000000\n"
+		if !receiveOutputHasEnvelopes([]byte(extraCutoff)) {
+			t.Fatal("receiveOutputHasEnvelopes() = false, want true for cut-off multiline envelope with extra key first")
+		}
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(extraCutoff)); err != nil {
+			t.Fatalf("handleReceiveOutput(extra-key cutoff): %v", err)
+		}
+		status = bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 3 || status.PendingCount != 0 || status.FragmentCount != 0 {
+			t.Fatalf("receive recovery status after extra-key cutoff = %+v, want 3 truncated, 0 pending, 0 fragments", status)
+		}
 	})
 
 	t.Run("oversized recovery queue record does not hide later records in status or replay", func(t *testing.T) {
