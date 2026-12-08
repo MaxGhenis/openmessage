@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/rs/zerolog"
 )
 
@@ -196,11 +198,85 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 			t.Fatalf("receive recovery status = %+v, want 1 pending unmarshal_failed", status)
 		}
 	})
+	t.Run("cut-off multiline envelope ending inside a string does not swallow the next complete envelope", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalNow := now
+		defer func() { now = originalNow }()
+		now = func() time.Time { return time.UnixMilli(1700000000900) }
+		bridge.lastReceiveRecoveryAt = now().UnixMilli()
+
+		var seen int
+		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
+
+		output := "{\n\"envelope\":{\"dataMessage\":{\"message\":\"cut off mid string\n" +
+			`{"envelope":{"source":"+15551234567","timestamp":1700000000901,"dataMessage":{"message":"next complete"}}}` + "\n"
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		if seen != 1 {
+			t.Fatalf("observed %d complete envelopes, want 1", seen)
+		}
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 0 || status.FragmentCount != 0 {
+			t.Fatalf("receive recovery status = %+v, want 1 truncated, 0 pending, 0 fragments", status)
+		}
+	})
+
+	t.Run("valid multiline envelope with compact nested object line is not split", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+		var seen int
+		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
+
+		output := "{\n  \"envelope\": {\n    \"source\": \"+15551234567\",\n    \"timestamp\": 1700000000902,\n    \"dataMessage\": {\n      \"attachments\": [\n        {\"id\":\"att-1\",\"contentType\":\"image/jpeg\"}\n      ]\n    }\n  }\n}\n"
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		if seen != 1 {
+			t.Fatalf("observed %d envelopes, want 1", seen)
+		}
+		if status := bridge.receiveRecoveryStatus(); status != nil {
+			t.Fatalf("receive recovery status = %+v, want nil", status)
+		}
+	})
+
+	t.Run("drainReceiveWAL replays envelopes past an oversized entry", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+		var seen int
+		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
+
+		hugePayload := `{"envelope":{"source":"+15551234567","timestamp":1700000000910,"dataMessage":{"message":"` + strings.Repeat("x", 2*1024*1024+1024) + `"}}}`
+		nextPayload := `{"envelope":{"source":"+15551234567","timestamp":1700000000911,"dataMessage":{"message":"after huge"}}}`
+		if err := appendReceiveWAL(bridge.receiveWALPath(), "+15551230000", []byte(hugePayload+"\n"+nextPayload+"\n")); err != nil {
+			t.Fatalf("appendReceiveWAL(): %v", err)
+		}
+		bridge.drainReceiveWAL("+15551230000")
+		if seen != 2 {
+			t.Fatalf("drainReceiveWAL replayed %d envelopes, want 2", seen)
+		}
+	})
 }
 
 func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *testing.T) {
 	if !isSignalIdleReceiveTimeout(context.DeadlineExceeded, true, []byte("{\n")) {
 		t.Fatal("lone brace on deadline timeout should classify as idle")
+	}
+	if !isSignalIdleReceiveTimeout(context.DeadlineExceeded, true, []byte("{\n[SIGTERM handler] INFO  Shutdown - Received SIGTERM signal, shutting down ...\n")) {
+		t.Fatal("lone brace with routine SIGTERM shutdown notice on deadline timeout should classify as idle")
 	}
 	if isSignalIdleReceiveTimeout(context.DeadlineExceeded, true, []byte("{\nERROR disconnected\n")) {
 		t.Fatal("deadline timeout with stderr error text must not classify as idle")
@@ -236,9 +312,10 @@ func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *test
 	runSignalCLIReceive = func(callCtx context.Context, configDir string, args ...string) ([]byte, []byte, error) {
 		n := polls.Add(1)
 		if n <= 4 {
-			// Four consecutive timed-out polls returning only "{" would exceed
-			// receiveFailureLimit (3) if not classified as idle.
-			return []byte("{\n"), nil, context.DeadlineExceeded
+			// Four consecutive timed-out polls returning only "{" + routine
+			// SIGTERM shutdown notice would exceed receiveFailureLimit (3) if
+			// not classified as idle.
+			return []byte("{\n"), []byte("[SIGTERM handler] INFO  Shutdown - Received SIGTERM signal, shutting down ...\n"), context.DeadlineExceeded
 		}
 		if n == 5 {
 			// Failed (non-canceled) receive with lone brace + stderr warning must

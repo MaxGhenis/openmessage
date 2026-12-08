@@ -144,11 +144,15 @@ func receiveOutputHasFragments(output []byte) bool {
 }
 
 // receiveOutputIsEmptyOrFragments reports whether output holds no non-blank
-// diagnostic or envelope content beyond bare fragments.
+// diagnostic or envelope content beyond bare fragments and signal-cli's
+// routine SIGTERM shutdown notice.
 func receiveOutputIsEmptyOrFragments(output []byte) bool {
 	for _, entry := range coalesceReceiveOutput(output) {
 		entry = bytes.TrimSpace(entry)
 		if len(entry) == 0 {
+			continue
+		}
+		if signalShutdownNoticePat.Match(entry) {
 			continue
 		}
 		if entry[0] != '{' || !receiveLineFragment(entry) {
@@ -185,6 +189,8 @@ var (
 	signalStackLinePrefix      = regexp.MustCompile(`^(at|Caused by:)\s+([A-Za-z0-9_$.]+)`)
 	signalDottedStackPrefix    = regexp.MustCompile(`^(at|Caused by:)\s+([a-z][a-z0-9_]*\.[A-Za-z0-9_$.]+)`)
 	signalEnvelopeFieldLinePat = regexp.MustCompile(`^"(envelope|account|result)"\s*:`)
+	signalTopLevelEnvelopePat  = regexp.MustCompile(`^\{\s*"(envelope|account|result)"\s*:`)
+	signalShutdownNoticePat    = regexp.MustCompile(`^(?:\[[^\]]+\]\s+)?(?:TRACE|DEBUG|INFO)\s+Shutdown\s+-\s+Received SIGTERM signal\b`)
 )
 
 // coalesceReceiveOutput splits receive output into logical entries. Normally
@@ -212,22 +218,22 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 		}
 		block := [][]byte{trimmed}
 		depth := 1
-		inString := false
-		escaped := false
 		k := next
 		for ; k < len(rawLines); k++ {
 			line := bytes.TrimSpace(rawLines[k])
 			if len(line) == 0 {
 				continue
 			}
-			if !inString && (signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) || bytes.HasPrefix(line, []byte(`{"`))) {
+			if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) || signalTopLevelEnvelopePat.Match(line) {
 				break
 			}
 			block = append(block, line)
-			var delta int
-			delta, inString, escaped = jsonBraceDelta(line, inString, escaped)
+			delta, inString, _ := jsonBraceDelta(line, false, false)
 			depth += delta
-			if depth <= 0 {
+			// Valid JSON strings cannot span raw newlines; an unterminated
+			// string at end-of-line means this envelope was cut off mid-write,
+			// so stop here instead of swallowing the next line.
+			if inString || depth <= 0 {
 				k++
 				break
 			}
@@ -732,6 +738,7 @@ type Bridge struct {
 	mu         sync.RWMutex
 	commandMu  commandGate
 	recoveryMu sync.Mutex
+	walMu      sync.Mutex
 
 	store     *db.Store
 	logger    zerolog.Logger
@@ -2539,17 +2546,22 @@ func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
 }
 
 func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []byte) error {
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
 	// Durability: signal-cli ACKs the batch to Signal's servers as it
 	// streams it to stdout. If we crash between reading `output` and
 	// committing the DB rows, those messages are gone from the server
-	// forever. Persist the raw batch to a write-ahead log before we
-	// process any of it; drainReceiveWAL on startup replays anything
-	// we didn't finish processing cleanly. DB writes are idempotent
-	// (source_id uniqueness), so replay is safe even for lines we did
-	// commit before the crash.
+	// forever. Persist batches containing envelopes to a write-ahead log
+	// before processing; bare-fragment-only batches carry no envelopes and
+	// skip the WAL so startup replay never races or double-counts them.
 	walPath := b.receiveWALPath()
-	if err := appendReceiveWAL(walPath, account, output); err != nil {
-		b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
+	wroteWAL := false
+	if receiveOutputHasEnvelopes(output) {
+		if err := appendReceiveWAL(walPath, account, output); err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
+		} else {
+			wroteWAL = true
+		}
 	}
 
 	failures := parseAttachmentDownloadFailures(output)
@@ -2586,7 +2598,9 @@ func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []
 	}
 	logFragments("end")
 	// All entries processed (or quarantined to recovery). Drop the WAL.
-	_ = os.Remove(walPath)
+	if wroteWAL {
+		_ = os.Remove(walPath)
+	}
 	return nil
 }
 
@@ -2642,6 +2656,8 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
 	path := b.receiveWALPath()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -2654,11 +2670,11 @@ func (b *Bridge) drainReceiveWAL(account string) {
 		_ = os.Remove(path)
 		return
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	// Split directly rather than using bufio.Scanner so a coalesced multi-line
+	// entry larger than 2 MiB never truncates replay and drops later records.
 	var records []signalReceiveRecoveryRecord
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
 			continue
 		}
