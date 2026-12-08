@@ -98,6 +98,22 @@ final class AdoptedBackendProcessTests: XCTestCase {
         XCTAssertEqual(controller.terminate(adopted), .permissionDenied)
     }
 
+    func testPIDReuseBetweenInspectAndSignalIsRejected() {
+        var signaled = false
+        let controller = AdoptedBackendController(
+            inspect: { _ in self.adopted },
+            verifyStartTime: { _ in (sec: 1_700_000_999, usec: 0) },
+            sendSignal: { _, _ in
+                signaled = true
+                return (0, 0)
+            },
+            matchesCommand: { $0.contains("openmessage serve") }
+        )
+
+        XCTAssertEqual(controller.terminate(adopted), .alreadyExited)
+        XCTAssertFalse(signaled, "must not signal if kernel start time changed after command inspection")
+    }
+
     func testLiveProcessStartTimeReadsCurrentProcess() {
         let start = AdoptedBackendController.processStartTime(for: getpid())
         XCTAssertNotNil(start)

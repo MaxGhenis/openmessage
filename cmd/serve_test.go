@@ -64,12 +64,14 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 		name      string
 		args      []string
 		v2Primary bool
+		omitStore bool
 	}{
-		{"web", []string{"--web"}, false},
-		{"sse", []string{"--mcp-sse"}, false},
-		{"standalone stdio", []string{"--mcp-stdio", "--transports"}, false},
-		{"web without transports", []string{"--web", "--no-transports"}, false},
-		{"v2 primary held lock before runtime check", []string{"--web"}, true},
+		{"web", []string{"--web"}, false, false},
+		{"sse", []string{"--mcp-sse"}, false, false},
+		{"standalone stdio", []string{"--mcp-stdio", "--transports"}, false, false},
+		{"web without transports", []string{"--web", "--no-transports"}, false, false},
+		{"v2 primary held lock before runtime check", []string{"--web"}, true, false},
+		{"v2 primary held lock with missing store", []string{"--web"}, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -83,31 +85,33 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 				t.Setenv("OPENMESSAGES_V2_PRIMARY", "1")
 			}
 			v2Dir := filepath.Join(dataDir, "v2")
-			if err := os.MkdirAll(v2Dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			storePath := filepath.Join(v2Dir, "store.sqlite3")
-			store, err := sqlite.Open(storePath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
-			}
-			// Undo the v11 index migration so this store can be upgraded from v10.
-			database, err := sql.Open("sqlite", storePath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = database.Exec(`
-				DROP INDEX messages_account_direction_time_idx;
-				DROP INDEX messages_time_idx;
-				DROP INDEX outbox_local_message_idx;
-				DELETE FROM schema_migrations WHERE version > 10;
-				PRAGMA user_version = 10;
-			`)
-			if err := errors.Join(err, database.Close()); err != nil {
-				t.Fatal(err)
+			if !tt.omitStore {
+				if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				store, err := sqlite.Open(storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// Undo the v11 index migration so this store can be upgraded from v10.
+				database, err := sql.Open("sqlite", storePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = database.Exec(`
+					DROP INDEX messages_account_direction_time_idx;
+					DROP INDEX messages_time_idx;
+					DROP INDEX outbox_local_message_idx;
+					DELETE FROM schema_migrations WHERE version > 10;
+					PRAGMA user_version = 10;
+				`)
+				if err := errors.Join(err, database.Close()); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
@@ -124,8 +128,12 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(dataDir, "messages.db")); !os.IsNotExist(err) {
 				t.Errorf("refused startup touched the legacy store (stat error: %v)", err)
 			}
-			if got := ledgerVersionCount(t, storePath); got != 10 {
-				t.Errorf("migration ledger has %d rows after refusal, want 10", got)
+			if !tt.omitStore {
+				if got := ledgerVersionCount(t, storePath); got != 10 {
+					t.Errorf("migration ledger has %d rows after refusal, want 10", got)
+				}
+			} else if _, err := os.Stat(storePath); !os.IsNotExist(err) {
+				t.Errorf("refused startup created missing v2 store (stat error: %v)", err)
 			}
 		})
 	}

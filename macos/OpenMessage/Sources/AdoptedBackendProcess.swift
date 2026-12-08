@@ -21,12 +21,29 @@ enum AdoptedBackendStopResult: Equatable {
 
 struct AdoptedBackendController {
     typealias InspectProcess = (_ pid: pid_t) -> AdoptedBackendIdentity?
+    typealias VerifyStartTime = (_ pid: pid_t) -> (sec: UInt64, usec: UInt64)?
     typealias SendSignal = (_ pid: pid_t, _ sig: Int32) -> (rc: Int32, err: Int32)
     typealias MatchesCommand = (_ command: String) -> Bool
 
     let inspect: InspectProcess
+    let verifyStartTime: VerifyStartTime
     let sendSignal: SendSignal
     let matchesCommand: MatchesCommand
+
+    init(
+        inspect: @escaping InspectProcess,
+        verifyStartTime: VerifyStartTime? = nil,
+        sendSignal: @escaping SendSignal,
+        matchesCommand: @escaping MatchesCommand
+    ) {
+        self.inspect = inspect
+        self.verifyStartTime = verifyStartTime ?? { pid in
+            guard let current = inspect(pid) else { return nil }
+            return (current.startTimeSec, current.startTimeUsec)
+        }
+        self.sendSignal = sendSignal
+        self.matchesCommand = matchesCommand
+    }
 
     /// Returns true only when the exact adopted process (same PID, kernel start
     /// timestamp, and matching OpenMessage backend command) is still running.
@@ -40,11 +57,19 @@ struct AdoptedBackendController {
             && matchesCommand(current.command)
     }
 
-    /// Revalidates process identity before sending SIGTERM so a reused PID can
-    /// never be signaled. Reports EPERM explicitly so callers don't mistake
-    /// permission failure for a shutdown timeout.
+    /// Revalidates process identity and performs a final direct-kernel start-time
+    /// check (no subprocess fork) immediately before sending SIGTERM. Darwin lacks
+    /// an atomic pidfd-signal syscall, so the fast kernel re-check minimizes the
+    /// PID-reuse window to microseconds. Reports EPERM explicitly so callers don't
+    /// mistake permission failure for a shutdown timeout.
     func terminate(_ adopted: AdoptedBackendIdentity) -> AdoptedBackendStopResult {
         guard isSameProcessRunning(adopted) else {
+            return .alreadyExited
+        }
+        guard let latestStart = verifyStartTime(adopted.pid),
+              latestStart.sec == adopted.startTimeSec,
+              latestStart.usec == adopted.startTimeUsec
+        else {
             return .alreadyExited
         }
         let result = sendSignal(adopted.pid, SIGTERM)
@@ -80,7 +105,9 @@ struct AdoptedBackendController {
             inspect: { pid in
                 guard let start = processStartTime(for: pid),
                       let command = commandLine(pid),
-                      !command.isEmpty
+                      !command.isEmpty,
+                      let confirmedStart = processStartTime(for: pid),
+                      confirmedStart == start
                 else {
                     return nil
                 }
@@ -90,6 +117,9 @@ struct AdoptedBackendController {
                     startTimeUsec: start.usec,
                     command: command
                 )
+            },
+            verifyStartTime: { pid in
+                processStartTime(for: pid)
             },
             sendSignal: { pid, sig in
                 errno = 0
