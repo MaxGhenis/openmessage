@@ -6355,17 +6355,57 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
 });
 
 test('retries transient conversation/draft refresh failures and ignores stale conversation responses while SSE stays healthy', async ({ page }) => {
-  await page.reload();
-  await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh);
-  await openConversation(page, 'Sarah Chen');
-
-  // Track SSE reconnects — the stream must remain healthy without reconnecting
-  // throughout both retry flows so follow-up fetches come strictly from retry
-  // backoff rather than SSE reconnect recovery.
-  let sseReconnects = 0;
-  page.on('request', req => {
-    if (req.url().includes('/api/events')) sseReconnects += 1;
+  // Install a controlled healthy EventSource so background SSE events from
+  // other parallel tests cannot confound retry counts or mask stale renders.
+  await page.addInitScript(() => {
+    window.__mockSSEConnections = 0;
+    window.__mockSSEOpened = false;
+    class HealthyMockEventSource {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.listeners = new Map();
+        this.onopen = null;
+        this.onerror = null;
+        window.__mockSSEConnections += 1;
+        setTimeout(() => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          window.__mockSSEOpened = true;
+          if (typeof this.onopen === 'function') this.onopen(new Event('open'));
+          this._hb = setInterval(() => {
+            if (this.readyState !== 1) return;
+            const handlers = this.listeners.get('heartbeat') || [];
+            handlers.forEach(fn => fn({ data: '{}' }));
+          }, 500);
+        }, 0);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      removeEventListener(type, fn) {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      close() {
+        this.readyState = 2;
+        if (this._hb) clearInterval(this._hb);
+      }
+    }
+    HealthyMockEventSource.CONNECTING = 0;
+    HealthyMockEventSource.OPEN = 1;
+    HealthyMockEventSource.CLOSED = 2;
+    window.EventSource = HealthyMockEventSource;
   });
+
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh && window.__mockSSEOpened === true);
+  await openConversation(page, 'Sarah Chen');
+  // Let initial onopen / openConversation fetches settle before intercepting.
+  await page.waitForTimeout(300);
 
   let convoFetches = 0;
   let markSecondHeld = null;
@@ -6445,5 +6485,5 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
   await expect.poll(() => draftFetches, { timeout: 5000 }).toBe(2);
   await expect(page.locator('#messages-area textarea.draft-text')).toHaveValue(recoveredDraft);
-  expect(sseReconnects).toBe(0);
+  expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
