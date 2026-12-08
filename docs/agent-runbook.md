@@ -542,10 +542,11 @@ span. Draft #231 proposes keeping the local imports off on v2-primary.
 ## How open web UIs learn about changes (v2-primary)
 
 Every open tab, the macOS app's embedded UI included, listens on `/api/events`.
-Each coarse `messages` or `conversations` event makes it refetch its
-conversation list, its open thread with drafts, and the outbox. On a
-v2-primary install `PrimaryNotifier` (`internal/v2wire/notifier.go`) sends
-those events:
+A `conversations` event refetches the conversation list and outbox; the paired
+`messages` event refetches the conversation list, outbox, and open thread with
+its drafts (failed refreshes retry with exponential backoff even while the SSE
+stream stays healthy). On a v2-primary install `PrimaryNotifier`
+(`internal/v2wire/notifier.go`) sends those events:
 
 - at once, when a send changes state or an ingest batch lands;
 - otherwise on a 5 s tick, but only if `PRAGMA data_version` moved on
@@ -557,8 +558,8 @@ those events:
 Until 2026-10-09 the notifier published on every 5 s tick whether or not
 anything had changed, so each open tab refetched everything every 5 s while
 idle. The stream does not depend on those events to stay alive: the handler
-sends its own `heartbeat` every 25 s, and the UI reconnects only after 45 s
-with no event at all.
+sends its own `heartbeat` every 25 s, and the UI reconnects after 45 s on a
+silent stream (or sooner on an explicit SSE error).
 
 If a tab stays stale well past 5 s after a write, look in the daemon log for
 `cannot read a store revision`. A probe that cannot read fails open: it

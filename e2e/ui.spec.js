@@ -6353,3 +6353,82 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   await expect(page.locator('#context-menu .context-menu-item[data-action="download-media"]')).toBeDisabled();
   await page.keyboard.press('Escape');
 });
+
+test('retries transient conversation/draft refresh failures and ignores stale conversation responses while SSE stays healthy', async ({ page }) => {
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.scheduleConversationsRefresh);
+  await openConversation(page, 'Sarah Chen');
+
+  // Keep SSE connected and healthy, then fail the first post-invalidation
+  // conversations fetch and verify exponential-backoff retry recovers the
+  // updated preview without waiting for SSE reconnect. Also verify an
+  // out-of-order delayed response cannot overwrite fresher data, and that a
+  // transient /api/drafts 500 retries and renders the recovered draft.
+  let convoFetches = 0;
+  let releaseDelayedSecond = null;
+  let thirdResponded = false;
+  const updatedPreview = `Recovered preview ${Date.now()}`;
+  const stalePreview = `Stale preview ${Date.now()}`;
+
+  await page.route('**/api/conversations?limit=200', async route => {
+    convoFetches += 1;
+    if (convoFetches === 1) {
+      return route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'transient failure' }),
+      });
+    }
+    const resp = await route.fetch();
+    const list = await resp.json();
+    if (convoFetches === 2) {
+      await new Promise(resolve => { releaseDelayedSecond = resolve; });
+      const stale = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: stalePreview } : c);
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(stale) });
+    }
+    const fresh = list.map(c => c.Name === 'Sarah Chen' ? { ...c, LastMessagePreview: updatedPreview } : c);
+    thirdResponded = true;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(fresh) });
+  });
+
+  // Trigger an SSE-style conversations refresh (hits 500 -> schedules retry #2).
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
+  await expect.poll(() => convoFetches, { timeout: 5000 }).toBe(2);
+
+  // While retry #2 is in-flight, trigger a fresher #3 refresh and let it commit.
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleConversationsRefresh(0));
+  await expect.poll(() => thirdResponded, { timeout: 5000 }).toBe(true);
+  await expect(page.locator('#convo-list')).toContainText(updatedPreview);
+
+  // Release the slower older #2 response; generation guard must ignore it.
+  if (releaseDelayedSecond) releaseDelayedSecond();
+  await page.waitForTimeout(200);
+  await expect(page.locator('#convo-list')).toContainText(updatedPreview);
+  await expect(page.locator('#convo-list')).not.toContainText(stalePreview);
+
+  // Now fail the first /api/drafts fetch on thread refresh and verify backoff
+  // retry recovers and renders the draft while SSE stays uninterrupted.
+  let draftFetches = 0;
+  const recoveredDraft = `Recovered draft ${Date.now()}`;
+  await page.route('**/api/drafts?*', async route => {
+    draftFetches += 1;
+    if (draftFetches === 1) {
+      return route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'transient drafts failure' }),
+      });
+    }
+    const url = new URL(route.request().url());
+    const convoId = url.searchParams.get('conversation_id') || 'conv1';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ DraftID: 'draft-retry-1', ConversationID: convoId, Body: recoveredDraft, CreatedAt: Date.now() }]),
+    });
+  });
+
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+  await expect.poll(() => draftFetches, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('#messages-area')).toContainText(recoveredDraft);
+});

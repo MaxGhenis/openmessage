@@ -137,12 +137,35 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	s := &Store{db: db, path: dsn}
+	openedPath := mainDatabaseFile(db)
+	if openedPath == "" {
+		openedPath = dsn
+	}
+	s := &Store{db: db, path: openedPath}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
+}
+
+func mainDatabaseFile(database *sql.DB) string {
+	rows, err := database.Query("PRAGMA database_list")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
 }
 
 // withImmediateWriteTransactions makes modernc.org/sqlite start each writable

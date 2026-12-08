@@ -6366,8 +6366,12 @@ body::after {
   let selectionMode = false;
   const selectedIds = new Set();
   let conversationsRefreshTimer = null;
+  let conversationsFetchGeneration = 0;
+  let conversationsCommittedGeneration = 0;
+  let conversationsRefreshFailures = 0;
   let outboxRefreshTimer = null;
   let outboxRequestID = 0;
+  let outboxRefreshFailures = 0;
   let outboxRows = [];
   const scheduledV2IntentKeys = new Map();
   const sendAgainKeys = new Map();
@@ -6380,6 +6384,8 @@ body::after {
   let streamStaleTimer = null;
   let lastStreamActivity = 0;
   let threadRefreshTimer = null;
+  let threadRefreshFailures = 0;
+  let lastDraftsFetchFailed = false;
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -12244,11 +12250,24 @@ body::after {
     return draft.Body || '';
   }
 
+  function refreshRetryDelayMs(failures) {
+    return Math.min(1000 * Math.pow(2, Math.max(0, failures - 1)), 15000);
+  }
+
   async function fetchDrafts(convoId) {
     try {
-      return await fetchJSON(`/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`);
+      const drafts = await fetchJSON(`/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`);
+      if (convoId === activeConvoId) {
+        lastDraftsFetchFailed = false;
+      }
+      return drafts;
     } catch (e) {
       console.error('Failed to load drafts:', e);
+      if (convoId === activeConvoId) {
+        lastDraftsFetchFailed = true;
+        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+        scheduleThreadRefresh(convoId, refreshRetryDelayMs(threadRefreshFailures));
+      }
       return loadedDrafts;
     }
   }
@@ -13345,6 +13364,9 @@ body::after {
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
+        if (!lastDraftsFetchFailed) {
+          threadRefreshFailures = 0;
+        }
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
@@ -13364,6 +13386,10 @@ body::after {
       }
       if (!older && isCurrentThread && !activeThreadHasCommitted && activeThreadPendingLoads === 0) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
+      }
+      if (!older && isCurrentThread && fetchGeneration >= activeThreadCommittedGeneration) {
+        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+        scheduleThreadRefresh(convoId, refreshRetryDelayMs(threadRefreshFailures));
       }
     } finally {
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -14295,6 +14321,7 @@ body::after {
       const response = await fetchJSON('/api/v1/outbox?limit=500');
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       outboxRows = Array.isArray(response) ? response : [];
+      outboxRefreshFailures = 0;
       setOutboxStatus('');
       renderOutboxTray();
       return outboxRows;
@@ -14302,6 +14329,8 @@ body::after {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       setOutboxStatus(userFacingErrorMessage(err, 'load outbox') || "Couldn't load the outbox.", true);
       renderOutboxTray();
+      outboxRefreshFailures = Math.min(outboxRefreshFailures + 1, 6);
+      scheduleOutboxRefresh(refreshRetryDelayMs(outboxRefreshFailures));
       return outboxRows;
     }
   }
@@ -16437,8 +16466,14 @@ body::after {
 
   // ─── Load Conversations ───
   async function loadConversations() {
+    const fetchGeneration = ++conversationsFetchGeneration;
     try {
       const convos = await fetchJSON('/api/conversations?limit=200');
+      if (fetchGeneration <= conversationsCommittedGeneration) {
+        return;
+      }
+      conversationsCommittedGeneration = fetchGeneration;
+      conversationsRefreshFailures = 0;
       renderConversations(convos);
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
@@ -16470,6 +16505,10 @@ body::after {
       }
     } catch (err) {
       console.error('Failed to load conversations:', err);
+      if (fetchGeneration === conversationsFetchGeneration) {
+        conversationsRefreshFailures = Math.min(conversationsRefreshFailures + 1, 6);
+        scheduleConversationsRefresh(refreshRetryDelayMs(conversationsRefreshFailures));
+      }
     }
   }
 
@@ -17481,6 +17520,12 @@ body::after {
       },
       renderAvatarElement(el, options = {}) {
         renderAvatarElement(el, options);
+      },
+      scheduleConversationsRefresh(delay = 0) {
+        scheduleConversationsRefresh(delay);
+      },
+      scheduleThreadRefresh(conversationId = '', delay = 0) {
+        scheduleThreadRefresh(conversationId, delay);
       },
       threadRenderStats() {
         return {
