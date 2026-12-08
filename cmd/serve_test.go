@@ -61,13 +61,15 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests := []struct {
-		name string
-		args []string
+		name      string
+		args      []string
+		v2Primary bool
 	}{
-		{"web", []string{"--web"}},
-		{"sse", []string{"--mcp-sse"}},
-		{"standalone stdio", []string{"--mcp-stdio", "--transports"}},
-		{"web without transports", []string{"--web", "--no-transports"}},
+		{"web", []string{"--web"}, false},
+		{"sse", []string{"--mcp-sse"}, false},
+		{"standalone stdio", []string{"--mcp-stdio", "--transports"}, false},
+		{"web without transports", []string{"--web", "--no-transports"}, false},
+		{"v2 primary held lock before runtime check", []string{"--web"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -76,6 +78,10 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 			t.Setenv("OPENMESSAGES_HOST", "127.0.0.1")
 			t.Setenv("OPENMESSAGES_PORT", port)
 			t.Setenv("OPENMESSAGES_V2_INGEST", "1")
+			if tt.v2Primary {
+				t.Setenv("OPENMESSAGES_V2_SEND", "1")
+				t.Setenv("OPENMESSAGES_V2_PRIMARY", "1")
+			}
 			v2Dir := filepath.Join(dataDir, "v2")
 			if err := os.MkdirAll(v2Dir, 0o700); err != nil {
 				t.Fatal(err)

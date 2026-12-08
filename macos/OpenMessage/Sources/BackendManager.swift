@@ -29,10 +29,11 @@ final class BackendManager: ObservableObject {
 
     private var launcher: BackendLauncherCore?
     private let processSpawner: any BackendProcessSpawning
-    /// PID of a backend we adopted instead of spawning (launcher == nil). Tracked
-    /// so stop()/quit can still terminate it — otherwise an orphan adopted on a
-    /// later launch would be unkillable by the app.
-    private var reusedBackendPID: pid_t?
+    /// Identity of a backend we adopted instead of spawning (launcher == nil).
+    /// Tracking kernel start time and command alongside PID ensures stop()/quit
+    /// never signal or wait on an unrelated process if macOS reuses the PID.
+    private var adoptedBackend: AdoptedBackendIdentity?
+    private var stopErrorMessage: String?
     private var stoppingBackend = false
     private let logger = Logger(subsystem: "com.openmessage.app", category: "Backend")
     private var healthCheckTask: Task<Void, Never>?
@@ -148,6 +149,12 @@ final class BackendManager: ObservableObject {
     /// the auto-restart path, so a restart doesn't trip `start()`'s running/
     /// starting guard.
     private func launchBackend() {
+        if let stopErrorMessage {
+            self.stopErrorMessage = nil
+            stoppingBackend = false
+            state = .error(stopErrorMessage)
+            return
+        }
         if !backendProcessIsDead() {
             guard stoppingBackend else { return }
             state = .starting
@@ -167,8 +174,9 @@ final class BackendManager: ObservableObject {
             return
         }
         stoppingBackend = false
+        stopErrorMessage = nil
         launcher = nil
-        reusedBackendPID = nil
+        adoptedBackend = nil
 
         migrateOldDataIfNeeded()
 
@@ -239,7 +247,7 @@ final class BackendManager: ObservableObject {
                     }
                 }
             }
-            reusedBackendPID = nil
+            adoptedBackend = nil
             startHealthCheck()
         } catch {
             if self.launcher === launcher {
@@ -255,10 +263,12 @@ final class BackendManager: ObservableObject {
         guard !pids.isEmpty else { return false }
         for pid in pids {
             guard pid > 0 else { continue }
-            guard let command = commandLine(for: pid), commandMatcher.isReusableBackendCommand(command) else { continue }
-            logger.info("Reusing existing backend pid \(pid): \(command, privacy: .public)")
+            guard let identity = adoptedController.inspect(pid),
+                  commandMatcher.isReusableBackendCommand(identity.command)
+            else { continue }
+            logger.info("Reusing existing backend pid \(pid): \(identity.command, privacy: .public)")
             launcher = nil
-            reusedBackendPID = pid
+            adoptedBackend = identity
             startHealthCheck()
             return true
         }
@@ -294,6 +304,14 @@ final class BackendManager: ObservableObject {
 
     private var commandMatcher: BackendCommandMatcher {
         BackendCommandMatcher(binaryPath: binaryPath)
+    }
+
+    private var adoptedController: AdoptedBackendController {
+        let matcher = commandMatcher
+        return AdoptedBackendController.live(
+            commandLine: { [weak self] pid in self?.commandLine(for: pid) },
+            matchesCommand: { matcher.isOpenMessageBackendCommand($0) }
+        )
     }
 
     private func waitForPortRelease() {
@@ -367,12 +385,25 @@ final class BackendManager: ObservableObject {
         connectionMonitorTask?.cancel()
         connectionMonitorTask = nil
         stoppingBackend = true
+        stopErrorMessage = nil
         if let launcher {
             launcher.terminate()
-        } else if let pid = reusedBackendPID {
-            // We adopted this backend rather than spawning it, so there's no
-            // Process handle — signal it by PID so it can still be stopped.
-            _ = Darwin.kill(pid, SIGTERM)
+        } else if let adopted = adoptedBackend {
+            // Revalidate identity before signaling so PID reuse never hits an
+            // unrelated process, and record EPERM instead of masking it as a timeout.
+            switch adoptedController.terminate(adopted) {
+            case .terminated:
+                break
+            case .alreadyExited:
+                adoptedBackend = nil
+                stoppingBackend = false
+            case .permissionDenied:
+                stopErrorMessage = "Could not stop existing backend (pid \(adopted.pid)): permission denied."
+                logger.error("Failed to stop adopted backend pid \(adopted.pid): permission denied")
+            case .signalFailed(let code):
+                stopErrorMessage = "Could not stop existing backend (pid \(adopted.pid)): signal error \(code)."
+                logger.error("Failed to stop adopted backend pid \(adopted.pid): errno \(code)")
+            }
         }
         state = .stopped
     }
@@ -389,11 +420,12 @@ final class BackendManager: ObservableObject {
             if case .timedOut = result {
                 _ = launcher.forceTerminateAndWait(timeout: 0.5)
             }
-        } else if let pid = reusedBackendPID {
-            _ = Darwin.kill(pid, SIGTERM)
+        } else if let adopted = adoptedBackend {
+            _ = adoptedController.terminate(adopted)
         }
         launcher = nil
-        reusedBackendPID = nil
+        adoptedBackend = nil
+        stopErrorMessage = nil
     }
 
     // ── Auto-restart plumbing ──
@@ -518,9 +550,11 @@ final class BackendManager: ObservableObject {
         if let process = launcher?.process {
             return !process.isRunning
         }
-        if let pid = reusedBackendPID {
+        if let adopted = adoptedBackend {
             // Stop may close the listener before the process releases its lock.
-            return Darwin.kill(pid, 0) != 0 && errno == ESRCH
+            // Re-verify PID + kernel start time + command so PID reuse is never
+            // mistaken for the original backend still running.
+            return !adoptedController.isSameProcessRunning(adopted)
         }
         return true
     }
