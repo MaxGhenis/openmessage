@@ -680,7 +680,11 @@ func storagePropertyConfig(t *testing.T, seed int64, cases, raceCases int) *quic
 		}
 		target(value)
 	}
-	t.Logf("replay: OPENMESSAGE_PROPERTY_SEED=%d OPENMESSAGE_PROPERTY_CASES=%d go test -run '^%s$'", seed, cases, t.Name())
+	raceFlag := ""
+	if raceDetectorEnabled {
+		raceFlag = " -race"
+	}
+	t.Logf("replay: OPENMESSAGE_PROPERTY_SEED=%d OPENMESSAGE_PROPERTY_CASES=%d go test%s ./internal/storage/sqlite -run '^%s$'", seed, cases, raceFlag, t.Name())
 	return &quick.Config{MaxCount: cases, Rand: rand.New(rand.NewSource(seed))}
 }
 

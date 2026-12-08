@@ -137,7 +137,9 @@ func TestFindMessageContentDuplicateMatchesModelProperty(t *testing.T) {
 		messageIDs := make([]string, len(scenario.rows))
 		remoteIDs := make([]string, len(scenario.rows))
 		for i, row := range scenario.rows {
-			id := fmt.Sprintf("%04d-%d", scenarioIndex, i)
+			// Assign IDs in reverse insertion order so equal-created_at_ms ties
+			// actually exercise ORDER BY created_at_ms ASC, message_id ASC.
+			id := fmt.Sprintf("%04d-%02d", scenarioIndex, len(scenario.rows)-1-i)
 			messageIDs[i] = "message-" + id
 			var sender *string
 			if row.sender {
@@ -259,6 +261,29 @@ func TestFindMessageContentDuplicateMatchesModelProperty(t *testing.T) {
 			}
 		}
 		return true
+	}
+	// Fixed scenarios exercise every mandatory coverage branch (including
+	// equal-created_at_ms tie-breaks in reverse insertion order) so short
+	// OPENMESSAGE_PROPERTY_CASES=1 replays and seed sweeps never fail on
+	// generator coverage alone.
+	fixed := []contentDuplicateScenario{
+		{rows: []contentDuplicateRow{
+			{conversation: 0, kind: contentDuplicateWaitingSend, incoming: false, sender: true, atMS: 1, body: "same", createdMS: 1},
+		}},
+		{rows: []contentDuplicateRow{
+			{conversation: 0, kind: contentDuplicateWaitingSend, incoming: false, sender: true, atMS: 1, body: "same", createdMS: 1},
+			{conversation: 0, kind: contentDuplicateBoundSend, incoming: false, sender: true, atMS: 1, body: "same", createdMS: 2},
+			{conversation: 0, kind: contentDuplicatePhoneRow, incoming: false, sender: true, atMS: 1, body: "same", createdMS: 2},
+		}},
+		{rows: []contentDuplicateRow{
+			{conversation: 0, kind: contentDuplicatePhoneRow, incoming: true, sender: false, atMS: 2, body: "tie", createdMS: 5},
+			{conversation: 0, kind: contentDuplicatePhoneRow, incoming: true, sender: false, atMS: 2, body: "tie", createdMS: 5},
+		}},
+	}
+	for _, scenario := range fixed {
+		if !property(scenario) {
+			t.Fatalf("fixed scenario %+v failed", scenario)
+		}
 	}
 	if err := quick.Check(property, repairPropertyConfig(t, 300, 100)); err != nil {
 		t.Fatal(err)
