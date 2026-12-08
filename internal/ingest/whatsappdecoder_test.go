@@ -705,6 +705,10 @@ func assertReactionDBRow(t *testing.T, path, messageID, key string, isSelf int, 
 	t.Helper()
 	db := openSQLiteInspector(t, path)
 	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
+		t.Fatal(err)
+	}
 	var gotCount int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM reactions WHERE message_id = ? AND reactor_key = ?`, messageID, key).Scan(&gotCount); err != nil {
 		t.Fatal(err)

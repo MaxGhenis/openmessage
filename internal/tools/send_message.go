@@ -13,6 +13,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 var (
@@ -27,7 +28,7 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		convResp, err := cli.GM.GetOrCreateConversation(&gmproto.GetOrCreateConversationRequest{
+		convResp, err := cli.GM.GetOrCreateConversation(context.Background(), &gmproto.GetOrCreateConversationRequest{
 			Numbers: app.NewContactNumbers([]string{phone}),
 		})
 		if err != nil {
@@ -40,7 +41,7 @@ var (
 		if cli == nil {
 			return nil, fmt.Errorf(app.ErrNotConnected)
 		}
-		return cli.GM.SendMessage(payload)
+		return cli.GM.SendMessage(context.Background(), payload)
 	}
 )
 
@@ -86,10 +87,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				return errorResult(err.Error()), nil
 			}
 			if v2 != nil {
-				if err := ensureDirectConversationExists(a, conversationID, "whatsapp", name, number, isGroup, time.Now().UnixMilli()); err != nil {
+				targetID := conversationID
+				if v2.V2Primary {
+					var participants []v2wire.ParticipantSeed
+					if !isGroup {
+						peerRaw := v2wire.NormalizeWhatsAppSeedPeer(conversationID)
+						if peerRaw != "" {
+							participants = append(participants, v2wire.ParticipantSeed{Raw: peerRaw, Name: name})
+						}
+					}
+					ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
+						Platform:             "whatsapp",
+						RemoteConversationID: conversationID,
+						Title:                name,
+						IsGroup:              isGroup,
+						Participants:         participants,
+					})
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured.ConversationID
+				} else if err := ensureDirectConversationExists(a, conversationID, "whatsapp", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, conversationID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			msg, err := sendWhatsAppText(a, conversationID, message, "")
 			if err != nil {
@@ -109,18 +130,35 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 					SourcePlatform: "whatsapp",
 					IsGroup:        isGroup,
 				},
-				"message": summarizeMessage(msg),
-			}, fmt.Sprintf("Message sent to %s: %s", name, message)), nil
+				"message": summarizeSentMessage(msg),
+			}, fmt.Sprintf("Message sent to %s", name)), nil
 		case "signal":
 			conversationID, name, number, isGroup, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			if v2 != nil {
-				if err := ensureDirectConversationExists(a, conversationID, "signal", name, number, isGroup, time.Now().UnixMilli()); err != nil {
+				targetID := conversationID
+				if v2.V2Primary {
+					var participants []v2wire.ParticipantSeed
+					if !isGroup && number != "" {
+						participants = append(participants, v2wire.ParticipantSeed{Raw: number, Name: name})
+					}
+					ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
+						Platform:             "signal",
+						RemoteConversationID: conversationID,
+						Title:                name,
+						IsGroup:              isGroup,
+						Participants:         participants,
+					})
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured.ConversationID
+				} else if err := ensureDirectConversationExists(a, conversationID, "signal", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, conversationID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			msg, err := sendSignalText(a, conversationID, message, "")
 			if err != nil {
@@ -140,8 +178,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 					SourcePlatform: "signal",
 					IsGroup:        isGroup,
 				},
-				"message": summarizeMessage(msg),
-			}, fmt.Sprintf("Message sent to %s: %s", name, message)), nil
+				"message": summarizeSentMessage(msg),
+			}, fmt.Sprintf("Message sent to %s", name)), nil
 		case "sms":
 			// Validate the recipient is a phone number before resolving it.
 			// Google's GetOrCreateConversation will otherwise normalize an
@@ -157,14 +195,24 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				}
 				return errorResult(fmt.Sprintf("failed to get/create conversation: %v", err)), nil
 			}
-			if conv == nil {
-				return errorResult("no conversation returned"), nil
+			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
+				return errorResult("no conversation ID returned by Google Messages"), nil
+			}
+			if v2 != nil {
+				targetID := conv.GetConversationID()
+				if v2.V2Primary {
+					ensured, err := ensureV2GoogleConversation(ctx, v2, conv, recipient)
+					if err != nil {
+						return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+					}
+					targetID = ensured
+				} else if err := upsertGoogleConversation(a, conv); err != nil {
+					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+				}
+				return submitV2Text(ctx, a, v2, args, targetID, message), nil
 			}
 			if err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
-			}
-			if v2 != nil {
-				return submitV2Text(ctx, a, v2, args, conv.GetConversationID(), message), nil
 			}
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 			payload := app.BuildSendPayload(conv.GetConversationID(), message, "", myParticipantID, simPayload)
@@ -203,8 +251,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			return structuredResult(map[string]any{
 				"ok":           true,
 				"conversation": summarizeConversation(persistedConv),
-				"message":      summarizeMessage(storedMsg),
-			}, fmt.Sprintf("Message sent to %s: %s", firstNonEmpty(conv.GetName(), recipient), message)), nil
+				"message":      summarizeSentMessage(storedMsg),
+			}, fmt.Sprintf("Message sent to %s", firstNonEmpty(conv.GetName(), recipient))), nil
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
@@ -228,14 +276,15 @@ func canonicalWhatsAppDirectConversation(recipient string) (conversationID, name
 		return "", "", "", false, fmt.Errorf("whatsapp recipient is required")
 	}
 	if strings.Contains(raw, "@") {
-		isGroup = strings.HasSuffix(raw, "@g.us")
-		if !isGroup && strings.HasSuffix(raw, "@s.whatsapp.net") {
-			number = "+" + strings.TrimSuffix(raw, "@s.whatsapp.net")
+		normalized := v2wire.NormalizeWhatsAppSeedPeer(raw)
+		isGroup = strings.HasSuffix(strings.ToLower(normalized), "@g.us")
+		if !isGroup && strings.HasPrefix(normalized, "+") {
+			number = normalized
 			name = number
-		} else {
-			name = raw
+			return "whatsapp:" + strings.TrimPrefix(normalized, "+") + "@s.whatsapp.net", name, number, false, nil
 		}
-		return "whatsapp:" + raw, name, number, isGroup, nil
+		name = normalized
+		return "whatsapp:" + strings.ToLower(normalized), name, number, isGroup, nil
 	}
 	digits := digitsOnly(raw)
 	if digits == "" {
@@ -338,6 +387,154 @@ func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
 		LastMessageTS:  lastTS,
 		SourcePlatform: "sms",
 	})
+}
+
+func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
+	if v2 == nil || v2.V2Store == nil {
+		return "", fmt.Errorf("v2 store is unavailable")
+	}
+	title := strings.TrimSpace(conv.GetName())
+	participants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants())+len(fallbackPhones))
+	providerPeerSet := make(map[string]struct{}, len(conv.GetParticipants()))
+	hasProviderPeer := false
+	// Match live Google ingest's exact wire-field precedence (raw ID.Number != ""
+	// before FormattedNumber) and fail closed on any ambiguous local-format phone
+	// number, whitespace ID, or incomplete group roster so seeded keys always
+	// match live ingest and partial group rows can never enter SQLite.
+	for _, p := range conv.GetParticipants() {
+		if p == nil {
+			continue
+		}
+		rawIDNumber := ""
+		if id := p.GetID(); id != nil {
+			rawIDNumber = id.GetNumber()
+		}
+		rawFormatted := p.GetFormattedNumber()
+		formatted := strings.TrimSpace(rawFormatted)
+		if !p.GetIsMe() && title == "" {
+			title = firstNonEmpty(p.GetFullName(), formatted, strings.TrimSpace(rawIDNumber))
+		}
+		wireRaw := rawIDNumber
+		if wireRaw == "" {
+			wireRaw = rawFormatted
+		}
+		if wireRaw == "" {
+			if !p.GetIsMe() && conv.GetIsGroupChat() {
+				return "", fmt.Errorf("Google Messages returned an incomplete group participant roster")
+			}
+			continue
+		}
+		_, formattedIsE164 := canonicalE164Phone(formatted)
+		canonical, ok := canonicalGoogleSeedParticipant(wireRaw, !p.GetIsMe() && !formattedIsE164)
+		if !ok {
+			if p.GetIsMe() {
+				continue
+			}
+			return "", fmt.Errorf("Google Messages returned an ambiguous non-E.164 participant address %q", wireRaw)
+		}
+		if !p.GetIsMe() {
+			hasProviderPeer = true
+			providerPeerSet[canonical] = struct{}{}
+		}
+		participants = append(participants, v2wire.ParticipantSeed{
+			Raw:    canonical,
+			Name:   p.GetFullName(),
+			IsSelf: p.GetIsMe(),
+		})
+	}
+	if conv.GetIsGroupChat() && hasProviderPeer && len(fallbackPhones) > 0 {
+		for _, phone := range fallbackPhones {
+			canonical, ok := canonicalE164Phone(phone)
+			if !ok {
+				return "", fmt.Errorf("group recipient %q must be canonical E.164", phone)
+			}
+			if _, present := providerPeerSet[canonical]; !present {
+				return "", fmt.Errorf("Google Messages group response omitted requested recipient %s", canonical)
+			}
+		}
+	}
+	hasPeer := hasProviderPeer
+	if !hasPeer {
+		for _, phone := range fallbackPhones {
+			canonical, ok := canonicalE164Phone(phone)
+			if !ok {
+				if conv.GetIsGroupChat() {
+					return "", fmt.Errorf("group recipient %q must be canonical E.164", phone)
+				}
+				continue
+			}
+			if title == "" {
+				title = canonical
+			}
+			participants = append(participants, v2wire.ParticipantSeed{
+				Raw:  canonical,
+				Name: title,
+			})
+			hasPeer = true
+		}
+	}
+	if !hasPeer {
+		return "", fmt.Errorf("Google Messages returned no verified participant identity")
+	}
+	ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: conv.GetConversationID(),
+		Title:                title,
+		IsGroup:              conv.GetIsGroupChat(),
+		// Never let an unverified caller fallback reactivate a displaced thread.
+		RosterIncomplete: !hasProviderPeer,
+		Participants:     participants,
+	})
+	if err != nil {
+		return "", err
+	}
+	return ensured.ConversationID, nil
+}
+
+// canonicalGoogleSeedParticipant accepts unambiguous canonical Google wire
+// addresses (E.164 phone numbers, emails, or short codes <= 6 digits when no
+// conflicting international FormattedNumber is present). Local-format phone
+// strings lacking a country code (e.g. "555-0104" or a 4-digit national number
+// alongside an E.164 FormattedNumber) return false so seeding fails closed.
+func canonicalGoogleSeedParticipant(raw string, allowShortCode bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if canonical, ok := canonicalE164Phone(trimmed); ok {
+		return canonical, true
+	}
+	if strings.Contains(trimmed, "@") {
+		return strings.ToLower(trimmed), true
+	}
+	if allowShortCode {
+		digits := digitsOnly(trimmed)
+		if digits != "" && digits == trimmed && len(digits) <= 6 {
+			return digits, true
+		}
+	}
+	return "", false
+}
+
+func canonicalE164Phone(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "+") {
+		return "", false
+	}
+	var digits strings.Builder
+	for _, r := range trimmed[1:] {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+		default:
+			return "", false
+		}
+	}
+	if digits.Len() < 7 || digits.Len() > 15 {
+		return "", false
+	}
+	return "+" + digits.String(), true
 }
 
 func firstNonEmpty(values ...string) string {

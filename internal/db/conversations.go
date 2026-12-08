@@ -75,6 +75,30 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 	return err
 }
 
+// InsertConversationIfAbsent inserts a legacy conversation only when no row
+// with the same conversation_id exists, preserving existing participants,
+// unread counts, and recency untouched. Reports whether a row was inserted.
+func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
+	if c.SourcePlatform == "" {
+		c.SourcePlatform = "sms"
+	}
+	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
+	notificationMode, _ := explicitNotificationMode(c.NotificationMode)
+	res, err := s.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+		ON CONFLICT(conversation_id) DO NOTHING
+	`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
 func (s *Store) GetConversation(id string) (*Conversation, error) {
 	c := &Conversation{}
 	err := s.db.QueryRow(`
@@ -91,6 +115,47 @@ func (s *Store) GetConversation(id string) (*Conversation, error) {
 
 func (s *Store) UpdateConversationTimestamp(id string, ts int64) error {
 	_, err := s.db.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, ts, id)
+	return err
+}
+
+// UpdateConversationMetadata updates conversation display metadata without
+// overwriting message recency timestamps, unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadata(id, name string, isGroup bool, participants, sourcePlatform string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, nil)
+}
+
+// UpdateConversationMetadataWithSubjectState updates conversation display metadata
+// and WhatsApp subject provenance without overwriting message recency timestamps,
+// unread counters, or user preferences.
+func (s *Store) UpdateConversationMetadataWithSubjectState(id, name string, isGroup bool, participants, sourcePlatform, subjectState string) error {
+	return s.execConversationMetadataUpdate(id, name, isGroup, participants, sourcePlatform, &subjectState)
+}
+
+func (s *Store) execConversationMetadataUpdate(id, name string, isGroup bool, participants, sourcePlatform string, subjectState *string) error {
+	if sourcePlatform == "" {
+		sourcePlatform = "sms"
+	}
+	setClause := "name = ?, is_group = ?, participants = ?, source_platform = ?"
+	args := []any{name, isGroup, participants, sourcePlatform}
+	if subjectState != nil {
+		setClause += ", subject_state = ?"
+		args = append(args, *subjectState)
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE conversations SET `+setClause+` WHERE conversation_id = ?`, args...)
+	return err
+}
+
+// GetConversationSubjectState returns the stored subject provenance marker for a conversation.
+func (s *Store) GetConversationSubjectState(id string) (string, error) {
+	var state string
+	err := s.db.QueryRow(`SELECT subject_state FROM conversations WHERE conversation_id = ?`, id).Scan(&state)
+	return state, err
+}
+
+// SetConversationSubjectState updates the stored subject provenance marker for a conversation.
+func (s *Store) SetConversationSubjectState(id, subjectState string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET subject_state = ? WHERE conversation_id = ?`, subjectState, id)
 	return err
 }
 

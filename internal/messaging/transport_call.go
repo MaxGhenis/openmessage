@@ -232,6 +232,7 @@ func callTransport[T any](
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	callCtx = bridge.WithTransportTimeout(callCtx, timeout)
 
 	started := s.clock.Now()
 	record := s.transport.begin(InFlightTransportCall{
