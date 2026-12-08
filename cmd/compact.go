@@ -83,8 +83,9 @@ type compactOutput struct {
 	// together, and SpaceProblem says where a dry run found too little.
 	RequiredFreeBytes uint64 `json:"required_free_bytes,omitempty"`
 	SpaceProblem      string `json:"space_problem,omitempty"`
-	NothingToDo       bool   `json:"nothing_to_do,omitempty"`
-	BackupPath        string `json:"backup_path,omitempty"`
+	NothingToDo    bool    `json:"nothing_to_do,omitempty"`
+	CheckpointOnly bool    `json:"checkpoint_only,omitempty"`
+	BackupPath     string  `json:"backup_path,omitempty"`
 	// Tables and Rows count what the digests compared: every ordinary
 	// table, the search index's among them.
 	Tables         int     `json:"tables,omitempty"`
@@ -195,10 +196,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 
 	if opts.apply {
 		lockPath := filepath.Join(dataDir, instanceLockName)
-		if lockInfo, err := os.Stat(lockPath); err == nil && os.SameFile(dbInfo, lockInfo) {
-			return out, newBackupError(preflightExitCode, "instance lock path %s resolves to the legacy database file; refusing to modify it", lockPath)
-		}
-		lock, err := acquireInstanceLock(lockPath, instanceLockRecord{
+		lock, err := acquireInstanceLockExcluding(lockPath, instanceLockRecord{
 			PID:           os.Getpid(),
 			Process:       "openmessage compact",
 			StartedAt:     createdAt.Format(time.RFC3339),
@@ -206,7 +204,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 			Commit:        deps.commit,
 			CanonicalPath: dataDir,
 			ProbeURL:      deps.probeURL,
-		})
+		}, dbInfo)
 		if err != nil {
 			if errors.Is(err, errInstanceLockHeld) {
 				return out, newBackupError(refusedRunningExitCode, "OpenMessage state is in use: %s is locked; quit the app and retry", filepath.Join(dataDir, instanceLockName))
@@ -233,40 +231,49 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 			out.NothingToDo = true
 			return out, nil
 		}
-		// Already incremental with no free pages; only a TRUNCATE checkpoint is
-		// needed to finish shrinking the file or emptying the WAL, which needs
-		// no backup or temporary VACUUM copy.
-		if !opts.apply {
+		// Only take the checkpoint-only fast path when there is actually a
+		// non-empty WAL to checkpoint. If the WAL is already empty while the
+		// main file is physically larger than its logical page count, a
+		// checkpoint has no frames to backfill and a full VACUUM is required.
+		if before.WALBytes > 0 {
+			out.CheckpointOnly = true
+			if !opts.apply {
+				return out, nil
+			}
+			store, err := db.OpenMaintenance(path)
+			if err != nil {
+				return out, newBackupError(rewriteFailureExitCode, "open the legacy store for checkpoint: %w", err)
+			}
+			defer store.Close()
+			cp, err := store.CheckpointTruncate(ctx)
+			if err != nil {
+				return out, newBackupError(rewriteFailureExitCode, "checkpoint the legacy store: %w", err)
+			}
+			out.Applied = true
+			out.CheckpointBusy = cp.Busy
+			if err := store.Close(); err != nil {
+				return out, newBackupError(rewriteFailureExitCode, "close the checkpointed store: %w", err)
+			}
+			result, err := deps.quickCheck(path)
+			if err != nil {
+				return out, newBackupError(verificationFailureExitCode, "run quick_check on the checkpointed store: %w", err)
+			}
+			out.QuickCheck = result
+			if result != "ok" {
+				return out, newBackupError(verificationFailureExitCode, "the checkpointed store failed quick_check: %s", result)
+			}
+			after, err := readCompactFiles(ctx, path)
+			if err != nil {
+				return out, newBackupError(verificationFailureExitCode, "read the checkpointed store's pages: %w", err)
+			}
+			out.After = &after
+			if !cp.Busy && (after.WALBytes > 0 || after.FileBytes > after.Pages*after.PageSize) {
+				return out, newBackupError(verificationFailureExitCode,
+					"checkpoint finished without shrinking the store (main file %s for %d pages, WAL %s)",
+					formatByteCount(uint64(after.FileBytes)), after.Pages, formatByteCount(uint64(after.WALBytes)))
+			}
 			return out, nil
 		}
-		store, err := db.OpenMaintenance(path)
-		if err != nil {
-			return out, newBackupError(rewriteFailureExitCode, "open the legacy store for checkpoint: %w", err)
-		}
-		defer store.Close()
-		cp, err := store.CheckpointTruncate(ctx)
-		if err != nil {
-			return out, newBackupError(rewriteFailureExitCode, "checkpoint the legacy store: %w", err)
-		}
-		out.Applied = true
-		out.CheckpointBusy = cp.Busy
-		if err := store.Close(); err != nil {
-			return out, newBackupError(rewriteFailureExitCode, "close the checkpointed store: %w", err)
-		}
-		result, err := deps.quickCheck(path)
-		if err != nil {
-			return out, newBackupError(verificationFailureExitCode, "run quick_check on the checkpointed store: %w", err)
-		}
-		out.QuickCheck = result
-		if result != "ok" {
-			return out, newBackupError(verificationFailureExitCode, "the checkpointed store failed quick_check: %s", result)
-		}
-		after, err := readCompactFiles(ctx, path)
-		if err != nil {
-			return out, newBackupError(verificationFailureExitCode, "read the checkpointed store's pages: %w", err)
-		}
-		out.After = &after
-		return out, nil
 	}
 
 	backupDir := opts.backupDir
@@ -303,9 +310,14 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return out, newBackupError(backupFailureExitCode, "create backup parent directory %s: %w", parentDir, err)
 	}
-	if err := verifyTrustedBackupParent(parentDir); err != nil {
+	resolvedParent, err := verifyTrustedBackupParent(parentDir)
+	if err != nil {
 		return out, newBackupError(preflightExitCode, "%w", err)
 	}
+	// Use the symlink-free verified parent path for Mkdir, anchoring, and
+	// VACUUM INTO so no symlink ancestor lies between validation and SQLite's
+	// pathname open.
+	backupDir = filepath.Join(resolvedParent, filepath.Base(backupDir))
 	if err := os.Mkdir(backupDir, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return out, newBackupError(preflightExitCode, "backup directory already exists: %s (choose a new --backup-dir; compact never overwrites a backup)", backupDir)
@@ -480,32 +492,32 @@ func isSQLiteBusyError(err error) bool {
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
 }
 
-func verifyTrustedBackupParent(parentDir string) error {
+func verifyTrustedBackupParent(parentDir string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(parentDir)
 	if err != nil {
-		return fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
+		return "", fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
 	}
 	euid := uint32(os.Geteuid())
 	cur := resolved
 	for {
 		info, err := os.Stat(cur)
 		if err != nil {
-			return fmt.Errorf("stat backup ancestor directory %s: %w", cur, err)
+			return "", fmt.Errorf("stat backup ancestor directory %s: %w", cur, err)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("backup ancestor path %s is not a directory", cur)
+			return "", fmt.Errorf("backup ancestor path %s is not a directory", cur)
 		}
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 			sticky := info.Mode()&os.ModeSticky != 0
 			otherWritable := info.Mode().Perm()&0o022 != 0
 			if otherWritable && !sticky {
-				return fmt.Errorf("backup ancestor directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", cur, info.Mode().Perm())
+				return "", fmt.Errorf("backup ancestor directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", cur, info.Mode().Perm())
 			}
 			// Only the current user or root may own an ancestor directory.
 			// Even with the sticky bit set, a foreign non-root owner could
 			// rename or replace entries inside that directory.
 			if stat.Uid != euid && stat.Uid != 0 {
-				return fmt.Errorf("backup ancestor directory %s is owned by another user (uid %d); choose a private --backup-dir", cur, stat.Uid)
+				return "", fmt.Errorf("backup ancestor directory %s is owned by another user (uid %d); choose a private --backup-dir", cur, stat.Uid)
 			}
 		}
 		parent := filepath.Dir(cur)
@@ -514,7 +526,7 @@ func verifyTrustedBackupParent(parentDir string) error {
 		}
 		cur = parent
 	}
-	return nil
+	return resolved, nil
 }
 
 func openAnchoredDir(path string, mode os.FileMode) (*os.File, os.FileInfo, error) {
@@ -705,10 +717,17 @@ func writeCompactSummary(w io.Writer, out compactOutput) {
 		if out.CheckpointBusy {
 			fmt.Fprintln(w, "Another process was reading, so part of the rewrite is still in the WAL; the next checkpoint shrinks the file.")
 		}
+	case out.Applied && out.CheckpointOnly:
+		fmt.Fprintln(w, "The checkpoint ran, but its verification checks did not pass.")
 	case out.Applied:
 		fmt.Fprintf(w, "The rewrite ran, but its final steps or checks did not pass; the backup is at %s.\n", out.BackupPath)
 	case out.BackupPath != "":
 		fmt.Fprintf(w, "Nothing was rewritten; the backup is at %s.\n", out.BackupPath)
+	case out.Error == "" && out.CheckpointOnly:
+		fmt.Fprintf(w, "  main file    %s (%d pages of %d bytes)\n", formatByteCount(uint64(before.FileBytes)), before.Pages, before.PageSize)
+		fmt.Fprintf(w, "  WAL          %s\n", formatByteCount(uint64(before.WALBytes)))
+		fmt.Fprintf(w, "  auto_vacuum  %s\n", before.AutoVacuum)
+		fmt.Fprintln(w, "--apply would run a TRUNCATE checkpoint to empty the WAL (no backup or full rewrite needed). Quit the app first.")
 	case out.Error == "":
 		fmt.Fprintf(w, "  main file    %s (%d pages of %d bytes)\n", formatByteCount(uint64(before.FileBytes)), before.Pages, before.PageSize)
 		fmt.Fprintf(w, "  free pages   %s (%d pages)\n", formatByteCount(uint64(before.FreeBytes)), before.FreePages)

@@ -601,6 +601,14 @@ type instanceLock struct {
 }
 
 func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock, error) {
+	return acquireInstanceLockExcluding(path, record)
+}
+
+// acquireInstanceLockExcluding opens path without following symlinks and
+// refuses to modify it if the opened descriptor is not a regular file, has
+// hard links (Nlink > 1), or shares an inode with any entry in avoidInodes
+// (closing rename/alias TOCTOU windows against live database files).
+func acquireInstanceLockExcluding(path string, record instanceLockRecord, avoidInodes ...os.FileInfo) (*instanceLock, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
@@ -618,6 +626,11 @@ func acquireInstanceLock(path string, record instanceLockRecord) (*instanceLock,
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
 		return closeWithError(fmt.Errorf("instance lock path %s has %d hard links; refusing to overwrite aliased file", path, stat.Nlink))
+	}
+	for _, avoid := range avoidInodes {
+		if avoid != nil && os.SameFile(info, avoid) {
+			return closeWithError(fmt.Errorf("instance lock path %s resolves to a protected database inode; refusing to modify it", path))
+		}
 	}
 	if err := file.Chmod(0o600); err != nil {
 		return closeWithError(err)

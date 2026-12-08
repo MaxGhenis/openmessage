@@ -782,4 +782,8 @@ func TestCompactVerifiedBlocksExternalWriterBetweenDigestAndVacuum(t *testing.T)
 	if externalWriteErr == nil {
 		t.Fatal("external writer succeeded between exclusive digest check and VACUUM; expected SQLITE_BUSY/locked error")
 	}
+	msg := strings.ToLower(externalWriteErr.Error())
+	if !strings.Contains(msg, "database is locked") && !strings.Contains(msg, "sqlite_busy") {
+		t.Fatalf("external writer error = %v, want SQLITE_BUSY / database is locked", externalWriteErr)
+	}
 }
