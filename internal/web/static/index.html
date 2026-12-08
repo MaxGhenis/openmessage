@@ -11504,7 +11504,9 @@ body::after {
   function refreshFromStreamReconnect() {
     checkStatus();
     scheduleOutboxRefresh(0);
-    if (!$searchInput.value.trim()) {
+    if ($searchInput.value.trim()) {
+      conversationsRefreshPendingAfterSearch = true;
+    } else {
       loadConversations();
     }
     if (activeConvoId) {
@@ -13422,6 +13424,11 @@ body::after {
         if (!lastDraftsFetchFailed) {
           threadRefreshFailures = 0;
           threadRetryUntil = 0;
+          if (threadRefreshTimer && threadRefreshTimerIsRetry) {
+            clearTimeout(threadRefreshTimer);
+            threadRefreshTimer = null;
+            threadRefreshTimerIsRetry = false;
+          }
         }
       }
       updateLoadedMessageBounds();
@@ -14382,6 +14389,11 @@ body::after {
       outboxRows = Array.isArray(response) ? response : [];
       outboxRefreshFailures = 0;
       outboxRetryUntil = 0;
+      if (outboxRefreshTimer && outboxRefreshTimerIsRetry) {
+        clearTimeout(outboxRefreshTimer);
+        outboxRefreshTimer = null;
+        outboxRefreshTimerIsRetry = false;
+      }
       setOutboxStatus('');
       renderOutboxTray();
       return outboxRows;
@@ -14405,7 +14417,7 @@ body::after {
       ? Math.max(delay, outboxRetryUntil - now)
       : delay;
     clearTimeout(outboxRefreshTimer);
-    outboxRefreshTimerIsRetry = isRetry;
+    outboxRefreshTimerIsRetry = isRetry || outboxRetryUntil > now;
     outboxRefreshTimer = setTimeout(() => {
       outboxRefreshTimer = null;
       outboxRefreshTimerIsRetry = false;
@@ -16429,7 +16441,7 @@ body::after {
       ? Math.max(delay, conversationsRetryUntil - now)
       : delay;
     clearTimeout(conversationsRefreshTimer);
-    conversationsRefreshTimerIsRetry = isRetry;
+    conversationsRefreshTimerIsRetry = isRetry || conversationsRetryUntil > now;
     conversationsRefreshTimer = setTimeout(() => {
       conversationsRefreshTimer = null;
       conversationsRefreshTimerIsRetry = false;
@@ -16453,7 +16465,7 @@ body::after {
       ? Math.max(delay, threadRetryUntil - now)
       : delay;
     clearTimeout(threadRefreshTimer);
-    threadRefreshTimerIsRetry = isRetry;
+    threadRefreshTimerIsRetry = isRetry || threadRetryUntil > now;
     threadRefreshTimer = setTimeout(() => {
       threadRefreshTimer = null;
       threadRefreshTimerIsRetry = false;
@@ -16577,6 +16589,11 @@ body::after {
       conversationsCommittedGeneration = fetchGeneration;
       conversationsRefreshFailures = 0;
       conversationsRetryUntil = 0;
+      if (conversationsRefreshTimer && conversationsRefreshTimerIsRetry) {
+        clearTimeout(conversationsRefreshTimer);
+        conversationsRefreshTimer = null;
+        conversationsRefreshTimerIsRetry = false;
+      }
       if ($searchInput.value.trim()) {
         allConversations = convos;
         conversationsRefreshPendingAfterSearch = true;

@@ -351,7 +351,13 @@ type namedRevisionProbe struct {
 // MCP tool writes them there without publishing, usually from an MCP client
 // process.
 func (s *v2Stack) primaryNotifierProbes(legacy *db.Store) []namedRevisionProbe {
-	probes := []namedRevisionProbe{{name: "v2", Probe: dataversion.New(s.storePath)}}
+	v2Path := s.storePath
+	if s.Store != nil {
+		if opened := s.Store.Path(); opened != "" {
+			v2Path = opened
+		}
+	}
+	probes := []namedRevisionProbe{{name: "v2", Probe: dataversion.New(v2Path)}}
 	if legacy != nil {
 		if path := legacy.Path(); path != "" && path != ":memory:" {
 			probes = append(probes, namedRevisionProbe{name: "legacy", Probe: dataversion.New(path)})
