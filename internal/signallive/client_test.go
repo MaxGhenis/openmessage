@@ -1248,14 +1248,14 @@ func TestStartReceiveLoopDropsSignalConnectionAfterRepeatedReceiveFailures(t *te
 	originalRun := runSignalCLI
 	originalVersionProbe := probeSignalCLIVersion
 	originalRetryDelay := receiveRetryDelay
-	defer func() {
+	t.Cleanup(func() {
 		_ = bridge.Close()
 		bridge.commandMu.Lock()
 		runSignalCLI = originalRun
 		bridge.commandMu.Unlock()
 		probeSignalCLIVersion = originalVersionProbe
 		receiveRetryDelay = originalRetryDelay
-	}()
+	})
 	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
 		return []byte("signal-cli 0.14.5"), nil
 	}
@@ -1295,13 +1295,13 @@ func TestStartReceiveLoopIgnoresIdleReceiveTimeouts(t *testing.T) {
 
 	originalRun := runSignalCLI
 	originalVersionProbe := probeSignalCLIVersion
-	defer func() {
+	t.Cleanup(func() {
 		_ = bridge.Close()
 		bridge.commandMu.Lock()
 		runSignalCLI = originalRun
 		bridge.commandMu.Unlock()
 		probeSignalCLIVersion = originalVersionProbe
-	}()
+	})
 	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
 		return []byte("signal-cli 0.14.5"), nil
 	}
