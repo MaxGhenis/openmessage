@@ -200,6 +200,14 @@ html, body {
   display: flex;
 }
 
+.auth-overlay { z-index: 200; }
+.auth-panel { width: min(520px, calc(100vw - 56px)); }
+.auth-body { padding: 4px 20px 20px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; line-height: 1.5; color: var(--text-secondary); }
+.auth-body code { font-size: 12px; padding: 1px 5px; border-radius: 6px; background: var(--bg-hover); color: var(--text-primary); }
+.auth-form { display: flex; gap: 8px; }
+.auth-form input { flex: 1; min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.auth-error { color: #ff6b6b; margin: 0; }
+
 .wa-panel {
   width: min(680px, calc(100vw - 56px));
   max-height: calc(100vh - 56px);
@@ -5910,6 +5918,23 @@ body::after {
 </head>
 <body>
 
+<div class="wa-overlay auth-overlay" id="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-overlay-title">
+  <div class="wa-panel auth-panel">
+    <div class="new-msg-header">
+      <h2 id="auth-overlay-title">Authorize this browser</h2>
+    </div>
+    <div class="auth-body">
+      <p>OpenMessage answers only requests that carry its control token, so no other page or program on this computer can read or send your messages through it.</p>
+      <p>Open the one-time link that <code>openmessage serve --web</code> printed when it started, or paste the token from the <code>control.token</code> file in the OpenMessage data directory.</p>
+      <form method="post" action="/auth/login" class="auth-form">
+        <input type="password" name="token" aria-label="Control token" placeholder="Control token" autocomplete="off" spellcheck="false" required>
+        <button type="submit" class="cd-btn primary">Authorize</button>
+      </form>
+      <p class="auth-error" id="auth-overlay-error" hidden>That token doesn't match. Copy it again from control.token.</p>
+    </div>
+  </div>
+</div>
+
 <div class="app" id="app">
   <!-- Left Rail -->
   <div class="sidebar" id="sidebar" style="position:relative">
@@ -6235,6 +6260,42 @@ body::after {
 <script>
 (function() {
   'use strict';
+
+  // Every /api/ request needs the control token; a browser carries it as the
+  // om_control cookie. When the app answers 401, show how to authorize this
+  // browser instead of a page of failed loads.
+  const authOverlay = document.getElementById('auth-overlay');
+  function showAuthOverlay(invalidToken) {
+    if (!authOverlay) return;
+    authOverlay.classList.add('show');
+    const error = document.getElementById('auth-overlay-error');
+    if (error && invalidToken) error.hidden = false;
+    const input = authOverlay.querySelector('input[name="token"]');
+    if (input && document.activeElement !== input) input.focus();
+  }
+  function isSameOriginAPIRequest(input) {
+    try {
+      const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, window.location.href);
+      return url.origin === window.location.origin && url.pathname.startsWith('/api/');
+    } catch {
+      return false;
+    }
+  }
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async function(input, init) {
+    const response = await nativeFetch(input, init);
+    if (response.status === 401 && isSameOriginAPIRequest(input)) showAuthOverlay(false);
+    return response;
+  };
+  {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('auth_error') === 'invalid_token') {
+      params.delete('auth_error');
+      const query = params.toString();
+      window.history.replaceState(null, '', window.location.pathname + (query ? '?' + query : '') + window.location.hash);
+      showAuthOverlay(true);
+    }
+  }
 
   const API = '';
   const STREAM_RECONNECT_DELAY_MS = 2500;
@@ -11326,7 +11387,11 @@ body::after {
       const emptySig = `empty::${emptyMsg}`;
       if ($convoList.dataset.emptySignature !== emptySig) {
         $convoList.dataset.emptySignature = emptySig;
-        $convoList.innerHTML = `<div style="padding:40px 20px;text-align:center;color:var(--text-muted);font-size:13px">${escapeHtml(emptyMsg)}</div>`;
+        // Tab names are user text: set the message as text, never as markup.
+        const empty = document.createElement('div');
+        empty.style.cssText = 'padding:40px 20px;text-align:center;color:var(--text-muted);font-size:13px';
+        empty.textContent = emptyMsg;
+        $convoList.replaceChildren(empty);
       }
       return;
     }
@@ -11378,28 +11443,18 @@ body::after {
   }
 
   function escapeHtml(str) {
-    // Escape all HTML-significant characters including quotes.
-    // The browser-default div.textContent/div.innerHTML escapes <, >, &, but
-    // NOT ' or ", which breaks attribute-value and JS-string-literal contexts
-    // (onclick="foo('${untrusted}')"). Escape quotes explicitly so the same
-    // helper is safe for every context we use it in.
+    // Escape all HTML-significant characters including quotes, so the result
+    // is safe as element text and inside a quoted attribute value. It is NOT
+    // safe inside an inline event handler: the HTML parser decodes these
+    // entities before the handler's JS is parsed. The UI has no inline
+    // handlers (the CSP refuses them); attach handlers with addEventListener
+    // and pass ids through a closure.
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  }
-
-  // jsEscape makes a value safe inside a single-quoted JS string literal in
-  // an inline handler. The HTML parser decodes entities BEFORE the JS parser
-  // sees the attribute value, so escapeHtml alone cannot protect that inner
-  // context — backslash-escape quotes for the JS layer, then escapeHtml the
-  // result for the attribute layer.
-  function jsEscape(str) {
-    return String(str == null ? '' : str)
-      .replace(/\\/g, '\\\\')
-      .replace(/'/g, "\\'");
   }
 
   function trimTrailingURLPunctuation(rawURL) {
@@ -12015,25 +12070,40 @@ body::after {
     return String(fallbackMessageId || '');
   }
 
-  function buildEmojiFullPanelHTML(messageId) {
-    const idAttr = escapeHtml(messageId);
-    let html = '<div class="emoji-search"><input type="text" placeholder="Search emoji..."></div>';
-    html += `<div class="emoji-grid" id="emoji-grid-${idAttr}">`;
+  // Build emoji full panel from DOM nodes (no inline handlers; the CSP
+  // refuses them and the parent .emoji-full-panel delegates input/click).
+  function populateEmojiFullPanel(panel, messageId) {
+    const search = document.createElement('div');
+    search.className = 'emoji-search';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Search emoji...';
+    search.appendChild(input);
+    const grid = document.createElement('div');
+    grid.className = 'emoji-grid';
+    grid.id = 'emoji-grid-' + messageId;
     EMOJI_CATEGORIES.forEach(cat => {
-      html += `<div class="emoji-cat-label">${cat.name}</div>`;
-      cat.emojis.forEach(e => {
-        html += `<button type="button" data-emoji="${e}" data-name="${escapeHtml(EN[e] || '')}">${e}</button>`;
+      const label = document.createElement('div');
+      label.className = 'emoji-cat-label';
+      label.textContent = cat.name;
+      grid.appendChild(label);
+      cat.emojis.forEach(emoji => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.emoji = emoji;
+        button.dataset.name = EN[emoji] || '';
+        button.textContent = emoji;
+        grid.appendChild(button);
       });
     });
-    html += '</div>';
-    return html;
+    panel.replaceChildren(search, grid);
   }
 
   function ensureEmojiFullPanel(messageId) {
     const panel = document.getElementById('emoji-full-' + messageId);
     if (!panel) return null;
     if (panel.dataset.hydrated === 'true') return panel;
-    panel.innerHTML = buildEmojiFullPanelHTML(messageId);
+    populateEmojiFullPanel(panel, messageId);
     panel.dataset.hydrated = 'true';
     return panel;
   }
@@ -12362,14 +12432,14 @@ body::after {
       } else if (hasMediaID && isImage && mediaSrc) {
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(msgID)}" data-kind="image"><div class="spinner"></div><span class="msg-media-loading-text">Fetching image...</span></div>`;
-        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" alt="Image" loading="lazy" decoding="async" onclick="showFullscreen(this.src,'image')">`;
+        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" alt="Image" loading="lazy" decoding="async">`;
         html += `</div>`;
       } else if (hasMediaID && isAudio && mediaSrc) {
         html += `<div class="msg-media">`;
         if (audioLabel) {
           html += `<div class="msg-audio-label">${escapeHtml(audioLabel)}</div>`;
         }
-        html += `<audio src="${mediaSrc}" controls preload="metadata"></audio>`;
+        html += `<audio src="${escapeHtml(mediaSrc)}" controls preload="metadata"></audio>`;
         if (content.transcript) {
           html += `<div class="msg-transcript" title="${escapeHtml(content.transcriptModel || 'auto-transcribed')}">${escapeHtml(content.transcript)}</div>`;
         }
@@ -12380,9 +12450,9 @@ body::after {
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading${eagerVideo ? '' : ' is-deferred'}" data-msg-id="${escapeHtml(msgID)}" data-kind="video"><div class="spinner"></div><span class="msg-media-loading-text">${isGifVideo ? 'Fetching GIF...' : 'Fetching video...'}</span>${eagerVideo ? '' : '<button type="button" class="msg-media-load-btn">Load video</button>'}</div>`;
         if (isGifVideo) {
-          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="auto" autoplay loop muted playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+          html += `<video class="msg-gif-video"${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="auto" autoplay loop muted playsinline style="display:none"></video>`;
         } else {
-          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none" onclick="event.stopPropagation()"></video>`;
+          html += `<video${eagerVideo ? ` src="${escapeHtml(mediaSrc)}"` : ''} data-media-src="${escapeHtml(mediaSrc)}" preload="metadata" controls playsinline style="display:none"></video>`;
         }
         html += `</div>`;
       } else if (hasMediaID && isPDF && mediaSrc) {
@@ -12445,6 +12515,12 @@ body::after {
     el.dataset.lastReactionsHtml = reactionsHTML;
     const timeEl = el.querySelector(':scope > .msg-time');
     if (timeEl) timeEl.dataset.lastTimeHtml = timeHTML;
+    el.querySelectorAll('.msg-media img').forEach(img => {
+      img.addEventListener('click', () => showFullscreen(img.src, 'image'));
+    });
+    el.querySelectorAll('.msg-media video').forEach(video => {
+      video.addEventListener('click', (e) => e.stopPropagation());
+    });
 
     const replyPreviewEl = el.querySelector(':scope > .msg-reply-preview');
     if (replyPreviewEl) {
@@ -12538,10 +12614,16 @@ body::after {
       <div class="draft-label">AI Draft</div>
       <textarea class="draft-text" rows="2"></textarea>
       <div class="draft-actions">
-        <button class="draft-discard-btn" onclick="discardDraft('${escapeHtml(draft.DraftID)}')">Discard</button>
-        <button class="draft-send-btn" onclick="sendDraft('${escapeHtml(draft.DraftID)}', this)" ${canSendActiveRoute ? '' : `disabled title="${escapeHtml(routeUnavailableMessage('send drafts', activeConversation))}"`}>Send</button>
+        <button class="draft-discard-btn">Discard</button>
+        <button class="draft-send-btn" ${canSendActiveRoute ? '' : `disabled title="${escapeHtml(routeUnavailableMessage('send drafts', activeConversation))}"`}>Send</button>
       </div>
     `;
+    // Draft ids come from MCP callers; handlers capture the id, like the
+    // message actions above.
+    const draftId = String(draft.DraftID || '');
+    draftEl.querySelector('.draft-discard-btn').addEventListener('click', () => discardDraft(draftId));
+    const sendBtn = draftEl.querySelector('.draft-send-btn');
+    sendBtn.addEventListener('click', () => sendDraft(draftId, sendBtn));
     const ta = draftEl.querySelector('textarea');
     ta.value = draftDisplayBody(draft);
     draftTextareasToAutosize.push(ta);
@@ -16464,9 +16546,17 @@ body::after {
   window.showFullscreen = function(src, type) {
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
+    const closeButton = document.createElement('button');
+    closeButton.className = 'fullscreen-close';
+    closeButton.textContent = '×';
 
     if (type === 'video') {
-      overlay.innerHTML = `<video src="${src}" controls autoplay playsinline></video><button class="fullscreen-close">&times;</button>`;
+      const video = document.createElement('video');
+      video.src = src;
+      video.controls = true;
+      video.autoplay = true;
+      video.playsInline = true;
+      overlay.append(video, closeButton);
       overlay.addEventListener('click', (e) => {
         if (e.target === overlay || e.target.classList.contains('fullscreen-close')) {
           const vid = overlay.querySelector('video');
@@ -16475,7 +16565,10 @@ body::after {
         }
       });
     } else {
-      overlay.innerHTML = `<img src="${src}" alt="Full size"><button class="fullscreen-close">&times;</button>`;
+      const img = document.createElement('img');
+      img.src = src;
+      img.alt = 'Full size';
+      overlay.append(img, closeButton);
       overlay.addEventListener('click', () => overlay.remove());
     }
 

@@ -184,8 +184,10 @@ struct WebViewContainer: NSViewRepresentable {
         var notifications: NotificationManager
         var contacts: ContactsManager
         weak var webView: WKWebView?
+        var loadTask: Task<Void, Never>?
         lazy var pageLoader = BackendPageLoader { [weak self] request in
-            self?.webView?.load(request)
+            guard let self, let baseURL = request.url else { return }
+            self.loadUI(baseURL)
         }
 
         init(backend: BackendManager, notifications: NotificationManager, contacts: ContactsManager) {
@@ -226,6 +228,21 @@ struct WebViewContainer: NSViewRepresentable {
                         reject(requestID: requestID, message: "Unknown notification bridge request")
                     }
                 }
+            }
+        }
+
+        /// Loads the UI through a single-use bootstrap link minted with the
+        /// control token, so the backend sets the cookie that the page's own
+        /// /api/ requests need (see LocalControlAuth). If minting fails the
+        /// UI loads anyway and explains how to authorize.
+        @MainActor
+        func loadUI(_ baseURL: URL) {
+            loadTask?.cancel()
+            let dataDirectory = backend.dataDir
+            loadTask = Task { @MainActor [weak self] in
+                let url = await LocalControlAuth.authorizedUIURL(baseURL: baseURL, dataDirectory: dataDirectory)
+                guard !Task.isCancelled, let self, let webView = self.webView else { return }
+                webView.load(URLRequest(url: url))
             }
         }
 
