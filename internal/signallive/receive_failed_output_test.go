@@ -91,6 +91,18 @@ func newFailedReceiveBridge(
 	return bridge, store, &calls
 }
 
+// startTrackedReceiveLoop runs the receive loop under a parent context that is
+// cancelled before newFailedReceiveBridge's Close cleanup waits on bridge.wg,
+// so a timed-out startup wait cannot hang Close before receiveCancel is set.
+func startTrackedReceiveLoop(t *testing.T, bridge *Bridge, account string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	bridge.goTracked(func() {
+		_ = bridge.runReceiveLoop(ctx, account, false, nil)
+	})
+}
+
 func signalBodies(t *testing.T, store *db.Store, sender string) []string {
 	t.Helper()
 	msgs, err := store.GetMessagesByConversation("signal:"+sender, 100)
@@ -123,7 +135,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromTimedOutReceive(t *testing.T) {
 	unregister := bridge.ObserveIngress(func(string, []byte, string, string) { observed.Add(1) })
 	defer unregister()
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 3 })
 
 	if got := signalBodies(t, store, sender); !slices.Equal(got, []string{"sent just before the deadline"}) {
@@ -154,7 +166,7 @@ func TestStartReceiveLoopTreatsDeadlineHitsThatDeliveredAsBatches(t *testing.T) 
 		return []byte{}, nil
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 3*time.Second, func() bool { return calls.Load() > hits+1 })
 
 	if status := bridge.Status(); !status.Connected || status.LastError != "" {
@@ -181,7 +193,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromFailedReceiveAndStillCountsFailure(t 
 		return []byte(out), errSignalCLIExit
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 2*time.Second, func() bool {
 		status := bridge.Status()
 		return !status.Connected && !status.Connecting && strings.Contains(status.LastError, "connection reset")
@@ -360,7 +372,7 @@ func TestStartReceiveLoopStoresEveryPrintedEnvelopeProperty(t *testing.T) {
 				}
 				return []byte(out), nil
 			})
-			go bridge.startReceiveLoop(failedReceiveAccount, false)
+			startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 			// The loop either runs past the end of the script or gives up
 			// after receiveFailureLimit consecutive failures and disconnects.
 			waitForCondition(t, 5*time.Second, func() bool {
