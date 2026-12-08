@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/localapi"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/readsource"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
 // Daemon-routed MCP handlers back the transportless "client mode" serve. The
@@ -331,6 +334,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if replyToID != "" && status.V2Primary && platform != "sms" && options.Reads != nil {
 			existing, err := options.Reads.GetConversation(conversationID)
 			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
+					return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+				}
 				return errorResult(fmt.Sprintf("resolve %s conversation for %s: %v", platform, recipient, err)), nil
 			}
 			if existing == nil {

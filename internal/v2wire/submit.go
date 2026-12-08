@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -239,17 +240,29 @@ func mirrorReplyCandidateIDs(
 		return nil
 	}
 	candidates := []string{mirrorReplyMessageID(accountID, conversationID, trimmed)}
-	remoteCandidate := trimmed
-	if accountID == whatsappAccountID {
+	remoteCandidates := []string{trimmed}
+	switch accountID {
+	case whatsappAccountID:
 		if !strings.HasPrefix(trimmed, "whatsapp:") {
 			return candidates
 		}
-		remoteCandidate = strings.TrimPrefix(trimmed, "whatsapp:")
+		remoteCandidates = []string{strings.TrimPrefix(trimmed, "whatsapp:")}
+	case signalAccountID:
+		if strings.HasPrefix(trimmed, "signal:") {
+			if bare := strings.TrimPrefix(trimmed, "signal:"); bare != "" {
+				remoteCandidates = append(remoteCandidates, bare)
+			}
+		}
 	}
-	if remoteCandidate != "" {
-		if msgRepo, err := sqlite.NewMessageRepository(store, time.Now); err == nil {
-			if existing, err := msgRepo.GetMessageByRemote(ctx, accountID, conversationID, remoteCandidate); err == nil && existing.MessageID != candidates[0] {
-				candidates = append(candidates, existing.MessageID)
+	if msgRepo, err := sqlite.NewMessageRepository(store, time.Now); err == nil {
+		for _, remoteCandidate := range remoteCandidates {
+			if remoteCandidate == "" {
+				continue
+			}
+			if existing, err := msgRepo.GetMessageByRemote(ctx, accountID, conversationID, remoteCandidate); err == nil {
+				if !slices.Contains(candidates, existing.MessageID) {
+					candidates = append(candidates, existing.MessageID)
+				}
 			}
 		}
 	}

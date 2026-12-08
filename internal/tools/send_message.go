@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,6 +15,9 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -106,6 +111,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			if v2 != nil {
 				targetID := conversationID
+				if replyToID != "" {
+					if v2.V2Primary {
+						existing, err := v2read.New(v2.V2Store).GetConversation(conversationID)
+						if err != nil {
+							if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
+								return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+							}
+							return errorResult(fmt.Sprintf("resolve whatsapp conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+						targetID = existing.ConversationID
+					} else {
+						existing, err := a.Store.GetConversation(conversationID)
+						if err != nil {
+							return errorResult(fmt.Sprintf("resolve whatsapp conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+					}
+					return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+				}
 				if v2.V2Primary {
 					var participants []v2wire.ParticipantSeed
 					if !isGroup {
@@ -160,6 +189,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			if v2 != nil {
 				targetID := conversationID
+				if replyToID != "" {
+					if v2.V2Primary {
+						existing, err := v2read.New(v2.V2Store).GetConversation(conversationID)
+						if err != nil {
+							if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
+								return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+							}
+							return errorResult(fmt.Sprintf("resolve signal conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+						targetID = existing.ConversationID
+					} else {
+						existing, err := a.Store.GetConversation(conversationID)
+						if err != nil {
+							return errorResult(fmt.Sprintf("resolve signal conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+					}
+					return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+				}
 				if v2.V2Primary {
 					var participants []v2wire.ParticipantSeed
 					if !isGroup && number != "" {
@@ -344,14 +397,29 @@ func canonicalSignalDirectConversation(recipient string) (conversationID, name, 
 		}
 		return "signal-group:" + groupID, groupID, "", true, nil
 	case strings.HasPrefix(raw, "signal:"):
-		address := strings.TrimSpace(strings.TrimPrefix(raw, "signal:"))
+		address := normalizeSignalDirectAddress(strings.TrimPrefix(raw, "signal:"))
 		if address == "" {
 			return "", "", "", false, fmt.Errorf("signal recipient is required")
 		}
 		return "signal:" + address, address, address, false, nil
 	default:
-		return "signal:" + raw, raw, raw, false, nil
+		address := normalizeSignalDirectAddress(raw)
+		if address == "" {
+			return "", "", "", false, fmt.Errorf("signal recipient is required")
+		}
+		return "signal:" + address, address, address, false, nil
 	}
+}
+
+func normalizeSignalDirectAddress(raw string) string {
+	address := strings.TrimSpace(raw)
+	if address == "" {
+		return ""
+	}
+	if key, err := v2keys.IdentityKey("", "signal", address); err == nil && (key.Kind == "e164" || key.Kind == "signal_aci") {
+		return key.Canonical
+	}
+	return address
 }
 
 func ensureDirectConversationExists(a *app.App, conversationID, platform, name, number string, isGroup bool, ts int64) error {

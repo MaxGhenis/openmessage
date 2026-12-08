@@ -308,7 +308,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
-	replyTo, replySend, code, err := s.replyRefForLease(ctx, item, message)
+	replyTo, replySend, replyDeleted, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -319,19 +319,32 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if replyDeleted {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetDeletedCode,
+			fmt.Errorf("the message this reply targets (%s) was deleted", *message.ReplyToRemoteID),
+		)
+	}
 	if replySend != nil && replySend.progress == sendUnsent {
-		return s.markPreCallFailure(
+		if err := s.markPreCallFailure(
 			ctx,
 			item,
 			string(bridge.FailureTransient),
-			replyTargetUnsentCode,
+			sqlite.ReplyTargetUnsentCode,
 			fmt.Errorf(
 				"the message this reply targets has not been sent yet (its send %s is %s)",
 				replySend.row.OutboxID,
 				replySend.row.State,
 			),
 			s.unsentTargetRetryAt(replySend.row),
-		)
+		); err != nil {
+			return err
+		}
+		s.wakeIfSendChanged(ctx, replySend.row)
+		return nil
 	}
 	if replySend != nil && replySend.progress == sendNeverSent {
 		return s.rejectPreCall(
@@ -509,7 +522,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
-	replyTo, replySend, code, err := s.replyRefForLease(ctx, item, message)
+	replyTo, replySend, replyDeleted, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -520,19 +533,32 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if replyDeleted {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetDeletedCode,
+			fmt.Errorf("the message this reply targets (%s) was deleted", *message.ReplyToRemoteID),
+		)
+	}
 	if replySend != nil && replySend.progress == sendUnsent {
-		return s.markPreCallFailure(
+		if err := s.markPreCallFailure(
 			ctx,
 			item,
 			string(bridge.FailureTransient),
-			replyTargetUnsentCode,
+			sqlite.ReplyTargetUnsentCode,
 			fmt.Errorf(
 				"the message this reply targets has not been sent yet (its send %s is %s)",
 				replySend.row.OutboxID,
 				replySend.row.State,
 			),
 			s.unsentTargetRetryAt(replySend.row),
-		)
+		); err != nil {
+			return err
+		}
+		s.wakeIfSendChanged(ctx, replySend.row)
+		return nil
 	}
 	if replySend != nil && replySend.progress == sendNeverSent {
 		return s.rejectPreCall(
@@ -1064,9 +1090,9 @@ const reactionTargetNeverSentCode = "reaction_target_never_sent"
 // transport call because its quoted message's send was canceled or rejected.
 const replyTargetNeverSentCode = "reply_target_never_sent"
 
-// replyTargetUnsentCode is the error code of a reply held before the transport
-// call because its quoted message's send has not been dispatched yet.
-const replyTargetUnsentCode = "reply_target_unsent"
+// replyTargetDeletedCode is the error code of a reply rejected before the
+// transport call because its quoted message was deleted after enqueue.
+const replyTargetDeletedCode = "reply_target_deleted"
 
 // provisionalTargetWindow is how long after its send went out an own message
 // still named by that send's request ID may yet be renamed by the echo that

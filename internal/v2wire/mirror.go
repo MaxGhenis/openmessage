@@ -338,6 +338,17 @@ func mirrorReplyTargetRow(
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
 		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 	}
+	// With v2 ingest enabled, Signal incoming messages and confirmed own sends
+	// are stored under their bare digest/timestamp (without the "signal:" prefix).
+	if accountID == signalAccountID && strings.HasPrefix(remoteMessageID, "signal:") {
+		if bare := strings.TrimPrefix(remoteMessageID, "signal:"); bare != "" {
+			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, bare); err == nil {
+				return existing.MessageID, nil
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+			}
+		}
+	}
 
 	messageID := mirrorReplyMessageID(accountID, conversationID, legacyMessageID)
 	key := strings.TrimPrefix(messageID, "legacy-reply:")
@@ -360,34 +371,27 @@ func mirrorReplyTargetRow(
 		direction = sqlite.MessageDirectionOutgoing
 	} else if sender := strings.TrimSpace(target.SenderNumber); sender != "" {
 		if identityKey, keyErr := v2keys.IdentityKey(accountID, accountPlatform(accountID), sender); keyErr == nil {
+			nowMS := time.Now().UTC().UnixMilli()
+			derivedID := v2keys.DeriveID("identity", identityKey.AccountID, identityKey.Kind+"\x1f"+identityKey.Canonical)
+			if err := v2.InsertIdentityIfAbsent(sqlite.Identity{
+				IdentityID:     derivedID,
+				AccountID:      identityKey.AccountID,
+				Kind:           sqlite.IdentityKind(identityKey.Kind),
+				CanonicalValue: identityKey.Canonical,
+				RawValue:       sender,
+				DisplayName:    strings.TrimSpace(target.SenderName),
+				IsSelf:         false,
+				MetadataJSON:   "{}",
+				CreatedAtMS:    nowMS,
+				UpdatedAtMS:    nowMS,
+			}); err != nil {
+				return "", fmt.Errorf("mirror reply target sender %q: %w", legacyMessageID, err)
+			}
 			storedIdentity, lookupErr := v2.GetIdentityByCanonical(
 				identityKey.AccountID,
 				sqlite.IdentityKind(identityKey.Kind),
 				identityKey.Canonical,
 			)
-			if errors.Is(lookupErr, sqlite.ErrNotFound) {
-				nowMS := time.Now().UTC().UnixMilli()
-				derivedID := v2keys.DeriveID("identity", identityKey.AccountID, identityKey.Kind+"\x1f"+identityKey.Canonical)
-				if err := v2.UpsertIdentity(sqlite.Identity{
-					IdentityID:     derivedID,
-					AccountID:      identityKey.AccountID,
-					Kind:           sqlite.IdentityKind(identityKey.Kind),
-					CanonicalValue: identityKey.Canonical,
-					RawValue:       sender,
-					DisplayName:    strings.TrimSpace(target.SenderName),
-					IsSelf:         false,
-					MetadataJSON:   "{}",
-					CreatedAtMS:    nowMS,
-					UpdatedAtMS:    nowMS,
-				}); err != nil {
-					return "", fmt.Errorf("mirror reply target sender %q: %w", legacyMessageID, err)
-				}
-				storedIdentity, lookupErr = v2.GetIdentityByCanonical(
-					identityKey.AccountID,
-					sqlite.IdentityKind(identityKey.Kind),
-					identityKey.Canonical,
-				)
-			}
 			if lookupErr != nil {
 				return "", fmt.Errorf("load mirrored reply target sender %q: %w", legacyMessageID, lookupErr)
 			}

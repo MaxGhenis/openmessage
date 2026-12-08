@@ -32,35 +32,38 @@ func (s *MessageService) replyRefForLease(
 	ctx context.Context,
 	item sqlite.OutboxItem,
 	message sqlite.Message,
-) (*bridge.MessageRef, *ownSend, string, error) {
+) (*bridge.MessageRef, *ownSend, bool, string, error) {
 	if message.ReplyToRemoteID == nil {
-		return nil, nil, "", nil
+		return nil, nil, false, "", nil
 	}
 	remoteID := *message.ReplyToRemoteID
 	target, found, err := s.replyTarget(ctx, item, remoteID)
 	if err != nil {
-		return nil, nil, "load_reply_target", err
+		return nil, nil, false, "load_reply_target", err
 	}
 	if !found {
-		return &bridge.MessageRef{RemoteID: remoteID}, nil, "", nil
+		return &bridge.MessageRef{RemoteID: remoteID}, nil, false, "", nil
+	}
+	if target.State == sqlite.MessageStateDeleted {
+		return nil, nil, true, "", nil
 	}
 	send, provisional, err := s.targetSendProgress(ctx, target)
 	if err != nil {
-		return nil, nil, "load_reply_target", err
+		return nil, nil, false, "load_reply_target", err
 	}
 	if send != nil {
 		return &bridge.MessageRef{
 			RemoteID:            target.RemoteMessageID,
 			ProvisionalRemoteID: provisional,
-		}, send, "", nil
+		}, send, false, "", nil
 	}
 	authorID, err := s.messageAuthorID(item, target)
 	if err != nil {
-		return nil, nil, "load_reply_target_author", err
+		return nil, nil, false, "load_reply_target_author", err
 	}
 	mime, hasAttachment, err := s.messages.FirstAttachmentMIME(ctx, target.MessageID)
 	if err != nil {
-		return nil, nil, "load_reply_target_attachment", err
+		return nil, nil, false, "load_reply_target_attachment", err
 	}
 	return &bridge.MessageRef{
 		RemoteID:       target.RemoteMessageID,
@@ -70,7 +73,7 @@ func (s *MessageService) replyRefForLease(
 		Text:           target.Body,
 		HasAttachment:  hasAttachment,
 		AttachmentMIME: mime,
-	}, nil, "", nil
+	}, nil, false, "", nil
 }
 
 // replyTarget finds the message a reply's stored remote ID names in the
