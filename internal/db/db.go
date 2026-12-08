@@ -555,7 +555,7 @@ func (s *Store) enableFTS() error {
 }
 
 const (
-	searchIndexVersion = 1
+	searchIndexVersion = 2
 	searchIndexTable   = "messages_fts_v2"
 )
 
@@ -676,6 +676,7 @@ func markSearchIndexCleanTx(tx *sql.Tx) error {
 // 1 s that indexing them again takes.
 func rebuildSearchIndexTx(tx *sql.Tx) error {
 	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS messages_fts`,
 		`DROP TABLE IF EXISTS ` + searchIndexTable,
 		searchIndexDDL,
 		`INSERT INTO ` + searchIndexTable + `(message_id, body) SELECT message_id, body FROM messages`,
@@ -694,6 +695,14 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 }
 
 func (s *Store) dropFTSArtifacts() error {
+	// Invalidate search_index_state BEFORE dropping the index tables so a
+	// concurrent opener can never observe an empty replacement table paired
+	// with a clean marker, even if a subsequent drop fails.
+	if _, err := s.db.Exec(`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return err
+		}
+	}
 	for _, stmt := range []string{
 		`DROP TABLE IF EXISTS ` + searchIndexTable,
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_data`,
@@ -701,13 +710,8 @@ func (s *Store) dropFTSArtifacts() error {
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_content`,
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_docsize`,
 		`DROP TABLE IF EXISTS ` + searchIndexTable + `_config`,
-		`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
-			// search_index_state may not exist yet if an earlier failure happened before creation.
-			if strings.Contains(stmt, "search_index_state") && strings.Contains(strings.ToLower(err.Error()), "no such table") {
-				continue
-			}
 			return err
 		}
 	}

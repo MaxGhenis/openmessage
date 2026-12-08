@@ -879,12 +879,15 @@ func TestSearchIndexedQueryChecksDirtyInSameSnapshot(t *testing.T) {
 
 // An older binary (such as v0.2.9) rebuilding the legacy messages_fts table in
 // separate commits must never touch messages_fts_v2 or drop search results.
+// On upgrade/rebuild, the legacy messages_fts table is dropped so revoked or
+// deleted plaintext bodies are not retained in messages_fts_content.
 func TestSearchIsolatedFromLegacyFTSTableRebuild(t *testing.T) {
 	store := routeStore(t)
 	// Simulate v0.2.9 creating and emptying the old messages_fts table without
 	// writing to messages.
 	for _, stmt := range []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
+		`INSERT INTO messages_fts(message_id, body) VALUES ('revoked', 'secret revoked body')`,
 		`DELETE FROM messages_fts`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
@@ -897,6 +900,42 @@ func TestSearchIsolatedFromLegacyFTSTableRebuild(t *testing.T) {
 	}
 	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
 		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	}
+	// Rebuilding retires the legacy messages_fts table cleanly.
+	if _, err := store.db.Exec(`UPDATE search_index_state SET dirty = 1 WHERE id = 1`); err != nil {
+		t.Fatalf("mark dirty: %v", err)
+	}
+	if err := store.rebuildFTS(); err != nil {
+		t.Fatalf("rebuildFTS(): %v", err)
+	}
+	var legacyExists int
+	if err := store.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'messages_fts'`).Scan(&legacyExists); err != nil {
+		t.Fatalf("check legacy messages_fts: %v", err)
+	}
+	if legacyExists != 0 {
+		t.Fatalf("legacy messages_fts still exists after rebuild")
+	}
+}
+
+// Malformed UTF-8 queries bypass FTS directly so standalone continuation bytes
+// cannot expand into huge FTS5 phrase queries.
+func TestSearchMalformedUTF8BypassesFTS(t *testing.T) {
+	store := routeStore(t)
+	malformed := "ab" + strings.Repeat("\x80", 10000) + "c"
+	f := normalizedSearchFilter(SearchFilter{})
+	pays, err := store.searchIndexPays(malformed, f)
+	if err != nil {
+		t.Fatalf("searchIndexPays(malformed): %v", err)
+	}
+	if pays {
+		t.Fatalf("searchIndexPays(malformed) = true, want false")
+	}
+	got, err := store.SearchMessagesFiltered(malformed, SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(malformed): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("SearchMessagesFiltered(malformed) = %q, want empty", messageIDs(got))
 	}
 }
 

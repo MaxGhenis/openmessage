@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var errSearchIndexDirty = errors.New("message search index dirty")
@@ -103,7 +104,7 @@ func (s *Store) searchIndexPays(query string, f SearchFilter) (bool, error) {
 //     work, no multi-phrase initialization or postings intersection) and use
 //     the first trigram with hits <= maxCandidates directly in the indexed query.
 func (s *Store) selectSearchIndexTrigram(query string, f SearchFilter) (string, bool, error) {
-	if len(searchLikePattern(query)) > sqliteMaxLikePatternBytes {
+	if !utf8.ValidString(query) || len(searchLikePattern(query)) > sqliteMaxLikePatternBytes {
 		return "", false, nil
 	}
 	trigrams := searchIndexTrigrams(query, searchIndexMaxTrigramTries)
