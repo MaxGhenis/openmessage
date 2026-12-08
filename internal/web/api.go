@@ -2822,12 +2822,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "Google Messages returned no verified participant identity", http.StatusBadGateway)
 				return
 			}
+			displayProtocol := client.ConversationDisplayProtocol(conv.GetType())
+			displayProtocolTS := int64(0)
+			if displayProtocol != "" {
+				displayProtocolTS = conv.GetLastMessageTimestamp() / 1000
+			}
 			ensured, err := v2wire.EnsureConversationContext(r.Context(), opts.V2.V2Store, v2wire.ConversationSeed{
 				Platform:             "sms",
 				RemoteConversationID: convoID,
 				Title:                name,
 				IsGroup:              conv.GetIsGroupChat(),
 				RosterIncomplete:     !hasProviderPeer,
+				DisplayProtocol:      displayProtocol,
+				DisplayProtocolTS:    displayProtocolTS,
 				Participants:         seedParticipants,
 			})
 			if err != nil {
@@ -2843,11 +2850,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if displayName == "" {
 				displayName = name
 			}
+			persistedProtocol, _ := sqlite.ParseConversationDisplayProtocol(ensured.MetadataJSON)
+			if persistedProtocol == "" {
+				persistedProtocol = displayProtocol
+			}
 			writeJSON(w, map[string]any{
 				"conversation_id":  ensured.ConversationID,
 				"name":             displayName,
 				"source_platform":  "sms",
-				"display_protocol": client.ConversationDisplayProtocol(conv.GetType()),
+				"display_protocol": persistedProtocol,
 				"last_message_ts":  conv.GetLastMessageTimestamp() / 1000,
 			})
 			return

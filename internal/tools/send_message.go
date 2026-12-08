@@ -470,14 +470,21 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	if !hasPeer {
 		return "", fmt.Errorf("Google Messages returned no verified participant identity")
 	}
+	displayProtocol := client.ConversationDisplayProtocol(conv.GetType())
+	displayProtocolTS := int64(0)
+	if displayProtocol != "" {
+		displayProtocolTS = conv.GetLastMessageTimestamp() / 1000
+	}
 	ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
 		IsGroup:              conv.GetIsGroupChat(),
 		// Never let an unverified caller fallback reactivate a displaced thread.
-		RosterIncomplete: !hasProviderPeer,
-		Participants:     participants,
+		RosterIncomplete:  !hasProviderPeer,
+		DisplayProtocol:   displayProtocol,
+		DisplayProtocolTS: displayProtocolTS,
+		Participants:      participants,
 	})
 	if err != nil {
 		return "", err

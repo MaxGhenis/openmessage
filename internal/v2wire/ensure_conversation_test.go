@@ -582,3 +582,76 @@ func TestEnsureConversationValidation(t *testing.T) {
 		t.Fatalf("err = %v, want ErrPlatformNotSendable", err)
 	}
 }
+
+func TestEnsureConversationPersistsAndUpdatesDisplayProtocol(t *testing.T) {
+	store := openTestV2Store(t)
+
+	created, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "200",
+		Title:                "Oliver",
+		DisplayProtocol:      "RCS",
+		DisplayProtocolTS:    5000,
+		Participants:         []ParticipantSeed{{Raw: "+12267890525", Name: "Oliver"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(create): %v", err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(created.MetadataJSON); proto != "RCS" || ts != 5000 {
+		t.Fatalf("created protocol = (%q, %d), want (RCS, 5000)", proto, ts)
+	}
+
+	// Stale Text reuse does not overwrite RCS@5000.
+	staleReuse, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "200",
+		Title:                "Oliver",
+		DisplayProtocol:      "Text",
+		DisplayProtocolTS:    3000,
+		Participants:         []ParticipantSeed{{Raw: "+12267890525", Name: "Oliver"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(stale): %v", err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(staleReuse.MetadataJSON); proto != "RCS" || ts != 5000 {
+		t.Fatalf("stale reuse protocol = (%q, %d), want (RCS, 5000)", proto, ts)
+	}
+
+	// Newer Text reuse updates existing conversation.
+	newerReuse, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "200",
+		Title:                "Oliver",
+		DisplayProtocol:      "Text",
+		DisplayProtocolTS:    6000,
+		Participants:         []ParticipantSeed{{Raw: "+12267890525", Name: "Oliver"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(newer): %v", err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(newerReuse.MetadataJSON); proto != "Text" || ts != 6000 {
+		t.Fatalf("newer reuse protocol = (%q, %d), want (Text, 6000)", proto, ts)
+	}
+
+	// Displace and rebind preserves/upgrades DisplayProtocol atomically.
+	if _, err := store.DisplaceConversationRemoteID(googleAccountID, "200", 6500); err != nil {
+		t.Fatalf("DisplaceConversationRemoteID(): %v", err)
+	}
+	rebound, err := EnsureConversation(store, ConversationSeed{
+		Platform:             "sms",
+		RemoteConversationID: "201",
+		Title:                "Oliver",
+		DisplayProtocol:      "RCS",
+		DisplayProtocolTS:    7000,
+		Participants:         []ParticipantSeed{{Raw: "+12267890525", Name: "Oliver"}},
+	})
+	if err != nil {
+		t.Fatalf("EnsureConversation(rebound): %v", err)
+	}
+	if rebound.ConversationID != created.ConversationID {
+		t.Fatalf("rebound ID = %q, want %q", rebound.ConversationID, created.ConversationID)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(rebound.MetadataJSON); proto != "RCS" || ts != 7000 {
+		t.Fatalf("rebound protocol = (%q, %d), want (RCS, 7000)", proto, ts)
+	}
+}

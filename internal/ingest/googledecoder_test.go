@@ -568,3 +568,94 @@ func assertEnvelopeProto(t *testing.T, raw json.RawMessage, want []byte) {
 		t.Fatalf("decoded proto_b64 = %x, want %x", got, want)
 	}
 }
+
+func TestGoogleDecoderDisplayProtocolAndEmptyStubProtocolEvent(t *testing.T) {
+	t.Parallel()
+
+	decoder := ingest.NewGoogleDecoder(nil)
+
+	convPayload, _, err := ingest.MarshalGoogleConversationFrame(&gmproto.Conversation{
+		ConversationID:       "conv-200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+	})
+	if err != nil {
+		t.Fatalf("MarshalGoogleConversationFrame: %v", err)
+	}
+	convEvents, err := decoder.Decode(context.Background(), bridge.RawIngressRecord{
+		AccountID:    "account-1",
+		Codec:        ingest.GoogleCodec,
+		CodecVersion: ingest.GoogleCodecVersion,
+		Payload:      convPayload,
+	})
+	if err != nil {
+		t.Fatalf("Decode(conv): %v", err)
+	}
+	if len(convEvents) != 1 || convEvents[0].Conversation == nil {
+		t.Fatalf("conv events = %+v, want 1 ConversationEvent", convEvents)
+	}
+	ce := convEvents[0].Conversation
+	if ce.DisplayProtocol != "RCS" || ce.DisplayProtocolTS != 5000 || !ce.DisplayProtocolAuthoritative {
+		t.Fatalf("conv DisplayProtocol = (%q, %d, %v), want (RCS, 5000, true)", ce.DisplayProtocol, ce.DisplayProtocolTS, ce.DisplayProtocolAuthoritative)
+	}
+
+	// Empty RCS tombstone message emits ONLY a protocol-only ConversationEvent
+	// (no MessageEvent), and skips creating an empty stub.
+	tombstoneEvents := decodeGoogleMessage(t, decoder, "account-1", &gmproto.Message{
+		MessageID:      "m-tombstone-rcs",
+		ConversationID: "conv-200",
+		Timestamp:      6000 * 1000,
+		MessageStatus: &gmproto.MessageStatus{
+			Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED,
+		},
+	}, false)
+	if len(tombstoneEvents) != 1 || tombstoneEvents[0].Kind != bridge.EventConversation || tombstoneEvents[0].Conversation == nil {
+		t.Fatalf("tombstone events = %+v, want 1 protocol-only EventConversation", tombstoneEvents)
+	}
+	pe := tombstoneEvents[0].Conversation
+	if !pe.UpdateOnlyIfExists || !pe.KeepParticipantsIfEmpty || !pe.KeepTitleIfEmpty ||
+		pe.DisplayProtocol != "RCS" || pe.DisplayProtocolTS != 6000 || pe.DisplayProtocolAuthoritative {
+		t.Fatalf("tombstone protocol event = %+v, unexpected fields", pe)
+	}
+
+	// Empty OUTGOING_DISPLAYED also emits protocol-only EventConversation without MessageEvent.
+	outDispEvents := decodeGoogleMessage(t, decoder, "account-1", &gmproto.Message{
+		MessageID:      "m-out-disp-empty",
+		ConversationID: "conv-200",
+		Timestamp:      6500 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true,
+		},
+	}, false)
+	if len(outDispEvents) != 1 || outDispEvents[0].Kind != bridge.EventConversation || outDispEvents[0].Conversation.DisplayProtocol != "RCS" {
+		t.Fatalf("empty OUTGOING_DISPLAYED events = %+v, want protocol-only RCS EventConversation", outDispEvents)
+	}
+
+	// Type=1 INCOMING_DISPLAYED stays non-RCS; Type=4 INCOMING_DISPLAYED infers RCS.
+	inSMS := decodeGoogleMessage(t, decoder, "account-1", &gmproto.Message{
+		MessageID:      "m-in-disp-sms",
+		ConversationID: "conv-201",
+		Timestamp:      7000 * 1000,
+		Type:           1,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+		MessageInfo:    textInfo("hi"),
+	}, false)
+	if len(inSMS) != 1 || inSMS[0].Kind != bridge.EventMessage {
+		t.Fatalf("Type=1 INCOMING_DISPLAYED events = %+v, want only EventMessage (no RCS protocol event)", inSMS)
+	}
+
+	inRCS := decodeGoogleMessage(t, decoder, "account-1", &gmproto.Message{
+		MessageID:      "m-in-disp-rcs",
+		ConversationID: "conv-201",
+		Timestamp:      7500 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+		MessageInfo:    textInfo("hi rcs"),
+	}, false)
+	if len(inRCS) != 2 || inRCS[0].Kind != bridge.EventMessage || inRCS[1].Kind != bridge.EventConversation ||
+		inRCS[1].Conversation.DisplayProtocol != "RCS" {
+		t.Fatalf("Type=4 INCOMING_DISPLAYED events = %+v, want EventMessage + protocol-only RCS EventConversation", inRCS)
+	}
+}

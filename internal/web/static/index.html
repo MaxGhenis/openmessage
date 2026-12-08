@@ -6960,7 +6960,7 @@ body::after {
     const upper = String(status || '').trim().toUpperCase();
     if (!upper) return '';
     if (/_TO_(TEXT|SMS|MMS|GROUP_MMS|BROADCAST_SMS)/.test(upper)) return 'Text';
-    if (/_TO_(RCS|ENCRYPTED_RCS|E2EE)/.test(upper) || upper === 'OUTGOING_DISPLAYED' || upper === 'INCOMING_DISPLAYED') return 'RCS';
+    if (/_TO_(RCS|ENCRYPTED_RCS|E2EE)/.test(upper) || upper === 'OUTGOING_DISPLAYED') return 'RCS';
     if (upper.includes('RECIPIENT_LOST_RCS')) return '';
     if (upper.includes('RCS') || upper.includes('E2EE') || upper.includes('ENCRYPT') || upper.includes('DECRYPT') || upper.includes('TOMBSTONE_RBM_')) return 'RCS';
     if (upper.includes('TEXT') || upper.includes('SMS') || upper.includes('MMS')) return 'Text';
@@ -11890,11 +11890,7 @@ body::after {
   function refreshFromStreamReconnect() {
     checkStatus();
     scheduleOutboxRefresh(0);
-    if ($searchInput.value.trim()) {
-      conversationsRefreshPendingAfterSearch = true;
-    } else {
-      loadConversations();
-    }
+    loadConversations();
     if (activeConvoId) {
       loadMessages(activeConvoId, {poll: true});
     }
@@ -16687,7 +16683,7 @@ body::after {
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
-    if (requestID !== searchRequestID || !$searchInput.value.trim()) return;
+    if (requestID !== searchRequestID || $searchInput.value.trim() !== query) return;
     const searchConvos = results.map(result => ({
       ConversationID: result.ConversationID,
       Name: result.Name || 'Unknown',
@@ -16695,14 +16691,27 @@ body::after {
       IsGroup: !!result.IsGroup,
       Participants: result.Participants || result.participants || '',
       UnreadCount: result.UnreadCount || 0,
+      SourcePlatform: result.SourcePlatform || result.source_platform || '',
       source_platform: result.SourcePlatform || result.source_platform,
       DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
+      DisplayProtocolTS: result.DisplayProtocolTS || result.display_protocol_ts || 0,
       IsFavorite: !!(result.IsFavorite || result.is_favorite),
       is_favorite: !!(result.IsFavorite || result.is_favorite),
       UnifiedID: result.UnifiedID || result.unified_id || '',
       UnifiedName: result.UnifiedName || result.unified_name || '',
       _searchPreview: result.preview || '',
     }));
+    if (activeConversation) {
+      const refreshedSearchActive = searchConvos.find(c => c.ConversationID === activeConversation.ConversationID);
+      if (refreshedSearchActive) {
+        activeConversation = Object.assign({}, activeConversation, refreshedSearchActive, {
+          DisplayProtocol: refreshedSearchActive.DisplayProtocol || activeConversation.DisplayProtocol || '',
+        });
+        if (activeConvoId === activeConversation.ConversationID) {
+          refreshConversationChrome();
+        }
+      }
+    }
     renderConversations(searchConvos, true);
   }
 
@@ -17885,10 +17894,6 @@ body::after {
 
   function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
     if (!isRetry) conversationsRefreshNeedSeq += 1;
-    if ($searchInput.value.trim()) {
-      conversationsRefreshPendingAfterSearch = true;
-      return;
-    }
     const now = Date.now();
     if (!isRetry && conversationsRefreshTimer && (conversationsRefreshTimerIsRetry || conversationsRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && conversationsRetryUntil > now)
@@ -17899,10 +17904,6 @@ body::after {
     conversationsRefreshTimer = setTimeout(() => {
       conversationsRefreshTimer = null;
       conversationsRefreshTimerIsRetry = false;
-      if ($searchInput.value.trim()) {
-        conversationsRefreshPendingAfterSearch = true;
-        return;
-      }
       loadConversations();
     }, effectiveDelay);
   }
@@ -17945,7 +17946,7 @@ body::after {
     if (fallbackStatusTimer || fallbackConversationsTimer || fallbackThreadTimer) return;
     fallbackStatusTimer = setInterval(checkStatus, 10000);
     fallbackConversationsTimer = setInterval(() => {
-      if (!$searchInput.value.trim()) loadConversations();
+      loadConversations();
       scheduleOutboxRefresh();
     }, 5000);
     fallbackThreadTimer = setInterval(() => {
@@ -18061,22 +18062,6 @@ body::after {
           }
         }
       }
-      if ($searchInput.value.trim()) {
-        allConversations = convos;
-        conversationsRefreshPendingAfterSearch = true;
-        renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
-        return;
-      }
-      conversationsRefreshPendingAfterSearch = false;
       let activeUpdated = false;
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
@@ -18084,6 +18069,18 @@ body::after {
           activeConversation = refreshedActive;
           activeUpdated = true;
         }
+      }
+      conversationsRefreshPendingAfterSearch = false;
+      const searchQuery = $searchInput.value.trim();
+      if (searchQuery) {
+        allConversations = convos;
+        renderTabs();
+        renderFavoritesRail(allConversations);
+        if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+          refreshConversationChrome();
+        }
+        await renderSearchResults(searchQuery);
+        return;
       }
       renderConversations(convos);
       if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {

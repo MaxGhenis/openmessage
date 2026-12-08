@@ -1161,6 +1161,89 @@ func TestTransformToleratesMalformedSignalMedia(t *testing.T) {
 	}
 }
 
+func TestTransformPreservesDisplayProtocolAndToleratesMissingTimestampColumn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves display_protocol and display_protocol_ts", func(t *testing.T) {
+		root := t.TempDir()
+		sourcePath := filepath.Join(root, "messages.db")
+		store, err := legacydb.New(sourcePath)
+		mustNoError(t, err)
+		mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+			ConversationID:    "200",
+			Name:              "Oliver",
+			SourcePlatform:    "sms",
+			DisplayProtocol:   "RCS",
+			DisplayProtocolTS: 5000,
+			LastMessageTS:     5000,
+			Participants:      `[{"name":"Oliver","number":"+12267890525"}]`,
+		}))
+		mustNoError(t, store.Close())
+
+		_, err = Transform(context.Background(), Options{
+			SourcePath:      sourcePath,
+			TempStorePath:   filepath.Join(root, "store.sqlite3.tmp"),
+			TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+			TargetPath:      filepath.Join(root, "canonical"),
+			TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+			Check:           true,
+		})
+		mustNoError(t, err)
+
+		targetStore, err := sqlite.Open(filepath.Join(root, "store.sqlite3.tmp"))
+		mustNoError(t, err)
+		defer targetStore.Close()
+
+		got, err := v2read.New(targetStore).GetConversation(v2keys.DeriveID("conversation", "google-primary", "200"))
+		mustNoError(t, err)
+		if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 5000 {
+			t.Fatalf("migrated DisplayProtocol = (%q, %d), want (RCS, 5000)", got.DisplayProtocol, got.DisplayProtocolTS)
+		}
+	})
+
+	t.Run("tolerates legacy schema without display_protocol_ts column", func(t *testing.T) {
+		root := t.TempDir()
+		sourcePath := filepath.Join(root, "messages.db")
+		store, err := legacydb.New(sourcePath)
+		mustNoError(t, err)
+		mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+			ConversationID:  "201",
+			Name:            "Bank",
+			SourcePlatform:  "sms",
+			DisplayProtocol: "Text",
+			LastMessageTS:   4000,
+			Participants:    `[{"name":"Bank","number":"+15555550101"}]`,
+		}))
+		mustNoError(t, store.Close())
+
+		rawDB, err := sql.Open("sqlite", sourcePath)
+		mustNoError(t, err)
+		_, err = rawDB.Exec(`ALTER TABLE conversations DROP COLUMN display_protocol_ts`)
+		mustNoError(t, err)
+		mustNoError(t, rawDB.Close())
+
+		_, err = Transform(context.Background(), Options{
+			SourcePath:      sourcePath,
+			TempStorePath:   filepath.Join(root, "store.sqlite3.tmp"),
+			TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+			TargetPath:      filepath.Join(root, "canonical"),
+			TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+			Check:           true,
+		})
+		mustNoError(t, err)
+
+		targetStore, err := sqlite.Open(filepath.Join(root, "store.sqlite3.tmp"))
+		mustNoError(t, err)
+		defer targetStore.Close()
+
+		got, err := v2read.New(targetStore).GetConversation(v2keys.DeriveID("conversation", "google-primary", "201"))
+		mustNoError(t, err)
+		if got.DisplayProtocol != "Text" || got.DisplayProtocolTS != 0 {
+			t.Fatalf("migrated DisplayProtocol without ts col = (%q, %d), want (Text, 0)", got.DisplayProtocol, got.DisplayProtocolTS)
+		}
+	})
+}
+
 func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testing.T) {
 	t.Parallel()
 

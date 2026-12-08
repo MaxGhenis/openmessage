@@ -1025,6 +1025,11 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
 
+	// Infer protocol evidence before skipping contentless stubs so status-only
+	// frames (such as OUTGOING_DISPLAYED or INCOMING_FAILED_TO_DECRYPT) update
+	// the thread badge without storing "Empty message" rows.
+	client.InferDisplayProtocolFromMessage(a.Store, a.Logger, msg, dbMsg)
+
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.
 	if db.IsEmptyStubMessage(dbMsg) {
@@ -1035,5 +1040,4 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
 		return
 	}
-	client.InferDisplayProtocolFromMessage(a.Store, a.Logger, msg, dbMsg)
 }

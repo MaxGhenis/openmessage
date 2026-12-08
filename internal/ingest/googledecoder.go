@@ -317,8 +317,15 @@ func (d *GoogleDecoder) Decode(
 			return nil, fmt.Errorf("decode Google message protobuf: %w", err)
 		}
 		events, err := d.decodeMessage(record.AccountID, &message)
-		if err != nil || len(envelope.ConversationB64) == 0 {
-			return events, err
+		if err != nil {
+			return nil, err
+		}
+		protocolEvent := googleMessageProtocolEvent(&message)
+		if len(envelope.ConversationB64) == 0 {
+			if protocolEvent != nil {
+				events = append(events, *protocolEvent)
+			}
+			return events, nil
 		}
 		var conversation gmproto.Conversation
 		if err := proto.Unmarshal(envelope.ConversationB64, &conversation); err != nil {
@@ -333,7 +340,11 @@ func (d *GoogleDecoder) Decode(
 		}
 		// The conversation leads even when the message itself is an empty stub:
 		// the snapshot is still the phone's view of a thread v2 may lack.
-		return append([]bridge.Event{googleConversationEvent(&conversation)}, events...), nil
+		result := append([]bridge.Event{googleConversationEvent(&conversation)}, events...)
+		if protocolEvent != nil {
+			result = append(result, *protocolEvent)
+		}
+		return result, nil
 	case googleFrameConversation:
 		var conversation gmproto.Conversation
 		if err := proto.Unmarshal(envelope.ProtoB64, &conversation); err != nil {
@@ -467,13 +478,54 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 		})
 	}
 
+	displayProtocol := client.ConversationDisplayProtocol(conversation.GetType())
+	displayProtocolTS := int64(0)
+	if displayProtocol != "" {
+		if ts := conversation.GetLastMessageTimestamp() / 1000; ts > 0 {
+			displayProtocolTS = ts
+		}
+	}
+
 	return bridge.Event{
 		Kind: bridge.EventConversation,
 		Conversation: &bridge.ConversationEvent{
-			RemoteConversationID: googleConversationID(conversation),
-			Kind:                 kind,
-			Title:                conversation.GetName(),
-			Participants:         participants,
+			RemoteConversationID:         googleConversationID(conversation),
+			Kind:                         kind,
+			Title:                        conversation.GetName(),
+			Participants:                 participants,
+			DisplayProtocol:              displayProtocol,
+			DisplayProtocolTS:            displayProtocolTS,
+			DisplayProtocolAuthoritative: displayProtocol != "",
+		},
+	}
+}
+
+func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
+	if message == nil {
+		return nil
+	}
+	convID := googleMessageConversationID(message)
+	if convID == "" {
+		return nil
+	}
+	proto := client.MessageDisplayProtocol(message, client.MessageStatusString(message))
+	if proto == "" {
+		return nil
+	}
+	ts := message.GetTimestamp() / 1000
+	if ts < 0 {
+		ts = 0
+	}
+	return &bridge.Event{
+		Kind: bridge.EventConversation,
+		Conversation: &bridge.ConversationEvent{
+			RemoteConversationID:         convID,
+			UpdateOnlyIfExists:           true,
+			KeepParticipantsIfEmpty:      true,
+			KeepTitleIfEmpty:             true,
+			DisplayProtocol:              proto,
+			DisplayProtocolTS:            ts,
+			DisplayProtocolAuthoritative: false,
 		},
 	}
 }

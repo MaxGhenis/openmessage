@@ -263,7 +263,7 @@ func repairBlankConversationDisplayProtocolsTx(tx *sql.Tx) (int, error) {
 		WHERE IFNULL(c.source_platform, 'sms') IN ('', 'sms')
 			AND IFNULL(m.source_platform, 'sms') IN ('', 'sms')
 			AND (IFNULL(c.display_protocol, '') = '' OR c.display_protocol_ts = 0)
-			AND m.status NOT IN ('', 'INCOMING_COMPLETE', 'OUTGOING_COMPLETE', 'OUTGOING_SENDING', 'OUTGOING_SENT', 'OUTGOING_DELIVERED', 'READ', 'SENT', 'DELIVERED')
+			AND m.status NOT IN ('', 'INCOMING_COMPLETE', 'INCOMING_DISPLAYED', 'OUTGOING_COMPLETE', 'OUTGOING_SENDING', 'OUTGOING_SENT', 'OUTGOING_DELIVERED', 'READ', 'SENT', 'DELIVERED')
 		ORDER BY m.conversation_id, m.timestamp_ms DESC, m.message_id DESC
 	`)
 	if err != nil {

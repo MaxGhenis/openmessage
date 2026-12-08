@@ -867,7 +867,7 @@ func TestDisplayProtocolFromStatus(t *testing.T) {
 		{"MESSAGE_STATUS_TOMBSTONE_RBM_INCOMING_CONVERSATION_CREATED", "RCS"},
 		{"MESSAGE_STATUS_TOMBSTONE_ENCRYPTED_GROUP_CREATED", "RCS"},
 		{"OUTGOING_DISPLAYED", "RCS"},
-		{"INCOMING_DISPLAYED", "RCS"},
+		{"INCOMING_DISPLAYED", ""},
 		{"TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "Text"},
 		{"TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT", "Text"},
 		{"MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT", "Text"},
@@ -1131,25 +1131,52 @@ func TestDisplayProtocolTimestampPrecedenceAndHostClockIsolation(t *testing.T) {
 		t.Fatalf("SetConversationDisplayProtocol = %+v, want RCS@7000", setConv)
 	}
 
-	// Untimestamped (ts == 0) calls fill blank display_protocol only and must never
-	// overwrite an existing non-blank display_protocol (even at DisplayProtocolTS == 0).
+	// New threads with LastMessageTS == 0 (DisplayProtocolTS == 0) allow authoritative
+	// protocol transitions (Text@0 -> RCS@0 and back) before the first message arrives,
+	// while non-authoritative message inference (ts == 0) cannot overwrite existing protocol
+	// and ts == 0 never overwrites a timestamped thread (DisplayProtocolTS > 0).
 	if err := store.ApplyConversationSnapshot(&Conversation{
 		ConversationID:    "c-zero-guard",
 		Name:              "ZeroGuard",
-		LastMessageTS:     8000,
+		LastMessageTS:     0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "c-zero-guard",
+		Name:              "ZeroGuard",
+		LastMessageTS:     0,
 		SourcePlatform:    "sms",
 		DisplayProtocol:   "RCS",
 		DisplayProtocolTS: 0,
 	}); err != nil {
-		// Note: ApplyConversationSnapshot populates DisplayProtocolTS from LastMessageTS > 0 unless zero;
-		// test explicit UpsertConversation + UpdateConversationDisplayProtocolIfNewer(0) on DisplayProtocolTS == 0 below.
 		t.Fatal(err)
 	}
-	if _, err := store.db.Exec(`UPDATE conversations SET display_protocol_ts = 0 WHERE conversation_id = 'c-zero-guard'`); err != nil {
+	zeroGuard, _ := store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" || zeroGuard.DisplayProtocolTS != 0 {
+		t.Fatalf("authoritative snapshot Text@0 -> RCS@0 failed: %+v", zeroGuard)
+	}
+	if updatedZero, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "Text", 0); err != nil || !updatedZero {
+		t.Fatalf("authoritative UpdateConversationDisplayProtocolIfNewer RCS@0 -> Text@0 = (%v, %v), want (true, nil)", updatedZero, err)
+	}
+	if updatedZeroRCS, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "RCS", 0); err != nil || !updatedZeroRCS {
+		t.Fatalf("authoritative UpdateConversationDisplayProtocolIfNewer Text@0 -> RCS@0 = (%v, %v), want (true, nil)", updatedZeroRCS, err)
+	}
+	if err := store.InferConversationDisplayProtocol("c-zero-guard", "Text", 0); err != nil {
 		t.Fatal(err)
+	}
+	zeroGuard, _ = store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" {
+		t.Fatalf("non-authoritative InferConversationDisplayProtocol(0) overwrote RCS@0: %+v", zeroGuard)
+	}
+	if updatedTS, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "RCS", 8000); err != nil || !updatedTS {
+		t.Fatalf("UpdateConversationDisplayProtocolIfNewer(8000) = (%v, %v), want (true, nil)", updatedTS, err)
 	}
 	if updatedZero, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "Text", 0); err != nil || updatedZero {
-		t.Fatalf("untimestamped UpdateConversationDisplayProtocolIfNewer overwrote RCS@0: (%v, %v)", updatedZero, err)
+		t.Fatalf("untimestamped UpdateConversationDisplayProtocolIfNewer(0) overwrote RCS@8000: (%v, %v)", updatedZero, err)
 	}
 	if err := store.ApplyConversationSnapshot(&Conversation{
 		ConversationID:    "c-zero-guard",
@@ -1161,9 +1188,9 @@ func TestDisplayProtocolTimestampPrecedenceAndHostClockIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	zeroGuard, _ := store.GetConversation("c-zero-guard")
-	if zeroGuard.DisplayProtocol != "RCS" || zeroGuard.LastMessageTS != 8000 {
-		t.Fatalf("untimestamped ApplyConversationSnapshot clobbered RCS@0: %+v", zeroGuard)
+	zeroGuard, _ = store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" || zeroGuard.DisplayProtocolTS != 8000 {
+		t.Fatalf("untimestamped ApplyConversationSnapshot clobbered RCS@8000: %+v", zeroGuard)
 	}
 }
 

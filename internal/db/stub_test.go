@@ -17,7 +17,7 @@ func TestIsEmptyStubMessage(t *testing.T) {
 		{"has media", &Message{MediaID: "m1", Status: "INCOMING_COMPLETE"}, false},
 		{"has reactions", &Message{Reactions: `[{"emoji":"❤️","count":1}]`, Status: "INCOMING_COMPLETE"}, false},
 		{"tombstone/system", &Message{Body: "", Status: "TOMBSTONE_ENCRYPTED"}, false},
-		{"message status tombstone/system", &Message{Body: "", Status: "MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE"}, false},
+		{"contentless message status tombstone stub", &Message{Body: "", Status: "MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE"}, true},
 		{"no status recorded (imports)", &Message{Body: "", Status: ""}, false},
 		{"Google frame without MessageStatus", &Message{Body: "", Status: "unknown"}, true},
 		{"Google STATUS_UNKNOWN", &Message{Body: "", Status: "STATUS_UNKNOWN"}, true},
@@ -59,7 +59,7 @@ func TestRepairEmptyStubMessages(t *testing.T) {
 	seedConv("c3", 4000)
 	must(&Message{MessageID: "c3-real", ConversationID: "c3", Body: "yo", TimestampMS: 4000, Status: "INCOMING_COMPLETE"})
 
-	// c4: an auto-downloading placeholder + empty MESSAGE_STATUS_TOMBSTONE — both kept.
+	// c4: an auto-downloading placeholder is kept; a contentless MESSAGE_STATUS_TOMBSTONE is cleaned up.
 	seedConv("c4", 6000)
 	must(&Message{MessageID: "c4-ph", ConversationID: "c4", Body: "", TimestampMS: 6000, Status: "INCOMING_AUTO_DOWNLOADING"})
 	must(&Message{MessageID: "c4-ts", ConversationID: "c4", Body: "", TimestampMS: 6000, Status: "MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE"})
@@ -68,17 +68,17 @@ func TestRepairEmptyStubMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repair: %v", err)
 	}
-	if n != 3 {
-		t.Errorf("deleted = %d, want 3 (c1-stub + c2 x2)", n)
+	if n != 4 {
+		t.Errorf("deleted = %d, want 4 (c1-stub + c2 x2 + c4-ts)", n)
 	}
 
-	// Stubs gone, real/placeholder/tombstone messages kept.
-	for _, gone := range []string{"c1-stub", "c2-s1", "c2-s2"} {
+	// Stubs gone, real/placeholder messages kept.
+	for _, gone := range []string{"c1-stub", "c2-s1", "c2-s2", "c4-ts"} {
 		if m, _ := store.GetMessageByID(gone); m != nil {
 			t.Errorf("%s should be deleted", gone)
 		}
 	}
-	for _, kept := range []string{"c1-real", "c3-real", "c4-ph", "c4-ts"} {
+	for _, kept := range []string{"c1-real", "c3-real", "c4-ph"} {
 		if m, _ := store.GetMessageByID(kept); m == nil {
 			t.Errorf("%s should be kept", kept)
 		}

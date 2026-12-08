@@ -85,16 +85,19 @@ func (s *Source) mapConversation(
 		// threads render blank and unfindable in every conversation list.
 		name = directPeerName(infos)
 	}
+	displayProtocol, displayProtocolTS := sqlite.ParseConversationDisplayProtocol(conversation.MetadataJSON)
 	return &db.Conversation{
-		ConversationID:   conversation.ConversationID,
-		Name:             name,
-		IsGroup:          conversation.Kind == sqlite.ConversationKindGroup,
-		Participants:     participants,
-		LastMessageTS:    conversation.LastMessageAtMS,
-		UnreadCount:      0,
-		SourcePlatform:   platformForBridgeKey(account.BridgeKey),
-		IsFavorite:       conversation.IsFavorite,
-		NotificationMode: string(conversation.NotificationMode),
+		ConversationID:    conversation.ConversationID,
+		Name:              name,
+		IsGroup:           conversation.Kind == sqlite.ConversationKindGroup,
+		Participants:      participants,
+		LastMessageTS:     conversation.LastMessageAtMS,
+		UnreadCount:       0,
+		SourcePlatform:    platformForBridgeKey(account.BridgeKey),
+		DisplayProtocol:   displayProtocol,
+		DisplayProtocolTS: displayProtocolTS,
+		IsFavorite:        conversation.IsFavorite,
+		NotificationMode:  string(conversation.NotificationMode),
 	}, nil
 }
 

@@ -304,6 +304,12 @@ func (s *Store) InferConversationDisplayProtocol(id, protocol string, timestampM
 	return err
 }
 
+// InferConversationDisplayProtocolChanged behaves like InferConversationDisplayProtocol
+// and also reports whether stored protocol state changed.
+func (s *Store) InferConversationDisplayProtocolChanged(id, protocol string, timestampMS int64) (bool, error) {
+	return inferConversationDisplayProtocolExec(s.db, id, protocol, timestampMS, false)
+}
+
 func inferConversationDisplayProtocolTx(tx *sql.Tx, id, protocol string, timestampMS int64) error {
 	_, err := inferConversationDisplayProtocolExec(tx, id, protocol, timestampMS, false)
 	return err
@@ -331,7 +337,7 @@ func inferConversationDisplayProtocolExec(exec sqlExecutor, id, protocol string,
 			display_protocol_ts = ?
 		WHERE conversation_id = ?
 			AND IFNULL(source_platform, 'sms') IN ('', 'sms')
-			AND (IFNULL(display_protocol, '') = '' OR (? > 0 AND display_protocol_ts `+cmpOp+` ?))
+			AND (IFNULL(display_protocol, '') = '' OR (? >= 0 AND display_protocol_ts `+cmpOp+` ?))
 			AND (IFNULL(display_protocol, '') != ? OR display_protocol_ts != ?)
 	`, normalized, timestampMS, id, timestampMS, timestampMS, normalized, timestampMS)
 	if err != nil {
@@ -550,13 +556,13 @@ func upsertConversationExec(exec sqlExecutor, c *Conversation, snapshotMode bool
 				source_platform=excluded.source_platform,
 				display_protocol=CASE
 					WHEN excluded.display_protocol != ''
-						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts > 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
+						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
 					THEN excluded.display_protocol
 					ELSE conversations.display_protocol
 				END,
 				display_protocol_ts=CASE
 					WHEN excluded.display_protocol != ''
-						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts > 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
+						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
 					THEN excluded.display_protocol_ts
 					ELSE conversations.display_protocol_ts
 				END,`

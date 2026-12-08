@@ -191,10 +191,16 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
+	protocolUpdated := inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg)
+
 	// Drop completed contentless stubs (e.g. an empty message that group
 	// activity leaks into a 1:1 thread). They would render as "Empty message"
-	// and wrongly surface the conversation in recents.
+	// and wrongly surface the conversation in recents. Protocol evidence was
+	// extracted above so status-only/tombstone stubs still update the badge.
 	if db.IsEmptyStubMessage(dbMsg) {
+		if protocolUpdated && h.OnConversationsChange != nil {
+			h.OnConversationsChange()
+		}
 		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
 		return
 	}
@@ -203,7 +209,6 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}
-	InferDisplayProtocolFromMessage(h.Store, h.Logger, msg, dbMsg)
 
 	h.Logger.Debug().
 		Str("msg_id", dbMsg.MessageID).
@@ -211,7 +216,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
+	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil && !isContentlessTombstoneMessage(dbMsg) {
 		h.OnIncomingMessage(dbMsg)
 	}
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnPhoneRespondingChange != nil {
@@ -294,20 +299,53 @@ func SyncConversationDisplayProtocol(store *db.Store, logger zerolog.Logger, con
 	return updated
 }
 
-// InferDisplayProtocolFromMessage infers RCS from a message's protobuf Type when
-// its status string alone does not determine display_protocol.
+// InferDisplayProtocolFromMessage infers RCS/Text from a message's status string
+// or protobuf Type (for example msg.GetType() == 4 when status is generic).
 func InferDisplayProtocolFromMessage(store *db.Store, logger zerolog.Logger, msg *gmproto.Message, dbMsg *db.Message) {
+	inferDisplayProtocolFromMessageChanged(store, logger, msg, dbMsg)
+}
+
+func inferDisplayProtocolFromMessageChanged(store *db.Store, logger zerolog.Logger, msg *gmproto.Message, dbMsg *db.Message) bool {
 	if store == nil || msg == nil || dbMsg == nil {
-		return
+		return false
 	}
-	if strings.Contains(strings.ToUpper(dbMsg.Status), "RECIPIENT_LOST_RCS") {
-		return
+	convID := strings.TrimSpace(dbMsg.ConversationID)
+	if convID == "" {
+		return false
 	}
-	if msg.GetType() == 4 && db.DisplayProtocolFromStatus(dbMsg.Status) == "" && strings.TrimSpace(dbMsg.ConversationID) != "" {
-		if err := store.InferConversationDisplayProtocol(dbMsg.ConversationID, "RCS", dbMsg.TimestampMS); err != nil {
-			logger.Warn().Err(err).Str("conv_id", dbMsg.ConversationID).Msg("Failed to infer RCS display protocol from message type")
-		}
+	protocol := MessageDisplayProtocol(msg, dbMsg.Status)
+	if protocol == "" {
+		return false
 	}
+	updated, err := store.InferConversationDisplayProtocolChanged(convID, protocol, dbMsg.TimestampMS)
+	if err != nil {
+		logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to infer RCS display protocol from message type")
+		return false
+	}
+	return updated
+}
+
+// MessageDisplayProtocol extracts display_protocol evidence ("RCS", "Text", or "")
+// from a Google Messages message's status string and protobuf Type.
+func MessageDisplayProtocol(msg *gmproto.Message, status string) string {
+	if protocol := db.DisplayProtocolFromStatus(status); protocol != "" {
+		return protocol
+	}
+	if msg != nil && msg.GetType() == 4 && !strings.Contains(strings.ToUpper(status), "RECIPIENT_LOST_RCS") {
+		return "RCS"
+	}
+	return ""
+}
+
+func isContentlessTombstoneMessage(m *db.Message) bool {
+	if m == nil {
+		return false
+	}
+	if strings.TrimSpace(m.Body) != "" || strings.TrimSpace(m.MediaID) != "" || strings.TrimSpace(m.Reactions) != "" {
+		return false
+	}
+	status := strings.ToUpper(strings.TrimSpace(m.Status))
+	return strings.HasPrefix(status, "TOMBSTONE") || strings.HasPrefix(status, "MESSAGE_STATUS_TOMBSTONE")
 }
 
 // BuildConversationSnapshot converts a Google Messages protobuf conversation

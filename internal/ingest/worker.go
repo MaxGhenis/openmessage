@@ -1127,6 +1127,14 @@ func (w *Worker) refreshConversation(
 			event.TitleProvenance,
 			false,
 		)
+		if mergedProtoMeta, protoChanged := sqlite.MergeConversationDisplayProtocolMetadata(
+			metadataJSON,
+			event.DisplayProtocol,
+			event.DisplayProtocolTS,
+			event.DisplayProtocolAuthoritative,
+		); protoChanged {
+			metadataJSON = mergedProtoMeta
+		}
 		conversation = sqlite.Conversation{
 			ConversationID:       conversationID,
 			AccountID:            accountID,
@@ -1142,6 +1150,19 @@ func (w *Worker) refreshConversation(
 	} else if err != nil {
 		return sqlite.Conversation{}, err
 	} else {
+		if isProtocolOnlyConversationEvent(event) {
+			updated, protoErr := w.store.UpdateConversationDisplayProtocol(
+				context.Background(),
+				conversation.ConversationID,
+				event.DisplayProtocol,
+				event.DisplayProtocolTS,
+				event.DisplayProtocolAuthoritative,
+			)
+			if protoErr != nil || !updated {
+				return sqlite.Conversation{}, protoErr
+			}
+			return w.store.GetConversation(conversation.ConversationID)
+		}
 		if strings.TrimSpace(event.Kind) != "" {
 			kind, kindErr := conversationKind(event.Kind, conversation.Kind)
 			if kindErr != nil {
@@ -1149,18 +1170,32 @@ func (w *Worker) refreshConversation(
 			}
 			conversation.Kind = kind
 		}
-		title, metadataJSON := mergeConversationTitleAndMetadata(
-			remoteID,
-			conversation.Title,
-			conversation.MetadataJSON,
-			event.Title,
-			event.TitleProvenance,
-			existingTitleDerived,
-		)
+		title := conversation.Title
+		metadataJSON := conversation.MetadataJSON
+		if !event.KeepTitleIfEmpty || strings.TrimSpace(event.Title) != "" {
+			title, metadataJSON = mergeConversationTitleAndMetadata(
+				remoteID,
+				conversation.Title,
+				conversation.MetadataJSON,
+				event.Title,
+				event.TitleProvenance,
+				existingTitleDerived,
+			)
+		}
+		if mergedProtoMeta, protoChanged := sqlite.MergeConversationDisplayProtocolMetadata(
+			metadataJSON,
+			event.DisplayProtocol,
+			event.DisplayProtocolTS,
+			event.DisplayProtocolAuthoritative,
+		); protoChanged {
+			metadataJSON = mergedProtoMeta
+		}
 		conversation.Title = title
 		conversation.MetadataJSON = metadataJSON
 		if event.TitleProvenance == "" {
-			conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+			if !event.KeepTitleIfEmpty || strings.TrimSpace(event.RemoteRevision) != "" {
+				conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+			}
 		} else if rev := optionalTrimmed(event.RemoteRevision); rev != nil {
 			conversation.RemoteRevision = rev
 		}
@@ -1434,9 +1469,13 @@ func (w *Worker) applyHistoryConversation(
 	event.Participants = usable
 	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 
+	if isProtocolOnlyConversationEvent(event) {
+		return w.updateBoundDisplayProtocol(accountID, platform, event)
+	}
+
 	started, finished := progress.conversationState(remoteID)
 	if finished {
-		return false, nil
+		return w.updateBoundDisplayProtocol(accountID, platform, event)
 	}
 	if !started {
 		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
@@ -1448,7 +1487,16 @@ func (w *Worker) applyHistoryConversation(
 			if contradicts {
 				return false, errHistoryContradicted
 			}
-			return false, nil
+			if sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) == "" {
+				return false, nil
+			}
+			return w.store.UpdateConversationDisplayProtocol(
+				context.Background(),
+				bound.ConversationID,
+				event.DisplayProtocol,
+				event.DisplayProtocolTS,
+				event.DisplayProtocolAuthoritative,
+			)
 		}
 		if !errors.Is(err, sqlite.ErrNotFound) {
 			return false, err
@@ -1476,6 +1524,40 @@ func (w *Worker) applyHistoryConversation(
 	}
 	progress.setConversation(remoteID, true)
 	return true, nil
+}
+
+func isProtocolOnlyConversationEvent(event bridge.ConversationEvent) bool {
+	return event.UpdateOnlyIfExists &&
+		event.KeepTitleIfEmpty &&
+		event.KeepParticipantsIfEmpty &&
+		strings.TrimSpace(event.Kind) == "" &&
+		strings.TrimSpace(event.Title) == "" &&
+		len(event.Participants) == 0 &&
+		sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) != ""
+}
+
+func (w *Worker) updateBoundDisplayProtocol(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+) (bool, error) {
+	if sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) == "" {
+		return false, nil
+	}
+	bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return w.store.UpdateConversationDisplayProtocol(
+		context.Background(),
+		bound.ConversationID,
+		event.DisplayProtocol,
+		event.DisplayProtocolTS,
+		event.DisplayProtocolAuthoritative,
+	)
 }
 
 // historySnapshotContradicts reports whether a fetched snapshot names a

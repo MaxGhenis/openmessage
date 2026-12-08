@@ -24,6 +24,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -794,5 +795,91 @@ func TestNewConversationAcceptsUppercaseWhatsAppDomainAndFailsClosedOnAmbiguousL
 	}
 	if len(msgs) != 1 || msgs[0].Body != "hello from e164" {
 		t.Fatalf("messages on seeded row = %+v, want 1 live incoming message", msgs)
+	}
+}
+
+func TestNewConversationV2PrimaryPersistsDisplayProtocolAcrossReload(t *testing.T) {
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatalf("sqlite.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID:       "5200",
+				Name:                 "Taylor RCS",
+				Type:                 gmproto.ConversationType_RCS,
+				LastMessageTimestamp: 5000 * 1000,
+				Participants: []*gmproto.Participant{{
+					FullName:        "Taylor RCS",
+					ID:              &gmproto.SmallInfo{Number: "+15555550120"},
+					FormattedNumber: "(555) 555-0120",
+				}},
+			},
+		}, nil
+	}
+
+	ts := newV1RecorderHarness(t, APIOptions{
+		V2Primary: true,
+		Reads:     v2read.New(v2Store),
+		V2:        &V2Options{V2Store: v2Store},
+		Client:    func() *client.Client { return &client.Client{} },
+	})
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"http://127.0.0.1/api/new-conversation",
+		bytes.NewBufferString(`{"phone_number":"+15555550120","platform":"sms"}`),
+	)
+	req.Header.Set("Content-Type", "application/json")
+	resp := ts.do(t, req)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("new-conversation status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	var created struct {
+		ConversationID  string `json:"conversation_id"`
+		DisplayProtocol string `json:"display_protocol"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if created.DisplayProtocol != "RCS" {
+		t.Fatalf("new-conversation display_protocol = %q, want RCS", created.DisplayProtocol)
+	}
+
+	storedV2, err := v2Store.GetConversation(created.ConversationID)
+	if err != nil {
+		t.Fatalf("v2Store.GetConversation(): %v", err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(storedV2.MetadataJSON); proto != "RCS" || ts != 5000 {
+		t.Fatalf("stored v2 protocol = (%q, %d), want (RCS, 5000)", proto, ts)
+	}
+
+	listResp := ts.do(t, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/conversations?limit=50", nil))
+	defer listResp.Body.Close()
+	var listed []db.Conversation
+	if err := json.NewDecoder(listResp.Body).Decode(&listed); err != nil {
+		t.Fatalf("decode /api/conversations: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ConversationID != created.ConversationID || listed[0].DisplayProtocol != "RCS" {
+		t.Fatalf("/api/conversations = %+v, want DisplayProtocol=RCS", listed)
+	}
+
+	searchResp := ts.do(t, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/search?q=Taylor", nil))
+	defer searchResp.Body.Close()
+	var searched []SearchResult
+	if err := json.NewDecoder(searchResp.Body).Decode(&searched); err != nil {
+		t.Fatalf("decode /api/search: %v", err)
+	}
+	if len(searched) != 1 || searched[0].ConversationID != created.ConversationID || searched[0].DisplayProtocol != "RCS" {
+		t.Fatalf("/api/search = %+v, want DisplayProtocol=RCS", searched)
 	}
 }

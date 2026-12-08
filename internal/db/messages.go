@@ -258,7 +258,6 @@ func DisplayProtocolFromStatus(status string) string {
 	}
 	if strings.Contains(upper, "RCS") ||
 		upper == "OUTGOING_DISPLAYED" ||
-		upper == "INCOMING_DISPLAYED" ||
 		strings.Contains(upper, "TOMBSTONE_RBM_") ||
 		strings.Contains(upper, "ENCRYPTED_GROUP") ||
 		strings.Contains(upper, "TOMBSTONE_ENCRYPTED") ||

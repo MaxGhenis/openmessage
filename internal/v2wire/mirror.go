@@ -148,6 +148,18 @@ func mirrorConversation(
 	if conversation.IsGroup {
 		kind = sqlite.ConversationKindGroup
 	}
+	metadataJSON := "{}"
+	if existing, lookupErr := v2.GetConversation(legacyConversationID); lookupErr == nil && strings.TrimSpace(existing.MetadataJSON) != "" {
+		metadataJSON = existing.MetadataJSON
+	}
+	if merged, changed := sqlite.MergeConversationDisplayProtocolMetadata(
+		metadataJSON,
+		conversation.DisplayProtocol,
+		conversation.DisplayProtocolTS,
+		true,
+	); changed {
+		metadataJSON = merged
+	}
 	if err := v2.UpsertOwnedConversation(sqlite.Conversation{
 		ConversationID:       legacyConversationID,
 		AccountID:            accountID,
@@ -157,7 +169,7 @@ func mirrorConversation(
 		NotificationMode:     sqlite.NotificationModeAll,
 		IsFavorite:           conversation.IsFavorite,
 		LastMessageAtMS:      max(conversation.LastMessageTS, 0),
-		MetadataJSON:         "{}",
+		MetadataJSON:         metadataJSON,
 		CreatedAtMS:          nowMS,
 		UpdatedAtMS:          nowMS,
 	}); err != nil {

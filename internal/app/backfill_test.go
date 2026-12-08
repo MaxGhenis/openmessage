@@ -2189,3 +2189,85 @@ func TestBackfillPopulatesDisplayProtocolFromConversationAndMessages(t *testing.
 		}
 	}
 }
+
+func TestBackfillInfersRCSFromEmptyStubAndOutgoingDisplayedWithoutInsertingStub(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	for _, tc := range []struct {
+		id       string
+		convType gmproto.ConversationType
+	}{
+		{"conv-stub-tomb", gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE},
+		{"conv-stub-disp", gmproto.ConversationType_SMS},
+		{"conv-sms-indisp", gmproto.ConversationType_SMS},
+	} {
+		if err := a.storeConversation(&gmproto.Conversation{
+			ConversationID:       tc.id,
+			Name:                 tc.id,
+			Type:                 tc.convType,
+			LastMessageTimestamp: 2000 * 1000,
+		}); err != nil {
+			t.Fatalf("storeConversation(%s): %v", tc.id, err)
+		}
+	}
+
+	// Empty MESSAGE_STATUS_TOMBSTONE_* updates protocol without storing stub row.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-tomb-rcs",
+		ConversationID: "conv-stub-tomb",
+		Timestamp:      3000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+	})
+	if msgs, err := store.GetMessagesByConversation("conv-stub-tomb", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("conv-stub-tomb messages = (%+v, %v), want 0", msgs, err)
+	}
+	convTomb, _ := store.GetConversation("conv-stub-tomb")
+	if convTomb.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-stub-tomb display_protocol = %q, want RCS", convTomb.DisplayProtocol)
+	}
+
+	// Newer contentless OUTGOING_DISPLAYED upgrades Text -> RCS without storing stub row.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-out-disp-empty",
+		ConversationID: "conv-stub-disp",
+		Timestamp:      4000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true,
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("conv-stub-disp", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("conv-stub-disp messages = (%+v, %v), want 0", msgs, err)
+	}
+	convDisp, _ := store.GetConversation("conv-stub-disp")
+	if convDisp.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-stub-disp display_protocol = %q, want RCS", convDisp.DisplayProtocol)
+	}
+
+	// Newer Type=1 INCOMING_DISPLAYED must keep SMS/Text rather than marking RCS.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-in-disp-sms",
+		ConversationID: "conv-sms-indisp",
+		Timestamp:      4500 * 1000,
+		Type:           1,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "sms"},
+			},
+		}},
+	})
+	convInDisp, _ := store.GetConversation("conv-sms-indisp")
+	if convInDisp.DisplayProtocol != "Text" {
+		t.Fatalf("conv-sms-indisp display_protocol = %q, want Text", convInDisp.DisplayProtocol)
+	}
+}

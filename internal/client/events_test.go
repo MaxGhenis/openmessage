@@ -1122,3 +1122,122 @@ func TestSyncConversationDisplayProtocol(t *testing.T) {
 		t.Fatal("idempotent repeat sync reported changed = true")
 	}
 }
+
+func TestHandleMessageStubsInferProtocolWithoutEmptyStubOrIncomingNotify(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, id := range []string{"c-stub-tombstone", "c-stub-displayed", "c-sms-inc-disp"} {
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Name:           id,
+			LastMessageTS:  1000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	incomingCalls := 0
+	convChanges := 0
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+		OnIncomingMessage: func(*db.Message) {
+			incomingCalls++
+		},
+		OnConversationsChange: func() {
+			convChanges++
+		},
+	}
+
+	// Empty incoming RCS protocol tombstone infers RCS and fires conversation
+	// change, without storing an "Empty message" stub or firing OnIncomingMessage.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-tombstone-rcs",
+			ConversationID: "c-stub-tombstone",
+			Timestamp:      2000 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("c-stub-tombstone", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("tombstone stub stored messages = (%+v, %v), want 0", msgs, err)
+	}
+	convTomb, _ := store.GetConversation("c-stub-tombstone")
+	if convTomb.DisplayProtocol != "RCS" {
+		t.Fatalf("tombstone stub protocol = %q, want RCS", convTomb.DisplayProtocol)
+	}
+	if incomingCalls != 0 {
+		t.Fatalf("OnIncomingMessage calls = %d, want 0", incomingCalls)
+	}
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange calls = %d, want 1", convChanges)
+	}
+
+	// Contentless OUTGOING_DISPLAYED updates DisplayProtocol without storing stub.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-out-disp-empty",
+			ConversationID: "c-stub-displayed",
+			Timestamp:      2500 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true,
+			},
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("c-stub-displayed", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("OUTGOING_DISPLAYED stub stored messages = (%+v, %v), want 0", msgs, err)
+	}
+	convDisp, _ := store.GetConversation("c-stub-displayed")
+	if convDisp.DisplayProtocol != "RCS" {
+		t.Fatalf("OUTGOING_DISPLAYED protocol = %q, want RCS", convDisp.DisplayProtocol)
+	}
+	if convChanges != 2 {
+		t.Fatalf("OnConversationsChange calls = %d, want 2", convChanges)
+	}
+
+	// INCOMING_DISPLAYED alone on Type == 1 SMS must NOT infer RCS.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-in-disp-sms",
+			ConversationID: "c-sms-inc-disp",
+			Timestamp:      3000 * 1000,
+			Type:           1,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "sms body"},
+				},
+			}},
+		},
+	})
+	convSMS, _ := store.GetConversation("c-sms-inc-disp")
+	if convSMS.DisplayProtocol != "" {
+		t.Fatalf("Type=1 INCOMING_DISPLAYED protocol = %q, want empty", convSMS.DisplayProtocol)
+	}
+
+	// Type == 4 with INCOMING_DISPLAYED infers RCS.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-in-disp-rcs",
+			ConversationID: "c-sms-inc-disp",
+			Timestamp:      3500 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "rcs body"},
+				},
+			}},
+		},
+	})
+	convSMS, _ = store.GetConversation("c-sms-inc-disp")
+	if convSMS.DisplayProtocol != "RCS" {
+		t.Fatalf("Type=4 INCOMING_DISPLAYED protocol = %q, want RCS", convSMS.DisplayProtocol)
+	}
+}
