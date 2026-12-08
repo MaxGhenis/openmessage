@@ -228,6 +228,9 @@ func isCompleteTopLevelEnvelopeLine(line []byte) bool {
 }
 
 func decodeTopLevelMultilineEnvelope(rawLines [][]byte, idx int) (json.RawMessage, int, []byte, bool) {
+	if idx < 0 || idx >= len(rawLines) || !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
+		return nil, 0, nil, false
+	}
 	remaining := bytes.Join(rawLines[idx:], []byte("\n"))
 	dec := json.NewDecoder(bytes.NewReader(remaining))
 	var rawObj json.RawMessage
@@ -276,106 +279,113 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 	if next >= len(rawLines) {
 		return false
 	}
-	// Collect contiguous candidate lines up to the first log/stack/top-level-envelope
-	// boundary, then scan top-level JSON keys at depth 1 across arbitrary line
-	// layouts (e.g. `{\n  "extra": true, "envelope": {"timestamp": 1700` or
-	// `{\n  "extra": true, "env`) while still ignoring non-envelope objects such
-	// as `{\n  "error": "synthetic"\n}` or nested `"envelope"` fields.
-	var buf bytes.Buffer
-	for k := next; k < len(rawLines); k++ {
-		trimmed := bytes.TrimSpace(rawLines[k])
-		if len(trimmed) == 0 {
-			continue
-		}
-		if signalLogLinePrefix.Match(trimmed) || signalStackLinePrefix.Match(trimmed) ||
-			signalTopLevelEnvelopePat.Match(trimmed) || isCompleteTopLevelEnvelopeLine(trimmed) ||
-			(k > next && bytes.Equal(trimmed, []byte("{")) && isDecodableMultilineEnvelope(rawLines, k)) {
-			break
-		}
-		if buf.Len() > 0 {
-			buf.WriteByte('\n')
-		}
-		buf.Write(trimmed)
-	}
-	data := buf.Bytes()
-	if len(data) == 0 {
-		return false
-	}
+	// Scan line-by-line tracking JSON nesting depth and whether we expect a
+	// top-level object key at depth 1. Only check for next-frame boundaries
+	// when at depth 1, so nested objects inside arrays or fields (e.g.
+	// `{\n"extra":[\n{\n"result":1\n}\n],\n"envelope":{"timestamp":1700`)
+	// never prematurely terminate the lookahead.
 	depth := 1
 	expectKey := true
-	for i := 0; i < len(data); {
-		b := data[i]
-		switch b {
-		case ' ', '\t', '\r', '\n':
-			i++
-		case '{', '[':
-			depth++
-			expectKey = b == '{'
-			i++
-		case '}', ']':
-			depth--
-			if depth <= 0 {
-				return false
-			}
-			expectKey = false
-			i++
-		case ',':
-			if depth == 1 {
-				expectKey = true
-			}
-			i++
-		case ':':
-			if depth == 1 {
+	for k := next; k < len(rawLines); k++ {
+		line := bytes.TrimSpace(rawLines[k])
+		if len(line) == 0 {
+			continue
+		}
+		if depth == 1 && (signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) ||
+			signalTopLevelEnvelopePat.Match(line) || isCompleteTopLevelEnvelopeLine(line) ||
+			(k > next && bytes.Equal(line, []byte("{")) && isDecodableMultilineEnvelope(rawLines, k))) {
+			return false
+		}
+		for i := 0; i < len(line); {
+			b := line[i]
+			switch b {
+			case ' ', '\t', '\r':
+				i++
+			case '{', '[':
+				depth++
+				expectKey = b == '{'
+				i++
+			case '}', ']':
+				depth--
+				if depth <= 0 {
+					return false
+				}
 				expectKey = false
-			}
-			i++
-		case '"':
-			start := i
-			i++
-			escaped := false
-			closed := false
-			for i < len(data) {
-				c := data[i]
-				if c == '\n' {
-					break
+				i++
+			case ',':
+				if depth == 1 {
+					expectKey = true
 				}
 				i++
-				if escaped {
-					escaped = false
-					continue
+			case ':':
+				if depth == 1 {
+					expectKey = false
 				}
-				if c == '\\' {
-					escaped = true
-					continue
-				}
-				if c == '"' {
-					closed = true
-					break
-				}
-			}
-			if !closed {
-				// Truncated mid-string: only counts as a truncated envelope key
-				// when expecting a top-level object key at depth 1.
-				return depth == 1 && expectKey && isTruncatedEnvelopeKeyPrefix(data[start:i])
-			}
-			if depth == 1 && expectKey {
-				var key string
-				if err := json.Unmarshal(data[start:i], &key); err == nil && isSignalEnvelopeTopLevelKey(key) {
-					j := i
-					for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
-						j++
+				i++
+			case '"':
+				start := i
+				i++
+				escaped := false
+				closed := false
+				for i < len(line) {
+					c := line[i]
+					i++
+					if escaped {
+						escaped = false
+						continue
 					}
-					if j >= len(data) || data[j] == ':' || (data[j] == '{' && bytes.Contains(data[i:j], []byte("\n"))) {
-						return true
+					if c == '\\' {
+						escaped = true
+						continue
+					}
+					if c == '"' {
+						closed = true
+						break
 					}
 				}
-				expectKey = false
+				if !closed {
+					// Truncated mid-string: only counts as a truncated envelope key
+					// when expecting a top-level object key at depth 1.
+					return depth == 1 && expectKey && isTruncatedEnvelopeKeyPrefix(line[start:i])
+				}
+				if depth == 1 && expectKey {
+					var key string
+					if err := json.Unmarshal(line[start:i], &key); err == nil && isSignalEnvelopeTopLevelKey(key) {
+						// Check remainder of current line for ':' (or end-of-line cutoff).
+						j := i
+						for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r') {
+							j++
+						}
+						if j < len(line) {
+							if line[j] == ':' {
+								return true
+							}
+						} else {
+							// Key ended at EOL: peek at next non-empty line to allow ':'
+							// or a pre-colon cutoff (EOF, next frame '{', or log/envelope boundary).
+							n := k + 1
+							for n < len(rawLines) && len(bytes.TrimSpace(rawLines[n])) == 0 {
+								n++
+							}
+							if n >= len(rawLines) {
+								return true
+							}
+							nextLine := bytes.TrimSpace(rawLines[n])
+							if len(nextLine) == 0 || nextLine[0] == ':' || nextLine[0] == '{' ||
+								signalLogLinePrefix.Match(nextLine) || signalStackLinePrefix.Match(nextLine) ||
+								signalTopLevelEnvelopePat.Match(nextLine) || isCompleteTopLevelEnvelopeLine(nextLine) {
+								return true
+							}
+						}
+					}
+					expectKey = false
+				}
+			default:
+				if depth == 1 && expectKey {
+					return false
+				}
+				i++
 			}
-		default:
-			if depth == 1 && expectKey {
-				return false
-			}
-			i++
 		}
 	}
 	return false
@@ -446,23 +456,29 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 		}
 		block := [][]byte{trimmed}
 		depth := 1
+		bracketDepth := 0
 		k := next
 		for ; k < len(rawLines); k++ {
 			line := bytes.TrimSpace(rawLines[k])
 			if len(line) == 0 {
 				continue
 			}
-			if isDecodableMultilineEnvelope(rawLines, k) ||
+			if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) {
+				break
+			}
+			if bracketDepth == 0 && (isDecodableMultilineEnvelope(rawLines, k) ||
 				startsMultilineEnvelopeAt(rawLines, k) ||
-				signalLogLinePrefix.Match(line) ||
-				signalStackLinePrefix.Match(line) ||
 				signalTopLevelEnvelopePat.Match(line) ||
-				isCompleteTopLevelEnvelopeLine(line) {
+				isCompleteTopLevelEnvelopeLine(line)) {
 				break
 			}
 			block = append(block, line)
-			delta, inString, _ := jsonBraceDelta(line, false, false)
+			delta, bDelta, inString, _ := jsonContainerDelta(line, false, false)
 			depth += delta
+			bracketDepth += bDelta
+			if bracketDepth < 0 {
+				bracketDepth = 0
+			}
 			// Valid JSON strings cannot span raw newlines; an unterminated
 			// string at end-of-line means this envelope was cut off mid-write,
 			// so stop here instead of swallowing the next line.
@@ -475,6 +491,40 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 		i = k - 1
 	}
 	return entries
+}
+
+func jsonContainerDelta(line []byte, inString, escaped bool) (int, int, bool, bool) {
+	braceDelta := 0
+	bracketDelta := 0
+	for _, b := range line {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			braceDelta++
+		case '}':
+			braceDelta--
+		case '[':
+			bracketDelta++
+		case ']':
+			bracketDelta--
+		}
+	}
+	return braceDelta, bracketDelta, inString, escaped
 }
 
 func jsonBraceDelta(line []byte, inString, escaped bool) (int, bool, bool) {
@@ -2384,6 +2434,10 @@ func (b *Bridge) runReceiveLoop(
 		run.beat("account_probe")
 		run.markReady()
 	}
+	// Drain any abandoned pre-restart WAL files synchronously before entering
+	// the live receive loop so older replayed messages or edits can never race
+	// ahead of or overwrite newer live edits, even across restarts.
+	b.drainReceiveWAL(probedAccount)
 	b.goTracked(func() { b.refreshMetadataAndReplay(probedAccount) })
 	if requestSync {
 		b.beginHistorySync()
@@ -2757,6 +2811,11 @@ func (b *Bridge) maybeSweepTmp() {
 }
 
 func (b *Bridge) refreshMetadataAndReplay(account string) {
+	defer func() {
+		if p := recover(); p != nil {
+			b.logger.Error().Interface("panic", p).Msg("Recovered panic in Signal metadata refresh/replay")
+		}
+	}()
 	b.refreshContacts()
 	b.refreshGroupNames()
 	b.drainReceiveWAL(account)
@@ -3544,7 +3603,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	editTS := firstNonZeroInt64(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	editTS := firstNonZeroInt64(signalDataMessageTimestamp(env.EditMessage.DataMessage), env.Timestamp)
 	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editTS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
@@ -3716,7 +3775,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	editTS := firstNonZeroInt64(sent.EditMessage.DataMessage.Timestamp, sent.Timestamp, env.Timestamp)
+	editTS := firstNonZeroInt64(signalDataMessageTimestamp(sent.EditMessage.DataMessage), sent.Timestamp, env.Timestamp)
 	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editTS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
@@ -3774,6 +3833,13 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 		}
 	}
 	return b.store.UpsertConversation(convo)
+}
+
+func signalDataMessageTimestamp(dm *signalDataMessage) int64 {
+	if dm == nil {
+		return 0
+	}
+	return dm.Timestamp
 }
 
 func firstNonZeroInt64(vals ...int64) int64 {

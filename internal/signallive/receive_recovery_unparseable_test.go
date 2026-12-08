@@ -509,20 +509,60 @@ func TestCoalesceReceiveOutputHandlesSameLineExtraKeyAndEnvelope(t *testing.T) {
 	}
 
 	// Cutoff stopping right before the colon followed by another multiline
-	// envelope must still preserve the truncated envelope record.
+	// envelope must still preserve the truncated envelope record as one entry
+	// starting with its opening brace.
 	preColonCutoff := "{\n\"envelope\"\n{\n  \"envelope\": {\"sourceNumber\": \"+15551230001\", \"timestamp\": 1700000000789, \"dataMessage\": {\"message\": \"after-colon\"}}\n}\n"
 	preColonEntries := coalesceReceiveOutput([]byte(preColonCutoff))
 	var sawPreColon, sawAfterColon bool
 	for _, entry := range preColonEntries {
 		trimmed := bytes.TrimSpace(entry)
-		if bytes.Contains(trimmed, []byte(`"after-colon"`)) && bytes.HasPrefix(trimmed, []byte("{")) && bytes.HasSuffix(trimmed, []byte("}")) {
+		if bytes.HasPrefix(trimmed, []byte("{")) && bytes.Contains(trimmed, []byte(`"after-colon"`)) && bytes.HasSuffix(trimmed, []byte("}")) {
 			sawAfterColon = true
-		} else if bytes.Contains(trimmed, []byte(`"envelope"`)) && !bytes.Contains(trimmed, []byte(`"after-colon"`)) {
+		} else if bytes.HasPrefix(trimmed, []byte("{")) && bytes.Contains(trimmed, []byte(`"envelope"`)) && !bytes.Contains(trimmed, []byte(`"after-colon"`)) {
 			sawPreColon = true
 		}
 	}
 	if !sawPreColon || !sawAfterColon {
-		t.Fatalf("expected pre-colon cutoff AND complete following envelope, got %q", preColonEntries)
+		t.Fatalf("expected pre-colon cutoff (with opening '{') AND complete following envelope, got %q", preColonEntries)
+	}
+
+	// Cutoff with a nested `{"result":1}` object inside an extra array before
+	// the outer `"envelope"` key must retain the outer cutoff as one entry.
+	nestedBeforeCutoff := "{\n\"extra\":[\n{\n\"result\":1\n}\n],\n\"envelope\":{\"timestamp\":1700"
+	nestedCutoffEntries := coalesceReceiveOutput([]byte(nestedBeforeCutoff))
+	if len(nestedCutoffEntries) != 1 || !bytes.HasPrefix(bytes.TrimSpace(nestedCutoffEntries[0]), []byte("{")) || !bytes.Contains(nestedCutoffEntries[0], []byte(`"envelope"`)) {
+		t.Fatalf("expected outer cutoff with nested array object to coalesce as 1 entry, got %q", nestedCutoffEntries)
+	}
+}
+
+func TestHandleSentEditMessageNilDataMessageDoesNotPanic(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+	bridge := &Bridge{
+		store:     store,
+		logger:    zerolog.Nop(),
+		configDir: t.TempDir(),
+		account:   "+15551230000",
+	}
+	env := &signalEnvelope{
+		SourceNumber: "+15551230000",
+		Timestamp:    1700000005000,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				DestinationNumber: "+15551230001",
+				Timestamp:         1700000005000,
+				EditMessage: &signalEditMessage{
+					TargetSentTimestamp: 1700000000000,
+					DataMessage:         nil,
+				},
+			},
+		},
+	}
+	if err := bridge.handleSentEditMessage("+15551230000", env, false); err != nil {
+		t.Fatalf("handleSentEditMessage(nil DataMessage) = %v, want nil", err)
 	}
 }
 
