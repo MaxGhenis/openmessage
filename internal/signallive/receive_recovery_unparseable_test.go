@@ -227,7 +227,7 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		}
 	})
 
-	t.Run("valid multiline envelope with compact nested object line is not split", func(t *testing.T) {
+	t.Run("valid multiline envelope with nested lone brace and filename result is not split", func(t *testing.T) {
 		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 		if err != nil {
 			t.Fatalf("db.New(): %v", err)
@@ -237,7 +237,7 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		var seen int
 		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
 
-		output := "{\n  \"envelope\": {\n    \"source\": \"+15551234567\",\n    \"timestamp\": 1700000000902,\n    \"dataMessage\": {\n      \"attachments\": [\n        {\"id\":\"att-1\",\"contentType\":\"image/jpeg\"}\n      ]\n    }\n  }\n}\n"
+		output := "{\n  \"envelope\": {\n    \"source\": \"+15551234567\",\n    \"timestamp\": 1700000000902,\n    \"dataMessage\": {\n      \"attachments\": [\n        {\n          \"id\": \"att-1\",\n          \"contentType\": \"image/jpeg\"\n        },\n        {\"id\":\"att-2\",\"filename\":\"result\"}\n      ]\n    }\n  }\n}\n"
 		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
 			t.Fatalf("handleReceiveOutput(): %v", err)
 		}
@@ -246,6 +246,33 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		}
 		if status := bridge.receiveRecoveryStatus(); status != nil {
 			t.Fatalf("receive recovery status = %+v, want nil", status)
+		}
+	})
+
+	t.Run("live batch uses per-batch WAL and preserves prior startup WAL", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+		prior := `{"envelope":{"source":"+15551234567","timestamp":1700000000930,"dataMessage":{"message":"from prior process"}}}`
+		if err := appendReceiveWAL(bridge.receiveWALPath(), "+15551230000", []byte(prior+"\n")); err != nil {
+			t.Fatalf("appendReceiveWAL(prior): %v", err)
+		}
+		live := `{"envelope":{"source":"+15551234567","timestamp":1700000000931,"dataMessage":{"message":"from live batch"}}}`
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(live+"\n")); err != nil {
+			t.Fatalf("handleReceiveOutput(live): %v", err)
+		}
+		// Prior startup WAL must still exist untouched until drainReceiveWAL runs.
+		if _, err := os.Stat(bridge.receiveWALPath()); err != nil {
+			t.Fatalf("live batch deleted prior startup WAL: %v", err)
+		}
+		var seen int
+		bridge.ObserveIngress(func(string, []byte, string, string) { seen++ })
+		bridge.drainReceiveWAL("+15551230000")
+		if seen != 1 {
+			t.Fatalf("drainReceiveWAL replayed %d envelopes, want 1", seen)
 		}
 	})
 
@@ -286,16 +313,17 @@ func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
 		now = func() time.Time { return time.UnixMilli(1700000000908) }
 		bridge.lastReceiveRecoveryAt = now().UnixMilli()
 
-		output := "{\n\"enve\n"
-		if !receiveOutputHasEnvelopes([]byte(output)) {
-			t.Fatal("receiveOutputHasEnvelopes() = false, want true for cut-off first key")
-		}
-		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
-			t.Fatalf("handleReceiveOutput(): %v", err)
+		for _, output := range []string{"{\n\"enve\n", "{\n\"\n"} {
+			if !receiveOutputHasEnvelopes([]byte(output)) {
+				t.Fatalf("receiveOutputHasEnvelopes(%q) = false, want true for cut-off first key", output)
+			}
+			if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+				t.Fatalf("handleReceiveOutput(%q): %v", output, err)
+			}
 		}
 		status := bridge.receiveRecoveryStatus()
-		if status == nil || status.TruncatedCount != 1 || status.PendingCount != 0 || status.FragmentCount != 0 {
-			t.Fatalf("receive recovery status = %+v, want 1 truncated, 0 pending, 0 fragments", status)
+		if status == nil || status.TruncatedCount != 2 || status.PendingCount != 0 || status.FragmentCount != 0 {
+			t.Fatalf("receive recovery status = %+v, want 2 truncated, 0 pending, 0 fragments", status)
 		}
 	})
 

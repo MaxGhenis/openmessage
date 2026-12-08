@@ -195,9 +195,10 @@ var (
 
 // isTruncatedEnvelopeKeyPrefix reports whether a trimmed line immediately
 // following a lone "{" is a cut-off prefix of a top-level Signal receive
-// payload key ("envelope", "account", or "result"), such as `"enve` or `"env`.
+// payload key ("envelope", "account", or "result"), including a bare opening
+// quote `"` or partial keys like `"enve`.
 func isTruncatedEnvelopeKeyPrefix(line []byte) bool {
-	if len(line) < 2 || line[0] != '"' {
+	if len(line) == 0 || line[0] != '"' {
 		return false
 	}
 	for _, key := range [][]byte{[]byte(`"envelope":`), []byte(`"account":`), []byte(`"result":`)} {
@@ -209,42 +210,83 @@ func isTruncatedEnvelopeKeyPrefix(line []byte) bool {
 }
 
 // isCompleteTopLevelEnvelopeLine reports whether a line is a complete
-// single-line JSON Signal receive payload (even when an extra key appears first,
-// such as `{"extra":true,"envelope":...}`).
+// single-line JSON Signal receive payload by inspecting top-level keys (even
+// when an extra key appears first, such as `{"extra":true,"envelope":...}`),
+// without matching nested values such as `{"id":"att-1","filename":"result"}`.
 func isCompleteTopLevelEnvelopeLine(line []byte) bool {
 	if len(line) == 0 || line[0] != '{' || !json.Valid(line) {
 		return false
 	}
-	return bytes.Contains(line, []byte(`"envelope"`)) || bytes.Contains(line, []byte(`"result"`))
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(line, &top); err != nil {
+		return false
+	}
+	_, hasEnvelope := top["envelope"]
+	_, hasResult := top["result"]
+	return hasEnvelope || hasResult
+}
+
+func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
+	if !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
+		return false
+	}
+	next := idx + 1
+	for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
+		next++
+	}
+	if next >= len(rawLines) {
+		return false
+	}
+	nextTrimmed := bytes.TrimSpace(rawLines[next])
+	return signalEnvelopeFieldLinePat.Match(nextTrimmed) || isTruncatedEnvelopeKeyPrefix(nextTrimmed)
 }
 
 // coalesceReceiveOutput splits receive output into logical entries. Normally
 // each newline-delimited line is one entry, except when a lone "{" line is
 // followed (skipping blank lines) by a top-level Signal receive payload field
-// ("envelope", "account", or "result") or a cut-off prefix of one. Coalescing
-// that block keeps multi-line and cut-off envelopes intact instead of
-// discarding the continuation as text and misclassifying "{" as a bare fragment.
+// ("envelope", "account", or "result") or a cut-off prefix of one. Valid
+// multi-line JSON objects are framed with json.Decoder so arbitrary nested
+// objects (including nested "{" lines or fields named "result") stay intact;
+// truncated objects stop before the next top-level envelope, log/stack line,
+// or after an unterminated JSON string.
 func coalesceReceiveOutput(output []byte) [][]byte {
 	rawLines := bytes.Split(output, []byte("\n"))
 	entries := make([][]byte, 0, len(rawLines))
 	for i := 0; i < len(rawLines); i++ {
-		trimmed := bytes.TrimSpace(rawLines[i])
-		if !bytes.Equal(trimmed, []byte("{")) {
+		if !startsMultilineEnvelopeAt(rawLines, i) {
 			entries = append(entries, rawLines[i])
 			continue
 		}
+		// Fast exact framing for valid multi-line JSON objects.
+		remaining := bytes.Join(rawLines[i:], []byte("\n"))
+		dec := json.NewDecoder(bytes.NewReader(remaining))
+		var rawObj json.RawMessage
+		if err := dec.Decode(&rawObj); err == nil {
+			consumed := int(dec.InputOffset())
+			if consumed > len(remaining) {
+				consumed = len(remaining)
+			}
+			newlines := bytes.Count(remaining[:consumed], []byte("\n"))
+			entries = append(entries, bytes.TrimSpace(rawObj))
+			rest := remaining[consumed:]
+			if nlIdx := bytes.IndexByte(rest, '\n'); nlIdx >= 0 {
+				rest = rest[:nlIdx]
+			}
+			if trailing := bytes.TrimSpace(rest); len(trailing) > 0 {
+				rawLines[i+newlines] = trailing
+				i = i + newlines - 1
+			} else {
+				i += newlines
+			}
+			continue
+		}
+
+		// Truncated / malformed multi-line envelope: collect lines until a
+		// clear top-level boundary or an unterminated JSON string.
+		trimmed := bytes.TrimSpace(rawLines[i])
 		next := i + 1
 		for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
 			next++
-		}
-		if next >= len(rawLines) {
-			entries = append(entries, rawLines[i])
-			continue
-		}
-		nextTrimmed := bytes.TrimSpace(rawLines[next])
-		if !signalEnvelopeFieldLinePat.Match(nextTrimmed) && !isTruncatedEnvelopeKeyPrefix(nextTrimmed) {
-			entries = append(entries, rawLines[i])
-			continue
 		}
 		block := [][]byte{trimmed}
 		depth := 1
@@ -254,7 +296,7 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 			if len(line) == 0 {
 				continue
 			}
-			if bytes.Equal(line, []byte("{")) ||
+			if startsMultilineEnvelopeAt(rawLines, k) ||
 				signalLogLinePrefix.Match(line) ||
 				signalStackLinePrefix.Match(line) ||
 				signalTopLevelEnvelopePat.Match(line) ||
@@ -828,6 +870,7 @@ type Bridge struct {
 	// them while it holds recoveryMu.
 	receiveFragments      atomic.Int64
 	lastReceiveFragmentAt atomic.Int64
+	walSeq                atomic.Uint64
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
@@ -2180,10 +2223,6 @@ func (b *Bridge) runReceiveLoop(
 		run.beat("account_probe")
 		run.markReady()
 	}
-	// Drain any WAL left by a prior crash BEFORE the first live receive call
-	// runs, so live batch cleanup can never delete un-replayed records from an
-	// earlier process.
-	b.drainReceiveWAL(probedAccount)
 	b.goTracked(func() { b.refreshMetadataAndReplay(probedAccount) })
 	if requestSync {
 		b.beginHistorySync()
@@ -2559,6 +2598,7 @@ func (b *Bridge) maybeSweepTmp() {
 func (b *Bridge) refreshMetadataAndReplay(account string) {
 	b.refreshContacts()
 	b.refreshGroupNames()
+	b.drainReceiveWAL(account)
 	b.replayReceiveRecoveryQueue(account)
 }
 
@@ -2586,12 +2626,11 @@ func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []
 	b.walMu.Lock()
 	defer b.walMu.Unlock()
 	// Durability: signal-cli ACKs the batch to Signal's servers as it
-	// streams it to stdout. If we crash between reading `output` and
-	// committing the DB rows, those messages are gone from the server
-	// forever. Persist batches containing envelopes to a write-ahead log
-	// before processing; bare-fragment-only batches carry no envelopes and
-	// skip the WAL so startup replay never races or double-counts them.
-	walPath := b.receiveWALPath()
+	// streams it to stdout. Persist each batch with envelopes to its own
+	// per-batch WAL file so live processing never appends to or deletes a
+	// prior process's startup WAL (even if startup replay is still waiting for
+	// contacts or hit a read error). Bare-fragment-only batches skip the WAL.
+	walPath := b.newBatchWALPath()
 	wroteWAL := false
 	if receiveOutputHasEnvelopes(output) {
 		if err := appendReceiveWAL(walPath, account, output); err != nil {
@@ -2645,6 +2684,10 @@ func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
 }
 
+func (b *Bridge) newBatchWALPath() string {
+	return filepath.Join(b.configDir, fmt.Sprintf("signal-receive-wal.%d.%d.ndjson", now().UnixNano(), b.walSeq.Add(1)))
+}
+
 // appendReceiveWAL writes every JSON line in `output` to the WAL under a
 // shared lock so concurrent receive polls append atomically. fsync after
 // the write so a crash between signal-cli ACK and DB commit doesn't lose
@@ -2695,50 +2738,55 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	}
 	b.walMu.Lock()
 	defer b.walMu.Unlock()
-	path := b.receiveWALPath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
-		}
-		return
+	paths := []string{b.receiveWALPath()}
+	if batchPaths, err := filepath.Glob(filepath.Join(b.configDir, "signal-receive-wal.*.ndjson")); err == nil {
+		paths = append(paths, batchPaths...)
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	// Split directly rather than using bufio.Scanner so a coalesced multi-line
-	// entry larger than 2 MiB never truncates replay and drops later records.
-	var records []signalReceiveRecoveryRecord
-	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 {
-			continue
-		}
-		var record signalReceiveRecoveryRecord
-		if err := json.Unmarshal(line, &record); err != nil {
-			continue
-		}
-		records = append(records, record)
-	}
-	// The WAL keeps every line of each batch, signal-cli's log lines among
-	// them, so the attachment download failures a crashed batch reported are
-	// still recoverable. Remote ids are unique, so parsing the whole WAL at
-	// once cannot misattribute one batch's failure to another's envelope.
-	rawLines := make([]string, 0, len(records))
-	for _, record := range records {
-		rawLines = append(rawLines, record.Raw)
-	}
-	failures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
 	replayed := 0
-	for _, record := range records {
-		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
-		if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				b.logger.Debug().Err(err).Str("path", path).Msg("Failed to read Signal receive WAL")
+			}
+			continue
 		}
-		replayed++
+		if len(bytes.TrimSpace(raw)) == 0 {
+			_ = os.Remove(path)
+			continue
+		}
+		// Split directly rather than using bufio.Scanner so a coalesced multi-line
+		// entry larger than 2 MiB never truncates replay and drops later records.
+		var records []signalReceiveRecoveryRecord
+		for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) == 0 {
+				continue
+			}
+			var record signalReceiveRecoveryRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				continue
+			}
+			records = append(records, record)
+		}
+		// The WAL keeps every line of each batch, signal-cli's log lines among
+		// them, so the attachment download failures a crashed batch reported are
+		// still recoverable. Remote ids are unique, so parsing the whole WAL at
+		// once cannot misattribute one batch's failure to another's envelope.
+		rawLines := make([]string, 0, len(records))
+		for _, record := range records {
+			rawLines = append(rawLines, record.Raw)
+		}
+		failures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
+		for _, record := range records {
+			replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
+			if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
+				b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
+			}
+			replayed++
+		}
+		_ = os.Remove(path)
 	}
-	_ = os.Remove(path)
 	if replayed > 0 {
 		b.logger.Info().Int("replayed", replayed).Msg("Drained Signal receive WAL after restart")
 	}
