@@ -554,9 +554,12 @@ func (s *Store) enableFTS() error {
 	return nil
 }
 
-const searchIndexVersion = 1
+const (
+	searchIndexVersion = 1
+	searchIndexTable   = "messages_fts_v2"
+)
 
-const searchIndexDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+const searchIndexDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS ` + searchIndexTable + ` USING fts5(
 	message_id UNINDEXED,
 	body,
 	tokenize='trigram'
@@ -639,7 +642,7 @@ func searchIndexInSync(q interface {
 	if err := q.QueryRow(`
 		SELECT
 			COALESCE((SELECT version = ? AND dirty = 0 FROM search_index_state WHERE id = 1), 0)
-			AND (SELECT count(*) FROM messages_fts) = (SELECT count(*) FROM messages)
+			AND (SELECT count(*) FROM `+searchIndexTable+`) = (SELECT count(*) FROM messages)
 	`, searchIndexVersion).Scan(&inSync); err != nil {
 		return false, fmt.Errorf("count messages search index: %w", err)
 	}
@@ -673,9 +676,9 @@ func markSearchIndexCleanTx(tx *sql.Tx) error {
 // 1 s that indexing them again takes.
 func rebuildSearchIndexTx(tx *sql.Tx) error {
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS messages_fts`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable,
 		searchIndexDDL,
-		`INSERT INTO messages_fts(message_id, body) SELECT message_id, body FROM messages`,
+		`INSERT INTO ` + searchIndexTable + `(message_id, body) SELECT message_id, body FROM messages`,
 	} {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("rebuild messages search index: %w", err)
@@ -692,12 +695,12 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 
 func (s *Store) dropFTSArtifacts() error {
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS messages_fts`,
-		`DROP TABLE IF EXISTS messages_fts_data`,
-		`DROP TABLE IF EXISTS messages_fts_idx`,
-		`DROP TABLE IF EXISTS messages_fts_content`,
-		`DROP TABLE IF EXISTS messages_fts_docsize`,
-		`DROP TABLE IF EXISTS messages_fts_config`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable,
+		`DROP TABLE IF EXISTS ` + searchIndexTable + `_data`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable + `_idx`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable + `_content`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable + `_docsize`,
+		`DROP TABLE IF EXISTS ` + searchIndexTable + `_config`,
 		`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {

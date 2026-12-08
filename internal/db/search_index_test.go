@@ -14,7 +14,7 @@ import (
 // holds, sorted.
 func searchIndexEntries(t testing.TB, s *Store) []string {
 	t.Helper()
-	return sortedMessagePairs(t, s, `SELECT message_id, body FROM messages_fts ORDER BY message_id, body`)
+	return sortedMessagePairs(t, s, `SELECT message_id, body FROM `+searchIndexTable+` ORDER BY message_id, body`)
 }
 
 // messageEntries returns every stored (message_id, body) pair, sorted.
@@ -49,7 +49,7 @@ func sortedMessagePairs(t testing.TB, s *Store, query string) []string {
 // re-inserts an entry moves it to a new rowid.
 func searchIndexRowIDs(t testing.TB, s *Store) map[int64]string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT rowid, message_id FROM messages_fts`)
+	rows, err := s.db.Query(`SELECT rowid, message_id FROM ` + searchIndexTable)
 	if err != nil {
 		t.Fatalf("read search index rowids: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	}
 	// Search the index itself: SearchMessages answers from LIKE over messages
 	// whenever the index query fails or finds nothing.
-	rows, err := store.db.Query(`SELECT message_id FROM messages_fts WHERE messages_fts MATCH '"needle"' ORDER BY message_id`)
+	rows, err := store.db.Query(`SELECT message_id FROM ` + searchIndexTable + ` WHERE ` + searchIndexTable + ` MATCH '"needle"' ORDER BY message_id`)
 	if err != nil {
 		t.Fatalf("MATCH needle: %v", err)
 	}
@@ -459,7 +459,7 @@ func TestSearchIndexRebuildRollsBackWhole(t *testing.T) {
 		}
 	}
 	// Make the index stale, as a write by an older build can.
-	if _, err := store.db.Exec(`DELETE FROM messages_fts WHERE message_id = 'm1'`); err != nil {
+	if _, err := store.db.Exec(`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`); err != nil {
 		t.Fatalf("drop an index entry: %v", err)
 	}
 	stale := searchIndexEntries(t, store)

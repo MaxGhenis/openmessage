@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -278,7 +279,7 @@ func TestSearchPathsAgreeWithLikeOverRandomStores(t *testing.T) {
 				t.Fatalf("LIKE %q: %v", query, err)
 			}
 			if match := searchIndexMatch(query); match != "" {
-				candidates, err := queryIDs(t, store, `SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?`, match)
+				candidates, err := queryIDs(t, store, `SELECT message_id FROM `+searchIndexTable+` WHERE `+searchIndexTable+` MATCH ?`, match)
 				if err != nil {
 					t.Logf("query %q: probe %q: %v", query, match, err)
 					return false
@@ -287,6 +288,19 @@ func TestSearchPathsAgreeWithLikeOverRandomStores(t *testing.T) {
 					if !candidates[id] {
 						t.Logf("query %q: probe %q misses %s, which LIKE matches", query, match, id)
 						return false
+					}
+				}
+				for _, tri := range searchIndexTrigrams(query, searchIndexMaxTrigramTries) {
+					triCandidates, err := queryIDs(t, store, `SELECT message_id FROM `+searchIndexTable+` WHERE `+searchIndexTable+` MATCH ?`, tri)
+					if err != nil {
+						t.Logf("query %q: trigram %q: %v", query, tri, err)
+						return false
+					}
+					for id := range matches {
+						if !triCandidates[id] {
+							t.Logf("query %q: trigram %q misses %s, which LIKE matches", query, tri, id)
+							return false
+						}
 					}
 				}
 				seen["indexable query"]++
@@ -573,8 +587,8 @@ func TestSearchLogsIndexErrorsAndScans(t *testing.T) {
 	for _, tc := range []struct {
 		name, breakIndex, logged string
 	}{
-		{"index gone", `DROP TABLE messages_fts`, "Message search index probe failed"},
-		{"index without message IDs", `DROP TABLE messages_fts; CREATE VIRTUAL TABLE messages_fts USING fts5(body, tokenize='trigram'); INSERT INTO messages_fts(body) SELECT body FROM messages`, "Message search index query failed"},
+		{"index gone", `DROP TABLE ` + searchIndexTable, "Message search index probe failed"},
+		{"index without message IDs", `DROP TABLE ` + searchIndexTable + `; CREATE VIRTUAL TABLE ` + searchIndexTable + ` USING fts5(body, tokenize='trigram'); INSERT INTO ` + searchIndexTable + `(body) SELECT body FROM messages`, "Message search index query failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := routeStore(t)
@@ -606,8 +620,11 @@ func TestSearchIndexPathSkipsAMessageWithoutAnID(t *testing.T) {
 	if _, err := store.db.Exec(`INSERT INTO messages (message_id, conversation_id, body, timestamp_ms) VALUES (NULL, 'c1', 'a zebra without an id', 5000)`); err != nil {
 		t.Fatalf("insert a message without an ID: %v", err)
 	}
-	if _, err := store.db.Exec(`INSERT INTO messages_fts (message_id, body) VALUES (NULL, 'a zebra without an id')`); err != nil {
+	if _, err := store.db.Exec(`INSERT INTO ` + searchIndexTable + ` (message_id, body) VALUES (NULL, 'a zebra without an id')`); err != nil {
 		t.Fatalf("index it: %v", err)
+	}
+	if _, err := store.db.Exec(`UPDATE search_index_state SET dirty = 0 WHERE id = 1`); err != nil {
+		t.Fatalf("mark index clean: %v", err)
 	}
 	f := normalizedSearchFilter(SearchFilter{})
 	if _, err := store.searchMessagesLike("zebra", f); err == nil {
@@ -649,8 +666,8 @@ func TestSearchIndexRebuildsStaleEqualCountAndMissingEntriesOnReopen(t *testing.
 		// Simulate a pre-PR-#276 store: equal row counts, stale empty body in
 		// messages_fts, and no search_index_state row.
 		for _, stmt := range []string{
-			`DELETE FROM messages_fts WHERE message_id = 'm1'`,
-			`INSERT INTO messages_fts(message_id, body) VALUES ('m1', '')`,
+			`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`,
+			`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m1', '')`,
 			`DELETE FROM search_index_state`,
 		} {
 			if _, err := store.db.Exec(stmt); err != nil {
@@ -699,7 +716,7 @@ func TestSearchIndexRebuildsStaleEqualCountAndMissingEntriesOnReopen(t *testing.
 				t.Fatalf("UpsertMessage(%s): %v", msg.MessageID, err)
 			}
 		}
-		if _, err := store.db.Exec(`DELETE FROM messages_fts WHERE message_id = 'm1'`); err != nil {
+		if _, err := store.db.Exec(`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`); err != nil {
 			store.Close()
 			t.Fatalf("delete fts row: %v", err)
 		}
@@ -746,8 +763,8 @@ func TestSearchFallsBackWhenConcurrentLegacyWriterDirtiesIndex(t *testing.T) {
 	// messages.body intact but overwrites messages_fts.body with ''.
 	for _, stmt := range []string{
 		`UPDATE messages SET status = 'delivered' WHERE message_id = 'm1'`,
-		`DELETE FROM messages_fts WHERE message_id = 'm1'`,
-		`INSERT INTO messages_fts(message_id, body) VALUES ('m1', '')`,
+		`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm1'`,
+		`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m1', '')`,
 	} {
 		if _, err := store.db.Exec(stmt); err != nil {
 			t.Fatalf("simulate legacy writer (%s): %v", stmt, err)
@@ -798,23 +815,115 @@ func TestSearchFallsBackWhenConcurrentLegacyWriterDirtiesIndex(t *testing.T) {
 }
 
 // A selective filter that retains at most searchIndexMinFilteredRows rows must
-// choose the scan before probing messages_fts at all.
-func TestSearchNarrowFilterSkipsFTSProbe(t *testing.T) {
+// choose the scan before counting the whole archive or probing messages_fts_v2.
+func TestSearchNarrowFilterSkipsArchiveCountAndFTSProbe(t *testing.T) {
 	store := routeStore(t)
-	if _, err := store.db.Exec(`DROP TABLE messages_fts`); err != nil {
-		t.Fatalf("DROP TABLE messages_fts: %v", err)
+	if _, err := store.db.Exec(`DROP TABLE ` + searchIndexTable); err != nil {
+		t.Fatalf("DROP TABLE %s: %v", searchIndexTable, err)
 	}
+	store.messageCountMu.Lock()
+	store.messageCountReadAt = time.Time{}
+	store.messageCountMu.Unlock()
 	for _, f := range []SearchFilter{
 		{ConversationID: "tiny"},
 		{SinceMS: 1, UntilMS: 3},
 	} {
 		pays, err := store.searchIndexPays("zebra", normalizedSearchFilter(f))
 		if err != nil {
-			t.Fatalf("searchIndexPays(zebra, %+v) probed dropped messages_fts: %v", f, err)
+			t.Fatalf("searchIndexPays(zebra, %+v) probed dropped %s: %v", f, searchIndexTable, err)
 		}
 		if pays {
 			t.Errorf("searchIndexPays(zebra, %+v) = true, want false", f)
 		}
+		store.messageCountMu.Lock()
+		countedArchive := !store.messageCountReadAt.IsZero()
+		store.messageCountMu.Unlock()
+		if countedArchive {
+			t.Errorf("searchIndexPays(zebra, %+v) counted the entire archive on a narrow filter", f)
+		}
+	}
+}
+
+// If a legacy writer dirties the index AFTER selectSearchIndexTrigram returned
+// clean but BEFORE searchMessagesIndexedByTrigram executes, the indexed query
+// checks search_index_state in the same SQLite read snapshot and returns
+// errSearchIndexDirty instead of silently returning stale/empty rows.
+func TestSearchIndexedQueryChecksDirtyInSameSnapshot(t *testing.T) {
+	store := routeStore(t)
+	f := normalizedSearchFilter(SearchFilter{})
+	trigram, pays, err := store.selectSearchIndexTrigram("zebra", f)
+	if err != nil || !pays || trigram == "" {
+		t.Fatalf("selectSearchIndexTrigram(zebra) = %q, %v, %v, want non-empty, true, nil", trigram, pays, err)
+	}
+	// Simulate a legacy status-only writer committing between probe and query.
+	for _, stmt := range []string{
+		`UPDATE messages SET status = 'read' WHERE message_id = 'm3999'`,
+		`DELETE FROM ` + searchIndexTable + ` WHERE message_id = 'm3999'`,
+		`INSERT INTO ` + searchIndexTable + `(message_id, body) VALUES ('m3999', '')`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			t.Fatalf("simulate legacy writer (%s): %v", stmt, err)
+		}
+	}
+	if _, err := store.searchMessagesIndexedByTrigram("zebra", trigram, f); !errors.Is(err, errSearchIndexDirty) {
+		t.Fatalf("searchMessagesIndexedByTrigram() err = %v, want errSearchIndexDirty", err)
+	}
+	got, err := store.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	}
+	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	}
+}
+
+// An older binary (such as v0.2.9) rebuilding the legacy messages_fts table in
+// separate commits must never touch messages_fts_v2 or drop search results.
+func TestSearchIsolatedFromLegacyFTSTableRebuild(t *testing.T) {
+	store := routeStore(t)
+	// Simulate v0.2.9 creating and emptying the old messages_fts table without
+	// writing to messages.
+	for _, stmt := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
+		`DELETE FROM messages_fts`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			t.Fatalf("simulate legacy messages_fts clear (%s): %v", stmt, err)
+		}
+	}
+	got, err := store.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	}
+	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	}
+}
+
+// Long multi-phrase queries with many common words plus one rare trigram must
+// retrieve candidates using only the single rare trigram (bounded postings
+// scan) and verify the full LIKE pattern on those stored rows.
+func TestSearchLongMultiPhraseQueryUsesSingleRareTrigram(t *testing.T) {
+	store := routeStore(t)
+	query := "filler%text%number%filler%text%number%filler%text%zebra"
+	f := normalizedSearchFilter(SearchFilter{})
+	trigram, pays, err := store.selectSearchIndexTrigram(query, f)
+	if err != nil {
+		t.Fatalf("selectSearchIndexTrigram(): %v", err)
+	}
+	if !pays || trigram == "" {
+		t.Fatalf("selectSearchIndexTrigram() = %q, %v, want selective trigram", trigram, pays)
+	}
+	got, err := store.SearchMessagesFiltered(query, SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(): %v", err)
+	}
+	like, err := store.searchMessagesLike(query, f)
+	if err != nil {
+		t.Fatalf("searchMessagesLike(): %v", err)
+	}
+	if !reflect.DeepEqual(got, like) {
+		t.Fatalf("SearchMessagesFiltered() = %q, want LIKE's %q", messageIDs(got), messageIDs(like))
 	}
 }
 
@@ -944,6 +1053,14 @@ func BenchmarkSearchNarrowFilterDisjointCommonTerms(b *testing.B) {
 	b.Run("unfiltered-disjoint-common-trigrams", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			if _, err := store.SearchMessagesFiltered("alpha%beta", SearchFilter{}); err != nil {
+				b.Fatalf("SearchMessagesFiltered: %v", err)
+			}
+		}
+	})
+	b.Run("long-multi-phrase-with-rare-trigram", func(b *testing.B) {
+		query := "alpha%common%half%alpha%common%half%alpha%common%qxj"
+		for i := 0; i < b.N; i++ {
+			if _, err := store.SearchMessagesFiltered(query, SearchFilter{}); err != nil {
 				b.Fatalf("SearchMessagesFiltered: %v", err)
 			}
 		}

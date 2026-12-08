@@ -928,11 +928,11 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed b
 		return nil
 	}
 	if existed {
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err != nil {
+		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id = ?`, messageID); err != nil {
 			return err
 		}
 	}
-	_, err := tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
+	_, err := tx.Exec(`INSERT INTO `+searchIndexTable+`(message_id, body) VALUES (?, ?)`, messageID, after)
 	return err
 }
 
@@ -944,7 +944,7 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		if err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 			return nil, err
 		}
 	}

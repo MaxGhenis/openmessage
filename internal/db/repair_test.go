@@ -254,13 +254,13 @@ func TestRepairLegacyArtifactsFixesBlankSignalMessagesAndRebuildsFTS(t *testing.
 	var ftsBody string
 	if err := store.db.QueryRow(`
 		SELECT body
-		FROM messages_fts
+		FROM ` + searchIndexTable + `
 		WHERE message_id = 'signal:empty'
 	`).Scan(&ftsBody); err != nil {
-		t.Fatalf("query messages_fts: %v", err)
+		t.Fatalf("query %s: %v", searchIndexTable, err)
 	}
 	if ftsBody != repairedSignalBlankMessageBody {
-		t.Fatalf("messages_fts body = %q, want %q", ftsBody, repairedSignalBlankMessageBody)
+		t.Fatalf("%s body = %q, want %q", searchIndexTable, ftsBody, repairedSignalBlankMessageBody)
 	}
 }
 
