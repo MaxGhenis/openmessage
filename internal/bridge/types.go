@@ -51,6 +51,15 @@ type ConversationEvent struct {
 	Title                string
 	Participants         []Participant
 	RemoteRevision       string
+
+	// Optional merge controls (zero value preserves full-snapshot replacement):
+	// UpdateOnlyIfExists skips minting a conversation when absent in v2,
+	// KeepParticipantsIfEmpty preserves existing participants when Participants
+	// is empty, and TitleProvenance ("history", "explicit", "cleared",
+	// "derived") prevents stale snapshots from overwriting newer titles.
+	UpdateOnlyIfExists      bool
+	KeepParticipantsIfEmpty bool
+	TitleProvenance         string
 }
 
 type MessageEvent struct {
