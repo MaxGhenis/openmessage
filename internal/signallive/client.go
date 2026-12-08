@@ -117,17 +117,45 @@ func (v signalCLIVersion) String() string {
 }
 
 // receiveOutputHasEnvelopes reports whether a receive call's output holds any
-// line processReceiveLine would treat as an envelope. It skips signal-cli's
+// entry processReceiveLine would treat as an envelope. It skips signal-cli's
 // log lines and bare fragments (see receiveLineFragment), so a call that
-// printed only "{" delivered nothing. A cut-off envelope still counts: it
-// shows signal-cli was writing one.
+// printed only "{" delivered nothing. A cut-off envelope (single-line or
+// multi-line after an opening "{") still counts: it shows signal-cli was
+// writing one.
 func receiveOutputHasEnvelopes(output []byte) bool {
-	for _, line := range bytes.Split(output, []byte("\n")) {
-		if line = bytes.TrimSpace(line); len(line) > 0 && line[0] == '{' && !receiveLineFragment(line) {
+	for _, entry := range coalesceReceiveOutput(output) {
+		if entry = bytes.TrimSpace(entry); len(entry) > 0 && entry[0] == '{' && !receiveLineFragment(entry) {
 			return true
 		}
 	}
 	return false
+}
+
+// receiveOutputHasFragments reports whether a receive call's output holds any
+// bare fragment line (see receiveLineFragment) after coalescing multi-line
+// envelopes.
+func receiveOutputHasFragments(output []byte) bool {
+	for _, entry := range coalesceReceiveOutput(output) {
+		if entry = bytes.TrimSpace(entry); len(entry) > 0 && entry[0] == '{' && receiveLineFragment(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// receiveOutputIsEmptyOrFragments reports whether output holds no non-blank
+// diagnostic or envelope content beyond bare fragments.
+func receiveOutputIsEmptyOrFragments(output []byte) bool {
+	for _, entry := range coalesceReceiveOutput(output) {
+		entry = bytes.TrimSpace(entry)
+		if len(entry) == 0 {
+			continue
+		}
+		if entry[0] != '{' || !receiveLineFragment(entry) {
+			return false
+		}
+	}
+	return true
 }
 
 // receiveLineFragment reports whether a trimmed receive line that starts with
@@ -153,25 +181,151 @@ func receiveLineTruncated(line []byte) bool {
 const receiveRecoveryReasonTruncated = "truncated_envelope"
 
 var (
-	signalLogLinePrefix   = regexp.MustCompile(`^(TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_$.]+)\s+-`)
-	signalStackLinePrefix = regexp.MustCompile(`^(at|Caused by:)\s+([A-Za-z0-9_$.]+)`)
+	signalLogLinePrefix        = regexp.MustCompile(`^(TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_$.]+)\s+-`)
+	signalStackLinePrefix      = regexp.MustCompile(`^(at|Caused by:)\s+([A-Za-z0-9_$.]+)`)
+	signalDottedStackPrefix    = regexp.MustCompile(`^(at|Caused by:)\s+([a-z][a-z0-9_]*\.[A-Za-z0-9_$.]+)`)
+	signalEnvelopeFieldLinePat = regexp.MustCompile(`^"(envelope|account|result)"\s*:`)
 )
 
-// receiveLineShape names the kind of a receive output line without any of its
-// text: "<LEVEL> <logger>" for a signal-cli log line, "at <frame>" or
-// "Caused by: <class>" for a stack trace line, else json or text. Logged next
-// to a skipped fragment, it can name the fragment's writer.
+// coalesceReceiveOutput splits receive output into logical entries. Normally
+// each newline-delimited line is one entry, except when a lone "{" line is
+// followed (skipping blank lines) by a top-level Signal receive payload field
+// ("envelope", "account", or "result"). Coalescing that block keeps multi-line
+// and cut-off envelopes intact instead of discarding the continuation as text
+// and misclassifying the opening "{" as a bare fragment.
+func coalesceReceiveOutput(output []byte) [][]byte {
+	rawLines := bytes.Split(output, []byte("\n"))
+	entries := make([][]byte, 0, len(rawLines))
+	for i := 0; i < len(rawLines); i++ {
+		trimmed := bytes.TrimSpace(rawLines[i])
+		if !bytes.Equal(trimmed, []byte("{")) {
+			entries = append(entries, rawLines[i])
+			continue
+		}
+		next := i + 1
+		for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
+			next++
+		}
+		if next >= len(rawLines) || !signalEnvelopeFieldLinePat.Match(bytes.TrimSpace(rawLines[next])) {
+			entries = append(entries, rawLines[i])
+			continue
+		}
+		block := [][]byte{trimmed}
+		depth := 1
+		inString := false
+		escaped := false
+		k := next
+		for ; k < len(rawLines); k++ {
+			line := bytes.TrimSpace(rawLines[k])
+			if len(line) == 0 {
+				continue
+			}
+			if !inString && (signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) || bytes.HasPrefix(line, []byte(`{"`))) {
+				break
+			}
+			block = append(block, line)
+			var delta int
+			delta, inString, escaped = jsonBraceDelta(line, inString, escaped)
+			depth += delta
+			if depth <= 0 {
+				k++
+				break
+			}
+		}
+		entries = append(entries, bytes.Join(block, []byte("\n")))
+		i = k - 1
+	}
+	return entries
+}
+
+func jsonBraceDelta(line []byte, inString, escaped bool) (int, bool, bool) {
+	delta := 0
+	for _, b := range line {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			delta++
+		case '}':
+			delta--
+		}
+	}
+	return delta, inString, escaped
+}
+
+// receiveLineShape classifies a stdout receive line using only fixed labels so
+// arbitrary stdout text (including malformed continuations that could contain
+// sender content) is never copied into structured logs.
 func receiveLineShape(line []byte) string {
 	if match := signalLogLinePrefix.FindSubmatch(line); match != nil {
-		return string(match[1]) + " " + string(match[2])
+		return "log:" + string(match[1])
 	}
-	if match := signalStackLinePrefix.FindSubmatch(line); match != nil {
-		return string(match[1]) + " " + string(match[2])
+	if signalStackLinePrefix.Match(line) {
+		return "stack"
 	}
 	if len(line) > 0 && line[0] == '{' {
 		return "json"
 	}
 	return "text"
+}
+
+// receiveStderrLineShape classifies a signal-cli stderr diagnostic line without
+// logging message bodies: "<LEVEL> <logger>" for signal-cli log lines,
+// "at <package.Class>" or "Caused by: <package.Class>" for dotted Java stack
+// frames, else stack, json, or text.
+func receiveStderrLineShape(line []byte) string {
+	if match := signalLogLinePrefix.FindSubmatch(line); match != nil {
+		return string(match[1]) + " " + string(match[2])
+	}
+	if match := signalDottedStackPrefix.FindSubmatch(line); match != nil {
+		return string(match[1]) + " " + string(match[2])
+	}
+	if signalStackLinePrefix.Match(line) {
+		return "stack"
+	}
+	if len(line) > 0 && line[0] == '{' {
+		return "json"
+	}
+	return "text"
+}
+
+// receiveStderrShapes returns up to 8 distinct diagnostic shapes observed on
+// signal-cli's stderr for a receive call.
+func receiveStderrShapes(stderr []byte) []string {
+	if len(bytes.TrimSpace(stderr)) == 0 {
+		return nil
+	}
+	const maxShapes = 8
+	seen := make(map[string]struct{}, maxShapes)
+	shapes := make([]string, 0, maxShapes)
+	for _, raw := range bytes.Split(stderr, []byte("\n")) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		shape := receiveStderrLineShape(line)
+		if _, ok := seen[shape]; ok {
+			continue
+		}
+		seen[shape] = struct{}{}
+		shapes = append(shapes, shape)
+		if len(shapes) == maxShapes {
+			break
+		}
+	}
+	return shapes
 }
 
 // receiveFailureOutput is a failed receive call's output without the
@@ -184,13 +338,13 @@ func receiveLineShape(line []byte) string {
 // '{', so it is left out too. The account-invalid and poison matchers still
 // read the whole output.
 func receiveFailureOutput(output []byte) []byte {
-	lines := bytes.Split(output, []byte("\n"))
-	kept := lines[:0:0]
-	for _, line := range lines {
-		if strings.HasPrefix(sanitizeSignalOutput(string(line)), "{") {
+	entries := coalesceReceiveOutput(output)
+	kept := entries[:0:0]
+	for _, entry := range entries {
+		if strings.HasPrefix(sanitizeSignalOutput(string(entry)), "{") {
 			continue
 		}
-		kept = append(kept, line)
+		kept = append(kept, entry)
 	}
 	return bytes.Join(kept, []byte("\n"))
 }
@@ -257,9 +411,9 @@ func execSignalReceive(ctx context.Context, configDir string, args ...string) (s
 }
 
 // isSignalIdleReceiveTimeout reports whether a failed receive call hit its
-// deadline with no output.
+// deadline with no meaningful output (empty or bare fragments only).
 func isSignalIdleReceiveTimeout(err error, timedOut bool, output []byte) bool {
-	if len(bytes.TrimSpace(output)) != 0 {
+	if !receiveOutputIsEmptyOrFragments(output) {
 		return false
 	}
 	return timedOut || errors.Is(err, context.DeadlineExceeded)
@@ -2033,8 +2187,10 @@ func (b *Bridge) runReceiveLoop(
 		stopped := ctx.Err() != nil
 		output := stdout
 		diagOutput := stderr
+		var stderrForLog []byte
 		if separateStreams {
 			output = combineSignalStreams(stdout, stderr)
+			stderrForLog = stderr
 		} else {
 			diagOutput = receiveFailureOutput(stdout)
 		}
@@ -2042,10 +2198,13 @@ func (b *Bridge) runReceiveLoop(
 		// prints it, so a call that was stopped, hit its deadline or exited
 		// non-zero can still hold messages the server will never deliver to
 		// this device again. Keep them before deciding what the call's
-		// outcome means; the success path below handles its own output.
+		// outcome means; also account for bare fragments on failed/canceled
+		// polls so they are counted and logged. The success path below handles
+		// its own output.
 		delivered := receiveOutputHasEnvelopes(stdout)
-		if delivered && (err != nil || stopped) {
-			if handleErr := b.handleReceiveOutput(probedAccount, stdout); handleErr != nil {
+		hasFragments := receiveOutputHasFragments(stdout)
+		if (delivered || hasFragments) && (err != nil || stopped) {
+			if handleErr := b.handleReceiveOutputWithStderr(probedAccount, stdout, stderrForLog); handleErr != nil {
 				b.logger.Debug().Err(handleErr).Msg("Failed to process Signal receive payload")
 			}
 		}
@@ -2173,7 +2332,7 @@ func (b *Bridge) runReceiveLoop(
 		if len(bytes.TrimSpace(stdout)) == 0 {
 			continue
 		}
-		if err := b.handleReceiveOutput(probedAccount, stdout); err != nil {
+		if err := b.handleReceiveOutputWithStderr(probedAccount, stdout, stderrForLog); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
 		}
 	}
@@ -2376,6 +2535,10 @@ func (b *Bridge) requestSync(account string) error {
 }
 
 func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
+	return b.handleReceiveOutputWithStderr(account, output, nil)
+}
+
+func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []byte) error {
 	// Durability: signal-cli ACKs the batch to Signal's servers as it
 	// streams it to stdout. If we crash between reading `output` and
 	// committing the DB rows, those messages are gone from the server
@@ -2390,22 +2553,25 @@ func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
 	}
 
 	failures := parseAttachmentDownloadFailures(output)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	// A skipped fragment is logged with the shape of the lines around it
-	// (receiveLineShape: log level and logger, never text), so the next one
-	// can name what writes it.
+	entries := coalesceReceiveOutput(output)
+	stderrShapes := receiveStderrShapes(stderr)
+	// A skipped fragment is logged with fixed stdout line shapes around it
+	// (receiveLineShape never echoes stdout text) plus call-level stderr
+	// shapes when separate streams captured diagnostics.
 	var fragments []int
 	before := "start"
 	logFragments := func(after string) {
 		for _, size := range fragments {
-			b.logger.Warn().Int("bytes", size).Str("before", before).Str("after", after).
-				Msg("Skipped a Signal receive fragment that is not JSON")
+			evt := b.logger.Warn().Int("bytes", size).Str("before", before).Str("after", after)
+			if len(stderrShapes) > 0 {
+				evt = evt.Strs("stderr_shapes", stderrShapes)
+			}
+			evt.Msg("Skipped a Signal receive fragment that is not JSON")
 		}
 		fragments = fragments[:0]
 	}
-	for scanner.Scan() {
-		if line := bytes.TrimSpace(scanner.Bytes()); len(line) > 0 {
+	for _, entry := range entries {
+		if line := bytes.TrimSpace(entry); len(line) > 0 {
 			if line[0] == '{' && receiveLineFragment(line) {
 				fragments = append(fragments, len(line))
 			} else {
@@ -2414,16 +2580,12 @@ func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
 				before = shape
 			}
 		}
-		if _, err := b.processReceiveLineWithFailures(account, scanner.Bytes(), true, failures); err != nil {
+		if _, err := b.processReceiveLineWithFailures(account, entry, true, failures); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
 		}
 	}
 	logFragments("end")
-	if err := scanner.Err(); err != nil {
-		// Leave the WAL in place — startup drain will retry.
-		return err
-	}
-	// All lines processed (or quarantined to recovery). Drop the WAL.
+	// All entries processed (or quarantined to recovery). Drop the WAL.
 	_ = os.Remove(walPath)
 	return nil
 }
@@ -2451,10 +2613,8 @@ func appendReceiveWAL(path, account string, output []byte) error {
 	defer file.Close()
 	nowMS := now().UnixMilli()
 	account = normalizeSignalAddress(account)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for _, rawEntry := range coalesceReceiveOutput(output) {
+		line := bytes.TrimSpace(rawEntry)
 		if len(line) == 0 {
 			continue
 		}
@@ -2471,9 +2631,6 @@ func appendReceiveWAL(path, account string, output []byte) error {
 		if _, err := file.Write(append(encoded, '\n')); err != nil {
 			return err
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
 	}
 	return file.Sync()
 }

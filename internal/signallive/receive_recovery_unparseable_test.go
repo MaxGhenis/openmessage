@@ -1,9 +1,14 @@
 package signallive
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +95,8 @@ func TestReceiveOutputHasEnvelopesIgnoresFragments(t *testing.T) {
 		{name: "lone brace", output: "{\n"},
 		{name: "indented brace", output: "  {\n"},
 		{name: "cut-off envelope", output: `{"envelope":{"timest` + "\n", want: true},
+		{name: "multi-line cut-off envelope", output: "{\n\"envelope\":{\"timest\n", want: true},
+		{name: "multi-line cut-off envelope after blank line", output: "{\n\n  \"envelope\": {\"timestamp\": 1700\n", want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := receiveOutputHasEnvelopes([]byte(tc.output)); got != tc.want {
@@ -101,15 +108,160 @@ func TestReceiveOutputHasEnvelopesIgnoresFragments(t *testing.T) {
 
 func TestReceiveLineShapeNamesLinesWithoutText(t *testing.T) {
 	for line, want := range map[string]string{
-		"WARN  ReceiveHelper - synthetic text":                 "WARN ReceiveHelper",
-		"ERROR SignalWebSocket - synthetic text":               "ERROR SignalWebSocket",
-		"at org.example.Synthetic.method(Synthetic.java:1)":    "at org.example.Synthetic.method",
-		"Caused by: org.example.SyntheticException: some text": "Caused by: org.example.SyntheticException",
-		`{"envelope":{}}`:                  "json",
-		"synthetic free text +15551230000": "text",
+		"WARN  ReceiveHelper - synthetic text":                 "log:WARN",
+		"ERROR SignalWebSocket - synthetic text":               "log:ERROR",
+		"at org.example.Synthetic.method(Synthetic.java:1)":    "stack",
+		"at SenderBodyMarker":                                  "stack",
+		"Caused by: org.example.SyntheticException: some text": "stack",
+		"Caused by: SenderSecretClass: body":                   "stack",
+		`{"envelope":{}}`:                                      "json",
+		"synthetic free text +15551230000":                     "text",
 	} {
 		if got := receiveLineShape([]byte(line)); got != want {
 			t.Errorf("receiveLineShape(%q) = %q, want %q", line, got, want)
 		}
+	}
+}
+
+func TestReceiveStderrShapesAndFragmentLogNeverEchoStdoutText(t *testing.T) {
+	var logBuf bytes.Buffer
+	bridge := &Bridge{logger: zerolog.New(&logBuf), configDir: t.TempDir()}
+	originalNow := now
+	defer func() { now = originalNow }()
+	now = func() time.Time { return time.UnixMilli(1700000000123) }
+
+	stdout := []byte("{\nat SenderBodyMarker\n")
+	stderr := []byte("WARN  ReceiveHelper - synthetic\nat org.example.Synthetic.run(Synthetic.java:1)\nat PlainMarker\n")
+	if err := bridge.handleReceiveOutputWithStderr("+15551230000", stdout, stderr); err != nil {
+		t.Fatalf("handleReceiveOutputWithStderr(): %v", err)
+	}
+	logged := logBuf.String()
+	if strings.Contains(logged, "SenderBodyMarker") || strings.Contains(logged, "PlainMarker") {
+		t.Fatalf("fragment warning leaked arbitrary text: %s", logged)
+	}
+	var entry struct {
+		Before       string   `json:"before"`
+		After        string   `json:"after"`
+		StderrShapes []string `json:"stderr_shapes"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &entry); err != nil {
+		t.Fatalf("json.Unmarshal(log): %v (%s)", err, logged)
+	}
+	wantStderr := []string{"WARN ReceiveHelper", "at org.example.Synthetic.run", "stack"}
+	if entry.Before != "start" || entry.After != "stack" || !reflect.DeepEqual(entry.StderrShapes, wantStderr) {
+		t.Fatalf("fragment log entry = %+v, want before=start after=stack stderr_shapes=%v", entry, wantStderr)
+	}
+}
+
+func TestMultilineCutOffAndInvalidEnvelopes(t *testing.T) {
+	t.Run("cut-off envelope after opening brace is kept as truncated evidence", func(t *testing.T) {
+		bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalRun := runSignalCLI
+		originalNow := now
+		defer func() {
+			runSignalCLI = originalRun
+			now = originalNow
+		}()
+		var syncCalls atomic.Int32
+		runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+			syncCalls.Add(1)
+			return []byte("ok"), nil
+		}
+		now = func() time.Time { return time.UnixMilli(1700000000456) }
+
+		output := "{\n\"envelope\":{\"timestamp\":17000000\n"
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		waitForCondition(t, 2*time.Second, func() bool { return syncCalls.Load() == 1 })
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.PendingCount != 0 || status.FragmentCount != 0 || status.TruncatedCount != 1 || status.LastTruncatedAt != 1700000000456 {
+			t.Fatalf("receive recovery status = %+v, want 0 pending, 0 fragments, 1 truncated", status)
+		}
+	})
+
+	t.Run("valid multi-line JSON that fails typed decoding stays pending", func(t *testing.T) {
+		bridge := &Bridge{logger: zerolog.Nop(), configDir: t.TempDir()}
+		originalNow := now
+		defer func() { now = originalNow }()
+		now = func() time.Time { return time.UnixMilli(1700000000789) }
+		bridge.lastReceiveRecoveryAt = now().UnixMilli()
+
+		output := "{\n\n  \"envelope\": \"not an object\"\n}\n"
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(output)); err != nil {
+			t.Fatalf("handleReceiveOutput(): %v", err)
+		}
+		status := bridge.receiveRecoveryStatus()
+		if status == nil || status.PendingCount != 1 || status.FragmentCount != 0 || status.TruncatedCount != 0 || status.LastIssueReason != "unmarshal_failed" {
+			t.Fatalf("receive recovery status = %+v, want 1 pending unmarshal_failed", status)
+		}
+	})
+}
+
+func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *testing.T) {
+	if !isSignalIdleReceiveTimeout(context.DeadlineExceeded, true, []byte("{\n")) {
+		t.Fatal("lone brace on deadline timeout should classify as idle")
+	}
+	if isSignalIdleReceiveTimeout(context.DeadlineExceeded, true, []byte("{\nERROR disconnected\n")) {
+		t.Fatal("deadline timeout with stderr error text must not classify as idle")
+	}
+
+	var logBuf bytes.Buffer
+	bridge := &Bridge{
+		logger:    zerolog.New(&logBuf),
+		configDir: t.TempDir(),
+		account:   "+15551230000",
+		connected: true,
+	}
+	originalReceive := runSignalCLIReceive
+	originalRun := runSignalCLI
+	originalDeadline := receiveCallDeadline
+	defer func() {
+		runSignalCLIReceive = originalReceive
+		runSignalCLI = originalRun
+		receiveCallDeadline = originalDeadline
+	}()
+	receiveCallDeadline = 200 * time.Millisecond
+	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "listAccounts") {
+			return []byte(`[{"number":"+15551230000"}]`), nil
+		}
+		return []byte("signal-cli 0.14.5"), nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var polls atomic.Int32
+	runSignalCLIReceive = func(callCtx context.Context, configDir string, args ...string) ([]byte, []byte, error) {
+		n := polls.Add(1)
+		if n <= 4 {
+			// Four consecutive timed-out polls returning only "{" would exceed
+			// receiveFailureLimit (3) if not classified as idle.
+			return []byte("{\n"), nil, context.DeadlineExceeded
+		}
+		if n == 5 {
+			// Failed (non-canceled) receive with lone brace + stderr warning must
+			// count fragment and include stderr_shapes.
+			return []byte("{\n"), []byte("WARN  ReceiveHelper - synthetic\n"), errors.New("exit status 1")
+		}
+		if n == 6 {
+			// Canceled receive with lone brace must also count the fragment.
+			cancel()
+			return []byte("{\n"), nil, context.Canceled
+		}
+		return nil, nil, context.Canceled
+	}
+
+	exit := bridge.runReceiveLoop(ctx, "+15551230000", false, nil)
+	if exit.Kind != "" || !errors.Is(exit.Err, context.Canceled) {
+		t.Fatalf("runReceiveLoop exit = %+v, want clean cancel (no forced reconnect on idle lone-brace timeouts)", exit)
+	}
+	status := bridge.receiveRecoveryStatus()
+	if status == nil || status.FragmentCount != 6 || status.PendingCount != 0 || status.TruncatedCount != 0 {
+		t.Fatalf("receive recovery status = %+v, want 6 fragments and 0 pending/truncated", status)
+	}
+	if !strings.Contains(logBuf.String(), `"stderr_shapes":["WARN ReceiveHelper"]`) {
+		t.Fatalf("expected stderr_shapes in fragment warning log, got: %s", logBuf.String())
 	}
 }
