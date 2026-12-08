@@ -445,6 +445,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return false
 			}
 			for _, acct := range accounts {
+				if !acct.Enabled || acct.Mode != sqlite.AccountModeLive {
+					continue
+				}
 				snap, ok := opts.V2.Registry.Snapshot(acct.AccountID)
 				if ok && snap.Platform == platform && opts.V2.Registry.Capabilities(acct.AccountID).EditMessage {
 					return true
@@ -466,7 +469,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"qr":             opts.WhatsAppQRCode != nil,
 				"avatar":         opts.WhatsAppAvatar != nil,
 				"send_text":      opts.SendWhatsAppText != nil,
-				"edit_message":   opts.EditWhatsAppMessage != nil || v2SupportsEdit(bridge.PlatformWhatsApp),
+				"edit_message":   (!opts.V2Primary && opts.EditWhatsAppMessage != nil) || v2SupportsEdit(bridge.PlatformWhatsApp),
 				"send_media":     opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil,
 				"send_gif":       canSendWhatsAppMedia && whatsAppGIFReady(),
 				"animated_webp":  canSendWhatsAppMedia && whatsAppAnimatedWebPReady(),
@@ -480,7 +483,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"unpair":         opts.UnpairSignal != nil,
 				"qr":             opts.SignalQRCode != nil,
 				"send_text":      opts.SendSignalText != nil,
-				"edit_message":   opts.EditSignalMessage != nil || v2SupportsEdit(bridge.PlatformSignal),
+				"edit_message":   (!opts.V2Primary && opts.EditSignalMessage != nil) || v2SupportsEdit(bridge.PlatformSignal),
 				"send_media":     opts.SendSignalMedia != nil,
 				"send_reaction":  opts.SendSignalReaction != nil,
 				"download_media": opts.DownloadSignalMedia != nil,
@@ -2440,12 +2443,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "edit message: "+err.Error(), http.StatusBadGateway)
 			}
 		}
-		if isWA {
-			if opts.EditWhatsAppMessage == nil {
-				httpError(w, "whatsapp message editing is not available", http.StatusNotImplemented)
+		dispatchLegacyEdit := func(unavailableMsg string, fn func(string, string, string) (*db.Message, error)) {
+			if fn == nil {
+				httpError(w, unavailableMsg, http.StatusNotImplemented)
 				return
 			}
-			updated, err := opts.EditWhatsAppMessage(req.ConversationID, req.MessageID, req.Body)
+			updated, err := fn(req.ConversationID, req.MessageID, req.Body)
 			if err != nil {
 				writeLegacyEditError(err)
 				return
@@ -2462,30 +2465,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"success": true,
 				"message": updated,
 			})
+		}
+		if isWA {
+			dispatchLegacyEdit("whatsapp message editing is not available", opts.EditWhatsAppMessage)
 			return
 		}
 		if isSig {
-			if opts.EditSignalMessage == nil {
-				httpError(w, "signal message editing is not available", http.StatusNotImplemented)
-				return
-			}
-			updated, err := opts.EditSignalMessage(req.ConversationID, req.MessageID, req.Body)
-			if err != nil {
-				writeLegacyEditError(err)
-				return
-			}
-			convID := req.ConversationID
-			if updated != nil && updated.ConversationID != "" {
-				convID = updated.ConversationID
-			}
-			if convID != "" {
-				publishMessages(convID)
-			}
-			publishConversations()
-			writeJSON(w, map[string]any{
-				"success": true,
-				"message": updated,
-			})
+			dispatchLegacyEdit("signal message editing is not available", opts.EditSignalMessage)
 			return
 		}
 		httpError(w, "editing messages is not supported on this platform", http.StatusNotImplemented)

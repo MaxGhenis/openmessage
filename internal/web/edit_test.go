@@ -219,4 +219,42 @@ func TestV2PrimaryEditEndpointUpdatesV2StoreAndCapabilities(t *testing.T) {
 	if gmCode != http.StatusNotImplemented {
 		t.Fatalf("POST /api/edit v2 google = %d, want 501", gmCode)
 	}
+
+	// Regression: V2Primary must ignore legacy edit callbacks and require an enabled live v2 account in /api/status.
+	v2NoSignalHandler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{
+		Reads:               v2read.New(v2Store),
+		V2Primary:           true,
+		EditWhatsAppMessage: func(string, string, string) (*db.Message, error) { return nil, nil },
+		EditSignalMessage:   func(string, string, string) (*db.Message, error) { return nil, nil },
+		V2: &V2Options{
+			V2Store:  v2Store,
+			Registry: registry,
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	v2NoSignalHandler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/status", nil))
+	var payload2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &payload2); err != nil {
+		t.Fatalf("decode status2: %v", err)
+	}
+	caps2 := payload2["capabilities"].(map[string]any)
+	if caps2["signal"].(map[string]any)["edit_message"] != false {
+		t.Fatalf("v2 signal edit_message = %v with legacy fallback set, want false when no v2 signal account is active", caps2["signal"])
+	}
+	// Disabling wa-1 must turn whatsapp edit_message false in V2Primary even with legacy callback set.
+	if err := v2Store.UpsertAccount(sqlite.Account{
+		AccountID: "wa-1", BridgeKey: "whatsmeow", DisplayName: "WhatsApp", Mode: sqlite.AccountModeLive, Enabled: false, ConfigJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("disable wa-1: %v", err)
+	}
+	rec3 := httptest.NewRecorder()
+	v2NoSignalHandler.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/status", nil))
+	var payload3 map[string]any
+	if err := json.Unmarshal(rec3.Body.Bytes(), &payload3); err != nil {
+		t.Fatalf("decode status3: %v", err)
+	}
+	caps3 := payload3["capabilities"].(map[string]any)
+	if caps3["whatsapp"].(map[string]any)["edit_message"] != false {
+		t.Fatalf("disabled v2 whatsapp edit_message = %v, want false", caps3["whatsapp"])
+	}
 }

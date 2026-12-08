@@ -1679,4 +1679,38 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	if err := store.EditMessage("missing", "body"); !errors.Is(err, ErrMessageNotFound) {
 		t.Fatalf("EditMessage(missing) err = %v, want ErrMessageNotFound", err)
 	}
+
+	// Regression: shortened edited Signal message must outrank an unedited longer Signal Desktop duplicate.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:1700000100000", ConversationID: "signal:+15551234567",
+		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000100000",
+	}); err != nil {
+		t.Fatalf("seed canonical signal msg: %v", err)
+	}
+	if err := store.EditMessage("signal:1700000100000", "ok"); err != nil {
+		t.Fatalf("EditMessage(signal): %v", err)
+	}
+	desktopDup := &Message{
+		MessageID: "signal:local:zzzdifferenthash", ConversationID: "signal:+15551234567",
+		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "local:zzzdifferenthash",
+	}
+	dropped, err := store.SignalDuplicateWouldBeDropped(desktopDup)
+	if err != nil {
+		t.Fatalf("SignalDuplicateWouldBeDropped(): %v", err)
+	}
+	if !dropped {
+		t.Fatal("SignalDuplicateWouldBeDropped(unedited longer desktop dup) = false, want true")
+	}
+	if err := store.UpsertMessage(desktopDup); err != nil {
+		t.Fatalf("insert dup: %v", err)
+	}
+	if err := store.dedupeSignalMessages(); err != nil {
+		t.Fatalf("dedupeSignalMessages(): %v", err)
+	}
+	kept, err := store.GetMessageByID("signal:1700000100000")
+	if err != nil || kept == nil || !kept.Edited || kept.Body != "ok" {
+		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
+	}
 }

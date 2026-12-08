@@ -61,6 +61,7 @@ type decodedSignalDownloadRef struct {
 type Adapter struct {
 	accountID       string
 	poller          poller
+	now             func() time.Time
 	ingressFailures atomic.Uint64
 
 	mu       sync.Mutex
@@ -281,7 +282,11 @@ func (a *Adapter) EditMessage(
 			Cause:       signallive.ErrEditNotEditable,
 		}
 	}
-	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > signallive.SignalEditWindow {
+	now := time.Now
+	if a.now != nil {
+		now = a.now
+	}
+	if req.Target.SentAt.IsZero() || now().Sub(req.Target.SentAt) > signallive.SignalEditWindow {
 		return bridge.SendResult{}, bridge.OpError{
 			Class:       bridge.FailureUnsupported,
 			Operation:   "edit_message",
@@ -291,15 +296,11 @@ func (a *Adapter) EditMessage(
 		}
 	}
 
-	var quote signallive.ReplyTarget
-	if strings.TrimSpace(req.ReplyToID) != "" {
-		quote = signallive.ReplyTarget{RemoteID: req.ReplyToID}
-	}
 	timestampMS, err := a.poller.SendEditRequest(
 		req.Conversation.RemoteID,
 		req.Target.RemoteID,
 		req.Body,
-		quote,
+		ReplyTarget(req.ReplyTo),
 	)
 	if errors.Is(err, signallive.ErrEditNotEditable) {
 		return bridge.SendResult{}, bridge.OpError{

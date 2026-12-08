@@ -97,10 +97,21 @@ func EditMessageV2(
 	if err != nil {
 		return EditResult{}, fmt.Errorf("create outbox repository for edit target %q: %w", messageID, err)
 	}
-	if state, ok, err := outbox.LatestStateForLocalMessage(ctx, target.AccountID, target.MessageID); err != nil {
+	sentAtMS := target.OccurredAtMS
+	if state, confirmedAtMS, ok, err := outbox.LatestDeliveryForLocalMessage(ctx, target.AccountID, target.MessageID); err != nil {
 		return EditResult{}, fmt.Errorf("check send state for edit target %q: %w", messageID, err)
-	} else if ok && state != sqlite.OutboxConfirmed && state != sqlite.OutboxStoreFailed {
-		return EditResult{}, fmt.Errorf("%w: message has not finished sending", ErrEditNotEditable)
+	} else if ok {
+		if state != sqlite.OutboxConfirmed && state != sqlite.OutboxStoreFailed {
+			return EditResult{}, fmt.Errorf("%w: message has not finished sending", ErrEditNotEditable)
+		}
+		if confirmedAtMS > sentAtMS {
+			sentAtMS = confirmedAtMS
+		}
+	}
+
+	replyTo, err := messaging.ResolveReplyRef(ctx, deps.V2, target)
+	if err != nil {
+		return EditResult{}, fmt.Errorf("resolve reply context for edit target %q: %w", messageID, err)
 	}
 
 	lease, err := deps.Registry.Acquire(ctx, target.AccountID, bridge.CapabilityEditMessage)
@@ -109,10 +120,6 @@ func EditMessageV2(
 	}
 	defer lease.Close()
 
-	replyToID := ""
-	if target.ReplyToRemoteID != nil {
-		replyToID = *target.ReplyToRemoteID
-	}
 	reqID, err := newEditRequestID()
 	if err != nil {
 		return EditResult{}, err
@@ -126,9 +133,9 @@ func EditMessageV2(
 		Target: bridge.MessageRef{
 			RemoteID: target.RemoteMessageID,
 			Outgoing: true,
-			SentAt:   time.UnixMilli(target.OccurredAtMS),
+			SentAt:   time.UnixMilli(sentAtMS),
 		},
-		ReplyToID: replyToID,
+		ReplyTo:   replyTo,
 		Body:      body,
 		RequestID: reqID,
 	}); err != nil {

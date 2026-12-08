@@ -2202,18 +2202,29 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 		},
 		textTimestamp: 1700000005000,
 	}
-	adapter := &Adapter{accountID: "signal-primary", poller: poller}
+	adapter := &Adapter{
+		accountID: "signal-primary",
+		poller:    poller,
+		now:       func() time.Time { return signalAdapterTestEpoch },
+	}
 	if !adapter.DeclaredCapabilities().EditMessage {
 		t.Fatal("DeclaredCapabilities().EditMessage = false, want true")
 	}
 
+	replySentAt := signalAdapterTestEpoch.Add(-30 * time.Minute)
 	res, err := adapter.EditMessage(context.Background(), bridge.EditRequest{
 		AccountID:    "signal-primary",
 		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
 		Target: bridge.MessageRef{
 			RemoteID: "1700000001000",
 			Outgoing: true,
-			SentAt:   time.Now().Add(-10 * time.Minute),
+			SentAt:   signalAdapterTestEpoch.Add(-10 * time.Minute),
+		},
+		ReplyTo: &bridge.MessageRef{
+			RemoteID: "1700000000500",
+			AuthorID: "+15551234567",
+			SentAt:   replySentAt,
+			Text:     "quoted text",
 		},
 		Body: "updated signal text",
 	})
@@ -2223,8 +2234,12 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 	if res.RemoteMessageID != "1700000001000" {
 		t.Fatalf("RemoteMessageID = %q, want 1700000001000", res.RemoteMessageID)
 	}
-	if poller.lastTextRequest().body != "updated signal text" {
-		t.Fatalf("forwarded body = %q", poller.lastTextRequest().body)
+	req := poller.lastTextRequest()
+	if req.body != "updated signal text" {
+		t.Fatalf("forwarded body = %q", req.body)
+	}
+	if req.reply.RemoteID != "1700000000500" || req.reply.AuthorID != "+15551234567" || !req.reply.SentAt.Equal(replySentAt) || req.reply.Text != "quoted text" {
+		t.Fatalf("forwarded reply = %+v, want full v2 quote metadata", req.reply)
 	}
 
 	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
@@ -2233,7 +2248,7 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 		Target: bridge.MessageRef{
 			RemoteID: "1700000001000",
 			Outgoing: true,
-			SentAt:   time.Now().Add(-25 * time.Hour),
+			SentAt:   signalAdapterTestEpoch.Add(-25 * time.Hour),
 		},
 		Body: "expired",
 	})

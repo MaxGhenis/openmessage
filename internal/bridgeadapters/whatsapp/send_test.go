@@ -915,7 +915,7 @@ func TestEditMessageValidatesTargetWindowAndForwardsRequest(t *testing.T) {
 			Outgoing: true,
 			SentAt:   fixedNow.Add(-5 * time.Minute),
 		},
-		ReplyToID: "wa-reply-1",
+		ReplyTo:   &bridge.MessageRef{RemoteID: "wa-reply-1"},
 		Body:      "edited text",
 		RequestID: "req-edit-1",
 	})

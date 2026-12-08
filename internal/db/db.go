@@ -91,6 +91,10 @@ type Message struct {
 	// that showed a failed load can fetch again when it changes. Set by v2
 	// reads only; not a legacy-store column.
 	MediaVersion string `json:"media_version,omitempty"`
+
+	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
+	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
+	SentAtMS int64 `json:"sent_at_ms,omitempty"`
 }
 
 type Contact struct {

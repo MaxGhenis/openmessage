@@ -89,6 +89,14 @@ func TestSendEditRequestRunsSignalCLIWithEditTimestamp(t *testing.T) {
 	if called {
 		t.Fatal("signal-cli was called for non-timestamp edit target")
 	}
+
+	// Missing quote target must fail instead of silently dropping quote flags.
+	if _, err := bridge.SendEditRequest("signal:+15551234567", "1700000000222", "new", ReplyTarget{RemoteID: "signal:999999"}); err == nil {
+		t.Fatal("SendEditRequest(missing quote target) succeeded, want error")
+	}
+	if called {
+		t.Fatal("signal-cli was called when quote resolution failed")
+	}
 }
 
 func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {

@@ -100,9 +100,9 @@ func (s *e2eEditScript) snapshot() []e2eEditCall {
 }
 
 func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
-	window := 24 * time.Hour
+	window := bridge.SignalEditWindow
 	if a.Platform() == bridge.PlatformWhatsApp {
-		window = 15 * time.Minute
+		window = bridge.WhatsAppEditWindow
 	}
 	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > window {
 		return bridge.SendResult{}, bridge.OpError{

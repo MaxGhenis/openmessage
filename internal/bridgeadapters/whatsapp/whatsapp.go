@@ -206,10 +206,14 @@ func (a *Adapter) EditMessage(ctx context.Context, req bridge.EditRequest) (brid
 		}
 	}
 
+	replyToID := ""
+	if req.ReplyTo != nil {
+		replyToID = req.ReplyTo.RemoteID
+	}
 	acceptedAt, err := a.sendEditRequest(
 		req.Conversation.RemoteID,
 		req.Target.RemoteID,
-		req.ReplyToID,
+		replyToID,
 		req.Body,
 		req.RequestID,
 	)

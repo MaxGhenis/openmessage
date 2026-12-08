@@ -1829,6 +1829,10 @@ html, body {
   background: var(--accent-dim);
 }
 
+.msg-actions button[hidden] {
+  display: none;
+}
+
 .msg-actions button:disabled {
   opacity: 0.35;
   cursor: not-allowed;
@@ -1837,7 +1841,6 @@ html, body {
 .msg-actions button:disabled:hover {
   background: none;
 }
-
 .msg-actions button svg {
   width: 16px;
   height: 16px;
@@ -7944,7 +7947,7 @@ body::after {
     }
 
     const windowMS = platformEditWindowMS(platform);
-    const ts = Number(message.TimestampMS || 0);
+    const ts = Number(message.sent_at_ms || message.TimestampMS || 0);
     if (!windowMS || !Number.isFinite(ts) || ts <= 0) return false;
     return Date.now() - ts <= windowMS;
   }
@@ -9723,7 +9726,9 @@ body::after {
       closeComposeEmojiPanel();
     }
     if (!canQueueMedia) {
-      closeComposeGifPanel();
+      hideScheduleCustom();
+    closeComposeEmojiPanel();
+    closeComposeGifPanel();
     }
     $composeBar.classList.toggle('is-queueing-route', canCompose && !conversationCanSendNow(activeConversation));
     autoResize();
@@ -14028,7 +14033,7 @@ body::after {
       return;
     }
     if (newBody === String(targetMsg.Body || '').trim()) {
-      clearEdit({ restoreCompose: false });
+      clearEdit({ restoreCompose: true });
       $composeInput.focus();
       return;
     }
@@ -14047,11 +14052,11 @@ body::after {
         throw new Error((resp && resp.error) || 'Failed to edit message.');
       }
       if (activeConvoId === sendConvoId) {
-        clearEdit({ restoreCompose: false });
+        clearEdit({ restoreCompose: true });
         const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
         if (idx >= 0) {
           loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
-          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop });
+          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
         }
         $composeInput.focus();
         await loadMessages(sendConvoId, { poll: true });
@@ -14333,6 +14338,7 @@ body::after {
   // stored text, unless this tab holds an edit the store doesn't have yet.
   window.addEventListener('storage', event => {
     if (event.key !== null && event.key !== COMPOSE_DRAFTS_STORAGE_KEY) return;
+    if (editingMsg) return;
     if (!activeConvoId || $composeInput.value !== composeSyncedText) return;
     const text = currentComposeDraft(activeConvoId);
     if (text === composeSyncedText) return;
@@ -15058,7 +15064,9 @@ body::after {
 	    if (!$composeEmojiPanel || !$composeEmojiBtn) return;
 	    buildComposeEmojiPanel();
 	    const willOpen = !$composeEmojiPanel.classList.contains('show');
-	    closeComposeGifPanel();
+	    hideScheduleCustom();
+    closeComposeEmojiPanel();
+    closeComposeGifPanel();
 	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
 	      if (p !== $composeEmojiPanel) p.classList.remove('show');
@@ -15555,7 +15563,9 @@ body::after {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }
 
-	      closeComposeGifPanel();
+	      hideScheduleCustom();
+    closeComposeEmojiPanel();
+    closeComposeGifPanel();
 	    } catch (err) {
 	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
 	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
@@ -16914,8 +16924,8 @@ body::after {
       if (v2PrimaryChanged || capabilitiesChanged) {
         if (v2PrimaryChanged) syncOutboxMode();
         refreshComposeRouteUI();
-        if (v2PrimaryChanged && activeConvoId && loadedMessages.length) {
-          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop });
+        if (activeConvoId && loadedMessages.length) {
+          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
         }
       }
     } catch {
@@ -17178,6 +17188,8 @@ body::after {
     // Close pickers
     document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
+    hideScheduleCustom();
+    closeComposeEmojiPanel();
     closeComposeGifPanel();
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
@@ -17289,7 +17301,9 @@ body::after {
 	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
 	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
-	      closeComposeGifPanel();
+	      hideScheduleCustom();
+    closeComposeEmojiPanel();
+    closeComposeGifPanel();
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
       clearThreadSearchResults();
@@ -17470,6 +17484,8 @@ body::after {
     if (pendingFile) {
       clearAttachment();
     }
+    hideScheduleCustom();
+    closeComposeEmojiPanel();
     closeComposeGifPanel();
     if (!editingMsg) {
       editingComposeRestoreText = $composeInput.value;
@@ -17507,7 +17523,9 @@ body::after {
 	    if (pendingFile) {
 	      clearAttachment();
 	    }
-	    closeComposeGifPanel();
+	    hideScheduleCustom();
+    closeComposeEmojiPanel();
+    closeComposeGifPanel();
 	  }
 
   $replyClose.addEventListener('click', clearReply);

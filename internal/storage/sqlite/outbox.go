@@ -3125,12 +3125,37 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state
+	SELECT state, updated_at_ms
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
 	LIMIT 1
 `
+
+// LatestDeliveryForLocalMessage returns the delivery state and last update
+// timestamp (for confirmed sends, the dispatch confirmation time) of the most
+// recent outbox row for an optimistic outgoing message.
+func (r *OutboxRepository) LatestDeliveryForLocalMessage(
+	ctx context.Context,
+	accountID, localMessageID string,
+) (state OutboxState, updatedAtMS int64, ok bool, err error) {
+	var value string
+	scanErr := r.store.db.QueryRowContext(
+		ctx, latestOutboxStateQuery, accountID, localMessageID,
+	).Scan(&value, &updatedAtMS)
+	if errors.Is(scanErr, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if scanErr != nil {
+		return "", 0, false, fmt.Errorf(
+			"outbox state for message %q (account %q): %w",
+			localMessageID,
+			accountID,
+			scanErr,
+		)
+	}
+	return OutboxState(value), updatedAtMS, true, nil
+}
 
 // LatestStateForLocalMessage returns the delivery state of the most recent
 // outbox row for an optimistic outgoing message, so a read surface can show
@@ -3141,22 +3166,8 @@ func (r *OutboxRepository) LatestStateForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
 ) (state OutboxState, ok bool, err error) {
-	var value string
-	scanErr := r.store.db.QueryRowContext(
-		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value)
-	if errors.Is(scanErr, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if scanErr != nil {
-		return "", false, fmt.Errorf(
-			"outbox state for message %q (account %q): %w",
-			localMessageID,
-			accountID,
-			scanErr,
-		)
-	}
-	return OutboxState(value), true, nil
+	state, _, ok, err = r.LatestDeliveryForLocalMessage(ctx, accountID, localMessageID)
+	return state, ok, err
 }
 
 // FindByTransportRequestID returns the account-scoped row carrying the stable

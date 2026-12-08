@@ -72,6 +72,15 @@ func TestSendEditRequestBuildsProtocolEditAndPreservesReply(t *testing.T) {
 	if pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID() != "reply-9" {
 		t.Fatalf("reply stanza = %q, want reply-9", pm.GetEditedMessage().GetExtendedTextMessage().GetContextInfo().GetStanzaID())
 	}
+
+	// Editing an @lid conversation with nil legacy store must not panic or read legacy state.
+	bridge.store = nil
+	if _, err := bridge.SendEditRequest("whatsapp:123456789012345@lid", "target-lid-1", "", "lid edit", "edit-req-2"); err != nil {
+		t.Fatalf("SendEditRequest(@lid, nil store) error = %v", err)
+	}
+	if gotTo.User != "123456789012345" || gotTo.Server != watypes.HiddenUserServer {
+		t.Fatalf("@lid recipient = %s, want 123456789012345@lid", gotTo.String())
+	}
 }
 
 func TestLegacyEditMessageEnforcesEligibilityAndWindow(t *testing.T) {

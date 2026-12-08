@@ -781,11 +781,15 @@ func writeHistory(
 		if legacy.IsFromMe {
 			direction = sqlite.MessageDirectionOutgoing
 		}
+		msgState := sqlite.MessageStateActive
+		if legacy.Edited {
+			msgState = sqlite.MessageStateEdited
+		}
 		projection := sqlite.MessageProjection{Message: sqlite.Message{
 			MessageID: messageID, ConversationID: conversation.V2ID,
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
 			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
-			ReplyToRemoteID: replyTo, State: sqlite.MessageStateActive,
+			ReplyToRemoteID: replyTo, State: msgState,
 			OccurredAtMS: legacy.TimestampMS,
 		}}
 		if strings.TrimSpace(legacy.MediaID) != "" {

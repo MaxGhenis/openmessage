@@ -92,6 +92,7 @@ func signalDuplicateCount(t testing.TB, s *Store) int {
 // duplicate groups.
 type indexOp struct {
 	Kind, ID, Conv, Sender, Time, Body, Reactions, Platform int
+	Edited                                                  bool
 }
 
 const (
@@ -129,6 +130,7 @@ func (op indexOp) message() *Message {
 		Reactions:      indexOpReactions[op.Reactions],
 		SourcePlatform: indexOpPlatforms[op.Platform],
 		SourceID:       "source-" + indexOpIDs[op.ID],
+		Edited:         op.Edited,
 	}
 }
 
@@ -142,6 +144,7 @@ func randomIndexOp(r *rand.Rand, kind int) indexOp {
 		Body:      r.Intn(len(indexOpBodies)),
 		Reactions: r.Intn(len(indexOpReactions)),
 		Platform:  r.Intn(len(indexOpPlatforms)),
+		Edited:    r.Intn(2) == 1,
 	}
 }
 
@@ -277,6 +280,7 @@ func (op indexOp) duplicateMessage(ids []string) *Message {
 		TimestampMS:    duplicateTimestamps[op.Time%len(duplicateTimestamps)],
 		Reactions:      duplicateReactions[op.Reactions%len(duplicateReactions)],
 		SourcePlatform: duplicatePlatforms[op.Platform%len(duplicatePlatforms)],
+		Edited:         op.Edited,
 	}
 }
 
@@ -286,6 +290,7 @@ func (signalDuplicateCase) Generate(r *rand.Rand, _ int) reflect.Value {
 			ID: r.Intn(6), Conv: r.Intn(len(indexOpConvs)), Sender: r.Intn(len(indexOpSenders)),
 			Time: r.Intn(len(duplicateTimestamps)), Body: r.Intn(len(duplicateBodies)),
 			Reactions: r.Intn(len(duplicateReactions)), Platform: r.Intn(len(duplicatePlatforms)),
+			Edited: r.Intn(2) == 1,
 		}
 	}
 	c := signalDuplicateCase{Stored: make([]indexOp, r.Intn(9)), Candidate: randomOp()}

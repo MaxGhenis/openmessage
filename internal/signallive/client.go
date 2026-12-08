@@ -29,6 +29,7 @@ import (
 	"github.com/rs/zerolog"
 	"rsc.io/qr"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -1160,7 +1161,7 @@ func (b *Bridge) QRCode() (QRSnapshot, error) {
 	return snap, nil
 }
 
-const SignalEditWindow = 24 * time.Hour
+const SignalEditWindow = bridge.SignalEditWindow
 
 var (
 	ErrEditTargetNotFound = errors.New("signal edit target not found")
@@ -1301,9 +1302,11 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 		"--edit-timestamp", strconv.FormatInt(targetTS, 10),
 	}
 	if strings.TrimSpace(quote.RemoteID) != "" || !quote.SentAt.IsZero() {
-		if quoteArgs, quoteErr := b.replyQuoteArgs(quote, account); quoteErr == nil {
-			args = append(args, quoteArgs...)
+		quoteArgs, quoteErr := b.replyQuoteArgs(quote, account)
+		if quoteErr != nil {
+			return 0, quoteErr
 		}
+		args = append(args, quoteArgs...)
 	}
 	if isGroup {
 		args = append(args, "--group-id", target)
@@ -1311,13 +1314,6 @@ func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string,
 		args = append(args, target)
 	}
 	return b.runSignalSendCommand("edit Signal message", "parse Signal edit send result", args)
-}
-
-func isSignalNonEditableStatus(status string) bool {
-	s := strings.ToUpper(strings.TrimSpace(status))
-	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
-		strings.Contains(s, "SENDING") || strings.Contains(s, "PENDING") ||
-		strings.Contains(s, "QUEUED")
 }
 
 // EditMessage sends an edit for an existing outgoing Signal text message and
@@ -1348,7 +1344,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 	if conversationID = strings.TrimSpace(conversationID); conversationID != "" && target.ConversationID != conversationID {
 		return nil, ErrEditTargetNotFound
 	}
-	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || isSignalNonEditableStatus(target.Status) {
+	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || bridge.IsNonEditableSendStatus(target.Status) {
 		return nil, ErrEditNotEditable
 	}
 	targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
@@ -4686,6 +4682,12 @@ func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
 	target, err := b.store.GetMessageByID(replyToID)
 	if err != nil {
 		return nil, fmt.Errorf("load Signal reply target: %w", err)
+	}
+	if target == nil && !strings.HasPrefix(replyToID, "signal:") {
+		target, err = b.store.GetMessageByID("signal:" + replyToID)
+		if err != nil {
+			return nil, fmt.Errorf("load Signal reply target: %w", err)
+		}
 	}
 	if target == nil || target.SourcePlatform != "signal" {
 		return nil, errors.New("signal reply target not found")

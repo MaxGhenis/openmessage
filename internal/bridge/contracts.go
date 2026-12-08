@@ -224,7 +224,7 @@ type EditRequest struct {
 	AccountID    string
 	Conversation ConversationRef
 	Target       MessageRef
-	ReplyToID    string
+	ReplyTo      *MessageRef
 	Body         string
 	RequestID    string
 }

@@ -6509,7 +6509,17 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   });
 
   await openConversation(page, 'Mia Torres');
-  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: originalBody })).toBeVisible();
+  const waSentMsg = page.locator('#messages-area .msg.sent').filter({ hasText: originalBody });
+  await expect(waSentMsg).toBeVisible();
+  await waSentMsg.hover();
+  await expect(waSentMsg.locator('.action-edit')).toBeVisible();
+
+  // Existing incoming messages must hide the edit button completely.
+  const waIncomingMsg = page.locator('#messages-area .msg.received').first();
+  if (await waIncomingMsg.count()) {
+    await waIncomingMsg.hover();
+    await expect(waIncomingMsg.locator('.action-edit')).toBeHidden();
+  }
 
   const compose = page.locator('#compose-input');
   await compose.click();
@@ -6549,6 +6559,17 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   const editsResp = await request.get('/_e2e/edits');
   const edits = await editsResp.json();
   expect(edits.some(e => e.account_id === 'whatsapp-primary' && e.body === editedBody)).toBe(true);
+
+  // Clicking .action-edit with an existing unsent compose draft preserves the draft after submitting.
+  const secondEdit = `WhatsApp action-edit ${Date.now()}`;
+  await compose.fill('keep my unsent draft');
+  await editedMsg.hover();
+  await editedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await compose.fill(secondEdit);
+  await compose.press('Enter');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: secondEdit })).toBeVisible();
+  await expect(compose).toHaveValue('keep my unsent draft');
 });
 
 test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {
@@ -6564,6 +6585,9 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
     },
   });
   await openConversation(page, 'Sarah Chen');
+  const googleSentMsg = page.locator('#messages-area .msg.sent').last();
+  await googleSentMsg.hover();
+  await expect(googleSentMsg.locator('.action-edit')).toBeHidden();
   const compose = page.locator('#compose-input');
   await compose.click();
   await compose.press('ArrowUp');
@@ -6586,7 +6610,10 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
   }).filter({ hasText: 'WhatsApp' }).first();
   await waRow.click();
-  await expect(page.locator('#messages-area .msg').filter({ hasText: expiredBody })).toBeVisible();
+  const expiredMsg = page.locator('#messages-area .msg').filter({ hasText: expiredBody });
+  await expect(expiredMsg).toBeVisible();
+  await expiredMsg.hover();
+  await expect(expiredMsg.locator('.action-edit')).toBeHidden();
   await compose.click();
   await compose.press('ArrowUp');
   await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);

@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"rsc.io/qr"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
 )
@@ -278,7 +279,7 @@ var leaveGroup = func(cli *whatsmeow.Client, ctx context.Context, jid watypes.JI
 
 var nowFunc = time.Now
 
-const WhatsAppEditWindow = 15 * time.Minute
+const WhatsAppEditWindow = bridge.WhatsAppEditWindow
 
 var (
 	ErrEditTargetNotFound = errors.New("whatsapp edit target not found")
@@ -2180,7 +2181,6 @@ func (b *Bridge) sendEditRequest(conversationID, targetRemoteID, replyToID, newB
 	if err != nil {
 		return time.Time{}, markSendNotDispatched(err, markPreDispatch)
 	}
-	chatJID = b.normalizeConversationJID(chatJID)
 
 	cli, err := b.ensureSendClient()
 	if err != nil {
@@ -2208,13 +2208,6 @@ func (b *Bridge) sendEditRequest(conversationID, targetRemoteID, replyToID, newB
 		acceptedAt = resp.Timestamp
 	}
 	return acceptedAt, nil
-}
-
-func isWhatsAppNonEditableStatus(status string) bool {
-	s := strings.ToUpper(strings.TrimSpace(status))
-	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
-		strings.Contains(s, "SENDING") || strings.Contains(s, "PENDING") ||
-		strings.Contains(s, "QUEUED")
 }
 
 // EditMessage sends an edit for an existing outgoing WhatsApp text message and
@@ -2245,7 +2238,7 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 	if conversationID = strings.TrimSpace(conversationID); conversationID != "" && target.ConversationID != conversationID {
 		return nil, ErrEditTargetNotFound
 	}
-	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || isWhatsAppNonEditableStatus(target.Status) {
+	if !target.IsFromMe || target.MediaID != "" || target.MimeType != "" || bridge.IsNonEditableSendStatus(target.Status) {
 		return nil, ErrEditNotEditable
 	}
 	if target.TimestampMS <= 0 || nowFunc().Sub(time.UnixMilli(target.TimestampMS)) > WhatsAppEditWindow {
@@ -6051,7 +6044,7 @@ func (b *Bridge) canonicalJID(jid watypes.JID) watypes.JID {
 func (b *Bridge) normalizeConversationJID(jid watypes.JID) watypes.JID {
 	rawJID := jid.ToNonAD()
 	canonical := b.canonicalJID(rawJID)
-	if rawJID != canonical {
+	if rawJID != canonical && b.store != nil {
 		rawID := waConversationID(rawJID)
 		canonicalID := waConversationID(canonical)
 		if err := b.store.MergeConversationIDs(rawID, canonicalID); err != nil {

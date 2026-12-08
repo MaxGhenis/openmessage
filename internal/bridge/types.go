@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -210,4 +211,18 @@ type CapabilitySet struct {
 	PairPhone         bool `json:"pair_phone"`
 	MediaDownload     bool `json:"media_download"`
 	EditMessage       bool `json:"edit_message"`
+}
+
+const (
+	WhatsAppEditWindow = 15 * time.Minute
+	SignalEditWindow   = 24 * time.Hour
+)
+
+// IsNonEditableSendStatus reports whether a message send status indicates a
+// failed or still-in-flight delivery that must not be edited.
+func IsNonEditableSendStatus(status string) bool {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
+		strings.Contains(s, "SENDING") || strings.Contains(s, "PENDING") ||
+		strings.Contains(s, "QUEUED")
 }

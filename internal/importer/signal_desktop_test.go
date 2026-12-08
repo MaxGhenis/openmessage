@@ -199,4 +199,41 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	if groupMsg.MimeType != "image/png" {
 		t.Fatalf("group mime type = %q, want image/png", groupMsg.MimeType)
 	}
+
+	// Regression: re-importing after live canonical send + shortened edit must not duplicate or revert the edit.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:2000",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Max",
+		SenderNumber:   "+15550001111",
+		Body:           "longer unedited original text",
+		TimestampMS:    2_000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "2000",
+	}); err != nil {
+		t.Fatalf("seed canonical outgoing msg: %v", err)
+	}
+	if err := store.DeleteMessageByID(outgoingID); err != nil {
+		t.Fatalf("remove desktop copy before canonical edit test: %v", err)
+	}
+	if err := store.EditMessage("signal:2000", "ok"); err != nil {
+		t.Fatalf("EditMessage(signal:2000): %v", err)
+	}
+	res2, err := importer.ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("re-import ImportFromDB: %v", err)
+	}
+	if res2.MessagesImported != 0 {
+		t.Fatalf("re-import MessagesImported = %d, want 0", res2.MessagesImported)
+	}
+	dupRow, err := store.GetMessageByID(outgoingID)
+	if err != nil || dupRow != nil {
+		t.Fatalf("desktop hash duplicate row %q unexpectedly created: %+v, err=%v", outgoingID, dupRow, err)
+	}
+	canonAfter, err := store.GetMessageByID("signal:2000")
+	if err != nil || canonAfter == nil || canonAfter.Body != "ok" || !canonAfter.Edited {
+		t.Fatalf("signal:2000 after desktop re-import = %+v, err=%v; want body=ok edited=true", canonAfter, err)
+	}
 }
