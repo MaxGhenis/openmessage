@@ -298,6 +298,19 @@ func MirrorReplyTarget(
 	if err != nil {
 		return "", err
 	}
+	return mirrorReplyTargetRow(v2, target, accountID, conversationID)
+}
+
+// mirrorReplyTargetRow projects an already-loaded and validated legacy message
+// row into the validated v2 (accountID, conversationID), avoiding a second
+// legacy lookup that could race with a concurrent WhatsApp alias merge.
+func mirrorReplyTargetRow(
+	v2 *sqlite.Store,
+	target *db.Message,
+	accountID string,
+	conversationID string,
+) (string, error) {
+	legacyMessageID := strings.TrimSpace(target.MessageID)
 	remoteMessageID, err := replyRemoteID(accountID, target)
 	if err != nil {
 		return "", err
@@ -419,13 +432,19 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 			break
 		}
 		if strings.HasPrefix(legacyID, "signal:") {
-			timestamp := strings.TrimPrefix(legacyID, "signal:")
-			if parsed, err := strconv.ParseInt(timestamp, 10, 64); err == nil && parsed > 0 {
+			suffix := strings.TrimPrefix(legacyID, "signal:")
+			if parsed, err := strconv.ParseInt(suffix, 10, 64); err == nil && parsed > 0 {
 				// The design document says the v2 remote ID should be the bare
 				// timestamp. The merged Signal adapter, however, forwards this ID
 				// to legacy signalQuoteArgs, which resolves it with GetMessageByID.
 				// Retaining the full legacy ID is therefore required until that
 				// forbidden transport seam is changed in a later wave.
+				return legacyID, nil
+			}
+			// Incoming Signal messages in the legacy store use a hex SHA-1 ID
+			// (`signal:<hex>` from signalMessageID) alongside TimestampMS > 0;
+			// signalQuoteArgs resolves them via GetMessageByID too.
+			if isHexDigest(suffix) && target.TimestampMS > 0 {
 				return legacyID, nil
 			}
 		}
@@ -435,6 +454,18 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 		ErrReplyTargetUnavailable,
 		target.MessageID,
 	)
+}
+
+func isHexDigest(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // accountBootstrap returns the bridge key and display name an account gets

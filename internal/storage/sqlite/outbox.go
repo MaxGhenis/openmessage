@@ -3109,6 +3109,26 @@ func (r *OutboxRepository) LatestStateForLocalMessage(
 	return OutboxState(value), true, nil
 }
 
+// FindByIdempotencyKey returns the account-scoped outbox row for a caller's
+// idempotency key, or ErrNotFound if no submission exists for it.
+func (r *OutboxRepository) FindByIdempotencyKey(
+	ctx context.Context,
+	accountID, idempotencyKey string,
+) (OutboxItem, error) {
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND idempotency_key = ?
+	`, accountID, idempotencyKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox idempotency key", accountID+"/"+idempotencyKey)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("find outbox item by idempotency key %q: %w", idempotencyKey, err)
+	}
+	return item, nil
+}
+
 // FindByTransportRequestID returns the account-scoped row carrying the stable
 // request ID supplied to the transport.
 func (r *OutboxRepository) FindByTransportRequestID(

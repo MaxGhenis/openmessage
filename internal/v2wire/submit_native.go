@@ -54,6 +54,13 @@ func SubmitTextV2(
 		conversation.ConversationID,
 	)
 	if err != nil {
+		if errors.Is(err, ErrReplyTargetUnavailable) {
+			if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, sqlite.OutboxKindText, input.IdempotencyKey, input.Body); existingErr != nil {
+				return messaging.Submission{}, existingErr
+			} else if handled {
+				return existing, nil
+			}
+		}
 		return messaging.Submission{}, err
 	}
 	return deps.Service.SendText(ctx, messaging.SendTextCommand{
@@ -101,6 +108,13 @@ func SubmitMediaV2(
 		conversation.ConversationID,
 	)
 	if err != nil {
+		if errors.Is(err, ErrReplyTargetUnavailable) {
+			if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, sqlite.OutboxKindMedia, input.IdempotencyKey, input.Caption); existingErr != nil {
+				return messaging.Submission{}, existingErr
+			} else if handled {
+				return existing, nil
+			}
+		}
 		return messaging.Submission{}, err
 	}
 	return deps.Service.SendMedia(ctx, messaging.SendMediaCommand{
@@ -166,6 +180,27 @@ func validateNativeReplyTarget(
 			ErrReplyTargetUnavailable,
 			messageID,
 			target.ConversationID,
+		)
+	}
+	if target.State == sqlite.MessageStateDeleted {
+		return "", fmt.Errorf(
+			"%w: v2 message %q has been deleted",
+			ErrReplyTargetUnavailable,
+			messageID,
+		)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(store, time.Now)
+	if err != nil {
+		return "", fmt.Errorf("validate v2 reply target %q: %w", messageID, err)
+	}
+	if state, ok, err := outboxRepo.LatestStateForLocalMessage(ctx, accountID, target.MessageID); err != nil {
+		return "", fmt.Errorf("validate v2 reply target %q: %w", messageID, err)
+	} else if ok && (state == sqlite.OutboxCanceled || state == sqlite.OutboxRejected) {
+		return "", fmt.Errorf(
+			"%w: v2 message %q was never sent (%s)",
+			ErrReplyTargetUnavailable,
+			messageID,
+			state,
 		)
 	}
 	return target.MessageID, nil

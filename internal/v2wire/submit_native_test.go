@@ -258,6 +258,41 @@ func TestSubmitTextV2ValidatesReplyTargetByV2MessageID(t *testing.T) {
 	}
 }
 
+func TestSubmitTextV2RejectsCanceledReplyTarget(t *testing.T) {
+	ctx := context.Background()
+	v2 := openV2TestStore(t)
+	seedNativeConversation(t, v2, "signal-primary", "conversation-a")
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		"signal-primary": {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+	// Queue an optimistic send and cancel it so it was never sent.
+	queued, err := SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "never sent",
+		IdempotencyKey: "send-to-cancel",
+		NotBefore:      time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(initial): %v", err)
+	}
+	if _, err := service.Cancel(ctx, queued.OutboxID); err != nil {
+		t.Fatalf("Cancel(): %v", err)
+	}
+
+	_, err = SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "reply to canceled",
+		ReplyToID:      queued.LocalMessageID,
+		IdempotencyKey: "reply-canceled",
+	})
+	if !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("SubmitTextV2(reply to canceled) error = %v, want ErrReplyTargetUnavailable", err)
+	}
+}
+
 func TestSubmitV2ValidatesDependenciesBeforeReadingConversation(t *testing.T) {
 	tests := []struct {
 		name string

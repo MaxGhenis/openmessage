@@ -71,13 +71,13 @@ func sendMessageTool(v2Enabled ...bool) mcp.Tool {
 // sendMessageReplyToIDDescription documents reply_to_id on the v2
 // send_message descriptor. send_message finds its conversation from the
 // recipient, so the reply target must belong to that thread.
-const sendMessageReplyToIDDescription = "Optional message_id of the message to quote-reply to, as get_conversation and search_messages return it. It must name a message of the thread this send goes to (this recipient on this platform); the app refuses any other ID as reply_target_unavailable and sends nothing. Prefer send_to_conversation for a reply in a thread you already have. A server that runs its own transports refuses SMS/RCS replies here, since it asks the phone to get or create the thread before any check could run, and the legacy send route refuses every reply_to_id; neither drops it."
+const sendMessageReplyToIDDescription = "Optional message_id of the message to quote-reply to, as get_conversation and search_messages return it. It must name a message of the thread this send goes to (this recipient on this platform); the app refuses any other ID as reply_target_unavailable and sends nothing. Prefer send_to_conversation for a reply in a thread you already have. SMS/RCS replies are refused here because resolving a thread from a phone number could create or pick the wrong thread before checking the reply target, and the legacy send route refuses every reply_to_id; neither drops it."
 
-// directSMSReplyRefusal is why the in-process SMS route refuses reply_to_id.
-// The route asks the phone to get or create the number's thread, which would
-// run, and could create a thread, before the outbox checks the reply target
-// against it. send_to_conversation names the thread up front.
-const directSMSReplyRefusal = "Message NOT sent: send_message can't quote-reply over SMS/RCS on this server. It asks the phone to get or create the number's thread, which would come before any check of the reply target against that thread. Use send_to_conversation with reply_to_id and the conversation_id that get_conversation or search_messages gave for the message."
+// directSMSReplyRefusal is why send_message refuses reply_to_id over SMS/RCS.
+// Resolving a thread from a phone number could ask the phone to get or create
+// a thread or match an unintended thread before the outbox checks the reply
+// target against it. send_to_conversation names the thread up front.
+const directSMSReplyRefusal = "Message NOT sent: send_message can't quote-reply over SMS/RCS. Resolving a thread from a phone number would happen before checking the reply target against that thread. Use send_to_conversation with reply_to_id and the conversation_id that get_conversation or search_messages gave for the message."
 
 func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHandlerFunc {
 	v2 := activeV2(v2Options)

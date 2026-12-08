@@ -668,10 +668,11 @@ func TestSendMessageReplyToID(t *testing.T) {
 
 	t.Run("in process Signal goes through the outbox", func(t *testing.T) {
 		const (
-			recipient   = "+15551230000"
-			quotedID    = "signal:1700000300000"
-			quotedAtMS  = int64(1_700_000_300_000)
-			elsewhereID = "signal:1700000400000"
+			recipient         = "+15551230000"
+			quotedID          = "signal:1700000300000"
+			incomingSHA1ID    = "signal:0123456789abcdef0123456789abcdef01234567"
+			quotedAtMS        = int64(1_700_000_300_000)
+			elsewhereID       = "signal:1700000400000"
 		)
 		seed := func(t *testing.T) *v2ToolHarness {
 			t.Helper()
@@ -688,6 +689,7 @@ func TestSendMessageReplyToID(t *testing.T) {
 			}
 			for _, message := range []*db.Message{
 				{MessageID: quotedID, ConversationID: "signal:" + recipient, Body: "signal quote", TimestampMS: quotedAtMS, SourcePlatform: "signal"},
+				{MessageID: incomingSHA1ID, ConversationID: "signal:" + recipient, Body: "incoming signal sha1", TimestampMS: quotedAtMS + 5_000, SourcePlatform: "signal"},
 				{MessageID: elsewhereID, ConversationID: "signal:+15559990000", Body: "elsewhere", TimestampMS: quotedAtMS + 100_000, SourcePlatform: "signal"},
 			} {
 				if err := store.UpsertMessage(message); err != nil {
@@ -704,11 +706,42 @@ func TestSendMessageReplyToID(t *testing.T) {
 		if result.IsError {
 			t.Fatalf("Signal reply = %s", resultText(t, result))
 		}
+		// Incoming Signal messages in the legacy store use 40-hex SHA-1 IDs.
+		result = callTool(t, harness.ctx, sendMessageHandler(harness.app, &harness.deps), map[string]any{
+			"platform": "signal", "recipient": recipient, "message": "replying to sha1", "reply_to_id": incomingSHA1ID,
+		})
+		if result.IsError {
+			t.Fatalf("Signal incoming SHA-1 reply = %s", resultText(t, result))
+		}
 		requests := harness.sender.snapshotRequests()
-		if len(requests) != 1 {
-			t.Fatalf("transport requests = %d, want 1", len(requests))
+		if len(requests) != 2 {
+			t.Fatalf("transport requests = %d, want 2", len(requests))
 		}
 		assertQuotes(t, requests[0], quotedID, "signal quote", quotedAtMS)
+		assertQuotes(t, requests[1], incomingSHA1ID, "incoming signal sha1", quotedAtMS+5_000)
+
+		// Retrying an idempotent quote-reply after the quoted message is
+		// deleted must return the original submission rather than falsely
+		// telling the caller that nothing was queued.
+		idemKey := "signal-idem-retry-1"
+		first := callTool(t, harness.ctx, sendMessageHandler(harness.app, &harness.deps), map[string]any{
+			"platform": "signal", "recipient": recipient, "message": "idempotent reply", "reply_to_id": incomingSHA1ID, "idempotency_key": idemKey,
+		})
+		if first.IsError {
+			t.Fatalf("initial idempotent reply = %s", resultText(t, first))
+		}
+		if err := harness.app.Store.DeleteMessageByID(incomingSHA1ID); err != nil {
+			t.Fatalf("DeleteMessageByID: %v", err)
+		}
+		retry := callTool(t, harness.ctx, sendMessageHandler(harness.app, &harness.deps), map[string]any{
+			"platform": "signal", "recipient": recipient, "message": "idempotent reply", "reply_to_id": incomingSHA1ID, "idempotency_key": idemKey,
+		})
+		if retry.IsError {
+			t.Fatalf("idempotent retry after target deleted failed: %s", resultText(t, retry))
+		}
+		if got := len(harness.sender.snapshotRequests()); got != 3 {
+			t.Fatalf("idempotent retry dispatched extra send: %d requests, want 3", got)
+		}
 
 		refused := seed(t)
 		result = callTool(t, refused.ctx, sendMessageHandler(refused.app, &refused.deps), map[string]any{
@@ -775,6 +808,28 @@ func TestSendMessageReplyToID(t *testing.T) {
 		}
 		conversationID, _ := submitted[1]["conversation_id"].(string)
 		assertReplyRefused(t, refused, conversationID, "wa-msg-1")
+	})
+
+	t.Run("client mode SMS refuses reply_to_id before calling new-conversation", func(t *testing.T) {
+		var ensured int
+		mux := http.NewServeMux()
+		mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true})
+		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, _ *http.Request) {
+			ensured++
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		handler := daemonSendMessageHandler(Options{Daemon: daemonClientFor(t, mux)})
+		result := callTool(t, context.Background(), handler, map[string]any{
+			"platform": "sms", "recipient": "+15551230000", "message": "replying", "reply_to_id": "msg-1",
+		})
+		if text := resultText(t, result); !result.IsError || text != directSMSReplyRefusal {
+			t.Fatalf("client-mode SMS reply = %q (error %v), want directSMSReplyRefusal", text, result.IsError)
+		}
+		if ensured != 0 {
+			t.Fatalf("client-mode SMS reply called /api/new-conversation %d times, want 0", ensured)
+		}
 	})
 
 	t.Run("client mode with a legacy app refuses it", func(t *testing.T) {

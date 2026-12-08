@@ -71,6 +71,13 @@ func SubmitText(ctx context.Context, deps Deps, input TextInput) (messaging.Subm
 			conversationID,
 		)
 		if err != nil {
+			if errors.Is(err, ErrReplyTargetUnavailable) {
+				if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, accountID, conversationID, sqlite.OutboxKindText, input.IdempotencyKey, input.Body); existingErr != nil {
+					return messaging.Submission{}, existingErr
+				} else if handled {
+					return existing, nil
+				}
+			}
 			return messaging.Submission{}, err
 		}
 	}
@@ -113,6 +120,13 @@ func SubmitMedia(ctx context.Context, deps Deps, input MediaInput) (messaging.Su
 			conversationID,
 		)
 		if err != nil {
+			if errors.Is(err, ErrReplyTargetUnavailable) {
+				if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, accountID, conversationID, sqlite.OutboxKindMedia, input.IdempotencyKey, input.Caption); existingErr != nil {
+					return messaging.Submission{}, existingErr
+				} else if handled {
+					return existing, nil
+				}
+			}
 			return messaging.Submission{}, err
 		}
 	}
@@ -185,7 +199,7 @@ func mirrorSubmitReplyTarget(
 			targetConversationID,
 		)
 	}
-	messageID, err := MirrorReplyTarget(deps.Legacy, deps.V2, legacyMessageID)
+	messageID, err := mirrorReplyTargetRow(deps.V2, legacyTarget, accountID, conversationID)
 	if err != nil {
 		return "", err
 	}
@@ -206,4 +220,57 @@ func mirrorSubmitReplyTarget(
 		)
 	}
 	return messageID, nil
+}
+
+// resolveExistingSubmissionOnUnavailableReply resolves an already-persisted
+// idempotent submission when reply-target lookup fails with
+// ErrReplyTargetUnavailable (for example because the quoted message was
+// revoked or deleted after the original send succeeded). Returning the
+// original submission (or ErrIdempotencyConflict if the intent differs)
+// prevents telling the caller "nothing was queued" for a send that already
+// went out.
+func resolveExistingSubmissionOnUnavailableReply(
+	ctx context.Context,
+	store *sqlite.Store,
+	accountID, conversationID string,
+	kind sqlite.OutboxKind,
+	idempotencyKey, body string,
+) (messaging.Submission, bool, error) {
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if idempotencyKey == "" {
+		return messaging.Submission{}, false, nil
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(store, time.Now)
+	if err != nil {
+		return messaging.Submission{}, false, nil
+	}
+	existing, err := outboxRepo.FindByIdempotencyKey(ctx, accountID, idempotencyKey)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return messaging.Submission{}, false, nil
+	}
+	if err != nil {
+		return messaging.Submission{}, false, fmt.Errorf("check idempotency key %q: %w", idempotencyKey, err)
+	}
+	if existing.ConversationID != conversationID || existing.Kind != kind {
+		return messaging.Submission{}, true, fmt.Errorf("%w: idempotency key %q already used for another request", messaging.ErrIdempotencyConflict, idempotencyKey)
+	}
+	localMessageID := ""
+	if existing.LocalMessageID != nil {
+		localMessageID = *existing.LocalMessageID
+		msgRepo, err := sqlite.NewMessageRepository(store, time.Now)
+		if err == nil {
+			if msg, msgErr := msgRepo.GetMessage(ctx, localMessageID); msgErr == nil {
+				if msg.Body != body || msg.ReplyToRemoteID == nil {
+					return messaging.Submission{}, true, fmt.Errorf("%w: idempotency key %q already used with different payload", messaging.ErrIdempotencyConflict, idempotencyKey)
+				}
+			}
+		}
+	}
+	return messaging.Submission{
+		OutboxID:       existing.OutboxID,
+		LocalMessageID: localMessageID,
+		State:          messaging.OutboxState(existing.State),
+		ScheduledFor:   time.UnixMilli(existing.ScheduledForMS).UTC(),
+		Deduplicated:   true,
+	}, true, nil
 }

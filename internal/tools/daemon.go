@@ -301,12 +301,14 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
 			}
-			conversation, err := findDirectSMSConversation(options.Reads, recipient)
-			if err != nil {
-				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
-			}
-			if conversation != nil {
-				conversationID = strings.TrimSpace(conversation.ConversationID)
+			if replyToID == "" {
+				conversation, err := findDirectSMSConversation(options.Reads, recipient)
+				if err != nil {
+					return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
+				}
+				if conversation != nil {
+					conversationID = strings.TrimSpace(conversation.ConversationID)
+				}
 			}
 			ensureRecipient = recipient
 		default:
@@ -319,6 +321,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 		if replyToID != "" && !status.SendsViaOutbox() {
 			return errorResult(legacyDaemonReplyRefusal), nil
+		}
+		if platform == "sms" && replyToID != "" {
+			return errorResult(directSMSReplyRefusal), nil
 		}
 		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
 			conversationID = ""
