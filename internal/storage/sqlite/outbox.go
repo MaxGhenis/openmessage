@@ -234,12 +234,16 @@ type LeaseBatch struct {
 // Attempt identifies the active lease crossing the transport-call boundary.
 // AttemptToken and ConnectionGeneration are reserved for the dispatcher layer;
 // this repository persists only the lease phase and stable request identity.
+// When ExpectedRemoteConversationID is non-empty, MarkTransportCalled also
+// atomically verifies that the conversation still holds that non-displaced
+// remote binding before committing transport_called_at_ms.
 type Attempt struct {
-	OutboxID             string
-	LeaseToken           string
-	AttemptToken         string
-	ConnectionGeneration uint64
-	StartedAt            time.Time
+	OutboxID                     string
+	LeaseToken                   string
+	AttemptToken                 string
+	ConnectionGeneration         uint64
+	StartedAt                    time.Time
+	ExpectedRemoteConversationID string
 }
 
 // Confirmation records a known remote result for the active lease.
@@ -627,6 +631,30 @@ func (r *OutboxRepository) enqueue(
 	if disposition == EnqueueExisting && row.Kind == OutboxKindRead {
 		if err := validateExistingOutboxReadReceipt(ctx, tx, row.OutboxID); err != nil {
 			return OutboxItem{}, "", err
+		}
+	}
+	if disposition == EnqueueInserted {
+		var remoteConversationID string
+		err := tx.QueryRowContext(ctx, `
+			SELECT remote_conversation_id
+			FROM conversations
+			WHERE conversation_id = ? AND account_id = ?
+		`, item.ConversationID, item.AccountID).Scan(&remoteConversationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q: read conversation binding: %w",
+				item.OutboxID,
+				err,
+			)
+		}
+		if err == nil && strings.HasPrefix(strings.TrimSpace(remoteConversationID), DisplacedRemoteIDPrefix) {
+			return OutboxItem{}, "", fmt.Errorf(
+				"enqueue outbox item %q for conversation %q (%s): %w",
+				item.OutboxID,
+				item.ConversationID,
+				remoteConversationID,
+				ErrDisplacedConversation,
+			)
 		}
 	}
 	if disposition == EnqueueInserted && message != nil {
@@ -1637,7 +1665,31 @@ func (r *OutboxRepository) MarkTransportCalled(
 	if err != nil {
 		return err
 	}
-	result, err := r.store.db.ExecContext(ctx, `
+	if attempt.ExpectedRemoteConversationID == "" {
+		result, err := r.store.db.ExecContext(ctx, `
+			UPDATE outbox
+			SET transport_called_at_ms = ?,
+				attempt_count = attempt_count + 1,
+				updated_at_ms = MAX(updated_at_ms, ?)
+			WHERE outbox_id = ?
+			  AND state = 'dispatching'
+			  AND lease_token = ?
+			  AND lease_expires_at_ms > ?
+			  AND transport_called_at_ms IS NULL
+		`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS)
+		if err != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, err)
+		}
+		return r.requireLeaseMutation(ctx, "mark transport called", attempt.OutboxID, result)
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: begin transaction: %w", attempt.OutboxID, err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
 		UPDATE outbox
 		SET transport_called_at_ms = ?,
 			attempt_count = attempt_count + 1,
@@ -1647,11 +1699,85 @@ func (r *OutboxRepository) MarkTransportCalled(
 		  AND lease_token = ?
 		  AND lease_expires_at_ms > ?
 		  AND transport_called_at_ms IS NULL
-	`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS)
+		  AND EXISTS (
+			SELECT 1
+			FROM conversations c
+			WHERE c.conversation_id = outbox.conversation_id
+			  AND c.account_id = outbox.account_id
+			  AND c.remote_conversation_id = ?
+			  AND TRIM(c.remote_conversation_id) NOT LIKE ?
+		  )
+	`, nowMS, nowMS, attempt.OutboxID, attempt.LeaseToken, nowMS, attempt.ExpectedRemoteConversationID, DisplacedRemoteIDPrefix+"%")
 	if err != nil {
 		return fmt.Errorf("mark transport called for outbox item %q: %w", attempt.OutboxID, err)
 	}
-	return r.requireLeaseMutation(ctx, "mark transport called", attempt.OutboxID, result)
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: read rows affected: %w", attempt.OutboxID, err)
+	}
+	if affected == 1 {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mark transport called for outbox item %q: commit: %w", attempt.OutboxID, err)
+		}
+		return nil
+	}
+	if affected != 0 {
+		return fmt.Errorf("mark transport called for outbox item %q: affected %d rows, want 1", attempt.OutboxID, affected)
+	}
+
+	var (
+		state               string
+		leaseToken          sql.NullString
+		leaseExpiresAtMS    sql.NullInt64
+		transportCalledAtMS sql.NullInt64
+		conversationID      string
+		remoteConvID        sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT o.state, o.lease_token, o.lease_expires_at_ms, o.transport_called_at_ms,
+		       o.conversation_id, c.remote_conversation_id
+		FROM outbox o
+		LEFT JOIN conversations c
+		  ON c.conversation_id = o.conversation_id
+		 AND c.account_id = o.account_id
+		WHERE o.outbox_id = ?
+	`, attempt.OutboxID).Scan(
+		&state,
+		&leaseToken,
+		&leaseExpiresAtMS,
+		&transportCalledAtMS,
+		&conversationID,
+		&remoteConvID,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return notFound("outbox item", attempt.OutboxID)
+	}
+	if err != nil {
+		return fmt.Errorf("mark transport called for outbox item %q: inspect binding: %w", attempt.OutboxID, err)
+	}
+	if state != string(OutboxDispatching) ||
+		!leaseToken.Valid || leaseToken.String != attempt.LeaseToken ||
+		!leaseExpiresAtMS.Valid || leaseExpiresAtMS.Int64 <= nowMS ||
+		transportCalledAtMS.Valid {
+		return fmt.Errorf("mark transport called outbox item %q: %w", attempt.OutboxID, ErrLeaseLost)
+	}
+	if strings.HasPrefix(strings.TrimSpace(remoteConvID.String), DisplacedRemoteIDPrefix) {
+		return fmt.Errorf(
+			"mark transport called for outbox item %q: conversation %q (%s): %w",
+			attempt.OutboxID,
+			conversationID,
+			remoteConvID.String,
+			ErrDisplacedConversation,
+		)
+	}
+	return fmt.Errorf(
+		"mark transport called for outbox item %q: conversation %q binding changed from %q to %q: %w",
+		attempt.OutboxID,
+		conversationID,
+		attempt.ExpectedRemoteConversationID,
+		remoteConvID.String,
+		ErrConversationBindingChanged,
+	)
 }
 
 // MarkNotDispatched records a pre-call failure and makes the row safe to retry

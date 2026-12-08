@@ -1,8 +1,10 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -119,6 +121,24 @@ func TestOpErrorError(t *testing.T) {
 				t.Fatalf("Error() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestOpErrorUnwrap(t *testing.T) {
+	wrapped := fmt.Errorf("download: %w", OpError{
+		Class:     FailureTransient,
+		Operation: "download_media",
+		Cause:     context.Canceled,
+	})
+	if !errors.Is(wrapped, context.Canceled) {
+		t.Fatalf("errors.Is(wrapped, context.Canceled) = false, want true")
+	}
+	var opErr OpError
+	if !errors.As(wrapped, &opErr) || opErr.Operation != "download_media" {
+		t.Fatalf("errors.As(wrapped, &OpError) = %+v, want download_media", opErr)
+	}
+	if got := (OpError{Class: FailureUnsupported, Operation: "send_text"}).Unwrap(); got != nil {
+		t.Fatalf("Unwrap() with nil cause = %v, want nil", got)
 	}
 }
 

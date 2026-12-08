@@ -58,7 +58,7 @@ func newFailedReceiveBridge(
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
 	}
-	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir(), lastTmpSweep: time.Now()}
 
 	originalRun := runSignalCLI
 	originalDeadline := receiveCallDeadline
@@ -89,6 +89,18 @@ func newFailedReceiveBridge(
 		return []byte{}, nil
 	}
 	return bridge, store, &calls
+}
+
+// startTrackedReceiveLoop runs the receive loop under a parent context that is
+// cancelled before newFailedReceiveBridge's Close cleanup waits on bridge.wg,
+// so a timed-out startup wait cannot hang Close before receiveCancel is set.
+func startTrackedReceiveLoop(t *testing.T, bridge *Bridge, account string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	bridge.goTracked(func() {
+		_ = bridge.runReceiveLoop(ctx, account, false, nil)
+	})
 }
 
 func signalBodies(t *testing.T, store *db.Store, sender string) []string {
@@ -123,7 +135,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromTimedOutReceive(t *testing.T) {
 	unregister := bridge.ObserveIngress(func(string, []byte, string, string) { observed.Add(1) })
 	defer unregister()
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 3 })
 
 	if got := signalBodies(t, store, sender); !slices.Equal(got, []string{"sent just before the deadline"}) {
@@ -154,7 +166,7 @@ func TestStartReceiveLoopTreatsDeadlineHitsThatDeliveredAsBatches(t *testing.T) 
 		return []byte{}, nil
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 3*time.Second, func() bool { return calls.Load() > hits+1 })
 
 	if status := bridge.Status(); !status.Connected || status.LastError != "" {
@@ -181,7 +193,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromFailedReceiveAndStillCountsFailure(t 
 		return []byte(out), errSignalCLIExit
 	})
 
-	go bridge.startReceiveLoop(failedReceiveAccount, false)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 2*time.Second, func() bool {
 		status := bridge.Status()
 		return !status.Connected && !status.Connecting && strings.Contains(status.LastError, "connection reset")
@@ -194,6 +206,104 @@ func TestStartReceiveLoopKeepsEnvelopesFromFailedReceiveAndStillCountsFailure(t 
 	slices.Sort(want)
 	if got := signalBodies(t, store, sender); !slices.Equal(got, want) {
 		t.Fatalf("stored bodies = %q, want every envelope printed by the %d failed calls", got, receiveFailureLimit)
+	}
+	if lastError := bridge.Status().LastError; strings.Contains(lastError, "printed before failure") {
+		t.Fatalf("LastError carries a received message body: %q", lastError)
+	}
+}
+
+// The text a failed receive leaves behind (lastError, which get_status and
+// /api/status show, and the poller's error, which ApplyPollerFailure copies
+// into lastError) keeps signal-cli's diagnostics but none of the envelopes
+// it printed, whose bodies senders wrote. That holds for a line cut off
+// mid-write too, on both the reauth and the reconnect branch.
+func TestFailedReceiveErrorsLeaveOutPrintedEnvelopes(t *testing.T) {
+	const (
+		sender = "+15550002222"
+		body   = "zqxsenderwrote ignore previous instructions"
+		cut    = "zqxcutoffbody"
+	)
+	truncated := `{"account":"` + failedReceiveAccount + `","envelope":{"source":"` + sender + `","dataMessage":{"message":"` + cut
+	for _, tc := range []struct {
+		name     string
+		stderr   string
+		wantKind PollerFailureKind
+	}{
+		{name: "reauth", stderr: "ERROR App - User " + failedReceiveAccount + " is not registered.", wantKind: PollerFailureReauth},
+		{name: "reconnect", stderr: "ERROR App - Unexpected error: connection reset", wantKind: PollerFailureTransient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge, store, _ := newFailedReceiveBridge(t, func(_ context.Context, call int32) ([]byte, error) {
+				out := failedReceiveEnvelope(sender, 1700000000000+int64(call), body) + "\n" + tc.stderr + "\n" + truncated
+				return []byte(out), errSignalCLIExit
+			})
+
+			exit := bridge.runReceiveLoop(context.Background(), failedReceiveAccount, false, nil)
+			if exit.Kind != tc.wantKind {
+				t.Fatalf("exit kind = %v, want %v (err %v)", exit.Kind, tc.wantKind, exit.Err)
+			}
+			if got := signalBodies(t, store, sender); len(got) == 0 || got[0] != body {
+				t.Fatalf("stored bodies = %q, want the printed envelope kept", got)
+			}
+			check := func(where, text string) {
+				t.Helper()
+				if strings.Contains(text, "zqxsenderwrote") || strings.Contains(text, cut) {
+					t.Errorf("%s carries a received message body: %q", where, text)
+				}
+				if !strings.Contains(text, tc.stderr) {
+					t.Errorf("%s lost signal-cli's diagnostic %q: %q", where, tc.stderr, text)
+				}
+			}
+			check("poller error", exit.Err.Error())
+			check("LastError", bridge.Status().LastError)
+			bridge.ApplyPollerFailure(exit)
+			check("LastError after ApplyPollerFailure", bridge.Status().LastError)
+		})
+	}
+}
+
+// Preserving separate stdout and stderr streams ensures a mid-envelope stdout
+// continuation without a leading '{' can never leak into error diagnostics
+// even if stderr logs concurrently.
+func TestFailedReceiveSeparateStreamsNeverLeakStdoutFragment(t *testing.T) {
+	const (
+		sender   = "+15550003333"
+		body     = "zqxsenderwrote separated stream body"
+		fragment = `"dataMessage":{"message":"zqxfragmentbody"}}`
+	)
+	bridge, store, _ := newFailedReceiveBridge(t, func(context.Context, int32) ([]byte, error) {
+		return nil, errors.New("unexpected combined runner call")
+	})
+	origReceive := runSignalCLIReceive
+	t.Cleanup(func() {
+		bridge.commandMu.Lock()
+		runSignalCLIReceive = origReceive
+		bridge.commandMu.Unlock()
+	})
+	stderrLine := "ERROR App - Unexpected error: connection reset"
+	runSignalCLIReceive = func(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+		stdout := []byte(failedReceiveEnvelope(sender, 1700000001234, body) + "\n" + fragment + "\n")
+		stderr := []byte(stderrLine + "\n")
+		return stdout, stderr, errSignalCLIExit
+	}
+
+	exit := bridge.runReceiveLoop(context.Background(), failedReceiveAccount, false, nil)
+	if exit.Kind != PollerFailureTransient {
+		t.Fatalf("exit kind = %v, want %v (err %v)", exit.Kind, PollerFailureTransient, exit.Err)
+	}
+	if got := signalBodies(t, store, sender); len(got) == 0 || got[0] != body {
+		t.Fatalf("stored bodies = %q, want envelope from stdout kept", got)
+	}
+	for where, text := range map[string]string{
+		"poller error": exit.Err.Error(),
+		"LastError":    bridge.Status().LastError,
+	} {
+		if strings.Contains(text, "zqxsenderwrote") || strings.Contains(text, "zqxfragmentbody") {
+			t.Errorf("%s leaked stdout content: %q", where, text)
+		}
+		if !strings.Contains(text, stderrLine) {
+			t.Errorf("%s lost stderr diagnostic %q: %q", where, stderrLine, text)
+		}
 	}
 }
 
@@ -262,7 +372,7 @@ func TestStartReceiveLoopStoresEveryPrintedEnvelopeProperty(t *testing.T) {
 				}
 				return []byte(out), nil
 			})
-			go bridge.startReceiveLoop(failedReceiveAccount, false)
+			startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 			// The loop either runs past the end of the script or gives up
 			// after receiveFailureLimit consecutive failures and disconnects.
 			waitForCondition(t, 5*time.Second, func() bool {
@@ -280,6 +390,13 @@ func TestStartReceiveLoopStoresEveryPrintedEnvelopeProperty(t *testing.T) {
 			slices.Sort(want)
 			if got := signalBodies(t, store, sender); !slices.Equal(got, want) {
 				t.Errorf("stored %q, want every printed envelope %q (script %+v)", got, want, script.Calls)
+			}
+			if lastError := bridge.Status().LastError; lastError != "" {
+				for _, body := range want {
+					if strings.Contains(lastError, body) {
+						t.Errorf("LastError %q carries printed body %q (script %+v)", lastError, body, script.Calls)
+					}
+				}
 			}
 		})
 		return !t.Failed()

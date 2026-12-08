@@ -447,9 +447,9 @@ func TestMergeConversationIDs(t *testing.T) {
 		t.Fatalf("seed raw conversation: %v", err)
 	}
 	if err := store.UpsertConversation(&Conversation{
-		ConversationID: "whatsapp:14699991654@s.whatsapp.net",
+		ConversationID: "whatsapp:14695550142@s.whatsapp.net",
 		Name:           "Jamie Rivera",
-		Participants:   `[{"name":"Jamie Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jamie Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  2000,
 		UnreadCount:    0,
 		SourcePlatform: "whatsapp",
@@ -475,14 +475,14 @@ func TestMergeConversationIDs(t *testing.T) {
 		t.Fatalf("seed raw draft: %v", err)
 	}
 
-	if err := store.MergeConversationIDs("whatsapp:raw@lid", "whatsapp:14699991654@s.whatsapp.net"); err != nil {
+	if err := store.MergeConversationIDs("whatsapp:raw@lid", "whatsapp:14695550142@s.whatsapp.net"); err != nil {
 		t.Fatalf("MergeConversationIDs(): %v", err)
 	}
 
 	if _, err := store.GetConversation("whatsapp:raw@lid"); err == nil {
 		t.Fatal("expected raw conversation to be deleted")
 	}
-	convo, err := store.GetConversation("whatsapp:14699991654@s.whatsapp.net")
+	convo, err := store.GetConversation("whatsapp:14695550142@s.whatsapp.net")
 	if err != nil {
 		t.Fatalf("GetConversation(): %v", err)
 	}
@@ -499,18 +499,18 @@ func TestMergeConversationIDs(t *testing.T) {
 		t.Fatal("favorite state should survive conversation merge")
 	}
 
-	msgs, err := store.GetMessagesByConversation("whatsapp:14699991654@s.whatsapp.net", 10)
+	msgs, err := store.GetMessagesByConversation("whatsapp:14695550142@s.whatsapp.net", 10)
 	if err != nil {
 		t.Fatalf("GetMessagesByConversation(): %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].ConversationID != "whatsapp:14699991654@s.whatsapp.net" {
+	if len(msgs) != 1 || msgs[0].ConversationID != "whatsapp:14695550142@s.whatsapp.net" {
 		t.Fatalf("messages after merge = %#v", msgs)
 	}
-	drafts, err := store.ListDrafts("whatsapp:14699991654@s.whatsapp.net")
+	drafts, err := store.ListDrafts("whatsapp:14695550142@s.whatsapp.net")
 	if err != nil {
 		t.Fatalf("ListDrafts(): %v", err)
 	}
-	if len(drafts) != 1 || drafts[0].ConversationID != "whatsapp:14699991654@s.whatsapp.net" {
+	if len(drafts) != 1 || drafts[0].ConversationID != "whatsapp:14695550142@s.whatsapp.net" {
 		t.Fatalf("drafts after merge = %#v", drafts)
 	}
 }
@@ -788,5 +788,69 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 	}
 	if got.DisplayProtocol != "RCS" {
 		t.Fatalf("display protocol after empty update = %q, want RCS", got.DisplayProtocol)
+	}
+}
+
+func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:   "whatsapp:120363000000000001@g.us",
+		Name:             "120363000000000001@g.us",
+		IsGroup:          true,
+		Participants:     "[]",
+		LastMessageTS:    987654321,
+		UnreadCount:      4,
+		SourcePlatform:   "whatsapp",
+		DisplayProtocol:  "WHATSAPP",
+		IsFavorite:       true,
+		NotificationMode: NotificationModeMentions,
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	if err := store.UpdateConversationMetadata(
+		"whatsapp:120363000000000001@g.us",
+		"Weekend Crew",
+		true,
+		`[{"name":"Alice","number":"+14155550101"}]`,
+		"whatsapp",
+	); err != nil {
+		t.Fatalf("UpdateConversationMetadata(): %v", err)
+	}
+
+	got, err := store.GetConversation("whatsapp:120363000000000001@g.us")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.Name != "Weekend Crew" {
+		t.Fatalf("Name = %q, want Weekend Crew", got.Name)
+	}
+	if got.Participants != `[{"name":"Alice","number":"+14155550101"}]` {
+		t.Fatalf("Participants = %q", got.Participants)
+	}
+	if got.LastMessageTS != 987654321 {
+		t.Fatalf("LastMessageTS = %d, want preserved 987654321", got.LastMessageTS)
+	}
+	if got.UnreadCount != 4 {
+		t.Fatalf("UnreadCount = %d, want preserved 4", got.UnreadCount)
+	}
+	if !got.IsFavorite || got.NotificationMode != NotificationModeMentions {
+		t.Fatalf("user preferences lost: %+v", got)
+	}
+
+	if err := store.UpdateConversationMetadataWithSubjectState(
+		"whatsapp:120363000000000001@g.us",
+		"Alice",
+		true,
+		`[{"name":"Alice","number":"+14155550101"}]`,
+		"whatsapp",
+		"cleared",
+	); err != nil {
+		t.Fatalf("UpdateConversationMetadataWithSubjectState(): %v", err)
+	}
+	state, err := store.GetConversationSubjectState("whatsapp:120363000000000001@g.us")
+	if err != nil || state != "cleared" {
+		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
 	}
 }
