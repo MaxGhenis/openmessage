@@ -230,9 +230,10 @@ func drain(process *os.Process, req receiveDrainRequest, watch downloadWatch, po
 	var lastBeat time.Time
 	held := false
 	for {
-		at := time.Now()
 		downloads := watch.look()
-		verdict := clock.observe(at, downloads, isClosed(req.abort))
+		aborted := isClosed(req.abort)
+		at := time.Now()
+		verdict := clock.observe(at, downloads, aborted)
 		req.holding.Store(verdict.holding)
 		if verdict.holding && !held {
 			held = true

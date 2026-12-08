@@ -430,7 +430,7 @@ final class BackendManager: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(500))
                 do {
                     let url = baseURL.appendingPathComponent("api/status")
-                    let (data, response) = try await URLSession.shared.data(from: url)
+                    let (data, response) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDir))
                     if let http = response as? HTTPURLResponse, http.statusCode == 200,
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         _ = json
@@ -460,7 +460,7 @@ final class BackendManager: ObservableObject {
                 if Task.isCancelled { return }
                 do {
                     let url = baseURL.appendingPathComponent("api/status")
-                    let (data, response) = try await URLSession.shared.data(from: url)
+                    let (data, response) = try await URLSession.shared.data(for: LocalControlAuth.request(url, dataDirectory: dataDir))
                     if let http = response as? HTTPURLResponse, http.statusCode == 200 {
                         consecutiveFailures = 0
                         self.updatePlatformAlert(from: data)
@@ -516,9 +516,9 @@ final class BackendManager: ObservableObject {
     private func handleDisconnect() {
         // Tell the backend to clean up (capture URL before stopping)
         let unpairURL = baseURL.appendingPathComponent("api/unpair")
+        let dataDirectory = dataDir
         Task.detached {
-            var request = URLRequest(url: unpairURL)
-            request.httpMethod = "POST"
+            let request = LocalControlAuth.request(unpairURL, method: "POST", dataDirectory: dataDirectory)
             _ = try? await URLSession.shared.data(for: request)
         }
 
@@ -533,11 +533,6 @@ final class BackendManager: ObservableObject {
 
     func beginGooglePairing() {
         handleDisconnect()
-    }
-
-    /// Run the pairing flow. Returns the QR code URL for display.
-    func startPairing() async -> AsyncStream<PairingEvent> {
-        pairingEvents(arguments: ["pair"], stdinText: nil)
     }
 
     func startGooglePairing(cookieInput: String) async -> AsyncStream<PairingEvent> {
@@ -582,26 +577,19 @@ final class BackendManager: ObservableObject {
                     let data = handle.availableData
                     guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
 
-                    // Output may contain multiple lines (QR art + URL)
+                    // Output may contain multiple status lines.
                     for line in text.components(separatedBy: .newlines) {
                         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { continue }
 
-                        // Extract URL from lines like "URL: https://..." or bare URLs
-                        if let range = trimmed.range(of: "https://", options: .caseInsensitive) {
-                            let url = String(trimmed[range.lowerBound...])
-                            continuation.yield(.qrURL(url))
-                        } else if trimmed.hasPrefix("EMOJI:") {
+                        if trimmed.hasPrefix("EMOJI:") {
                             let emoji = trimmed.replacingOccurrences(of: "EMOJI:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
                             continuation.yield(.emoji(emoji))
-                        } else if trimmed.hasPrefix("http://") {
-                            continuation.yield(.qrURL(trimmed))
                         } else if trimmed.lowercased().contains("success") || trimmed.lowercased().contains("paired") {
                             continuation.yield(.success)
                         } else if !trimmed.contains("█") && !trimmed.contains("▀") && !trimmed.contains("▄") {
                             continuation.yield(.log(trimmed))
                         }
-                        // Skip QR art and other log lines to avoid noisy status updates
                     }
                 }
 
@@ -652,7 +640,6 @@ private final class ProcBox: @unchecked Sendable {
 }
 
 enum PairingEvent {
-    case qrURL(String)
     case emoji(String)
     case log(String)
     case success

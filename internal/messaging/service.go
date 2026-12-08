@@ -82,6 +82,8 @@ type MessageService struct {
 	mediaTransportTimeout  time.Duration
 	transportShutdownGrace time.Duration
 	transport              transportCalls
+	passes                 dispatchPasses
+	leaseFailures          dispatchLeaseFailures
 
 	wake chan struct{}
 
@@ -141,6 +143,15 @@ func NewMessageService(
 		wake:    make(chan struct{}, 1),
 		changed: make(chan struct{}),
 	}, nil
+}
+
+// SetMediaTransportTimeout overrides the per-call bound for media dispatch.
+// Non-positive durations are ignored so callers keep the default 5-minute bound.
+func (s *MessageService) SetMediaTransportTimeout(timeout time.Duration) {
+	if s == nil || timeout <= 0 {
+		return
+	}
+	s.mediaTransportTimeout = timeout
 }
 
 // SendText atomically creates an optimistic outgoing message and its durable
@@ -225,7 +236,7 @@ func (s *MessageService) SendText(
 		OccurredAtMS:    now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send text: %w", err)
+		return Submission{}, mapEnqueueError("send text", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -357,7 +368,7 @@ func (s *MessageService) SendMedia(
 		Filename:  cmd.Filename,
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send media: %w", err)
+		return Submission{}, mapEnqueueError("send media", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -451,7 +462,7 @@ func (s *MessageService) SendReaction(
 		Action:          string(cmd.Action),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("send reaction: %w", err)
+		return Submission{}, mapEnqueueError("send reaction", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -562,7 +573,7 @@ func (s *MessageService) MarkRead(
 		UpdatedAtMS:       now.UnixMilli(),
 	})
 	if err != nil {
-		return Submission{}, fmt.Errorf("mark read: %w", err)
+		return Submission{}, mapEnqueueError("mark read", err)
 	}
 
 	submission := submissionFromItem(item, disposition)
@@ -884,7 +895,7 @@ func (s *MessageService) SendAgain(
 		)
 	}
 	if err != nil {
-		return Submission{}, fmt.Errorf("send again: enqueue reconstructed intent: %w", err)
+		return Submission{}, mapEnqueueError("send again: enqueue reconstructed intent", err)
 	}
 	if disposition == sqlite.EnqueueInserted {
 		s.signalChange()
@@ -1348,4 +1359,15 @@ func (s *MessageService) Changes() <-chan struct{} {
 
 func contextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func isDisplacedRemoteConversationID(remoteID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(remoteID), sqlite.DisplacedRemoteIDPrefix)
+}
+
+func mapEnqueueError(op string, err error) error {
+	if errors.Is(err, sqlite.ErrDisplacedConversation) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
