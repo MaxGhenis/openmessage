@@ -55,7 +55,7 @@ func SubmitTextV2(
 	)
 	if err != nil {
 		if errors.Is(err, ErrReplyTargetUnavailable) {
-			if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, sqlite.OutboxKindText, input.IdempotencyKey, input.Body); existingErr != nil {
+			if existing, handled, existingErr := resolveExistingTextOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, input.IdempotencyKey, input.Body, []string{input.ReplyToID}); existingErr != nil {
 				return messaging.Submission{}, existingErr
 			} else if handled {
 				return existing, nil
@@ -109,7 +109,7 @@ func SubmitMediaV2(
 	)
 	if err != nil {
 		if errors.Is(err, ErrReplyTargetUnavailable) {
-			if existing, handled, existingErr := resolveExistingSubmissionOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, sqlite.OutboxKindMedia, input.IdempotencyKey, input.Caption); existingErr != nil {
+			if existing, handled, existingErr := resolveExistingMediaOnUnavailableReply(ctx, deps.V2, conversation.AccountID, conversation.ConversationID, input.IdempotencyKey, input, []string{input.ReplyToID}); existingErr != nil {
 				return messaging.Submission{}, existingErr
 			} else if handled {
 				return existing, nil

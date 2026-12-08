@@ -22,21 +22,23 @@ func TestQueuedMediaSurvivesRestartAndMapsRequest(t *testing.T) {
 	beforeRestart := newScriptedRegistry("media-before-restart", &scriptedTextSender{})
 	beforeRestart.setMediaSender(&scriptedMediaSender{})
 	first := newDispatchTestService(t, store, beforeRestart, blobs, clock)
-	parent := mustSendText(t, first, SendTextCommand{
-		CommonCommand: testCommonCommand("media-reply-parent"),
-		Body:          "reply parent",
+	parent := projectReplyTarget(t, store, clock, sqlite.Message{
+		MessageID:       "media-reply-parent",
+		ConversationID:  "conversation-1",
+		AccountID:       "account-1",
+		RemoteMessageID: "remote-media-reply-parent",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "reply parent",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    clock.Now().UnixMilli(),
 	})
-	parentRow := mustOutboxItem(t, first, parent.OutboxID)
-	if _, err := first.Cancel(context.Background(), parent.OutboxID); err != nil {
-		t.Fatalf("Cancel(parent) error = %v", err)
-	}
 	submission := mustSendDispatchMedia(t, first, SendMediaCommand{
 		CommonCommand:    testCommonCommand("media-restart"),
 		Content:          bytes.NewReader(content),
 		Filename:         "restart.bin",
 		MIME:             "application/x-restart-test",
 		Caption:          "surviving caption",
-		ReplyToMessageID: parent.LocalMessageID,
+		ReplyToMessageID: parent.MessageID,
 	})
 
 	sender := &scriptedMediaSender{steps: []sendStep{{
@@ -76,7 +78,7 @@ func TestQueuedMediaSurvivesRestartAndMapsRequest(t *testing.T) {
 		request.Filename != "restart.bin" ||
 		request.MIME != "application/x-restart-test" ||
 		request.Caption != "surviving caption" ||
-		request.ReplyTo == nil || request.ReplyTo.RemoteID != parentRow.TransportRequestID ||
+		request.ReplyTo == nil || request.ReplyTo.RemoteID != parent.RemoteMessageID ||
 		request.RequestID != outboxRow.TransportRequestID {
 		t.Fatalf("mapped media request = %+v", request)
 	}

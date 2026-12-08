@@ -162,35 +162,51 @@ func TestReplySubmittedWhileQuotedSendWasPendingFollowsItsConfirmation(t *testin
 	}
 }
 
-func TestReplyToUnsentOwnMessageCarriesOnlyItsRequestID(t *testing.T) {
+func TestReplyToNeverSentOwnMessageIsRejectedBeforeTransport(t *testing.T) {
 	clock := newManualClock(messagingTestTime)
 	store := openMessagingTestStore(t, clock.Now())
-	text := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "reply-after-cancel"}}}}
-	registry := newScriptedRegistry("reply-unsent", text)
+	text := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "never-called"}}}}
+	media := &scriptedMediaSender{steps: []sendStep{{result: bridge.SendResult{RemoteMessageID: "never-called-media"}}}}
+	registry := newScriptedRegistry("reply-never-sent", text)
+	registry.setMediaSender(media)
 	registry.setAvailable(true)
 	service := newMessagingTestService(t, store, registry, clock)
 
 	quoted := mustSendText(t, service, SendTextCommand{
-		CommonCommand: testCommonCommand("reply-unsent-quoted"),
+		CommonCommand: testCommonCommand("reply-never-sent-quoted"),
 		Body:          "never sent",
 	})
-	quotedRow := mustOutboxItem(t, service, quoted.OutboxID)
-	if _, err := service.Cancel(context.Background(), quoted.OutboxID); err != nil {
-		t.Fatalf("Cancel(quoted): %v", err)
-	}
-	mustSendText(t, service, SendTextCommand{
-		CommonCommand:    testCommonCommand("reply-unsent-reply"),
+	replyText := mustSendText(t, service, SendTextCommand{
+		CommonCommand:    testCommonCommand("reply-never-sent-text"),
 		Body:             "reply to a canceled send",
 		ReplyToMessageID: quoted.LocalMessageID,
 	})
-	if processed, err := service.DispatchDue(context.Background(), 4); err != nil || processed != 1 {
-		t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+	replyMedia := mustSendMedia(t, service, SendMediaCommand{
+		CommonCommand:    testCommonCommand("reply-never-sent-media"),
+		Content:          bytes.NewReader([]byte("photo")),
+		Filename:         "photo.png",
+		MIME:             "image/png",
+		ReplyToMessageID: quoted.LocalMessageID,
+	})
+	// Cancel the quoted send AFTER the replies were already enqueued.
+	if _, err := service.Cancel(context.Background(), quoted.OutboxID); err != nil {
+		t.Fatalf("Cancel(quoted): %v", err)
+	}
+	if processed, err := service.DispatchDue(context.Background(), 4); err != nil || processed != 2 {
+		t.Fatalf("DispatchDue() = %d, %v; want 2, nil", processed, err)
 	}
 
-	requests := text.snapshotRequests()
-	want := bridge.MessageRef{RemoteID: quotedRow.TransportRequestID}
-	if len(requests) != 1 || !messageRefEqual(requests[0].ReplyTo, &want) {
-		t.Fatalf("reply ref to an unsent message = %+v, want bare %+v", requests, want)
+	if got := text.requestCount(); got != 0 {
+		t.Fatalf("text transport calls = %d, want 0", got)
+	}
+	if got := media.requestCount(); got != 0 {
+		t.Fatalf("media transport calls = %d, want 0", got)
+	}
+	for _, id := range []string{replyText.OutboxID, replyMedia.OutboxID} {
+		row := mustOutboxItem(t, service, id)
+		if row.State != sqlite.OutboxRejected || row.ErrorCode == nil || *row.ErrorCode != replyTargetNeverSentCode || row.AttemptCount != 0 {
+			t.Fatalf("reply %s row = %+v, want rejected uncalled (%s)", id, row, replyTargetNeverSentCode)
+		}
 	}
 }
 
@@ -341,6 +357,7 @@ type replyRefCase struct {
 	quotedID   string // local message ID the reply quotes
 	wantRemote string
 	described  bool
+	neverSent  bool
 	author     string
 	occurredMS int64
 	body       string
@@ -428,9 +445,10 @@ func checkReplyRefInvariants(t *testing.T, seed int64) {
 			})
 		}
 		row := mustOutboxItem(t, service, submission.OutboxID)
-		confirmed := random.Intn(3) != 0
+		fate := random.Intn(3) // 0=confirmed, 1=echo-pending (bare ref), 2=canceled (never sent)
 		wantRemote := row.TransportRequestID
-		if confirmed {
+		switch fate {
+		case 0:
 			wantRemote = fmt.Sprintf("%d", 1_700_000_000_000+int64(index))
 			if isMedia {
 				media.mu.Lock()
@@ -444,18 +462,52 @@ func checkReplyRefInvariants(t *testing.T, seed int64) {
 			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
 				t.Fatalf("seed %d: DispatchDue(outgoing %d) = %d, %v", seed, index, processed, err)
 			}
-		} else if _, err := service.Cancel(context.Background(), submission.OutboxID); err != nil {
-			t.Fatalf("seed %d: Cancel(outgoing %d): %v", seed, index, err)
+		case 1:
+			if isMedia {
+				media.mu.Lock()
+				media.steps = append(media.steps, sendStep{result: bridge.SendResult{EchoExpected: true}})
+				media.mu.Unlock()
+			} else {
+				text.mu.Lock()
+				text.steps = append(text.steps, sendStep{result: bridge.SendResult{EchoExpected: true}})
+				text.mu.Unlock()
+			}
+			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("seed %d: DispatchDue(echo-pending %d) = %d, %v", seed, index, processed, err)
+			}
+		case 2:
+			if _, err := service.Cancel(context.Background(), submission.OutboxID); err != nil {
+				t.Fatalf("seed %d: Cancel(outgoing %d): %v", seed, index, err)
+			}
 		}
 		cases = append(cases, replyRefCase{
 			name: submission.LocalMessageID, quotedID: submission.LocalMessageID, wantRemote: wantRemote,
-			described: confirmed, occurredMS: occurredMS, body: body, mime: mime, hasMedia: isMedia,
+			described: fate == 0, neverSent: fate == 2, occurredMS: occurredMS, body: body, mime: mime, hasMedia: isMedia,
 		})
 		clock.Advance(time.Second)
 	}
 
 	random.Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] })
 	for index, want := range cases {
+		if want.neverSent {
+			before := text.requestCount()
+			sub := mustSendText(t, service, SendTextCommand{
+				CommonCommand:    testCommonCommand(fmt.Sprintf("reply-%d", index)),
+				Body:             "reply",
+				ReplyToMessageID: want.quotedID,
+			})
+			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("seed %d case %s: DispatchDue(never-sent) = %d, %v", seed, want.name, processed, err)
+			}
+			if got := text.requestCount(); got != before {
+				t.Fatalf("seed %d case %s: transport calls = %d, want %d", seed, want.name, got, before)
+			}
+			replyRow := mustOutboxItem(t, service, sub.OutboxID)
+			if replyRow.State != sqlite.OutboxRejected || replyRow.ErrorCode == nil || *replyRow.ErrorCode != replyTargetNeverSentCode {
+				t.Fatalf("seed %d case %s: row = %+v, want rejected (%s)", seed, want.name, replyRow, replyTargetNeverSentCode)
+			}
+			continue
+		}
 		// The first attempt fails before dispatch, so the reply is mapped twice.
 		text.mu.Lock()
 		text.steps = append(text.steps,
@@ -493,7 +545,7 @@ func checkReplyRefInvariants(t *testing.T, seed int64) {
 			t.Fatalf("seed %d case %s: ref = %+v, described = %v", seed, want.name, got, want.described)
 		}
 		if !want.described {
-			if *got != (bridge.MessageRef{RemoteID: want.wantRemote}) {
+			if got.RemoteID != want.wantRemote || !got.SentAt.IsZero() || got.AuthorID != "" || got.Text != "" || got.HasAttachment || got.AttachmentMIME != "" {
 				t.Fatalf("seed %d case %s: undescribed ref = %+v, want bare", seed, want.name, got)
 			}
 			continue

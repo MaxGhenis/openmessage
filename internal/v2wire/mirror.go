@@ -339,9 +339,8 @@ func mirrorReplyTargetRow(
 		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 	}
 
-	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
-	key := fmt.Sprintf("%x", digest[:])
-	messageID := "legacy-reply:" + key
+	messageID := mirrorReplyMessageID(accountID, conversationID, legacyMessageID)
+	key := strings.TrimPrefix(messageID, "legacy-reply:")
 	inboxID := "legacy-reply-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{
 		InboxID:      inboxID,
@@ -356,20 +355,50 @@ func mirrorReplyTargetRow(
 		return "", fmt.Errorf("append mirrored reply target %q: %w", legacyMessageID, err)
 	}
 	direction := sqlite.MessageDirectionIncoming
+	var senderIdentityID *string
 	if target.IsFromMe {
 		direction = sqlite.MessageDirectionOutgoing
+	} else if sender := strings.TrimSpace(target.SenderNumber); sender != "" {
+		if identityKey, keyErr := v2keys.IdentityKey(accountID, accountPlatform(accountID), sender); keyErr == nil {
+			nowMS := time.Now().UTC().UnixMilli()
+			derivedID := v2keys.DeriveID("identity", identityKey.AccountID, identityKey.Kind+"\x1f"+identityKey.Canonical)
+			if err := v2.UpsertIdentity(sqlite.Identity{
+				IdentityID:     derivedID,
+				AccountID:      identityKey.AccountID,
+				Kind:           sqlite.IdentityKind(identityKey.Kind),
+				CanonicalValue: identityKey.Canonical,
+				RawValue:       sender,
+				DisplayName:    strings.TrimSpace(target.SenderName),
+				IsSelf:         false,
+				MetadataJSON:   "{}",
+				CreatedAtMS:    nowMS,
+				UpdatedAtMS:    nowMS,
+			}); err != nil {
+				return "", fmt.Errorf("mirror reply target sender %q: %w", legacyMessageID, err)
+			}
+			storedIdentity, err := v2.GetIdentityByCanonical(
+				identityKey.AccountID,
+				sqlite.IdentityKind(identityKey.Kind),
+				identityKey.Canonical,
+			)
+			if err != nil {
+				return "", fmt.Errorf("load mirrored reply target sender %q: %w", legacyMessageID, err)
+			}
+			senderIdentityID = &storedIdentity.IdentityID
+		}
 	}
 	if err := repository.ProjectMessage(ctx, sqlite.MessageProjection{
 		InboxID: effectiveInboxID,
 		Message: sqlite.Message{
-			MessageID:       messageID,
-			ConversationID:  conversationID,
-			AccountID:       accountID,
-			RemoteMessageID: remoteMessageID,
-			Direction:       direction,
-			Body:            target.Body,
-			State:           sqlite.MessageStateActive,
-			OccurredAtMS:    target.TimestampMS,
+			MessageID:        messageID,
+			ConversationID:   conversationID,
+			AccountID:        accountID,
+			RemoteMessageID:  remoteMessageID,
+			SenderIdentityID: senderIdentityID,
+			Direction:        direction,
+			Body:             target.Body,
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     target.TimestampMS,
 		},
 	}); err != nil {
 		return "", fmt.Errorf("project mirrored reply target %q: %w", legacyMessageID, err)
@@ -379,6 +408,11 @@ func mirrorReplyTargetRow(
 		return "", fmt.Errorf("load projected reply target %q: %w", legacyMessageID, err)
 	}
 	return mirrored.MessageID, nil
+}
+
+func mirrorReplyMessageID(accountID, conversationID, legacyMessageID string) string {
+	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + strings.TrimSpace(legacyMessageID)))
+	return fmt.Sprintf("legacy-reply:%x", digest[:])
 }
 
 // MirrorReadCursor dual-writes legacy mark-read state into the v2 canonical
