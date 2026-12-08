@@ -290,7 +290,7 @@ grow)
 stall) : > "$f" ;;
 store)
 	mkdir -p "$STUB_CONFIG/attachments" &&
-		touch -t "$STUB_STORE_TIME" "$STUB_CONFIG/attachments/photo.jpg.42.tmp" || exit 1 ;;
+		TZ=UTC0 touch -t "$STUB_STORE_TIME" "$STUB_CONFIG/attachments/photo.jpg.42.tmp" || exit 1 ;;
 esac
 : > "$STUB_READY"
 while :; do sleep 0.05; done
@@ -347,8 +347,8 @@ func runDrained(t *testing.T, policy receiveDrainPolicy, mode string, deadline, 
 	t.Setenv("STUB_ENVELOPE", drainStubEnvelope)
 	if mode == "store" {
 		// A filesystem can round the creation time down to before the call
-		// started. Give the fixture an explicitly fresh timestamp.
-		t.Setenv("STUB_STORE_TIME", time.Now().Add(time.Minute).Format("200601021504.05"))
+		// started. Give the fixture an explicitly fresh UTC timestamp.
+		t.Setenv("STUB_STORE_TIME", time.Now().UTC().Add(time.Minute).Format("200601021504.05"))
 	}
 	if os.Getenv("STUB_STEPS") == "" {
 		t.Setenv("STUB_STEPS", "1")
@@ -538,7 +538,7 @@ func TestStartReceiveLoopDrainsReceiveCallsUntilTheLoopStops(t *testing.T) {
 		}
 		return []byte{}, nil
 	})
-	bridge.goTracked(func() { bridge.startReceiveLoop(failedReceiveAccount, false) })
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 2 })
 
 	first := <-requests
