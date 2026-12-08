@@ -6369,12 +6369,16 @@ body::after {
   let conversationsRefreshTimer = null;
   let conversationsRefreshTimerIsRetry = false;
   let conversationsRefreshPendingAfterSearch = false;
+  let conversationsRefreshNeedSeq = 0;
+  let conversationsFailedGen = 0;
   let conversationsFetchGeneration = 0;
   let conversationsCommittedGeneration = 0;
   let conversationsRefreshFailures = 0;
   let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
   let outboxRefreshTimerIsRetry = false;
+  let outboxRefreshNeedSeq = 0;
+  let outboxFailedGen = 0;
   let outboxRequestID = 0;
   let outboxRefreshFailures = 0;
   let outboxRetryUntil = 0;
@@ -6391,6 +6395,8 @@ body::after {
   let lastStreamActivity = 0;
   let threadRefreshTimer = null;
   let threadRefreshTimerIsRetry = false;
+  let threadRefreshNeedSeq = 0;
+  let threadFailedGen = 0;
   let threadRefreshFailures = 0;
   let threadRetryUntil = 0;
   let draftsFetchGeneration = 0;
@@ -11939,6 +11945,8 @@ body::after {
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     threadRefreshTimerIsRetry = false;
+    threadRefreshNeedSeq = 0;
+    threadFailedGen = 0;
     threadRefreshFailures = 0;
     threadRetryUntil = 0;
     latestDraftsThreadGen = 0;
@@ -12314,6 +12322,10 @@ body::after {
       console.error('Failed to load drafts:', e);
       if (isLatestDraftsRequest()) {
         lastDraftsFetchFailed = true;
+        if (threadFetchGen !== null) {
+          threadFailedGen = Math.max(threadFailedGen, threadFetchGen);
+        }
+        threadRefreshNeedSeq += 1;
         threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
         const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
         threadRetryUntil = Date.now() + retryDelay;
@@ -13273,6 +13285,7 @@ body::after {
     }
     const threadToken = activeThreadToken;
     const fetchGeneration = older ? 0 : ++latestThreadFetchGeneration;
+    const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
@@ -13421,13 +13434,17 @@ body::after {
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
-        if (!lastDraftsFetchFailed) {
+        if (!lastDraftsFetchFailed && fetchGeneration >= threadFailedGen) {
           threadRefreshFailures = 0;
           threadRetryUntil = 0;
+          threadFailedGen = 0;
           if (threadRefreshTimer && threadRefreshTimerIsRetry) {
             clearTimeout(threadRefreshTimer);
             threadRefreshTimer = null;
             threadRefreshTimerIsRetry = false;
+            if (startedNeedSeq < threadRefreshNeedSeq) {
+              scheduleThreadRefresh(convoId);
+            }
           }
         }
       }
@@ -13450,7 +13467,9 @@ body::after {
       if (!older && isCurrentThread && !activeThreadHasCommitted && activeThreadPendingLoads === 0) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
       }
-      if (!older && isCurrentThread && fetchGeneration >= activeThreadCommittedGeneration) {
+      if (!older && isCurrentThread && fetchGeneration >= activeThreadCommittedGeneration && fetchGeneration >= threadFailedGen) {
+        threadFailedGen = fetchGeneration;
+        threadRefreshNeedSeq += 1;
         threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
         const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
         threadRetryUntil = Date.now() + retryDelay;
@@ -14380,6 +14399,7 @@ body::after {
   async function loadOutboxRows() {
     if (state.v2Primary !== true) return [];
     const requestID = ++outboxRequestID;
+    const startedNeedSeq = outboxRefreshNeedSeq;
     if ($outboxTray && !$outboxTray.hidden && !outboxRows.length) {
       setOutboxStatus('Loading…');
     }
@@ -14387,12 +14407,18 @@ body::after {
       const response = await fetchJSON('/api/v1/outbox?limit=500', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       outboxRows = Array.isArray(response) ? response : [];
-      outboxRefreshFailures = 0;
-      outboxRetryUntil = 0;
-      if (outboxRefreshTimer && outboxRefreshTimerIsRetry) {
-        clearTimeout(outboxRefreshTimer);
-        outboxRefreshTimer = null;
-        outboxRefreshTimerIsRetry = false;
+      if (requestID >= outboxFailedGen) {
+        outboxRefreshFailures = 0;
+        outboxRetryUntil = 0;
+        outboxFailedGen = 0;
+        if (outboxRefreshTimer && outboxRefreshTimerIsRetry) {
+          clearTimeout(outboxRefreshTimer);
+          outboxRefreshTimer = null;
+          outboxRefreshTimerIsRetry = false;
+          if (startedNeedSeq < outboxRefreshNeedSeq) {
+            scheduleOutboxRefresh();
+          }
+        }
       }
       setOutboxStatus('');
       renderOutboxTray();
@@ -14401,6 +14427,8 @@ body::after {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       setOutboxStatus(userFacingErrorMessage(err, 'load outbox') || "Couldn't load the outbox.", true);
       renderOutboxTray();
+      outboxFailedGen = Math.max(outboxFailedGen, requestID);
+      outboxRefreshNeedSeq += 1;
       outboxRefreshFailures = Math.min(outboxRefreshFailures + 1, 6);
       const retryDelay = refreshRetryDelayMs(outboxRefreshFailures);
       outboxRetryUntil = Date.now() + retryDelay;
@@ -14411,6 +14439,7 @@ body::after {
 
   function scheduleOutboxRefresh(delay = 80, { isRetry = false } = {}) {
     if (state.v2Primary !== true) return;
+    if (!isRetry) outboxRefreshNeedSeq += 1;
     const now = Date.now();
     if (!isRetry && outboxRefreshTimer && (outboxRefreshTimerIsRetry || outboxRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && outboxRetryUntil > now)
@@ -14457,6 +14486,8 @@ body::after {
       clearTimeout(outboxRefreshTimer);
       outboxRefreshTimer = null;
       outboxRefreshTimerIsRetry = false;
+      outboxRefreshNeedSeq = 0;
+      outboxFailedGen = 0;
       outboxRefreshFailures = 0;
       outboxRetryUntil = 0;
       outboxRequestID++;
@@ -16431,6 +16462,7 @@ body::after {
   }
 
   function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
+    if (!isRetry) conversationsRefreshNeedSeq += 1;
     if ($searchInput.value.trim()) {
       conversationsRefreshPendingAfterSearch = true;
       return;
@@ -16457,6 +16489,7 @@ body::after {
     if (!activeConvoId) return;
     if (threadSearchMode === 'centered') return;
     if (conversationId && conversationId !== activeConvoId) return;
+    if (!isRetry) threadRefreshNeedSeq += 1;
     const scheduledToken = activeThreadToken;
     const scheduledConvoId = conversationId || activeConvoId;
     const now = Date.now();
@@ -16581,18 +16614,25 @@ body::after {
   // ─── Load Conversations ───
   async function loadConversations() {
     const fetchGeneration = ++conversationsFetchGeneration;
+    const startedNeedSeq = conversationsRefreshNeedSeq;
     try {
       const convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (fetchGeneration <= conversationsCommittedGeneration) {
         return;
       }
       conversationsCommittedGeneration = fetchGeneration;
-      conversationsRefreshFailures = 0;
-      conversationsRetryUntil = 0;
-      if (conversationsRefreshTimer && conversationsRefreshTimerIsRetry) {
-        clearTimeout(conversationsRefreshTimer);
-        conversationsRefreshTimer = null;
-        conversationsRefreshTimerIsRetry = false;
+      if (fetchGeneration >= conversationsFailedGen) {
+        conversationsRefreshFailures = 0;
+        conversationsRetryUntil = 0;
+        conversationsFailedGen = 0;
+        if (conversationsRefreshTimer && conversationsRefreshTimerIsRetry) {
+          clearTimeout(conversationsRefreshTimer);
+          conversationsRefreshTimer = null;
+          conversationsRefreshTimerIsRetry = false;
+          if (startedNeedSeq < conversationsRefreshNeedSeq) {
+            scheduleConversationsRefresh();
+          }
+        }
       }
       if ($searchInput.value.trim()) {
         allConversations = convos;
@@ -16641,6 +16681,8 @@ body::after {
     } catch (err) {
       console.error('Failed to load conversations:', err);
       if (fetchGeneration === conversationsFetchGeneration) {
+        conversationsFailedGen = Math.max(conversationsFailedGen, fetchGeneration);
+        conversationsRefreshNeedSeq += 1;
         conversationsRefreshFailures = Math.min(conversationsRefreshFailures + 1, 6);
         const retryDelay = refreshRetryDelayMs(conversationsRefreshFailures);
         conversationsRetryUntil = Date.now() + retryDelay;
