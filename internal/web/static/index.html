@@ -6405,6 +6405,7 @@ body::after {
   let scheduledMessagesCommittedGen = 0;
   let scheduledMessagesRetryTimer = null;
   let scheduledMessagesRefreshFailures = 0;
+  let scheduledStripConvoId = '';
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -11956,6 +11957,10 @@ body::after {
     clearTimeout(scheduledMessagesRetryTimer);
     scheduledMessagesRetryTimer = null;
     scheduledMessagesRefreshFailures = 0;
+    if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
+      $scheduledStrip.innerHTML = '';
+      scheduledStripConvoId = '';
+    }
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
     latestKnownTempMessageIDs = new Set();
@@ -14188,9 +14193,11 @@ body::after {
       scheduledMessagesRetryTimer = null;
       scheduledMessagesRefreshFailures = 0;
       scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
+      scheduledStripConvoId = '';
       $scheduledStrip.innerHTML = '';
       return;
     }
+    if (convId !== activeConvoId) return;
     const fetchGen = ++scheduledMessagesFetchGen;
     const threadToken = activeThreadToken;
     try {
@@ -14202,6 +14209,7 @@ body::after {
         clearTimeout(scheduledMessagesRetryTimer);
         scheduledMessagesRetryTimer = null;
       }
+      scheduledStripConvoId = convId;
       renderScheduledStrip(Array.isArray(list) ? list : []);
     } catch (err) {
       if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
@@ -14251,10 +14259,19 @@ body::after {
   }
 
   async function cancelScheduled(id) {
+    const convoId = activeConvoId;
     try {
-      await fetch(API + `/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const resp = await fetch(API + `/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (resp.ok && $scheduledStrip && activeConvoId === convoId) {
+        const btn = Array.from($scheduledStrip.querySelectorAll('.scheduled-item-cancel'))
+          .find(el => el.dataset.id === String(id));
+        const itemEl = btn && btn.closest ? btn.closest('.scheduled-item') : null;
+        if (itemEl) itemEl.remove();
+      }
     } catch (err) { /* ignore */ }
-    loadScheduledMessages(activeConvoId);
+    if (activeConvoId === convoId) {
+      loadScheduledMessages(convoId);
+    }
   }
 
   // The v2 tray is a read-through view of the durable outbox. It deliberately
