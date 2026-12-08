@@ -18,11 +18,11 @@ import (
 func TestWithJournalSizeLimit(t *testing.T) {
 	limit := fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes)
 	for dsn, want := range map[string]string{
-		"":                                               "",
-		":memory:":                                       ":memory:?" + limit,
-		"/tmp/messages.db":                               "/tmp/messages.db?" + limit,
-		"/tmp/journal_size_limit/messages.db":            "/tmp/journal_size_limit/messages.db?" + limit,
-		"/tmp/messages.db?_txlock=immediate":             "/tmp/messages.db?_txlock=immediate&" + limit,
+		"":                                    "",
+		":memory:":                            ":memory:?" + limit,
+		"/tmp/messages.db":                    "/tmp/messages.db?" + limit,
+		"/tmp/journal_size_limit/messages.db": "/tmp/journal_size_limit/messages.db?" + limit,
+		"/tmp/messages.db?_txlock=immediate":  "/tmp/messages.db?_txlock=immediate&" + limit,
 		"file:messages.db?_pragma=journal_size_limit(0)": "file:messages.db?_pragma=journal_size_limit(0)",
 	} {
 		if got := withJournalSizeLimit(dsn); got != want {
@@ -785,5 +785,105 @@ func TestCompactVerifiedBlocksExternalWriterBetweenDigestAndVacuum(t *testing.T)
 	msg := strings.ToLower(externalWriteErr.Error())
 	if !strings.Contains(msg, "database is locked") && !strings.Contains(msg, "sqlite_busy") {
 		t.Fatalf("external writer error = %v, want SQLITE_BUSY / database is locked", externalWriteErr)
+	}
+}
+
+// openStoreWithFullAutoVacuum creates path in auto_vacuum=FULL mode, which
+// New keeps, and saves and thins messages through the store.
+func openStoreWithFullAutoVacuum(t *testing.T, path string) *Store {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw store: %v", err)
+	}
+	if _, err := raw.Exec(`PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; CREATE TABLE created_before_new (x)`); err != nil {
+		raw.Close()
+		t.Fatalf("create raw store: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw store: %v", err)
+	}
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	fillAndThin(t, store, 30, 1500, 5)
+	if stats, err := store.StorageStats(context.Background()); err != nil || stats.AutoVacuum != AutoVacuumFull {
+		store.Close()
+		t.Fatalf("store auto_vacuum = %v (err %v), want full", stats.AutoVacuum, err)
+	}
+	return store
+}
+
+// A FULL store switches to incremental only once VACUUM has committed, so a
+// rewrite canceled before VACUUM leaves it FULL, and a finished one leaves it
+// incremental.
+func TestCompactSwitchesAFullStoreOnlyAfterTheRewrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store := openStoreWithFullAutoVacuum(t, path)
+	ctx, cancel := context.WithCancel(context.Background())
+	store.beforeVacuumHook = func(ctx context.Context, _ *sql.Conn) error {
+		cancel()
+		return ctx.Err()
+	}
+	if report, err := store.Compact(ctx); err == nil || report.Rewritten {
+		t.Fatalf("canceled Compact() = %+v, %v; want an error before the rewrite", report, err)
+	}
+	store.Close()
+
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer store.Close()
+	if stats, err := store.StorageStats(context.Background()); err != nil || stats.AutoVacuum != AutoVacuumFull {
+		t.Fatalf("auto_vacuum after a canceled rewrite = %v (err %v), want full", stats.AutoVacuum, err)
+	}
+	report, err := store.Compact(context.Background())
+	if err != nil {
+		t.Fatalf("Compact(): %v", err)
+	}
+	if report.Before.AutoVacuum != AutoVacuumFull || report.After.AutoVacuum != AutoVacuumIncremental {
+		t.Fatalf("Compact() auto_vacuum %s -> %s, want full -> incremental", report.Before.AutoVacuum, report.After.AutoVacuum)
+	}
+}
+
+// A pass canceled in the middle of its transaction returns only after
+// SQLite has let go of the write lock, so the moment ReclaimFreePages
+// returns, another connection can begin a write without waiting.
+func TestReclaimFreePagesReleasesTheWriteLockWhenCanceledMidPass(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer store.Close()
+	writeBlobs(t, store, []int{9000, 9000, 9000, 9000, 9000}, []bool{true, true, true, true, false})
+	other, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(0)")
+	if err != nil {
+		t.Fatalf("open other connection: %v", err)
+	}
+	defer other.Close()
+	otherConn, err := other.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("other conn: %v", err)
+	}
+	defer otherConn.Close()
+
+	for i := 0; i < 25; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		store.afterReclaimBeginHook = func(context.Context) error {
+			cancel()
+			return nil
+		}
+		if _, err := store.ReclaimFreePages(ctx, 10); err == nil {
+			t.Fatalf("pass %d: ReclaimFreePages() succeeded after its context was canceled", i)
+		}
+		if _, err := otherConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+			t.Fatalf("pass %d: BEGIN IMMEDIATE right after a canceled pass: %v", i, err)
+		}
+		if _, err := otherConn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+			t.Fatalf("pass %d: ROLLBACK: %v", i, err)
+		}
 	}
 }

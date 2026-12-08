@@ -133,8 +133,10 @@ func (e *DigestMismatchError) Error() string {
 // a temporary copy of the live pages and for those pages again in the WAL.
 // Another process's write waits busy_timeout and then fails, so only an owner
 // that has ruled out a running daemon calls it (openmessage compact). Every
-// row keeps its content; VACUUM may renumber the rowids of tables without an
-// INTEGER PRIMARY KEY, and nothing reads this store's rowids.
+// row keeps its content. SQLite documents that VACUUM may renumber the rowids
+// of a table without an INTEGER PRIMARY KEY. The search index messages_fts_v2
+// finds messages by rowid, so openmessage compact's tests search a thinned
+// store through that index after the rewrite to check that messages kept them.
 func (s *Store) Compact(ctx context.Context) (CompactReport, error) {
 	report, _, err := s.CompactVerified(ctx, nil)
 	return report, err
@@ -191,28 +193,32 @@ func (s *Store) CompactVerified(ctx context.Context, expectedDigest map[string]T
 	if report.Before, err = storageStats(ctx, conn); err != nil {
 		return CompactReport{}, nil, fmt.Errorf("compact: %w", err)
 	}
-	// On a store that already has tables, the new mode waits for the next
-	// VACUUM on this same connection. A FULL -> INCREMENTAL change persists
-	// even without VACUUM, so restore FULL if a pre-vacuum hook or VACUUM fails.
-	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
-		return CompactReport{}, nil, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
-	}
-	restoreFullAutoVacuum := func() {
-		if report.Before.AutoVacuum == AutoVacuumFull {
-			_, _ = conn.ExecContext(ctx, "PRAGMA auto_vacuum=FULL")
+	// Turning auto-vacuum on (NONE -> INCREMENTAL) in a store that already has
+	// tables takes effect only through the next VACUUM on this connection, so
+	// it is set first and a failed or canceled rewrite leaves the store NONE.
+	// A FULL -> INCREMENTAL change is written at once, without VACUUM, and the
+	// two modes share one page format, so a FULL store switches only after
+	// VACUUM commits: a failed or canceled rewrite leaves it FULL.
+	switchAfterVacuum := report.Before.AutoVacuum == AutoVacuumFull
+	if !switchAfterVacuum {
+		if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+			return CompactReport{}, nil, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
 		}
 	}
 	if s.beforeVacuumHook != nil {
 		if err := s.beforeVacuumHook(ctx, conn); err != nil {
-			restoreFullAutoVacuum()
 			return CompactReport{}, nil, fmt.Errorf("compact: before vacuum: %w", err)
 		}
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
-		restoreFullAutoVacuum()
 		return report, nil, fmt.Errorf("compact: vacuum: %w", err)
 	}
 	report.Rewritten = true
+	if switchAfterVacuum {
+		if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+			return report, nil, fmt.Errorf("compact: set incremental auto-vacuum after the rewrite: %w", err)
+		}
+	}
 	if s.afterVacuumHook != nil {
 		if err := s.afterVacuumHook(ctx, conn); err != nil {
 			return report, nil, fmt.Errorf("compact: after vacuum: %w", err)
@@ -326,7 +332,9 @@ func checkpoint(ctx context.Context, conn *sql.Conn, mode string) (Checkpoint, e
 // BEGIN IMMEDIATE transaction on a dedicated short-lived maintenance
 // connection with a short lock wait (100 ms), so cancellation or lock
 // contention can never stall or leave state behind on the daemon's sole pooled
-// legacy connection, and freelist counting stays atomic with the vacuum.
+// legacy connection, and freelist counting stays atomic with the vacuum. It
+// returns only after that transaction has ended and its connection is closed,
+// even when ctx is canceled mid-transaction.
 func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, error) {
 	// incremental_vacuum with a count of zero or less empties the whole
 	// freelist in one statement.
@@ -342,11 +350,26 @@ func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, er
 		defer maintDB.Close()
 		targetDB = maintDB
 	}
-	tx, err := targetDB.BeginTx(ctx, nil)
+	// When ctx ends, database/sql rolls a transaction back on a goroutine of
+	// its own. A transaction begun on targetDB itself would then hand its
+	// connection back late, so the deferred Rollback and maintDB.Close could
+	// return while SQLite still held the write lock. Begun on conn instead, it
+	// holds a lock that conn.Close waits for until that rollback is done.
+	conn, err := targetDB.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reclaim free pages: %w", err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("reclaim free pages: begin immediate: %w", err)
 	}
 	defer tx.Rollback()
+	if s.afterReclaimBeginHook != nil {
+		if err := s.afterReclaimBeginHook(ctx); err != nil {
+			return 0, fmt.Errorf("reclaim free pages: after begin: %w", err)
+		}
+	}
 
 	before, err := storageStats(ctx, tx)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,9 @@ type compactDependencies struct {
 	availableBytes func(string) (uint64, error)
 	quickCheck     func(string) (string, error)
 	tempDir        func() string
+	// beforeBackup runs once the backup directory and its empty file exist,
+	// before VACUUM INTO writes the backup. Tests replace the directory here.
+	beforeBackup func(backupDir string) error
 	// afterBackup runs once the backup has passed quick_check, before the
 	// store is compared with it. Tests write to the store here.
 	afterBackup func() error
@@ -83,9 +87,9 @@ type compactOutput struct {
 	// together, and SpaceProblem says where a dry run found too little.
 	RequiredFreeBytes uint64 `json:"required_free_bytes,omitempty"`
 	SpaceProblem      string `json:"space_problem,omitempty"`
-	NothingToDo    bool    `json:"nothing_to_do,omitempty"`
-	CheckpointOnly bool    `json:"checkpoint_only,omitempty"`
-	BackupPath     string  `json:"backup_path,omitempty"`
+	NothingToDo       bool   `json:"nothing_to_do,omitempty"`
+	CheckpointOnly    bool   `json:"checkpoint_only,omitempty"`
+	BackupPath        string `json:"backup_path,omitempty"`
 	// Tables and Rows count what the digests compared: every ordinary
 	// table, the search index's among them.
 	Tables         int     `json:"tables,omitempty"`
@@ -221,7 +225,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 		}
 	}
 
-	before, err := readCompactFiles(ctx, path)
+	before, err := readCompactFiles(ctx, path, opts.apply)
 	if err != nil {
 		return out, newBackupError(preflightExitCode, "read the legacy store's pages: %w", err)
 	}
@@ -262,7 +266,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 			if result != "ok" {
 				return out, newBackupError(verificationFailureExitCode, "the checkpointed store failed quick_check: %s", result)
 			}
-			after, err := readCompactFiles(ctx, path)
+			after, err := readCompactFiles(ctx, path, true)
 			if err != nil {
 				return out, newBackupError(verificationFailureExitCode, "read the checkpointed store's pages: %w", err)
 			}
@@ -301,59 +305,37 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	}
 
 	// The backup comes first, read from the store without writing to it, so
-	// it holds the store as the app left it. Require a trusted parent
-	// directory (owned by the current user or sticky, never non-sticky
-	// group/world-writable), create backupDir exclusively with os.Mkdir, and
-	// keep an anchored directory descriptor across VACUUM INTO and verification
-	// so backupDir cannot be swapped underneath us.
-	parentDir := filepath.Dir(backupDir)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return out, newBackupError(backupFailureExitCode, "create backup parent directory %s: %w", parentDir, err)
-	}
-	parentRoot, resolvedParent, err := openTrustedBackupParent(parentDir)
+	// it holds the store as the app left it. createBackupDestination walks to
+	// backupDir without following symlinks, refuses an ancestor that another
+	// user could change, creates backupDir (0700) and an empty backup file
+	// (0600) exclusively, and holds both open; dest.verify confirms around
+	// each SQLite step that the backup's path still leads to them.
+	dest, err := createBackupDestination(backupDir)
 	if err != nil {
-		return out, newBackupError(preflightExitCode, "%w", err)
-	}
-	defer parentRoot.Close()
-	// Create and anchor backupDir through the verified parent root so no
-	// symlink ancestor can be swapped in during Mkdir or anchoring.
-	backupBase := filepath.Base(backupDir)
-	backupDir = filepath.Join(resolvedParent, backupBase)
-	if err := parentRoot.Mkdir(backupBase, 0o700); err != nil {
-		if errors.Is(err, os.ErrExist) {
+		switch {
+		case errors.Is(err, errBackupDirExists):
 			return out, newBackupError(preflightExitCode, "backup directory already exists: %s (choose a new --backup-dir; compact never overwrites a backup)", backupDir)
+		case errors.Is(err, errCreateBackupPath):
+			return out, newBackupError(backupFailureExitCode, "%w", err)
+		default:
+			return out, newBackupError(preflightExitCode, "%w", err)
 		}
-		return out, newBackupError(backupFailureExitCode, "create backup directory %s: %w", backupDir, err)
 	}
-	backupRoot, err := parentRoot.OpenRoot(backupBase)
-	if err != nil {
-		return out, newBackupError(backupFailureExitCode, "open backup directory %s: %w", backupDir, err)
+	defer dest.Close()
+	backupDB := dest.filePath
+	if deps.beforeBackup != nil {
+		if err := deps.beforeBackup(backupDir); err != nil {
+			return out, newBackupError(backupFailureExitCode, "compact interrupted before the backup: %w", err)
+		}
 	}
-	defer backupRoot.Close()
-	backupDirFile, err := backupRoot.Open(".")
-	if err != nil {
-		return out, newBackupError(backupFailureExitCode, "anchor backup directory %s: %w", backupDir, err)
-	}
-	defer backupDirFile.Close()
-	backupDirInfo, err := backupDirFile.Stat()
-	if err != nil {
-		return out, newBackupError(backupFailureExitCode, "stat backup directory %s: %w", backupDir, err)
-	}
-	if err := backupDirFile.Chmod(0o700); err != nil {
-		return out, newBackupError(backupFailureExitCode, "secure backup directory %s: %w", backupDir, err)
-	}
-	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+	if err := dest.verify(); err != nil {
 		return out, newBackupError(verificationFailureExitCode, "backup directory changed before backup: %w", err)
 	}
-	backupDB := filepath.Join(backupDir, legacyDatabaseName)
 	if err := vacuumInto(ctx, path, backupDB); err != nil {
 		return out, newBackupError(backupFailureExitCode, "back up the legacy store with VACUUM INTO: %w", err)
 	}
-	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+	if err := dest.verifyWritten(); err != nil {
 		return out, newBackupError(verificationFailureExitCode, "backup directory changed during backup: %w", err)
-	}
-	if err := chmodAnchoredRegularFile(backupRoot, legacyDatabaseName, 0o600); err != nil {
-		return out, newBackupError(backupFailureExitCode, "secure the backup: %w", err)
 	}
 	out.BackupPath = backupDB
 	if result, err := deps.quickCheck(backupDB); err != nil {
@@ -361,11 +343,11 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	} else if result != "ok" {
 		return out, newBackupError(verificationFailureExitCode, "the backup failed quick_check: %s", result)
 	}
-	backupDigest, err := readOnlyContentDigest(ctx, backupDB)
+	backupDigest, err := snapshotContentDigest(ctx, backupDB)
 	if err != nil {
 		return out, newBackupError(verificationFailureExitCode, "digest the backup: %w", err)
 	}
-	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+	if err := dest.verify(); err != nil {
 		return out, newBackupError(verificationFailureExitCode, "backup directory changed during verification: %w", err)
 	}
 	if deps.afterBackup != nil {
@@ -442,7 +424,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	if result != "ok" {
 		return out, newBackupError(verificationFailureExitCode, "the rewritten store failed quick_check: %s (the backup is at %s)", result, backupDB)
 	}
-	after, err := readCompactFiles(ctx, path)
+	after, err := readCompactFiles(ctx, path, true)
 	if err != nil {
 		return out, newBackupError(verificationFailureExitCode, "read the rewritten store's pages: %w", err)
 	}
@@ -450,10 +432,77 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	return out, nil
 }
 
-// readCompactFiles reads the page counts through a read-only connection,
-// which never runs New's migrations, and the file sizes from the filesystem.
-func readCompactFiles(ctx context.Context, path string) (compactFiles, error) {
-	database, err := openReadOnlySQLite(ctx, path)
+// compactReadAttempts bounds how often readCompactFiles reads again after
+// the store changed under it.
+const compactReadAttempts = 5
+
+var errWALWithoutSHM = errors.New("the store has a write-ahead log but no shared-memory index (-shm), as after an unclean shutdown or a copy; a dry run cannot read it without creating that file, so open and quit OpenMessage once, or run compact --apply")
+
+// readCompactFiles reads the store's page counts and file sizes. It never
+// opens the live store immutable, which would skip SQLite's locks and could
+// read a main file that a checkpoint is rewriting, and, unless mayCreateSHM,
+// it never lets SQLite create a sidecar file:
+//   - With no -wal file, or an empty one, every committed page is in the main
+//     file, and the counts come from its header (readStableHeaderFiles).
+//   - With both -wal and -shm, SQLite reads through them with readonly_shm=1,
+//     which takes its usual locks and sees committed WAL frames but opens the
+//     -shm read-only, so it never creates or changes either file.
+//   - A -wal without its -shm cannot be read without creating the -shm. Only
+//     --apply, which holds the instance lock and has ruled out a running
+//     backend, passes mayCreateSHM and lets SQLite create it.
+func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (compactFiles, error) {
+	if exists, err := pathExists(path + "-journal"); err != nil {
+		return compactFiles{}, err
+	} else if exists {
+		return compactFiles{}, fmt.Errorf("%s-journal exists, so a write to the store was interrupted; open and quit OpenMessage once, then retry", path)
+	}
+	for attempt := 1; attempt <= compactReadAttempts; attempt++ {
+		walExists, err := pathExists(path + "-wal")
+		if err != nil {
+			return compactFiles{}, err
+		}
+		walBytes, err := fileSizeOrZero(path + "-wal")
+		if err != nil {
+			return compactFiles{}, err
+		}
+		if walBytes == 0 {
+			files, stable, err := readStableHeaderFiles(path, nil)
+			if err != nil {
+				return compactFiles{}, err
+			}
+			if stable {
+				return files, nil
+			}
+			continue
+		}
+		shmExists, err := pathExists(path + "-shm")
+		if err != nil {
+			return compactFiles{}, err
+		}
+		if !shmExists && !mayCreateSHM {
+			return compactFiles{}, errWALWithoutSHM
+		}
+		query := "mode=ro"
+		if shmExists {
+			query += "&readonly_shm=1"
+		}
+		files, err := readCompactFilesWithSQLite(ctx, path, query)
+		if err == nil {
+			return files, nil
+		}
+		// A last connection that closes checkpoints the WAL and removes both
+		// sidecars, which can land between the checks above and SQLite's open.
+		walNow, walErr := pathExists(path + "-wal")
+		shmNow, shmErr := pathExists(path + "-shm")
+		if walErr != nil || shmErr != nil || (walNow == walExists && shmNow == shmExists) {
+			return compactFiles{}, err
+		}
+	}
+	return compactFiles{}, fmt.Errorf("the store kept changing while compact read it; quit every OpenMessage process and retry")
+}
+
+func readCompactFilesWithSQLite(ctx context.Context, path, query string) (compactFiles, error) {
+	database, err := openSQLite(ctx, path, query)
 	if err != nil {
 		return compactFiles{}, err
 	}
@@ -478,6 +527,10 @@ func readCompactFiles(ctx context.Context, path string) (compactFiles, error) {
 	return files, nil
 }
 
+// readOnlyContentDigest digests the live store through an ordinary read-only
+// connection, which takes SQLite's locks and sees committed WAL frames. SQLite
+// creates missing -wal and -shm files even for a read-only connection, so only
+// --apply, after it has taken the instance lock, digests the live store.
 func readOnlyContentDigest(ctx context.Context, path string) (map[string]db.TableDigest, error) {
 	database, err := openReadOnlySQLite(ctx, path)
 	if err != nil {
@@ -487,13 +540,24 @@ func readOnlyContentDigest(ctx context.Context, path string) (map[string]db.Tabl
 	return db.ContentDigestOf(ctx, database)
 }
 
-func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
-	dsn := sqliteReadOnlyDSN(path)
-	// When no WAL sidecar exists, open immutable so a dry run never creates
-	// -wal or -shm sidecar files in a writable directory.
-	if _, err := os.Stat(path + "-wal"); errors.Is(err, os.ErrNotExist) {
-		dsn += "&immutable=1"
+// snapshotContentDigest digests a stable snapshot, the backup compact just
+// wrote into a directory it created and holds, which nothing else writes. It
+// opens the file immutable, so SQLite takes no locks and creates no sidecar.
+func snapshotContentDigest(ctx context.Context, path string) (map[string]db.TableDigest, error) {
+	database, err := openSQLite(ctx, path, "mode=ro&immutable=1")
+	if err != nil {
+		return nil, err
 	}
+	defer database.Close()
+	return db.ContentDigestOf(ctx, database)
+}
+
+func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
+	return openSQLite(ctx, path, "mode=ro")
+}
+
+func openSQLite(ctx context.Context, path, query string) (*sql.DB, error) {
+	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}).String()
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -512,124 +576,6 @@ func isSQLiteBusyError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
-}
-
-func openTrustedBackupParent(parentDir string) (*os.Root, string, error) {
-	resolved, err := filepath.EvalSymlinks(parentDir)
-	if err != nil {
-		return nil, "", fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
-	}
-	resolved = filepath.Clean(resolved)
-	euid := uint32(os.Geteuid())
-
-	vol := filepath.VolumeName(resolved)
-	rootPath := vol + string(filepath.Separator)
-	curRoot, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return nil, "", fmt.Errorf("open backup ancestor directory %s: %w", rootPath, err)
-	}
-	if err := checkTrustedRootDir(curRoot, rootPath, euid); err != nil {
-		curRoot.Close()
-		return nil, "", err
-	}
-
-	rel := strings.TrimPrefix(resolved, rootPath)
-	stepPath := rootPath
-	if rel != "" {
-		for _, elem := range strings.Split(rel, string(filepath.Separator)) {
-			if elem == "" || elem == "." {
-				continue
-			}
-			stepPath = filepath.Join(stepPath, elem)
-			// os.Root.OpenRoot traverses one component with O_NOFOLLOW|O_DIRECTORY,
-			// so a symlink swapped into any ancestor fails instead of validating
-			// the symlink target.
-			nextRoot, err := curRoot.OpenRoot(elem)
-			if err != nil {
-				curRoot.Close()
-				return nil, "", fmt.Errorf("open backup ancestor directory %s: %w", stepPath, err)
-			}
-			curRoot.Close()
-			curRoot = nextRoot
-			if err := checkTrustedRootDir(curRoot, stepPath, euid); err != nil {
-				curRoot.Close()
-				return nil, "", err
-			}
-		}
-	}
-	return curRoot, resolved, nil
-}
-
-func checkTrustedRootDir(root *os.Root, displayPath string, euid uint32) error {
-	f, err := root.Open(".")
-	if err != nil {
-		return fmt.Errorf("open backup ancestor directory %s: %w", displayPath, err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat backup ancestor directory %s: %w", displayPath, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("backup ancestor path %s is not a directory", displayPath)
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		sticky := info.Mode()&os.ModeSticky != 0
-		otherWritable := info.Mode().Perm()&0o022 != 0
-		if otherWritable && !sticky {
-			return fmt.Errorf("backup ancestor directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", displayPath, info.Mode().Perm())
-		}
-		// Only the current user or root may own an ancestor directory.
-		// Even with the sticky bit set, a foreign non-root owner could
-		// rename or replace entries inside that directory.
-		if stat.Uid != euid && stat.Uid != 0 {
-			return fmt.Errorf("backup ancestor directory %s is owned by another user (uid %d); choose a private --backup-dir", displayPath, stat.Uid)
-		}
-	}
-	return nil
-}
-
-func chmodAnchoredRegularFile(root *os.Root, name string, mode os.FileMode) error {
-	f, err := root.Open(name)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", name)
-	}
-	return f.Chmod(mode)
-}
-
-func verifySameDir(path string, expected os.FileInfo) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || !os.SameFile(expected, info) {
-		return fmt.Errorf("%s was replaced during compaction", path)
-	}
-	return nil
-}
-
-func chmodNoFollowFile(path string, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
-	return f.Chmod(mode)
 }
 
 func fileSizeOrZero(path string) (int64, error) {

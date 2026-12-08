@@ -134,7 +134,7 @@ func answeringBackend() *http.Client {
 
 func legacyStoreStats(t *testing.T, path string) compactFiles {
 	t.Helper()
-	files, err := readCompactFiles(context.Background(), path)
+	files, err := readCompactFiles(context.Background(), path, true)
 	if err != nil {
 		t.Fatalf("readCompactFiles(): %v", err)
 	}
@@ -292,9 +292,11 @@ func TestCompactApplyBacksUpThenRewritesKeepingEveryRow(t *testing.T) {
 		if changed := db.ChangedTables(original, digest); len(changed) != 0 {
 			t.Errorf("the %s differs from the original store in %v", name, changed)
 		}
-		// Query messages_fts directly with MATCH before reopening through db.New,
-		// proving the preserved FTS index works without relying on LIKE fallback
-		// or startup FTS rebuild.
+		// Query the search index directly with MATCH before reopening through
+		// db.New, proving the preserved index works without relying on the LIKE
+		// fallback or a startup rebuild. The index finds messages by rowid and
+		// the store holds gaps where messages were deleted, so this also checks
+		// that VACUUM kept every message's rowid.
 		assertReadOnlyFTSMatch(t, ctx, file, name, "note00010", []string{kept[1]})
 		assertReadOnlyFTSMatch(t, ctx, file, name, "note00011", nil)
 	}
@@ -411,7 +413,7 @@ func assertReadOnlyFTSMatch(t *testing.T, ctx context.Context, path, label, quer
 		t.Fatalf("open %s read-only: %v", label, err)
 	}
 	defer database.Close()
-	rows, err := database.QueryContext(ctx, `SELECT message_id FROM messages_fts WHERE messages_fts MATCH ? ORDER BY message_id`, query)
+	rows, err := database.QueryContext(ctx, `SELECT message_id FROM messages_fts_v2 WHERE messages_fts_v2 MATCH ? ORDER BY message_id`, query)
 	if err != nil {
 		t.Fatalf("%s FTS MATCH %q: %v", label, query, err)
 	}
