@@ -6667,6 +6667,8 @@ body::after {
   let replyToMsg = null; // {MessageID, SenderName, Body}
   let editingMsg = null; // {MessageID, ConversationID, Body, TimestampMS, ...}
   let editingComposeRestoreText = '';
+  let editingComposeRestoreReply = null;
+  let editingComposeRestoreFile = null;
   let forwardMessage = null;
   let forwarding = false;
   const forwardSendKeys = new Map();
@@ -9681,6 +9683,7 @@ body::after {
       $composeInput.disabled = false;
       if ($composeEmojiBtn) $composeEmojiBtn.disabled = false;
       if ($composeGifBtn) $composeGifBtn.disabled = composeSendInFlight;
+      if ($scheduleBtn) $scheduleBtn.disabled = composeSendInFlight;
       $attachBtn.disabled = composeSendInFlight;
       $attachBtn.title = 'Attach media';
       if ($composeGifBtn) $composeGifBtn.title = 'Search GIFs';
@@ -9693,6 +9696,7 @@ body::after {
     $composeInput.disabled = !canCompose;
     if ($composeEmojiBtn) $composeEmojiBtn.disabled = !canCompose;
     if ($composeGifBtn) $composeGifBtn.disabled = composeSendInFlight || !canQueueMedia || isEditing;
+    if ($scheduleBtn) $scheduleBtn.disabled = composeSendInFlight || !canCompose || isEditing;
     $attachBtn.disabled = composeSendInFlight || !canQueueMedia || isEditing;
     $attachBtn.title = canQueueMedia
       ? 'Attach media'
@@ -14045,7 +14049,9 @@ body::after {
         throw new Error((resp && resp.error) || 'Failed to edit message.');
       }
       if (activeConvoId === sendConvoId) {
-        clearEdit({ restoreCompose: true });
+        if (editingMsg === targetMsg) {
+          clearEdit({ restoreCompose: true });
+        }
         const idx = loadedMessages.findIndex(m => String(m && m.MessageID || '') === String(targetMsg.MessageID || ''));
         if (idx >= 0) {
           loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
@@ -14419,6 +14425,54 @@ body::after {
     if (!editingMsg) rememberActiveComposeText();
     autoResize();
   });
+  async function startEditingLatestFromSearchTail() {
+    if (!activeConvoId || !activeConversation || !conversationSupportsEdit(activeConversation)) {
+      return;
+    }
+    const convoId = activeConvoId;
+    const threadToken = activeThreadToken;
+    try {
+      const latest = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
+      if (
+        threadToken !== activeThreadToken ||
+        activeConvoId !== convoId ||
+        editingMsg ||
+        replyToMsg ||
+        pendingFile ||
+        $composeInput.disabled ||
+        composeSendInFlight ||
+        $composeInput.value !== '' ||
+        !conversationSupportsEdit(activeConversation)
+      ) {
+        return;
+      }
+      const ordered = Array.isArray(latest) ? latest.slice().reverse() : [];
+      const editable = latestEditableMessage(activeConversation, ordered);
+      if (!editable) {
+        return;
+      }
+      const reloadPromise = clearThreadSearch({ restoreLatest: true });
+      const reloadedToken = activeThreadToken;
+      await reloadPromise;
+      if (
+        reloadedToken !== activeThreadToken ||
+        activeConvoId !== convoId ||
+        editingMsg ||
+        replyToMsg ||
+        pendingFile ||
+        $composeInput.disabled ||
+        composeSendInFlight ||
+        $composeInput.value !== ''
+      ) {
+        return;
+      }
+      const liveMatch = loadedMessages.find(m => messageIDString(m) === messageIDString(editable)) || editable;
+      startEditingMessage(liveMatch);
+    } catch (err) {
+      console.error('Failed to resolve latest editable message from thread tail:', err);
+    }
+  }
+
   $composeInput.addEventListener('keydown', e => {
     if (
       e.key === 'ArrowUp' &&
@@ -14431,11 +14485,19 @@ body::after {
       !composeSendInFlight &&
       $composeInput.value === ''
     ) {
-      const editable = latestEditableMessage(activeConversation, loadedMessages);
-      if (editable) {
-        e.preventDefault();
-        startEditingMessage(editable);
-        return;
+      if (threadSearchMode === 'centered') {
+        if (conversationSupportsEdit(activeConversation)) {
+          e.preventDefault();
+          startEditingLatestFromSearchTail();
+          return;
+        }
+      } else {
+        const editable = latestEditableMessage(activeConversation, loadedMessages);
+        if (editable) {
+          e.preventDefault();
+          startEditingMessage(editable);
+          return;
+        }
       }
     }
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -14475,7 +14537,7 @@ body::after {
   }
 
   async function scheduleSend(sendAt) {
-    if (!activeConvoId) return;
+    if (!activeConvoId || editingMsg || composeSendInFlight) return;
     const text = $composeInput.value.trim();
     const hasMedia = !!pendingFile;
     if (!text && !hasMedia) { showThreadFeedback('Type a message or attach a file to schedule.'); return; }
@@ -15083,7 +15145,7 @@ body::after {
   }
 
   function insertComposeEmoji(emoji) {
-    if (!emoji || !$composeInput || $composeInput.disabled) return;
+    if (!emoji || !$composeInput || $composeInput.disabled || (composeSendInFlight && editingMsg)) return;
     const start = $composeInput.selectionStart ?? $composeInput.value.length;
     const end = $composeInput.selectionEnd ?? start;
     const value = $composeInput.value;
@@ -17464,6 +17526,9 @@ body::after {
 
   // ─── Reply ───
   function setReplyTo(msg) {
+    if (composeSendInFlight && editingMsg) {
+      return;
+    }
     if (!conversationSupportsOutbound(activeConversation)) {
       showThreadFeedback(routeUnavailableMessage('reply', activeConversation));
       return;
@@ -17488,6 +17553,11 @@ body::after {
     if (composeSendInFlight || !isMessageEditable(msg, activeConversation)) {
       return;
     }
+    if (!editingMsg) {
+      editingComposeRestoreText = $composeInput.value;
+      editingComposeRestoreReply = replyToMsg;
+      editingComposeRestoreFile = pendingFile ? pendingFile.file : null;
+    }
     if (replyToMsg) {
       clearReply();
     }
@@ -17495,9 +17565,6 @@ body::after {
       clearAttachment();
     }
     closeComposePopovers();
-    if (!editingMsg) {
-      editingComposeRestoreText = $composeInput.value;
-    }
     editingMsg = msg;
     $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
     $editIndicator.classList.add('show');
@@ -17512,12 +17579,25 @@ body::after {
   function clearEdit({ restoreCompose = true } = {}) {
     if (!editingMsg && !$editIndicator.classList.contains('show')) return;
     const restoreText = editingComposeRestoreText;
+    const restoreReply = editingComposeRestoreReply;
+    const restoreFile = editingComposeRestoreFile;
     editingMsg = null;
     editingComposeRestoreText = '';
+    editingComposeRestoreReply = null;
+    editingComposeRestoreFile = null;
     $editIndicator.classList.remove('show');
     $editPreviewText.textContent = '';
     if (restoreCompose) {
       $composeInput.value = restoreText;
+      if (restoreReply && !replyToMsg && conversationSupportsOutbound(activeConversation)) {
+        replyToMsg = restoreReply;
+        $replyToName.textContent = restoreReply.SenderName || 'You';
+        $replyToText.textContent = (restoreReply.Body || 'Media').substring(0, 80);
+        $replyIndicator.classList.add('show');
+      }
+      if (restoreFile && !pendingFile && conversationCanQueueMediaOutbound(activeConversation)) {
+        restoreAttachment(restoreFile);
+      }
     } else {
       $composeInput.value = '';
     }
@@ -17526,6 +17606,9 @@ body::after {
   }
 
 	  function clearTransientComposerState() {
+	    editingComposeRestoreText = '';
+	    editingComposeRestoreReply = null;
+	    editingComposeRestoreFile = null;
 	    clearReply();
 	    clearEdit({ restoreCompose: false });
 	    if (pendingFile) {
@@ -17536,6 +17619,7 @@ body::after {
 
   $replyClose.addEventListener('click', clearReply);
   $editClose.addEventListener('click', () => {
+    if (composeSendInFlight) return;
     clearEdit({ restoreCompose: true });
     $composeInput.focus();
   });
@@ -17777,6 +17861,7 @@ body::after {
       }
       // Clear edit mode if active
       if (editingMsg) {
+        if (composeSendInFlight) return;
         clearEdit({ restoreCompose: true });
         $composeInput.focus();
         return;

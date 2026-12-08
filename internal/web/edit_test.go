@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,6 +102,13 @@ func TestLegacyEditEndpointAndStatusCapabilities(t *testing.T) {
 	blankCode, _ := postJSONTo(t, handler, "/api/edit", `{"conversation_id":"whatsapp:15551234567@s.whatsapp.net","message_id":"whatsapp:m1","body":"   "}`)
 	if blankCode != http.StatusBadRequest {
 		t.Fatalf("POST /api/edit blank body = %d, want 400", blankCode)
+	}
+
+	// Oversized request body must return 413 Request Entity Too Large.
+	oversized := `{"conversation_id":"whatsapp:15551234567@s.whatsapp.net","message_id":"whatsapp:m1","body":"` + strings.Repeat("a", maxEditRequestBytes) + `"}`
+	oversizedCode, _ := postJSONTo(t, handler, "/api/edit", oversized)
+	if oversizedCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("POST /api/edit oversized body = %d, want 413", oversizedCode)
 	}
 
 	// Unsupported SMS / Google Messages edit must fail with 501.
@@ -367,5 +375,57 @@ func TestV2PrimaryEditEndpointUpdatesV2StoreAndCapabilities(t *testing.T) {
 	caps3 := payload3["capabilities"].(map[string]any)
 	if caps3["whatsapp"].(map[string]any)["edit_message"] != false {
 		t.Fatalf("disabled v2 whatsapp edit_message = %v, want false", caps3["whatsapp"])
+	}
+}
+
+func TestEditEndpointRequiresControlAuth(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:m1",
+		ConversationID: "whatsapp:15550101@s.whatsapp.net",
+		Body:           "before",
+		TimestampMS:    time.Now().UnixMilli(),
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+		SourceID:       "m1",
+	}); err != nil {
+		t.Fatalf("seed whatsapp msg: %v", err)
+	}
+
+	auth, err := NewControlAuth(t.TempDir(), zerolog.Nop())
+	if err != nil {
+		t.Fatalf("NewControlAuth(): %v", err)
+	}
+	handler := APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+		Auth: auth,
+		EditWhatsAppMessage: func(conversationID, messageID, body string) (*db.Message, error) {
+			if err := store.EditMessage(messageID, body); err != nil {
+				return nil, err
+			}
+			return store.GetMessageByID(messageID)
+		},
+	})
+
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/edit", strings.NewReader(`{"conversation_id":"whatsapp:15550101@s.whatsapp.net","message_id":"whatsapp:m1","body":"after"}`))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/edit = %d, want 401", unauthRec.Code)
+	}
+
+	authReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/edit", strings.NewReader(`{"conversation_id":"whatsapp:15550101@s.whatsapp.net","message_id":"whatsapp:m1","body":"after"}`))
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("Authorization", "Bearer "+auth.token)
+	authRec := httptest.NewRecorder()
+	handler.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("authenticated POST /api/edit = %d %s, want 200", authRec.Code, authRec.Body.String())
 	}
 }

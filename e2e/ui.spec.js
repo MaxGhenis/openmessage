@@ -6610,7 +6610,7 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   const sseEdit = `WhatsApp SSE patch ${Date.now()}`;
   const targetMsgID = await thirdEditedMsg.getAttribute('data-msg-id');
   const targetConvoID = new URL(page.url()).searchParams.get('conversation');
-  const sseEditResp = await request.post('/api/edit', {
+  const sseEditResp = await page.request.post('/api/edit', {
     data: { conversation_id: targetConvoID, message_id: targetMsgID, body: sseEdit },
   });
   expect(sseEditResp.ok()).toBe(true);
@@ -6618,6 +6618,36 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await expect(ssePatchedMsg).toContainText(sseEdit);
   await expect(ssePatchedMsg.locator('.msg-edited')).toHaveCount(1);
   await expect(ssePatchedMsg.locator('.msg-edited')).toHaveText('Edited');
+
+  // Entering edit mode disables scheduling and preserves prior reply target + attachment across Escape cancel.
+  if (await waIncomingMsg.count()) {
+    await waIncomingMsg.hover();
+    await waIncomingMsg.locator('.action-reply').click();
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+  }
+  await page.locator('#file-input').setInputFiles({
+    name: 'preserve-across-edit.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==', 'base64'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await ssePatchedMsg.hover();
+  await ssePatchedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await compose.press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(page.locator('#schedule-btn')).toBeEnabled();
+  await expect(compose).toHaveValue('keep my unsent draft');
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  if (await waIncomingMsg.count()) {
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+    await page.locator('#reply-close').click();
+  }
+  await page.locator('#attach-remove').click();
+  await compose.fill('');
 
   // Narrow split-pane viewport: #edit-indicator stays clipped within .chat-pane without overflow.
   const prevViewport = page.viewportSize();
@@ -6729,4 +6759,48 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   const sigEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: sigFixed });
   await expect(sigEditedMsg).toBeVisible();
   await expect(sigEditedMsg.locator('.msg-edited')).toHaveText('Edited');
+
+  // 4. ArrowUp while viewing a centered thread search slice resolves the real latest tail message, not the older slice.
+  const olderSearchHit = `Signal search slice hit ${Date.now()}`;
+  const latestTailMsg = `Signal true tail latest ${Date.now()}`;
+  const nowMS = Date.now();
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: olderSearchHit,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: nowMS - 120_000,
+      status: 'sent',
+    },
+  });
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: latestTailMsg,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: nowMS + 5_000,
+      status: 'sent',
+    },
+  });
+  // Simulate a centered historical search window that excludes latestTailMsg.
+  await page.route('**/messages-around?**', async route => {
+    const resp = await route.fetch();
+    const list = await resp.json();
+    const filtered = Array.isArray(list) ? list.filter(m => m && m.Body !== latestTailMsg) : list;
+    await route.fulfill({ response: resp, json: filtered });
+  });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: latestTailMsg })).toHaveCount(0);
+  await page.unroute('**/messages-around?**');
+  await compose.click();
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(latestTailMsg);
+  await compose.press('Escape');
 });

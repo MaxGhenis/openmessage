@@ -62,6 +62,10 @@ var staticFS embed.FS
 // production.
 var maxUploadBytes int64 = messaging.DefaultMaxMediaBytes
 
+// maxEditRequestBytes bounds an /api/edit JSON body cleanly below any
+// reasonable text message limit while preventing unbounded memory allocation.
+const maxEditRequestBytes = 1 << 20
+
 // maxTranscriptRequestBytes bounds an /api/transcript body. JSON escaping can
 // spend 6 bytes on one byte of text (Go's encoder writes "<" as \u003c), so
 // the bound leaves room for that on a transcript and model at their limits,
@@ -2398,8 +2402,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxEditRequestBytes)
 		var req editRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				httpError(w, fmt.Sprintf("edit request too large (limit %d bytes)", maxEditRequestBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
 			httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}

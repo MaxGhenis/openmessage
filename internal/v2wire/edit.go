@@ -146,6 +146,15 @@ func EditMessageV2(
 	if target.Direction != sqlite.MessageDirectionOutgoing || target.State == sqlite.MessageStateDeleted {
 		return EditResult{}, fmt.Errorf("%w: only active outgoing messages can be edited", ErrEditNotEditable)
 	}
+	if target.SenderIdentityID != nil && strings.TrimSpace(*target.SenderIdentityID) != "" {
+		sender, err := deps.V2.GetIdentity(*target.SenderIdentityID)
+		if err != nil {
+			return EditResult{}, fmt.Errorf("resolve sender identity for edit target %q: %w", messageID, err)
+		}
+		if !sender.IsSelf {
+			return EditResult{}, fmt.Errorf("%w: message sender is not owned by this account", ErrEditNotEditable)
+		}
+	}
 	if _, hasAttachment, err := repository.FirstAttachmentMIME(ctx, target.MessageID); err != nil {
 		return EditResult{}, fmt.Errorf("inspect attachments for edit target %q: %w", messageID, err)
 	} else if hasAttachment {

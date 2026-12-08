@@ -2233,6 +2233,12 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		NotEditableErr:        ErrEditNotEditable,
 		WindowExpiredErr:      ErrEditWindowExpired,
 		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			if b != nil && b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
+				ownPhone := strings.TrimSpace(jidToPhone(*b.client.Store.ID))
+				if ownPhone != "" && strings.HasPrefix(strings.TrimSpace(target.SenderNumber), "+") && strings.TrimSpace(target.SenderNumber) != ownPhone {
+					return "", false
+				}
+			}
 			id := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
 			return id, id != ""
 		},

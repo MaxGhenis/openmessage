@@ -262,6 +262,27 @@ func TestEditMessageV2UpdatesMessageAndEnforcesCapabilitiesAndConstraints(t *tes
 		t.Fatalf("queued edit dispatched wire request: got %d requests, want %d", len(sender.requests), reqBeforeQueued)
 	}
 
+	// Outgoing message attributed to a non-self identity must not be editable.
+	nonSelfSender := "id-peer-other"
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID: nonSelfSender, AccountID: "account-whatsapp",
+		Kind: "e164", CanonicalValue: "+15550100199", RawValue: "+15550100199",
+		DisplayName: "Other", IsSelf: false, MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(non-self): %v", err)
+	}
+	projectV2TestMessage(t, store, sqlite.Message{
+		MessageID: "msg-wa-nonself", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-nonself-1", SenderIdentityID: &nonSelfSender,
+		Direction: sqlite.MessageDirectionOutgoing, Body: "wrong owner",
+		State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	})
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-nonself", Body: "edit attempt",
+	}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("non-self outgoing edit err = %v, want ErrEditNotEditable", err)
+	}
+
 	// OutboxStoreFailed preserves result_remote_id as Target.RemoteID before local repair completes.
 	sfOccurredMS := nowMS - 90*60*1000
 	sfConfirmedMS := nowMS - 30*1000
