@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,14 +73,18 @@ func TestOpenSQLiteInspectorWaitsOutLocksAndKeepsThePath(t *testing.T) {
 		if err := database.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
 			t.Fatalf("%s: read database file: %v", name, err)
 		}
-		// SQLite reports the path with symlinks resolved (/var is
-		// /private/var on macOS).
-		want, err := filepath.EvalSymlinks(path)
+		// Compare file identity rather than resolved strings so symlinks on
+		// macOS (/var -> /private/var) and NTFS junctions on Windows both match.
+		gotInfo, err := os.Stat(file)
 		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("%s: stat(%q): %v", name, file, err)
 		}
-		if file != want {
-			t.Fatalf("%s: inspector opened %q, want %q", name, file, want)
+		wantInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: stat(%q): %v", name, path, err)
+		}
+		if !os.SameFile(gotInfo, wantInfo) {
+			t.Fatalf("%s: inspector opened %q, want same file as %q", name, file, path)
 		}
 		_ = database.Close()
 	}

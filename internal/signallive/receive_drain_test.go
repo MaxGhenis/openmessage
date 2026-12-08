@@ -586,7 +586,8 @@ func TestRunSignalCLIWithoutADrainRequestKeepsTheFixedGrace(t *testing.T) {
 	t.Setenv("STUB_FINISH", filepath.Join(t.TempDir(), "finish"))
 	stop := stubDeadline(t, 200*time.Millisecond)
 	output, err := runSignalCLI(stop.ctx, t.TempDir(), "listContacts")
-	afterStop := time.Since(stop.stopped(t, err, output))
+	ended := time.Now()
+	afterStop := ended.Sub(stop.stopped(t, err, output))
 	if !wasKilled(err) || afterStop < signalStopGrace || afterStop > signalStopGrace+drainSlack {
 		t.Fatalf("err = %v %s after the stop, want killed %s after it", err, afterStop, signalStopGrace)
 	}
