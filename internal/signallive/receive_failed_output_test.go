@@ -108,16 +108,16 @@ func newFailedReceiveBridge(
 }
 
 // startTrackedReceiveLoop runs the bridge's receive loop on a goroutine that
-// Close waits for, as Connect does, and returns a channel that closes when
-// the loop returns. A loop started with a bare go statement can outlive its
-// test: Close cancels it but does not wait, so it may still be storing a
-// batch, or starting a recovery sync that calls runSignalCLI, after the
-// cleanup has handed the package globals to the next test.
-func startTrackedReceiveLoop(bridge *Bridge, account string) <-chan struct{} {
+// Close waits for, under a parent context cancelled before Close cleanup waits
+// on bridge.wg (LIFO), and returns a channel that closes when the loop returns.
+func startTrackedReceiveLoop(t *testing.T, bridge *Bridge, account string) <-chan struct{} {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	returned := make(chan struct{})
 	bridge.goTracked(func() {
 		defer close(returned)
-		bridge.startReceiveLoop(account, false)
+		_ = bridge.runReceiveLoop(ctx, account, false, nil)
 	})
 	return returned
 }
@@ -154,7 +154,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromTimedOutReceive(t *testing.T) {
 	unregister := bridge.ObserveIngress(func(string, []byte, string, string) { observed.Add(1) })
 	defer unregister()
 
-	startTrackedReceiveLoop(bridge, failedReceiveAccount)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, receiveLoopWait, func() bool { return calls.Load() >= 3 })
 
 	if got := signalBodies(t, store, sender); !slices.Equal(got, []string{"sent just before the deadline"}) {
@@ -185,7 +185,7 @@ func TestStartReceiveLoopTreatsDeadlineHitsThatDeliveredAsBatches(t *testing.T) 
 		return []byte{}, nil
 	})
 
-	startTrackedReceiveLoop(bridge, failedReceiveAccount)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, receiveLoopWait, func() bool { return calls.Load() > hits+1 })
 
 	if status := bridge.Status(); !status.Connected || status.LastError != "" {
@@ -212,7 +212,7 @@ func TestStartReceiveLoopKeepsEnvelopesFromFailedReceiveAndStillCountsFailure(t 
 		return []byte(out), errSignalCLIExit
 	})
 
-	returned := startTrackedReceiveLoop(bridge, failedReceiveAccount)
+	returned := startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	select {
 	case <-returned:
 	case <-time.After(receiveLoopWait):
@@ -395,7 +395,7 @@ func TestStartReceiveLoopStoresEveryPrintedEnvelopeProperty(t *testing.T) {
 				}
 				return []byte(out), nil
 			})
-			returned := startTrackedReceiveLoop(bridge, failedReceiveAccount)
+			returned := startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 			// The loop either runs past the end of the script or gives up
 			// after receiveFailureLimit consecutive failures and disconnects.
 			select {

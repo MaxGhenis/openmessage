@@ -276,11 +276,9 @@ const drainStubSignalCLI = `#!/bin/sh
 trap 'echo "INFO  Shutdown - Received SIGTERM signal, shutting down ..." >&2' TERM
 f="$TMPDIR/signal-cli_tmp_1.tmp"
 case "$STUB_MODE" in
-grow|stall) : > "$f" ;;
-store) mkdir -p "$STUB_CONFIG/attachments" && : > "$STUB_CONFIG/attachments/photo.jpg.42.tmp" ;;
-esac
-: > "$STUB_READY"
-if [ "$STUB_MODE" = grow ]; then
+grow)
+	: > "$f"
+	: > "$STUB_READY"
 	i=0
 	while [ "$i" -lt "$STUB_STEPS" ] && [ ! -e "$STUB_FINISH" ]; do
 		printf 'ciphertext' >> "$f"
@@ -289,8 +287,13 @@ if [ "$STUB_MODE" = grow ]; then
 	done
 	rm -f "$f"
 	printf '%s\n' "$STUB_ENVELOPE"
-	exit 0
-fi
+	exit 0 ;;
+stall) : > "$f" ;;
+store)
+	mkdir -p "$STUB_CONFIG/attachments" &&
+		TZ=UTC0 touch -t "$STUB_STORE_TIME" "$STUB_CONFIG/attachments/photo.jpg.42.tmp" || exit 1 ;;
+esac
+: > "$STUB_READY"
 while :; do sleep 0.05; done
 `
 
@@ -404,6 +407,11 @@ func runDrained(t *testing.T, policy receiveDrainPolicy, mode string, deadline t
 	t.Setenv("STUB_CONFIG", configDir)
 	t.Setenv("STUB_ENVELOPE", drainStubEnvelope)
 	t.Setenv("STUB_FINISH", finish)
+	if mode == "store" {
+		// A filesystem can round the creation time down to before the call
+		// started. Give the fixture an explicitly fresh UTC timestamp.
+		t.Setenv("STUB_STORE_TIME", time.Now().UTC().Add(time.Minute).Format("200601021504.05"))
+	}
 	if os.Getenv("STUB_STEPS") == "" {
 		t.Setenv("STUB_STEPS", "1")
 	}
@@ -615,7 +623,7 @@ func TestStartReceiveLoopDrainsReceiveCallsUntilTheLoopStops(t *testing.T) {
 		}
 		return []byte{}, nil
 	})
-	startTrackedReceiveLoop(bridge, failedReceiveAccount)
+	startTrackedReceiveLoop(t, bridge, failedReceiveAccount)
 	waitForCondition(t, receiveLoopWait, func() bool { return calls.Load() >= 2 })
 
 	first := <-requests

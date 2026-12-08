@@ -1273,7 +1273,7 @@ func TestStartReceiveLoopDropsSignalConnectionAfterRepeatedReceiveFailures(t *te
 		return []byte{}, nil
 	}
 
-	startTrackedReceiveLoop(bridge, "+15551230000")
+	startTrackedReceiveLoop(t, bridge, "+15551230000")
 
 	waitForCondition(t, receiveLoopWait, func() bool {
 		status := bridge.Status()
@@ -1321,7 +1321,7 @@ func TestStartReceiveLoopIgnoresIdleReceiveTimeouts(t *testing.T) {
 		return []byte{}, nil
 	}
 
-	startTrackedReceiveLoop(bridge, "+15551230000")
+	startTrackedReceiveLoop(t, bridge, "+15551230000")
 
 	waitForCondition(t, receiveLoopWait, func() bool {
 		return receiveCalls.Load() >= int32(receiveFailureLimit+1)
