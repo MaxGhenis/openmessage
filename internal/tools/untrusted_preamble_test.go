@@ -462,7 +462,7 @@ func seedUntrustedV2Conversation(t *testing.T, store *sqlite.Store) {
 			t.Fatalf("UpsertConversation(%s): %v", conversation.ConversationID, err)
 		}
 	}
-	const selfID, aliceID = "preamble-v2-self", "preamble-v2-alice"
+	const selfID, aliceID, bobID = "preamble-v2-self", "preamble-v2-alice", "preamble-v2-bob"
 	for _, identity := range []sqlite.Identity{
 		{IdentityID: selfID, AccountID: preambleV2Account, Kind: sqlite.IdentityKind("e164"),
 			CanonicalValue: "+12025550100", RawValue: "+12025550100", DisplayName: "Me", IsSelf: true,
@@ -470,18 +470,26 @@ func seedUntrustedV2Conversation(t *testing.T, store *sqlite.Store) {
 		{IdentityID: aliceID, AccountID: preambleV2Account, Kind: sqlite.IdentityKind("e164"),
 			CanonicalValue: preambleSenderNumber, RawValue: preambleSenderNumber, DisplayName: preambleSenderName,
 			MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
+		{IdentityID: bobID, AccountID: preambleV2Account, Kind: sqlite.IdentityKind("e164"),
+			CanonicalValue: "+12025550144", RawValue: "+12025550144", DisplayName: "Bob Example",
+			MetadataJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS},
 	} {
 		if err := store.UpsertIdentity(identity); err != nil {
 			t.Fatalf("UpsertIdentity(%s): %v", identity.IdentityID, err)
 		}
 	}
-	for _, conversationID := range []string{preambleConversationID, preambleGroupConversationID} {
-		if err := store.ReplaceConversationParticipants(conversationID, []sqlite.ConversationParticipant{
-			{AccountID: preambleV2Account, ConversationID: conversationID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
-			{AccountID: preambleV2Account, ConversationID: conversationID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, IsActive: true},
-		}); err != nil {
-			t.Fatalf("ReplaceConversationParticipants(%s): %v", conversationID, err)
-		}
+	if err := store.ReplaceConversationParticipants(preambleConversationID, []sqlite.ConversationParticipant{
+		{AccountID: preambleV2Account, ConversationID: preambleConversationID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: preambleV2Account, ConversationID: preambleConversationID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(%s): %v", preambleConversationID, err)
+	}
+	if err := store.ReplaceConversationParticipants(preambleGroupConversationID, []sqlite.ConversationParticipant{
+		{AccountID: preambleV2Account, ConversationID: preambleGroupConversationID, IdentityID: selfID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: preambleV2Account, ConversationID: preambleGroupConversationID, IdentityID: aliceID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: preambleV2Account, ConversationID: preambleGroupConversationID, IdentityID: bobID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(%s): %v", preambleGroupConversationID, err)
 	}
 	messages, err := sqlite.NewMessageRepository(store, time.Now)
 	if err != nil {
@@ -983,6 +991,76 @@ func TestStructuredContentOpensWithUntrustedWarning(t *testing.T) {
 			}
 			if strings.Contains(string(raw), "untrusted_content_warning") {
 				t.Fatalf("a result without message text carries the warning: %s", raw)
+			}
+		})
+	}
+}
+
+// TestConversationAndContactListToolsIncludePreamble checks that discovery
+// tools returning stored conversation or participant names (which can come from
+// remote group titles or imported exports) prepend messagePreamble and mark
+// their structuredContent with untrusted_content_warning first.
+func TestConversationAndContactListToolsIncludePreamble(t *testing.T) {
+	a := testApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "whatsapp:group-1",
+		Name:           "Team " + untrustedMarker,
+		Participants:   `[{"name":"Sender ` + untrustedMarker + `","number":"+12025550199"}]`,
+		IsGroup:        true,
+		SourcePlatform: "whatsapp",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+	mcpSrv := server.NewMCPServer("test", "0.0.0")
+	Register(mcpSrv, a)
+
+	cases := []struct {
+		tool string
+		args map[string]any
+	}{
+		{"list_conversations", map[string]any{}},
+		{"list_contacts", map[string]any{}},
+		{"resolve_contact_routes", map[string]any{"query": untrustedMarker}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			tool := mcpSrv.GetTool(tc.tool)
+			if tool == nil {
+				t.Fatalf("tool %s not registered", tc.tool)
+			}
+			res, err := tool.Handler(context.Background(), mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: tc.tool, Arguments: tc.args},
+			})
+			if err != nil {
+				t.Fatalf("%s error: %v", tc.tool, err)
+			}
+			if res == nil || res.IsError {
+				t.Fatalf("%s failed: %+v", tc.tool, res)
+			}
+			text := res.Content[0].(mcp.TextContent).Text
+			if !strings.HasPrefix(text, messagePreamble) {
+				t.Fatalf("%s text missing preamble: %s", tc.tool, preambleClip(text, 160))
+			}
+			if !strings.Contains(strings.ToLower(text), untrustedMarker) {
+				t.Fatalf("%s text missing seeded marker: %s", tc.tool, preambleClip(text, 160))
+			}
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			var envelope map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &envelope); err != nil {
+				t.Fatalf("unmarshal envelope: %v", err)
+			}
+			structured := envelope["structuredContent"]
+			dec := json.NewDecoder(bytes.NewReader(structured))
+			if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+				t.Fatalf("structuredContent starts with %v (%v)", tok, err)
+			}
+			key, err := dec.Token()
+			if err != nil || key != "untrusted_content_warning" {
+				t.Fatalf("%s structuredContent first field = %v (%v), want untrusted_content_warning", tc.tool, key, err)
 			}
 		})
 	}
