@@ -508,10 +508,12 @@ pre,
 
 .routes {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 0.25rem;
   padding: 0.2rem;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: 1rem;
 }
 
 .routes__tab {
@@ -524,6 +526,10 @@ pre,
   font-size: 0.8125rem;
   font-weight: 600;
   cursor: pointer;
+}
+
+.routes__tab:focus-visible {
+  outline-offset: -2px;
 }
 
 .routes__tab:hover {
@@ -542,6 +548,10 @@ pre,
     forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
+  }
+
+  .routes__tab[aria-selected="true"]:focus-visible {
+    outline-color: CanvasText;
   }
 }
 
@@ -839,7 +849,7 @@ pre,
 
 .tools {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.5rem), 1fr));
   gap: 1.75rem 2rem;
   max-width: 46rem;
 }
@@ -855,6 +865,7 @@ pre,
   font-size: 0.85rem;
   line-height: 1.75;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Tables ---------- */

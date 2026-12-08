@@ -11,7 +11,7 @@ export const metadata = pageMetadata({
   path: "/privacy"
 });
 
-const UPDATED = "November 19, 2026";
+const UPDATED = "December 7, 2026";
 
 export default function PrivacyPage() {
   return (
@@ -97,7 +97,7 @@ export default function PrivacyPage() {
           />
 
           <h2>What the app sends, and where</h2>
-          <p>Version {RELEASE.version} of the app sends data to these places and no others.</p>
+          <p>Where OpenMessage {RELEASE.version} sends data.</p>
           <div className="table-scroll">
             <table className="ledger">
               <thead>
@@ -111,10 +111,20 @@ export default function PrivacyPage() {
                 <tr>
                   <th scope="row">Google, WhatsApp, Signal</th>
                   <td data-label="What">
-                    The messages you send, the traffic that keeps the link up and brings in new
-                    messages, and an online status your WhatsApp contacts may see
+                    Pairing credentials and traffic, the messages, attachments and reactions you
+                    send, contact and profile lookups (including WhatsApp photo lookups by contact
+                    ID and fetching the returned image URL), the traffic that keeps the link up and
+                    brings in new messages, and an online status your WhatsApp contacts may see
                   </td>
-                  <td data-label="When">While you have that network paired</td>
+                  <td data-label="When">During pairing and while linked</td>
+                </tr>
+                <tr>
+                  <th scope="row">GitHub</th>
+                  <td data-label="What">
+                    A prefilled issue URL when you open it in your browser (diagnostics stay on
+                    your clipboard until you paste them)
+                  </td>
+                  <td data-label="When">When you choose Report Issue</td>
                 </tr>
                 <tr>
                   <th scope="row">Sites your threads link to</th>
@@ -134,9 +144,10 @@ export default function PrivacyPage() {
                 <tr>
                   <th scope="row">Anthropic</th>
                   <td data-label="What">
-                    Up to 200 messages with their times and senders, plus the message count, date
-                    range and participants. They come from the conversation you named, or from
-                    the one-to-one conversations that match the name you gave
+                    Up to 200 message excerpts (up to 300 characters each) with their times and
+                    senders, plus the message count, date range, participants, story style and your
+                    API key. They come from the conversation you named, or from the one-to-one
+                    conversations that match the name you gave
                   </td>
                   <td data-label="When">
                     When you give <code>generate_story</code>, <code>generate_person_story</code> or{" "}
@@ -154,9 +165,9 @@ export default function PrivacyPage() {
                 <tr>
                   <th scope="row">The model behind your agent</th>
                   <td data-label="What">
-                    Whatever the MCP tools return to your agent, which passes it to its model
+                    Tool results your MCP client forwards to its model
                   </td>
-                  <td data-label="When">When you connect an agent and it calls a tool</td>
+                  <td data-label="When">When your MCP client sends a result to its model</td>
                 </tr>
                 <tr>
                   <th scope="row">openmessage.ai</th>
@@ -195,12 +206,13 @@ export default function PrivacyPage() {
 
           <h2>What this site keeps from install reports</h2>
           <p>
-            If you start OpenMessage with <code>OPENMESSAGE_TELEMETRY=1</code>, this site stores
-            one record per install per day: the install ID, version, operating system, CPU type,
-            which networks you have paired, and the time the report arrived. It stores no IP
-            address and no message data. The app picks the install ID at random and keeps it from
-            day to day, so the records link an install&rsquo;s days together without naming
-            anyone. The site keeps them until I delete them.
+            If you start OpenMessage with <code>OPENMESSAGE_TELEMETRY=1</code>, this site keeps up
+            to one report per install per UTC day in public Vercel Blob storage: the install ID,
+            version, operating system, CPU type, which networks you have paired, and the time the
+            report arrived. Anyone with a report&rsquo;s URL can read it. It stores no IP address
+            and no message data. The app picks the install ID at random and keeps it from day to
+            day, so the records link an install&rsquo;s days together without naming anyone. Reports
+            stay public by URL until I delete them.
           </p>
 
           <h2>What this site collects</h2>

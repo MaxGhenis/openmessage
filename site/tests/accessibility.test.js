@@ -201,4 +201,17 @@ describe("live regions and controls", () => {
   test("a busy button is styled through aria-disabled", () => {
     expect(block('.btn[aria-disabled="true"]')).toMatch(/opacity:/);
   });
+
+  test("the waitlist form omits field names, disables controls before hydration, and provides a noscript fallback", () => {
+    const form = read("components/updates-form.jsx");
+    expect(form).not.toMatch(/\bname="email"|\bname="website"/);
+    expect(form).toMatch(/disabled=\{!hydrated\}/);
+    expect(form).toMatch(/<noscript>/);
+  });
+
+  test("network tabs wrap inside the hero frame at enlarged text sizes", () => {
+    expect(block(".routes")).toMatch(/flex-wrap:\s*wrap/);
+    expect(block(".routes")).toMatch(/max-width:\s*100%/);
+    expect(block(".tools")).toMatch(/minmax\(min\(100%,\s*13\.5rem\),\s*1fr\)/);
+  });
 });

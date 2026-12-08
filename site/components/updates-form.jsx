@@ -11,6 +11,7 @@ const THANKS = "Thanks. I'll email you when a release ships.";
 const FAILED = "The site couldn't save your address. Try again shortly.";
 
 export function UpdatesForm() {
+  const [hydrated, setHydrated] = useState(false);
   const [email, setEmail] = useState("");
   const [website, setWebsite] = useState("");
   const [state, setState] = useState("idle");
@@ -18,6 +19,10 @@ export function UpdatesForm() {
   const [invalid, setInvalid] = useState(false);
   const field = useRef(null);
   const sending = state === "submitting";
+
+  useEffect(() => {
+    setHydrated(true);
+  }, []);
 
   // When the route rejects the address, focus returns to the field, which
   // then reports itself invalid and reads the error through aria-describedby.
@@ -31,7 +36,7 @@ export function UpdatesForm() {
     event.preventDefault();
     // The button keeps focus while sending (aria-disabled, not disabled), so
     // a repeat press lands here and does nothing.
-    if (sending) {
+    if (!hydrated || sending) {
       return;
     }
     setState("submitting");
@@ -72,10 +77,11 @@ export function UpdatesForm() {
           id="updates-email"
           className="field"
           type="email"
-          name="email"
           autoComplete="email"
           placeholder="you@example.com"
           required
+          disabled={!hydrated}
+          readOnly={sending}
           aria-invalid={invalid ? "true" : undefined}
           aria-describedby={invalid ? "updates-status" : undefined}
           value={email}
@@ -87,17 +93,29 @@ export function UpdatesForm() {
           <input
             id="updates-website"
             type="text"
-            name="website"
             tabIndex={-1}
             autoComplete="off"
+            disabled={!hydrated}
             value={website}
             onChange={(event) => setWebsite(event.target.value)}
           />
         </div>
-        <button type="submit" className="btn btn--quiet" aria-disabled={sending ? "true" : undefined}>
+        <button
+          type="submit"
+          className="btn btn--quiet"
+          disabled={!hydrated}
+          aria-disabled={sending ? "true" : undefined}
+        >
           {sending ? "Saving" : "Email me about releases"}
         </button>
       </div>
+      <noscript>
+        <p className="updates__status">
+          JavaScript is required for this form. Email{" "}
+          <a href="mailto:max@maxghenis.com?subject=OpenMessage%20releases">max@maxghenis.com</a>{" "}
+          for release news.
+        </p>
+      </noscript>
       <p id="updates-status" className="updates__status" data-state={state} role="status" aria-live="polite">
         {message}
       </p>

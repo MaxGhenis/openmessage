@@ -126,7 +126,7 @@ describe("POST /api/waitlist", () => {
     ["an address with a bidi override", { email: "a\u202eoc.b@c.co", interest: "" }, 400, "Enter a valid email address."],
     ["an unknown interest", { email: "a@b.co", interest: "crypto" }, 400, "Invalid interest selection."],
     ["a body that is not JSON", "{", 400, "Invalid request body."],
-    ["a body over 2 KiB", { email: "a@b.co", interest: "", padding: "x".repeat(WAITLIST.maxBodyBytes) }, 413, "The site can't take an address that long. Use a shorter one."]
+    ["a body over 2 KiB", { email: "a@b.co", interest: "", padding: "x".repeat(WAITLIST.maxBodyBytes) }, 413, "Send a JSON body of 2,048 bytes or fewer."]
   ])("rejects %s with the error the form shows", async (_label, body, status, error) => {
     const response = await waitlistPost(post(body));
     expect(response.status).toBe(status);
@@ -138,7 +138,7 @@ describe("POST /api/waitlist", () => {
   });
 
   // Browsers send these cross-site without a CORS preflight.
-  test.each(["text/plain;charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"])(
+  test.each(["text/plain;charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/jsonx"])(
     "refuses a %s request with 415 and stores nothing",
     async (contentType) => {
       const response = await waitlistPost(post({ email: "victim@example.com", interest: "", website: "" }, { contentType }));
@@ -258,9 +258,10 @@ describe("components/updates-form.jsx", () => {
     expect(form).toContain("payload?.message || THANKS");
   });
 
-  test("keeps the submit button focusable while sending", () => {
+  test("keeps the submit button focusable while sending and disabled before hydration", () => {
     expect(form).toContain('aria-disabled={sending ? "true" : undefined}');
-    expect(form).not.toMatch(/\sdisabled[=\s>]/);
+    expect(form).toContain("disabled={!hydrated}");
+    expect(form).not.toMatch(/\sdisabled=\{[^}]*sending/);
   });
 
   test("marks the field invalid only for the route's invalid-address error", () => {

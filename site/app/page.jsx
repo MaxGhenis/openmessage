@@ -206,9 +206,9 @@ export default async function HomePage() {
             <div className="section__body">
               <p className="lead">
                 The Mac app writes messages from all three networks to one file,{" "}
-                <code>messages.db</code>, in <code>~/Library/Application Support/OpenMessage</code>,
-                and tags each row with the network it came from. A command-line build uses{" "}
-                <code>~/.local/share/openmessage</code> instead.
+                <code>messages.db</code>, in <code>~/Library/Application Support/OpenMessage</code>.
+                Some live Google Messages rows have an empty <code>source_platform</code> value. A
+                command-line build uses <code>~/.local/share/openmessage</code> instead.
               </p>
               <figure>
                 <pre className="command command__code">
@@ -245,10 +245,9 @@ signal|11`}</code>
                     connection to either.
                   </p>
                   <p>
-                    When you run <code>openmessage serve</code> from a command-line build, it
-                    imports new messages from iMessage every 30 seconds. It does the same for
-                    Signal Desktop once you link Signal, and for WhatsApp Desktop until you link
-                    WhatsApp. The Mac app turns that sync off.
+                    The command line runs 30-second imports for iMessage, linked Signal and
+                    WhatsApp without a live session. The Mac app skips those imports. Linked Signal
+                    still gets full rescans.
                   </p>
                   <Receipts
                     ids={[
@@ -364,11 +363,11 @@ signal|11`}</code>
                   />
                 </div>
                 <div className="fact">
-                  <h3>What your agent reads leaves your Mac</h3>
+                  <h3>Where your agent sends message text</h3>
                   <p>
-                    Text that a tool returns goes to the model behind your agent, so anyone who can
-                    text you can put instructions in front of that model. The warning some tools add
-                    tells the model to ignore such instructions, and nothing makes the model comply.
+                    If your MCP client forwards tool results to a model hosted elsewhere, the
+                    message text leaves your Mac. Incoming messages can contain instructions that a
+                    model may follow even when a tool warns it to ignore them.
                   </p>
                 </div>
                 <div className="fact">

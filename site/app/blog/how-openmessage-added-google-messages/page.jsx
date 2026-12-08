@@ -52,17 +52,21 @@ export default function GoogleMessagesPost() {
 
       <h2>One table for every network</h2>
       <p>
-        OpenMessage writes Google Messages rows to the same <code>messages</code> table that
-        WhatsApp and Signal use, and tags each row with its network. Search, the sidebar and the MCP tools read
-        that table, so one query or one tool call can cover all three.
+        OpenMessage stores Google Messages, WhatsApp and Signal messages in the same{" "}
+        <code>messages</code> table (some live Google Messages rows have an empty{" "}
+        <code>source_platform</code> value). A search in the app or a call to{" "}
+        <code>search_messages</code> can find matches across all three, and the sidebar lists their
+        conversations.
       </p>
       <Receipts ids={["messagesDb", "searchIndex", "toolRegistry"]} />
 
       <h2>What breaks</h2>
       <p>
         The cookies behind a Google Messages login rotate, and the login can expire when
-        OpenMessage stays offline for a while. The code on <code>main</code> refreshes the login
-        from your local Chrome profile and reconnects with backoff.
+        OpenMessage stays offline for a while. On <code>main</code>, OpenMessage can refresh
+        Google&rsquo;s cookies from your local Chrome profile. The supervisor retries temporary
+        failures with backoff. If OpenMessage has no way to refresh the cookies, it asks you to pair
+        again.
       </p>
       <Receipts ids={["googleRefresh", "supervisorBackoff"]} />
       <p>
