@@ -6485,5 +6485,10 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
   await expect.poll(() => draftFetches, { timeout: 5000 }).toBe(2);
   await expect(page.locator('#messages-area textarea.draft-text')).toHaveValue(recoveredDraft);
+  // Wait past the 1 s initial retry interval and re-assert exact counts so any
+  // stray retry on either endpoint is caught.
+  await page.waitForTimeout(1150);
+  expect(convoFetches).toBe(3);
+  expect(draftFetches).toBe(2);
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });

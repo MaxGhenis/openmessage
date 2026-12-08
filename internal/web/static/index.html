@@ -6367,11 +6367,14 @@ body::after {
   const selectedIds = new Set();
   const REFRESH_FETCH_TIMEOUT_MS = 15000;
   let conversationsRefreshTimer = null;
+  let conversationsRefreshTimerIsRetry = false;
+  let conversationsRefreshPendingAfterSearch = false;
   let conversationsFetchGeneration = 0;
   let conversationsCommittedGeneration = 0;
   let conversationsRefreshFailures = 0;
   let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
+  let outboxRefreshTimerIsRetry = false;
   let outboxRequestID = 0;
   let outboxRefreshFailures = 0;
   let outboxRetryUntil = 0;
@@ -6387,6 +6390,7 @@ body::after {
   let streamStaleTimer = null;
   let lastStreamActivity = 0;
   let threadRefreshTimer = null;
+  let threadRefreshTimerIsRetry = false;
   let threadRefreshFailures = 0;
   let threadRetryUntil = 0;
   let draftsFetchGeneration = 0;
@@ -8593,13 +8597,20 @@ body::after {
 
   async function revealAndSelectConversation(convo) {
     if (!convo) return;
+    let leftSearch = false;
     if ($searchInput.value.trim()) {
       $searchInput.value = '';
+      cancelSidebarSearch();
+      leftSearch = true;
     }
     if (currentPlatformFilter !== 'all' && sourcePlatformOf(convo) !== currentPlatformFilter) {
       currentPlatformFilter = 'all';
     }
     renderConversations(allConversations);
+    if (leftSearch && conversationsRefreshPendingAfterSearch) {
+      conversationsRefreshPendingAfterSearch = false;
+      scheduleConversationsRefresh(0);
+    }
     await selectConversation(convo);
   }
 
@@ -11925,6 +11936,7 @@ body::after {
     activeThreadToken += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
+    threadRefreshTimerIsRetry = false;
     threadRefreshFailures = 0;
     threadRetryUntil = 0;
     latestDraftsThreadGen = 0;
@@ -14388,13 +14400,15 @@ body::after {
   function scheduleOutboxRefresh(delay = 80, { isRetry = false } = {}) {
     if (state.v2Primary !== true) return;
     const now = Date.now();
-    if (!isRetry && outboxRefreshTimer && outboxRetryUntil > now) return;
+    if (!isRetry && outboxRefreshTimer && (outboxRefreshTimerIsRetry || outboxRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && outboxRetryUntil > now)
       ? Math.max(delay, outboxRetryUntil - now)
       : delay;
     clearTimeout(outboxRefreshTimer);
+    outboxRefreshTimerIsRetry = isRetry;
     outboxRefreshTimer = setTimeout(() => {
       outboxRefreshTimer = null;
+      outboxRefreshTimerIsRetry = false;
       loadOutboxRows();
     }, effectiveDelay);
   }
@@ -14430,6 +14444,7 @@ body::after {
     if (!enabled) {
       clearTimeout(outboxRefreshTimer);
       outboxRefreshTimer = null;
+      outboxRefreshTimerIsRetry = false;
       outboxRefreshFailures = 0;
       outboxRetryUntil = 0;
       outboxRequestID++;
@@ -15229,10 +15244,15 @@ body::after {
   let searchTimeout;
   let searchRequestID = 0;
 
+  function cancelSidebarSearch() {
+    clearTimeout(searchTimeout);
+    searchRequestID++;
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
-    if (requestID !== searchRequestID) return;
+    if (requestID !== searchRequestID || !$searchInput.value.trim()) return;
     const searchConvos = results.map(result => ({
       ConversationID: result.ConversationID,
       Name: result.Name || 'Unknown',
@@ -15264,7 +15284,8 @@ body::after {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      searchRequestID++;
+      cancelSidebarSearch();
+      conversationsRefreshPendingAfterSearch = false;
       loadConversations();
       return;
     }
@@ -16398,16 +16419,24 @@ body::after {
   }
 
   function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
-    if ($searchInput.value.trim()) return;
+    if ($searchInput.value.trim()) {
+      conversationsRefreshPendingAfterSearch = true;
+      return;
+    }
     const now = Date.now();
-    if (!isRetry && conversationsRefreshTimer && conversationsRetryUntil > now) return;
+    if (!isRetry && conversationsRefreshTimer && (conversationsRefreshTimerIsRetry || conversationsRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && conversationsRetryUntil > now)
       ? Math.max(delay, conversationsRetryUntil - now)
       : delay;
     clearTimeout(conversationsRefreshTimer);
+    conversationsRefreshTimerIsRetry = isRetry;
     conversationsRefreshTimer = setTimeout(() => {
       conversationsRefreshTimer = null;
-      if ($searchInput.value.trim()) return;
+      conversationsRefreshTimerIsRetry = false;
+      if ($searchInput.value.trim()) {
+        conversationsRefreshPendingAfterSearch = true;
+        return;
+      }
       loadConversations();
     }, effectiveDelay);
   }
@@ -16419,13 +16448,15 @@ body::after {
     const scheduledToken = activeThreadToken;
     const scheduledConvoId = conversationId || activeConvoId;
     const now = Date.now();
-    if (!isRetry && threadRefreshTimer && threadRetryUntil > now) return;
+    if (!isRetry && threadRefreshTimer && (threadRefreshTimerIsRetry || threadRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && threadRetryUntil > now)
       ? Math.max(delay, threadRetryUntil - now)
       : delay;
     clearTimeout(threadRefreshTimer);
+    threadRefreshTimerIsRetry = isRetry;
     threadRefreshTimer = setTimeout(() => {
       threadRefreshTimer = null;
+      threadRefreshTimerIsRetry = false;
       if (!activeConvoId || activeThreadToken !== scheduledToken || activeConvoId !== scheduledConvoId || threadSearchMode === 'centered') {
         return;
       }
@@ -16548,8 +16579,19 @@ body::after {
       conversationsRetryUntil = 0;
       if ($searchInput.value.trim()) {
         allConversations = convos;
+        conversationsRefreshPendingAfterSearch = true;
+        if (activeConversation) {
+          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+          if (refreshedActive) {
+            activeConversation = refreshedActive;
+            if (activeConvoId === refreshedActive.ConversationID) {
+              refreshConversationChrome();
+            }
+          }
+        }
         return;
       }
+      conversationsRefreshPendingAfterSearch = false;
       renderConversations(convos);
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
@@ -17126,6 +17168,8 @@ body::after {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
+        cancelSidebarSearch();
+        conversationsRefreshPendingAfterSearch = false;
         loadConversations();
         $searchInput.blur();
         return;
