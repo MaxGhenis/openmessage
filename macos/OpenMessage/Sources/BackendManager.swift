@@ -35,6 +35,7 @@ final class BackendManager: ObservableObject {
     private var adoptedBackend: AdoptedBackendIdentity?
     private var stopErrorMessage: String?
     private var stoppingBackend = false
+    private var gracefulQuitRequested = false
     private let logger = Logger(subsystem: "com.openmessage.app", category: "Backend")
     private var healthCheckTask: Task<Void, Never>?
     private var connectionMonitorTask: Task<Void, Never>?
@@ -174,6 +175,7 @@ final class BackendManager: ObservableObject {
             return
         }
         stoppingBackend = false
+        gracefulQuitRequested = false
         stopErrorMessage = nil
         launcher = nil
         adoptedBackend = nil
@@ -408,6 +410,15 @@ final class BackendManager: ObservableObject {
         state = .stopped
     }
 
+    /// Initiates a graceful SIGTERM shutdown for the menu-bar Quit button so
+    /// the subsequent app-termination hook preserves main's graceful shutdown
+    /// without escalating to SIGKILL, while direct Cmd+Q (including after a
+    /// timed-out "Try again" restart) keeps bounded termination.
+    func stopForGracefulQuit() {
+        stop()
+        gracefulQuitRequested = true
+    }
+
     /// Synchronously terminate the backend on app quit, briefly waiting for the
     /// spawned process to exit so it isn't reparented to launchd (which would
     /// leave it holding the port and the SQLite/session files).
@@ -415,10 +426,7 @@ final class BackendManager: ObservableObject {
         cancelPendingRestart()
         healthCheckTask?.cancel()
         connectionMonitorTask?.cancel()
-        // If stop() already initiated a graceful SIGTERM shutdown (e.g. from
-        // MenuBarView's Quit button), preserve main's graceful shutdown instead
-        // of escalating to SIGKILL after 2 seconds.
-        if !stoppingBackend {
+        if !gracefulQuitRequested {
             if let launcher, launcher.process?.isRunning == true {
                 let result = launcher.terminateAndWait(timeout: 2)
                 if case .timedOut = result {
@@ -429,6 +437,7 @@ final class BackendManager: ObservableObject {
             }
         }
         stoppingBackend = false
+        gracefulQuitRequested = false
         launcher = nil
         adoptedBackend = nil
         stopErrorMessage = nil
