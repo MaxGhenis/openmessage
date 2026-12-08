@@ -5067,6 +5067,8 @@ body::after {
 }
 
 .compose-input {
+  flex: 1 1 0%;
+  min-width: 0;
   min-height: 48px;
   padding: 12px 14px;
   background: transparent;
@@ -5147,6 +5149,7 @@ body::after {
   bottom: calc(100% + 8px);
   z-index: 70;
   max-width: none;
+  max-height: min(360px, calc(100vh - 180px));
   overflow: hidden;
 }
 
@@ -5168,7 +5171,8 @@ body::after {
   bottom: calc(100% + 8px);
   z-index: 72;
   display: none;
-  width: min(720px, calc(100vw - 96px));
+  width: min(720px, calc(100% - 70px));
+  max-width: calc(100% - 16px);
   max-height: min(520px, calc(100vh - 220px));
   overflow: hidden;
   flex-direction: column;
@@ -5713,6 +5717,184 @@ body::after {
 
   .empty-state-notes {
     gap: 6px;
+  }
+}
+
+/* ─── Responsive Compose Area (container-aware for narrow panes & sidebars) ─── */
+.chat-pane {
+  min-width: 0;
+  container-type: inline-size;
+  container-name: chat-pane;
+}
+
+.reply-indicator .reply-preview,
+.attach-preview .attach-name {
+  min-width: 0;
+}
+
+.reply-indicator .reply-close,
+.attach-preview img,
+.attach-preview .attach-remove,
+.scheduled-item-cancel {
+  flex-shrink: 0;
+}
+
+.schedule-btn {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  padding: 0;
+  border-radius: 12px;
+}
+
+.schedule-custom input {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 180px;
+}
+
+@media (max-width: 768px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container chat-pane (max-width: 560px) {
+  .chat-header,
+  .messages-area {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .reply-indicator {
+    padding: 8px 12px;
+  }
+
+  .connection-banner,
+  .thread-feedback,
+  .draft-banner,
+  .attach-preview {
+    margin-left: 12px;
+    margin-right: 12px;
+  }
+
+  .draft-banner {
+    padding: 12px 14px;
+  }
+
+  .draft-banner .draft-actions {
+    flex-wrap: wrap;
+  }
+
+  .attach-preview img {
+    max-height: 60px;
+    max-width: 88px;
+  }
+
+  .scheduled-strip {
+    padding: 0 12px 4px;
+  }
+
+  .schedule-custom {
+    padding: 8px 12px;
+  }
+
+  .compose-bar {
+    margin: 10px 12px;
+    padding: 10px 12px;
+    border-radius: 16px;
+    gap: 8px;
+  }
+
+  .compose-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .compose-input {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+    min-height: 42px;
+    padding: 10px 12px;
+  }
+
+  .attach-btn,
+  .gif-compose-btn,
+  .emoji-compose-btn {
+    order: 1;
+    width: 40px;
+    height: 40px;
+    flex: 0 0 40px;
+    border-radius: 10px;
+  }
+
+  .attach-btn + .gif-compose-btn,
+  .gif-compose-btn + .emoji-compose-btn {
+    margin-left: -4px;
+  }
+
+  .schedule-btn {
+    order: 2;
+    margin-left: auto;
+    width: 40px;
+    height: 40px;
+    flex: 0 0 40px;
+    border-radius: 10px;
+  }
+
+  .send-btn {
+    order: 3;
+    width: 40px;
+    height: 40px;
+    flex: 0 0 40px;
+    border-radius: 10px;
+  }
+
+  .compose-emoji-panel,
+  .gif-compose-panel {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: 100%;
+  }
+
+  .gif-compose-panel {
+    max-height: min(440px, calc(100vh - 190px));
+  }
+
+  .gif-favorites-grid,
+  .gif-grid {
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 8px;
+  }
+}
+
+@container chat-pane (max-width: 360px) {
+  .compose-bar {
+    margin: 8px 10px;
+    padding: 8px 10px;
+  }
+
+  .connection-banner,
+  .thread-feedback,
+  .draft-banner,
+  .attach-preview {
+    margin-left: 10px;
+    margin-right: 10px;
+  }
+
+  .reply-indicator,
+  .schedule-custom {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .scheduled-strip {
+    padding-left: 10px;
+    padding-right: 10px;
   }
 }
 
@@ -13420,8 +13602,12 @@ body::after {
   }
 
   function autoResize() {
-    $composeInput.style.height = 'auto';
-    $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
+    if (!$composeInput.value) {
+      $composeInput.style.height = '';
+    } else {
+      $composeInput.style.height = 'auto';
+      $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
+    }
     const hasText = !!$composeInput.value.trim();
     const hasMedia = !!pendingFile;
     $sendBtn.disabled = !activeConversation
@@ -13435,6 +13621,20 @@ body::after {
       const canScheduleMedia = hasMedia && conversationSupportsMediaOutbound(activeConversation);
       $scheduleBtn.disabled = !activeConversation || (!canScheduleText && !canScheduleMedia);
     }
+  }
+
+  if (typeof ResizeObserver === 'function' && $composeInput) {
+    let lastComposeWidth = 0;
+    const composeResizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextWidth = Math.round(entry.contentRect.width);
+      if (nextWidth > 0 && nextWidth !== lastComposeWidth) {
+        lastComposeWidth = nextWidth;
+        if ($composeInput.value) autoResize();
+      }
+    });
+    composeResizeObserver.observe($composeInput);
   }
 
   $composeInput.addEventListener('input', () => {
