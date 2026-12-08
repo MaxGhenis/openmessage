@@ -629,17 +629,21 @@ var searchIndexDirtyTriggers = []string{
 // transaction.
 func (s *Store) rebuildFTS() error {
 	if inSync, err := searchIndexInSync(s.db); err == nil && inSync {
-		var ok int
-		if probeErr := s.db.QueryRow(`SELECT 1 FROM ` + searchIndexTable + `_config LIMIT 1`).Scan(&ok); probeErr == nil {
-			s.ftsEnabled = true
-			return nil
-		}
+		s.ftsEnabled = true
+		return nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("rebuild messages search index: %w", err)
 	}
 	defer tx.Rollback()
+	// Check BEFORE creating missing triggers/state: if a trigger was dropped
+	// while a legacy writer edited messages, recreating it first would certify
+	// stale postings as clean.
+	if inSync, err := searchIndexInSync(tx); err == nil && inSync {
+		s.ftsEnabled = true
+		return tx.Commit()
+	}
 	if _, err := tx.Exec(searchIndexStateDDL); err != nil {
 		return fmt.Errorf("create messages search index state: %w", err)
 	}
@@ -647,12 +651,6 @@ func (s *Store) rebuildFTS() error {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("create messages search index trigger: %w", err)
 		}
-	}
-	// Check again under the write lock: another process may have rebuilt the
-	// index while this one waited for the lock.
-	if inSync, err := searchIndexInSync(tx); err == nil && inSync {
-		s.ftsEnabled = true
-		return tx.Commit()
 	}
 	if err := rebuildSearchIndexTx(tx); err != nil {
 		return err
@@ -666,9 +664,9 @@ func (s *Store) rebuildFTS() error {
 
 // searchIndexInSync reports whether the search index was built at
 // searchIndexVersion, has not been dirtied by an unsynced writer, has all
-// required FTS5 shadow tables intact, and indexes as many documents as
-// messages holds rows. Everything is read in one statement so all checks come
-// from one snapshot.
+// required FTS5 shadow tables, triggers, and valid FTS5 format version (4),
+// and indexes as many documents as messages holds rows. Everything is read in
+// one statement so all checks come from one snapshot.
 func searchIndexInSync(q interface {
 	QueryRow(string, ...any) *sql.Row
 }) (bool, error) {
@@ -688,6 +686,7 @@ func searchIndexInSync(q interface {
 				'trg_messages_search_index_update',
 				'trg_messages_search_index_delete_v3'
 			)) = 3
+			AND EXISTS (SELECT 1 FROM `+searchIndexTable+`_config WHERE k = 'version' AND v = 4)
 			AND (SELECT count(*) FROM `+searchIndexTable+`_docsize) = (SELECT count(*) FROM messages)
 	`, searchIndexVersion).Scan(&inSync); err != nil {
 		return false, fmt.Errorf("count messages search index: %w", err)
@@ -804,7 +803,7 @@ func dropCorruptSearchIndexTx(tx *sql.Tx) error {
 		// can drop the virtual table cleanly inside the same transaction.
 		for _, repairStmt := range []string{
 			`CREATE TABLE IF NOT EXISTS ` + searchIndexTable + `_config(k PRIMARY KEY, v) WITHOUT ROWID`,
-			`INSERT OR IGNORE INTO ` + searchIndexTable + `_config(k, v) VALUES('version', 4)`,
+			`INSERT OR REPLACE INTO ` + searchIndexTable + `_config(k, v) VALUES('version', 4)`,
 			`DROP TABLE IF EXISTS ` + searchIndexTable,
 		} {
 			if _, repairErr := tx.Exec(repairStmt); repairErr != nil {
@@ -861,6 +860,12 @@ func (s *Store) recoverFTS() error {
 	}
 	defer tx.Rollback()
 
+	// Check BEFORE creating missing triggers/state so a missing trigger always
+	// forces a full rebuild.
+	if inSync, syncErr := searchIndexInSync(tx); syncErr == nil && inSync {
+		s.ftsEnabled = true
+		return tx.Commit()
+	}
 	if _, err := tx.Exec(searchIndexStateDDL); err != nil {
 		return fmt.Errorf("create messages search index state: %w", err)
 	}
@@ -868,12 +873,6 @@ func (s *Store) recoverFTS() error {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("create messages search index trigger: %w", err)
 		}
-	}
-	// Another process may have already recovered and rebuilt the index while
-	// this opener waited for the write lock.
-	if inSync, syncErr := searchIndexInSync(tx); syncErr == nil && inSync {
-		s.ftsEnabled = true
-		return tx.Commit()
 	}
 	if _, err := tx.Exec(`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`); err != nil {
 		return err
@@ -895,5 +894,6 @@ func isRecoverableFTSError(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "messages_fts") ||
 		strings.Contains(msg, "vtable constructor failed") ||
+		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
 }
