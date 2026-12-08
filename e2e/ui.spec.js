@@ -5584,7 +5584,7 @@ test('does not mis-promote departing tmp_ onto phone send when true echo is alre
     ...fillerRows,
   ];
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Filler 144' })).toBeVisible();
+  await expect(page.locator('#messages-area .msg .msg-body', { hasText: /^Filler 144$/ })).toBeVisible();
 
   let releaseSecondPost;
   const secondPostGate = new Promise(resolve => { releaseSecondPost = resolve; });
@@ -6095,15 +6095,33 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   // 1. Upload a real video so e2e-server stores it, then reload with IntersectionObserver
   // stubbed so the video stays deferred (no src hydrated) before download.
   await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
+  const readConfirmedMsgIDs = () => page.locator('#messages-area .msg').evaluateAll(nodes =>
+    nodes
+      .map(n => n.getAttribute('data-msg-id') || '')
+      .filter(id => id && !id.startsWith('tmp_'))
+  );
+  const waitForNewConfirmedVideoMsg = async (seenIDs) => {
+    let newID = '';
+    await expect.poll(async () => {
+      const ids = await readConfirmedMsgIDs();
+      const found = ids.find(id => !seenIDs.has(id));
+      newID = found || '';
+      return newID;
+    }).not.toBe('');
+    seenIDs.add(newID);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${newID}"] video[src*="/api/media/"]`)).toBeVisible();
+    return newID;
+  };
+  const seenMsgIDs = new Set(await readConfirmedMsgIDs());
+
   await page.locator('#file-input').setInputFiles({
     name: 'deferred-clip.webm',
     mimeType: 'video/webm',
     buffer: tinyWebM,
   });
   await page.locator('#send-btn').click();
-  const sentVideoMsg = page.locator('#messages-area .msg').last();
-  await expect(sentVideoMsg.locator('video[src*="/api/media/"]')).toBeVisible();
-  const uploadedWebmMsgID = await sentVideoMsg.getAttribute('data-msg-id');
+  const uploadedWebmMsgID = await waitForNewConfirmedVideoMsg(seenMsgIDs);
 
   // Also upload an actual MP4 fixture so the GIF-video case exercises real MP4 bytes & filename.
   await page.locator('#file-input').setInputFiles({
@@ -6112,9 +6130,7 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
     buffer: tinyMP4,
   });
   await page.locator('#send-btn').click();
-  const sentMP4Msg = page.locator('#messages-area .msg').last();
-  await expect(sentMP4Msg.locator('video[src*="/api/media/"]')).toBeVisible();
-  const uploadedMP4MsgID = await sentMP4Msg.getAttribute('data-msg-id');
+  const uploadedMP4MsgID = await waitForNewConfirmedVideoMsg(seenMsgIDs);
 
   await page.addInitScript(() => {
     window.IntersectionObserver = class {
