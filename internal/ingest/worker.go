@@ -1008,6 +1008,7 @@ func (w *Worker) refreshConversation(
 			remoteID,
 			conversation,
 			err,
+			len(unaddressable) > unaddressableSelf,
 		)
 	}
 	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {

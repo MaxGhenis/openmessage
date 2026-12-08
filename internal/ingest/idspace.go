@@ -140,7 +140,11 @@ func (w *Worker) rerouteGoogleDirect(
 // should refresh. It returns the stored binding when the event's roster is
 // consistent with it, migrates the binding to the roster-matching thread when
 // it is not, and resolves an unbound ID to the thread its roster names before
-// letting the caller mint a new row (ErrNotFound).
+// letting the caller mint a new row (ErrNotFound). When peerUnaddressable is
+// true, at least one non-self peer was omitted because it lacked a usable
+// address, so eventPeers is only a partial subset: an existing binding stays
+// intact (never displaced) and an unbound wire never claims another thread
+// whose full roster merely equals the visible subset.
 func (w *Worker) googleConversationEventTarget(
 	accountID string,
 	platform bridge.Platform,
@@ -148,16 +152,27 @@ func (w *Worker) googleConversationEventTarget(
 	remoteID string,
 	stored sqlite.Conversation,
 	storedErr error,
+	peerUnaddressable bool,
 ) (sqlite.Conversation, error) {
 	if storedErr != nil && !errors.Is(storedErr, sqlite.ErrNotFound) {
 		return sqlite.Conversation{}, storedErr
+	}
+	direct := event.Kind != string(sqlite.ConversationKindGroup)
+	if !direct && peerUnaddressable {
+		// An incomplete group roster holds only a subset of the group's peers:
+		// never displace an existing binding (e.g. a message-minted thread
+		// whose sender is the unaddressable peer) and never claim another
+		// group whose full roster happens to equal the visible subset.
+		if errors.Is(storedErr, sqlite.ErrNotFound) {
+			return sqlite.Conversation{}, storedErr
+		}
+		return stored, nil
 	}
 	eventPeers, err := w.resolveEventPeers(accountID, platform, event, false)
 	if err != nil {
 		return sqlite.Conversation{}, err
 	}
 
-	direct := event.Kind != string(sqlite.ConversationKindGroup)
 	if errors.Is(storedErr, sqlite.ErrNotFound) {
 		if len(eventPeers) == 0 {
 			return sqlite.Conversation{}, storedErr

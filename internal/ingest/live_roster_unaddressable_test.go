@@ -309,6 +309,60 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 			t.Fatalf("roster = %v, want the account and Ada", rows)
 		}
 	})
+
+	t.Run("incomplete group snapshot does not displace message-minted thread", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// Alice's first message mints a direct thread bound to lr-g1.
+		h.liveMessage(t, hwtMessage{id: "m-alice-1", conversation: "lr-g1", body: "hi", from: hwtAda, at: hwtStart.Add(-time.Hour)}.proto())
+		h.pump(t)
+		minted := h.conversation(t, "lr-g1")
+
+		// Next group snapshot lists Alice without a number alongside addressable Karl.
+		// Because Alice is unaddressable, the incomplete peer roster must not
+		// displace the thread bound to lr-g1.
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-g1", "Alice & Karl", true, hwtKarl),
+			lrNumberless("Ada", false, "9"),
+		))
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		after := h.conversation(t, "lr-g1")
+		if after.ConversationID != minted.ConversationID || after.Kind != "group" {
+			t.Fatalf("thread = %s (%s), want %s updated to group without displacement", after.ConversationID, after.Kind, minted.ConversationID)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda}) {
+			t.Fatalf("peers = %v, want both Karl and Ada preserved", got)
+		}
+	})
+
+	t.Run("unbound wire with incomplete peer roster does not claim another group matching visible subset", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// Existing group thread holds {Karl, Shoshana}.
+		h.liveConversation(t, hwtConversation("lr-existing", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		existing := h.conversation(t, "lr-existing")
+
+		// Unbound wire lr-new arrives as a group with {Karl, Shoshana, unaddressable Lee}.
+		// It must mint its own conversation instead of stealing lr-existing's row.
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-new", "Karl, Shoshana & Lee", true, hwtKarl, hwtShoshana),
+			lrNumberless(lrLee, false, "7"),
+		))
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		newConv := h.conversation(t, "lr-new")
+		if newConv.ConversationID == existing.ConversationID {
+			t.Fatalf("unbound incomplete group snapshot stole existing conversation %s", existing.ConversationID)
+		}
+		stillExisting := h.conversation(t, "lr-existing")
+		if stillExisting.ConversationID != existing.ConversationID {
+			t.Fatalf("existing binding displaced: got %s, want %s", stillExisting.ConversationID, existing.ConversationID)
+		}
+	})
 }
 
 // #176's rebinding (googleConversationEventTarget) must judge the same
@@ -586,6 +640,7 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	c.setUp(t, full)
 	c.setUp(t, clean)
 	before := lrParticipantRows(t, full)
+	beforeRebinds := full.counts().RemoteRebinds
 	prior, priorErr := full.store.GetConversationByRemote(i01AccountID, "lr-w")
 
 	full.liveConversation(t, c.snapshot(true))
@@ -604,22 +659,35 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 		fail("P1: the clean snapshot was quarantined (%d)", q)
 	}
 	// P2
-	if a, b := clean.counts().RemoteRebinds, full.counts().RemoteRebinds; a != b {
-		fail("P2: remote_rebinds = %d, clean %d", b, a)
-	}
-	for _, query := range []string{
-		"SELECT * FROM conversations ORDER BY conversation_id",
-		"SELECT * FROM identities ORDER BY identity_id",
-		"SELECT * FROM messages ORDER BY message_id",
-	} {
-		if a, b := clean.rows(t, query), full.rows(t, query); !sameRows(a, b) {
-			fail("P2: %q differs:\n  clean %v\n  full  %v", query, a, b)
+	peerLeftOut := c.bad() > c.badSelf()
+	incompleteGroup := c.Group && peerLeftOut
+	if !incompleteGroup {
+		if a, b := clean.counts().RemoteRebinds, full.counts().RemoteRebinds; a != b {
+			fail("P2: remote_rebinds = %d, clean %d", b, a)
+		}
+		for _, query := range []string{
+			"SELECT * FROM conversations ORDER BY conversation_id",
+			"SELECT * FROM identities ORDER BY identity_id",
+			"SELECT * FROM messages ORDER BY message_id",
+		} {
+			if a, b := clean.rows(t, query), full.rows(t, query); !sameRows(a, b) {
+				fail("P2: %q differs:\n  clean %v\n  full  %v", query, a, b)
+			}
+		}
+	} else {
+		// Incomplete group roster must neither displace an existing binding nor
+		// rebind an unbound wire onto another group matching only the visible subset.
+		if delta := full.counts().RemoteRebinds - beforeRebinds; delta != 0 {
+			fail("P2: incomplete group snapshot triggered %d remote_rebinds, want 0", delta)
 		}
 	}
 	target, err := full.store.GetConversationByRemote(i01AccountID, "lr-w")
 	if err != nil {
 		fail("P2: lr-w is unbound after its snapshot: %v", err)
 		return errors.New(strings.Join(problems, "\n"))
+	}
+	if incompleteGroup && priorErr == nil && target.ConversationID != prior.ConversationID {
+		fail("P2: incomplete group snapshot displaced bound thread %s -> %s", prior.ConversationID, target.ConversationID)
 	}
 	if full.counts().RemoteRebinds > 0 {
 		covered["rebound"]++
@@ -630,6 +698,9 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	// P3
 	cleanRows, fullRows := lrParticipantRows(t, clean), lrParticipantRows(t, full)
 	conversations := make(map[string]struct{})
+	for id := range before {
+		conversations[id] = struct{}{}
+	}
 	for id := range cleanRows {
 		conversations[id] = struct{}{}
 	}
@@ -637,12 +708,26 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 		conversations[id] = struct{}{}
 	}
 	for id := range conversations {
+		if incompleteGroup {
+			if id == target.ConversationID {
+				for identity, row := range before[id] {
+					if got, ok := fullRows[id][identity]; !ok {
+						fail("P3: incomplete group snapshot dropped stored participant %s from %s", identity, id)
+					} else if got == row {
+						covered["peer left out, unnamed stored member kept"]++
+						if identity == lrIdentityID(hwtSelf) {
+							covered["left out, unnamed stored self row kept"]++
+						}
+					}
+				}
+			}
+			continue
+		}
 		want := make(map[string]string, len(cleanRows[id]))
 		for identity, row := range cleanRows[id] {
 			want[identity] = row
 		}
 		if id == target.ConversationID {
-			peerLeftOut := c.bad() > c.badSelf()
 			for identity, row := range before[id] {
 				if _, named := want[identity]; named {
 					continue
@@ -682,8 +767,13 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 			wantIDs = append(wantIDs, id)
 		}
 	}
-	gotIDs := make([]string, 0, len(cleanRows[target.ConversationID]))
-	for identity := range cleanRows[target.ConversationID] {
+	cleanTarget, cleanTargetErr := clean.store.GetConversationByRemote(i01AccountID, "lr-w")
+	if cleanTargetErr != nil {
+		fail("P4: clean lr-w is unbound after its snapshot: %v", cleanTargetErr)
+		return errors.New(strings.Join(problems, "\n"))
+	}
+	gotIDs := make([]string, 0, len(cleanRows[cleanTarget.ConversationID]))
+	for identity := range cleanRows[cleanTarget.ConversationID] {
 		gotIDs = append(gotIDs, identity)
 	}
 	sort.Strings(wantIDs)
@@ -707,8 +797,10 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	if a, b := clean.counts().HistoryImported, full.counts().HistoryImported; a != 1 || b != 1 {
 		fail("P5: history_imported = %d, clean %d, want 1 each", b, a)
 	}
-	if a, b := clean.rows(t, "SELECT * FROM messages ORDER BY message_id"), full.rows(t, "SELECT * FROM messages ORDER BY message_id"); !sameRows(a, b) {
-		fail("P5: messages differ after history:\n  clean %v\n  full  %v", a, b)
+	if !incompleteGroup {
+		if a, b := clean.rows(t, "SELECT * FROM messages ORDER BY message_id"), full.rows(t, "SELECT * FROM messages ORDER BY message_id"); !sameRows(a, b) {
+			fail("P5: messages differ after history:\n  clean %v\n  full  %v", a, b)
+		}
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "\n"))

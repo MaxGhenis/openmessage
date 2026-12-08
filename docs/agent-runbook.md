@@ -1580,7 +1580,7 @@ Consequences worth knowing:
   66 were quarantined:
   - 59 conversation snapshots whose `updated_at_ms` would have fallen below
     the row's `created_at_ms` (a thread minted from a message carries the
-    phone's clock; #201 changes this);
+    phone's clock; #274 prevents `updated_at_ms` from moving backward on upsert);
   - 3 messages whose `message_id` was already taken;
   - 4 snapshots of 1:1 threads that listed the account itself three to five
     times, all but one copy without a number. Since #211 such entries are
