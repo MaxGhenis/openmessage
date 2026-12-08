@@ -9,30 +9,45 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 )
 
-// RequestTimeout is how long a libgm request waits for the phone's answer
-// before failing with libgm.ErrPhoneNotResponding. libgm's own default is
-// 60 s. The wait starts once the request has been sent, and the fork's HTTP
-// client allows 20 s for the server's response headers (ResponseHeaderTimeout),
-// so 35 s keeps a lookup the phone never answers inside the outbox's 60 s bound
-// on a transport call (internal/messaging). The Google adapter, which knows
-// whether anything was sent, then classifies it, rather than the dispatcher,
-// which must assume it was. A send that runs past the bound anyway (a fresh
-// connection's dial and TLS on top, or a slow lookup followed by an unanswered
-// send) is abandoned as uncertain, which never sends it twice. A phone that
-// answers after the timeout costs a retried lookup, or an uncertain send that
-// its echo later confirms.
+// RequestTimeout bounds how long libgm waits for the phone to answer after
+// Google's relay accepts a request (configured via gm.SetResponseHardTimeout).
+// It stays well inside the outbox dispatcher's 60 s transport call bound
+// (internal/messaging) and the Google supervisor's 75 s probe timeout so an
+// unanswered GetConversation, MarkRead, SendMessage, SendReaction, or probe
+// returns libgm.ErrPhoneNotResponding before the outer bound expires.
 const RequestTimeout = 35 * time.Second
+
+// WholeCallTimeout bounds a single adapter-managed libgm RPC (HTTP relay POST
+// plus phone wait) via context.WithTimeout so even a slow relay POST followed
+// by a silent phone still finishes strictly inside the outbox dispatcher's
+// 60 s transport call bound with margin. Because WholeCallTimeout exceeds
+// RequestTimeout, normal silent-phone calls hit libgm.ErrPhoneNotResponding
+// naturally at RequestTimeout first.
+const WholeCallTimeout = RequestTimeout + 10*time.Second
 
 type Client struct {
 	GM     *libgm.Client
 	Logger zerolog.Logger
 }
 
+// httpSettings mirrors the fork's HTTP client timeouts: 2-minute whole-request
+// timeout (GlobalTimeout, covering stalled response bodies), 10 s TCP dialer
+// installed via WithDialTimeout, 10 s TLS handshake, 20 s response-header
+// timeout, and 90 s idle connection timeout. libgm's NewClient derives its
+// long-poll client with WithGlobalTimeout(30 * time.Minute).
+var httpSettings = exhttp.ClientSettings{
+	GlobalTimeout:         2 * time.Minute,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 20 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+}.WithDialTimeout(10 * time.Second)
+
 func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
-	cli := libgm.NewClient(authData, pushKeys, logger)
-	cli.SetRequestTimeout(RequestTimeout)
+	cli := libgm.NewClient(authData, pushKeys, logger, httpSettings)
+	cli.SetResponseHardTimeout(RequestTimeout)
 	return cli
 }
 
@@ -199,6 +214,23 @@ func ExtractSenderInfo(msg *gmproto.Message) (name, number string) {
 		}
 	}
 	return
+}
+
+// UnknownMessageStatus is the status recorded for a Google message whose frame
+// carries no MessageStatus.
+const UnknownMessageStatus = "unknown"
+
+// MessageStatusString returns the status string recorded for a Google message:
+// the MessageStatus enum name, or UnknownMessageStatus when the frame has none.
+// The empty-stub policy (db.IsEmptyStubMessage) reads this string, so the
+// legacy live and backfill paths and the v2 decoder all derive it here; a
+// separate default on any one path makes them disagree on which contentless
+// messages to drop.
+func MessageStatusString(msg *gmproto.Message) string {
+	if ms := msg.GetMessageStatus(); ms != nil {
+		return ms.GetStatus().String()
+	}
+	return UnknownMessageStatus
 }
 
 // MessageIsFromMe infers whether a Google Messages/RCS message was sent by the
