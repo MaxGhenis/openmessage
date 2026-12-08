@@ -2,6 +2,7 @@ package whatsapplive
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -228,4 +229,13 @@ func TestSendTypingDoesNotRaceWithPushNameUpdate(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestSendTypingDisconnectedReportsNotConnectedSkip(t *testing.T) {
+	bridge := &Bridge{logger: zerolog.Nop()}
+	err := bridge.SendTyping(context.Background(), "whatsapp:15551234567@s.whatsapp.net", true)
+	var skipper interface{ TypingSkipReason() string }
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
+		t.Fatalf("disconnected SendTyping error = %v, want TypingSkipReason=not_connected", err)
+	}
 }

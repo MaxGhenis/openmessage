@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"context"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -10,15 +13,121 @@ import (
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
+const asyncV2TypingQueueSize = 64
+
+type typingStatePublisher func(
+	conversationID string,
+	senderName string,
+	senderNumber string,
+	typing bool,
+	media string,
+	timestampMS int64,
+	expiresAtMS int64,
+)
+
+type asyncV2TypingPublisher struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	queue  chan bridge.EphemeralEvent
+	wg     sync.WaitGroup
+}
+
+func newAsyncV2TypingPublisher(
+	parent context.Context,
+	store *sqlite.Store,
+	publish typingStatePublisher,
+) *asyncV2TypingPublisher {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	p := &asyncV2TypingPublisher{
+		ctx:    ctx,
+		cancel: cancel,
+		queue:  make(chan bridge.EphemeralEvent, asyncV2TypingQueueSize),
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case evt := <-p.queue:
+				if p.ctx.Err() != nil {
+					return
+				}
+				publishV2TypingEphemeralWithClock(store, publish, evt, time.Now)
+			}
+		}
+	}()
+	return p
+}
+
+// Enqueue schedules inbound ephemeral typing enrichment off the supervisor's
+// read-locked ingress callback without ever blocking.
+func (p *asyncV2TypingPublisher) Enqueue(event bridge.EphemeralEvent) {
+	if p == nil || event.Typing == nil {
+		return
+	}
+	typing := event.Typing
+	now := time.Now()
+	if typing.Typing && !typing.ExpiresAt.IsZero() && !now.Before(typing.ExpiresAt) {
+		return
+	}
+	if typing.OccurredAt.IsZero() {
+		cloned := *typing
+		cloned.OccurredAt = now
+		event.Typing = &cloned
+	}
+	select {
+	case <-p.ctx.Done():
+		return
+	case p.queue <- event:
+	default:
+		// Best-effort ephemeral indicator: drop when queue is saturated rather
+		// than holding bridge.Supervisor gate.mu.RLock().
+	}
+}
+
+func (p *asyncV2TypingPublisher) Close() {
+	if p == nil {
+		return
+	}
+	p.cancel()
+	p.wg.Wait()
+}
+
 func publishV2TypingEphemeral(
 	store *sqlite.Store,
 	publish func(conversationID, senderName, senderNumber string, typing bool, media string),
 	event bridge.EphemeralEvent,
 ) {
+	if publish == nil {
+		return
+	}
+	publishV2TypingEphemeralWithClock(store, func(conversationID, senderName, senderNumber string, typing bool, media string, _, _ int64) {
+		publish(conversationID, senderName, senderNumber, typing, media)
+	}, event, time.Now)
+}
+
+func publishV2TypingEphemeralWithClock(
+	store *sqlite.Store,
+	publish typingStatePublisher,
+	event bridge.EphemeralEvent,
+	now func() time.Time,
+) {
 	if store == nil || publish == nil || event.Typing == nil {
 		return
 	}
+	if now == nil {
+		now = time.Now
+	}
 	typing := event.Typing
+	currentNow := now()
+	if typing.Typing && !typing.ExpiresAt.IsZero() && !currentNow.Before(typing.ExpiresAt) {
+		return
+	}
 	if typing.Actor.IsSelf {
 		return
 	}
@@ -90,7 +199,21 @@ func publishV2TypingEphemeral(
 		}
 	}
 
-	publish(conv.ConversationID, senderName, senderNumber, typing.Typing, typing.Media)
+	occurredAt := typing.OccurredAt
+	if occurredAt.IsZero() {
+		occurredAt = now()
+	}
+	if typing.Typing && !typing.ExpiresAt.IsZero() && !occurredAt.Before(typing.ExpiresAt) {
+		return
+	}
+	if typing.Typing && !typing.ExpiresAt.IsZero() && !now().Before(typing.ExpiresAt) {
+		return
+	}
+	var expiresAtMS int64
+	if typing.Typing && !typing.ExpiresAt.IsZero() {
+		expiresAtMS = typing.ExpiresAt.UnixMilli()
+	}
+	publish(conv.ConversationID, senderName, senderNumber, typing.Typing, typing.Media, occurredAt.UnixMilli(), expiresAtMS)
 }
 
 func v2TypingAccountPlatform(bridgeKey string) string {

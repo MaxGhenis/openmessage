@@ -113,6 +113,7 @@ type TypingEvent struct {
 	Actor                IdentityRef
 	Typing               bool
 	Media                string
+	OccurredAt           time.Time
 	ExpiresAt            time.Time
 }
 

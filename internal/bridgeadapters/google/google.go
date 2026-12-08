@@ -681,7 +681,9 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 					Raw:       number,
 					Canonical: canonical,
 				},
-				Typing: event.GetType() == gmproto.TypingTypes_STARTED_TYPING,
+				Typing:     event.GetType() == gmproto.TypingTypes_STARTED_TYPING,
+				OccurredAt: receivedAt,
+				ExpiresAt:  receivedAt.Add(12 * time.Second),
 			},
 		})
 	default:

@@ -2,6 +2,7 @@ package signallive
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -128,13 +129,13 @@ func TestSendTypingBuildsSignalCLIArgs(t *testing.T) {
 	}
 }
 
-func TestSendTypingWaitsThroughShortReceivePollLock(t *testing.T) {
+func TestSendTypingYieldsImmediatelyWhenBusyOrDrainingOrPrioritized(t *testing.T) {
 	origRun := runSignalCLI
 	t.Cleanup(func() { runSignalCLI = origRun })
 
-	sent := make(chan []string, 1)
-	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		sent <- append([]string(nil), args...)
+	var runCalls int
+	runSignalCLI = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		runCalls++
 		return nil, nil
 	}
 
@@ -145,23 +146,44 @@ func TestSendTypingWaitsThroughShortReceivePollLock(t *testing.T) {
 		account:   "+15550001111",
 	}
 
-	// Hold commandMu longer than the legacy 250ms budget to verify SendTyping
-	// waits through a receive poll rather than dropping the typing event.
-	bridge.commandMu.Lock()
-	go func() {
-		time.Sleep(320 * time.Millisecond)
-		bridge.commandMu.Unlock()
-	}()
-
-	if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
-		t.Fatalf("SendTyping(): %v", err)
+	// 1. Disconnected bridge reports skipped not_connected without spawning signal-cli.
+	disconnected := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop(), account: "+15550001111"}
+	err := disconnected.SendTyping(context.Background(), "signal:+15551234567", true)
+	var skipper interface{ TypingSkipReason() string }
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
+		t.Fatalf("disconnected SendTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
-	select {
-	case args := <-sent:
-		if !reflect.DeepEqual(args, []string{"-a", "+15550001111", "sendTyping", "+15551234567"}) {
-			t.Fatalf("signal-cli args = %#v", args)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("SendTyping returned without dispatching sendTyping while commandMu cleared after 320ms")
+
+	// 2. When commandMu is already held by a poll or send, SendTyping must drop immediately without waiting.
+	bridge.commandMu.Lock()
+	start := time.Now()
+	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	elapsed := time.Since(start)
+	bridge.commandMu.Unlock()
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("busy SendTyping error = %v, want TypingSkipReason=busy", err)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("SendTyping blocked for %v while gate busy, want immediate drop", elapsed)
+	}
+
+	// 3. When a high-priority waiter is waiting on commandMu, SendTyping yields even if the slot just opened.
+	bridge.commandMu.priorityWaiters.Store(1)
+	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	bridge.commandMu.priorityWaiters.Store(0)
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("prioritized waiter SendTyping error = %v, want TypingSkipReason=busy", err)
+	}
+
+	// 4. When receiveDraining is active, SendTyping drops immediately.
+	bridge.receiveDraining.Store(true)
+	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	bridge.receiveDraining.Store(false)
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("draining SendTyping error = %v, want TypingSkipReason=busy", err)
+	}
+
+	if runCalls != 0 {
+		t.Fatalf("runSignalCLI called %d times when skipped/busy, want 0", runCalls)
 	}
 }

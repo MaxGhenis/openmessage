@@ -152,6 +152,7 @@ type App struct {
 	OnTypingState          func(conversationID, senderName, senderNumber string, typing bool, media string)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
+	googleClientVersion    atomic.Uint64
 	googleTyping           googleTypingCache
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
@@ -612,8 +613,9 @@ func (a *App) GetClient() *client.Client {
 
 func (a *App) setClient(cli *client.Client) {
 	a.clientMu.Lock()
-	defer a.clientMu.Unlock()
 	a.Client = cli
+	a.clientMu.Unlock()
+	a.bumpGoogleTypingGeneration()
 }
 
 func (a *App) LoadAndConnect() error {

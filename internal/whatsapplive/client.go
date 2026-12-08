@@ -3447,11 +3447,23 @@ func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 	b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
+type typingSkipError struct {
+	reason string
+}
+
+func (e typingSkipError) Error() string {
+	return fmt.Sprintf("whatsapp typing skipped (%s)", e.reason)
+}
+
+func (e typingSkipError) TypingSkipReason() string {
+	return e.reason
+}
+
 // SendTyping sends an outbound WhatsApp composing/paused chat presence update.
-// Returns nil without error if the WhatsApp session is not currently connected.
+// Reports a typed skip error if the WhatsApp session is not currently connected.
 func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
 	if b == nil {
-		return nil
+		return typingSkipError{reason: "not_connected"}
 	}
 	chatJID, err := parseConversationJID(conversationID)
 	if err != nil {
@@ -3459,10 +3471,13 @@ func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing b
 	}
 	cli := b.currentSendClient()
 	if cli == nil {
-		return nil
+		return typingSkipError{reason: "not_connected"}
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

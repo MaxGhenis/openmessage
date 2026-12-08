@@ -2907,16 +2907,44 @@ func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) 
 	return ""
 }
 
+const signalTypingCommandTimeout = 2 * time.Second
+
+type typingSkipError struct {
+	reason string
+	err    error
+}
+
+func (e *typingSkipError) Error() string {
+	if e.err != nil {
+		return fmt.Sprintf("signal typing skipped (%s): %v", e.reason, e.err)
+	}
+	return fmt.Sprintf("signal typing skipped (%s)", e.reason)
+}
+
+func (e *typingSkipError) Unwrap() error {
+	return e.err
+}
+
+func (e *typingSkipError) TypingSkipReason() string {
+	return e.reason
+}
+
 // SendTyping sends an outbound Signal typing start/stop indicator.
-// Typing updates are ephemeral and skipped without blocking if signal-cli is
-// busy with another command or draining an attachment download.
+// Typing updates are strictly low-priority and non-blocking: they drop
+// immediately when signal-cli is busy, draining, or servicing real requests.
 func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
 	if b == nil {
-		return nil
+		return &typingSkipError{reason: "not_connected"}
+	}
+	b.mu.RLock()
+	connected := b.connected && !b.needsReauth && !b.upgradeRequired
+	b.mu.RUnlock()
+	if !connected {
+		return &typingSkipError{reason: "not_connected"}
 	}
 	account, err := b.usableAccount()
 	if err != nil {
-		return err
+		return &typingSkipError{reason: "not_connected", err: err}
 	}
 	recipient, isGroup, err := parseConversationTarget(conversationID)
 	if err != nil {
@@ -2925,21 +2953,18 @@ func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing b
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.receiveDraining.Load() || !b.commandMu.tryLockLowPriority() {
+		return &typingSkipError{reason: "busy"}
+	}
+	if b.receiveDraining.Load() || b.commandMu.priorityWaiters.Load() > 0 {
+		b.commandMu.Unlock()
+		return &typingSkipError{reason: "busy"}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, signalTypingCommandTimeout)
 	defer cancel()
-	lockWait := 3500 * time.Millisecond
-	if deadline, ok := callCtx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining < lockWait {
-			lockWait = remaining
-		}
-	}
-	if lockWait <= 0 {
-		return callCtx.Err()
-	}
-	drain := b.receiveDraining.started()
-	if isClosed(drain) || !b.commandMu.lockWithin(lockWait, drain) {
-		return nil
-	}
 	args := []string{"-a", account, "sendTyping"}
 	if !typing {
 		args = append(args, "-s")
