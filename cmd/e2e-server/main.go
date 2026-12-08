@@ -112,6 +112,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	if err != nil {
 		return nil, nil, err
 	}
+	// Playwright puts this fixed test token in its contexts' cookie jar, so
+	// the suite runs against the same enforced auth as a real daemon.
+	if token := strings.TrimSpace(os.Getenv("OPENMESSAGES_E2E_CONTROL_TOKEN")); token != "" {
+		if err := os.WriteFile(filepath.Join(dataDir, web.ControlTokenFile), []byte(token+"\n"), 0o600); err != nil {
+			_ = os.RemoveAll(dataDir)
+			return nil, nil, err
+		}
+	}
 	controlAuth, err := web.NewControlAuth(dataDir, logger)
 	if err != nil {
 		_ = os.RemoveAll(dataDir)
@@ -863,7 +871,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv9",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738959300000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -871,7 +879,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m9a",
 			ConversationID: "conv9",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Can you text me the gate code when you get a chance?",
 			TimestampMS:    1738958400000,
 			Status:         "delivered",
@@ -894,7 +902,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "wa1",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738960200000,
 		UnreadCount:    1,
 		SourcePlatform: "whatsapp",
@@ -903,7 +911,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10a",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Sent the menu here too in case WhatsApp is easier.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -913,7 +921,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10b",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Also, do you want me to bring dessert?",
 			TimestampMS:    1738959900000,
 			Status:         "delivered",
@@ -923,7 +931,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10media",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Lisbon photo",
 			TimestampMS:    1738960200000,
 			Status:         "delivered",
@@ -937,7 +945,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv11",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14155550999"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14155550114"}]`,
 		LastMessageTS:  1738959000000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -945,7 +953,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m11a",
 			ConversationID: "conv11",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14155550999",
+			SenderNumber:   "+14155550114",
 			Body:           "Wrong Jordan, different line.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -955,18 +963,18 @@ func seedFixture(store *db.Store) error {
 		return err
 	}
 	if err := seedSyntheticConversation(store, &db.Conversation{
-		ConversationID: "signal:+14155550333",
+		ConversationID: "signal:+14155550115",
 		Name:           "Taylor Price",
-		Participants:   `[{"name":"Taylor Price","number":"+14155550333"}]`,
+		Participants:   `[{"name":"Taylor Price","number":"+14155550115"}]`,
 		LastMessageTS:  1738959605000,
 		UnreadCount:    0,
 		SourcePlatform: "signal",
 	}, []*db.Message{
 		{
 			MessageID:      "signal:seed-1",
-			ConversationID: "signal:+14155550333",
+			ConversationID: "signal:+14155550115",
 			SenderName:     "Taylor Price",
-			SenderNumber:   "+14155550333",
+			SenderNumber:   "+14155550115",
 			Body:           "Signal is easier for me if you want to reply here.",
 			TimestampMS:    1738959605000,
 			Status:         "received",

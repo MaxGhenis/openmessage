@@ -1285,3 +1285,603 @@ func TestOrphanContactDiscoveryEnabled(t *testing.T) {
 		})
 	}
 }
+
+func singleInboxMock(convID, name string) *mockGMClient {
+	return &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{makeConv(convID, name)}},
+		},
+	}
+}
+
+func phoneLookupMock(phone, convID, name string) *mockGMClient {
+	return &mockGMClient{
+		getOrCreateResults: map[string]*gmproto.Conversation{
+			phone: makeConv(convID, name),
+		},
+	}
+}
+
+func runScriptedDeepBackfill(t *testing.T, fetchFn func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)) (*App, *scriptedCursorGM) {
+	t.Helper()
+	mock := singleInboxMock("c1", "Lisa")
+	gm := &scriptedCursorGM{mockGMClient: mock, fetchFn: fetchFn}
+	a := newTestApp(t, mock)
+	a.gmClient = gm
+	a.DeepBackfill()
+	return a, gm
+}
+
+// scriptedCursorGM records every FetchMessages cursor and delegates paging to a
+// caller-provided callback so tests can simulate mixed explicit/omitted cursors
+// and buggy server pagination responses.
+type scriptedCursorGM struct {
+	*mockGMClient
+	fetchFn func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+
+	mu      sync.Mutex
+	calls   int
+	cursors []string
+}
+
+func (g *scriptedCursorGM) FetchMessages(_ string, _ int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	if cursor == nil {
+		g.cursors = append(g.cursors, "")
+	} else {
+		g.cursors = append(g.cursors, fmt.Sprintf("%s@%d", cursor.GetLastItemID(), cursor.GetLastItemTimestamp()))
+	}
+	g.mu.Unlock()
+	return g.fetchFn(call, cursor)
+}
+
+func TestDeepBackfillSynthesizesCursorAfterExplicitCursorsStop(t *testing.T) {
+	a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		switch call {
+		case 1:
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{makeMsg("m7", "c1", "7", 700), makeMsg("m6", "c1", "6", 600)},
+				Cursor:   &gmproto.Cursor{LastItemID: "explicit_1"},
+			}, nil
+		case 2:
+			// Explicit cursor page whose own Cursor is omitted, mimicking Google
+			// Messages dropping resp.Cursor after the first few pages.
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{makeMsg("m5", "c1", "5", 500), makeMsg("m4", "c1", "4", 400)},
+			}, nil
+		case 3:
+			if cursor.GetLastItemID() != "m4" || cursor.GetLastItemTimestamp() != 400 {
+				return nil, fmt.Errorf("unexpected cursor on call 3: %+v", cursor)
+			}
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{makeMsg("m3", "c1", "3", 300), makeMsg("m2", "c1", "2", 200)},
+			}, nil
+		case 4:
+			if cursor.GetLastItemID() != "m2" || cursor.GetLastItemTimestamp() != 200 {
+				return nil, fmt.Errorf("unexpected cursor on call 4: %+v", cursor)
+			}
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+			}, nil
+		default:
+			return &gmproto.ListMessagesResponse{}, nil
+		}
+	})
+
+	wantCursors := []string{"", "explicit_1@0", "m4@400", "m2@200", "m1@100"}
+	if strings.Join(gm.cursors, ",") != strings.Join(wantCursors, ",") {
+		t.Fatalf("request cursors = %v, want %v", gm.cursors, wantCursors)
+	}
+	if got := legacyIDs(t, a, "c1"); got != "m1,m2,m3,m4,m5,m6,m7" {
+		t.Fatalf("stored IDs = %q, want m1..m7", got)
+	}
+	progress := a.GetBackfillProgress()
+	if progress.Errors != 0 || progress.MessagesFound != 7 {
+		t.Fatalf("progress = %+v, want 7 messages and 0 errors", progress)
+	}
+}
+
+func TestBackfillConversationByPhoneSynthesizesCursorWhenOmitted(t *testing.T) {
+	mock := phoneLookupMock("+14157934268", "c1", "Lisa")
+	gm := &idCursorGM{
+		mockGMClient: mock,
+		pageSize:     2,
+		all: []*gmproto.Message{
+			makeMsg("m4", "c1", "4", 300),
+			makeMsg("m3", "c1", "3", 200),
+			makeMsg("m2", "c1", "2", 200),
+			makeMsg("m1", "c1", "1", 100),
+		},
+	}
+
+	a := newTestApp(t, mock)
+	a.gmClient = gm
+	if err := a.BackfillConversationByPhone("+14157934268"); err != nil {
+		t.Fatalf("BackfillConversationByPhone: %v", err)
+	}
+
+	if want := []string{"", "m3", "m1"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+		t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+	}
+	if got := legacyIDs(t, a, "c1"); got != "m1,m2,m3,m4" {
+		t.Fatalf("stored IDs = %q, want m1,m2,m3,m4 (including same-ms tie m2)", got)
+	}
+}
+
+func TestDeepBackfillAndPhoneBackfillTerminateWithoutLooping(t *testing.T) {
+	t.Run("ignored cursor repeats oldest page", func(t *testing.T) {
+		for _, mode := range []string{"deep", "phone"} {
+			t.Run(mode, func(t *testing.T) {
+				mock := singleInboxMock("c1", "Lisa")
+				mock.getOrCreateResults = map[string]*gmproto.Conversation{
+					"+14157934268": makeConv("c1", "Lisa"),
+				}
+				mock.messages = map[string][][]*gmproto.Message{
+					"c1": {{makeMsg("m2", "c1", "2", 200), makeMsg("m1", "c1", "1", 100)}},
+				}
+				mock.fetchCalls = map[string]int{}
+
+				a := newTestApp(t, mock)
+				if mode == "deep" {
+					a.DeepBackfill()
+					progress := a.GetBackfillProgress()
+					if progress.Errors != 0 || progress.MessagesFound != 2 {
+						t.Fatalf("progress = %+v, want 2 messages and 0 errors", progress)
+					}
+				} else if err := a.BackfillConversationByPhone("+14157934268"); err != nil {
+					t.Fatalf("BackfillConversationByPhone: %v", err)
+				}
+				if got := mock.fetchCalls["c1"]; got != 2 {
+					t.Fatalf("FetchMessages calls = %d, want 2 (initial page + 1 probe)", got)
+				}
+				if got := legacyIDs(t, a, "c1"); got != "m1,m2" {
+					t.Fatalf("stored IDs = %q, want m1,m2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("no positive timestamp stops after first page", func(t *testing.T) {
+		mock := singleInboxMock("c1", "Lisa")
+		mock.messages = map[string][][]*gmproto.Message{
+			"c1": {{makeMsg("m0", "c1", "no ts", 0)}},
+		}
+		mock.fetchCalls = map[string]int{}
+		a := newTestApp(t, mock)
+		a.DeepBackfill()
+
+		if got := mock.fetchCalls["c1"]; got != 1 {
+			t.Fatalf("FetchMessages calls = %d, want 1", got)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m0" {
+			t.Fatalf("stored IDs = %q, want m0", got)
+		}
+		progress := a.GetBackfillProgress()
+		if progress.Errors != 0 || progress.MessagesFound != 1 {
+			t.Fatalf("progress = %+v, want 1 message and 0 errors", progress)
+		}
+	})
+
+	t.Run("empty non-nil cursor treated as missing cursor", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			if call == 1 {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m2", "c1", "2", 200)},
+					Cursor:   &gmproto.Cursor{},
+				}, nil
+			}
+			if call == 2 {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+					Cursor:   &gmproto.Cursor{},
+				}, nil
+			}
+			return &gmproto.ListMessagesResponse{}, nil
+		})
+
+		if want := []string{"", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m1,m2" {
+			t.Fatalf("stored IDs = %q, want m1,m2", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 2 {
+			t.Fatalf("progress = %+v, want 2 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("repeated explicit cursor stops immediately", func(t *testing.T) {
+		for _, mode := range []string{"deep", "phone"} {
+			t.Run(mode, func(t *testing.T) {
+				mock := singleInboxMock("c1", "Lisa")
+				mock.getOrCreateResults = map[string]*gmproto.Conversation{
+					"+14157934268": makeConv("c1", "Lisa"),
+				}
+				gm := &scriptedCursorGM{
+					mockGMClient: mock,
+					fetchFn: func(call int, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+						id := fmt.Sprintf("m%d", call)
+						return &gmproto.ListMessagesResponse{
+							Messages: []*gmproto.Message{makeMsg(id, "c1", id, int64(1000-call))},
+							Cursor:   &gmproto.Cursor{LastItemID: "stuck", LastItemTimestamp: 999},
+						}, nil
+					},
+				}
+				a := newTestApp(t, mock)
+				a.gmClient = gm
+				if mode == "deep" {
+					a.DeepBackfill()
+					progress := a.GetBackfillProgress()
+					if progress.Errors != 0 || progress.MessagesFound != 2 {
+						t.Fatalf("progress = %+v, want 2 messages and 0 errors", progress)
+					}
+				} else if err := a.BackfillConversationByPhone("+14157934268"); err != nil {
+					t.Fatalf("BackfillConversationByPhone: %v", err)
+				}
+				if want := []string{"", "stuck@999"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+					t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+				}
+				if got := legacyIDs(t, a, "c1"); got != "m1,m2" {
+					t.Fatalf("stored IDs = %q, want m1,m2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("repeated synthesized cursor stops cleanly", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			if call == 1 {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m2", "c1", "2", 200)},
+				}, nil
+			}
+			// Page 2 ignores synthesized cursor m2@200 and overlaps m2 while
+			// returning a newer clock-skewed message; oldestCursorAnchor must keep
+			// m2@200, which seenCursors catches immediately without looping.
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{
+					makeMsg("m_skew", "c1", "skew", 500),
+					makeMsg("m2", "c1", "2", 200),
+				},
+			}, nil
+		})
+
+		if want := []string{"", "m2@200"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m2,m_skew" {
+			t.Fatalf("stored IDs = %q, want m2,m_skew", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 2 {
+			t.Fatalf("progress = %+v, want 2 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("overlapping page with unseen zero-timestamp message anchors on raw page", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			switch call {
+			case 1:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m5", "c1", "5", 500),
+						makeMsg("m4", "c1", "4", 400),
+						makeMsg("m3", "c1", "3", 300),
+					},
+					Cursor: &gmproto.Cursor{LastItemID: "explicit_1"},
+				}, nil
+			case 2:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m4", "c1", "4", 400),
+						makeMsg("m3", "c1", "3", 300),
+						makeMsg("m2_zero", "c1", "2-zero", 0),
+					},
+				}, nil
+			case 3:
+				if cursor.GetLastItemID() != "m3" || cursor.GetLastItemTimestamp() != 300 {
+					return nil, fmt.Errorf("unexpected cursor on call 3: %+v", cursor)
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+				}, nil
+			default:
+				return &gmproto.ListMessagesResponse{}, nil
+			}
+		})
+
+		if want := []string{"", "explicit_1@0", "m3@300", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m1,m2_zero,m3,m4,m5" {
+			t.Fatalf("stored IDs = %q, want m1,m2_zero,m3,m4,m5", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 5 {
+			t.Fatalf("progress = %+v, want 5 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("overlapping page with newer clock-skewed message avoids jumping backwards", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			switch call {
+			case 1:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m3", "c1", "3", 300),
+						makeMsg("m2", "c1", "2", 200),
+					},
+					Cursor: &gmproto.Cursor{LastItemID: "explicit_1"},
+				}, nil
+			case 2:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m_skew", "c1", "skew", 500),
+						makeMsg("m3", "c1", "3", 300),
+						makeMsg("m2", "c1", "2", 200),
+					},
+				}, nil
+			case 3:
+				if cursor.GetLastItemID() != "m2" || cursor.GetLastItemTimestamp() != 200 {
+					return nil, fmt.Errorf("unexpected cursor on call 3: %+v", cursor)
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+				}, nil
+			default:
+				return &gmproto.ListMessagesResponse{}, nil
+			}
+		})
+
+		if want := []string{"", "explicit_1@0", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m1,m2,m3,m_skew" {
+			t.Fatalf("stored IDs = %q, want m1,m2,m3,m_skew", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 4 {
+			t.Fatalf("progress = %+v, want 4 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("overlapping unseen non-empty tie beats seen tie at page bottom", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			switch call {
+			case 1:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m3", "c1", "3", 300),
+						makeMsg("m2", "c1", "2", 200),
+					},
+					Cursor: &gmproto.Cursor{LastItemID: "explicit_1"},
+				}, nil
+			case 2:
+				// Unseen tie m1_tie appears before seen m2 on the raw page; fallback
+				// anchor must prefer unseen m1_tie@200 over already-seen m2@200.
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m1_tie", "c1", "1-tie", 200),
+						makeMsg("m2", "c1", "2", 200),
+					},
+				}, nil
+			case 3:
+				if cursor.GetLastItemID() != "m1_tie" || cursor.GetLastItemTimestamp() != 200 {
+					return nil, fmt.Errorf("expected unseen tie anchor m1_tie@200, got %+v", cursor)
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m0", "c1", "0", 100)},
+				}, nil
+			default:
+				return &gmproto.ListMessagesResponse{}, nil
+			}
+		})
+
+		if want := []string{"", "explicit_1@0", "m1_tie@200", "m0@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m0,m1_tie,m2,m3" {
+			t.Fatalf("stored IDs = %q, want m0,m1_tie,m2,m3", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 4 {
+			t.Fatalf("progress = %+v, want 4 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("overlapping unseen empty-ID tie does not displace seen non-empty anchor", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			switch call {
+			case 1:
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m3", "c1", "3", 300),
+						makeMsg("m2", "c1", "2", 200),
+					},
+					Cursor: &gmproto.Cursor{LastItemID: "explicit_1"},
+				}, nil
+			case 2:
+				// Unseen message has empty MessageID at 200ms; seen m2@200 on raw page
+				// must stay the fallback anchor rather than emitting LastItemID: "".
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						makeMsg("m2", "c1", "2", 200),
+						makeMsg("", "c1", "empty-tie", 200),
+					},
+				}, nil
+			case 3:
+				if cursor.GetLastItemID() != "m2" || cursor.GetLastItemTimestamp() != 200 {
+					return nil, fmt.Errorf("expected non-empty anchor m2@200, got %+v", cursor)
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+				}, nil
+			default:
+				return &gmproto.ListMessagesResponse{}, nil
+			}
+		})
+
+		if want := []string{"", "explicit_1@0", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != ",m1,m2,m3" {
+			t.Fatalf("stored IDs = %q, want ,m1,m2,m3", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 || progress.MessagesFound != 4 {
+			t.Fatalf("progress = %+v, want 4 messages and 0 errors", progress)
+		}
+	})
+
+	t.Run("same-page duplicate IDs and empty IDs", func(t *testing.T) {
+		a, gm := runScriptedDeepBackfill(t, func(call int, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			switch call {
+			case 1:
+				// Nil entry, duplicate m2, and empty-ID messages both before and after m2 at 200ms.
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						nil,
+						makeMsg("", "c1", "empty-before", 200),
+						makeMsg("m2", "c1", "2", 200),
+						makeMsg("m2", "c1", "2-dup", 200),
+						makeMsg("", "c1", "empty-after", 200),
+					},
+				}, nil
+			case 2:
+				if cursor.GetLastItemID() != "m2" || cursor.GetLastItemTimestamp() != 200 {
+					return nil, fmt.Errorf("expected non-empty anchor m2@200, got %+v", cursor)
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{makeMsg("m1", "c1", "1", 100)},
+				}, nil
+			default:
+				return &gmproto.ListMessagesResponse{}, nil
+			}
+		})
+
+		if want := []string{"", "m2@200", "m1@100"}; strings.Join(gm.cursors, ",") != strings.Join(want, ",") {
+			t.Fatalf("request cursors = %v, want %v", gm.cursors, want)
+		}
+		if got := legacyIDs(t, a, "c1"); got != ",m1,m2" {
+			t.Fatalf("stored IDs = %q, want ,m1,m2", got)
+		}
+		m2, err := a.Store.GetMessageByID("m2")
+		if err != nil || m2 == nil || m2.Body != "2" {
+			t.Fatalf("stored m2 = %+v (err=%v), want body %q without overwriting with duplicate", m2, err, "2")
+		}
+		progress := a.GetBackfillProgress()
+		if progress.Errors != 0 || progress.MessagesFound != 4 {
+			t.Fatalf("progress = %+v, want 4 messages (m2 once + 2 empty-ID + m1) and 0 errors", progress)
+		}
+	})
+}
+
+func TestBackfillConversationByPhoneErrorPropagationAndProgressIsolation(t *testing.T) {
+	t.Run("non-auth fetch error on later page preserves earlier pages and isolates progress", func(t *testing.T) {
+		mock := phoneLookupMock("+14157934268", "c1", "Lisa")
+		gm := &scriptedCursorGM{
+			mockGMClient: mock,
+			fetchFn: func(call int, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				if call == 1 {
+					return &gmproto.ListMessagesResponse{
+						Messages: []*gmproto.Message{makeMsg("m2", "c1", "2", 200)},
+					}, nil
+				}
+				return nil, fmt.Errorf("boom")
+			},
+		}
+		a := newTestApp(t, mock)
+		a.gmClient = gm
+		var convChanges int
+		var msgConv string
+		a.OnConversationsChange = func() { convChanges++ }
+		a.OnMessagesChange = func(id string) { msgConv = id }
+
+		err := a.BackfillConversationByPhone("+14157934268")
+		if err == nil || !strings.Contains(err.Error(), "fetch messages c1: boom") {
+			t.Fatalf("BackfillConversationByPhone() error = %v, want wrapped fetch error", err)
+		}
+		if got := legacyIDs(t, a, "c1"); got != "m2" {
+			t.Fatalf("stored IDs = %q, want m2 from page 1", got)
+		}
+		if convChanges != 1 || msgConv != "c1" {
+			t.Fatalf("change callbacks = (%d, %q), want (1, c1)", convChanges, msgConv)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 {
+			t.Fatalf("phone backfill mutated App.BackfillProgress: %+v", progress)
+		}
+	})
+
+	t.Run("auth error marks disconnected without mutating App.BackfillProgress", func(t *testing.T) {
+		mock := phoneLookupMock("+14157934268", "c1", "Lisa")
+		gm := &scriptedCursorGM{
+			mockGMClient: mock,
+			fetchFn: func(_ int, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+				return nil, fmt.Errorf("HTTP 401: SESSION_COOKIE_INVALID")
+			},
+		}
+		a := newTestApp(t, mock)
+		a.gmClient = gm
+		a.Connected.Store(true)
+
+		err := a.BackfillConversationByPhone("+14157934268")
+		if err == nil || !strings.Contains(err.Error(), "SESSION_COOKIE_INVALID") {
+			t.Fatalf("BackfillConversationByPhone() error = %v, want auth error", err)
+		}
+		if a.Connected.Load() {
+			t.Fatal("Google connection should be marked disconnected on 401")
+		}
+		if got := a.GoogleStatus().LastError; !strings.Contains(got, "session cookie expired") {
+			t.Fatalf("last error = %q, want session cookie expired message", got)
+		}
+		if progress := a.GetBackfillProgress(); progress.Errors != 0 {
+			t.Fatalf("phone backfill mutated App.BackfillProgress: %+v", progress)
+		}
+	})
+}
+
+func TestDeepBackfillAndPhoneBackfillStopAtPageLimit(t *testing.T) {
+	for _, mode := range []string{"deep", "phone"} {
+		t.Run(mode, func(t *testing.T) {
+			mock := singleInboxMock("c1", "Lisa")
+			mock.getOrCreateResults = map[string]*gmproto.Conversation{
+				"+14157934268": makeConv("c1", "Lisa"),
+			}
+			gm := &endlessGM{
+				mockGMClient:     mock,
+				convID:           "c1",
+				maxPages:         deepBackfillMaxPages + 10,
+				baseTS:           1_000_000,
+				includeTimestamp: true,
+			}
+			a := newTestApp(t, mock)
+			a.gmClient = gm
+
+			if mode == "deep" {
+				a.DeepBackfill()
+				progress := a.GetBackfillProgress()
+				if progress.Errors != 1 || !strings.Contains(strings.Join(progress.ErrorDetails, " "), "page limit") {
+					t.Fatalf("progress = %+v, want one page-limit error", progress)
+				}
+				if progress.MessagesFound != deepBackfillMaxPages {
+					t.Fatalf("messages found = %d, want %d", progress.MessagesFound, deepBackfillMaxPages)
+				}
+			} else {
+				err := a.BackfillConversationByPhone("+14157934268")
+				if err == nil || !strings.Contains(err.Error(), "page limit") {
+					t.Fatalf("BackfillConversationByPhone() error = %v, want page limit error", err)
+				}
+				if progress := a.GetBackfillProgress(); progress.Errors != 0 {
+					t.Fatalf("phone backfill polluted App.BackfillProgress: %+v", progress)
+				}
+			}
+			if gm.pages != deepBackfillMaxPages {
+				t.Fatalf("pages fetched = %d, want %d", gm.pages, deepBackfillMaxPages)
+			}
+			msgs, err := a.Store.GetMessagesByConversation("c1", deepBackfillMaxPages+10)
+			if err != nil {
+				t.Fatalf("GetMessagesByConversation: %v", err)
+			}
+			if len(msgs) != deepBackfillMaxPages {
+				t.Fatalf("stored messages = %d, want %d", len(msgs), deepBackfillMaxPages)
+			}
+		})
+	}
+}

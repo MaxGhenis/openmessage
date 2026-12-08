@@ -34,7 +34,10 @@ before touching anything. The traps that cost the most:
   stale** store. Point CLI tools at the app dir for live data.
 - **Read live messages via the HTTP API** (`/api/conversations/<id>/messages`,
   `/api/search`, `/api/status`) — the app holds the WAL'd DB, so a direct
-  `sqlite3` reader hits "unable to open database file (14)".
+  `sqlite3` reader hits "unable to open database file (14)". Every `/api/`
+  request needs the control token (`control.token` in the app's data dir) or
+  gets `401`; send it from stdin with the runbook's `om_curl` helper, never on
+  a command line.
 - **Re-pairing Google Messages:** QR is dead; use Google Account pairing:
   with the user at the phone, quit the app and run
   `OPENMESSAGES_DATA_DIR=... openmessage pair --google-chrome` (reads the
@@ -92,10 +95,15 @@ it (an older one reports the store as newer than supported; a newer one asks
 you to reopen the app). So on a macOS app install, `/usr/local/bin/openmessage`
 should be a symlink to the app bundle's binary (see the runbook's "MCP config").
 Opening the legacy store still writes: `db.New` runs `migrate()` on every open,
-which drops and recreates three `contact_avatars` indexes, keeps one row of
-each group of Signal rows that share a conversation, sender and timestamp and
-deletes the rest, and repopulates the FTS index when its row count differs
-from `messages`.
+which drops and recreates three `contact_avatars` indexes. It also keeps one
+row of each group of Signal rows that share a conversation, sender and
+timestamp and deletes the rest with their search index entries (with no group
+to clean, it only reads), and it rebuilds the FTS index in one transaction
+when the index's row count differs from `messages`. Every legacy write path
+keeps the index in step, so that rebuild means something else, such as an
+older build, changed `messages`. The Signal Desktop importer skips a message
+that the cleanup would delete (`SignalDuplicateWouldBeDropped`), so its
+30-minute full rescan doesn't re-add rows for the next open to delete.
 
 `read` resolves each hit's sender (name → number → conversation id) so results
 are legible without a second lookup, and accepts
@@ -120,8 +128,9 @@ openmessage import whatsapp /path/to/chat.txt --name "Your Name"
 sync loops, or schedulers — the app daemon owns all live connections (two
 processes sharing WhatsApp/signal-cli credentials log each other out). Reads
 come from the local store (v2 when the daemon reports v2-primary for the same
-data dir); sends, reactions, and `get_status` route through the running
-daemon's HTTP API (`internal/localapi`) with the CLI's daemon-truth semantics.
+data dir); sends, reactions, transcripts, and `get_status` route through the
+running daemon's HTTP API (`internal/localapi`) with the CLI's daemon-truth
+semantics.
 The client opens the store via `app.NewClient`, which skips the startup repair
 sweeps — those stay daemon-owned, so N concurrent sessions don't each burst
 repair writes into the live `messages.db`.
@@ -150,6 +159,41 @@ mode this prevents and the `~/.mcp.json` recipe.
   copy under the export root; an attachment its platform can no longer
   deliver comes back as "attachment unavailable" with the reason
 
+A read or discovery tool result that includes text read back from stored
+messages, imports, or thread/contact metadata (bodies, transcripts, story
+quotes, top phrases, and listed conversation/contact/route names from
+`list_conversations`, `list_contacts`, and `resolve_contact_routes`) starts
+with `messagePreamble` (internal/tools/tools.go), the untrusted-content
+warning, before any header. A structured payload that includes such text sets
+`contains_untrusted_text: true`, and `structuredResult` then adds
+`untrusted_content_warning`, the same wording, as the payload's first JSON
+field: some MCP clients, Claude Code among them, give the model only the
+structured content. Send tools (`send_message`, `send_to_conversation`,
+`send_media_to_conversation`, `send_group_message`) return confirmation
+metadata without echoing message bodies (they still echo the target
+conversation name for routing confirmation, and `generate_viz`/`render_story`
+include matched conversation names in their output-file summary). Errors keep
+message text out instead: a failed Signal receive's `last_error` (shown by
+`get_status` and `/api/status`) reads diagnostics from `stderr` separately
+from `stdout` envelopes, and a Signal Desktop import error leaves out the
+export.
+
+`internal/tools/untrusted_preamble_test.go` enforces this. It seeds a marker
+that only senders wrote in legacy and v2 message bodies, a transcript, an
+import file, attachment bytes and the Google transport's latest-message
+preview. It calls every tool in seven registration shapes: legacy, v2-primary,
+client, client v2-primary, client-live (a running app scripted in memory), v2
+outbox and v2 outbox primary; the v2-primary shapes read through `v2read`, as
+production does. It fails if a result carries the marker without the preamble,
+or structured content carries it without the warning field first. A tool the
+test expects to succeed in a shape must also show its success text, so an
+early empty result can't pass for a clean one: sends in legacy, v2-primary,
+client-live and both outbox shapes (the legacy group send calls the Google
+client directly, so only the outbox shapes reach it, and client mode refuses
+group sends), and reactions in legacy, client-live and both outbox shapes. It
+also fails if a tool registered in any shape has no entry in its argument
+table, so give each new tool an entry.
+
 Optional API story generation uses `claude-sonnet-5-5` with medium effort and
 a 16,000-token limit when the caller supplies an Anthropic API key. Without a
 key, or if the API fails or refuses the request, it generates a local
@@ -165,8 +209,19 @@ local time on every surface (CLI, HTTP, MCP) via `db.ParseDayBound`, and the
 range tool labels rows in that same local time. The stats/story/viz tools
 (`conversation_stats`, `generate_story`,
 `person_stats`, `generate_person_story`, `generate_viz`, `render_story`) still
-load full histories from the legacy store, which froze at cutover, so they
-return an error naming the working read tools instead.
+load full histories from the legacy store, so on v2-primary they return an
+error naming the working read tools instead. The message-read tools stopped
+reading that store at cutover, though the web UI's People view still does,
+and the store did not freeze: live transports, local imports and the web UI
+keep writing it, no projector mirrors v2 into it, and it differs from v2 in
+both directions (runbook: "The legacy store keeps taking writes on
+v2-primary"). `set_message_transcript` refuses on v2-primary too: transcripts
+live only in the legacy store (the v2 store has no place for them, and
+`migrate` counts and drops them), and the only places that show a transcript,
+the message-read tools and the web UI's conversation view, read v2 there. The
+People view reads legacy messages but never shows a transcript. In client mode
+on a legacy-primary install the tool saves through the app's
+`POST /api/transcript`.
 
 ### HTTP API
 
@@ -215,6 +270,11 @@ return an error naming the working read tools instead.
   `idempotency_key` required), returns the outbox submission immediately.
   Details: [docs/agent-runbook.md](docs/agent-runbook.md) ("Reactions on
   v2-primary go through the outbox").
+- `POST /api/transcript` — `{message_id, transcript, model?}` saves a
+  transcript in the legacy store (an empty transcript clears it, an omitted
+  model keeps the stored one) and answers with `transcript_model`, the model
+  the message now carries. A v2-primary daemon answers 409: the v2 store keeps
+  no transcripts.
 
 ### Schema
 
