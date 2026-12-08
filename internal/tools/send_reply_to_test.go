@@ -728,6 +728,9 @@ func TestSendMessageReplyToID(t *testing.T) {
 		mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"v2_send": true, "v2_primary": true})
 		})
+		mux.HandleFunc("/api/new-conversation", func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"conversation_id": "0123456789abcdef0123456789abcdef", "source_platform": "whatsapp"})
+		})
 		mux.HandleFunc("/api/v1/outbox/messages", func(w http.ResponseWriter, r *http.Request) {
 			var request map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {

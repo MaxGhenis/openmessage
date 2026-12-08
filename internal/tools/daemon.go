@@ -317,6 +317,9 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
+		if replyToID != "" && !status.SendsViaOutbox() {
+			return errorResult(legacyDaemonReplyRefusal), nil
+		}
 		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
 			conversationID = ""
 		}
@@ -335,9 +338,6 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message, replyToID), nil
-		}
-		if replyToID != "" {
-			return errorResult(legacyDaemonReplyRefusal), nil
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
