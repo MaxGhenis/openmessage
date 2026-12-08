@@ -319,6 +319,20 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			s.clock.Now().Add(s.retryDelay),
 		)
 	}
+	if replySend != nil && replySend.progress == sendUnsent {
+		return s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			replyTargetUnsentCode,
+			fmt.Errorf(
+				"the message this reply targets has not been sent yet (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
+			s.unsentTargetRetryAt(replySend.row),
+		)
+	}
 	if replySend != nil && replySend.progress == sendNeverSent {
 		return s.rejectPreCall(
 			ctx,
@@ -504,6 +518,20 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			code,
 			err,
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if replySend != nil && replySend.progress == sendUnsent {
+		return s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			replyTargetUnsentCode,
+			fmt.Errorf(
+				"the message this reply targets has not been sent yet (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
+			s.unsentTargetRetryAt(replySend.row),
 		)
 	}
 	if replySend != nil && replySend.progress == sendNeverSent {
@@ -1035,6 +1063,10 @@ const reactionTargetNeverSentCode = "reaction_target_never_sent"
 // replyTargetNeverSentCode is the error code of a reply rejected before the
 // transport call because its quoted message's send was canceled or rejected.
 const replyTargetNeverSentCode = "reply_target_never_sent"
+
+// replyTargetUnsentCode is the error code of a reply held before the transport
+// call because its quoted message's send has not been dispatched yet.
+const replyTargetUnsentCode = "reply_target_unsent"
 
 // provisionalTargetWindow is how long after its send went out an own message
 // still named by that send's request ID may yet be renamed by the echo that

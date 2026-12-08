@@ -328,6 +328,17 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
 			conversationID = ""
 		}
+		if replyToID != "" && status.V2Primary && platform != "sms" && options.Reads != nil {
+			existing, err := options.Reads.GetConversation(conversationID)
+			if err != nil {
+				return errorResult(fmt.Sprintf("resolve %s conversation for %s: %v", platform, recipient, err)), nil
+			}
+			if existing == nil {
+				return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+			}
+			conversationID = strings.TrimSpace(existing.ConversationID)
+			ensureRecipient = ""
+		}
 		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
 			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
 			if err != nil {

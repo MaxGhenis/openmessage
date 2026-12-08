@@ -210,6 +210,51 @@ func TestReplyToNeverSentOwnMessageIsRejectedBeforeTransport(t *testing.T) {
 	}
 }
 
+func TestReplyToUnsentFutureScheduledSendIsHeldBeforeTransport(t *testing.T) {
+	clock := newManualClock(messagingTestTime)
+	store := openMessagingTestStore(t, clock.Now())
+	text := &scriptedTextSender{steps: []sendStep{
+		{result: bridge.SendResult{RemoteMessageID: "1700000000900"}},
+		{result: bridge.SendResult{RemoteMessageID: "1700000000901"}},
+	}}
+	registry := newScriptedRegistry("reply-held-unsent", text)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, clock)
+
+	scheduledCmd := testCommonCommand("reply-held-quoted")
+	scheduledCmd.NotBefore = clock.Now().Add(time.Minute)
+	quoted := mustSendText(t, service, SendTextCommand{
+		CommonCommand: scheduledCmd,
+		Body:          "scheduled for later",
+	})
+	// Reply is immediately due while quoted send is still unsent.
+	reply := mustSendText(t, service, SendTextCommand{
+		CommonCommand:    testCommonCommand("reply-held-now"),
+		Body:             "immediate reply to future send",
+		ReplyToMessageID: quoted.LocalMessageID,
+	})
+	if processed, err := service.DispatchDue(context.Background(), 4); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(while quoted unsent) = %d, %v; want 1, nil", processed, err)
+	}
+	if got := text.requestCount(); got != 0 {
+		t.Fatalf("transport calls while quoted send is unsent = %d, want 0", got)
+	}
+	row := mustOutboxItem(t, service, reply.OutboxID)
+	if row.State != sqlite.OutboxNotDispatched || row.ErrorCode == nil || *row.ErrorCode != replyTargetUnsentCode || row.AttemptCount != 0 {
+		t.Fatalf("reply row while quoted unsent = %+v, want not_dispatched uncalled (%s)", row, replyTargetUnsentCode)
+	}
+
+	// Once the quoted send dispatches, the held reply dispatches with the confirmed remote ID.
+	clock.Advance(2 * time.Minute)
+	if processed, err := service.DispatchDue(context.Background(), 4); err != nil || processed != 2 {
+		t.Fatalf("DispatchDue(after scheduled time) = %d, %v; want 2, nil", processed, err)
+	}
+	requests := text.snapshotRequests()
+	if len(requests) != 2 || requests[1].ReplyTo == nil || requests[1].ReplyTo.RemoteID != "1700000000900" {
+		t.Fatalf("requests after quoted confirmed = %+v, want reply quoting 1700000000900", requests)
+	}
+}
+
 func TestReplyToRemoteIDTheStoreLacksStaysBare(t *testing.T) {
 	clock := newManualClock(messagingTestTime)
 	store := openMessagingTestStore(t, clock.Now())

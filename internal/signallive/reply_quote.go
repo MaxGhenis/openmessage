@@ -102,7 +102,7 @@ func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, er
 	if reply.SentAt.IsZero() {
 		return b.signalQuoteArgs(reply.RemoteID, account)
 	}
-	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)
+	legacyMsg, err := b.lookupLegacyReplyTarget(reply.RemoteID)
 	if err != nil {
 		// A failed lookup is not an absent row: quoting from the mirror's
 		// description instead would name this account as the author of an
@@ -110,25 +110,30 @@ func (b *Bridge) replyQuoteArgs(reply ReplyTarget, account string) ([]string, er
 		// always did.
 		return nil, err
 	}
-	if held {
-		return b.signalQuoteArgs(reply.RemoteID, account)
+	if legacyMsg != nil {
+		return QuoteArgs(legacyReplyTarget(legacyMsg), account, b.resolveContactAddressForRequest)
 	}
 	return QuoteArgs(reply, account, b.resolveContactAddressForRequest)
 }
 
-// holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message
-// ID whose row the legacy lookup can quote. A lookup that fails (as opposed
-// to finding no row) is returned as an error.
-func (b *Bridge) holdsLegacyReplyTarget(remoteID string) (bool, error) {
+// lookupLegacyReplyTarget returns the legacy Signal message row when remoteID
+// is a legacy Signal message ID ("signal:" prefix) whose row is present and
+// usable. A lookup that fails (as opposed to finding no row) is returned as an
+// error. Using the returned row directly avoids a TOCTOU race if signal dedupe
+// removes the legacy row between two lookups.
+func (b *Bridge) lookupLegacyReplyTarget(remoteID string) (*db.Message, error) {
 	remoteID = strings.TrimSpace(remoteID)
 	if b == nil || b.store == nil || !strings.HasPrefix(remoteID, "signal:") {
-		return false, nil
+		return nil, nil
 	}
 	target, err := b.store.GetMessageByID(remoteID)
 	if err != nil {
-		return false, fmt.Errorf("look up Signal reply target %q: %w", remoteID, err)
+		return nil, fmt.Errorf("look up Signal reply target %q: %w", remoteID, err)
 	}
-	return target != nil && target.SourcePlatform == "signal" && target.TimestampMS != 0, nil
+	if target != nil && target.SourcePlatform == "signal" && target.TimestampMS != 0 {
+		return target, nil
+	}
+	return nil, nil
 }
 
 // legacyReplyTarget describes a legacy Signal row for QuoteArgs exactly as the

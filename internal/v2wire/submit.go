@@ -239,9 +239,18 @@ func mirrorReplyCandidateIDs(
 		return nil
 	}
 	candidates := []string{mirrorReplyMessageID(accountID, conversationID, trimmed)}
-	if msgRepo, err := sqlite.NewMessageRepository(store, time.Now); err == nil {
-		if existing, err := msgRepo.GetMessageByRemote(ctx, accountID, conversationID, trimmed); err == nil && existing.MessageID != candidates[0] {
-			candidates = append(candidates, existing.MessageID)
+	remoteCandidate := trimmed
+	if accountID == whatsappAccountID {
+		if !strings.HasPrefix(trimmed, "whatsapp:") {
+			return candidates
+		}
+		remoteCandidate = strings.TrimPrefix(trimmed, "whatsapp:")
+	}
+	if remoteCandidate != "" {
+		if msgRepo, err := sqlite.NewMessageRepository(store, time.Now); err == nil {
+			if existing, err := msgRepo.GetMessageByRemote(ctx, accountID, conversationID, remoteCandidate); err == nil && existing.MessageID != candidates[0] {
+				candidates = append(candidates, existing.MessageID)
+			}
 		}
 	}
 	return candidates
@@ -368,8 +377,7 @@ func lookupExistingOutboxForUnavailableReply(
 	kind sqlite.OutboxKind,
 	idempotencyKey string,
 ) (sqlite.OutboxItem, bool, error) {
-	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if idempotencyKey == "" {
+	if strings.TrimSpace(idempotencyKey) == "" {
 		return sqlite.OutboxItem{}, false, nil
 	}
 	outboxRepo, err := sqlite.NewOutboxRepository(store, time.Now)
