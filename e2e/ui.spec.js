@@ -778,7 +778,7 @@ test('extracts full https URL for social preview card with trailing punctuation'
       body: `${tag} Check https://example.com/story.`,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
+      sender_number: '+14155550105',
     },
   });
 
@@ -809,7 +809,7 @@ test('linkifies http, https, www, ports, query strings, and parentheses while sk
       ].join(' '),
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
+      sender_number: '+14155550105',
     },
   });
 
@@ -854,7 +854,7 @@ test('linkifies http, https, www, ports, query strings, and parentheses while sk
       body: `${tag} non-urls: https:// and http:// and https://. and foo@example.com and john.doe@www.example.com and foo_bar.com`,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
+      sender_number: '+14155550105',
     },
   });
 
@@ -905,7 +905,7 @@ test('copies and opens full URLs from message context menu including clicked lin
       body: `${tag} first ${firstURL}, second ${secondURL}.`,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
+      sender_number: '+14155550105',
     },
   });
 
@@ -944,7 +944,7 @@ test('copies and opens full URLs from message context menu including clicked lin
       body: `${tag} bare https:// only`,
       conversation_id: 'conv1',
       sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
+      sender_number: '+14155550105',
     },
   });
   const bareMsg = page.locator('#messages-area .msg').filter({ hasText: `${tag} bare` }).last();
@@ -3914,7 +3914,7 @@ test('prunes a UUID OUTGOING_SENDING media placeholder in a short thread even wh
     await expect(placeholderMsg.locator('img')).toBeVisible();
 
     phase = 'confirmed';
-    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', baseTS + 1000);
+    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', baseTS + 1000);
 
     const confirmedMsg = page.locator(`#messages-area .msg[data-msg-id="${confirmedID}"]`);
     await expect(confirmedMsg).toHaveCount(1);
@@ -4085,11 +4085,11 @@ test('does not resurrect a pruned UUID placeholder when an older in-flight poll 
     });
 
     holdNextSendingPoll = true;
-    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', baseTS + 100);
+    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', baseTS + 100);
     await expect.poll(() => heldStalePoll).toBe(true);
 
     phase = 'confirmed';
-    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', baseTS + 600);
+    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', baseTS + 600);
     await expect(confirmedMsg).toHaveCount(1);
     await expect(placeholderMsg).toHaveCount(0);
 
@@ -4152,7 +4152,7 @@ test('treats OUTGOING_FAILED messages mentioning sending as failed rather than t
     await expect(failedMsgLocator.locator('.msg-status.status-sending')).toHaveCount(0);
 
     phase = 'poll';
-    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', baseTS + 1000);
+    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', baseTS + 1000);
 
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-later-msg-1"]')).toHaveCount(1);
     await expect(failedMsgLocator).toHaveCount(1);
@@ -4533,7 +4533,7 @@ test('does not wipe rendered thread or leak aria-busy when a concurrent poll fai
     await expect.poll(() => sawReset).toBe(true);
 
     holdDelayedPoll = true;
-    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now() + 500);
+    await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', Date.now() + 500);
     await expect.poll(() => sawDelayedPoll).toBe(true);
 
     // Initial reset succeeds first and clears aria-busy.
@@ -5283,7 +5283,7 @@ test('retries transient avatar 503 failures and hydrates reused sidebar row and 
   await page.route('**/api/avatar?*', async (route) => {
     const url = new URL(route.request().url());
     const phone = url.searchParams.get('phone') || '';
-    if (phone.includes('4155551234') || url.searchParams.get('source') === 'sms') {
+    if (phone.includes('4155550105') || url.searchParams.get('source') === 'sms') {
       avatarRequests += 1;
       if (avatarMode === '503') {
         await route.fulfill({ status: 503, body: 'avatar service warming up' });
@@ -5644,7 +5644,7 @@ test('resets header avatar backoff when switching contacts and applies valid pol
   await page.route('**/api/avatar?*', async (route) => {
     const url = new URL(route.request().url());
     const phone = url.searchParams.get('phone') || '';
-    if (phone.includes('4155551234') || !allowDavidAvatar) {
+    if (phone.includes('4155550105') || !allowDavidAvatar) {
       await route.fulfill({ status: 503, body: 'avatar service temporarily down' });
       return;
     }
