@@ -895,7 +895,8 @@ html, body {
   display: flex;
   flex-direction: column;
   background: var(--bg-deep);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .chat-header {
@@ -1240,7 +1241,8 @@ html, body {
 }
 
 .messages-area {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 24px 28px;
@@ -2219,15 +2221,15 @@ html, body {
 .schedule-btn svg { width: 20px; height: 20px; }
 .schedule-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
 .schedule-btn:disabled { opacity: 0.4; cursor: default; }
-.scheduled-strip { display: flex; flex-direction: column; gap: 6px; padding: 0 16px 6px; }
+.scheduled-strip { display: flex; flex-direction: column; flex-shrink: 0; min-width: 0; max-height: min(120px, 24vh); overflow-y: auto; gap: 6px; padding: 0 16px 6px; }
 .scheduled-strip:empty { display: none; padding: 0; }
-.scheduled-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--border-accent); border-radius: 12px; background: var(--accent-dim); }
+.scheduled-item { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 12px; border: 1px solid var(--border-accent); border-radius: 12px; background: var(--accent-dim); }
 .scheduled-item > svg { width: 15px; height: 15px; color: var(--accent); flex: 0 0 auto; }
 .scheduled-item.failed { border-color: rgba(229, 72, 77, 0.4); background: rgba(229, 72, 77, 0.1); }
 .scheduled-item.failed > svg { color: #ff6b6b; }
 .scheduled-item-body { flex: 1; min-width: 0; }
 .scheduled-item-text { color: var(--text-primary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.scheduled-item-when { color: var(--text-muted); font-size: 11px; margin-top: 2px; }
+.scheduled-item-when { color: var(--text-muted); font-size: 11px; margin-top: 2px; max-width: 100%; overflow-wrap: anywhere; }
 .scheduled-item.failed .scheduled-item-when { color: #ff6b6b; }
 .scheduled-item-cancel { background: none; border: 0; color: var(--text-muted); cursor: pointer; font-size: 17px; line-height: 1; padding: 2px 6px; }
 .scheduled-item-cancel:hover { color: var(--text-primary); }
@@ -4360,6 +4362,7 @@ body::after {
   position: fixed;
   z-index: 2000;
   min-width: 220px;
+  max-width: calc(100vw - 16px);
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -5094,9 +5097,22 @@ body::after {
   background: var(--bg-hover);
 }
 
-.compose-bar {
+.compose-accessories {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.compose-bar {
+  position: relative;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
   align-items: stretch;
   gap: 12px;
   margin: 16px 24px;
@@ -5141,9 +5157,11 @@ body::after {
 .attach-btn,
 .gif-compose-btn,
 .emoji-compose-btn,
+.schedule-btn,
 .send-btn {
   width: 46px;
   height: 46px;
+  padding: 0;
   border-radius: 12px;
   flex: 0 0 46px;
 }
@@ -5151,6 +5169,7 @@ body::after {
 .attach-btn:disabled,
 .gif-compose-btn:disabled,
 .emoji-compose-btn:disabled,
+.schedule-btn:disabled,
 .send-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -5158,7 +5177,8 @@ body::after {
 
 .attach-btn,
 .gif-compose-btn,
-.emoji-compose-btn {
+.emoji-compose-btn,
+.schedule-btn {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   color: var(--text-secondary);
@@ -5169,9 +5189,10 @@ body::after {
   margin-left: -6px;
 }
 
-.attach-btn:hover,
-.gif-compose-btn:hover,
-.emoji-compose-btn:hover {
+.attach-btn:hover:not(:disabled),
+.gif-compose-btn:hover:not(:disabled),
+.emoji-compose-btn:hover:not(:disabled),
+.schedule-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
@@ -5198,7 +5219,7 @@ body::after {
   bottom: calc(100% + 8px);
   z-index: 70;
   max-width: none;
-  max-height: min(360px, calc(100vh - 180px));
+  max-height: min(360px, var(--compose-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
 }
 
@@ -5222,7 +5243,7 @@ body::after {
   display: none;
   width: min(720px, calc(100% - 70px));
   max-width: calc(100% - 16px);
-  max-height: min(520px, calc(100vh - 220px));
+  max-height: min(520px, var(--compose-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -5446,16 +5467,8 @@ body::after {
 }
 
 @media (max-width: 520px) {
-  .thread-search-results,
-  .gif-compose-panel {
+  .thread-search-results {
     width: min(320px, calc(100vw - 32px));
-  }
-
-  .compose-emoji-panel,
-  .gif-compose-panel {
-    left: 0;
-    right: 0;
-    width: auto;
   }
 }
 
@@ -5672,6 +5685,7 @@ body::after {
   }
 
   .app {
+    grid-template-columns: minmax(0, 1fr);
     height: 100vh;
     border-radius: 0;
   }
@@ -5776,9 +5790,24 @@ body::after {
   container-name: chat-pane;
 }
 
+.connection-banner-copy,
+.thread-feedback {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .reply-indicator .reply-preview,
 .attach-preview .attach-name {
   min-width: 0;
+}
+
+.chat-header,
+.reply-indicator,
+.attach-preview,
+.schedule-custom,
+.connection-banner,
+.thread-feedback {
+  flex-shrink: 0;
 }
 
 .reply-indicator .reply-close,
@@ -5788,27 +5817,13 @@ body::after {
   flex-shrink: 0;
 }
 
-.schedule-btn {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 42px;
-  padding: 0;
-  border-radius: 12px;
-}
-
 .schedule-custom input {
   min-width: 0;
   max-width: 100%;
-  flex: 1 1 180px;
+  flex: 1 1 170px;
 }
 
-@media (max-width: 768px) {
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@container chat-pane (max-width: 560px) {
+@container chat-pane (max-width: 580px) {
   .chat-header,
   .messages-area {
     padding-left: 14px;
@@ -5817,6 +5832,11 @@ body::after {
 
   .reply-indicator {
     padding: 8px 12px;
+  }
+
+  .connection-banner {
+    flex-wrap: wrap;
+    gap: 8px 12px;
   }
 
   .connection-banner,
@@ -5872,12 +5892,19 @@ body::after {
 
   .attach-btn,
   .gif-compose-btn,
-  .emoji-compose-btn {
-    order: 1;
+  .emoji-compose-btn,
+  .schedule-btn,
+  .send-btn {
     width: 40px;
     height: 40px;
     flex: 0 0 40px;
     border-radius: 10px;
+  }
+
+  .attach-btn,
+  .gif-compose-btn,
+  .emoji-compose-btn {
+    order: 1;
   }
 
   .attach-btn + .gif-compose-btn,
@@ -5888,18 +5915,10 @@ body::after {
   .schedule-btn {
     order: 2;
     margin-left: auto;
-    width: 40px;
-    height: 40px;
-    flex: 0 0 40px;
-    border-radius: 10px;
   }
 
   .send-btn {
     order: 3;
-    width: 40px;
-    height: 40px;
-    flex: 0 0 40px;
-    border-radius: 10px;
   }
 
   .compose-emoji-panel,
@@ -5911,7 +5930,7 @@ body::after {
   }
 
   .gif-compose-panel {
-    max-height: min(440px, calc(100vh - 190px));
+    max-height: min(440px, var(--compose-popover-max-height, calc(100vh - 260px)));
   }
 
   .gif-favorites-grid,
@@ -5936,14 +5955,72 @@ body::after {
   }
 
   .reply-indicator,
-  .schedule-custom {
-    padding-left: 10px;
-    padding-right: 10px;
-  }
-
+  .schedule-custom,
   .scheduled-strip {
     padding-left: 10px;
     padding-right: 10px;
+  }
+}
+
+@media (max-height: 500px) {
+  .chat-header {
+    padding-top: 6px;
+    padding-bottom: 6px;
+    gap: 6px 10px;
+  }
+
+  .messages-area {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .connection-banner {
+    margin-top: 6px;
+    padding: 6px 10px;
+  }
+
+  .thread-feedback {
+    margin-top: 6px;
+    padding: 6px 10px;
+  }
+
+  .reply-indicator {
+    padding-top: 5px;
+    padding-bottom: 5px;
+  }
+
+  .attach-preview {
+    padding-top: 6px;
+  }
+
+  .attach-preview img {
+    max-height: 44px;
+    max-width: 64px;
+  }
+
+  .scheduled-strip {
+    max-height: 84px;
+    padding-bottom: 4px;
+  }
+
+  .schedule-custom {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .compose-bar {
+    margin-top: 6px;
+    margin-bottom: 6px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    gap: 6px;
+  }
+
+  .compose-input {
+    min-height: 36px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    max-height: min(96px, 24vh);
   }
 }
 
@@ -6239,21 +6316,23 @@ body::after {
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
     <div class="messages-area" id="messages-area" style="display:none"></div>
-    <div class="reply-indicator" id="reply-indicator">
-      <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
-      <button class="reply-close" id="reply-close" aria-label="Cancel reply">&times;</button>
-    </div>
-    <div class="attach-preview" id="attach-preview">
-      <img id="attach-thumb" alt="Preview">
-      <span class="attach-name" id="attach-name"></span>
-      <button class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
-    </div>
-    <div class="scheduled-strip" id="scheduled-strip"></div>
-    <div class="schedule-custom" id="schedule-custom" hidden>
-      <label for="schedule-custom-input">Send at</label>
-      <input type="datetime-local" id="schedule-custom-input">
-      <button class="cd-btn primary" id="schedule-custom-go">Schedule</button>
-      <button class="cd-btn" id="schedule-custom-cancel" type="button">Cancel</button>
+    <div class="compose-accessories" id="compose-accessories">
+      <div class="reply-indicator" id="reply-indicator">
+        <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
+        <button class="reply-close" id="reply-close" aria-label="Cancel reply">&times;</button>
+      </div>
+      <div class="attach-preview" id="attach-preview">
+        <img id="attach-thumb" alt="Preview">
+        <span class="attach-name" id="attach-name"></span>
+        <button class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
+      </div>
+      <div class="scheduled-strip" id="scheduled-strip"></div>
+      <div class="schedule-custom" id="schedule-custom" hidden>
+        <label for="schedule-custom-input">Send at</label>
+        <input type="datetime-local" id="schedule-custom-input">
+        <button class="cd-btn primary" id="schedule-custom-go">Schedule</button>
+        <button class="cd-btn" id="schedule-custom-cancel" type="button">Cancel</button>
+      </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
       <div class="compose-row">
@@ -6510,6 +6589,7 @@ body::after {
   const $bulkMoveBtn = document.getElementById('bulk-move-btn');
   const $bulkCancelBtn = document.getElementById('bulk-cancel-btn');
   const $emptyState = document.getElementById('empty-state');
+  const $chatPane = document.getElementById('chat-pane');
   const $chatHeader = document.getElementById('chat-header');
   const $chatHeaderAvatar = document.getElementById('chat-header-avatar');
   const $chatHeaderName = document.getElementById('chat-header-name');
@@ -6530,6 +6610,7 @@ body::after {
   const $composeEmojiPanel = document.getElementById('compose-emoji-panel');
   const $sendBtn = document.getElementById('send-btn');
   const $scheduleBtn = document.getElementById('schedule-btn');
+  const $composeAccessories = document.getElementById('compose-accessories');
   const $scheduledStrip = document.getElementById('scheduled-strip');
   const $scheduleCustom = document.getElementById('schedule-custom');
   const $scheduleCustomInput = document.getElementById('schedule-custom-input');
@@ -9627,9 +9708,12 @@ body::after {
           ? 'Reconnect WhatsApp to send GIFs on this route'
           : 'GIFs unavailable on this route');
     }
-    if ($composeGifPanel && !$composeGifPanel.hidden && $composeGifPanel.dataset.hydrated === 'true') {
+    if ($composeGifPanel && $composeGifPanel.classList.contains('show') && $composeGifPanel.dataset.hydrated === 'true') {
       renderGifFavorites();
-      renderComposeGifs(gifResults);
+      // Preserve in-flight loading or failure status in #compose-gif-status instead of overwriting with "No GIFs found."
+      if ($composeGifPanel.dataset.loaded === 'true' && !gifLoading && !gifLoadFailed) {
+        renderComposeGifs(gifResults);
+      }
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
     if (!canQueueMedia && pendingFile) {
@@ -10185,6 +10269,15 @@ body::after {
     const menuHeight = $contextMenu.offsetHeight || 220;
     const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
     const maxTop = Math.max(8, window.innerHeight - menuHeight - 8);
+    if (context && context.anchorAbove) {
+      const anchor = context.anchorAbove;
+      const targetX = Math.min(Math.max(8, anchor.right - menuWidth), maxLeft);
+      const aboveY = anchor.top - menuHeight - 8;
+      const targetY = aboveY >= 8 ? aboveY : Math.min(Math.max(8, anchor.bottom + 8), maxTop);
+      $contextMenu.style.left = `${targetX}px`;
+      $contextMenu.style.top = `${targetY}px`;
+      return;
+    }
     $contextMenu.style.left = `${Math.min(Math.max(8, x), maxLeft)}px`;
     $contextMenu.style.top = `${Math.min(Math.max(8, y), maxTop)}px`;
   }
@@ -10662,16 +10755,32 @@ body::after {
 
   async function fetchJSON(url, options = {}) {
     const timeoutMs = options && typeof options.timeoutMs === 'number' ? options.timeoutMs : 0;
+    const externalSignal = options && options.signal ? options.signal : null;
     const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let onExternalAbort = null;
+    if (controller && externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const fetchOpts = controller
+      ? { signal: controller.signal }
+      : (externalSignal ? { signal: externalSignal } : undefined);
     try {
-      const r = await fetch(API + url, controller ? { signal: controller.signal } : undefined);
+      const r = await fetch(API + url, fetchOpts);
       if (!r.ok) throw new Error(await responseError(r));
       return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
     } finally {
       if (timeoutID !== null) clearTimeout(timeoutID);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -11500,6 +11609,7 @@ body::after {
     }
     $threadFeedback.textContent = '';
     $threadFeedback.classList.remove('active');
+    refreshOpenComposePopoverBounds();
   }
 
   function showThreadFeedback(message, context = 'request') {
@@ -11510,6 +11620,7 @@ body::after {
     }
     $threadFeedback.textContent = message;
     $threadFeedback.classList.add('active');
+    refreshOpenComposePopoverBounds();
     threadFeedbackTimer = setTimeout(() => {
       clearThreadFeedback();
     }, 6000);
@@ -12904,9 +13015,11 @@ body::after {
     el.querySelector('.action-react').addEventListener('click', (e) => {
       e.stopPropagation();
       const currentMsg = el._renderedMessage || message;
-      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
       const picker = document.getElementById('emoji-' + currentMsg.MessageID);
-      if (picker) picker.classList.toggle('show');
+      const wasOpen = picker && picker.classList.contains('show');
+      closeAllEmojiPanels();
+      closeComposeGifPanel();
+      if (picker && !wasOpen) picker.classList.add('show');
     });
     el.querySelector('.action-reply').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -13961,6 +14074,7 @@ body::after {
       clearAttachment();
     }
     clearReply();
+    hideScheduleCustom();
     autoResize();
 
     try {
@@ -14204,12 +14318,30 @@ body::after {
     return sameConversation;
   }
 
+  function syncComposePopoverBounds() {
+    if (!$composeBar || !$chatPane) return;
+    const barRect = $composeBar.getBoundingClientRect();
+    const paneRect = $chatPane.getBoundingClientRect();
+    if (!barRect.height || !paneRect.height) return;
+    const availableAbove = Math.max(0, Math.floor(barRect.top - paneRect.top - 12));
+    $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
+  }
+
+  function refreshOpenComposePopoverBounds() {
+    if (($composeEmojiPanel && $composeEmojiPanel.classList.contains('show'))
+        || ($composeGifPanel && $composeGifPanel.classList.contains('show'))) {
+      syncComposePopoverBounds();
+    }
+  }
+
   function autoResize() {
     if (!$composeInput.value) {
       $composeInput.style.height = '';
     } else {
       $composeInput.style.height = 'auto';
-      $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
+      const computedMax = parseFloat(getComputedStyle($composeInput).maxHeight);
+      const maxInputHeight = Number.isFinite(computedMax) && computedMax > 0 ? computedMax : 160;
+      $composeInput.style.height = Math.min($composeInput.scrollHeight, maxInputHeight) + 'px';
     }
     const hasText = !!$composeInput.value.trim();
     const hasMedia = !!pendingFile;
@@ -14224,20 +14356,55 @@ body::after {
       const canScheduleMedia = hasMedia && conversationSupportsMediaOutbound(activeConversation);
       $scheduleBtn.disabled = !activeConversation || (!canScheduleText && !canScheduleMedia);
     }
+    refreshOpenComposePopoverBounds();
   }
 
-  if (typeof ResizeObserver === 'function' && $composeInput) {
-    let lastComposeWidth = 0;
-    const composeResizeObserver = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const nextWidth = Math.round(entry.contentRect.width);
-      if (nextWidth > 0 && nextWidth !== lastComposeWidth) {
-        lastComposeWidth = nextWidth;
-        if ($composeInput.value) autoResize();
+  if (typeof ResizeObserver === 'function' && $chatPane) {
+    let lastPaneWidth = 0;
+    let lastPaneHeight = 0;
+    let lastBarHeight = 0;
+    const chatPaneResizeObserver = new ResizeObserver((entries) => {
+      let widthChanged = false;
+      let heightChanged = false;
+      let barHeightChanged = false;
+      for (const entry of entries) {
+        if (entry.target === $chatPane) {
+          const nextWidth = Math.round(entry.contentRect.width);
+          const nextHeight = Math.round(entry.contentRect.height);
+          if (nextWidth > 0 && nextWidth !== lastPaneWidth) {
+            lastPaneWidth = nextWidth;
+            widthChanged = true;
+          }
+          if (nextHeight > 0 && nextHeight !== lastPaneHeight) {
+            lastPaneHeight = nextHeight;
+            heightChanged = true;
+          }
+        } else if (entry.target === $composeBar) {
+          const nextBarHeight = Math.round(entry.contentRect.height);
+          if (nextBarHeight > 0 && nextBarHeight !== lastBarHeight) {
+            lastBarHeight = nextBarHeight;
+            barHeightChanged = true;
+          }
+        }
+      }
+      if ((widthChanged || heightChanged) && $composeInput.value) {
+        autoResize();
+      }
+      if (widthChanged && $messagesArea) {
+        $messagesArea.querySelectorAll('.draft-banner textarea').forEach(autosizeDraftTextarea);
+      }
+      if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+        $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
+      }
+      if (widthChanged || heightChanged || barHeightChanged) {
+        refreshOpenComposePopoverBounds();
       }
     });
-    composeResizeObserver.observe($composeInput);
+    chatPaneResizeObserver.observe($chatPane);
+    if ($composeBar) chatPaneResizeObserver.observe($composeBar);
+  }
+  if ($chatPane) {
+    $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
   }
 
   $composeInput.addEventListener('input', () => {
@@ -14263,12 +14430,12 @@ body::after {
   function openScheduleMenu() {
     if (!$scheduleBtn || $scheduleBtn.disabled) return;
     const rect = $scheduleBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left - 60, rect.top - 8, [
+    openContextMenuAt(rect.left, rect.top - 8, [
       { label: 'Tomorrow 9:00 AM', action: 'sched:9' },
       { label: 'Tomorrow 5:00 PM', action: 'sched:17' },
       { type: 'divider' },
       { label: 'Custom date & time…', action: 'sched:custom' },
-    ], { type: 'schedule' });
+    ], { type: 'schedule', anchorAbove: rect });
   }
 
   function formatScheduledWhen(ts, nowMs = Date.now()) {
@@ -14425,6 +14592,7 @@ body::after {
     $scheduledStrip.querySelectorAll('.scheduled-item-cancel').forEach(btn => {
       btn.addEventListener('click', () => cancelScheduled(btn.dataset.id));
     });
+    refreshOpenComposePopoverBounds();
   }
 
   async function cancelScheduled(id) {
@@ -14807,10 +14975,29 @@ body::after {
     const pad = n => String(n).padStart(2, '0');
     $scheduleCustomInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     $scheduleCustom.hidden = false;
+    if ($composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
+    }
+    if ($chatPane && $chatPane.scrollHeight > $chatPane.clientHeight) {
+      $chatPane.scrollTop = $chatPane.scrollHeight;
+    }
+    refreshOpenComposePopoverBounds();
     setTimeout(() => $scheduleCustomInput.focus(), 50);
   }
-  function hideScheduleCustom() {
-    if ($scheduleCustom) $scheduleCustom.hidden = true;
+  function restoreComposeFocus(targetBtn) {
+    if (targetBtn && !targetBtn.disabled) {
+      targetBtn.focus();
+    } else if ($composeInput) {
+      $composeInput.focus();
+    }
+  }
+
+  function hideScheduleCustom(restoreFocus = false) {
+    if (!$scheduleCustom) return;
+    const wasOpen = !$scheduleCustom.hidden;
+    $scheduleCustom.hidden = true;
+    refreshOpenComposePopoverBounds();
+    if (restoreFocus && wasOpen) restoreComposeFocus($scheduleBtn);
   }
 
   function buildComposeEmojiPanel() {
@@ -14856,10 +15043,26 @@ body::after {
     });
   }
 
-  function closeComposeEmojiPanel() {
+  function closeComposeEmojiPanel(restoreFocus = false) {
     if (!$composeEmojiPanel) return;
+    const wasOpen = $composeEmojiPanel.classList.contains('show');
     $composeEmojiPanel.classList.remove('show');
-    if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+    if ($composeEmojiBtn) {
+      $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && wasOpen) restoreComposeFocus($composeEmojiBtn);
+    }
+  }
+
+  function closeAllEmojiPanels(exceptPanel = null, restoreComposeFocus = false) {
+    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
+    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
+      if (p === exceptPanel) return;
+      if (p === $composeEmojiPanel) {
+        closeComposeEmojiPanel(restoreComposeFocus);
+      } else {
+        p.classList.remove('show');
+      }
+    });
   }
 
 	  function toggleComposeEmojiPanel() {
@@ -14867,13 +15070,11 @@ body::after {
 	    buildComposeEmojiPanel();
 	    const willOpen = !$composeEmojiPanel.classList.contains('show');
 	    closeComposeGifPanel();
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-	      if (p !== $composeEmojiPanel) p.classList.remove('show');
-    });
+	    closeAllEmojiPanels($composeEmojiPanel);
     $composeEmojiPanel.classList.toggle('show', willOpen);
     $composeEmojiBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
     if (willOpen) {
+      syncComposePopoverBounds();
       const input = document.getElementById('compose-emoji-search');
       if (input) {
         input.value = '';
@@ -14909,8 +15110,10 @@ body::after {
 	  const GIF_FAVORITES_LIMIT = 72;
 	  let gifSearchTimeout = null;
 	  let gifSearchRequestID = 0;
+	  let gifFetchAbortController = null;
 	  let gifSending = false;
 	  let gifLoading = false;
+	  let gifLoadFailed = false;
 	  let gifQuery = '';
 	  let gifPage = 0;
 	  let gifHasMore = true;
@@ -15050,14 +15253,31 @@ body::after {
 	    }, GIF_SEARCH_DEBOUNCE_MS);
 	  }
 
-	  function closeComposeGifPanel() {
+	  function closeComposeGifPanel(restoreFocus = false) {
 	    if (!$composeGifPanel) return;
+	    const hadPendingDebounce = !!gifSearchTimeout;
 	    if (gifSearchTimeout) {
 	      clearTimeout(gifSearchTimeout);
 	      gifSearchTimeout = null;
 	    }
+	    if (hadPendingDebounce) {
+	      delete $composeGifPanel.dataset.loaded;
+	    }
+	    gifSearchRequestID += 1;
+	    if (gifFetchAbortController) {
+	      gifFetchAbortController.abort();
+	      gifFetchAbortController = null;
+	    }
+	    gifLoading = false;
+	    gifLoadFailed = false;
+	    const loadStatus = document.getElementById('compose-gif-load-status');
+	    if (loadStatus) loadStatus.hidden = true;
+	    const wasOpen = $composeGifPanel.classList.contains('show');
 	    $composeGifPanel.classList.remove('show');
-	    if ($composeGifBtn) $composeGifBtn.setAttribute('aria-expanded', 'false');
+	    if ($composeGifBtn) {
+	      $composeGifBtn.setAttribute('aria-expanded', 'false');
+	      if (restoreFocus && wasOpen) restoreComposeFocus($composeGifBtn);
+	    }
 	  }
 
 	  function toggleComposeGifPanel() {
@@ -15068,18 +15288,22 @@ body::after {
 	    }
 	    buildComposeGifPanel();
 	    const willOpen = !$composeGifPanel.classList.contains('show');
-	    closeComposeEmojiPanel();
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-	    $composeGifPanel.classList.toggle('show', willOpen);
-	    $composeGifBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-	    if (willOpen) {
-	      renderGifFavorites();
-	      const input = document.getElementById('compose-gif-search');
-	      if (input) input.focus();
-	      if ($composeGifPanel.dataset.loaded !== 'true') {
-	        loadComposeGifs('').catch(err => console.error('GIF search failed:', err));
-	      }
+	    closeAllEmojiPanels();
+	    if (!willOpen) {
+	      closeComposeGifPanel();
+	      return;
+	    }
+	    $composeGifPanel.classList.add('show');
+	    $composeGifBtn.setAttribute('aria-expanded', 'true');
+	    syncComposePopoverBounds();
+	    renderGifFavorites();
+	    const input = document.getElementById('compose-gif-search');
+	    if (input) input.focus();
+	    if ($composeGifPanel.dataset.loaded === 'true') {
+	      gifLoadFailed = false;
+	      renderComposeGifs(gifResults);
+	    } else {
+	      loadComposeGifs(input ? input.value.trim() : '').catch(err => console.error('GIF search failed:', err));
 	    }
 	  }
 
@@ -15093,11 +15317,17 @@ body::after {
 	  }
 
 	  async function loadComposeGifs(query, options = {}) {
-	    if (!$composeGifPanel || gifLoading) return;
+	    if (!$composeGifPanel) return;
 	    const append = !!options.append;
 	    const trimmed = String(query || '').trim();
-	    if (append && (!gifHasMore || trimmed !== gifQuery)) return;
+	    if (append && (gifLoading || !gifHasMore || trimmed !== gifQuery)) return;
 
+	    if (gifFetchAbortController) {
+	      gifFetchAbortController.abort();
+	      gifFetchAbortController = null;
+	    }
+	    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+	    gifFetchAbortController = controller;
 	    const requestID = ++gifSearchRequestID;
 	    const page = append ? gifPage + 1 : 1;
 	    const status = document.getElementById('compose-gif-status');
@@ -15106,7 +15336,9 @@ body::after {
 	    if (!status || !grid) return;
 
 	    gifLoading = true;
+	    gifLoadFailed = false;
 	    if (!append) {
+	      delete $composeGifPanel.dataset.loaded;
 	      gifQuery = trimmed;
 	      gifPage = 0;
 	      gifHasMore = true;
@@ -15115,6 +15347,7 @@ body::after {
 	      grid.innerHTML = '';
 	      status.hidden = false;
 	      status.textContent = 'Loading GIFs...';
+	      if (loadStatus) loadStatus.hidden = true;
 	      const scroller = document.getElementById('compose-gif-scroll');
 	      if (scroller) scroller.scrollTop = 0;
 	    } else if (loadStatus) {
@@ -15122,11 +15355,12 @@ body::after {
 	      loadStatus.textContent = 'Loading more GIFs...';
 	    }
 
+	    let appendError = false;
 	    const endpoint = trimmed
 	      ? `/api/gifs?q=${encodeURIComponent(trimmed)}&limit=${GIF_PAGE_SIZE}&page=${page}`
 	      : `/api/gifs/trending?limit=${GIF_PAGE_SIZE}&page=${page}`;
 	    try {
-	      const payload = await fetchJSON(endpoint);
+	      const payload = await fetchJSON(endpoint, controller ? { signal: controller.signal } : {});
 	      if (requestID !== gifSearchRequestID) return;
 	      const incoming = (Array.isArray(payload) ? payload : (payload.results || []))
 	        .map(normalizeGifResult)
@@ -15173,14 +15407,23 @@ body::after {
 	        }
 	      });
 	    } catch (err) {
-	      if (requestID !== gifSearchRequestID) return;
-	      status.hidden = false;
-	      status.textContent = userFacingErrorMessage(err) || 'GIF search failed.';
+	      if (requestID !== gifSearchRequestID || (err && err.name === 'AbortError')) return;
+	      gifLoadFailed = true;
+	      const errorMessage = userFacingErrorMessage(err) || 'GIF search failed.';
+	      if (append && gifResults.length > 0 && loadStatus) {
+	        appendError = true;
+	        loadStatus.hidden = false;
+	        loadStatus.textContent = errorMessage;
+	      } else {
+	        status.hidden = false;
+	        status.textContent = errorMessage;
+	      }
 	      throw err;
 	    } finally {
 	      if (requestID === gifSearchRequestID) {
+	        gifFetchAbortController = null;
 	        gifLoading = false;
-	        if (loadStatus) loadStatus.hidden = true;
+	        if (loadStatus && !appendError) loadStatus.hidden = true;
 	      }
 	    }
 	  }
@@ -15324,6 +15567,7 @@ body::after {
 	    $composeInput.value = '';
 	    forgetComposeText(sendConvoId);
 	    clearReply();
+	    hideScheduleCustom();
 	    autoResize();
 	    const queuedItems = [];
 
@@ -15709,7 +15953,7 @@ body::after {
     };
   }
 
-  function setConnectionState() {
+  function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
       $connectionBanner.className = 'connection-banner disconnected offline';
@@ -15770,6 +16014,11 @@ body::after {
       $connectionBannerAction.dataset.action = 'open-platforms';
       $connectionBannerAction.style.display = '';
     }
+  }
+
+  function setConnectionState() {
+    updateConnectionBanner();
+    refreshOpenComposePopoverBounds();
   }
 
   function normalizeWhatsAppStatus(raw = {}) {
@@ -16972,8 +17221,7 @@ body::after {
 
   window.sendReaction = async function(messageId, emoji) {
     // Close pickers
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
+    closeAllEmojiPanels();
     closeComposeGifPanel();
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
@@ -17021,15 +17269,11 @@ body::after {
   // Toggle full emoji panel from "+" button
   window.toggleFullEmojiPanel = function(event, messageId) {
     event.stopPropagation();
-    // Close the quick picker
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    // Toggle the full panel
+    closeComposeGifPanel();
     const panel = ensureEmojiFullPanel(messageId);
     if (panel) {
-      // Close any other open panels first
-      document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-        if (p !== panel) p.classList.remove('show');
-      });
+      // Close the quick picker and any other open panels first
+      closeAllEmojiPanels(panel);
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
@@ -17076,15 +17320,13 @@ body::after {
     const emoji = btn.textContent.trim();
     sendReaction(resolvedId, emoji);
     // Close the full panel
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
+    closeAllEmojiPanels();
   };
 
   // Close react picker and full panel when clicking elsewhere
 	  document.addEventListener('click', (e) => {
 	    if (!e.target.closest('.emoji-picker') && !e.target.closest('.emoji-full-panel') && !e.target.closest('.gif-compose-panel') && !e.target.closest('.msg-actions') && !e.target.closest('#compose-emoji-btn') && !e.target.closest('#compose-gif-btn')) {
-	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+	      closeAllEmojiPanels();
 	      closeComposeGifPanel();
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
@@ -17240,12 +17482,14 @@ body::after {
     $replyToName.textContent = msg.SenderName || 'You';
     $replyToText.textContent = (msg.Body || 'Media').substring(0, 80);
     $replyIndicator.classList.add('show');
+    refreshOpenComposePopoverBounds();
     $composeInput.focus();
   }
 
   function clearReply() {
     replyToMsg = null;
     $replyIndicator.classList.remove('show');
+    refreshOpenComposePopoverBounds();
   }
 
 	  function clearTransientComposerState() {
@@ -17253,7 +17497,16 @@ body::after {
 	    if (pendingFile) {
 	      clearAttachment();
 	    }
+	    closeComposeEmojiPanel();
 	    closeComposeGifPanel();
+	    if ($composeGifPanel) {
+	      const gifSearch = document.getElementById('compose-gif-search');
+	      if ($composeGifPanel.dataset.loaded !== 'true' || (gifSearch && gifSearch.value.trim() !== gifQuery)) {
+	        delete $composeGifPanel.dataset.loaded;
+	        if (gifSearch) gifSearch.value = '';
+	      }
+	    }
+	    hideScheduleCustom();
 	  }
 
   $replyClose.addEventListener('click', clearReply);
@@ -17467,12 +17720,11 @@ body::after {
         closeFullscreenOverlay(fullscreen);
         return;
       }
-      if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(); return; }
+      if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(true); return; }
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
       if (openPanels.length) {
-        openPanels.forEach(p => p.classList.remove('show'));
-        if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+        closeAllEmojiPanels(null, true);
         return;
       }
       const openPickers = document.querySelectorAll('.emoji-picker.show');
@@ -17484,6 +17736,10 @@ body::after {
       if ($newMsgOverlay && $newMsgOverlay.classList.contains('show')) { closeNewMsg(); return; }
       // Close the platforms overlay if open
       if ($waOverlay && $waOverlay.classList.contains('show')) { closeWhatsAppOverlay(); return; }
+      if ($scheduleCustom && !$scheduleCustom.hidden) {
+        hideScheduleCustom(true);
+        return;
+      }
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
@@ -18009,7 +18265,7 @@ body::after {
   if ($bulkCancelBtn) $bulkCancelBtn.addEventListener('click', exitSelectionMode);
   if ($bulkMoveBtn) $bulkMoveBtn.addEventListener('click', openBulkMoveMenu);
   if ($scheduleBtn) $scheduleBtn.addEventListener('click', openScheduleMenu);
-  if ($scheduleCustomCancel) $scheduleCustomCancel.addEventListener('click', hideScheduleCustom);
+  if ($scheduleCustomCancel) $scheduleCustomCancel.addEventListener('click', () => hideScheduleCustom(true));
   if ($scheduleCustomGo) $scheduleCustomGo.addEventListener('click', () => {
     const v = $scheduleCustomInput && $scheduleCustomInput.value;
     if (!v) { showThreadFeedback('Pick a date and time.'); return; }

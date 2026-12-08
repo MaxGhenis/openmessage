@@ -5795,14 +5795,14 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   expect(m.input.right).toBeLessThan(m.schedule.left);
   expect(m.schedule.right).toBeLessThan(m.send.left);
 
-  // 2. Split-screen desktop (820x720): sidebar stays visible, chat-pane <= 560px triggers two-row layout.
+  // 2. Split-screen desktop (820x720): sidebar stays visible, chat-pane <= 580px triggers two-row layout.
   await page.setViewportSize({ width: 820, height: 720 });
   await expect.poll(async () => (await measureComposeLayout()).input.top).toBeLessThan(
     await page.locator('#attach-btn').evaluate(el => el.getBoundingClientRect().top),
   );
   m = await measureComposeLayout();
   expect(m.sidebarVisible).toBe(true);
-  expect(m.pane.width).toBeLessThanOrEqual(560);
+  expect(m.pane.width).toBeLessThanOrEqual(580);
   expect(m.docOverflow).toBeLessThanOrEqual(1);
   expect(m.paneOverflow).toBeLessThanOrEqual(1);
   expect(m.input.width).toBeGreaterThanOrEqual(380);
@@ -5817,7 +5817,7 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   await page.setViewportSize({ width: 768, height: 720 });
   await expect.poll(async () => (await measureComposeLayout()).sidebarVisible).toBe(false);
   m = await measureComposeLayout();
-  expect(m.pane.width).toBeGreaterThan(560);
+  expect(m.pane.width).toBeGreaterThan(580);
   expect(m.docOverflow).toBeLessThanOrEqual(1);
   expect(m.paneOverflow).toBeLessThanOrEqual(1);
   expect(m.input.width).toBeGreaterThanOrEqual(420);
@@ -5858,13 +5858,33 @@ test('compose bar adapts dynamically across wide, split-pane, and narrow viewpor
   await page.locator('#compose-input').fill('');
   await expect.poll(async () => page.locator('#compose-input').evaluate(el => Math.round(el.getBoundingClientRect().height))).toBeLessThanOrEqual(46);
 
-  // Light theme preserves bounded layout at narrow width.
+  // Light theme preserves bounded layout and consistent toolbar contrast at narrow width.
   await page.emulateMedia({ colorScheme: 'light' });
   m = await measureComposeLayout();
   expect(m.docOverflow).toBeLessThanOrEqual(1);
   expect(m.paneOverflow).toBeLessThanOrEqual(1);
   expect(m.input.width).toBeGreaterThanOrEqual(270);
   expect(m.send.right).toBeLessThanOrEqual(m.bar.right + 1);
+  const toolbarColors = await page.evaluate(() => ({
+    attachColor: getComputedStyle(document.querySelector('#attach-btn')).color,
+    scheduleColor: getComputedStyle(document.querySelector('#schedule-btn')).color,
+    attachBg: getComputedStyle(document.querySelector('#attach-btn')).backgroundColor,
+    scheduleBg: getComputedStyle(document.querySelector('#schedule-btn')).backgroundColor,
+  }));
+  expect(toolbarColors.scheduleColor).toBe(toolbarColors.attachColor);
+  expect(toolbarColors.scheduleBg).toBe(toolbarColors.attachBg);
+
+  // Exact container query boundary at 580px vs 581px chat-pane width (with 336px sidebar + 24px body + 2px border).
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.setViewportSize({ width: 942, height: 720 });
+  m = await measureComposeLayout();
+  expect(m.pane.width).toBeLessThanOrEqual(580);
+  expect(m.input.bottom).toBeLessThanOrEqual(m.attach.top + 1);
+
+  await page.setViewportSize({ width: 943, height: 720 });
+  m = await measureComposeLayout();
+  expect(m.pane.width).toBeGreaterThan(580);
+  expect(m.emoji.right).toBeLessThan(m.input.left);
 });
 
 test('compose popovers and strips stay bounded inside narrow panes with all five buttons visible', async ({ page }) => {
@@ -5882,6 +5902,7 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({
+      has_more: false,
       results: [
         {
           title: 'Wave',
@@ -5902,6 +5923,24 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
       ],
     }),
   }));
+
+  const sarahID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.route(/\/api\/schedule\?/, route => {
+    const reqUrl = new URL(route.request().url());
+    const convId = reqUrl.searchParams.get('conversation_id') || '';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(convId === sarahID ? [{
+        id: 'sched-fail-1',
+        conversation_id: convId,
+        body: 'Scheduled follow-up message',
+        send_at: Date.now() + 60_000,
+        status: 'failed',
+        last_error: 'https://example.com/very/long/unbroken/scheduled/failure/path/1234567890abcdef',
+      }] : []),
+    });
+  });
 
   await page.goto('/');
   await openConversation(page, 'Sarah Chen');
@@ -5992,7 +6031,37 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
   }
 
-  // Reply indicator, attachment preview, and custom schedule strip stay bounded at 340px.
+  // Short viewports with multiline compose keep emoji & GIF panels (and search inputs) unclipped inside chat-pane.
+  await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
+  for (const shortVp of [{ width: 820, height: 520 }, { width: 340, height: 540 }]) {
+    await page.setViewportSize(shortVp);
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+    const emojiFit = await page.evaluate(() => {
+      const pane = document.querySelector('.chat-pane').getBoundingClientRect();
+      const panel = document.querySelector('#compose-emoji-panel').getBoundingClientRect();
+      const search = document.querySelector('#compose-emoji-search').getBoundingClientRect();
+      return { paneTop: pane.top, panelTop: panel.top, searchTop: search.top };
+    });
+    expect(emojiFit.panelTop).toBeGreaterThanOrEqual(emojiFit.paneTop - 1);
+    expect(emojiFit.searchTop).toBeGreaterThanOrEqual(emojiFit.paneTop - 1);
+    await page.keyboard.press('Escape');
+
+    await page.locator('#compose-gif-btn').click();
+    await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+    const gifFit = await page.evaluate(() => {
+      const pane = document.querySelector('.chat-pane').getBoundingClientRect();
+      const panel = document.querySelector('#compose-gif-panel').getBoundingClientRect();
+      const search = document.querySelector('#compose-gif-search').getBoundingClientRect();
+      return { paneTop: pane.top, panelTop: panel.top, searchTop: search.top };
+    });
+    expect(gifFit.panelTop).toBeGreaterThanOrEqual(gifFit.paneTop - 1);
+    expect(gifFit.searchTop).toBeGreaterThanOrEqual(gifFit.paneTop - 1);
+    await page.keyboard.press('Escape');
+  }
+  await page.locator('#compose-input').fill('');
+
+  // Reply indicator, attachment preview, schedule menu, and custom schedule strip stay bounded across split-pane & 340px.
   const targetMessage = page.locator('#messages-area .msg.received').first();
   await targetMessage.click({ button: 'right' });
   await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
@@ -6009,28 +6078,449 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
 
   await page.locator('#compose-input').fill('Schedule check');
+  for (const vp of [{ width: 820, height: 720 }, { width: 340, height: 760 }]) {
+    await page.setViewportSize(vp);
+    await page.locator('#schedule-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    const menuPos = await page.evaluate(() => {
+      const menu = document.querySelector('#context-menu').getBoundingClientRect();
+      const sched = document.querySelector('#schedule-btn').getBoundingClientRect();
+      const send = document.querySelector('#send-btn').getBoundingClientRect();
+      return {
+        menuTop: menu.top,
+        menuBottom: menu.bottom,
+        menuLeft: menu.left,
+        menuRight: menu.right,
+        schedTop: sched.top,
+        sendTop: send.top,
+        vw: window.innerWidth,
+      };
+    });
+    expect(menuPos.menuTop).toBeGreaterThanOrEqual(0);
+    expect(menuPos.menuLeft).toBeGreaterThanOrEqual(0);
+    expect(menuPos.menuRight).toBeLessThanOrEqual(menuPos.vw + 1);
+    expect(menuPos.menuBottom).toBeLessThanOrEqual(menuPos.schedTop + 1);
+    expect(menuPos.menuBottom).toBeLessThanOrEqual(menuPos.sendTop + 1);
+
+    await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+    await expect(page.locator('#schedule-custom')).toBeVisible();
+
+    const strips = await page.evaluate(() => {
+      const pane = document.querySelector('.chat-pane');
+      const paneRect = pane.getBoundingClientRect();
+      const reply = document.querySelector('#reply-indicator').getBoundingClientRect();
+      const attach = document.querySelector('#attach-preview').getBoundingClientRect();
+      const sched = document.querySelector('#schedule-custom').getBoundingClientRect();
+      return {
+        paneRight: paneRect.right,
+        paneOverflow: pane.scrollWidth - pane.clientWidth,
+        replyRight: reply.right,
+        attachRight: attach.right,
+        schedRight: sched.right,
+      };
+    });
+    expect(strips.paneOverflow).toBeLessThanOrEqual(1);
+    expect(strips.replyRight).toBeLessThanOrEqual(strips.paneRight + 1);
+    expect(strips.attachRight).toBeLessThanOrEqual(strips.paneRight + 1);
+    expect(strips.schedRight).toBeLessThanOrEqual(strips.paneRight + 1);
+  }
+
+  // Short landscape viewport keeps #compose-bar inside .chat-pane without occluding open accessories or #schedule-custom-go.
+  await expect(page.locator('#scheduled-strip .scheduled-item.failed')).toBeVisible();
+  await page.setViewportSize({ width: 820, height: 360 });
+  await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3');
+  await expect.poll(async () => page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane');
+    const paneRect = pane.getBoundingClientRect();
+    const header = document.querySelector('#chat-header').getBoundingClientRect();
+    const accessories = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const bar = document.querySelector('#compose-bar').getBoundingClientRect();
+    const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
+    const hit = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
+    return {
+      paneOverflowOK: pane.scrollWidth - pane.clientWidth <= 1,
+      barFitOK: bar.bottom <= paneRect.bottom + 1,
+      accBelowHeaderOK: accessories.top >= header.bottom - 1,
+      accAboveBarOK: accessories.bottom <= bar.top + 1,
+      goInsideAccOK: go.top >= accessories.top - 1 && go.bottom <= accessories.bottom + 1,
+      goHitId: hit ? hit.id : '',
+    };
+  })).toEqual({
+    paneOverflowOK: true,
+    barFitOK: true,
+    accBelowHeaderOK: true,
+    accAboveBarOK: true,
+    goInsideAccOK: true,
+    goHitId: 'schedule-custom-go',
+  });
+
+  // Escape closes #schedule-custom before clearing an active sidebar search query, and restores focus.
+  await page.setViewportSize({ width: 820, height: 720 });
+  await page.locator('#search-input').fill('Sarah');
+  await expect(page.locator('#conversation-list .convo-name', { hasText: 'Marcus Johnson' })).toHaveCount(0);
+  await page.locator('#schedule-custom-input').focus();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+  await expect(page.locator('#search-input')).toHaveValue('Sarah');
+  await expect(page.locator('#chat-header')).toBeVisible();
+  await expect(page.locator('#schedule-btn')).toBeFocused();
+  await page.locator('#search-input').fill('');
+  await expect(page.locator('#conversation-list .convo-name', { hasText: 'Marcus Johnson' }).first()).toBeVisible();
+
+  // Clicking #schedule-custom-cancel hides #schedule-custom and restores focus cleanly.
   await page.locator('#schedule-btn').click();
   await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#schedule-custom-cancel').click();
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+  await expect(page.locator('#schedule-btn')).toBeFocused();
 
-  const strips = await page.evaluate(() => {
-    const pane = document.querySelector('.chat-pane');
-    const paneRect = pane.getBoundingClientRect();
-    const reply = document.querySelector('#reply-indicator').getBoundingClientRect();
-    const attach = document.querySelector('#attach-preview').getBoundingClientRect();
-    const sched = document.querySelector('#schedule-custom').getBoundingClientRect();
+  // Vertical-only resize across 500px expands multiline #compose-input back above the compact 96px cap.
+  await page.setViewportSize({ width: 820, height: 420 });
+  await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6');
+  const compactHeight = await page.evaluate(() => document.querySelector('#compose-input').getBoundingClientRect().height);
+  expect(compactHeight).toBeLessThanOrEqual(98);
+  await page.setViewportSize({ width: 820, height: 720 });
+  await expect.poll(async () => page.evaluate(() => document.querySelector('#compose-input').getBoundingClientRect().height)).toBeGreaterThan(110);
+
+  // Verify #compose-bar does not shift into #compose-accessories at 340x360 and #schedule-custom-go stays clickable.
+  await page.setViewportSize({ width: 340, height: 360 });
+  await page.locator('#compose-input').fill('Line 1\nLine 2');
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await expect.poll(async () => page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const bar = document.querySelector('#compose-bar').getBoundingClientRect();
+    const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
+    const hit = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
     return {
-      paneRight: paneRect.right,
-      paneOverflow: pane.scrollWidth - pane.clientWidth,
-      replyRight: reply.right,
-      attachRight: attach.right,
-      schedRight: sched.right,
+      barBelowAccOK: bar.top >= acc.bottom + 1,
+      goInsideAccOK: go.top >= acc.top - 1 && go.bottom <= acc.bottom + 1,
+      goHitId: hit ? hit.id : '',
     };
+  })).toEqual({
+    barBelowAccOK: true,
+    goInsideAccOK: true,
+    goHitId: 'schedule-custom-go',
   });
-  expect(strips.paneOverflow).toBeLessThanOrEqual(1);
-  expect(strips.replyRight).toBeLessThanOrEqual(strips.paneRight + 1);
-  expect(strips.attachRight).toBeLessThanOrEqual(strips.paneRight + 1);
-  expect(strips.schedRight).toBeLessThanOrEqual(strips.paneRight + 1);
+
+  // Sending via text/media or GIF closes #schedule-custom if open.
+  await page.setViewportSize({ width: 340, height: 760 });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+
+  await page.locator('#compose-input').fill('GIF schedule check');
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await page.locator('#compose-gif-grid .gif-tile').first().click();
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+
+  // Shrinking available height and growing multiline compose while emoji panel is open updates popover max-height dynamically.
+  await page.setViewportSize({ width: 360, height: 760 });
+  await page.locator('#compose-input').fill('');
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+  const tallBounds = await page.evaluate(() => ({
+    maxVar: parseFloat(getComputedStyle(document.querySelector('#compose-bar')).getPropertyValue('--compose-popover-max-height')),
+    height: document.querySelector('#compose-emoji-panel').getBoundingClientRect().height,
+  }));
+
+  await page.setViewportSize({ width: 360, height: 380 });
+  await page.locator('#compose-input').focus();
+  await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3\nLine 4');
+  await expect.poll(async () => page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane').getBoundingClientRect();
+    const panel = document.querySelector('#compose-emoji-panel').getBoundingClientRect();
+    const search = document.querySelector('#compose-emoji-search').getBoundingClientRect();
+    const maxVar = parseFloat(getComputedStyle(document.querySelector('#compose-bar')).getPropertyValue('--compose-popover-max-height'));
+    return {
+      maxVar,
+      panelHeight: panel.height,
+      panelUnclipped: panel.top >= pane.top - 1,
+      searchUnclipped: search.top >= pane.top - 1,
+    };
+  })).toMatchObject({ panelUnclipped: true, searchUnclipped: true });
+  const shrunkBounds = await page.evaluate(() => ({
+    maxVar: parseFloat(getComputedStyle(document.querySelector('#compose-bar')).getPropertyValue('--compose-popover-max-height')),
+    height: document.querySelector('#compose-emoji-panel').getBoundingClientRect().height,
+  }));
+  expect(shrunkBounds.maxVar).toBeLessThan(tallBounds.maxVar);
+  expect(shrunkBounds.height).toBeLessThan(tallBounds.height);
+
+  // Opening a message reaction picker or "+" closes both #compose-emoji-panel and #compose-gif-panel and syncs aria-expanded.
+  await page.setViewportSize({ width: 360, height: 760 });
+  // Wait for threadViewportResizeObserver's nested bottom-scroll RAFs to settle before hovering .msg.first().
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+  const reactMsg = page.locator('#messages-area .msg').first();
+  const openReactionPicker = async () => {
+    await expect(async () => {
+      await reactMsg.scrollIntoViewIfNeeded();
+      await reactMsg.hover();
+      await expect(reactMsg.locator('.action-react')).toBeVisible({ timeout: 500 });
+    }).toPass();
+    await reactMsg.locator('.action-react').click();
+  };
+  await openReactionPicker();
+  await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-emoji-btn')).toHaveAttribute('aria-expanded', 'false');
+  await reactMsg.locator('.emoji-picker .emoji-plus').click();
+  await expect(reactMsg.locator('.emoji-full-panel')).toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await openReactionPicker();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-btn')).toHaveAttribute('aria-expanded', 'false');
+  await reactMsg.locator('.emoji-picker .emoji-plus').click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+
+  // Escape while inside #compose-emoji-panel restores focus to #compose-emoji-btn.
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-emoji-btn')).toBeFocused();
+
+  // Pressing Escape inside GIF search restores focus to #compose-gif-btn.
+  await page.setViewportSize({ width: 340, height: 760 });
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-btn')).toBeFocused();
+
+  // Unbroken thread-feedback token + seeded draft textarea on Sarah Chen re-autosize cleanly at 340px.
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(page.locator('.draft-banner textarea')).toBeVisible();
+  await page.evaluate(() => {
+    const tf = document.querySelector('#thread-feedback');
+    tf.textContent = 'Failed: https://example.com/very/long/unbroken/error/path/without/spaces/1234567890abcdef';
+    tf.classList.add('active');
+  });
+  await page.setViewportSize({ width: 340, height: 760 });
+  await expect.poll(async () => page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane');
+    const draftTa = document.querySelector('.draft-banner textarea');
+    return {
+      paneOverflow: pane.scrollWidth - pane.clientWidth,
+      draftPresent: !!draftTa,
+      draftClipped: draftTa ? draftTa.scrollHeight > draftTa.clientHeight + 2 : true,
+    };
+  })).toEqual({ paneOverflow: 0, draftPresent: true, draftClipped: false });
+
+  // Switching conversations clears open emoji picker and custom schedule strip.
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+  await page.locator('#chat-back-btn').click();
+  await openConversation(page, 'Marcus Johnson');
+  await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+  await expect(page.locator('#compose-emoji-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+});
+
+test('GIF picker search supersedes slow trending request and cancels across thread switches', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      capabilities: { whatsapp: { send_gif: true, animated_webp: false } },
+    }),
+  }));
+
+  let releaseTrending;
+  const trendingGate = new Promise(resolve => { releaseTrending = resolve; });
+  let releaseCats;
+  const catsGate = new Promise(resolve => { releaseCats = resolve; });
+  let releaseSlowCheck;
+  const slowCheckGate = new Promise(resolve => { releaseSlowCheck = resolve; });
+  let dogsCalls = 0;
+  let failPuppiesOnce = true;
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, async route => {
+    const reqUrl = new URL(route.request().url());
+    const url = reqUrl.href;
+    if (url.includes('/api/gifs/trending')) {
+      await trendingGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          has_more: false,
+          results: [{
+            title: 'Slow Trending',
+            preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+            url: 'https://media.klipy.com/fake/trending.gif',
+            mime_type: 'image/gif',
+          }],
+        }),
+      });
+      return;
+    }
+    if (url.includes('q=puppies') && failPuppiesOnce) {
+      failPuppiesOnce = false;
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'GIF service unavailable' }),
+      });
+      return;
+    }
+    if (url.includes('q=appendfail')) {
+      if (reqUrl.searchParams.get('page') === '2') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Page 2 backend error' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          has_more: true,
+          results: [{
+            title: 'Append Page 1',
+            preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+            url: 'https://media.klipy.com/fake/page1.gif',
+            mime_type: 'image/gif',
+          }],
+        }),
+      });
+      return;
+    }
+    if (url.includes('q=webp')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          has_more: false,
+          results: [{
+            title: 'WebP Clip',
+            preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+            url: 'https://media.klipy.com/fake/clip.webp',
+            mime_type: 'image/webp',
+          }],
+        }),
+      });
+      return;
+    }
+    if (url.includes('q=cats')) {
+      await catsGate;
+    }
+    if (url.includes('q=slowcheck')) {
+      await slowCheckGate;
+    }
+    if (url.includes('q=dogs')) {
+      dogsCalls += 1;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        has_more: false,
+        results: [{
+          title: url.includes('q=dogs') ? 'Matched Dog' : 'Other GIF',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/dog.gif',
+          mime_type: 'image/gif',
+        }],
+      }),
+    });
+  });
+
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+
+  // Typing a search while trending is still pending must supersede trending without dropping the query.
+  await page.locator('#compose-gif-search').fill('dogs');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
+  expect(dogsCalls).toBe(1);
+
+  // Switching threads during the 500ms debounce clears stale search input & results.
+  await page.locator('#compose-gif-search').fill('cats');
+  await page.waitForTimeout(80);
+  await page.locator('#conversation-list .convo-name').getByText('Marcus Johnson', { exact: true }).first().click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+
+  releaseTrending();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-search')).toHaveValue('');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+
+  // Start an in-flight search, switch threads before it finishes, and confirm aborted response stays silent.
+  await page.locator('#compose-gif-search').fill('cats');
+  await page.waitForRequest(req => req.url().includes('q=cats'));
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  releaseCats();
+  await page.waitForTimeout(50);
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-search')).toHaveValue('');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+
+  // Non-abort HTTP 500 failure surfaces in #compose-gif-status, survives background chrome refreshes, and recovers cleanly on next search.
+  await page.locator('#compose-gif-search').fill('puppies');
+  await expect(page.locator('#compose-gif-status')).toBeVisible();
+  await expect(page.locator('#compose-gif-status')).toContainText('GIF service unavailable');
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/conversations') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
+  await expect(page.locator('#compose-gif-status')).toContainText('GIF service unavailable');
+  await page.locator('#compose-gif-search').fill('dogs');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-status')).toBeHidden();
+
+  // Page-2 pagination failure surfaces in #compose-gif-load-status and clears cleanly on reopen or new search.
+  await page.locator('#compose-gif-search').fill('appendfail');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 1"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-load-status')).toContainText('Page 2 backend error');
+  await expect(page.locator('#compose-gif-status')).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-status')).toBeHidden();
+  await expect(page.locator('#compose-gif-load-status')).not.toContainText('Page 2 backend error');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 1"]')).toBeVisible();
+  await page.locator('#compose-gif-search').fill('dogs');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
+  await page.locator('#compose-gif-search').fill('appendfail');
+  await expect(page.locator('#compose-gif-load-status')).toContainText('Page 2 backend error');
+  await page.locator('#compose-gif-search').fill('slowcheck');
+  await expect(page.locator('#compose-gif-status')).toContainText('Loading GIFs...');
+  await expect(page.locator('#compose-gif-load-status')).toBeHidden();
+  releaseSlowCheck();
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Other GIF"]')).toBeVisible();
+
+  // Switching from SMS to WhatsApp (animated_webp: false) re-evaluates cached GIF tile restrictions on reopen.
+  await page.locator('#compose-gif-search').fill('webp');
+  const smsWebpTile = page.locator('#compose-gif-grid .gif-tile[aria-label="WebP Clip"]');
+  await expect(smsWebpTile).toBeVisible();
+  await expect(smsWebpTile).not.toHaveClass(/is-unavailable/);
+  await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  const waWebpTile = page.locator('#compose-gif-grid .gif-tile[aria-label^="WebP Clip"]');
+  await expect(waWebpTile).toHaveClass(/is-unavailable/);
+  await expect(waWebpTile).toHaveAttribute('aria-disabled', 'true');
 });
 
 const tinyMP4 = Buffer.from(
