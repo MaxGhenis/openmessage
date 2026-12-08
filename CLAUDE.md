@@ -114,11 +114,13 @@ phone, limit)` wrapper is preserved for the MCP tool and HTTP API.
 
 ## Store disk use
 
-Both stores cap their WAL at 64 MiB: each sets `journal_size_limit` on every
-connection through its DSN. New legacy stores start in incremental
-auto-vacuum mode, and the daemon returns their free pages to disk in small
-steps (`cmd/legacy_free_pages.go`). A legacy store created before that keeps
-its free pages until one rewrite:
+Both stores set `journal_size_limit` to 64 MiB on every connection through
+their DSN, so the WAL is truncated back to 64 MiB when a later write restarts
+it after a complete checkpoint (an oversized WAL can remain until that next
+write, or while an old reader blocks checkpoints). New legacy stores start in
+incremental auto-vacuum mode, and the daemon returns their free pages to disk
+in small steps (`cmd/legacy_free_pages.go`). A legacy store created before
+that keeps its free pages until one rewrite:
 
 ```bash
 openmessage compact [--json]                               # report free pages and WAL size; only reads

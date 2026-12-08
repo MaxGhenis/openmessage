@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -106,6 +108,8 @@ type Draft struct {
 	CreatedAt      int64
 }
 
+const defaultBusyTimeoutMS = 5000
+
 func New(dsn string) (*Store, error) {
 	db, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
 	if err != nil {
@@ -129,7 +133,7 @@ func New(dsn string) (*Store, error) {
 	// open the same DB concurrently. Without a busy timeout, a second writer
 	// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
 	// instead so concurrent writes serialize rather than drop.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set busy timeout: %w", err)
 	}
@@ -146,6 +150,37 @@ func New(dsn string) (*Store, error) {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
+}
+
+// OpenMaintenance opens an existing legacy store for read-write maintenance
+// (such as openmessage compact) without running migrations, deduplication, or
+// schema changes. The path is URI-encoded with mode=rw so characters such as
+// '?' or '#' in directory names are treated literally and a missing file is
+// never created.
+func OpenMaintenance(path string) (*Store, error) {
+	dsn := sqliteMaintenanceDSN(path)
+	database, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	if err != nil {
+		return nil, fmt.Errorf("open db for maintenance: %w", err)
+	}
+	database.SetMaxOpenConns(1)
+	if _, err := database.Exec("PRAGMA foreign_keys=ON"); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("enable foreign keys: %w", err)
+	}
+	if _, err := database.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("set busy timeout: %w", err)
+	}
+	if _, err := database.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("set synchronous mode: %w", err)
+	}
+	return &Store{db: database}, nil
+}
+
+func sqliteMaintenanceDSN(path string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rw"}).String()
 }
 
 // withImmediateWriteTransactions makes modernc.org/sqlite start each writable

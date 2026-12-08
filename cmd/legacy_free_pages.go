@@ -38,6 +38,12 @@ type legacyFreePageReclaimer struct {
 	// reclaimer says, once, to run openmessage compact.
 	warnFree int64
 	warned   bool
+	// checkpointPending records that a previous pass freed pages whose
+	// truncation frames have not yet been copied into the main database file
+	// by a complete passive checkpoint (for example because an active reader
+	// held an older snapshot). Later passes retry the passive checkpoint even
+	// when the freelist is empty.
+	checkpointPending bool
 }
 
 func newLegacyFreePageReclaimer(store *db.Store, logger zerolog.Logger) *legacyFreePageReclaimer {
@@ -97,6 +103,13 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 		return 0, nil
 	}
 	if stats.PageSize <= 0 || stats.FreeBytes() < r.minFree {
+		if r.checkpointPending {
+			if completed, cpErr := r.tryPassiveCheckpoint(ctx); cpErr != nil {
+				return 0, cpErr
+			} else if completed {
+				r.logger.Info().Msg("completed deferred passive checkpoint for reclaimed legacy store pages")
+			}
+		}
 		return 0, nil
 	}
 	stepPages := max(r.step/stats.PageSize, 1)
@@ -105,6 +118,9 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 		freed, err := r.store.ReclaimFreePages(ctx, stepPages)
 		freedPages += freed
 		if err != nil {
+			if freedPages > 0 {
+				r.checkpointPending = true
+			}
 			return freedPages * stats.PageSize, err
 		}
 		// A short step emptied the freelist.
@@ -113,14 +129,44 @@ func (r *legacyFreePageReclaimer) pass(ctx context.Context) (int64, error) {
 		}
 		select {
 		case <-ctx.Done():
+			if freedPages > 0 {
+				r.checkpointPending = true
+			}
 			return freedPages * stats.PageSize, ctx.Err()
 		case <-time.After(r.pause):
 		}
 	}
 	if freedPages > 0 {
-		r.logger.Info().
-			Int64("freed_bytes", freedPages*stats.PageSize).
-			Msg("returned the legacy store's free pages to the filesystem")
+		// Tail-only reclaims can empty the freelist in far fewer than the
+		// 1,000 WAL frames that trigger SQLite's automatic checkpoint, so run
+		// a non-blocking PASSIVE checkpoint now to shrink the main file on
+		// disk without stalling live readers or writers.
+		completed, cpErr := r.tryPassiveCheckpoint(ctx)
+		if cpErr != nil {
+			r.logger.Warn().
+				Err(cpErr).
+				Int64("freed_bytes", freedPages*stats.PageSize).
+				Msg("reclaimed legacy store free pages; passive checkpoint failed and will retry next interval")
+		} else if !completed {
+			r.logger.Info().
+				Int64("freed_bytes", freedPages*stats.PageSize).
+				Msg("reclaimed legacy store free pages; passive checkpoint deferred by active reader and will retry next interval")
+		} else {
+			r.logger.Info().
+				Int64("freed_bytes", freedPages*stats.PageSize).
+				Msg("returned the legacy store's free pages to the filesystem")
+		}
 	}
 	return freedPages * stats.PageSize, nil
+}
+
+func (r *legacyFreePageReclaimer) tryPassiveCheckpoint(ctx context.Context) (bool, error) {
+	cp, err := r.store.CheckpointPassive(ctx)
+	if err != nil {
+		r.checkpointPending = true
+		return false, err
+	}
+	completed := !cp.Busy && cp.Checkpointed == cp.LogFrames
+	r.checkpointPending = !completed
+	return completed, nil
 }

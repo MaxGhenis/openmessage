@@ -287,6 +287,11 @@ func TestCompactApplyBacksUpThenRewritesKeepingEveryRow(t *testing.T) {
 		if changed := db.ChangedTables(original, digest); len(changed) != 0 {
 			t.Errorf("the %s differs from the original store in %v", name, changed)
 		}
+		// Query messages_fts directly with MATCH before reopening through db.New,
+		// proving the preserved FTS index works without relying on LIKE fallback
+		// or startup FTS rebuild.
+		assertReadOnlyFTSMatch(t, ctx, file, name, "note00010", []string{kept[1]})
+		assertReadOnlyFTSMatch(t, ctx, file, name, "note00011", nil)
 	}
 
 	store, err := db.New(path)
@@ -391,5 +396,164 @@ func TestSQLiteTempDirFollowsSQLitesOrder(t *testing.T) {
 	t.Setenv("TMPDIR", filepath.Join(second, "missing"))
 	if got := sqliteTempDir(); got != "/var/tmp" && got != "/usr/tmp" && got != "/tmp" && got != "." {
 		t.Errorf("with TMPDIR missing: %s, want a system fallback", got)
+	}
+}
+
+func assertReadOnlyFTSMatch(t *testing.T, ctx context.Context, path, label, query string, wantIDs []string) {
+	t.Helper()
+	database, err := openReadOnlySQLite(ctx, path)
+	if err != nil {
+		t.Fatalf("open %s read-only: %v", label, err)
+	}
+	defer database.Close()
+	rows, err := database.QueryContext(ctx, `SELECT message_id FROM messages_fts WHERE messages_fts MATCH ? ORDER BY message_id`, query)
+	if err != nil {
+		t.Fatalf("%s FTS MATCH %q: %v", label, query, err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("%s FTS scan: %v", label, err)
+		}
+		got = append(got, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("%s FTS rows: %v", label, err)
+	}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("%s FTS MATCH %q = %v, want %v", label, query, got, wantIDs)
+	}
+	for i := range got {
+		if got[i] != wantIDs[i] {
+			t.Fatalf("%s FTS MATCH %q = %v, want %v", label, query, got, wantIDs)
+		}
+	}
+}
+
+func TestCompactRefusesSymlinkInstanceLockWithoutTruncatingDatabase(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	before := fileSHA256(t, path)
+	lockPath := filepath.Join(dataDir, instanceLockName)
+	if err := os.Symlink(path, lockPath); err != nil {
+		t.Fatalf("symlink instance.lock -> messages.db: %v", err)
+	}
+
+	_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: true}, testCompactDependencies(t))
+	if got := ExitCode(err); got != preflightExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, preflightExitCode, err)
+	}
+	if fileSHA256(t, path) != before {
+		t.Fatal("symlink instance.lock caused messages.db to be modified or truncated")
+	}
+}
+
+func TestCompactDoesNotRunMigrationsOrDeleteSignalDuplicates(t *testing.T) {
+	ctx := context.Background()
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+
+	// Insert two Signal rows with identical (conversation_id, sender_number, timestamp_ms)
+	// directly via SQL so db.New's dedupeSignalMessages would delete one if called.
+	raw, err := db.OpenMaintenance(path)
+	if err != nil {
+		t.Fatalf("OpenMaintenance(): %v", err)
+	}
+	for _, msg := range []*db.Message{
+		{MessageID: "sig-dup-1", ConversationID: "c1", SenderNumber: "+15550001111", Body: "dup body " + compactTestBodyMarker, TimestampMS: 1_750_000_000_000, SourcePlatform: "signal"},
+		{MessageID: "sig-dup-2", ConversationID: "c1", SenderNumber: "+15550001111", Body: "dup body longer " + compactTestBodyMarker, TimestampMS: 1_750_000_000_000, SourcePlatform: "signal"},
+	} {
+		if err := raw.UpsertMessage(msg); err != nil {
+			raw.Close()
+			t.Fatalf("UpsertMessage(%s): %v", msg.MessageID, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	original, err := readOnlyContentDigest(ctx, path)
+	if err != nil {
+		t.Fatalf("digest original: %v", err)
+	}
+	out, err := executeCompact(ctx, compactOptions{dataDir: dataDir, apply: true}, testCompactDependencies(t))
+	if err != nil {
+		t.Fatalf("compact --apply: %v", err)
+	}
+	if !out.Applied || out.After == nil {
+		t.Fatalf("compact --apply did not complete: %+v", out)
+	}
+	afterDigest, err := readOnlyContentDigest(ctx, path)
+	if err != nil {
+		t.Fatalf("digest rewritten: %v", err)
+	}
+	if changed := db.ChangedTables(original, afterDigest); len(changed) != 0 {
+		t.Fatalf("compact altered rows in %v (migrations/dedupe should not run)", changed)
+	}
+}
+
+func TestCompactHandlesQueryAndHashCharactersInDataDir(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, "dir?mode=ro#frag")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	raw, err := sql.Open("sqlite", "file:"+strings.NewReplacer("?", "%3F", "#", "%23").Replace(filepath.ToSlash(path))+"?mode=rwc")
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	if _, err := raw.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		raw.Close()
+		t.Fatalf("WAL: %v", err)
+	}
+	raw.Close()
+	store, err := db.New("file:" + strings.NewReplacer("?", "%3F", "#", "%23").Replace(filepath.ToSlash(path)) + "?mode=rwc")
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	saveAndThinMessages(t, store, thinnedStoreMessages(), 1500, 10)
+	store.Close()
+
+	out, err := executeCompact(ctx, compactOptions{dataDir: dataDir, apply: true}, testCompactDependencies(t))
+	if err != nil {
+		t.Fatalf("compact --apply in path with ? and #: %v", err)
+	}
+	if !out.Applied || out.After == nil || out.After.AutoVacuum != "incremental" || out.After.FreePages != 0 {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+	// Ensure no stray truncated "dir" file was created in parent.
+	if _, err := os.Stat(filepath.Join(parent, "dir")); !os.IsNotExist(err) {
+		t.Fatalf("stray file created at %s: %v", filepath.Join(parent, "dir"), err)
+	}
+}
+
+func TestCompactReportsAppliedWhenPostVacuumCheckFails(t *testing.T) {
+	ctx := context.Background()
+	dataDir, _ := buildBloatedLegacyStore(t)
+	deps := testCompactDependencies(t)
+	calls := 0
+	deps.quickCheck = func(p string) (string, error) {
+		calls++
+		if calls == 2 {
+			return "corrupt-simulated", nil
+		}
+		return sqliteQuickCheck(p)
+	}
+
+	out, err := executeCompact(ctx, compactOptions{dataDir: dataDir, apply: true}, deps)
+	if got := ExitCode(err); got != verificationFailureExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, verificationFailureExitCode, err)
+	}
+	if !out.Applied {
+		t.Fatalf("Applied = false after VACUUM committed; want true (%+v)", out)
+	}
+	var summary bytes.Buffer
+	writeCompactSummary(&summary, out)
+	if strings.Contains(summary.String(), "Nothing was rewritten") {
+		t.Fatalf("summary falsely claims nothing was rewritten:\n%s", summary.String())
 	}
 }

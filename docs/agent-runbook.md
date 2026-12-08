@@ -3166,18 +3166,21 @@ it, so the pill reads 2 with only "You" listed.
 
 ## Disk use: the WAL cap and free pages
 
-Both stores cap their WAL at 64 MiB. Until PR #277 neither set
-`journal_size_limit`, and SQLite never shrinks a WAL file on its own: after a
-checkpoint it writes the file from the start again, so the file kept the
-largest size it ever reached for as long as any process held the store open.
-The daemon and every MCP client hold it open, and on 2026-11-03
+Both stores set `journal_size_limit` to 64 MiB, which limits the retained WAL
+size when a later write restarts the WAL after a complete checkpoint. Until PR
+#277 neither set `journal_size_limit`, and SQLite never shrinks a WAL file on
+its own: after a checkpoint it writes the file from the start again, so the
+file kept the largest size it ever reached for as long as any process held the
+store open. The daemon and every MCP client hold it open, and on 2026-11-03
 `messages.db-wal` stood at 1.0 GB. Each store now sets the limit on every
 connection through its DSN (`db.JournalSizeLimitBytes`,
-`sqlite.journalSizeLimitBytes`), since the pragma holds per connection. Once
-a checkpoint has copied every frame back and no reader still uses the WAL,
-the next commit truncates the file to 64 MiB, or to that one transaction if
-it is larger. A WAL well above the limit means checkpoints can't finish,
-usually because a reader keeps an old snapshot open.
+`sqlite.journalSizeLimitBytes`), since the pragma holds per connection. Once a
+checkpoint has copied every frame back and no reader still uses the WAL, the
+next commit truncates the file to 64 MiB, or to that one transaction if it is
+larger. An oversized WAL can therefore remain after a successful checkpoint
+until the next write restarts the WAL; if it stays well above 64 MiB across
+writes, checkpoints can't finish, usually because a reader keeps an old
+snapshot open.
 
 Deletes leave pages on SQLite's freelist. Later writes reuse them, but the
 file doesn't shrink. On 2026-11-03, 1.69 GB of the legacy store's 1.88 GB sat
@@ -3194,9 +3197,11 @@ gets only the WAL cap.
   (`serve` with transports, not demo). Its first pass comes 3 minutes after
   start, then one every 15 minutes. A pass starts once the freelist holds
   16 MiB and runs `PRAGMA incremental_vacuum` in 4 MiB steps, 200 ms apart,
-  until a step comes up short. It logs `returned the legacy store's free
-  pages to the filesystem` with `freed_bytes`. The file shrinks at the next
-  complete checkpoint.
+  until a step comes up short, then runs a non-blocking `PASSIVE` checkpoint
+  (retrying on subsequent intervals if an active reader delays it) so the main
+  file shrinks on disk even when the reclaim wrote fewer than 1,000 WAL frames.
+  It logs `returned the legacy store's free pages to the filesystem` with
+  `freed_bytes`.
 - **A store without auto-vacuum needs one rewrite.** On such a store the
   reclaimer logs once per daemon run: `the legacy store holds free pages that
   only a rewrite can return; quit the app and run openmessage compact
@@ -3228,12 +3233,13 @@ order, it:
    row, which ignores row order and rowids. If any table differs, another
    process wrote between the two reads, and it stops (exit 5) without
    rewriting anything;
-4. opens the store with `db.New`, the app's own open path, and digests it
-   again;
+4. opens the store with `db.OpenMaintenance` (URI-encoded `mode=rw`, skipping
+   migrations and deduplication so no rows are altered) and verifies its
+   digest still matches the backup;
 5. runs `PRAGMA auto_vacuum=INCREMENTAL; VACUUM` and a TRUNCATE checkpoint,
    which shrinks the main file to its live pages and empties the WAL;
-6. digests the store once more, stops (exit 5) if any table changed, and
-   runs `quick_check`.
+6. digests the rewritten store once more against the verified backup, stops
+   (exit 5) if any table changed, and runs `quick_check`.
 
 It prints paths, sizes and counts, never message content. Exit codes: 2 the
 app runs or another process holds the lock, 3 a preflight check failed (no

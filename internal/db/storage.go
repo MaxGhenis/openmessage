@@ -108,6 +108,9 @@ type CompactReport struct {
 	Before     StorageStats
 	After      StorageStats
 	Checkpoint Checkpoint
+	// Rewritten reports that VACUUM itself committed, even if a later
+	// checkpoint or post-rewrite stats check returned an error.
+	Rewritten bool
 }
 
 // Compact rewrites the store with VACUUM, which leaves no free pages, and
@@ -139,22 +142,23 @@ func (s *Store) Compact(ctx context.Context) (CompactReport, error) {
 		return CompactReport{}, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
-		return CompactReport{}, fmt.Errorf("compact: vacuum: %w", err)
+		return report, fmt.Errorf("compact: vacuum: %w", err)
 	}
+	report.Rewritten = true
 	// A reader in another process that still holds an older snapshot keeps
 	// the checkpoint from finishing. Each attempt waits busy_timeout for it,
 	// so a few attempts ride out a slow reader; if one is still busy, the
 	// next checkpoint copies the rest and shrinks the file then.
 	for attempt := 1; ; attempt++ {
 		if report.Checkpoint, err = checkpoint(ctx, conn, "TRUNCATE"); err != nil {
-			return CompactReport{}, fmt.Errorf("compact: checkpoint: %w", err)
+			return report, fmt.Errorf("compact: checkpoint: %w", err)
 		}
 		if !report.Checkpoint.Busy || attempt == compactCheckpointAttempts {
 			break
 		}
 	}
 	if report.After, err = storageStats(ctx, conn); err != nil {
-		return CompactReport{}, fmt.Errorf("compact: %w", err)
+		return report, fmt.Errorf("compact: %w", err)
 	}
 	if report.After.AutoVacuum != AutoVacuumIncremental {
 		return report, fmt.Errorf("compact: VACUUM left auto_vacuum %s, want incremental", report.After.AutoVacuum)
@@ -162,7 +166,26 @@ func (s *Store) Compact(ctx context.Context) (CompactReport, error) {
 	return report, nil
 }
 
-const compactCheckpointAttempts = 3
+const (
+	compactCheckpointAttempts = 3
+	reclaimBusyTimeoutMS      = 100
+)
+
+// CheckpointPassive runs a non-blocking PASSIVE WAL checkpoint so pages
+// truncated by incremental_vacuum are reflected in the main database file
+// without blocking live readers or writers.
+func (s *Store) CheckpointPassive(ctx context.Context) (Checkpoint, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return Checkpoint{}, fmt.Errorf("passive checkpoint: %w", err)
+	}
+	defer conn.Close()
+	cp, err := checkpoint(ctx, conn, "PASSIVE")
+	if err != nil {
+		return Checkpoint{}, fmt.Errorf("passive checkpoint: %w", err)
+	}
+	return cp, nil
+}
 
 func checkpoint(ctx context.Context, conn *sql.Conn, mode string) (Checkpoint, error) {
 	var busy int
@@ -177,10 +200,11 @@ func checkpoint(ctx context.Context, conn *sql.Conn, mode string) (Checkpoint, e
 // ReclaimFreePages hands up to maxPages free pages back to the filesystem
 // with PRAGMA incremental_vacuum, which moves pages from the end of the file
 // into free slots and truncates the file behind them, and returns how many
-// pages left the freelist. Each call is one write transaction, so a caller
-// bounds how long it holds the write lock with maxPages. A store that is not
-// in incremental mode is left alone: only a VACUUM (Compact) can hand its
-// free pages back.
+// pages left the freelist. Each call runs inside one BEGIN IMMEDIATE write
+// transaction with a short maintenance lock wait so it never stalls the
+// daemon's sole legacy connection for long and cannot miscount pages against
+// concurrent external writes. A store that is not in incremental mode is left
+// alone: only a VACUUM (Compact) can hand its free pages back.
 func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, error) {
 	// incremental_vacuum with a count of zero or less empties the whole
 	// freelist in one statement.
@@ -192,6 +216,27 @@ func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, er
 		return 0, fmt.Errorf("reclaim free pages: %w", err)
 	}
 	defer conn.Close()
+
+	// Temporarily shorten busy_timeout on the daemon's sole pooled connection
+	// so waiting on an external writer never stalls live daemon writes for 5s.
+	var prevBusyTimeout int64 = defaultBusyTimeoutMS
+	_ = conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&prevBusyTimeout)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", reclaimBusyTimeoutMS)); err != nil {
+		return 0, fmt.Errorf("reclaim free pages: set maintenance busy_timeout: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", prevBusyTimeout))
+	}()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return 0, fmt.Errorf("reclaim free pages: begin immediate: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
 
 	before, err := storageStats(ctx, conn)
 	if err != nil {
@@ -220,6 +265,10 @@ func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, er
 	if err := conn.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&after); err != nil {
 		return 0, fmt.Errorf("reclaim free pages: read freelist_count: %w", err)
 	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return 0, fmt.Errorf("reclaim free pages: commit: %w", err)
+	}
+	committed = true
 	return before.FreePages - after, nil
 }
 

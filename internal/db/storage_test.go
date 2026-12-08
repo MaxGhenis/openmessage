@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/quick"
+	"time"
 )
 
 func TestWithJournalSizeLimit(t *testing.T) {
@@ -598,4 +599,50 @@ func quickCheck(t *testing.T, store *Store) string {
 		t.Fatalf("quick_check: %v", err)
 	}
 	return result
+}
+
+// ReclaimFreePages uses a short maintenance busy_timeout so an external writer
+// cannot stall the daemon's sole legacy connection for the full 5s timeout,
+// and always restores the connection's busy_timeout afterward.
+func TestReclaimFreePagesUsesShortLockWaitAndRestoresBusyTimeout(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer store.Close()
+	writeBlobs(t, store, []int{9000, 9000, 9000, 9000}, []bool{true, true, true, false})
+
+	blocker, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open blocker: %v", err)
+	}
+	defer blocker.Close()
+	blockerConn, err := blocker.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	defer blockerConn.Close()
+	if _, err := blockerConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("blocker BEGIN IMMEDIATE: %v", err)
+	}
+
+	start := time.Now()
+	_, reclaimErr := store.ReclaimFreePages(ctx, 10)
+	elapsed := time.Since(start)
+	_, _ = blockerConn.ExecContext(ctx, "ROLLBACK")
+	if reclaimErr == nil {
+		t.Fatal("ReclaimFreePages succeeded while external writer held BEGIN IMMEDIATE")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("ReclaimFreePages waited %v on locked DB, want short maintenance timeout (<2s)", elapsed)
+	}
+	var timeout int64
+	if err := store.db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+		t.Fatalf("read busy_timeout: %v", err)
+	}
+	if timeout != defaultBusyTimeoutMS {
+		t.Fatalf("busy_timeout after reclaim = %d, want %d", timeout, defaultBusyTimeoutMS)
+	}
 }
