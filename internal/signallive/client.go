@@ -2974,6 +2974,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		msg.MimeType = strings.TrimSpace(env.DataMessage.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(env.DataMessage.Attachments[0].ID)
 	}
+	b.preserveExistingSignalEdit(msg, existingMsg)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, source, false); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
@@ -3153,6 +3154,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		msg.MimeType = strings.TrimSpace(sent.Attachments[0].ContentType)
 		msg.MediaID = encodeSignalAttachmentRef(sent.Attachments[0].ID)
 	}
+	b.preserveExistingSignalEdit(msg, existingMsg)
 	if placeholder := b.findSignalMissingEditAlias(conversationID, timestamp, account, true); placeholder != nil {
 		mergeSignalMissingEditPlaceholder(msg, placeholder)
 	}
@@ -3379,12 +3381,28 @@ func (b *Bridge) findSignalMissingEditAlias(conversationID string, timestampMS i
 	return alias
 }
 
+func (b *Bridge) preserveExistingSignalEdit(target, existing *db.Message) {
+	if target == nil {
+		return
+	}
+	if existing == nil && b != nil && b.store != nil {
+		existing, _ = b.store.GetMessageByID(target.MessageID)
+	}
+	if existing != nil && existing.Edited {
+		target.Body = firstNonEmpty(strings.TrimSpace(existing.Body), strings.TrimSpace(target.Body))
+		target.Edited = true
+	}
+}
+
 func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	if target == nil || placeholder == nil {
 		return
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
 	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
+	if placeholder.Edited {
+		target.Edited = true
+	}
 	if placeholder.MentionsMe {
 		target.MentionsMe = true
 	}

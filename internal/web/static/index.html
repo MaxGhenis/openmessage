@@ -17202,7 +17202,7 @@ body::after {
     // Close pickers
     document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
     document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-    closeComposePopovers();
+    closeComposePopovers({ schedule: false });
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
@@ -17313,7 +17313,7 @@ body::after {
 	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
 	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
 	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
-	      closeComposePopovers();
+	      closeComposePopovers({ schedule: false });
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
       clearThreadSearchResults();

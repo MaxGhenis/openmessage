@@ -201,3 +201,122 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 		t.Fatalf("missing err = %v, want ErrEditTargetNotFound", err)
 	}
 }
+
+func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	b := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	// 1. Out-of-order incoming edit arrives before original DataMessage.
+	if err := b.handleEditMessage("+15551230000", &signalEnvelope{
+		Source:    "+15551234567",
+		Timestamp: 1700090001000,
+		EditMessage: &signalEditMessage{
+			TargetSentTimestamp: 1700090000000,
+			DataMessage: &signalDataMessage{
+				Timestamp: 1700090001000,
+				Message:   "edited early",
+			},
+		},
+	}, true); err != nil {
+		t.Fatalf("handleEditMessage(early): %v", err)
+	}
+	if err := b.handleDataMessage("+15551230000", &signalEnvelope{
+		Source:    "+15551234567",
+		Timestamp: 1700090000000,
+		DataMessage: &signalDataMessage{
+			Timestamp: 1700090000000,
+			Message:   "original early",
+		},
+	}); err != nil {
+		t.Fatalf("handleDataMessage(): %v", err)
+	}
+	incomingMsgs, err := store.GetMessagesByConversation("signal:+15551234567", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(incoming): %v", err)
+	}
+	if len(incomingMsgs) != 1 || incomingMsgs[0].Body != "edited early" || !incomingMsgs[0].Edited {
+		t.Fatalf("merged incoming msgs = %+v, want 1 message with edited body and Edited=true", incomingMsgs)
+	}
+
+	// 2. Late SentMessage echo after message is already edited must not revert Body.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700091000000",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Me",
+		SenderNumber:   "+15551230000",
+		Body:           "edited sync",
+		TimestampMS:    1700091000000,
+		Status:         "sent",
+		IsFromMe:       true,
+		Edited:         true,
+		SourcePlatform: "signal",
+		SourceID:       "1700091000000",
+	}); err != nil {
+		t.Fatalf("seed edited outgoing msg: %v", err)
+	}
+	if err := b.handleSentMessage("+15551230000", &signalEnvelope{
+		Source:    "+15551230000",
+		Timestamp: 1700091000000,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   1700091000000,
+				Destination: "+15551234567",
+				Message:     "original unedited",
+			},
+		},
+	}, true); err != nil {
+		t.Fatalf("handleSentMessage(late echo): %v", err)
+	}
+	lateEchoGot, err := store.GetMessageByID("signal:1700091000000")
+	if err != nil || lateEchoGot == nil || lateEchoGot.Body != "edited sync" || !lateEchoGot.Edited {
+		t.Fatalf("after late SentMessage echo = %+v, err=%v; want edited sync / Edited=true", lateEchoGot, err)
+	}
+
+	// 3. Out-of-order SentMessage edit arrives before original SentMessage.
+	if err := b.handleSentEditMessage("+15551230000", &signalEnvelope{
+		Source:    "+15551230000",
+		Timestamp: 1700092001000,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   1700092001000,
+				Destination: "+15551234567",
+				EditMessage: &signalEditMessage{
+					TargetSentTimestamp: 1700092000000,
+					DataMessage: &signalDataMessage{
+						Timestamp: 1700092001000,
+						Message:   "self edited early",
+					},
+				},
+			},
+		},
+	}, true); err != nil {
+		t.Fatalf("handleSentEditMessage(early): %v", err)
+	}
+	if err := b.handleSentMessage("+15551230000", &signalEnvelope{
+		Source:    "+15551230000",
+		Timestamp: 1700092000000,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   1700092000000,
+				Destination: "+15551234567",
+				Message:     "self original",
+			},
+		},
+	}, true); err != nil {
+		t.Fatalf("handleSentMessage(late base): %v", err)
+	}
+	selfMerged, err := store.GetMessageByID("signal:1700092000000")
+	if err != nil || selfMerged == nil || selfMerged.Body != "self edited early" || !selfMerged.Edited {
+		t.Fatalf("self merged msg = %+v, err=%v; want self edited early / Edited=true", selfMerged, err)
+	}
+}
