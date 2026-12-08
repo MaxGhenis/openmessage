@@ -340,30 +340,69 @@ func TestRunRecoversALeaseItsFailedPassLeftBehind(t *testing.T) {
 // whose transport call never started sends once, and the one whose call
 // started becomes uncertain and never sends.
 func TestRunReportsALeaseWhoseRecoveryFailsAndSendsPastIt(t *testing.T) {
-	f := prepareResilienceFixture(t, "key-recovery",
-		sendStep{result: bridge.SendResult{RemoteMessageID: "remote-later"}},
-		sendStep{result: bridge.SendResult{RemoteMessageID: "remote-stranded"}},
-	)
-	uncalled := strandTextLease(t, f.service, f.clock.manualClock, "key-stranded-uncalled", false)
-	called := strandTextLease(t, f.service, f.clock.manualClock, "key-stranded-called", true)
-	if _, err := f.raw.ExecContext(context.Background(), failRecoveryTrigger(uncalled.OutboxID, called.OutboxID)); err != nil {
+	stepClock := newRunStepClock(time.Minute)
+	store, raw := openReconcileTestStore(t, stepClock.Now())
+	sender := &scriptedTextSender{steps: []sendStep{
+		{result: bridge.SendResult{RemoteMessageID: "remote-later"}},
+		{result: bridge.SendResult{RemoteMessageID: "remote-stranded"}},
+	}}
+	registry := newScriptedRegistry(bridge.Platform("resilience-key-recovery"), sender)
+	registry.setAvailable(true)
+	service := newMessagingTestService(t, store, registry, stepClock)
+	service.transportTimeout = 5 * time.Second
+	service.pollDelay, service.maxPollDelay = time.Minute, 4*time.Minute
+
+	failures := make(chan FailedDispatchPass, 64)
+	recoveries := make(chan FailedRecovery, 64)
+	service.OnPassFailure(func(err error, pass FailedDispatchPass) {
+		if err == nil || err.Error() != pass.Error {
+			t.Errorf("OnPassFailure(%v, %+v): error and pass disagree", err, pass)
+		}
+		select {
+		case failures <- pass:
+		default:
+		}
+	})
+	service.OnRecoveryFailure(func(recovery FailedRecovery) {
+		select {
+		case recoveries <- recovery:
+		default:
+		}
+	})
+
+	strandClock := newManualClock(stepClock.Now())
+	uncalled := strandTextLease(t, service, strandClock, "key-stranded-uncalled", false)
+	called := strandTextLease(t, service, strandClock, "key-stranded-called", true)
+	if _, err := raw.ExecContext(context.Background(), failRecoveryTrigger(uncalled.OutboxID, called.OutboxID)); err != nil {
 		t.Fatalf("create recovery failure trigger: %v", err)
 	}
-	f.clock.Advance(2 * time.Second)
-	f.submission = mustSendText(t, f.service, SendTextCommand{
+	stepClock.set(strandClock.Now().Add(2*time.Second), 0)
+	submission := mustSendText(t, service, SendTextCommand{
 		CommonCommand: testCommonCommand("key-later"),
 		Body:          "queued after the leases expired",
 	})
-	f.start(t)
+
+	step := newSteppedRun(service, stepClock)
+	t.Cleanup(func() {
+		if err := step.stop(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	// The first pass reports both rows, in expiry order, and still sends the
-	// later text.
-	f.confirmed(t)
-	nowMS := f.clock.Now().UnixMilli()
+	// later text; steppedRun holds Run paused at the end of each pass so
+	// DispatchHealth never observes a partially recorded next pass.
+	if _, err := step.pass(); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if got := mustOutboxItem(t, service, submission.OutboxID); got.State != sqlite.OutboxConfirmed {
+		t.Fatalf("later text after first pass = %+v, want confirmed", got)
+	}
+	nowMS := stepClock.Now().UnixMilli()
 	for _, want := range []sqlite.OutboxItem{uncalled, called} {
 		var recovery FailedRecovery
 		select {
-		case recovery = <-f.recoveries:
+		case recovery = <-recoveries:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("no recovery failure reported for %s", want.OutboxID)
 		}
@@ -373,49 +412,57 @@ func TestRunReportsALeaseWhoseRecoveryFailsAndSendsPastIt(t *testing.T) {
 			t.Fatalf("recovery failure = %+v, want %s (transport called %t) at %d", recovery, want.OutboxID, wantCalled, nowMS)
 		}
 	}
-	// Every pass tries both rows again, and none fails. Two passes end after
-	// the drain, and the second starts after the count is read.
-	before := f.service.DispatchHealth().FailedRecoveries
-	drainTimerSignals(f.clock)
-	f.passEnded(t)
-	f.passEnded(t)
-	health := f.service.DispatchHealth()
-	if health.FailedRecoveries < before+2 || health.LastFailedRecovery == nil ||
+
+	// Each subsequent pass tries both rows again and counts both failed
+	// attempts, ending on the called row while Run is held paused.
+	before := service.DispatchHealth().FailedRecoveries
+	if _, err := step.pass(); err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	health := service.DispatchHealth()
+	if health.FailedRecoveries != before+2 || health.LastFailedRecovery == nil ||
 		health.LastFailedRecovery.OutboxID != called.OutboxID || !health.LastFailedRecovery.TransportCalled ||
 		health.FailedPasses != 0 || health.ConsecutiveFailedPasses != 0 || health.FailedLeases != 0 {
 		t.Fatalf("health while the recoveries fail = %+v, want both counted on every pass, the called row last, and no failed pass or lease", health)
 	}
 	for _, stranded := range []sqlite.OutboxItem{uncalled, called} {
-		if got := mustOutboxItem(t, f.service, stranded.OutboxID); !reflect.DeepEqual(got, stranded) {
+		if got := mustOutboxItem(t, service, stranded.OutboxID); !reflect.DeepEqual(got, stranded) {
 			t.Fatalf("row whose recovery fails = %+v, want it as it was, %+v", got, stranded)
 		}
 	}
-	if got := f.sender.requestCount(); got != 1 {
+	if got := sender.requestCount(); got != 1 {
 		t.Fatalf("transport requests while the recoveries fail = %d, want 1 (the later text)", got)
 	}
 
-	f.dropTrigger(t, "fail_recovery")
-	f.confirmedOutbox(t, uncalled.OutboxID)
-	if got := mustOutboxItem(t, f.service, called.OutboxID); got.State != sqlite.OutboxUncertain {
+	if _, err := raw.ExecContext(context.Background(), `DROP TRIGGER fail_recovery`); err != nil {
+		t.Fatalf("drop trigger fail_recovery: %v", err)
+	}
+	if _, err := step.pass(); err != nil {
+		t.Fatalf("recovery pass: %v", err)
+	}
+	if got := mustOutboxItem(t, service, uncalled.OutboxID); got.State != sqlite.OutboxConfirmed {
+		t.Fatalf("uncalled row once its recovery works = %+v, want confirmed", got)
+	}
+	if got := mustOutboxItem(t, service, called.OutboxID); got.State != sqlite.OutboxUncertain {
 		t.Fatalf("called row once its recovery works = %+v, want uncertain", got)
 	}
-	requests := requestsByID(f.sender)
+	requests := requestsByID(sender)
 	if len(requests) != 2 || requests[uncalled.TransportRequestID] != 1 ||
-		requests[mustOutboxItem(t, f.service, f.submission.OutboxID).TransportRequestID] != 1 {
+		requests[mustOutboxItem(t, service, submission.OutboxID).TransportRequestID] != 1 {
 		t.Fatalf("transport requests = %v, want one each for the later text and the uncalled row", requests)
 	}
 	// The count keeps its history and stops growing.
-	settled := f.service.DispatchHealth()
-	drainTimerSignals(f.clock)
-	f.passEnded(t)
-	f.passEnded(t)
-	if after := f.service.DispatchHealth(); after.FailedRecoveries != settled.FailedRecoveries ||
+	settled := service.DispatchHealth()
+	if _, err := step.pass(); err != nil {
+		t.Fatalf("settled pass: %v", err)
+	}
+	if after := service.DispatchHealth(); after.FailedRecoveries != settled.FailedRecoveries ||
 		after.LastFailedRecovery == nil || after.FailedPasses != 0 {
 		t.Fatalf("health once the recoveries work = %+v, want the %d failed recoveries kept and no failed pass",
 			after, settled.FailedRecoveries)
 	}
 	select {
-	case pass := <-f.failures:
+	case pass := <-failures:
 		t.Fatalf("a pass failed: %+v", pass)
 	default:
 	}

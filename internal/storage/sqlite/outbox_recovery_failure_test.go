@@ -256,15 +256,17 @@ func TestRecoverExpiredLeasesFailsWholeOnAStoreError(t *testing.T) {
 	}
 }
 
-// A trigger's RAISE(ROLLBACK) ends the whole transaction and leaves no
-// savepoint to return to, so the call fails and commits nothing. The
-// connection stays usable.
-func TestRecoverExpiredLeasesFailsClosedWhenATriggerEndsTheTransaction(t *testing.T) {
+// A trigger's RAISE(ROLLBACK) ends the enclosing transaction, so recovery
+// falls back to one transaction per expired lease: the failing row stays as
+// it was and is reported in Failed, while healthy leases before and after it
+// still recover and later sends still lease cleanly.
+func TestRecoverExpiredLeasesIsolatesATriggerThatEndsTheTransaction(t *testing.T) {
 	ctx := context.Background()
 	clock := newOutboxTestClock(outboxTestTimeMS)
 	store, repository := openOutboxTestRepository(t, clock.Now)
 	first := strandLease(t, repository, clock, "first", false, outboxTestTimeMS+1_000)
 	second := strandLease(t, repository, clock, "second", true, outboxTestTimeMS+1_001)
+	third := strandLease(t, repository, clock, "third", true, outboxTestTimeMS+1_002)
 	mustExec(t, store.db, `
 		CREATE TRIGGER end_transaction
 		BEFORE UPDATE OF state ON outbox
@@ -276,25 +278,124 @@ func TestRecoverExpiredLeasesFailsClosedWhenATriggerEndsTheTransaction(t *testin
 	nowMS := outboxTestTimeMS + 2_000
 	clock.Set(nowMS)
 	recovered, err := repository.RecoverExpiredLeases(ctx, clock.Now())
-	if err == nil || !strings.Contains(err.Error(), "injected rollback") {
-		t.Fatalf("RecoverExpiredLeases() error = %v, want the rollback", err)
+	if err != nil {
+		t.Fatalf("RecoverExpiredLeases() error = %v, want isolated row failure", err)
 	}
-	if recovered.NotDispatched != 0 || recovered.Uncertain != 0 || len(recovered.Failed) != 0 {
-		t.Fatalf("RecoverExpiredLeases() = %+v with an error, want nothing reported", recovered)
+	if recovered.NotDispatched != 1 || recovered.Uncertain != 1 {
+		t.Fatalf("RecoverExpiredLeases() = %+v, want 1 not_dispatched and 1 uncertain", recovered)
 	}
-	for _, stranded := range []OutboxItem{first, second} {
-		if got := mustFindOutboxRow(t, repository, stranded.OutboxID); !reflect.DeepEqual(got, stranded) {
-			t.Fatalf("lease after a rollback = %+v, want it as it was, %+v", got, stranded)
-		}
+	assertRecoveryFailures(t, recovered, []LeaseRecoveryFailure{
+		{OutboxID: second.OutboxID, TransportCalled: true},
+	}, "injected rollback")
+	assertRecoveredPreCall(t, repository, first, nowMS)
+	assertRecoveredPostCall(t, repository, third, nowMS)
+	if got := mustFindOutboxRow(t, repository, second.OutboxID); !reflect.DeepEqual(got, second) {
+		t.Fatalf("lease whose trigger ran RAISE(ROLLBACK) = %+v, want it as it was, %+v", got, second)
+	}
+	// Fresh sends still lease and progress after isolation.
+	fresh := outboxTestItem("fresh-after-rollback")
+	fresh.ScheduledForMS = nowMS
+	mustEnqueueOutbox(t, repository, fresh)
+	batch := mustLeaseDueBatch(t, repository, clock.Now(), 8)
+	if len(batch.Failed) != 0 || len(batch.Leases) != 2 {
+		t.Fatalf("LeaseDueBatch() after RAISE(ROLLBACK) = %+v, want first + fresh leased", batch)
 	}
 
 	mustExec(t, store.db, `DROP TRIGGER end_transaction`)
+	nowMS += 1_000
+	clock.Set(nowMS)
 	recovered, err = repository.RecoverExpiredLeases(ctx, clock.Now())
-	if err != nil || recovered.NotDispatched != 1 || recovered.Uncertain != 1 || len(recovered.Failed) != 0 {
-		t.Fatalf("RecoverExpiredLeases() after the trigger is gone = %+v, %v; want both recovered", recovered, err)
+	if err != nil || recovered.NotDispatched != 0 || recovered.Uncertain != 1 || len(recovered.Failed) != 0 {
+		t.Fatalf("RecoverExpiredLeases() after the trigger is gone = %+v, %v; want second recovered", recovered, err)
 	}
-	assertRecoveredPreCall(t, repository, first, nowMS)
 	assertRecoveredPostCall(t, repository, second, nowMS)
+}
+
+// A row-scoped deferred foreign-key violation escapes its savepoint and fails
+// at COMMIT. Recovery must roll back cleanly (never leaving SQLite's writer
+// lock held), isolate each lease in its own transaction, recover healthy rows,
+// and keep the store writable.
+func TestRecoverExpiredLeasesIsolatesDeferredForeignKeyViolation(t *testing.T) {
+	ctx := context.Background()
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	first := strandLease(t, repository, clock, "first", false, outboxTestTimeMS+1_000)
+	second := strandLease(t, repository, clock, "second", true, outboxTestTimeMS+1_001)
+	third := strandLease(t, repository, clock, "third", false, outboxTestTimeMS+1_002)
+
+	mustExec(t, store.db, `
+		CREATE TABLE recovery_fk_parent (id INTEGER PRIMARY KEY) STRICT;
+		CREATE TABLE recovery_fk_child (
+			parent_id INTEGER NOT NULL REFERENCES recovery_fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+		) STRICT;
+		CREATE TRIGGER trigger_deferred_fk
+		BEFORE UPDATE OF state ON outbox
+		WHEN OLD.outbox_id = 'outbox-second'
+		BEGIN
+			INSERT INTO recovery_fk_child (parent_id) VALUES (999999);
+		END`)
+
+	nowMS := outboxTestTimeMS + 2_000
+	clock.Set(nowMS)
+	recovered, err := repository.RecoverExpiredLeases(ctx, clock.Now())
+	if err != nil {
+		t.Fatalf("RecoverExpiredLeases() error = %v, want isolated deferred FK failure", err)
+	}
+	if recovered.NotDispatched != 2 || recovered.Uncertain != 0 {
+		t.Fatalf("RecoverExpiredLeases() = %+v, want 2 not_dispatched and 0 uncertain", recovered)
+	}
+	assertRecoveryFailures(t, recovered, []LeaseRecoveryFailure{
+		{OutboxID: second.OutboxID, TransportCalled: true},
+	}, "FOREIGN KEY constraint failed")
+	assertRecoveredPreCall(t, repository, first, nowMS)
+	assertRecoveredPreCall(t, repository, third, nowMS)
+	if got := mustFindOutboxRow(t, repository, second.OutboxID); !reflect.DeepEqual(got, second) {
+		t.Fatalf("lease with deferred FK violation = %+v, want it as it was, %+v", got, second)
+	}
+	// Writer lock must not be held: a fresh enqueue and lease succeed immediately.
+	fresh := outboxTestItem("fresh-after-deferred-fk")
+	fresh.ScheduledForMS = nowMS
+	mustEnqueueOutbox(t, repository, fresh)
+	batch := mustLeaseDueBatch(t, repository, clock.Now(), 8)
+	if len(batch.Failed) != 0 || len(batch.Leases) != 3 {
+		t.Fatalf("LeaseDueBatch() after deferred FK isolation = %+v, want 3 leases", batch)
+	}
+}
+
+// A malformed rebuild can leave an expired post-call row with a NULL outbox_id.
+// Recovery must still transition it to uncertain and recover healthy leases.
+func TestRecoverExpiredLeasesHandlesNullOutboxID(t *testing.T) {
+	ctx := context.Background()
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	nullRow := strandLease(t, repository, clock, "null-id", true, outboxTestTimeMS+1_000)
+	healthy := strandLease(t, repository, clock, "healthy", false, outboxTestTimeMS+1_001)
+	withPinnedConnection(t, store, func(conn *sql.Conn) {
+		mustExecConn(t, conn, `PRAGMA foreign_keys = OFF`)
+		mustExecConn(t, conn, `CREATE TABLE outbox_rebuilt AS SELECT * FROM outbox`)
+		mustExecConn(t, conn, `DROP TABLE outbox`)
+		mustExecConn(t, conn, `ALTER TABLE outbox_rebuilt RENAME TO outbox`)
+		mustExecConn(t, conn, `UPDATE outbox SET outbox_id = NULL WHERE outbox_id = ?`, nullRow.OutboxID)
+		mustExecConn(t, conn, `PRAGMA foreign_keys = ON`)
+	})
+
+	nowMS := outboxTestTimeMS + 2_000
+	clock.Set(nowMS)
+	recovered, err := repository.RecoverExpiredLeases(ctx, clock.Now())
+	if err != nil {
+		t.Fatalf("RecoverExpiredLeases() with NULL outbox_id: %v", err)
+	}
+	if recovered.NotDispatched != 1 || recovered.Uncertain != 1 || len(recovered.Failed) != 0 {
+		t.Fatalf("RecoverExpiredLeases() = %+v, want 1 not_dispatched, 1 uncertain, 0 failed", recovered)
+	}
+	var nullState string
+	if err := store.db.QueryRowContext(ctx, `SELECT state FROM outbox WHERE outbox_id IS NULL`).Scan(&nullState); err != nil {
+		t.Fatalf("query NULL outbox_id row: %v", err)
+	}
+	if nullState != string(OutboxUncertain) {
+		t.Fatalf("NULL outbox_id row state = %q, want uncertain", nullState)
+	}
+	assertRecoveredPreCall(t, repository, healthy, nowMS)
 }
 
 // assertRecoveryFailures checks that recovered reports want's rows, in order

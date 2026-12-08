@@ -111,23 +111,31 @@ func TestV2ToolHarnessFailsPromptlyWhenDispatchFails(t *testing.T) {
 // sendThroughFailingDispatch is the child: a send through a dispatcher whose
 // writes the trigger fails.
 func sendThroughFailingDispatch(t *testing.T, trigger string, strand bool) {
-	harness := newV2ToolHarness(t)
-	raw, err := sql.Open("sqlite", "file:"+harness.v2Path+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		t.Fatalf("open a second connection to the v2 store: %v", err)
-	}
-	defer raw.Close()
-	if _, err := raw.Exec(trigger); err != nil {
-		t.Fatalf("create dispatch failure trigger: %v", err)
-	}
-	if strand {
-		strandExpiredLease(t, harness, raw)
-	}
+	harness := newV2ToolHarnessWithSetup(t, func(h *v2ToolHarness) {
+		raw, err := sql.Open("sqlite", "file:"+h.v2Path+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatalf("open a second connection to the v2 store: %v", err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(trigger); err != nil {
+			t.Fatalf("create dispatch failure trigger: %v", err)
+		}
+		if strand {
+			strandExpiredLease(t, h, raw)
+		}
+	})
 	result, err := sendToConversationHandler(harness.app, &harness.deps)(harness.ctx, v2ToolCall(map[string]any{
 		"conversation_id": v2ToolConversationID,
 		"message":         "never leaves the outbox",
 		"idempotency_key": "harness-failing-dispatch",
 	}))
+	if strand {
+		select {
+		case <-harness.recoveryFailed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for recovery failure callback")
+		}
+	}
 	t.Logf("send_to_conversation returned: error %v, result %+v", err, result)
 }
 

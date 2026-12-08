@@ -2700,7 +2700,8 @@ func (r *OutboxRepository) MarkStoreFailed(
 // its recovery again. Failed reports each such row.
 //
 // Any other failure (busy, locked, I/O, corruption, cancellation) belongs to
-// the store, not the row, and fails the whole call, committing nothing.
+// the store, not the row, and fails the whole call, committing nothing on the
+// single-transaction fast path.
 func (r *OutboxRepository) RecoverExpiredLeases(
 	ctx context.Context,
 	now time.Time,
@@ -2709,28 +2710,51 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	if nowMS <= 0 {
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: current Unix time is not positive")
 	}
-	tx, err := r.store.db.BeginTx(ctx, nil)
+	conn, err := r.store.db.Conn(ctx)
 	if err != nil {
+		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: acquire connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: begin transaction: %w", err)
 	}
-	defer tx.Rollback()
+	txActive := true
+	defer func() {
+		if txActive {
+			rollbackConn(conn)
+		}
+	}()
 
 	// The call reads every expired lease before it writes any, and meets each
-	// once. A row it leaves as it was stays expired, so a second read would
-	// meet it again.
-	rows, err := tx.QueryContext(ctx, `
-		SELECT outbox_id, transport_called_at_ms IS NOT NULL
+	// once. Selecting rowid alongside a nullable outbox_id lets recovery handle
+	// a rebuilt row whose outbox_id is NULL without aborting healthy leases.
+	type expiredLease struct {
+		rowID           int64
+		outboxID        string
+		transportCalled bool
+	}
+	rows, err := conn.QueryContext(ctx, `
+		SELECT rowid, outbox_id, transport_called_at_ms IS NOT NULL
 		FROM outbox
 		WHERE state = 'dispatching'
 		  AND lease_expires_at_ms <= ?
-		ORDER BY lease_expires_at_ms, outbox_id
+		ORDER BY lease_expires_at_ms, outbox_id, rowid
 	`, nowMS)
 	if err != nil {
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: select expired leases: %w", err)
 	}
-	expired, err := collectRows(rows, func(row rowScanner) (LeaseRecoveryFailure, error) {
-		var lease LeaseRecoveryFailure
-		err := row.Scan(&lease.OutboxID, &lease.TransportCalled)
+	expired, err := collectRows(rows, func(row rowScanner) (expiredLease, error) {
+		var (
+			lease    expiredLease
+			outboxID sql.NullString
+		)
+		err := row.Scan(&lease.rowID, &outboxID, &lease.transportCalled)
+		if outboxID.Valid {
+			lease.outboxID = outboxID.String
+		} else {
+			lease.outboxID = fmt.Sprintf("rowid:%d", lease.rowID)
+		}
 		return lease, err
 	})
 	if err != nil {
@@ -2738,55 +2762,136 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	}
 
 	var recovered RecoveredLeases
+	isolatePerRow := false
 	for _, lease := range expired {
-		failed, err := recoverExpiredLease(ctx, tx, lease.OutboxID, lease.TransportCalled, nowMS)
+		failed, txEnded, err := recoverExpiredLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
 		switch {
+		case txEnded:
+			// A row-scoped RAISE(ROLLBACK) ended the shared transaction.
+			// Replay the snapshot with one transaction per lease so healthy
+			// rows still recover and never get held back by the failing row.
+			txActive = false
+			rollbackConn(conn)
+			isolatePerRow = true
 		case err != nil:
 			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", err)
 		case failed != nil:
-			lease.Err = failed
-			recovered.Failed = append(recovered.Failed, lease)
-		case lease.TransportCalled:
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: lease.transportCalled,
+				Err:             failed,
+			})
+		case lease.transportCalled:
 			recovered.Uncertain++
 		default:
 			recovered.NotDispatched++
 		}
+		if isolatePerRow {
+			break
+		}
 	}
-	if err := tx.Commit(); err != nil {
-		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", err)
+	if !isolatePerRow {
+		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+			// On a deferred foreign-key violation SQLite leaves the transaction
+			// open and the writer lock held until ROLLBACK runs explicitly.
+			rollbackConn(conn)
+			txActive = false
+			if isRowLeaseFailure(err) {
+				isolatePerRow = true
+			} else {
+				return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", err)
+			}
+		} else {
+			txActive = false
+			return recovered, nil
+		}
+	}
+
+	// Per-row transaction fallback: isolates row-scoped RAISE(ROLLBACK) and
+	// deferred foreign-key violations that cannot be contained by a savepoint
+	// inside a shared transaction.
+	recovered = RecoveredLeases{}
+	for _, lease := range expired {
+		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
+		}
+		recoverErr := recoverOutboxLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
+		if recoverErr != nil {
+			rollbackConn(conn)
+			if isRowLeaseFailure(recoverErr) {
+				recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+					OutboxID:        lease.outboxID,
+					TransportCalled: lease.transportCalled,
+					Err:             recoverErr,
+				})
+				continue
+			}
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", recoverErr)
+		}
+		if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
+			rollbackConn(conn)
+			if isRowLeaseFailure(commitErr) {
+				recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+					OutboxID:        lease.outboxID,
+					TransportCalled: lease.transportCalled,
+					Err:             fmt.Errorf("recover outbox lease %q: commit: %w", lease.outboxID, commitErr),
+				})
+				continue
+			}
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", commitErr)
+		}
+		if lease.transportCalled {
+			recovered.Uncertain++
+		} else {
+			recovered.NotDispatched++
+		}
 	}
 	return recovered, nil
 }
 
+// rollbackConn issues a best-effort ROLLBACK on a pinned connection using an
+// uncanceled context so a failed COMMIT (such as a deferred foreign-key check)
+// or canceled caller never returns the connection to the pool holding SQLite's
+// writer lock.
+func rollbackConn(conn *sql.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+}
+
 // recoverExpiredLease recovers one expired lease under its own savepoint. A
 // recovery write that fails on the row (isRowLeaseFailure) comes back as
-// failed, after recoverExpiredLease undoes it. Any other error fails the
+// failed, after recoverExpiredLease undoes it. If a row-scoped RAISE(ROLLBACK)
+// destroys the enclosing transaction, txEnded is reported true so the caller
+// can isolate each lease in its own transaction. Any other error fails the
 // caller's whole transaction.
 func recoverExpiredLease(
 	ctx context.Context,
-	tx *sql.Tx,
+	conn *sql.Conn,
+	rowID int64,
 	id string,
 	transportCalled bool,
 	nowMS int64,
-) (failed, err error) {
-	if _, err := tx.ExecContext(ctx, `SAVEPOINT recover_lease`); err != nil {
-		return nil, fmt.Errorf("recover outbox item %q: open savepoint: %w", id, err)
+) (failed error, txEnded bool, err error) {
+	if _, err := conn.ExecContext(ctx, `SAVEPOINT recover_lease`); err != nil {
+		return nil, false, fmt.Errorf("recover outbox item %q: open savepoint: %w", id, err)
 	}
-	recoverErr := recoverOutboxLease(ctx, tx, id, transportCalled, nowMS)
+	recoverErr := recoverOutboxLease(ctx, conn, rowID, id, transportCalled, nowMS)
 	if recoverErr != nil {
 		if !isRowLeaseFailure(recoverErr) {
-			return nil, recoverErr
+			return nil, false, recoverErr
 		}
 		// A trigger's RAISE(ROLLBACK) ends the whole transaction instead; then
-		// no savepoint remains, and this fails the call.
-		if _, err := tx.ExecContext(ctx, `ROLLBACK TO recover_lease`); err != nil {
-			return nil, errors.Join(recoverErr, fmt.Errorf("roll back to savepoint: %w", err))
+		// no savepoint remains, so signal the caller to isolate each row in its
+		// own transaction.
+		if _, rbErr := conn.ExecContext(ctx, `ROLLBACK TO recover_lease`); rbErr != nil {
+			return recoverErr, true, nil
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `RELEASE recover_lease`); err != nil {
-		return nil, errors.Join(recoverErr, fmt.Errorf("recover outbox item %q: release savepoint: %w", id, err))
+	if _, err := conn.ExecContext(ctx, `RELEASE recover_lease`); err != nil {
+		return nil, false, errors.Join(recoverErr, fmt.Errorf("recover outbox item %q: release savepoint: %w", id, err))
 	}
-	return recoverErr, nil
+	return recoverErr, false, nil
 }
 
 // recoverOutboxLease ends one expired lease with the outcome its transport
@@ -2794,7 +2899,8 @@ func recoverExpiredLease(
 // uncertain after it.
 func recoverOutboxLease(
 	ctx context.Context,
-	tx *sql.Tx,
+	conn *sql.Conn,
+	rowID int64,
 	id string,
 	transportCalled bool,
 	nowMS int64,
@@ -2808,11 +2914,11 @@ func recoverOutboxLease(
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
 			updated_at_ms = MAX(updated_at_ms, ?)
-		WHERE outbox_id = ?
+		WHERE rowid = ?
 		  AND state = 'dispatching'
 		  AND lease_expires_at_ms <= ?
 		  AND transport_called_at_ms IS NULL`
-	arguments := []any{nowMS, nowMS, id, nowMS}
+	arguments := []any{nowMS, nowMS, rowID, nowMS}
 	phase := "pre-call"
 	if transportCalled {
 		query = `
@@ -2824,14 +2930,14 @@ func recoverOutboxLease(
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
 			updated_at_ms = MAX(updated_at_ms, ?)
-		WHERE outbox_id = ?
+		WHERE rowid = ?
 		  AND state = 'dispatching'
 		  AND lease_expires_at_ms <= ?
 		  AND transport_called_at_ms IS NOT NULL`
-		arguments = []any{nowMS, id, nowMS}
+		arguments = []any{nowMS, rowID, nowMS}
 		phase = "post-call"
 	}
-	result, err := tx.ExecContext(ctx, query, arguments...)
+	result, err := conn.ExecContext(ctx, query, arguments...)
 	if err != nil {
 		return fmt.Errorf("recover %s outbox lease %q: %w", phase, id, err)
 	}

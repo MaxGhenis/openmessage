@@ -328,29 +328,32 @@ failed before it sent anything. Every later pass met that row again, so
 nothing due went out while the cause remained: `consecutive_failed_passes`
 climbed, and the `error` of `last_failed_pass` read `run message service:
 recover expired leases: recover expired pre-call outbox leases: …` (or
-`post-call`). Now the store recovers each expired lease under its own
-savepoint. When the failure belongs to the row (SQLite refuses the write as
-a constraint or a value of the wrong type or size, or a trigger skips it),
-the store undoes everything that row's write did, leaves the row as it was
-and recovers the rest. The pass then sends as usual. What you see:
+`post-call`). Now the store recovers each expired lease under its own savepoint (and
+falls back to one transaction per lease if a row trigger runs
+`RAISE(ROLLBACK)` or a deferred foreign-key violation fails at commit).
+When the failure belongs to the row (SQLite refuses the write as a
+constraint or a value of the wrong type or size, or a trigger skips or
+rolls back it), the store undoes everything that row's write did, leaves
+the row as it was and recovers the rest. The pass then sends as usual.
+What you see:
 
 - The row stays `dispatching`, its lease expired and every column
   unchanged. `GET /api/v1/outbox` lists it as `dispatching` (the API returns
   no lease fields), and the UI's outbox tray shows a text, media or reaction
   row as `Sending…`, with no action.
-- `v2_dispatch` counts each failed recovery in `failed_recoveries` and shows
-  the latest in `last_failed_recovery` (`outbox_id`, `at_ms`, `error`,
-  `transport_called`). Every pass tries the row again and counts it again:
-  each pass a new send wakes, and while nothing is due, one every 30 s,
-  since `Run` polls that often. The pass itself succeeds, so
-  `failed_passes` stays where it was.
+- `v2_dispatch` counts each failed recovery attempt in `failed_recoveries`
+  and shows the latest in `last_failed_recovery` (`outbox_id`, `at_ms`,
+  `error`, `transport_called`). Every pass tries the row again and counts it
+  again — once at pass start, and again if a later lease expires during a
+  slow send in the same pass — across each pass a new send wakes, and while
+  nothing is due, one every 30 s, since `Run` polls that often. The pass
+  itself succeeds, so `failed_passes` stays where it was.
 - The backend logs `Failed to recover expired lease of V2 outbox item;
   retrying it next pass` (a zerolog error, with `outbox_id`, `error` and
-  `transport_called`) on each of those passes.
-- A failure that belongs to the store, not the row, still fails the whole
-  recovery and the pass, and changes no row, as before. So does a trigger
-  that ends the transaction (`RAISE(ROLLBACK)`), since that leaves no
-  savepoint to roll back to.
+  `transport_called`) on each of those attempts.
+- A failure that belongs to the store, not the row (busy, locked, I/O,
+  corruption, or cancellation), still fails the whole recovery and the pass,
+  as before.
 
 The stuck row never goes out, and it holds back no other row.
 `LeaseDueBatch` leases only `queued` and `not_dispatched` rows, so it passes

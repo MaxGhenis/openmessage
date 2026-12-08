@@ -73,11 +73,12 @@ type DispatchHealth struct {
 	FailedLeases int64 `json:"failed_leases"`
 	// LastFailedLease is the most recent failed lease, if any.
 	LastFailedLease *FailedLease `json:"last_failed_lease,omitempty"`
-	// FailedRecoveries counts the expired leases whose recovery failed on
-	// their own row since the service started; a row whose recovery fails in
-	// three passes counts three times. The store left each such row as it
-	// was, dispatching with its lease expired, so nothing sends it, and
-	// recovered the other expired leases; the pass went on to send.
+	// FailedRecoveries counts failed lease-recovery attempts on their own row
+	// since the service started (recovery runs at pass start and again if a
+	// later lease expires during a slow send, so a row can be counted once per
+	// failed attempt). The store left each such row as it was, dispatching
+	// with its lease expired, so nothing sends it, and recovered the other
+	// expired leases; the pass went on to send.
 	FailedRecoveries int64 `json:"failed_recoveries"`
 	// LastFailedRecovery is the most recent failed recovery, if any.
 	LastFailedRecovery *FailedRecovery `json:"last_failed_recovery,omitempty"`

@@ -422,10 +422,16 @@ type v2ToolHarness struct {
 	clock    messaging.SystemClock
 	blobRoot string
 	// v2Path is the v2 store's file, for a second connection in tests.
-	v2Path string
+	v2Path         string
+	recoveryFailed chan struct{}
 }
 
 func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
+	t.Helper()
+	return newV2ToolHarnessWithSetup(t, nil, steps...)
+}
+
+func newV2ToolHarnessWithSetup(t *testing.T, beforeStart func(*v2ToolHarness), steps ...v2ToolSendStep) *v2ToolHarness {
 	t.Helper()
 	a := testApp(t)
 	if err := a.Store.UpsertConversation(&db.Conversation{
@@ -464,6 +470,7 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 	}
 
 	harnessCtx, failHarness := context.WithCancelCause(context.Background())
+	recoveryFailed := make(chan struct{}, 1)
 	service.OnPassFailure(func(err error, _ messaging.FailedDispatchPass) {
 		t.Errorf("MessageService dispatch pass failed: %v", err)
 		failHarness(err)
@@ -480,8 +487,34 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 	service.OnRecoveryFailure(func(recovery messaging.FailedRecovery) {
 		err := fmt.Errorf("recover expired lease of outbox item %s: %s", recovery.OutboxID, recovery.Error)
 		t.Errorf("MessageService could not %v", err)
+		select {
+		case recoveryFailed <- struct{}{}:
+		default:
+		}
 		failHarness(err)
 	})
+
+	harness := &v2ToolHarness{
+		ctx: harnessCtx,
+		app: a,
+		deps: V2Dependencies{
+			Enabled:  true,
+			Service:  service,
+			V2Store:  v2Store,
+			Registry: registry,
+		},
+		sender:         sender,
+		media:          mediaSender,
+		ids:            ids,
+		clock:          clock,
+		blobRoot:       blobRoot,
+		v2Path:         v2Path,
+		recoveryFailed: recoveryFailed,
+	}
+	if beforeStart != nil {
+		beforeStart(harness)
+	}
+
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -505,22 +538,7 @@ func newV2ToolHarness(t *testing.T, steps ...v2ToolSendStep) *v2ToolHarness {
 		}
 	})
 
-	return &v2ToolHarness{
-		ctx: harnessCtx,
-		app: a,
-		deps: V2Dependencies{
-			Enabled:  true,
-			Service:  service,
-			V2Store:  v2Store,
-			Registry: registry,
-		},
-		sender:   sender,
-		media:    mediaSender,
-		ids:      ids,
-		clock:    clock,
-		blobRoot: blobRoot,
-		v2Path:   v2Path,
-	}
+	return harness
 }
 
 func v2ToolCall(arguments map[string]any) mcp.CallToolRequest {
