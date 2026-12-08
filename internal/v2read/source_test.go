@@ -681,3 +681,60 @@ func TestSourceMarksAttachmentsThePlatformNeverDelivered(t *testing.T) {
 		t.Fatalf("MediaUnavailable after the mark's window = %#v, want %#v", got, want)
 	}
 }
+
+func TestSourceLatestConversationSummaries(t *testing.T) {
+	store, messages, source := openSourceTestStore(t)
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conv-in",
+		AccountID:            "google-account",
+		RemoteConversationID: "remote-in",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Incoming Chat",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      200,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conv-out",
+		AccountID:            "google-account",
+		RemoteConversationID: "remote-out",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Outgoing Chat",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      300,
+	})
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "m-in",
+		ConversationID:  "conv-in",
+		AccountID:       "google-account",
+		RemoteMessageID: "r-in",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "Hello there",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    200,
+	})
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID:       "m-out",
+		ConversationID:  "conv-out",
+		AccountID:       "google-account",
+		RemoteMessageID: "r-out",
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "On my way",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    300,
+	})
+
+	summaries, err := source.LatestConversationSummaries([]string{"conv-in", "conv-out", "conv-in", "", "missing"})
+	if err != nil {
+		t.Fatalf("LatestConversationSummaries(): %v", err)
+	}
+	if got, want := summaries["conv-in"], (db.ConversationSummary{Preview: "Hello there", IsFromMe: false}); got != want {
+		t.Fatalf("conv-in summary = %+v, want %+v", got, want)
+	}
+	if got, want := summaries["conv-out"], (db.ConversationSummary{Preview: "You: On my way", IsFromMe: true}); got != want {
+		t.Fatalf("conv-out summary = %+v, want %+v", got, want)
+	}
+	if _, ok := summaries["missing"]; ok {
+		t.Fatalf("missing conversation included in summaries: %+v", summaries)
+	}
+}

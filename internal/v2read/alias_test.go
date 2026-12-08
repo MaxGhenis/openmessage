@@ -1,6 +1,7 @@
 package v2read
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
@@ -244,5 +245,101 @@ func TestDirectPeerNameFallsBackToAddress(t *testing.T) {
 		{dto: participantDTO{Name: "Me", Number: "+15550000001"}, isSelf: true},
 	}); got != "" {
 		t.Fatalf("directPeerName() with only self = %q, want empty", got)
+	}
+}
+
+func TestResolveTypingTargetDirectAliasDisplacedAndErrors(t *testing.T) {
+	if _, err := ResolveTypingTarget(nil, "any"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("nil store err = %v, want ErrNotFound", err)
+	}
+
+	store, _, _ := openSourceTestStore(t)
+	if _, err := ResolveTypingTarget(store, "   "); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("blank id err = %v, want ErrNotFound", err)
+	}
+
+	seedSourceAccount(t, store, "signal-account", "signal_cli")
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	seedSourceAccount(t, store, "google-older", "google_messages")
+
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-signal",
+		AccountID:            "signal-account",
+		RemoteConversationID: "signal:+15551112222",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Signal Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      500,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-google-old",
+		AccountID:            "google-older",
+		RemoteConversationID: "42",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Google Older",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      100,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-google-new",
+		AccountID:            "google-account",
+		RemoteConversationID: "42",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Google Newer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      900,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-displaced",
+		AccountID:            "google-account",
+		RemoteConversationID: sqlite.DisplacedRemoteIDPrefix + "old-99",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Displaced",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      50,
+	})
+
+	// Direct v2 conversation ID resolves cleanly.
+	gotDirect, err := ResolveTypingTarget(store, "v2-signal")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(v2-signal): %v", err)
+	}
+	if gotDirect != (TypingTarget{
+		ConversationID:       "v2-signal",
+		RemoteConversationID: "signal:+15551112222",
+		Platform:             "signal_cli",
+	}) {
+		t.Fatalf("direct target = %+v", gotDirect)
+	}
+
+	// Legacy Signal whitespace alias normalizes via v2keys and resolves.
+	gotSignalAlias, err := ResolveTypingTarget(store, " signal:  +15551112222 ")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(signal alias): %v", err)
+	}
+	if gotSignalAlias.ConversationID != "v2-signal" || gotSignalAlias.RemoteConversationID != "signal:+15551112222" {
+		t.Fatalf("signal alias target = %+v", gotSignalAlias)
+	}
+
+	// Shared remote ID across accounts deterministically picks most recent.
+	gotGoogle, err := ResolveTypingTarget(store, "42")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(42): %v", err)
+	}
+	if gotGoogle.ConversationID != "v2-google-new" || gotGoogle.Platform != "google_messages" {
+		t.Fatalf("shared remote target = %+v, want v2-google-new", gotGoogle)
+	}
+
+	// Displaced binding returns its displaced RemoteConversationID for caller fail-closed check.
+	gotDisplaced, err := ResolveTypingTarget(store, "v2-displaced")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(v2-displaced): %v", err)
+	}
+	if gotDisplaced.RemoteConversationID != sqlite.DisplacedRemoteIDPrefix+"old-99" {
+		t.Fatalf("displaced target = %+v", gotDisplaced)
+	}
+
+	if _, err := ResolveTypingTarget(store, "nonexistent"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("unknown target err = %v, want ErrNotFound", err)
 	}
 }

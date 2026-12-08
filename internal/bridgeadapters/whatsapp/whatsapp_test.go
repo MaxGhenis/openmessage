@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	watypes "go.mau.fi/whatsmeow/types"
 	waevents "go.mau.fi/whatsmeow/types/events"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -894,3 +895,63 @@ var (
 	_ bridge.Random         = midpointRandom{}
 	_ bridge.ConnectionSink = (*recordingSink)(nil)
 )
+
+type ephemeralRecordingSink struct {
+	recordingSink
+	ephemeral chan bridge.EphemeralEvent
+}
+
+func (s *ephemeralRecordingSink) EmitEphemeral(_ context.Context, event bridge.EphemeralEvent) error {
+	if s.ephemeral != nil {
+		s.ephemeral <- event
+	}
+	return nil
+}
+
+func TestChatPresenceEmitsTypingEphemeral(t *testing.T) {
+	client := newFakeLifecycleClient()
+	a := newTestAdapter(t, client, func() time.Time { return whatsappAdapterTestEpoch })
+	sink := &ephemeralRecordingSink{ephemeral: make(chan bridge.EphemeralEvent, 4)}
+
+	lifecycleRun, err := a.Start(context.Background(), bridge.StartRequest{
+		AccountID:  "whatsapp-primary",
+		Generation: 11,
+	}, sink)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() { stopRun(t, lifecycleRun) })
+
+	awaitCondition(t, "fake Connect", func() bool {
+		return client.stats().connectCompleted == 1
+	})
+	client.emit(a, whatsapplive.LifecycleEvent{
+		Raw:    &waevents.Connected{},
+		Paired: true,
+		At:     whatsappAdapterTestEpoch,
+	})
+	<-lifecycleRun.Ready()
+
+	chat := watypes.NewJID("15551234567", watypes.DefaultUserServer)
+	client.emit(a, whatsapplive.LifecycleEvent{
+		Raw: &waevents.ChatPresence{
+			MessageSource: watypes.MessageSource{
+				Chat:   chat,
+				Sender: chat,
+			},
+			State: watypes.ChatPresenceComposing,
+			Media: watypes.ChatPresenceMediaAudio,
+		},
+		Paired: true,
+		At:     whatsappAdapterTestEpoch.Add(time.Second),
+	})
+
+	got := receiveValue(t, sink.ephemeral, "typing ephemeral event")
+	if got.AccountID != "whatsapp-primary" || got.Generation != 11 || got.Typing == nil {
+		t.Fatalf("ephemeral event = %+v, want typing payload", got)
+	}
+	if got.Typing.RemoteConversationID != "whatsapp:15551234567@s.whatsapp.net" ||
+		!got.Typing.Typing || got.Typing.Media != "audio" || got.Typing.Actor.Raw != "+15551234567" {
+		t.Fatalf("typing payload = %+v", got.Typing)
+	}
+}

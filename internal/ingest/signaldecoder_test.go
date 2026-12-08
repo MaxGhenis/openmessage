@@ -455,6 +455,25 @@ func TestBuildSignalIngressTypingOnlyIsEphemeral(t *testing.T) {
 		!ephemeral.Typing.ExpiresAt.Equal(signalDecoderReceivedAt.Add(signalTypingLifetime)) {
 		t.Fatalf("ephemeral = %+v, want fully mapped typing event", ephemeral)
 	}
+
+	// signal-cli also emits groupId directly on typingMessage without groupInfo.
+	directGroupLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","sourceName":"Taylor","timestamp":1700000000124,"typingMessage":{"action":"STARTED","timestamp":1700000000124,"groupId":"direct-typing-group"}}}`)
+	directRecord, directEphemeral, err := BuildSignalIngress(
+		signalDecoderAccountID,
+		77,
+		signalSelf,
+		directGroupLine,
+		"",
+		"",
+		signalDecoderReceivedAt,
+	)
+	if err != nil {
+		t.Fatalf("BuildSignalIngress(direct groupId): %v", err)
+	}
+	if directRecord != nil || directEphemeral == nil || directEphemeral.Typing == nil ||
+		directEphemeral.Typing.RemoteConversationID != "signal-group:direct-typing-group" {
+		t.Fatalf("direct groupId typing classification = (%+v, %+v), want signal-group:direct-typing-group", directRecord, directEphemeral)
+	}
 }
 
 func TestSignalJSONRPCCodecPreservesLineBytesAndDedupeKeys(t *testing.T) {
@@ -1200,4 +1219,50 @@ func migratedSignalMessageKeys(
 		t.Fatalf("query migrated Signal message: %v", err)
 	}
 	return remoteMessageID, messageID
+}
+
+func TestBuildSignalIngressIgnoresSelfAndEmptyTypingEnvelopes(t *testing.T) {
+	cases := []struct {
+		name           string
+		line           string
+		resolvedSource string
+	}{
+		{
+			name: "self typing echo by phone",
+			line: `{"account":"+15550001111","envelope":{"sourceNumber":"+15550001111","timestamp":1700000000123,"typingMessage":{"action":"STARTED","groupId":"grp1"}}}`,
+		},
+		{
+			name:           "self typing echo by ACI UUID resolved to own account",
+			line:           `{"account":"+15550001111","envelope":{"sourceUuid":"11111111-2222-3333-4444-555555555555","timestamp":1700000000123,"typingMessage":{"action":"STARTED","groupId":"grp1"}}}`,
+			resolvedSource: "+15550001111",
+		},
+		{
+			name: "self typing echo when account matches sourceUuid directly",
+			line: `{"account":"11111111-2222-3333-4444-555555555555","envelope":{"sourceUuid":"11111111-2222-3333-4444-555555555555","timestamp":1700000000123,"typingMessage":{"action":"STARTED"}}}`,
+		},
+		{
+			name: "empty typing source",
+			line: `{"account":"+15550001111","envelope":{"timestamp":1700000000123,"typingMessage":{"action":"STARTED"}}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record, ephemeral, err := BuildSignalIngressWithAttachmentErrors(
+				"signal-primary",
+				1,
+				"+15550001111",
+				[]byte(tc.line),
+				tc.resolvedSource,
+				"",
+				nil,
+				time.Unix(1700000000, 0),
+			)
+			if err != nil {
+				t.Fatalf("BuildSignalIngressWithAttachmentErrors() error = %v", err)
+			}
+			if record != nil || ephemeral != nil {
+				t.Fatalf("got (record=%+v, ephemeral=%+v), want (nil, nil)", record, ephemeral)
+			}
+		})
+	}
 }

@@ -42,6 +42,7 @@ type EventHandler struct {
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleConversationMeta func(conversationID string, isRCS bool, sim *gmproto.SIMPayload)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
 
@@ -320,6 +321,10 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")
 		return false
 	}
+	if h.OnGoogleConversationMeta != nil && strings.TrimSpace(dbConv.ConversationID) != "" {
+		_, sim := ExtractSIMAndParticipant(conv)
+		h.OnGoogleConversationMeta(dbConv.ConversationID, IsRCSConversation(conv), sim)
+	}
 	if h.OnGoogleAvatarCandidates != nil && len(avatarCandidates) > 0 {
 		h.OnGoogleAvatarCandidates(avatarCandidates)
 	}
@@ -336,7 +341,10 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 		return
 	}
 	senderNumber := strings.TrimSpace(evt.GetUser().GetNumber())
-	senderName := h.typingSenderName(conversationID, senderNumber)
+	senderName, isSelf := h.typingParticipantInfo(conversationID, senderNumber)
+	if isSelf {
+		return
+	}
 	typing := evt.GetType() == gmproto.TypingTypes_STARTED_TYPING
 	h.Logger.Debug().
 		Str("conv_id", conversationID).
@@ -346,10 +354,10 @@ func (h *EventHandler) handleTyping(evt *gmproto.TypingData) {
 	h.OnTypingChange(conversationID, senderName, senderNumber, typing)
 }
 
-func (h *EventHandler) typingSenderName(conversationID, senderNumber string) string {
+func (h *EventHandler) typingParticipantInfo(conversationID, senderNumber string) (string, bool) {
 	conv, err := h.Store.GetConversation(conversationID)
 	if err != nil || conv == nil {
-		return ""
+		return "", false
 	}
 
 	type participant struct {
@@ -358,22 +366,66 @@ func (h *EventHandler) typingSenderName(conversationID, senderNumber string) str
 		IsMe   bool   `json:"is_me,omitempty"`
 	}
 	var participants []participant
+	matchedSelf := false
 	if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
-		normalizedSender := normalizeTypingParticipant(senderNumber)
+		normalizedSender := NormalizeTypingParticipant(senderNumber)
 		for _, participant := range participants {
-			if participant.IsMe {
-				continue
-			}
-			if normalizedSender != "" && normalizeTypingParticipant(participant.Number) == normalizedSender {
-				return strings.TrimSpace(participant.Name)
+			if normalizedSender != "" && NormalizeTypingParticipant(participant.Number) == normalizedSender {
+				if participant.IsMe {
+					matchedSelf = true
+					continue
+				}
+				return strings.TrimSpace(participant.Name), false
 			}
 		}
 	}
+	if matchedSelf {
+		return "", true
+	}
 
 	if !conv.IsGroup {
-		return strings.TrimSpace(conv.Name)
+		return strings.TrimSpace(conv.Name), false
 	}
-	return ""
+	return "", false
+}
+
+// IsRCSConversation reports whether a Google Messages conversation currently
+// routes over RCS rather than falling back to SMS/MMS.
+func IsRCSConversation(conv *gmproto.Conversation) bool {
+	if conv == nil {
+		return false
+	}
+	return conv.GetType() == gmproto.ConversationType_RCS &&
+		conv.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO
+}
+
+// ExtractSIMAndParticipant finds the current user's participant ID and SIM
+// payload from a Google conversation, falling back to the conversation's SIM card.
+func ExtractSIMAndParticipant(conv *gmproto.Conversation) (participantID string, sim *gmproto.SIMPayload) {
+	if conv == nil {
+		return "", nil
+	}
+	for _, p := range conv.GetParticipants() {
+		if p.GetIsMe() {
+			if id := p.GetID(); id != nil {
+				participantID = id.GetNumber()
+			}
+			sim = p.GetSimPayload()
+			break
+		}
+	}
+	if sim == nil {
+		if sc := conv.GetSimCard(); sc != nil {
+			sim = sc.GetSIMData().GetSIMPayload()
+		}
+	}
+	return participantID, sim
+}
+
+// ExtractConversationSIM extracts the SIMPayload for a Google conversation.
+func ExtractConversationSIM(conv *gmproto.Conversation) *gmproto.SIMPayload {
+	_, sim := ExtractSIMAndParticipant(conv)
+	return sim
 }
 
 func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bool {
@@ -390,7 +442,9 @@ func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bo
 	return body != "" && strings.HasSuffix(body, "from phone")
 }
 
-func normalizeTypingParticipant(value string) string {
+// NormalizeTypingParticipant canonicalizes a typing actor identifier (phone
+// number or raw ID) by stripping common phone punctuation.
+func NormalizeTypingParticipant(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""

@@ -1,6 +1,9 @@
 package web
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 const (
 	EventTypeConversations = "conversations"
@@ -24,6 +27,7 @@ type StreamEvent struct {
 	SenderNumber   string `json:"sender_number,omitempty"`
 	Timestamp      int64  `json:"timestamp,omitempty"`
 	Typing         *bool  `json:"typing,omitempty"`
+	Media          string `json:"media,omitempty"`
 }
 
 type eventSubscriber struct {
@@ -72,9 +76,15 @@ func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	key := streamEventKey(evt)
 
 	s.mu.Lock()
-	if _, exists := s.pending[key]; !exists {
-		s.order = append(s.order, key)
+	if _, exists := s.pending[key]; exists {
+		for i, existingKey := range s.order {
+			if existingKey == key {
+				s.order = append(s.order[:i], s.order[i+1:]...)
+				break
+			}
+		}
 	}
+	s.order = append(s.order, key)
 	s.pending[key] = evt
 	if len(s.order) > subscriberMaxPending {
 		s.collapseLocked(evt)
@@ -107,6 +117,15 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		statusEvt = incoming
 		hasStatus = true
 	}
+	hasTyping := incoming.Type == EventTypeTyping
+	if !hasTyping {
+		for _, evt := range s.pending {
+			if evt.Type == EventTypeTyping {
+				hasTyping = true
+				break
+			}
+		}
+	}
 
 	s.order = s.order[:0]
 	s.pending = make(map[string]StreamEvent)
@@ -118,6 +137,12 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeDrafts})] = StreamEvent{Type: EventTypeDrafts}
 	s.order = append(s.order, EventTypeConversations, streamEventKey(StreamEvent{Type: EventTypeMessages}), streamEventKey(StreamEvent{Type: EventTypeDrafts}))
+	if hasTyping {
+		typingResetKey := streamEventKey(StreamEvent{Type: EventTypeTyping})
+		typingFalse := false
+		s.pending[typingResetKey] = StreamEvent{Type: EventTypeTyping, Typing: &typingFalse}
+		s.order = append(s.order, typingResetKey)
+	}
 }
 
 func (s *eventSubscriber) close() {
@@ -126,11 +151,66 @@ func (s *eventSubscriber) close() {
 
 func streamEventKey(evt StreamEvent) string {
 	switch evt.Type {
-	case EventTypeMessages, EventTypeDrafts, EventTypeTyping:
+	case EventTypeMessages, EventTypeDrafts:
 		return evt.Type + ":" + evt.ConversationID
+	case EventTypeTyping:
+		if strings.TrimSpace(evt.ConversationID) == "" {
+			return EventTypeTyping
+		}
+		return evt.Type + ":" + evt.ConversationID + ":" + normalizeTypingActorKey(evt.SenderNumber, evt.SenderName)
 	default:
 		return evt.Type
 	}
+}
+
+func stripNumericDeviceSuffix(value string) string {
+	head, suffix, hasColon := strings.Cut(value, ":")
+	if !hasColon || suffix == "" || strings.Contains(suffix, ":") {
+		return value
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return value
+		}
+	}
+	return head
+}
+
+func normalizeTypingActorKey(senderNumber, senderName string) string {
+	rawNum := strings.ToLower(strings.TrimSpace(senderNumber))
+	if rawNum != "" {
+		if user, domain, hasAt := strings.Cut(rawNum, "@"); hasAt {
+			user = stripNumericDeviceSuffix(user)
+			if domain != "s.whatsapp.net" && domain != "c.us" {
+				return "id:" + user + "@" + domain
+			}
+			rawNum = user
+		} else {
+			rawNum = stripNumericDeviceSuffix(rawNum)
+		}
+		hasLetter := false
+		var digits strings.Builder
+		for _, r := range rawNum {
+			if r >= '0' && r <= '9' {
+				digits.WriteRune(r)
+			} else if r >= 'a' && r <= 'z' {
+				hasLetter = true
+				break
+			}
+		}
+		if !hasLetter && digits.Len() >= 7 {
+			norm := digits.String()
+			if len(norm) == 11 && norm[0] == '1' {
+				norm = norm[1:]
+			}
+			return "phone:" + norm
+		}
+		return "raw:" + strings.ToLower(strings.TrimSpace(senderNumber))
+	}
+	if name := strings.ToLower(strings.TrimSpace(senderName)); name != "" {
+		return "name:" + name
+	}
+	return "__peer__"
 }
 
 // EventBroker fans out lightweight invalidation events to SSE subscribers.
@@ -232,6 +312,10 @@ func (b *EventBroker) PublishStatus(connected bool) {
 }
 
 func (b *EventBroker) PublishTyping(conversationID, senderName, senderNumber string, typing bool) {
+	b.PublishTypingWithMedia(conversationID, senderName, senderNumber, typing, "")
+}
+
+func (b *EventBroker) PublishTypingWithMedia(conversationID, senderName, senderNumber string, typing bool, media string) {
 	if b == nil {
 		return
 	}
@@ -241,5 +325,6 @@ func (b *EventBroker) PublishTyping(conversationID, senderName, senderNumber str
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
 		Typing:         &typing,
+		Media:          media,
 	})
 }

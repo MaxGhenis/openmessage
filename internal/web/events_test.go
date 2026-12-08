@@ -122,3 +122,100 @@ func TestEventBrokerOverflowFallsBackToGlobalRefresh(t *testing.T) {
 		t.Fatalf("overflow events = %+v, want global conversations/messages/drafts refreshes", events)
 	}
 }
+
+func TestEventBrokerTypingKeysKeepDistinctGroupSendersAndMedia(t *testing.T) {
+	broker := NewEventBroker()
+	id, ch := broker.Subscribe()
+	defer broker.Unsubscribe(id)
+
+	broker.PublishTypingWithMedia("group-1", "Alice", "+15551110001", true, "")
+	broker.PublishTypingWithMedia("group-1", "Bob", "+15551110002", true, "audio")
+
+	events := collectBrokerEvents(ch, 50*time.Millisecond)
+	if len(events) != 2 {
+		t.Fatalf("captured %d events (%+v), want 2 distinct group typing events", len(events), events)
+	}
+	if events[0].SenderName != "Alice" || events[1].SenderName != "Bob" || events[1].Media != "audio" {
+		t.Fatalf("unexpected typing events: %+v", events)
+	}
+}
+
+func TestEventSubscriberEnqueueMovesUpdatedKeyToTailPreservingOrder(t *testing.T) {
+	sub := &eventSubscriber{
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		pending: make(map[string]StreamEvent),
+	}
+	typingTrue := true
+	typingFalse := false
+
+	// Phone number variations and JID suffixes must coalesce to the same actor key.
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c1", SenderName: "Alice", SenderNumber: "+1 (555) 111-0001", Typing: &typingTrue})
+	sub.enqueue(StreamEvent{Type: EventTypeMessages, ConversationID: "c1"})
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c1", SenderNumber: "15551110001@s.whatsapp.net", Typing: &typingFalse})
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c1", SenderName: "Alice", SenderNumber: "5551110001", Typing: &typingTrue})
+
+	var events []StreamEvent
+	for {
+		evt, ok := sub.next()
+		if !ok {
+			break
+		}
+		events = append(events, evt)
+	}
+	if len(events) != 2 {
+		t.Fatalf("captured %d events (%+v), want 2 (messages then newer typing:true)", len(events), events)
+	}
+	if events[0].Type != EventTypeMessages || events[1].Type != EventTypeTyping || events[1].Typing == nil || !*events[1].Typing {
+		t.Fatalf("event order = %+v, want [messages, typing:true]", events)
+	}
+
+	// Distinct LIDs and non-phone JIDs/colon IDs must stay distinct from phone numbers and each other.
+	lidKey := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "15551110001@lid"})
+	phoneKey := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "+15551110001"})
+	if lidKey == phoneKey {
+		t.Fatalf("LID key %q unexpectedly collided with phone key %q", lidKey, phoneKey)
+	}
+	sipA := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "sip:alice@example.com"})
+	sipB := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "sip:bob@example.com"})
+	if sipA == sipB || sipA != "typing:g1:id:sip:alice@example.com" {
+		t.Fatalf("SIP colon keys collided or stripped unexpectedly: sipA=%q sipB=%q", sipA, sipB)
+	}
+	schemeA := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "scheme:alice"})
+	schemeB := streamEventKey(StreamEvent{Type: EventTypeTyping, ConversationID: "g1", SenderNumber: "scheme:bob"})
+	if schemeA == schemeB || schemeA != "typing:g1:raw:scheme:alice" {
+		t.Fatalf("colon IDs collided unexpectedly: schemeA=%q schemeB=%q", schemeA, schemeB)
+	}
+}
+
+func TestEventSubscriberOverflowWithTypingEmitsGlobalTypingClear(t *testing.T) {
+	sub := &eventSubscriber{
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		pending: make(map[string]StreamEvent),
+	}
+	typingTrue := true
+
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c-stale", SenderName: "Alice", SenderNumber: "+15551110001", Typing: &typingTrue})
+	for i := 0; i < subscriberMaxPending+32; i++ {
+		sub.enqueue(StreamEvent{Type: EventTypeMessages, ConversationID: fmt.Sprintf("c-%d", i)})
+	}
+
+	var events []StreamEvent
+	for {
+		evt, ok := sub.next()
+		if !ok {
+			break
+		}
+		events = append(events, evt)
+	}
+	var sawTypingReset bool
+	for _, evt := range events {
+		if evt.Type == EventTypeTyping && evt.ConversationID == "" && evt.Typing != nil && !*evt.Typing {
+			sawTypingReset = true
+		}
+	}
+	if !sawTypingReset {
+		t.Fatalf("overflow events = %+v, want global typing reset event", events)
+	}
+}

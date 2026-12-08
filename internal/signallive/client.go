@@ -647,7 +647,25 @@ type signalQuotedMessage struct {
 
 type signalTypingMessage struct {
 	Action    string           `json:"action"`
+	Timestamp int64            `json:"timestamp,omitempty"`
+	GroupID   string           `json:"groupId"`
 	GroupInfo *signalGroupInfo `json:"groupInfo"`
+}
+
+// SignalTypingGroupID returns the group ID carried on a Signal typing message,
+// supporting both signal-cli's direct typingMessage.groupId field and nested
+// groupInfo.groupId payloads.
+func SignalTypingGroupID(env *Envelope) string {
+	if env == nil || env.TypingMessage == nil {
+		return ""
+	}
+	if groupID := strings.TrimSpace(env.TypingMessage.GroupID); groupID != "" {
+		return groupID
+	}
+	if env.TypingMessage.GroupInfo != nil {
+		return strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
+	}
+	return ""
 }
 
 // Envelope is the pure signal-cli receive envelope shared by the retained
@@ -2835,13 +2853,108 @@ func (b *Bridge) handleTypingMessage(account string, env *signalEnvelope) {
 	if source == "" || addressesMatch(source, account) {
 		return
 	}
-	groupID := ""
-	if env.TypingMessage.GroupInfo != nil {
-		groupID = strings.TrimSpace(env.TypingMessage.GroupInfo.GroupID)
-	}
+	groupID := SignalTypingGroupID(env)
 	conversationID := signalConversationID(source, groupID)
 	typing := strings.EqualFold(strings.TrimSpace(env.TypingMessage.Action), "started")
-	b.callbacks.OnTypingChange(conversationID, firstNonEmpty(strings.TrimSpace(env.SourceName), source), source, typing)
+	senderName := b.typingSenderName(conversationID, source, env.SourceName)
+	b.callbacks.OnTypingChange(conversationID, senderName, source, typing)
+}
+
+func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) string {
+	if trimmed := strings.TrimSpace(envSourceName); trimmed != "" {
+		return trimmed
+	}
+	if b.store == nil {
+		return ""
+	}
+	lookupInConversation := func(conv *db.Conversation) string {
+		if conv == nil {
+			return ""
+		}
+		var participants []participantJSON
+		if err := json.Unmarshal([]byte(conv.Participants), &participants); err == nil {
+			for _, participant := range participants {
+				if participant.IsMe {
+					continue
+				}
+				if addressesMatch(participant.Number, source) {
+					if name := strings.TrimSpace(participant.Name); name != "" {
+						return name
+					}
+				}
+			}
+		}
+		if !conv.IsGroup {
+			if name := strings.TrimSpace(conv.Name); name != "" {
+				return name
+			}
+		}
+		return ""
+	}
+	if conv, err := b.store.GetConversation(conversationID); err == nil {
+		if name := lookupInConversation(conv); name != "" {
+			return name
+		}
+	}
+	dmID := signalConversationID(source, "")
+	if dmID != "" && dmID != conversationID {
+		if dm, err := b.store.GetConversation(dmID); err == nil {
+			if name := lookupInConversation(dm); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// SendTyping sends an outbound Signal typing start/stop indicator.
+// Typing updates are ephemeral and skipped without blocking if signal-cli is
+// busy with another command or draining an attachment download.
+func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
+	if b == nil {
+		return nil
+	}
+	account, err := b.usableAccount()
+	if err != nil {
+		return err
+	}
+	recipient, isGroup, err := parseConversationTarget(conversationID)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	lockWait := 3500 * time.Millisecond
+	if deadline, ok := callCtx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < lockWait {
+			lockWait = remaining
+		}
+	}
+	if lockWait <= 0 {
+		return callCtx.Err()
+	}
+	drain := b.receiveDraining.started()
+	if isClosed(drain) || !b.commandMu.lockWithin(lockWait, drain) {
+		return nil
+	}
+	args := []string{"-a", account, "sendTyping"}
+	if !typing {
+		args = append(args, "-s")
+	}
+	if isGroup {
+		args = append(args, "--group-id", recipient)
+	} else {
+		args = append(args, recipient)
+	}
+	output, err := runSignalCLI(callCtx, b.configDir, args...)
+	b.commandMu.Unlock()
+	if err != nil {
+		return commandError("send Signal typing", err, output)
+	}
+	return nil
 }
 
 func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {

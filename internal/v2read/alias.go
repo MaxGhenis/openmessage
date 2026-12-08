@@ -60,3 +60,38 @@ func (s *Source) resolveConversationID(id string) string {
 	}
 	return trimmed
 }
+
+// TypingTarget describes a resolved v2 conversation's underlying transport
+// remote conversation ID and account bridge key for outbound typing.
+type TypingTarget struct {
+	ConversationID       string
+	RemoteConversationID string
+	Platform             string
+}
+
+// ResolveTypingTarget resolves either a v2 conversation ID or legacy/remote
+// conversation alias in store to its underlying remote ID and platform.
+func ResolveTypingTarget(store *sqlite.Store, id string) (TypingTarget, error) {
+	if store == nil {
+		return TypingTarget{}, sqlite.ErrNotFound
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return TypingTarget{}, sqlite.ErrNotFound
+	}
+	source := &Source{store: store}
+	resolvedID := source.resolveConversationID(trimmed)
+	conv, err := store.GetConversation(resolvedID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	account, err := store.GetAccount(conv.AccountID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	return TypingTarget{
+		ConversationID:       conv.ConversationID,
+		RemoteConversationID: strings.TrimSpace(conv.RemoteConversationID),
+		Platform:             strings.TrimSpace(account.BridgeKey),
+	}, nil
+}
