@@ -927,18 +927,17 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed b
 	if !s.ftsEnabled || (existed && before == after) {
 		return nil
 	}
+	legacyOK := false
 	if existed {
 		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id = ?`, messageID); err != nil {
 			return err
 		}
-		if legacyFTSExistsTx(tx) {
-			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID)
-		}
+		legacyOK = scrubLegacyFTSMessageTx(tx, messageID)
 	}
 	if _, err := tx.Exec(`INSERT INTO `+searchIndexTable+`(message_id, body) VALUES (?, ?)`, messageID, after); err != nil {
 		return err
 	}
-	if existed && legacyFTSExistsTx(tx) {
+	if existed && legacyOK {
 		_, _ = tx.Exec(`INSERT INTO messages_fts(message_id, body) VALUES (?, ?)`, messageID, after)
 	}
 	return nil
@@ -955,16 +954,32 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		if _, err := tx.Exec(`DELETE FROM `+searchIndexTable+` WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 			return nil, err
 		}
-		if legacyFTSExistsTx(tx) {
-			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...)
+		if !wasClean {
+			if _, err := tx.Exec(`
+				DELETE FROM ` + searchIndexTable + `
+				WHERE message_id IS NULL
+					OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ` + searchIndexTable + `.message_id)
+			`); err != nil {
+				return nil, err
+			}
+		}
+		scrubLegacyFTSByWhereTx(tx, where, args...)
+		// Suppress the per-row AFTER DELETE trigger scan during this bulk
+		// synced delete; restored immediately below inside the same transaction.
+		if _, err := tx.Exec(`UPDATE search_index_state SET dirty = -1 WHERE id = 1`); err != nil {
+			return nil, err
 		}
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
-	if wasClean {
-		if err := markSearchIndexCleanTx(tx); err != nil {
+	if s.ftsEnabled {
+		nextDirty := 1
+		if wasClean {
+			nextDirty = 0
+		}
+		if _, err := tx.Exec(`UPDATE search_index_state SET dirty = ? WHERE id = 1`, nextDirty); err != nil {
 			return nil, err
 		}
 	}

@@ -579,10 +579,12 @@ var searchIndexDirtyTriggers = []string{
 	BEGIN
 		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
 	END`,
-	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_delete
+	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_delete_v2
 	AFTER DELETE ON messages
+	WHEN COALESCE((SELECT dirty FROM search_index_state WHERE id = 1), 0) != -1
 	BEGIN
 		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+		DELETE FROM ` + searchIndexTable + ` WHERE message_id IS OLD.message_id;
 	END`,
 }
 
@@ -666,17 +668,100 @@ func markSearchIndexCleanTx(tx *sql.Tx) error {
 	return err
 }
 
+func sqliteTableExistsTx(tx *sql.Tx, name string) bool {
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&exists); err != nil {
+		return false
+	}
+	return exists == 1
+}
+
 // legacyFTSExistsTx reports whether the legacy v0.2.9 messages_fts virtual
 // table is present in sqlite_master. We never drop it (a running v0.2.9 daemon
 // still writes to it inside message transactions), and we scrub edits/deletes
 // from it on a best-effort basis so revoked/deleted plaintext does not linger
 // in messages_fts_content while damaged legacy artifacts can never block open.
 func legacyFTSExistsTx(tx *sql.Tx) bool {
-	var exists int
-	if err := tx.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'`).Scan(&exists); err != nil {
-		return false
+	return sqliteTableExistsTx(tx, "messages_fts")
+}
+
+// scrubLegacyFTSByWhereTx removes rows matching `messages WHERE <where>` from
+// the legacy messages_fts table, falling back directly to messages_fts_content
+// when the virtual table cannot be opened (for example when messages_fts_config
+// is missing).
+func scrubLegacyFTSByWhereTx(tx *sql.Tx, where string, args ...any) {
+	if legacyFTSExistsTx(tx) {
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err == nil {
+			return
+		}
 	}
-	return exists == 1
+	if sqliteTableExistsTx(tx, "messages_fts_content") {
+		_, _ = tx.Exec(`DELETE FROM messages_fts_content WHERE c0 IN (SELECT message_id FROM messages WHERE `+where+`)`, args...)
+	}
+}
+
+// scrubLegacyFTSMessageTx removes a single message_id from legacy messages_fts,
+// falling back to messages_fts_content if the legacy virtual table is damaged.
+func scrubLegacyFTSMessageTx(tx *sql.Tx, messageID string) bool {
+	if legacyFTSExistsTx(tx) {
+		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err == nil {
+			return true
+		}
+	}
+	if sqliteTableExistsTx(tx, "messages_fts_content") {
+		_, _ = tx.Exec(`DELETE FROM messages_fts_content WHERE c0 = ?`, messageID)
+	}
+	return false
+}
+
+// scrubLegacyFTSOrphansTx removes orphaned/revoked rows from legacy
+// messages_fts (or messages_fts_content if the virtual table is damaged),
+// using a correlated NOT EXISTS so NULL message IDs never disable cleanup.
+func scrubLegacyFTSOrphansTx(tx *sql.Tx) {
+	if legacyFTSExistsTx(tx) {
+		if _, err := tx.Exec(`
+			DELETE FROM messages_fts
+			WHERE message_id IS NULL
+				OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = messages_fts.message_id)
+		`); err == nil {
+			return
+		}
+	}
+	if sqliteTableExistsTx(tx, "messages_fts_content") {
+		_, _ = tx.Exec(`
+			DELETE FROM messages_fts_content
+			WHERE c0 IS NULL
+				OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = messages_fts_content.c0)
+		`)
+	}
+}
+
+// dropCorruptSearchIndexTx removes searchIndexTable and its shadow tables even
+// when a missing _config shadow table would otherwise make SQLite reject
+// `DROP TABLE` with "vtable constructor failed".
+func dropCorruptSearchIndexTx(tx *sql.Tx) error {
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + searchIndexTable); err != nil {
+		if !isRecoverableFTSError(err) {
+			return err
+		}
+		// Recreate minimal FTS5 config metadata so SQLite's vtable destructor
+		// can drop the virtual table cleanly inside the same transaction.
+		for _, repairStmt := range []string{
+			`CREATE TABLE IF NOT EXISTS ` + searchIndexTable + `_config(k PRIMARY KEY, v) WITHOUT ROWID`,
+			`INSERT OR IGNORE INTO ` + searchIndexTable + `_config(k, v) VALUES('version', 4)`,
+			`DROP TABLE IF EXISTS ` + searchIndexTable,
+		} {
+			if _, repairErr := tx.Exec(repairStmt); repairErr != nil {
+				return repairErr
+			}
+		}
+	}
+	for _, suffix := range []string{"_data", "_idx", "_content", "_docsize", "_config"} {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + searchIndexTable + suffix); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // rebuildSearchIndexTx repopulates the search index from messages inside tx,
@@ -685,8 +770,11 @@ func legacyFTSExistsTx(tx *sql.Tx) bool {
 // messages the drop takes about 10 ms, the delete about 0.7 s, close to the
 // 1 s that indexing them again takes.
 func rebuildSearchIndexTx(tx *sql.Tx) error {
+	if err := dropCorruptSearchIndexTx(tx); err != nil {
+		return fmt.Errorf("rebuild messages search index: %w", err)
+	}
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS ` + searchIndexTable,
+		`DROP TRIGGER IF EXISTS trg_messages_search_index_delete`,
 		searchIndexDDL,
 		`INSERT INTO ` + searchIndexTable + `(message_id, body) SELECT message_id, body FROM messages`,
 	} {
@@ -695,11 +783,9 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 		}
 	}
 	// Best-effort scrub of any orphaned/revoked rows in the legacy v0.2.9
-	// messages_fts table without dropping it (keeping concurrent v0.2.9 writers
-	// working and never failing if legacy FTS artifacts are damaged).
-	if legacyFTSExistsTx(tx) {
-		_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id NOT IN (SELECT message_id FROM messages)`)
-	}
+	// messages_fts table (or messages_fts_content if damaged) without dropping
+	// messages_fts so concurrent v0.2.9 writers keep working.
+	scrubLegacyFTSOrphansTx(tx)
 	if _, err := tx.Exec(`
 		INSERT INTO search_index_state (id, version, dirty) VALUES (1, ?, 0)
 		ON CONFLICT(id) DO UPDATE SET version = excluded.version, dirty = 0
@@ -736,18 +822,6 @@ func (s *Store) recoverFTS() error {
 	}
 	if _, err := tx.Exec(`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`); err != nil {
 		return err
-	}
-	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS ` + searchIndexTable,
-		`DROP TABLE IF EXISTS ` + searchIndexTable + `_data`,
-		`DROP TABLE IF EXISTS ` + searchIndexTable + `_idx`,
-		`DROP TABLE IF EXISTS ` + searchIndexTable + `_content`,
-		`DROP TABLE IF EXISTS ` + searchIndexTable + `_docsize`,
-		`DROP TABLE IF EXISTS ` + searchIndexTable + `_config`,
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
-		}
 	}
 	if err := rebuildSearchIndexTx(tx); err != nil {
 		return err

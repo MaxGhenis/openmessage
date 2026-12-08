@@ -964,6 +964,7 @@ func TestSearchOpenSucceedsWithDamagedLegacyFTS(t *testing.T) {
 	}
 	for _, stmt := range []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
+		`INSERT INTO messages_fts(message_id, body) VALUES ('m1', 'intact zebra message')`,
 		`PRAGMA writable_schema = ON`,
 		`DELETE FROM sqlite_master WHERE name = 'messages_fts_config'`,
 		`PRAGMA writable_schema = OFF`,
@@ -981,6 +982,119 @@ func TestSearchOpenSucceedsWithDamagedLegacyFTS(t *testing.T) {
 	reopened, err := New(path)
 	if err != nil {
 		t.Fatalf("New(reopen with damaged legacy messages_fts): %v", err)
+	}
+	defer reopened.Close()
+
+	got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+	}
+	if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+	}
+	// Deleting m1 must also scrub plaintext directly from messages_fts_content
+	// even though messages_fts_config is missing.
+	if err := reopened.DeleteMessageByID("m1"); err != nil {
+		t.Fatalf("DeleteMessageByID(m1): %v", err)
+	}
+	var remainingLegacyContent int
+	if err := reopened.db.QueryRow(`SELECT count(*) FROM messages_fts_content WHERE c0 = 'm1'`).Scan(&remainingLegacyContent); err != nil {
+		t.Fatalf("check messages_fts_content: %v", err)
+	}
+	if remainingLegacyContent != 0 {
+		t.Fatalf("revoked m1 plaintext still present in messages_fts_content with missing config")
+	}
+}
+
+// Deletes executed by an older v0.2.9 process immediately scrub plaintext from
+// messages_fts_v2_content via the AFTER DELETE trigger while marking the index
+// dirty, and a NULL message_id in messages does not disable orphan scrubbing.
+func TestSearchLegacyDeleteTriggerScrubsV2ContentAndNullIDsDoNotBlockOrphanScrub(t *testing.T) {
+	store := newTestStore(t)
+	if !store.ftsEnabled {
+		t.Skip("fts index not enabled in this sqlite build")
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "secret-1",
+		ConversationID: "grp1",
+		Body:           "top secret group message",
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+	// Simulate v0.2.9 leaving a group by deleting directly from messages.
+	if _, err := store.db.Exec(`DELETE FROM messages WHERE conversation_id = 'grp1'`); err != nil {
+		t.Fatalf("legacy DELETE FROM messages: %v", err)
+	}
+	var remainingV2Content int
+	if err := store.db.QueryRow(`SELECT count(*) FROM ` + searchIndexTable + `_content WHERE c0 = 'secret-1'`).Scan(&remainingV2Content); err != nil {
+		t.Fatalf("query %s_content: %v", searchIndexTable, err)
+	}
+	if remainingV2Content != 0 {
+		t.Fatalf("deleted plaintext remained in %s_content after legacy delete", searchIndexTable)
+	}
+
+	// Verify NULL message_id in messages does not block legacy orphan scrub.
+	for _, stmt := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, body, tokenize='trigram')`,
+		`INSERT INTO messages_fts(message_id, body) VALUES ('orphan-1', 'stale orphan body')`,
+		`INSERT INTO messages(message_id, conversation_id, body, timestamp_ms) VALUES (NULL, 'c1', 'null id row', 2000)`,
+		`UPDATE search_index_state SET dirty = 1 WHERE id = 1`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			t.Fatalf("seed null/orphan (%s): %v", stmt, err)
+		}
+	}
+	if err := store.rebuildFTS(); err != nil {
+		t.Fatalf("rebuildFTS(): %v", err)
+	}
+	var remainingOrphans int
+	if err := store.db.QueryRow(`SELECT count(*) FROM messages_fts WHERE message_id = 'orphan-1'`).Scan(&remainingOrphans); err != nil {
+		t.Fatalf("check legacy orphan: %v", err)
+	}
+	if remainingOrphans != 0 {
+		t.Fatalf("NULL message_id disabled legacy orphan scrub")
+	}
+}
+
+// A missing messages_fts_v2_config shadow table must be recovered cleanly on
+// open without failing New(path).
+func TestSearchOpenRecoversFromMissingV2Config(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(path)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	if !store.ftsEnabled {
+		store.Close()
+		t.Skip("fts index not enabled in this sqlite build")
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           "recoverable zebra message",
+		TimestampMS:    1000,
+	}); err != nil {
+		store.Close()
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA writable_schema = ON`,
+		`DELETE FROM sqlite_master WHERE name = '` + searchIndexTable + `_config'`,
+		`PRAGMA writable_schema = OFF`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			store.Close()
+			t.Fatalf("damage v2 config (%s): %v", stmt, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+
+	reopened, err := New(path)
+	if err != nil {
+		t.Fatalf("New(reopen with missing %s_config): %v", searchIndexTable, err)
 	}
 	defer reopened.Close()
 
