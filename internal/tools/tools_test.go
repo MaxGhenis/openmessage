@@ -458,11 +458,11 @@ func TestSendMessageSMSPersistsConversationAndOutgoingMessage(t *testing.T) {
 		t.Fatalf("expected persisted outgoing sms message, got %#v", msgs)
 	}
 	payload := structuredMap(t, result)
-	message, ok := payload["message"].(messageSummary)
+	message, ok := payload["message"].(sentMessageSummary)
 	if !ok {
-		t.Fatalf("expected typed message summary, got %T", payload["message"])
+		t.Fatalf("expected typed sent message summary, got %T", payload["message"])
 	}
-	if message.Body != "hi sms" {
+	if message.ConversationID != "sms-conv-1" || !message.IsFromMe {
 		t.Fatalf("unexpected structured message: %#v", message)
 	}
 }
@@ -796,9 +796,9 @@ func TestSendToConversationSignal(t *testing.T) {
 		t.Fatalf("expected conversation name in response, got: %s", text)
 	}
 	payload := structuredMap(t, result)
-	message, ok := payload["message"].(messageSummary)
+	message, ok := payload["message"].(sentMessageSummary)
 	if !ok {
-		t.Fatalf("expected typed message summary, got %T", payload["message"])
+		t.Fatalf("expected typed sent message summary, got %T", payload["message"])
 	}
 	if message.MessageID != "signal:out-1" {
 		t.Fatalf("unexpected structured message: %#v", message)

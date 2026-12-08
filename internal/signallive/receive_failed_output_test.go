@@ -58,7 +58,7 @@ func newFailedReceiveBridge(
 	if err != nil {
 		t.Fatalf("db.New(): %v", err)
 	}
-	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir()}
+	bridge := &Bridge{store: store, logger: zerolog.Nop(), configDir: t.TempDir(), lastTmpSweep: time.Now()}
 
 	originalRun := runSignalCLI
 	originalDeadline := receiveCallDeadline
@@ -247,6 +247,51 @@ func TestFailedReceiveErrorsLeaveOutPrintedEnvelopes(t *testing.T) {
 			bridge.ApplyPollerFailure(exit)
 			check("LastError after ApplyPollerFailure", bridge.Status().LastError)
 		})
+	}
+}
+
+// Preserving separate stdout and stderr streams ensures a mid-envelope stdout
+// continuation without a leading '{' can never leak into error diagnostics
+// even if stderr logs concurrently.
+func TestFailedReceiveSeparateStreamsNeverLeakStdoutFragment(t *testing.T) {
+	const (
+		sender   = "+15550003333"
+		body     = "zqxsenderwrote separated stream body"
+		fragment = `"dataMessage":{"message":"zqxfragmentbody"}}`
+	)
+	bridge, store, _ := newFailedReceiveBridge(t, func(context.Context, int32) ([]byte, error) {
+		return nil, errors.New("unexpected combined runner call")
+	})
+	origReceive := runSignalCLIReceive
+	t.Cleanup(func() {
+		bridge.commandMu.Lock()
+		runSignalCLIReceive = origReceive
+		bridge.commandMu.Unlock()
+	})
+	stderrLine := "ERROR App - Unexpected error: connection reset"
+	runSignalCLIReceive = func(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+		stdout := []byte(failedReceiveEnvelope(sender, 1700000001234, body) + "\n" + fragment + "\n")
+		stderr := []byte(stderrLine + "\n")
+		return stdout, stderr, errSignalCLIExit
+	}
+
+	exit := bridge.runReceiveLoop(context.Background(), failedReceiveAccount, false, nil)
+	if exit.Kind != PollerFailureTransient {
+		t.Fatalf("exit kind = %v, want %v (err %v)", exit.Kind, PollerFailureTransient, exit.Err)
+	}
+	if got := signalBodies(t, store, sender); len(got) == 0 || got[0] != body {
+		t.Fatalf("stored bodies = %q, want envelope from stdout kept", got)
+	}
+	for where, text := range map[string]string{
+		"poller error": exit.Err.Error(),
+		"LastError":    bridge.Status().LastError,
+	} {
+		if strings.Contains(text, "zqxsenderwrote") || strings.Contains(text, "zqxfragmentbody") {
+			t.Errorf("%s leaked stdout content: %q", where, text)
+		}
+		if !strings.Contains(text, stderrLine) {
+			t.Errorf("%s lost stderr diagnostic %q: %q", where, stderrLine, text)
+		}
 	}
 }
 

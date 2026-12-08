@@ -39,17 +39,24 @@ func (w *WhatsApp) Import(store *db.Store, source io.Reader) (*ImportResult, err
 		line := scanner.Text()
 		matches := whatsappLineRe.FindStringSubmatch(line)
 		if matches != nil {
-			// Save previous multi-line message
-			if currentMsg != nil {
-				messages = append(messages, *currentMsg)
-			}
 			ts := parseWhatsAppDate(matches[1])
-			currentMsg = &waMessage{
-				timestamp: ts,
-				sender:    matches[2],
-				text:      matches[3],
+			// Reject forged header-shaped continuations inside a message body:
+			// a real WhatsApp export line always parses to a valid timestamp and
+			// never moves backwards relative to the preceding message.
+			if !ts.IsZero() && (currentMsg == nil || currentMsg.timestamp.IsZero() || !ts.Before(currentMsg.timestamp)) {
+				// Save previous multi-line message
+				if currentMsg != nil {
+					messages = append(messages, *currentMsg)
+				}
+				currentMsg = &waMessage{
+					timestamp: ts,
+					sender:    matches[2],
+					text:      matches[3],
+				}
+				continue
 			}
-		} else if currentMsg != nil {
+		}
+		if currentMsg != nil {
 			// Continuation of previous message (multi-line)
 			currentMsg.text += "\n" + line
 		}

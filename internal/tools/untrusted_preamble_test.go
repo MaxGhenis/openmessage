@@ -114,8 +114,8 @@ var preambleV2LocalSuccess = map[string]string{
 
 // Success text of the legacy send handlers over the stubbed Google transport.
 var preambleLegacySendSuccess = map[string]string{
-	"send_message":               "Message sent to " + preambleSenderName + ": outgoing reply",
-	"send_to_conversation":       "Message sent to " + preambleSenderName + " (" + preambleConversationID + "): outgoing reply",
+	"send_message":               "Message sent to " + preambleSenderName,
+	"send_to_conversation":       "Message sent to " + preambleSenderName + " (" + preambleConversationID + ")",
 	"send_media_to_conversation": "Media sent to " + preambleSenderName + " (" + preambleConversationID + "): photo.jpg",
 }
 
@@ -770,16 +770,11 @@ func assertSendReturnsOnlyCallerText(t *testing.T, name string, args map[string]
 	if !ok {
 		return
 	}
-	body, ok := message["body"]
-	if !ok {
-		return
+	if body, ok := message["body"]; ok && body != "" {
+		t.Errorf("%s returned message.body %q in structured content without untrusted-content preamble; send results should return confirmation metadata only", name, body)
 	}
-	want := args["message"]
-	if body != want {
-		t.Errorf("%s returned message.body %q, not the message the caller sent (%q): a send result must hold only the caller's own text", name, body, want)
-	}
-	if display, ok := message["display_text"]; ok && display != want {
-		t.Errorf("%s returned message.display_text %q, not the message the caller sent (%q)", name, display, want)
+	if display, ok := message["display_text"]; ok && display != "" {
+		t.Errorf("%s returned message.display_text %q in structured content without untrusted-content preamble", name, display)
 	}
 }
 

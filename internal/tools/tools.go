@@ -459,6 +459,52 @@ func summarizeConversation(c *db.Conversation) conversationSummary {
 	}
 }
 
+type sentMessageSummary struct {
+	MessageID      string `json:"message_id"`
+	ConversationID string `json:"conversation_id"`
+	TimestampMS    int64  `json:"timestamp_ms"`
+	Status         string `json:"status,omitempty"`
+	IsFromMe       bool   `json:"is_from_me"`
+	MediaID        string `json:"media_id,omitempty"`
+	MimeType       string `json:"mime_type,omitempty"`
+	ReplyToID      string `json:"reply_to_id,omitempty"`
+	SourcePlatform string `json:"source_platform"`
+	SourceID       string `json:"source_id,omitempty"`
+}
+
+func summarizeSentMessage(m *db.Message) sentMessageSummary {
+	if m == nil {
+		return sentMessageSummary{}
+	}
+	return sentMessageSummary{
+		MessageID:      m.MessageID,
+		ConversationID: m.ConversationID,
+		TimestampMS:    m.TimestampMS,
+		Status:         m.Status,
+		IsFromMe:       m.IsFromMe,
+		MediaID:        m.MediaID,
+		MimeType:       m.MimeType,
+		ReplyToID:      m.ReplyToID,
+		SourcePlatform: normalizedPlatform(m.SourcePlatform),
+		SourceID:       m.SourceID,
+	}
+}
+
+func summarizeSentMessageSummary(m messageSummary) sentMessageSummary {
+	return sentMessageSummary{
+		MessageID:      m.MessageID,
+		ConversationID: m.ConversationID,
+		TimestampMS:    m.TimestampMS,
+		Status:         m.Status,
+		IsFromMe:       m.IsFromMe,
+		MediaID:        m.MediaID,
+		MimeType:       m.MimeType,
+		ReplyToID:      m.ReplyToID,
+		SourcePlatform: normalizedPlatform(m.SourcePlatform),
+		SourceID:       m.SourceID,
+	}
+}
+
 func summarizeMessage(m *db.Message) messageSummary {
 	if m == nil {
 		return messageSummary{}

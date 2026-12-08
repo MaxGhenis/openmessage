@@ -157,16 +157,17 @@ mode this prevents and the `~/.mcp.json` recipe.
   deliver comes back as "attachment unavailable" with the reason
 
 A tool result that includes text read back from stored messages or an import
-(bodies, transcripts, story quotes, top phrases) starts with `messagePreamble`
-(internal/tools/tools.go), the untrusted-content warning, before any header. A
-structured payload that includes such text sets `contains_untrusted_text:
-true`, and `structuredResult` then adds `untrusted_content_warning`, the same
-wording, as the payload's first JSON field: some MCP clients, Claude Code among
-them, give the model only the structured content. A send result that returns
-only the message the caller just sent needs no preamble. Errors keep message
-text out instead: a failed Signal receive's `last_error` (shown by
-`get_status` and `/api/status`) leaves out the envelopes it printed, and a
-Signal Desktop import error leaves out the export.
+(bodies, transcripts, story quotes, top phrases, conversation names) starts
+with `messagePreamble` (internal/tools/tools.go), the untrusted-content
+warning, before any header. A structured payload that includes such text sets
+`contains_untrusted_text: true`, and `structuredResult` then adds
+`untrusted_content_warning`, the same wording, as the payload's first JSON
+field: some MCP clients, Claude Code among them, give the model only the
+structured content. Send tools return confirmation metadata without echoing
+message bodies. Errors keep message text out instead: a failed Signal receive's
+`last_error` (shown by `get_status` and `/api/status`) reads diagnostics from
+`stderr` separately from `stdout` envelopes, and a Signal Desktop import error
+leaves out the export.
 
 `internal/tools/untrusted_preamble_test.go` enforces this. It seeds a marker
 that only senders wrote in legacy and v2 message bodies, a transcript, an

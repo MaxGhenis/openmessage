@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -150,6 +151,63 @@ func receiveFailureError(err error, output []byte) error {
 	return commandError("receive Signal messages", err, receiveFailureOutput(output))
 }
 
+func defaultRunSignalCLISplit(ctx context.Context, configDir string, args ...string) ([]byte, []byte, error) {
+	executable := signalCLIExecutable()
+	tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
+	if tmpErr != nil {
+		tmpDir = ""
+	}
+	commandArgs := append(signalCLITmpDirArgs(executable, tmpDir), "--config", configDir)
+	cmd := exec.CommandContext(ctx, executable, append(commandArgs, args...)...)
+	if tmpErr == nil {
+		cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
+		defer cleanupTmp()
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	exited := configureSignalStop(ctx, cmd, configDir, tmpDir)
+	defer exited()
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func defaultRunSignalCLI(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+	stdout, stderr, err := defaultRunSignalCLISplit(ctx, configDir, args...)
+	return combineSignalStreams(stdout, stderr), err
+}
+
+func combineSignalStreams(stdout, stderr []byte) []byte {
+	switch {
+	case len(stdout) == 0:
+		return stderr
+	case len(stderr) == 0:
+		return stdout
+	}
+	out := make([]byte, 0, len(stdout)+1+len(stderr))
+	out = append(out, stdout...)
+	if out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, stderr...)
+	return out
+}
+
+func execSignalReceive(ctx context.Context, configDir string, args ...string) (stdout, stderr []byte, separate bool, err error) {
+	if runSignalCLIReceive != nil {
+		stdout, stderr, err = runSignalCLIReceive(ctx, configDir, args...)
+		return stdout, stderr, true, err
+	}
+	if reflect.ValueOf(runSignalCLI).Pointer() == defaultRunSignalCLIPtr {
+		stdout, stderr, err = defaultRunSignalCLISplit(ctx, configDir, args...)
+		return stdout, stderr, true, err
+	}
+	combined, err := runSignalCLI(ctx, configDir, args...)
+	return combined, nil, false, err
+}
+
+// isSignalIdleReceiveTimeout reports whether a failed receive call hit its
+// deadline with no output.
 func isSignalIdleReceiveTimeout(err error, timedOut bool, output []byte) bool {
 	if len(bytes.TrimSpace(output)) != 0 {
 		return false
@@ -189,22 +247,9 @@ var (
 		return cmd.CombinedOutput()
 	}
 
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		executable := signalCLIExecutable()
-		tmpDir, cleanupTmp, tmpErr := newSignalRunTmpDir()
-		if tmpErr != nil {
-			tmpDir = ""
-		}
-		commandArgs := append(signalCLITmpDirArgs(executable, tmpDir), "--config", configDir)
-		cmd := exec.CommandContext(ctx, executable, append(commandArgs, args...)...)
-		if tmpErr == nil {
-			cmd.Env = signalCLIEnv(os.Environ(), tmpDir)
-			defer cleanupTmp()
-		}
-		exited := configureSignalStop(ctx, cmd, configDir, tmpDir)
-		defer exited()
-		return cmd.CombinedOutput()
-	}
+	runSignalCLI           = defaultRunSignalCLI
+	runSignalCLIReceive    func(ctx context.Context, configDir string, args ...string) (stdout, stderr []byte, err error)
+	defaultRunSignalCLIPtr = reflect.ValueOf(defaultRunSignalCLI).Pointer()
 
 	startSignalLink = func(ctx context.Context, configDir string) (io.ReadCloser, func() error, error) {
 		executable := signalCLIExecutable()
@@ -1914,19 +1959,26 @@ func (b *Bridge) runReceiveLoop(
 			beat:    run.beatFunc(),
 			logger:  b.logger,
 		})
-		output, err := runSignalCLI(drainCtx, b.configDir, "-a", probedAccount, "--output", "json", "receive", "--timeout", strconv.Itoa(receiveTimeoutSeconds), "--max-messages", strconv.Itoa(receiveMaxMessages))
+		stdout, stderr, separateStreams, err := execSignalReceive(drainCtx, b.configDir, "-a", probedAccount, "--output", "json", "receive", "--timeout", strconv.Itoa(receiveTimeoutSeconds), "--max-messages", strconv.Itoa(receiveMaxMessages))
 		b.commandMu.Unlock()
 		timedOut := errors.Is(callCtx.Err(), context.DeadlineExceeded)
 		callCancel()
 		stopped := ctx.Err() != nil
+		output := stdout
+		diagOutput := stderr
+		if separateStreams {
+			output = combineSignalStreams(stdout, stderr)
+		} else {
+			diagOutput = receiveFailureOutput(stdout)
+		}
 		// signal-cli acknowledges each envelope to Signal's server as it
 		// prints it, so a call that was stopped, hit its deadline or exited
 		// non-zero can still hold messages the server will never deliver to
 		// this device again. Keep them before deciding what the call's
 		// outcome means; the success path below handles its own output.
-		delivered := receiveOutputHasEnvelopes(output)
+		delivered := receiveOutputHasEnvelopes(stdout)
 		if delivered && (err != nil || stopped) {
-			if handleErr := b.handleReceiveOutput(probedAccount, output); handleErr != nil {
+			if handleErr := b.handleReceiveOutput(probedAccount, stdout); handleErr != nil {
 				b.logger.Debug().Err(handleErr).Msg("Failed to process Signal receive payload")
 			}
 		}
@@ -1963,7 +2015,7 @@ func (b *Bridge) runReceiveLoop(
 					consecutivePoisonFailures = 0
 					lastPoisonFingerprint = ""
 					b.logger.Warn().
-						Err(receiveFailureError(err, output)).
+						Err(receiveFailureError(err, diagOutput)).
 						Int("confirmations", consecutiveAccountInvalid).
 						Int("required", receiveAccountInvalidLimit).
 						Msg("Signal receive reported an invalid account; retrying once before parking reauth")
@@ -1981,7 +2033,7 @@ func (b *Bridge) runReceiveLoop(
 				b.connected = false
 				b.connecting = false
 				b.needsReauth = true
-				b.lastError = cleanSignalCommandOutput(err, receiveFailureOutput(output))
+				b.lastError = cleanSignalCommandOutput(err, receiveFailureOutput(diagOutput))
 				b.logger.Warn().Str("account", b.account).Msg("Signal account needs re-pairing (signal-cli reports unregistered/unauthorized)")
 				b.mu.Unlock()
 				b.emitStatusChange()
@@ -1989,7 +2041,7 @@ func (b *Bridge) runReceiveLoop(
 					Kind:        PollerFailureReauth,
 					Operation:   "receive",
 					Fingerprint: SignalAccountInvalidFingerprint,
-					Err:         receiveFailureError(err, output),
+					Err:         receiveFailureError(err, diagOutput),
 				}
 			}
 			consecutiveAccountInvalid = 0
@@ -2004,7 +2056,7 @@ func (b *Bridge) runReceiveLoop(
 				consecutivePoisonFailures = 1
 			}
 			consecutiveFailures++
-			receiveErr := receiveFailureError(err, output)
+			receiveErr := receiveFailureError(err, diagOutput)
 			if consecutivePoisonFailures >= receivePoisonLimit {
 				detail := fmt.Sprintf(
 					"signal-cli repeatedly failed in IncomingMessageHandler.getSender() because content is null; upgrade signal-cli to %s or newer",
@@ -2026,7 +2078,7 @@ func (b *Bridge) runReceiveLoop(
 				}
 				b.connected = false
 				b.connecting = false
-				b.lastError = cleanSignalCommandOutput(err, receiveFailureOutput(output))
+				b.lastError = cleanSignalCommandOutput(err, receiveFailureOutput(diagOutput))
 				b.mu.Unlock()
 				b.emitStatusChange()
 				return PollerExit{
@@ -2046,15 +2098,15 @@ func (b *Bridge) runReceiveLoop(
 		lastPoisonFingerprint = ""
 		if run != nil {
 			detail := "receive_poll"
-			if len(bytes.TrimSpace(output)) != 0 {
+			if len(bytes.TrimSpace(stdout)) != 0 {
 				detail = "receive_batch"
 			}
 			run.beat(detail)
 		}
-		if len(bytes.TrimSpace(output)) == 0 {
+		if len(bytes.TrimSpace(stdout)) == 0 {
 			continue
 		}
-		if err := b.handleReceiveOutput(probedAccount, output); err != nil {
+		if err := b.handleReceiveOutput(probedAccount, stdout); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
 		}
 	}
