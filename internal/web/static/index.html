@@ -6365,9 +6365,33 @@ body::after {
   const TAB_ARCHIVE = 'archive';
   let selectionMode = false;
   const selectedIds = new Set();
+  const REFRESH_FETCH_TIMEOUT_MS = 15000;
   let conversationsRefreshTimer = null;
+  let conversationsRefreshTimerIsRetry = false;
+  let conversationsRefreshPendingAfterSearch = false;
+  let conversationsRefreshNeedSeq = 0;
+  let conversationsFailedGen = 0;
+  let conversationsFetchGeneration = 0;
+  let conversationsCommittedGeneration = 0;
+  let conversationsRefreshFailures = 0;
+  let conversationsRetryUntil = 0;
   let outboxRefreshTimer = null;
+  let outboxRefreshTimerIsRetry = false;
+  let outboxClockTimer = null;
+  const outboxPendingActions = new Set();
+  const outboxSettledPendingActions = new Map();
+  let threadDateDividerTimer = null;
+  let placeholderVerifyRetryTimer = null;
+  let placeholderVerifyRetryFailures = 0;
+  let pendingPlaceholderRetryIDs = new Set();
+  let confirmedDeletedTempMessageIDs = new Set();
+  let placeholderCheckSeq = 0;
+  let placeholderCheckState = new Map();
+  let outboxRefreshNeedSeq = 0;
+  let outboxFailedGen = 0;
   let outboxRequestID = 0;
+  let outboxRefreshFailures = 0;
+  let outboxRetryUntil = 0;
   let outboxRows = [];
   const scheduledV2IntentKeys = new Map();
   const sendAgainKeys = new Map();
@@ -6380,6 +6404,18 @@ body::after {
   let streamStaleTimer = null;
   let lastStreamActivity = 0;
   let threadRefreshTimer = null;
+  let threadRefreshTimerIsRetry = false;
+  let threadRefreshNeedSeq = 0;
+  let threadFailedGen = 0;
+  let threadRefreshFailures = 0;
+  let threadRetryUntil = 0;
+  let draftsFetchGeneration = 0;
+  let latestDraftsThreadGen = 0;
+  let scheduledMessagesFetchGen = 0;
+  let scheduledMessagesCommittedGen = 0;
+  let scheduledMessagesRetryTimer = null;
+  let scheduledMessagesRefreshFailures = 0;
+  let scheduledStripConvoId = '';
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -8581,13 +8617,20 @@ body::after {
 
   async function revealAndSelectConversation(convo) {
     if (!convo) return;
+    let leftSearch = false;
     if ($searchInput.value.trim()) {
       $searchInput.value = '';
+      cancelSidebarSearch();
+      leftSearch = true;
     }
     if (currentPlatformFilter !== 'all' && sourcePlatformOf(convo) !== currentPlatformFilter) {
       currentPlatformFilter = 'all';
     }
     renderConversations(allConversations);
+    if (leftSearch && conversationsRefreshPendingAfterSearch) {
+      conversationsRefreshPendingAfterSearch = false;
+      scheduleConversationsRefresh(0);
+    }
     await selectConversation(convo);
   }
 
@@ -8853,6 +8896,17 @@ body::after {
       if (!r.ok) throw new Error(await responseError(r));
       customTabs = customTabs.filter(t => t.tab_id !== tabId);
       if (currentTab === tabId) currentTab = '';
+      if ($sidebarTabs) {
+        Array.from($sidebarTabs.querySelectorAll('.sidebar-tab')).forEach(btn => {
+          if (btn.dataset.tab === String(tabId)) {
+            btn.remove();
+          } else {
+            btn.classList.toggle('active', (btn.dataset.tab || '') === currentTab);
+          }
+        });
+        delete $sidebarTabs.dataset.tabsSignature;
+      }
+      renderTabs();
       await loadConversations();
     } catch (err) {
       console.error('Failed to delete tab:', err);
@@ -10049,6 +10103,9 @@ body::after {
       deselectConversation();
     }
     await loadConversations();
+    if ($searchInput.value.trim()) {
+      await renderConversationListPreservingSearch();
+    }
     showThreadFeedback('Left WhatsApp group.');
   }
 
@@ -10489,9 +10546,9 @@ body::after {
   function formatDateDivider(ms) {
     const d = new Date(ms);
     const now = new Date();
-    const diffDays = Math.floor((now - d) / 86400000);
-    if (diffDays === 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
+    if (isSameDay(ms, now.getTime())) return 'Today';
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (isSameDay(ms, yesterday.getTime())) return 'Yesterday';
     return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
   }
 
@@ -10603,13 +10660,18 @@ body::after {
     return message;
   }
 
-  async function fetchJSON(url) {
+  async function fetchJSON(url, options = {}) {
+    const timeoutMs = options && typeof options.timeoutMs === 'number' ? options.timeoutMs : 0;
+    const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
-      const r = await fetch(API + url);
+      const r = await fetch(API + url, controller ? { signal: controller.signal } : undefined);
       if (!r.ok) throw new Error(await responseError(r));
-      return r.json();
+      return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
+    } finally {
+      if (timeoutID !== null) clearTimeout(timeoutID);
     }
   }
 
@@ -11476,7 +11538,9 @@ body::after {
   function refreshFromStreamReconnect() {
     checkStatus();
     scheduleOutboxRefresh(0);
-    if (!$searchInput.value.trim()) {
+    if ($searchInput.value.trim()) {
+      conversationsRefreshPendingAfterSearch = true;
+    } else {
       loadConversations();
     }
     if (activeConvoId) {
@@ -11906,6 +11970,29 @@ body::after {
 
   function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
     activeThreadToken += 1;
+    clearTimeout(threadRefreshTimer);
+    threadRefreshTimer = null;
+    threadRefreshTimerIsRetry = false;
+    threadRefreshNeedSeq = 0;
+    threadFailedGen = 0;
+    threadRefreshFailures = 0;
+    threadRetryUntil = 0;
+    latestDraftsThreadGen = 0;
+    clearTimeout(scheduledMessagesRetryTimer);
+    scheduledMessagesRetryTimer = null;
+    clearTimeout(threadDateDividerTimer);
+    threadDateDividerTimer = null;
+    clearTimeout(placeholderVerifyRetryTimer);
+    placeholderVerifyRetryTimer = null;
+    placeholderVerifyRetryFailures = 0;
+    pendingPlaceholderRetryIDs = new Set();
+    confirmedDeletedTempMessageIDs = new Set();
+    placeholderCheckState = new Map();
+    scheduledMessagesRefreshFailures = 0;
+    if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
+      $scheduledStrip.innerHTML = '';
+      scheduledStripConvoId = '';
+    }
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
     latestKnownTempMessageIDs = new Set();
@@ -12082,11 +12169,12 @@ body::after {
     threadRenderWindowStart = maxThreadRenderWindowStart();
   }
 
-  function captureThreadViewportAnchor() {
+  function captureThreadViewportAnchor(excludeIDs = null) {
     if (!$messagesArea) return null;
     const containerRect = $messagesArea.getBoundingClientRect();
     const messages = Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'));
     for (const el of messages) {
+      if (excludeIDs && excludeIDs.has(el.dataset.msgId || '')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.bottom >= containerRect.top) {
         return {
@@ -12168,10 +12256,16 @@ body::after {
   async function messageExistsOnServer(convoId, messageID) {
     if (!convoId || !messageID) return true;
     const url = `/api/conversations/${encodeURIComponent(convoId)}/messages-around?message_id=${encodeURIComponent(messageID)}&before=1&after=1`;
-    const resp = await fetch(url);
-    if (resp.status === 404) return false;
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), REFRESH_FETCH_TIMEOUT_MS) : null;
+    try {
+      const resp = await fetch(url, controller ? { signal: controller.signal } : undefined);
+      if (resp.status === 404) return false;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return true;
+    } finally {
+      if (timeoutID !== null) clearTimeout(timeoutID);
+    }
   }
 
   function pruneMissingLatestTempMessages(existing, latest) {
@@ -12244,11 +12338,39 @@ body::after {
     return draft.Body || '';
   }
 
-  async function fetchDrafts(convoId) {
+  function refreshRetryDelayMs(failures) {
+    return Math.min(1000 * Math.pow(2, Math.max(0, failures - 1)), 15000);
+  }
+
+  async function fetchDrafts(convoId, threadToken = activeThreadToken, threadFetchGen = null, outcome = null) {
+    const reqGen = ++draftsFetchGeneration;
+    if (threadToken === activeThreadToken && convoId === activeConvoId && threadFetchGen !== null && threadFetchGen > latestDraftsThreadGen) {
+      latestDraftsThreadGen = threadFetchGen;
+    }
+    const isLatestDraftsRequest = () => (
+      threadToken === activeThreadToken
+      && convoId === activeConvoId
+      && (threadFetchGen !== null ? threadFetchGen >= latestDraftsThreadGen : reqGen === draftsFetchGeneration)
+    );
     try {
-      return await fetchJSON(`/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`);
+      const drafts = await fetchJSON(
+        `/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`,
+        { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
+      );
+      return drafts;
     } catch (e) {
       console.error('Failed to load drafts:', e);
+      if (outcome) outcome.failed = true;
+      if (isLatestDraftsRequest() && (threadFetchGen === null || threadFetchGen >= threadFailedGen)) {
+        if (threadFetchGen !== null) {
+          threadFailedGen = Math.max(threadFailedGen, threadFetchGen);
+        }
+        threadRefreshNeedSeq += 1;
+        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
+        threadRetryUntil = Date.now() + retryDelay;
+        scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
+      }
       return loadedDrafts;
     }
   }
@@ -12315,6 +12437,27 @@ body::after {
     return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
   }
 
+  function scheduleThreadDateDividerRefresh() {
+    clearTimeout(threadDateDividerTimer);
+    threadDateDividerTimer = null;
+    if (!activeConvoId || !loadedMessages.length || !$messagesArea) return;
+    const now = new Date();
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() + 50;
+    const delay = Math.max(250, Math.min(nextMidnight - now.getTime(), 60000));
+    threadDateDividerTimer = setTimeout(() => {
+      threadDateDividerTimer = null;
+      if (!activeConvoId || !loadedMessages.length || !$messagesArea) return;
+      $messagesArea.querySelectorAll('.date-divider[data-timestamp-ms]').forEach(el => {
+        const ts = Number(el.dataset.timestampMs);
+        if (Number.isFinite(ts)) {
+          const next = formatDateDivider(ts);
+          if (el.textContent !== next) el.textContent = next;
+        }
+      });
+      scheduleThreadDateDividerRefresh();
+    }, delay);
+  }
+
   function threadDateDividerRenderItem(timestampMS) {
     const key = `date:${threadDateBucket(timestampMS)}`;
     const label = formatDateDivider(timestampMS);
@@ -12324,6 +12467,7 @@ body::after {
       create: () => {
         const divider = document.createElement('div');
         divider.className = 'date-divider';
+        divider.dataset.timestampMs = String(timestampMS);
         divider.textContent = label;
         return divider;
       },
@@ -13164,25 +13308,128 @@ body::after {
     return `/api/conversations/${encodeURIComponent(convoId)}/messages?${params.toString()}`;
   }
 
-  async function partitionDeletedServerPlaceholders(convoId, candidates, isStaleRequest) {
+  function pruneConfirmedDeletedFromLoadedThread(deletedIDs) {
+    if (!deletedIDs || !deletedIDs.size) return;
+    if (!loadedMessages.some(m => deletedIDs.has(messageIDString(m)))) return;
+    const previousScrollTop = $messagesArea ? $messagesArea.scrollTop : 0;
+    const previousScrollHeight = $messagesArea ? $messagesArea.scrollHeight : 0;
+    const previousAnchor = captureThreadViewportAnchor(deletedIDs);
+    const precedingDeleted = loadedMessages
+      .slice(0, threadRenderWindowStart)
+      .filter(m => deletedIDs.has(messageIDString(m)))
+      .length;
+    loadedMessages = loadedMessages.filter(m => !deletedIDs.has(messageIDString(m)));
+    threadRenderWindowStart = clampThreadRenderWindowStart(threadRenderWindowStart - precedingDeleted);
+    updateLoadedMessageBounds();
+    renderLoadedMessages({
+      older: false,
+      previousScrollTop,
+      previousScrollHeight,
+      stickToBottom: false,
+      preserveAnchor: previousAnchor,
+    });
+    scheduleThreadDateDividerRefresh();
+  }
+
+  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true } = {}) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
+    const failedIDs = new Set();
     if (!candidates.length) {
-      return { deletedIDs, verifiedIDs, stale: false };
+      return { deletedIDs, verifiedIDs, failedIDs, failedCount: 0, stale: false };
     }
+    const checkSeq = ++placeholderCheckSeq;
+    const isSameThread = () => activeConvoId === convoId && activeThreadToken === threadToken;
     await Promise.all(candidates.map(async candidate => {
       const id = messageIDString(candidate);
+      if (!id) return;
+      if (isSameThread() && confirmedDeletedTempMessageIDs.has(id)) {
+        deletedIDs.add(id);
+        return;
+      }
       try {
-        if (await messageExistsOnServer(convoId, id)) {
-          verifiedIDs.add(id);
-        } else {
+        const exists = await messageExistsOnServer(convoId, id);
+        if (!isSameThread()) return;
+        if (!exists) {
           deletedIDs.add(id);
+          confirmedDeletedTempMessageIDs.add(id);
+          prunedTempMessageIDs.add(id);
+          verifiedOlderTempMessageIDs.delete(id);
+          pendingPlaceholderRetryIDs.delete(id);
+          placeholderCheckState.set(id, checkSeq);
+        } else if (!confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+          placeholderCheckState.set(id, checkSeq);
+          verifiedIDs.add(id);
+          verifiedOlderTempMessageIDs.add(id);
+          pendingPlaceholderRetryIDs.delete(id);
         }
       } catch (err) {
+        if (isSameThread() && !confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+          placeholderCheckState.set(id, checkSeq);
+          verifiedOlderTempMessageIDs.delete(id);
+          failedIDs.add(id);
+        }
         console.warn('Placeholder verification failed:', err);
       }
     }));
-    return { deletedIDs, verifiedIDs, stale: isStaleRequest() };
+    const stale = isStaleRequest();
+    const currentFailedIDs = new Set();
+    if (isSameThread()) {
+      failedIDs.forEach(id => {
+        if (!confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+          currentFailedIDs.add(id);
+        }
+      });
+      if (stale && deletedIDs.size > 0) {
+        pruneConfirmedDeletedFromLoadedThread(deletedIDs);
+      }
+      if (autoRetry && currentFailedIDs.size > 0) {
+        schedulePlaceholderVerificationRetry(convoId, threadToken, currentFailedIDs);
+      }
+    }
+    return { deletedIDs, verifiedIDs, failedIDs: currentFailedIDs, failedCount: currentFailedIDs.size, stale };
+  }
+
+  function schedulePlaceholderVerificationRetry(convoId, threadToken, candidateIDs) {
+    if (!convoId || !candidateIDs || !candidateIDs.size) return;
+    if (activeConvoId !== convoId || activeThreadToken !== threadToken) return;
+    let added = false;
+    candidateIDs.forEach(id => {
+      if (id && !confirmedDeletedTempMessageIDs.has(id)) {
+        pendingPlaceholderRetryIDs.add(id);
+        added = true;
+      }
+    });
+    if (!added && !pendingPlaceholderRetryIDs.size) return;
+    placeholderVerifyRetryFailures = Math.min(placeholderVerifyRetryFailures + 1, 6);
+    const delay = refreshRetryDelayMs(placeholderVerifyRetryFailures);
+    clearTimeout(placeholderVerifyRetryTimer);
+    placeholderVerifyRetryTimer = setTimeout(async () => {
+      placeholderVerifyRetryTimer = null;
+      if (activeConvoId !== convoId || activeThreadToken !== threadToken) return;
+      const retryIDs = pendingPlaceholderRetryIDs;
+      pendingPlaceholderRetryIDs = new Set();
+      const candidates = loadedMessages.filter(m => isTemporaryOutgoingMessage(m) && retryIDs.has(messageIDString(m)));
+      if (!candidates.length) {
+        if (!pendingPlaceholderRetryIDs.size) placeholderVerifyRetryFailures = 0;
+        return;
+      }
+      const { deletedIDs, failedIDs, stale } = await partitionDeletedServerPlaceholders(
+        convoId,
+        threadToken,
+        candidates,
+        () => activeConvoId !== convoId || activeThreadToken !== threadToken,
+        { autoRetry: false },
+      );
+      if (stale) return;
+      const allDeleted = new Set([...deletedIDs, ...confirmedDeletedTempMessageIDs]);
+      pruneConfirmedDeletedFromLoadedThread(allDeleted);
+      if (failedIDs.size > 0 || pendingPlaceholderRetryIDs.size > 0) {
+        schedulePlaceholderVerificationRetry(convoId, threadToken, failedIDs.size > 0 ? failedIDs : pendingPlaceholderRetryIDs);
+      } else {
+        placeholderVerifyRetryFailures = 0;
+      }
+    }, delay);
   }
 
   async function loadMessages(convoId, options = {}) {
@@ -13203,6 +13450,7 @@ body::after {
     }
     const threadToken = activeThreadToken;
     const fetchGeneration = older ? 0 : ++latestThreadFetchGeneration;
+    const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
@@ -13226,12 +13474,16 @@ body::after {
         : !canCommitThreadFetch(fetchGeneration)
     );
 
+    const draftsOutcome = { failed: false };
     try {
       if (reset) {
-        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
+        const msgs = await fetchJSON(
+          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
+          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
+        );
         msgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
-        const drafts = await fetchDrafts(convoId);
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
@@ -13258,19 +13510,23 @@ body::after {
         });
         const {
           deletedIDs: deletedOlderIDs,
-          verifiedIDs: verifiedOlderIDs,
           stale: olderCheckStale,
-        } = await partitionDeletedServerPlaceholders(convoId, olderTempCandidates, isStaleRequest);
+        } = await partitionDeletedServerPlaceholders(convoId, threadToken, olderTempCandidates, isStaleRequest);
         if (olderCheckStale) return;
-        deletedOlderIDs.forEach(id => prunedTempMessageIDs.add(id));
-        verifiedOlderIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
-        const survivingOlderMsgs = filteredOlderMsgs.filter(m => !deletedOlderIDs.has(messageIDString(m)));
+        const survivingOlderMsgs = filteredOlderMsgs.filter(m => {
+          const id = messageIDString(m);
+          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+        });
+        const survivingLoadedMsgs = loadedMessages.filter(m => {
+          const id = messageIDString(m);
+          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+        });
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
-        let mergedOlder = mergeOlderMessages(survivingOlderMsgs, loadedMessages, olderIsFresher);
+        let mergedOlder = mergeOlderMessages(survivingOlderMsgs, survivingLoadedMsgs, olderIsFresher);
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
-        loadedMessages = mergedOlder;
+        loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
             previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
@@ -13278,7 +13534,10 @@ body::after {
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
-        const latestMsgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`);
+        const latestMsgs = await fetchJSON(
+          `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
+          { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
+        );
         latestMsgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
 
@@ -13288,26 +13547,34 @@ body::after {
         const missingCandidates = pruneMissingLatestTempMessages(loadedMessages, latestMsgs).filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
           const id = messageIDString(m);
-          if (!id || latestIDs.has(id)) return false;
+          if (!id || latestIDs.has(id) || confirmedDeletedTempMessageIDs.has(id)) return false;
           return latestKnownTempMessageIDs.has(id)
             || !verifiedOlderTempMessageIDs.has(id)
+            || pendingPlaceholderRetryIDs.has(id)
             || hasNewServerMessages;
         });
 
         const {
           deletedIDs: deletedBoundaryIDs,
-          verifiedIDs: verifiedExistingIDs,
           stale: boundaryCheckStale,
-        } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
+        } = await partitionDeletedServerPlaceholders(convoId, threadToken, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
 
-        const drafts = await fetchDrafts(convoId);
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
+        if (!canCommitThreadFetch(fetchGeneration)) {
+          if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
+            pruneConfirmedDeletedFromLoadedThread(deletedBoundaryIDs);
+          }
+          return;
+        }
 
         const hadCommitted = activeThreadHasCommitted;
         clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
+        // Prune against the raw latestMsgs page so filtering a confirmed-deleted
+        // row out of a full 100-row page does not drop valid older placeholders.
         const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
-          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)));
+          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)) && !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+        const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
         loadedMessages.forEach(m => {
           if (isTemporaryOutgoingMessage(m)) {
@@ -13317,17 +13584,14 @@ body::after {
             }
           }
         });
-        latestMsgs.forEach(m => {
+        displayLatestMsgs.forEach(m => {
           prunedTempMessageIDs.delete(messageIDString(m));
-        });
-        verifiedExistingIDs.forEach(id => {
-          verifiedOlderTempMessageIDs.add(id);
         });
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
-          ...latestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
+          ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
-        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, latestMsgs), convoId);
+        loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         if (!hadCommitted || pendingInitialThreadLoad) {
@@ -13345,6 +13609,21 @@ body::after {
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
+        if (!draftsOutcome.failed && fetchGeneration >= threadFailedGen) {
+          threadRefreshFailures = 0;
+          threadRetryUntil = 0;
+          threadFailedGen = 0;
+          if (threadRefreshTimer && threadRefreshTimerIsRetry) {
+            clearTimeout(threadRefreshTimer);
+            threadRefreshTimer = null;
+            threadRefreshTimerIsRetry = false;
+            if (startedNeedSeq < threadRefreshNeedSeq) {
+              scheduleThreadRefresh(convoId);
+            } else {
+              loadScheduledMessages(convoId);
+            }
+          }
+        }
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
@@ -13355,6 +13634,7 @@ body::after {
         stickToBottom: shouldStickToBottom,
         preserveAnchor: previousAnchor,
       });
+      scheduleThreadDateDividerRefresh();
     } catch (err) {
       console.error('Failed to load messages:', err);
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -13364,6 +13644,14 @@ body::after {
       }
       if (!older && isCurrentThread && !activeThreadHasCommitted && activeThreadPendingLoads === 0) {
         renderThreadPlaceholder("Couldn't load messages.", 'is-error');
+      }
+      if (!older && isCurrentThread && fetchGeneration >= activeThreadCommittedGeneration && fetchGeneration >= threadFailedGen) {
+        threadFailedGen = fetchGeneration;
+        threadRefreshNeedSeq += 1;
+        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
+        threadRetryUntil = Date.now() + retryDelay;
+        scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
       }
     } finally {
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -13401,6 +13689,7 @@ body::after {
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
       resetLoadedThreadState();
+      loadScheduledMessages(activeConvoId);
       await loadMessages(activeConvoId, { reset: true, forceBottom: true });
     }
   }
@@ -13488,6 +13777,7 @@ body::after {
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     resetLoadedThreadState({ preserveThreadSearch: true });
+    loadScheduledMessages(activeConvoId);
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     const threadToken = activeThreadToken;
@@ -13502,13 +13792,15 @@ body::after {
       const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/messages-around?${params.toString()}`);
       if (threadToken !== activeThreadToken) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
-      loadedDrafts = await fetchDrafts(activeConvoId);
+      const drafts = await fetchDrafts(activeConvoId, threadToken);
       if (threadToken !== activeThreadToken) return;
+      loadedDrafts = drafts;
       syncDraftEditCache(loadedDrafts);
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
+      scheduleThreadDateDividerRefresh();
       requestAnimationFrame(() => {
         const el = messageElementByID(messageID);
         if (el) {
@@ -13979,9 +14271,9 @@ body::after {
     ], { type: 'schedule' });
   }
 
-  function formatScheduledWhen(ts) {
+  function formatScheduledWhen(ts, nowMs = Date.now()) {
     const d = new Date(ts);
-    const now = new Date();
+    const now = new Date(nowMs);
     const opts = { hour: 'numeric', minute: '2-digit' };
     const tomorrow = new Date(now); tomorrow.setDate(now.getDate() + 1);
     if (d.toDateString() === now.toDateString()) return `Today ${d.toLocaleTimeString([], opts)}`;
@@ -14065,13 +14357,43 @@ body::after {
 
   async function loadScheduledMessages(convId) {
     if (!$scheduledStrip) return;
-    if (!convId) { $scheduledStrip.innerHTML = ''; return; }
+    if (!convId) {
+      clearTimeout(scheduledMessagesRetryTimer);
+      scheduledMessagesRetryTimer = null;
+      scheduledMessagesRefreshFailures = 0;
+      scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
+      scheduledStripConvoId = '';
+      $scheduledStrip.innerHTML = '';
+      return;
+    }
+    if (convId !== activeConvoId) return;
+    const fetchGen = ++scheduledMessagesFetchGen;
+    const threadToken = activeThreadToken;
     try {
-      const list = await fetchJSON(`/api/schedule?conversation_id=${encodeURIComponent(convId)}`);
-      if (activeConvoId !== convId) return;
+      const list = await fetchJSON(`/api/schedule?conversation_id=${encodeURIComponent(convId)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
+      scheduledMessagesCommittedGen = fetchGen;
+      if (fetchGen === scheduledMessagesFetchGen) {
+        scheduledMessagesRefreshFailures = 0;
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = null;
+      }
+      scheduledStripConvoId = convId;
       renderScheduledStrip(Array.isArray(list) ? list : []);
     } catch (err) {
-      $scheduledStrip.innerHTML = '';
+      if (activeConvoId !== convId || threadToken !== activeThreadToken || fetchGen <= scheduledMessagesCommittedGen) return;
+      scheduledMessagesCommittedGen = fetchGen;
+      if (fetchGen === scheduledMessagesFetchGen) {
+        scheduledMessagesRefreshFailures = Math.min(scheduledMessagesRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(scheduledMessagesRefreshFailures);
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = setTimeout(() => {
+          scheduledMessagesRetryTimer = null;
+          if (activeConvoId === convId && activeThreadToken === threadToken) {
+            loadScheduledMessages(convId);
+          }
+        }, retryDelay);
+      }
     }
   }
 
@@ -14106,10 +14428,24 @@ body::after {
   }
 
   async function cancelScheduled(id) {
+    const convoId = activeConvoId;
     try {
-      await fetch(API + `/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const resp = await fetch(API + `/api/schedule/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (resp.ok && activeConvoId === convoId) {
+        clearTimeout(scheduledMessagesRetryTimer);
+        scheduledMessagesRetryTimer = null;
+        scheduledMessagesCommittedGen = ++scheduledMessagesFetchGen;
+        if ($scheduledStrip) {
+          const btn = Array.from($scheduledStrip.querySelectorAll('.scheduled-item-cancel'))
+            .find(el => el.dataset.id === String(id));
+          const itemEl = btn && btn.closest ? btn.closest('.scheduled-item') : null;
+          if (itemEl) itemEl.remove();
+        }
+      }
     } catch (err) { /* ignore */ }
-    loadScheduledMessages(activeConvoId);
+    if (activeConvoId === convoId) {
+      loadScheduledMessages(convoId);
+    }
   }
 
   // The v2 tray is a read-through view of the durable outbox. It deliberately
@@ -14213,7 +14549,7 @@ body::after {
       ? `Reaction ${String(row && row.summary || '').trim()}`.trim()
       : (String(row && row.summary || '').trim() || (kind === 'media' ? 'Attachment' : 'Message'));
     const time = view.timeMS > 0
-      ? `${view.timePrefix} ${formatScheduledWhen(view.timeMS)}`
+      ? `${view.timePrefix} ${formatScheduledWhen(view.timeMS, now)}`
       : '';
     const attemptCount = Number(row && row.attempt_count || 0);
     const errorClass = String(row && row.error_class || '').trim();
@@ -14222,8 +14558,9 @@ body::after {
       metadata.push(`${attemptCount} attempt${attemptCount === 1 ? '' : 's'}`);
     }
     if (errorClass) metadata.push(`Error class: ${errorClass}`);
+    const actionDisabled = outboxPendingActions.has(row.outbox_id);
     const action = view.action
-      ? `<button class="outbox-row-action" type="button" data-outbox-id="${escapeHtml(row.outbox_id)}" data-action="${escapeHtml(view.action)}" title="${escapeHtml(view.actionTitle)}">${escapeHtml(view.actionLabel)}</button>`
+      ? `<button class="outbox-row-action" type="button" data-outbox-id="${escapeHtml(row.outbox_id)}" data-action="${escapeHtml(view.action)}" title="${escapeHtml(view.actionTitle)}"${actionDisabled ? ' disabled' : ''}>${escapeHtml(view.actionLabel)}</button>`
       : '';
     return `<article class="outbox-row" data-outbox-id="${escapeHtml(row.outbox_id)}" data-state="${escapeHtml(row.state)}">
       <div class="outbox-row-head">
@@ -14247,8 +14584,30 @@ body::after {
     </section>`;
   }
 
+  function scheduleOutboxClockRefresh(rows, now) {
+    clearTimeout(outboxClockTimer);
+    outboxClockTimer = null;
+    if (!rows.length || state.v2Primary !== true) return;
+    const nowDate = new Date(now);
+    const nextMidnight = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1).getTime() + 50;
+    let nextTickAt = nextMidnight;
+    for (const row of rows) {
+      const scheduledForMS = Number(row && row.scheduled_for_ms || 0);
+      if (String(row && row.state || '').trim().toLowerCase() === 'queued' && scheduledForMS > now) {
+        nextTickAt = Math.min(nextTickAt, scheduledForMS + 50);
+      }
+    }
+    const delay = Math.max(250, Math.min(nextTickAt - now, 60000));
+    outboxClockTimer = setTimeout(() => {
+      outboxClockTimer = null;
+      renderOutboxTray();
+    }, delay);
+  }
+
   function renderOutboxTray() {
+    const now = Date.now();
     const rows = visibleOutboxRows();
+    scheduleOutboxClockRefresh(rows, now);
     if ($outboxToggleBtn) {
       const expanded = $outboxToggleBtn.getAttribute('aria-expanded') === 'true';
       $outboxToggleBtn.title = expanded
@@ -14267,7 +14626,6 @@ body::after {
     }
     if (!$outboxTrayContent) return;
 
-    const now = Date.now();
     const scheduled = [];
     const inflight = [];
     rows.forEach(row => {
@@ -14288,13 +14646,33 @@ body::after {
   async function loadOutboxRows() {
     if (state.v2Primary !== true) return [];
     const requestID = ++outboxRequestID;
+    const startedNeedSeq = outboxRefreshNeedSeq;
     if ($outboxTray && !$outboxTray.hidden && !outboxRows.length) {
       setOutboxStatus('Loading…');
     }
     try {
-      const response = await fetchJSON('/api/v1/outbox?limit=500');
+      const response = await fetchJSON('/api/v1/outbox?limit=500', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       outboxRows = Array.isArray(response) ? response : [];
+      for (const [id, minRequestID] of outboxSettledPendingActions.entries()) {
+        if (requestID > minRequestID) {
+          outboxPendingActions.delete(id);
+          outboxSettledPendingActions.delete(id);
+        }
+      }
+      if (requestID >= outboxFailedGen) {
+        outboxRefreshFailures = 0;
+        outboxRetryUntil = 0;
+        outboxFailedGen = 0;
+        if (outboxRefreshTimer && outboxRefreshTimerIsRetry) {
+          clearTimeout(outboxRefreshTimer);
+          outboxRefreshTimer = null;
+          outboxRefreshTimerIsRetry = false;
+          if (startedNeedSeq < outboxRefreshNeedSeq) {
+            scheduleOutboxRefresh();
+          }
+        }
+      }
       setOutboxStatus('');
       renderOutboxTray();
       return outboxRows;
@@ -14302,17 +14680,31 @@ body::after {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
       setOutboxStatus(userFacingErrorMessage(err, 'load outbox') || "Couldn't load the outbox.", true);
       renderOutboxTray();
+      outboxFailedGen = Math.max(outboxFailedGen, requestID);
+      outboxRefreshNeedSeq += 1;
+      outboxRefreshFailures = Math.min(outboxRefreshFailures + 1, 6);
+      const retryDelay = refreshRetryDelayMs(outboxRefreshFailures);
+      outboxRetryUntil = Date.now() + retryDelay;
+      scheduleOutboxRefresh(retryDelay, { isRetry: true });
       return outboxRows;
     }
   }
 
-  function scheduleOutboxRefresh(delay = 80) {
+  function scheduleOutboxRefresh(delay = 80, { isRetry = false } = {}) {
     if (state.v2Primary !== true) return;
+    if (!isRetry) outboxRefreshNeedSeq += 1;
+    const now = Date.now();
+    if (!isRetry && outboxRefreshTimer && (outboxRefreshTimerIsRetry || outboxRetryUntil > now)) return;
+    const effectiveDelay = (!isRetry && outboxRetryUntil > now)
+      ? Math.max(delay, outboxRetryUntil - now)
+      : delay;
     clearTimeout(outboxRefreshTimer);
+    outboxRefreshTimerIsRetry = isRetry || outboxRetryUntil > now;
     outboxRefreshTimer = setTimeout(() => {
       outboxRefreshTimer = null;
+      outboxRefreshTimerIsRetry = false;
       loadOutboxRows();
-    }, delay);
+    }, effectiveDelay);
   }
 
   function closeOutboxTray(restoreFocus = false) {
@@ -14346,6 +14738,11 @@ body::after {
     if (!enabled) {
       clearTimeout(outboxRefreshTimer);
       outboxRefreshTimer = null;
+      outboxRefreshTimerIsRetry = false;
+      outboxRefreshNeedSeq = 0;
+      outboxFailedGen = 0;
+      outboxRefreshFailures = 0;
+      outboxRetryUntil = 0;
       outboxRequestID++;
       outboxRows = [];
       scheduledV2IntentKeys.clear();
@@ -14362,11 +14759,13 @@ body::after {
   async function performOutboxAction(outboxID, action, button) {
     const row = outboxRows.find(item => item && item.outbox_id === outboxID);
     const view = outboxRowView(row);
-    if (!row || !view.visible || view.action !== action || !button || button.disabled) {
+    if (!row || !view.visible || view.action !== action || !button || button.disabled || outboxPendingActions.has(outboxID)) {
       scheduleOutboxRefresh(0);
       return;
     }
 
+    outboxPendingActions.add(outboxID);
+    outboxSettledPendingActions.delete(outboxID);
     button.disabled = true;
     let successMessage = '';
     let actionError = null;
@@ -14387,11 +14786,15 @@ body::after {
         await postJSON(`/api/v1/outbox/${encodeURIComponent(outboxID)}/repair`, {});
         successMessage = 'Local repair requested. This does not resend.';
       }
+      outboxSettledPendingActions.set(outboxID, outboxRequestID);
     } catch (err) {
       actionError = err;
     }
     await loadOutboxRows();
     if (actionError) {
+      outboxPendingActions.delete(outboxID);
+      outboxSettledPendingActions.delete(outboxID);
+      renderOutboxTray();
       setOutboxStatus(userFacingErrorMessage(actionError, 'update outbox') || "Couldn't update that send.", true);
     } else if (successMessage) {
       setOutboxStatus(successMessage);
@@ -15143,10 +15546,15 @@ body::after {
   let searchTimeout;
   let searchRequestID = 0;
 
+  function cancelSidebarSearch() {
+    clearTimeout(searchTimeout);
+    searchRequestID++;
+  }
+
   async function renderSearchResults(query) {
     const requestID = ++searchRequestID;
     const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
-    if (requestID !== searchRequestID) return;
+    if (requestID !== searchRequestID || !$searchInput.value.trim()) return;
     const searchConvos = results.map(result => ({
       ConversationID: result.ConversationID,
       Name: result.Name || 'Unknown',
@@ -15178,7 +15586,8 @@ body::after {
     clearTimeout(searchTimeout);
     const q = $searchInput.value.trim();
     if (!q) {
-      searchRequestID++;
+      cancelSidebarSearch();
+      conversationsRefreshPendingAfterSearch = false;
       loadConversations();
       return;
     }
@@ -16311,27 +16720,53 @@ body::after {
     }
   }
 
-  function scheduleConversationsRefresh(delay = 120) {
-    if ($searchInput.value.trim()) return;
+  function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
+    if (!isRetry) conversationsRefreshNeedSeq += 1;
+    if ($searchInput.value.trim()) {
+      conversationsRefreshPendingAfterSearch = true;
+      return;
+    }
+    const now = Date.now();
+    if (!isRetry && conversationsRefreshTimer && (conversationsRefreshTimerIsRetry || conversationsRetryUntil > now)) return;
+    const effectiveDelay = (!isRetry && conversationsRetryUntil > now)
+      ? Math.max(delay, conversationsRetryUntil - now)
+      : delay;
     clearTimeout(conversationsRefreshTimer);
+    conversationsRefreshTimerIsRetry = isRetry || conversationsRetryUntil > now;
     conversationsRefreshTimer = setTimeout(() => {
       conversationsRefreshTimer = null;
+      conversationsRefreshTimerIsRetry = false;
+      if ($searchInput.value.trim()) {
+        conversationsRefreshPendingAfterSearch = true;
+        return;
+      }
       loadConversations();
-    }, delay);
+    }, effectiveDelay);
   }
 
-  function scheduleThreadRefresh(conversationId, delay = 100) {
+  function scheduleThreadRefresh(conversationId, delay = 100, { isRetry = false } = {}) {
     if (!activeConvoId) return;
     if (threadSearchMode === 'centered') return;
     if (conversationId && conversationId !== activeConvoId) return;
+    if (!isRetry) threadRefreshNeedSeq += 1;
+    const scheduledToken = activeThreadToken;
+    const scheduledConvoId = conversationId || activeConvoId;
+    const now = Date.now();
+    if (!isRetry && threadRefreshTimer && (threadRefreshTimerIsRetry || threadRetryUntil > now)) return;
+    const effectiveDelay = (!isRetry && threadRetryUntil > now)
+      ? Math.max(delay, threadRetryUntil - now)
+      : delay;
     clearTimeout(threadRefreshTimer);
+    threadRefreshTimerIsRetry = isRetry || threadRetryUntil > now;
     threadRefreshTimer = setTimeout(() => {
       threadRefreshTimer = null;
-      if (activeConvoId) {
-        loadMessages(activeConvoId, {poll: true});
-        loadScheduledMessages(activeConvoId);
+      threadRefreshTimerIsRetry = false;
+      if (!activeConvoId || activeThreadToken !== scheduledToken || activeConvoId !== scheduledConvoId || threadSearchMode === 'centered') {
+        return;
       }
-    }, delay);
+      loadMessages(activeConvoId, {poll: true});
+      loadScheduledMessages(activeConvoId);
+    }, effectiveDelay);
   }
 
   function stopFallbackPolling() {
@@ -16437,8 +16872,43 @@ body::after {
 
   // ─── Load Conversations ───
   async function loadConversations() {
+    const fetchGeneration = ++conversationsFetchGeneration;
+    const startedNeedSeq = conversationsRefreshNeedSeq;
     try {
-      const convos = await fetchJSON('/api/conversations?limit=200');
+      const convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      if (fetchGeneration <= conversationsCommittedGeneration) {
+        return;
+      }
+      conversationsCommittedGeneration = fetchGeneration;
+      if (fetchGeneration >= conversationsFailedGen) {
+        conversationsRefreshFailures = 0;
+        conversationsRetryUntil = 0;
+        conversationsFailedGen = 0;
+        if (conversationsRefreshTimer && conversationsRefreshTimerIsRetry) {
+          clearTimeout(conversationsRefreshTimer);
+          conversationsRefreshTimer = null;
+          conversationsRefreshTimerIsRetry = false;
+          if (startedNeedSeq < conversationsRefreshNeedSeq) {
+            scheduleConversationsRefresh();
+          }
+        }
+      }
+      if ($searchInput.value.trim()) {
+        allConversations = convos;
+        conversationsRefreshPendingAfterSearch = true;
+        renderTabs();
+        if (activeConversation) {
+          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+          if (refreshedActive) {
+            activeConversation = refreshedActive;
+            if (activeConvoId === refreshedActive.ConversationID) {
+              refreshConversationChrome();
+            }
+          }
+        }
+        return;
+      }
+      conversationsRefreshPendingAfterSearch = false;
       renderConversations(convos);
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
@@ -16470,6 +16940,14 @@ body::after {
       }
     } catch (err) {
       console.error('Failed to load conversations:', err);
+      if (fetchGeneration === conversationsFetchGeneration) {
+        conversationsFailedGen = Math.max(conversationsFailedGen, fetchGeneration);
+        conversationsRefreshNeedSeq += 1;
+        conversationsRefreshFailures = Math.min(conversationsRefreshFailures + 1, 6);
+        const retryDelay = refreshRetryDelayMs(conversationsRefreshFailures);
+        conversationsRetryUntil = Date.now() + retryDelay;
+        scheduleConversationsRefresh(retryDelay, { isRetry: true });
+      }
     }
   }
 
@@ -17009,6 +17487,8 @@ body::after {
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
+        cancelSidebarSearch();
+        conversationsRefreshPendingAfterSearch = false;
         loadConversations();
         $searchInput.blur();
         return;
@@ -17481,6 +17961,12 @@ body::after {
       },
       renderAvatarElement(el, options = {}) {
         renderAvatarElement(el, options);
+      },
+      scheduleConversationsRefresh(delay = 0) {
+        scheduleConversationsRefresh(delay);
+      },
+      scheduleThreadRefresh(conversationId = '', delay = 0) {
+        scheduleThreadRefresh(conversationId, delay);
       },
       threadRenderStats() {
         return {

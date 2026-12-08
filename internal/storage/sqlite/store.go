@@ -93,6 +93,27 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// Path returns the filesystem path of the main SQLite database opened by this
+// store, or "" for an in-memory database.
+func (s *Store) Path() string {
+	if s == nil || s.db == nil {
+		return ""
+	}
+	rows, err := s.db.QueryContext(context.Background(), `PRAGMA database_list`)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err == nil && name == "main" {
+			return file
+		}
+	}
+	return ""
+}
+
 // StoreInstanceID returns the stable identifier assigned when the store was
 // first initialized.
 func (s *Store) StoreInstanceID() (string, error) {

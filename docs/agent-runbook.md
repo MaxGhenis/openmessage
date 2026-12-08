@@ -539,6 +539,33 @@ only while signal-cli has no account, has stayed offline for five minutes or
 has gone silent, so while signal-cli keeps receiving it won't back-fill this
 span. Draft #231 proposes keeping the local imports off on v2-primary.
 
+## How open web UIs learn about changes (v2-primary)
+
+Every open tab, the macOS app's embedded UI included, listens on `/api/events`.
+A `conversations` event refetches the conversation list and outbox; the paired
+`messages` event refetches the conversation list, outbox, and open thread with
+its drafts (failed refreshes retry with exponential backoff even while the SSE
+stream stays healthy). On a v2-primary install `PrimaryNotifier`
+(`internal/v2wire/notifier.go`) sends those events:
+
+- at once, when a send changes state or an ingest batch lands;
+- otherwise on a 5 s tick, but only if `PRAGMA data_version` moved on
+  `v2/store.sqlite3` or `messages.db`. `internal/storage/dataversion` reads it
+  over a read-only connection of its own. It moves on any commit from any
+  process, so a draft the `draft_message` MCP tool writes from an MCP client
+  appears within about 5 s, and an idle install sends nothing.
+
+Until 2026-10-09 the notifier published on every 5 s tick whether or not
+anything had changed, so each open tab refetched everything every 5 s while
+idle. The stream does not depend on those events to stay alive: the handler
+sends its own `heartbeat` every 25 s, and the UI reconnects after 45 s on a
+silent stream (or sooner on an explicit SSE error).
+
+If a tab stays stale well past 5 s after a write, look in the daemon log for
+`cannot read a store revision`. A probe that cannot read fails open: it
+publishes on every tick, which is the old behaviour, until it can read again
+(`reads the store revision again`).
+
 ## Google thread ids are device-local: phone swaps re-key everything
 
 Google Messages conversation and message ids are the phone's own row ids, not
