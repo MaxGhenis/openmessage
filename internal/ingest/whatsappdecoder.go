@@ -28,27 +28,40 @@ const (
 )
 
 const (
-	whatsAppFrameMessage     = "message"
-	whatsAppFrameReceipt     = "receipt"
-	whatsAppFrameHistorySync = "history_sync"
+	whatsAppFrameMessage      = "message"
+	whatsAppFrameReceipt      = "receipt"
+	whatsAppFrameHistorySync  = "history_sync"
+	whatsAppFrameConversation = "conversation"
 )
 
-// whatsAppFrameEnvelope is the union of the three v1 JSON envelope shapes.
+type whatsAppConversationParticipant struct {
+	Raw    string `json:"raw"`
+	Name   string `json:"name,omitempty"`
+	IsSelf bool   `json:"is_self,omitempty"`
+}
+
+// whatsAppFrameEnvelope is the union of the v1 JSON envelope shapes.
 // Encoding lives at the capture boundary in whatsapplive; this type is only
 // used to parse the durable bytes without consulting any live WhatsApp state.
 type whatsAppFrameEnvelope struct {
-	Kind        string            `json:"kind"`
-	ChatJID     string            `json:"chat_jid"`
-	SenderJID   string            `json:"sender_jid"`
-	MessageID   string            `json:"message_id"`
-	TimestampMS int64             `json:"timestamp_ms"`
-	IsFromMe    bool              `json:"is_from_me"`
-	IsGroup     bool              `json:"is_group"`
-	PushName    string            `json:"push_name"`
-	Mentions    map[string]string `json:"mentions"`
-	ProtoB64    []byte            `json:"proto_b64"`
-	ReceiptType string            `json:"receipt_type"`
-	MessageIDs  []string          `json:"message_ids"`
+	Kind                    string                            `json:"kind"`
+	ChatJID                 string                            `json:"chat_jid"`
+	SenderJID               string                            `json:"sender_jid"`
+	MessageID               string                            `json:"message_id"`
+	TimestampMS             int64                             `json:"timestamp_ms"`
+	IsFromMe                bool                              `json:"is_from_me"`
+	IsGroup                 bool                              `json:"is_group"`
+	PushName                string                            `json:"push_name"`
+	Mentions                map[string]string                 `json:"mentions"`
+	ProtoB64                []byte                            `json:"proto_b64"`
+	ReceiptType             string                            `json:"receipt_type"`
+	MessageIDs              []string                          `json:"message_ids"`
+	Title                   string                            `json:"title,omitempty"`
+	Participants            []whatsAppConversationParticipant `json:"participants,omitempty"`
+	KeepParticipantsIfEmpty bool                              `json:"keep_participants_if_empty,omitempty"`
+	UpdateOnlyIfExists      bool                              `json:"update_only_if_exists,omitempty"`
+	TitleProvenance         string                            `json:"title_provenance,omitempty"`
+	RemoteRevision          string                            `json:"remote_revision,omitempty"`
 }
 
 // WhatsAppDecoderSnapshot exposes deterministic skip classifications that do
@@ -171,6 +184,8 @@ func (d *WhatsAppDecoder) Decode(
 		return d.decodeReceipt(record.AccountID, envelope)
 	case whatsAppFrameHistorySync:
 		return d.decodeHistorySync(record.AccountID, envelope.ProtoB64)
+	case whatsAppFrameConversation:
+		return d.decodeConversation(envelope)
 	default:
 		return nil, fmt.Errorf(
 			"decode WhatsApp ingress envelope: kind %q is unsupported",
@@ -221,6 +236,15 @@ func (d *WhatsAppDecoder) decodeMessageProto(
 		if emoji == "" {
 			action = bridge.ReactionRemove
 		}
+		// The envelope time has whole-second precision; the reaction's own
+		// sender timestamp has milliseconds, and it is what this account's
+		// confirmed reactions carry. Comparing on it keeps a change made on
+		// the phone in the same second as a confirmation from being dropped
+		// as stale.
+		reactionAt := occurredAt
+		if ms := reaction.GetSenderTimestampMS(); ms > 0 {
+			reactionAt = time.UnixMilli(ms)
+		}
 		return []bridge.Event{{
 			Kind: bridge.EventReaction,
 			Reaction: &bridge.ReactionEvent{
@@ -229,7 +253,7 @@ func (d *WhatsAppDecoder) decodeMessageProto(
 				Actor:                 sender,
 				Emoji:                 emoji,
 				Action:                action,
-				OccurredAt:            occurredAt,
+				OccurredAt:            reactionAt,
 			},
 		}}, nil
 	}
@@ -366,6 +390,76 @@ func (d *WhatsAppDecoder) decodeReceipt(
 	}}, nil
 }
 
+func (d *WhatsAppDecoder) decodeConversation(
+	envelope whatsAppFrameEnvelope,
+) ([]bridge.Event, error) {
+	chatJID := strings.TrimSpace(envelope.ChatJID)
+	if chatJID == "" {
+		return nil, fmt.Errorf("decode WhatsApp conversation: chat_jid is empty")
+	}
+	kind := whatsAppConversationKind(chatJID)
+	participants := make([]bridge.Participant, 0, len(envelope.Participants))
+	for _, p := range envelope.Participants {
+		if strings.TrimSpace(p.Raw) == "" {
+			continue
+		}
+		participants = append(participants, bridge.Participant{
+			Identity: whatsAppIdentity(p.Raw, p.Name, p.IsSelf),
+			Role:     "member",
+			Active:   true,
+		})
+	}
+	return []bridge.Event{{
+		Kind: bridge.EventConversation,
+		Conversation: &bridge.ConversationEvent{
+			RemoteConversationID:    whatsAppRemoteConversationID(chatJID),
+			Kind:                    kind,
+			Title:                   strings.TrimSpace(envelope.Title),
+			Participants:            participants,
+			RemoteRevision:          strings.TrimSpace(envelope.RemoteRevision),
+			UpdateOnlyIfExists:      envelope.UpdateOnlyIfExists,
+			KeepParticipantsIfEmpty: envelope.KeepParticipantsIfEmpty,
+			TitleProvenance:         strings.TrimSpace(envelope.TitleProvenance),
+		},
+	}}, nil
+}
+
+func whatsAppConversationKind(chatJID string) string {
+	switch whatsAppJIDServer(chatJID) {
+	case types.GroupServer:
+		return "group"
+	case types.BroadcastServer:
+		return "broadcast"
+	default:
+		return "direct"
+	}
+}
+
+func whatsAppHistoryGroupTitle(chatJID, rawName, rawDisplayName string) string {
+	parsed, err := types.ParseJID(strings.TrimSpace(chatJID))
+	if err != nil {
+		parsed = types.EmptyJID
+	}
+	for _, candidate := range []string{rawName, rawDisplayName} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate != "" && !whatsapplive.IsRawGroupJIDTitle(parsed, candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func whatsAppHistoryParticipantRole(rank waHistorySync.GroupParticipant_Rank) string {
+	switch rank {
+	case waHistorySync.GroupParticipant_SUPERADMIN:
+		return "owner"
+	case waHistorySync.GroupParticipant_ADMIN:
+		return "admin"
+	default:
+		return "member"
+	}
+}
+
 func (d *WhatsAppDecoder) decodeHistorySync(
 	accountID string,
 	protoBytes []byte,
@@ -387,6 +481,7 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			d.account(accountID).invalidHistoryItems.Add(1)
 			continue
 		}
+		var convMessages []bridge.Event
 		for _, item := range conversation.GetMessages() {
 			webMessage := item.GetMessage()
 			if webMessage == nil || webMessage.GetMessage() == nil {
@@ -442,10 +537,49 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			// inside the snapshot do not have an ordered target projection here.
 			for _, event := range decoded {
 				if event.Kind == bridge.EventMessage {
-					events = append(events, event)
+					convMessages = append(convMessages, event)
 				}
 			}
 		}
+		if whatsAppJIDServer(chatJID) == types.GroupServer {
+			title := whatsAppHistoryGroupTitle(chatJID, conversation.GetName(), conversation.GetDisplayName())
+			participants := make([]bridge.Participant, 0, len(conversation.GetParticipant()))
+			seenParticipants := make(map[string]struct{}, len(conversation.GetParticipant()))
+			for _, item := range conversation.GetParticipant() {
+				if item == nil {
+					continue
+				}
+				memberJID := canonicalHistoryJID(item.GetUserJID(), "", aliases)
+				server := whatsAppJIDServer(memberJID)
+				if memberJID == "" || server == types.GroupServer || server == types.BroadcastServer {
+					continue
+				}
+				if _, dup := seenParticipants[memberJID]; dup {
+					continue
+				}
+				seenParticipants[memberJID] = struct{}{}
+				participants = append(participants, bridge.Participant{
+					Identity: whatsAppIdentity(memberJID, pushNames[memberJID], false),
+					Role:     whatsAppHistoryParticipantRole(item.GetRank()),
+					Active:   true,
+				})
+			}
+			if title != "" || len(participants) > 0 {
+				events = append(events, bridge.Event{
+					Kind: bridge.EventConversation,
+					Conversation: &bridge.ConversationEvent{
+						RemoteConversationID:    whatsAppRemoteConversationID(chatJID),
+						Kind:                    "group",
+						Title:                   title,
+						Participants:            participants,
+						UpdateOnlyIfExists:      len(convMessages) == 0,
+						KeepParticipantsIfEmpty: len(participants) == 0,
+						TitleProvenance:         "history",
+					},
+				})
+			}
+		}
+		events = append(events, convMessages...)
 	}
 	return events, nil
 }
@@ -492,7 +626,7 @@ func whatsAppIdentity(jid, name string, self bool) bridge.IdentityRef {
 	raw := jid
 	if parsed, err := types.ParseJID(jid); err == nil {
 		parsed = parsed.ToNonAD()
-		if parsed.Server == types.DefaultUserServer && allASCIIDigits(parsed.User) {
+		if strings.EqualFold(parsed.Server, types.DefaultUserServer) && allASCIIDigits(parsed.User) {
 			raw = "+" + parsed.User
 		} else {
 			raw = parsed.String()

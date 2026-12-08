@@ -54,7 +54,7 @@ struct MenuBarView: View {
             Divider()
 
             Button("Quit OpenMessage") {
-                backend.stop()
+                backend.stopForGracefulQuit()
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")

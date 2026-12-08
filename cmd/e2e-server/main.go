@@ -58,10 +58,49 @@ type e2eServer struct {
 
 type e2eAdapter struct {
 	*scripted.Adapter
+	reactions *e2eReactionScript
 }
 
 func (e2eAdapter) DeclaredCapabilities() bridge.CapabilitySet {
-	return bridge.CapabilitySet{TextSend: true, MediaSend: true}
+	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true}
+}
+
+// SendReaction gives a scripted account the reaction sender the scripted
+// adapter lacks. It accepts each reaction unless a test queued a failure for
+// the next one.
+func (a e2eAdapter) SendReaction(context.Context, bridge.ReactionRequest) (bridge.SendResult, error) {
+	if failure := a.reactions.next(); failure != nil {
+		return bridge.SendResult{}, *failure
+	}
+	return bridge.SendResult{AcceptedAt: time.Now()}, nil
+}
+
+type e2eReactionScript struct {
+	mu       sync.Mutex
+	failures []bridge.OpError
+}
+
+func (s *e2eReactionScript) enqueueFailure(failure bridge.OpError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures = append(s.failures, failure)
+}
+
+func (s *e2eReactionScript) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures = nil
+}
+
+func (s *e2eReactionScript) next() *bridge.OpError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.failures) == 0 {
+		return nil
+	}
+	failure := s.failures[0]
+	s.failures = s.failures[1:]
+	return &failure
 }
 
 func (s *e2eServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +111,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	dataDir, err := os.MkdirTemp("", "openmessage-e2e-")
 	if err != nil {
 		return nil, nil, err
+	}
+	// Playwright puts this fixed test token in its contexts' cookie jar, so
+	// the suite runs against the same enforced auth as a real daemon.
+	if token := strings.TrimSpace(os.Getenv("OPENMESSAGES_E2E_CONTROL_TOKEN")); token != "" {
+		if err := os.WriteFile(filepath.Join(dataDir, web.ControlTokenFile), []byte(token+"\n"), 0o600); err != nil {
+			_ = os.RemoveAll(dataDir)
+			return nil, nil, err
+		}
 	}
 	controlAuth, err := web.NewControlAuth(dataDir, logger)
 	if err != nil {
@@ -125,6 +172,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		"whatsapp-primary": scripted.New("whatsapp-primary", bridge.PlatformWhatsApp),
 		"signal-primary":   scripted.New("signal-primary", bridge.PlatformSignal),
 	}
+	reactionScripts := map[string]*e2eReactionScript{}
 	for _, adapter := range adapters {
 		for i := 0; i < 128; i++ {
 			adapter.EnqueueMediaResult(bridge.SendResult{
@@ -132,7 +180,8 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 				AcceptedAt:      time.Now(),
 			})
 		}
-		if err := registry.Register(e2eAdapter{Adapter: adapter}); err != nil {
+		reactionScripts[adapter.AccountID()] = &e2eReactionScript{}
+		if err := registry.Register(e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}); err != nil {
 			_ = v2Store.Close()
 			_ = store.Close()
 			_ = os.RemoveAll(dataDir)
@@ -527,6 +576,39 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{"success": true})
 	})
 
+	mux.HandleFunc("POST /_e2e/bridges/{account}/next-reaction", func(w http.ResponseWriter, r *http.Request) {
+		script := reactionScripts[r.PathValue("account")]
+		if script == nil {
+			http.Error(w, "unknown bridge account", http.StatusNotFound)
+			return
+		}
+		var req struct {
+			Result string `json:"next_result"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		failure := bridge.OpError{Operation: "send_reaction", Cause: fmt.Errorf("scripted %s reaction", req.Result)}
+		switch req.Result {
+		case "clear":
+			script.clear()
+			writeJSON(w, map[string]any{"success": true})
+			return
+		case "not_connected":
+			failure.Class, failure.Fingerprint, failure.Dispatch = bridge.FailureTransient, "e2e_not_connected", bridge.DispatchNotCalled
+		case "rejected":
+			failure.Class, failure.Fingerprint, failure.Dispatch = bridge.FailureUnsupported, "e2e_rejected", bridge.DispatchNotCalled
+		case "uncertain":
+			failure.Class, failure.Fingerprint, failure.Dispatch = bridge.FailureTransient, "e2e_uncertain", bridge.DispatchUncertain
+		default:
+			http.Error(w, "next_result must be not_connected, rejected, uncertain or clear", http.StatusBadRequest)
+			return
+		}
+		script.enqueueFailure(failure)
+		writeJSON(w, map[string]any{"success": true})
+	})
+
 	mux.Handle("/", withPrimaryFixtureProjection(
 		withConfirmedMediaProjection(
 			withSyntheticReadReceipts(base, &syntheticReadReceipts),
@@ -862,7 +944,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv9",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738959300000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -870,7 +952,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m9a",
 			ConversationID: "conv9",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Can you text me the gate code when you get a chance?",
 			TimestampMS:    1738958400000,
 			Status:         "delivered",
@@ -893,7 +975,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "wa1",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14699991654"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14695550142"}]`,
 		LastMessageTS:  1738960200000,
 		UnreadCount:    1,
 		SourcePlatform: "whatsapp",
@@ -902,7 +984,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10a",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Sent the menu here too in case WhatsApp is easier.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -912,7 +994,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10b",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Also, do you want me to bring dessert?",
 			TimestampMS:    1738959900000,
 			Status:         "delivered",
@@ -922,7 +1004,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m10media",
 			ConversationID: "wa1",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14699991654",
+			SenderNumber:   "+14695550142",
 			Body:           "Lisbon photo",
 			TimestampMS:    1738960200000,
 			Status:         "delivered",
@@ -936,7 +1018,7 @@ func seedFixture(store *db.Store) error {
 	if err := seedSyntheticConversation(store, &db.Conversation{
 		ConversationID: "conv11",
 		Name:           "Jordan Rivera",
-		Participants:   `[{"name":"Jordan Rivera","number":"+14155550999"}]`,
+		Participants:   `[{"name":"Jordan Rivera","number":"+14155550114"}]`,
 		LastMessageTS:  1738959000000,
 		SourcePlatform: "sms",
 	}, []*db.Message{
@@ -944,7 +1026,7 @@ func seedFixture(store *db.Store) error {
 			MessageID:      "m11a",
 			ConversationID: "conv11",
 			SenderName:     "Jordan Rivera",
-			SenderNumber:   "+14155550999",
+			SenderNumber:   "+14155550114",
 			Body:           "Wrong Jordan, different line.",
 			TimestampMS:    1738959000000,
 			Status:         "delivered",
@@ -954,18 +1036,18 @@ func seedFixture(store *db.Store) error {
 		return err
 	}
 	if err := seedSyntheticConversation(store, &db.Conversation{
-		ConversationID: "signal:+14155550333",
+		ConversationID: "signal:+14155550115",
 		Name:           "Taylor Price",
-		Participants:   `[{"name":"Taylor Price","number":"+14155550333"}]`,
+		Participants:   `[{"name":"Taylor Price","number":"+14155550115"}]`,
 		LastMessageTS:  1738959605000,
 		UnreadCount:    0,
 		SourcePlatform: "signal",
 	}, []*db.Message{
 		{
 			MessageID:      "signal:seed-1",
-			ConversationID: "signal:+14155550333",
+			ConversationID: "signal:+14155550115",
 			SenderName:     "Taylor Price",
-			SenderNumber:   "+14155550333",
+			SenderNumber:   "+14155550115",
 			Body:           "Signal is easier for me if you want to reply here.",
 			TimestampMS:    1738959605000,
 			Status:         "received",

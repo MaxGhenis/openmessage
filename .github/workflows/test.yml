@@ -64,7 +64,10 @@ jobs:
 
   e2e:
     name: Web E2E
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to 26.04, where Playwright 1.58 refuses to install
+    # Chromium ("does not support chromium on ubuntu26.04-x64"). Move back to
+    # ubuntu-latest once the pinned Playwright supports it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -145,6 +148,9 @@ jobs:
       - name: Build Go backend for Swift smoke
         run: GOWORK=off go build -o "$RUNNER_TEMP/openmessage" .
 
+      - name: Run Darwin-only Go tests
+        run: GOWORK=off go test -count=1 ./internal/googlecookies
+
       - name: Test Swift package
         env:
           OPENMESSAGE_BINARY: ${{ runner.temp }}/openmessage
@@ -198,3 +204,13 @@ jobs:
             echo "::error::Stale OpenMessage-dev.dmg survived the RELEASE=1 rebuild."
             exit 1
           fi
+
+  scripts-test:
+    name: Helper Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Python script unit tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v

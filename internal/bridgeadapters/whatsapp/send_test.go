@@ -273,9 +273,9 @@ func TestSendReactionRequiresReadyTransportWithoutLifecycleAction(t *testing.T) 
 			return nil
 		},
 		mediaReady: func() bool { return false },
-		sendReactionRequest: func(string, string, string, string, string, string) error {
+		sendReactionRequest: func(string, string, string, bool, string, string, string) (time.Time, error) {
 			sendCalls++
-			return nil
+			return time.Time{}, nil
 		},
 	}
 
@@ -326,9 +326,9 @@ func TestSendReactionContextGuardsRunBeforeTransport(t *testing.T) {
 			var sendCalls int
 			a := &Adapter{
 				mediaReady: func() bool { return true },
-				sendReactionRequest: func(string, string, string, string, string, string) error {
+				sendReactionRequest: func(string, string, string, bool, string, string, string) (time.Time, error) {
 					sendCalls++
-					return nil
+					return time.Time{}, nil
 				},
 			}
 
@@ -356,26 +356,33 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 		action     bridge.ReactionAction
 		wantAction string
 		authorID   string
+		outgoing   bool
 	}{
 		{name: "add", action: bridge.ReactionAdd, wantAction: "add", authorID: "+15557654321"},
 		{name: "remove", action: bridge.ReactionRemove, wantAction: "remove", authorID: "+15557654321"},
 		{name: "switch", action: bridge.ReactionSwitch, wantAction: "switch", authorID: "+15557654321"},
-		{name: "empty author remains self target", action: bridge.ReactionAdd, wantAction: "add"},
+		{name: "incoming with no stored sender", action: bridge.ReactionAdd, wantAction: "add"},
+		// An own target can carry this account's identity as its author; the
+		// direction, not the author, is what makes it this account's message.
+		{name: "own target", action: bridge.ReactionAdd, wantAction: "add", authorID: "+15550001111", outgoing: true},
 	}
+	sentAt := time.UnixMilli(1_780_000_000_950)
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var gotConversationID, gotTargetRemoteID, gotTargetAuthorID, gotEmoji, gotAction, gotRequestID string
+			var gotOutgoing bool
 			a := &Adapter{
 				accountID:  "whatsapp-primary",
 				mediaReady: func() bool { return true },
-				sendReactionRequest: func(conversationID, targetRemoteID, targetAuthorID, emoji, action, requestID string) error {
+				sendReactionRequest: func(conversationID, targetRemoteID, targetAuthorID string, targetOutgoing bool, emoji, action, requestID string) (time.Time, error) {
 					gotConversationID = conversationID
 					gotTargetRemoteID = targetRemoteID
 					gotTargetAuthorID = targetAuthorID
+					gotOutgoing = targetOutgoing
 					gotEmoji = emoji
 					gotAction = action
 					gotRequestID = requestID
-					return nil
+					return sentAt, nil
 				},
 			}
 
@@ -387,6 +394,7 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 				Target: bridge.MessageRef{
 					RemoteID: "target-remote-id",
 					AuthorID: test.authorID,
+					Outgoing: test.outgoing,
 				},
 				Emoji:     "🔥",
 				Action:    test.action,
@@ -395,19 +403,46 @@ func TestSendReactionSuccessAndActionMapping(t *testing.T) {
 			if err != nil {
 				t.Fatalf("SendReaction() error = %v", err)
 			}
-			if result != (bridge.SendResult{}) {
-				t.Fatalf("SendReaction() result = %+v, want empty result for ConfirmWithoutResult", result)
+			// No remote ID; AcceptedAt is the reaction's own sender timestamp,
+			// so the confirmation compares with later phone changes on the
+			// clock the ingest path uses (review of #227).
+			if result.RemoteMessageID != "" || !result.AcceptedAt.Equal(sentAt) {
+				t.Fatalf("SendReaction() result = %+v, want no remote ID and AcceptedAt %v", result, sentAt)
 			}
 			if gotConversationID != "whatsapp:120363019999999999@g.us" ||
 				gotTargetRemoteID != "target-remote-id" ||
 				gotTargetAuthorID != test.authorID ||
+				gotOutgoing != test.outgoing ||
 				gotEmoji != "🔥" ||
 				gotAction != test.wantAction ||
 				gotRequestID != "outbox-reaction-123" {
-				t.Fatalf("SendReactionRequest args = conversation=%q target=%q author=%q emoji=%q action=%q request=%q",
-					gotConversationID, gotTargetRemoteID, gotTargetAuthorID, gotEmoji, gotAction, gotRequestID)
+				t.Fatalf("SendReactionRequest args = conversation=%q target=%q author=%q outgoing=%t emoji=%q action=%q request=%q",
+					gotConversationID, gotTargetRemoteID, gotTargetAuthorID, gotOutgoing, gotEmoji, gotAction, gotRequestID)
 			}
 		})
+	}
+}
+
+// A target the transport cannot name (an incoming group message with no
+// stored sender) is refused before anything is sent, and finally: retrying
+// cannot name it either, so the dispatcher rejects the row instead of putting
+// it back to retry every 5 s.
+func TestSendReactionUnnamedTargetIsRefusedFinally(t *testing.T) {
+	a := &Adapter{
+		mediaReady: func() bool { return true },
+		sendReactionRequest: func(string, string, string, bool, string, string, string) (time.Time, error) {
+			return time.Time{}, fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrReactionTargetAuthorUnknown)
+		},
+	}
+
+	_, err := a.SendReaction(context.Background(), bridge.ReactionRequest{})
+	failure, ok := asOpError(err)
+	if !ok || failure.Class != bridge.FailureUnsupported ||
+		failure.Dispatch != bridge.DispatchNotCalled ||
+		failure.Operation != "send_reaction" ||
+		failure.Fingerprint != "whatsapp_reaction_target_author_unavailable" ||
+		!errors.Is(failure.Cause, whatsapplive.ErrReactionTargetAuthorUnknown) {
+		t.Fatalf("SendReaction() error = %v (%+v), want a final pre-call refusal", err, failure)
 	}
 }
 
@@ -437,8 +472,8 @@ func TestSendReactionTransportErrorClassification(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			a := &Adapter{
 				mediaReady: func() bool { return true },
-				sendReactionRequest: func(string, string, string, string, string, string) error {
-					return test.err
+				sendReactionRequest: func(string, string, string, bool, string, string, string) (time.Time, error) {
+					return time.Time{}, test.err
 				},
 			}
 
@@ -477,8 +512,8 @@ func TestSendReactionFailureDoesNotRetireReceiveGeneration(t *testing.T) {
 			a := &Adapter{
 				current:    r,
 				mediaReady: func() bool { return true },
-				sendReactionRequest: func(string, string, string, string, string, string) error {
-					return test.err
+				sendReactionRequest: func(string, string, string, bool, string, string, string) (time.Time, error) {
+					return time.Time{}, test.err
 				},
 			}
 
@@ -695,6 +730,27 @@ func TestSendMediaTransportErrorClassification(t *testing.T) {
 			wantDispatch:    "",
 			wantFingerprint: "whatsapp_send_media_failed",
 		},
+		{
+			name:            "unsupported media before dispatch is terminal",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaUnsupported),
+			wantClass:       bridge.FailureUnsupported,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_unsupported",
+		},
+		{
+			name:            "missing transcoder before dispatch is misconfigured",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscoderUnavailable),
+			wantClass:       bridge.FailureMisconfigured,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcoder_unavailable",
+		},
+		{
+			name:            "transient transcode error before dispatch stays retryable",
+			err:             fmt.Errorf("%w: %w", whatsapplive.ErrSendNotDispatched, whatsapplive.ErrMediaTranscodeTransient),
+			wantClass:       bridge.FailureTransient,
+			wantDispatch:    bridge.DispatchNotCalled,
+			wantFingerprint: "whatsapp_media_transcode_transient",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -775,4 +831,56 @@ type errorReader struct {
 
 func (r errorReader) Read([]byte) (int, error) {
 	return 0, r.err
+}
+
+func TestNewWiresSendMediaRequestContextAndPropagatesContext(t *testing.T) {
+	wired := New("whatsapp-primary", &whatsapplive.Bridge{})
+	if wired.sendMediaRequestContext == nil {
+		t.Fatal("New() did not wire the retained SendMediaRequestContext method")
+	}
+
+	type ctxKey string
+	const testKey ctxKey = "trace-id"
+	wantCtx := context.WithValue(context.Background(), testKey, "media-ctx-42")
+	acceptedAt := time.Date(2026, time.July, 13, 15, 4, 5, 0, time.UTC)
+
+	var gotCtxVal any
+	legacyCalled := false
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		sendMediaRequest: func(string, []byte, string, string, string, string, string) (string, time.Time, error) {
+			legacyCalled = true
+			return "", time.Time{}, errors.New("legacy seam must not be called when context seam is wired")
+		},
+		sendMediaRequestContext: func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID, requestID string) (string, time.Time, error) {
+			gotCtxVal = ctx.Value(testKey)
+			if conversationID != "whatsapp:15551234567@s.whatsapp.net" || string(data) != "gif-data" || mime != "image/gif" || requestID != "req-ctx-1" {
+				return "", time.Time{}, fmt.Errorf("unexpected args: conv=%q data=%q mime=%q req=%q", conversationID, data, mime, requestID)
+			}
+			return "wa-ctx-id", acceptedAt, nil
+		},
+	}
+
+	res, err := a.SendMedia(wantCtx, bridge.MediaRequest{
+		AccountID:    "whatsapp-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551234567@s.whatsapp.net"},
+		Reader:       strings.NewReader("gif-data"),
+		Size:         8,
+		Filename:     "anim.gif",
+		MIME:         "image/gif",
+		RequestID:    "req-ctx-1",
+	})
+	if err != nil {
+		t.Fatalf("SendMedia(): %v", err)
+	}
+	if legacyCalled {
+		t.Fatal("legacy sendMediaRequest was called instead of sendMediaRequestContext")
+	}
+	if gotCtxVal != "media-ctx-42" {
+		t.Fatalf("ctx value = %v, want media-ctx-42", gotCtxVal)
+	}
+	if res.RemoteMessageID != "wa-ctx-id" {
+		t.Fatalf("RemoteMessageID = %q, want wa-ctx-id", res.RemoteMessageID)
+	}
 }

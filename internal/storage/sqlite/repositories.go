@@ -5,14 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	moderncsqlite "modernc.org/sqlite"
 )
 
 const (
+	sqliteTooBigCode               = 18
 	sqliteConstraintCode           = 19
+	sqliteMismatchCode             = 20
 	sqliteConstraintForeignKeyCode = 787
 	sqliteConstraintPrimaryKeyCode = 1555
 )
@@ -100,7 +101,7 @@ func (s *Store) UpsertAccount(account Account) error {
 			mode = excluded.mode,
 			enabled = excluded.enabled,
 			config_json = excluded.config_json,
-			updated_at_ms = excluded.updated_at_ms
+			updated_at_ms = MAX(accounts.updated_at_ms, excluded.updated_at_ms)
 	`,
 		account.AccountID,
 		account.BridgeKey,
@@ -110,12 +111,39 @@ func (s *Store) UpsertAccount(account Account) error {
 		account.Enabled,
 		account.ConfigJSON,
 		account.CreatedAtMS,
-		account.UpdatedAtMS,
+		max(account.UpdatedAtMS, account.CreatedAtMS),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert account %q: %w", account.AccountID, mapConstraintError(err))
 	}
 	return nil
+}
+
+// EnsureAccount inserts account when no row has its account ID and returns the
+// stored row. An existing account is returned unchanged: its bridge key,
+// display name, mode, enabled flag, and config belong to whichever bootstrap
+// created it (live adapter registration or the migration), and v2 reads derive
+// each conversation's platform from the bridge key.
+func (s *Store) EnsureAccount(account Account) (Account, error) {
+	_, err := s.db.ExecContext(context.Background(), `
+		INSERT INTO accounts (`+accountColumns+`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id) DO NOTHING
+	`,
+		account.AccountID,
+		account.BridgeKey,
+		account.RemoteAccountID,
+		account.DisplayName,
+		account.Mode,
+		account.Enabled,
+		account.ConfigJSON,
+		account.CreatedAtMS,
+		max(account.UpdatedAtMS, account.CreatedAtMS),
+	)
+	if err != nil {
+		return Account{}, fmt.Errorf("ensure account %q: %w", account.AccountID, mapConstraintError(err))
+	}
+	return s.GetAccount(account.AccountID)
 }
 
 // GetAccount returns the account with accountID.
@@ -178,10 +206,13 @@ const deviceColumns = `
 	created_at_ms,
 	updated_at_ms`
 
-// UpsertDevice inserts a device or updates the row with the same device ID.
-// The original creation timestamp is retained on update.
-func (s *Store) UpsertDevice(device Device) error {
-	_, err := s.db.ExecContext(context.Background(), `
+// upsertDeviceSQL leaves account_id out of the DO UPDATE SET. account_id is
+// part of the parent key read_cursors(account_id, device_id) references, so
+// assigning it, even to the same value, makes SQLite scan the device's read
+// cursors for FK children on every conflict. The WHERE keeps a device from
+// moving between accounts: the old SET moved a device that had no read cursors
+// without complaint, and failed the read_cursors foreign key for one that had.
+const upsertDeviceSQL = `
 		INSERT INTO devices (
 			device_id,
 			account_id,
@@ -195,14 +226,79 @@ func (s *Store) UpsertDevice(device Device) error {
 			updated_at_ms
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(device_id) DO UPDATE SET
-			account_id = excluded.account_id,
 			remote_device_id = excluded.remote_device_id,
 			kind = excluded.kind,
 			display_name = excluded.display_name,
 			state = excluded.state,
 			is_current = excluded.is_current,
 			last_seen_at_ms = excluded.last_seen_at_ms,
-			updated_at_ms = excluded.updated_at_ms
+			updated_at_ms = MAX(devices.updated_at_ms, excluded.updated_at_ms)
+		WHERE devices.account_id = excluded.account_id
+	`
+
+// UpsertDevice inserts a device or updates the row with the same device ID.
+// The original creation timestamp is retained on update. A device ID that
+// already belongs to another account is left unchanged and the write fails
+// with ErrCrossAccountDevice.
+func (s *Store) UpsertDevice(device Device) error {
+	result, err := s.db.ExecContext(context.Background(), upsertDeviceSQL,
+		device.DeviceID,
+		device.AccountID,
+		device.RemoteDeviceID,
+		device.Kind,
+		device.DisplayName,
+		device.State,
+		device.IsCurrent,
+		device.LastSeenAtMS,
+		device.CreatedAtMS,
+		max(device.UpdatedAtMS, device.CreatedAtMS),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert device %q: %w", device.DeviceID, mapConstraintError(err))
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("upsert device %q: rows affected: %w", device.DeviceID, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf(
+			"upsert device %q for account %q: %w: %w",
+			device.DeviceID,
+			device.AccountID,
+			ErrConstraintViolation,
+			ErrCrossAccountDevice,
+		)
+	}
+	return nil
+}
+
+// EnsureLocalInstallationDevice returns the account's local installation
+// device and inserts device only when the account has none. It never adds a
+// local device next to an existing one, whatever that one's ID: a migrated
+// store already holds the account's current local device under a derived ID,
+// and devices_current_local_uq allows one current local device per account.
+// The result is the row GetLocalInstallationDevice resolves, which is also the
+// device ingest advances read cursors for.
+func (s *Store) EnsureLocalInstallationDevice(ctx context.Context, device Device) (Device, error) {
+	if device.Kind != DeviceKindLocalInstallation {
+		return Device{}, fmt.Errorf(
+			"ensure local installation device %q: kind %q is not %q",
+			device.DeviceID,
+			device.Kind,
+			DeviceKindLocalInstallation,
+		)
+	}
+	// One statement, so the existence check and the insert see the same
+	// snapshot; SQLite serializes writers.
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO devices (`+deviceColumns+`
+		)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE NOT EXISTS (
+			SELECT 1
+			FROM devices
+			WHERE account_id = ? AND kind = 'local_installation'
+		)
 	`,
 		device.DeviceID,
 		device.AccountID,
@@ -213,12 +309,18 @@ func (s *Store) UpsertDevice(device Device) error {
 		device.IsCurrent,
 		device.LastSeenAtMS,
 		device.CreatedAtMS,
-		device.UpdatedAtMS,
+		max(device.UpdatedAtMS, device.CreatedAtMS),
+		device.AccountID,
 	)
 	if err != nil {
-		return fmt.Errorf("upsert device %q: %w", device.DeviceID, mapConstraintError(err))
+		return Device{}, fmt.Errorf(
+			"ensure local installation device %q for account %q: %w",
+			device.DeviceID,
+			device.AccountID,
+			mapConstraintError(err),
+		)
 	}
-	return nil
+	return s.GetLocalInstallationDevice(ctx, device.AccountID)
 }
 
 // GetDevice returns the device with deviceID.
@@ -305,7 +407,7 @@ func (s *Store) UpsertIdentity(identity Identity) error {
 			display_name = excluded.display_name,
 			is_self = excluded.is_self,
 			metadata_json = excluded.metadata_json,
-			updated_at_ms = excluded.updated_at_ms
+			updated_at_ms = MAX(identities.updated_at_ms, excluded.updated_at_ms)
 	`,
 		identity.IdentityID,
 		identity.AccountID,
@@ -316,7 +418,7 @@ func (s *Store) UpsertIdentity(identity Identity) error {
 		identity.IsSelf,
 		identity.MetadataJSON,
 		identity.CreatedAtMS,
-		identity.UpdatedAtMS,
+		max(identity.UpdatedAtMS, identity.CreatedAtMS),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert identity %q: %w", identity.IdentityID, mapConstraintError(err))
@@ -389,6 +491,23 @@ func (s *Store) ListIdentities(accountID string) ([]Identity, error) {
 	identities, err := collectRows(rows, scanIdentity)
 	if err != nil {
 		return nil, fmt.Errorf("list identities for account %q: %w", accountID, err)
+	}
+	return identities, nil
+}
+
+// ListSelfIdentities returns the account's own identities.
+func (s *Store) ListSelfIdentities(accountID string) ([]Identity, error) {
+	rows, err := s.db.QueryContext(
+		context.Background(),
+		"SELECT "+identityColumns+" FROM identities WHERE account_id = ? AND is_self = 1 ORDER BY identity_id",
+		accountID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list self identities for account %q: %w", accountID, err)
+	}
+	identities, err := collectRows(rows, scanIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("list self identities for account %q: %w", accountID, err)
 	}
 	return identities, nil
 }
@@ -628,11 +747,7 @@ const conversationColumns = `
 	created_at_ms,
 	updated_at_ms`
 
-// UpsertConversation inserts a conversation or updates the row with the same
-// account and remote conversation ID. A natural-key conflict retains the
-// existing conversation ID and creation timestamp.
-func (s *Store) UpsertConversation(conversation Conversation) error {
-	_, err := s.db.ExecContext(context.Background(), `
+const upsertConversationSQL = `
 		INSERT INTO conversations (
 			conversation_id,
 			account_id,
@@ -657,8 +772,49 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 			archived_at_ms = excluded.archived_at_ms,
 			last_message_at_ms = excluded.last_message_at_ms,
 			metadata_json = excluded.metadata_json,
-			updated_at_ms = excluded.updated_at_ms
-	`,
+			updated_at_ms = MAX(conversations.updated_at_ms, excluded.updated_at_ms)
+	`
+
+// UpsertConversation inserts a conversation or updates the row with the same
+// account and remote conversation ID. A natural-key conflict retains the
+// existing conversation ID and creation timestamp.
+func (s *Store) UpsertConversation(conversation Conversation) error {
+	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
+		return err
+	}
+	return nil
+}
+
+// UpsertOwnedConversation is UpsertConversation for a caller that owns the
+// conversation ID. It inserts the row, or updates the row holding the natural
+// key only when that row has the same conversation ID. If the natural key
+// belongs to a different conversation it writes nothing and fails with
+// ErrConversationIdentityConflict; UpsertConversation would instead rewrite
+// that row's title, kind, archive state, notification mode, favorite flag,
+// and recency in place.
+func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
+	affected, err := s.execConversationUpsert(
+		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
+		conversation,
+	)
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf(
+			"upsert conversation %q: natural key (%q, %q): %w: %w",
+			conversation.ConversationID,
+			conversation.AccountID,
+			conversation.RemoteConversationID,
+			ErrConstraintViolation,
+			ErrConversationIdentityConflict,
+		)
+	}
+	return nil
+}
+
+func (s *Store) execConversationUpsert(statement string, conversation Conversation) (int64, error) {
+	result, err := s.db.ExecContext(context.Background(), statement,
 		conversation.ConversationID,
 		conversation.AccountID,
 		conversation.RemoteConversationID,
@@ -671,16 +827,20 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 		conversation.LastMessageAtMS,
 		conversation.MetadataJSON,
 		conversation.CreatedAtMS,
-		conversation.UpdatedAtMS,
+		max(conversation.UpdatedAtMS, conversation.CreatedAtMS),
 	)
 	if err != nil {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"upsert conversation %q: %w",
 			conversation.ConversationID,
 			mapConstraintError(err),
 		)
 	}
-	return nil
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("upsert conversation %q: rows affected: %w", conversation.ConversationID, err)
+	}
+	return affected, nil
 }
 
 // GetConversation returns the conversation with conversationID.
@@ -753,33 +913,51 @@ func (s *Store) ListConversationsByRecency(accountID string) ([]Conversation, er
 	return conversations, nil
 }
 
-// ListConversationsByRecencyAllAccounts merges every account's recency list,
-// orders the result deterministically, and returns at most limit rows.
+// conversationsByRecencyQuery is ListConversationsByRecencyAllAccounts in one
+// statement over conversations_recency_idx (archived_at_ms, last_message_at_ms
+// DESC, conversation_id). Unarchived conversations are its archived_at_ms IS
+// NULL prefix, already in recency order, so that arm stops after limit rows.
+// Archived ones are the archived_at_ms >= 0 range (the column's CHECK makes
+// that every non-NULL value; IS NOT NULL would plan as a table scan without
+// statistics); the range is ordered by archive time first, so that arm reads
+// and sorts every archived conversation. The read is therefore bounded by the
+// limit plus the archived count, not by the table.
+const conversationsByRecencyQuery = `
+	SELECT * FROM (
+		SELECT ` + conversationColumns + `
+		FROM conversations
+		WHERE archived_at_ms IS NULL
+		ORDER BY last_message_at_ms DESC, conversation_id
+		LIMIT ?
+	)
+	UNION ALL
+	SELECT * FROM (
+		SELECT ` + conversationColumns + `
+		FROM conversations
+		WHERE archived_at_ms >= 0
+		ORDER BY last_message_at_ms DESC, conversation_id
+		LIMIT ?
+	)
+	ORDER BY last_message_at_ms DESC, conversation_id
+	LIMIT ?
+`
+
+// ListConversationsByRecencyAllAccounts returns at most limit conversations
+// across every account, newest first, with conversation ID as a deterministic
+// tie-breaker.
 func (s *Store) ListConversationsByRecencyAllAccounts(limit int) ([]Conversation, error) {
 	if limit <= 0 {
 		return []Conversation{}, nil
 	}
-	accounts, err := s.ListAccounts()
+	rows, err := s.db.QueryContext(
+		context.Background(), conversationsByRecencyQuery, limit, limit, limit,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list conversations across accounts: %w", err)
 	}
-
-	conversations := make([]Conversation, 0)
-	for _, account := range accounts {
-		accountConversations, err := s.ListConversationsByRecency(account.AccountID)
-		if err != nil {
-			return nil, fmt.Errorf("list conversations across accounts: %w", err)
-		}
-		conversations = append(conversations, accountConversations...)
-	}
-	sort.Slice(conversations, func(i, j int) bool {
-		if conversations[i].LastMessageAtMS != conversations[j].LastMessageAtMS {
-			return conversations[i].LastMessageAtMS > conversations[j].LastMessageAtMS
-		}
-		return conversations[i].ConversationID < conversations[j].ConversationID
-	})
-	if len(conversations) > limit {
-		conversations = conversations[:limit]
+	conversations, err := collectRows(rows, scanConversation)
+	if err != nil {
+		return nil, fmt.Errorf("list conversations across accounts: %w", err)
 	}
 	return conversations, nil
 }
