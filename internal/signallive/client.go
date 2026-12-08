@@ -16,11 +16,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -115,15 +117,504 @@ func (v signalCLIVersion) String() string {
 }
 
 // receiveOutputHasEnvelopes reports whether a receive call's output holds any
-// line processReceiveLine would treat as an envelope (it skips everything that
-// does not start with '{', such as signal-cli's log lines).
+// entry processReceiveLine would treat as an envelope. It skips signal-cli's
+// log lines and bare fragments (see receiveLineFragment), so a call that
+// printed only "{" delivered nothing. A cut-off envelope (single-line or
+// multi-line after an opening "{") still counts: it shows signal-cli was
+// writing one.
 func receiveOutputHasEnvelopes(output []byte) bool {
-	for _, line := range bytes.Split(output, []byte("\n")) {
-		if line = bytes.TrimSpace(line); len(line) > 0 && line[0] == '{' {
+	for _, entry := range coalesceReceiveOutput(output) {
+		if entry = bytes.TrimSpace(entry); len(entry) > 0 && entry[0] == '{' && !receiveLineFragment(entry) {
 			return true
 		}
 	}
 	return false
+}
+
+// receiveOutputHasFragments reports whether a receive call's output holds any
+// bare fragment line (see receiveLineFragment) after coalescing multi-line
+// envelopes.
+func receiveOutputHasFragments(output []byte) bool {
+	for _, entry := range coalesceReceiveOutput(output) {
+		if entry = bytes.TrimSpace(entry); len(entry) > 0 && entry[0] == '{' && receiveLineFragment(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// receiveOutputIsEmptyOrFragments reports whether output holds no non-blank
+// diagnostic or envelope content beyond bare fragments and signal-cli's
+// routine SIGTERM shutdown notice.
+func receiveOutputIsEmptyOrFragments(output []byte) bool {
+	for _, entry := range coalesceReceiveOutput(output) {
+		entry = bytes.TrimSpace(entry)
+		if len(entry) == 0 {
+			continue
+		}
+		if signalShutdownNoticePat.Match(entry) {
+			continue
+		}
+		if entry[0] != '{' || !receiveLineFragment(entry) {
+			return false
+		}
+	}
+	return true
+}
+
+// receiveLineFragment reports whether a trimmed receive line that starts with
+// '{' is a bare fragment: not JSON, and with no quote or colon, so it holds no
+// key or value. A lone "{" is one. It cannot carry an envelope, so skipping it
+// loses nothing, and no replay can ever parse it. Six such lines, written in
+// same-millisecond pairs on 2026-11-06 and 2026-11-16, held the recovery
+// alert up; what prints them is not known (signal-cli's receive output and
+// logging do not).
+func receiveLineFragment(line []byte) bool {
+	return !json.Valid(line) && !bytes.ContainsAny(line, `":`)
+}
+
+// receiveLineTruncated reports whether a trimmed receive line that starts with
+// '{' is not JSON but carries keys or values: most likely an envelope cut off
+// or interleaved while signal-cli wrote it. signal-cli had already
+// acknowledged that envelope to the server, so the line is kept as evidence
+// of a lost message; no replay can parse it, so it is not pending.
+func receiveLineTruncated(line []byte) bool {
+	return !json.Valid(line) && bytes.ContainsAny(line, `":`)
+}
+
+const receiveRecoveryReasonTruncated = "truncated_envelope"
+
+var (
+	signalLogLinePrefix        = regexp.MustCompile(`^(TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_$.]+)\s+-`)
+	signalStackLinePrefix      = regexp.MustCompile(`^(at|Caused by:)\s+([A-Za-z0-9_$.]+)`)
+	signalDottedStackPrefix    = regexp.MustCompile(`^(at|Caused by:)\s+([a-z][a-z0-9_]*\.[A-Za-z0-9_$.]+)`)
+	signalEnvelopeFieldLinePat = regexp.MustCompile(`^"(envelope|account|result)"\s*:`)
+	signalTopLevelEnvelopePat  = regexp.MustCompile(`^\{\s*"(envelope|account|result)"\s*:`)
+	signalShutdownNoticePat    = regexp.MustCompile(`^(?:\[[^\]]+\]\s+)?(?:TRACE|DEBUG|INFO)\s+Shutdown\s+-\s+Received SIGTERM signal\b`)
+	signalBatchWALFilePat      = regexp.MustCompile(`^signal-receive-wal\.[0-9]+\.[0-9]+\.ndjson$`)
+)
+
+// isTruncatedEnvelopeKeyPrefix reports whether a trimmed line immediately
+// following a lone "{" is a cut-off prefix of a top-level Signal receive
+// payload key ("envelope", "account", or "result"), including a bare opening
+// quote `"` or partial keys like `"enve`.
+func isTruncatedEnvelopeKeyPrefix(line []byte) bool {
+	if len(line) == 0 || line[0] != '"' {
+		return false
+	}
+	for _, key := range [][]byte{[]byte(`"envelope":`), []byte(`"account":`), []byte(`"result":`)} {
+		if len(line) < len(key) && bytes.HasPrefix(key, line) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCompleteTopLevelEnvelopeLine reports whether a line is a complete
+// single-line JSON Signal receive payload by inspecting top-level keys (even
+// when an extra key appears first, such as `{"extra":true,"envelope":...}`),
+// without matching nested values such as `{"id":"att-1","filename":"result"}`.
+func isCompleteTopLevelEnvelopeLine(line []byte) bool {
+	if len(line) == 0 || line[0] != '{' || !json.Valid(line) {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(line, &top); err != nil {
+		return false
+	}
+	_, hasEnvelope := top["envelope"]
+	_, hasResult := top["result"]
+	return hasEnvelope || hasResult
+}
+
+func decodeTopLevelMultilineEnvelope(rawLines [][]byte, idx int) (json.RawMessage, int, []byte, bool) {
+	if idx < 0 || idx >= len(rawLines) || !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
+		return nil, 0, nil, false
+	}
+	remaining := bytes.Join(rawLines[idx:], []byte("\n"))
+	dec := json.NewDecoder(bytes.NewReader(remaining))
+	var rawObj json.RawMessage
+	if err := dec.Decode(&rawObj); err != nil {
+		return nil, 0, nil, false
+	}
+	trimmedObj := bytes.TrimSpace(rawObj)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedObj, &top); err != nil {
+		return nil, 0, nil, false
+	}
+	_, hasEnvelope := top["envelope"]
+	_, hasResult := top["result"]
+	if !hasEnvelope && !hasResult {
+		return nil, 0, nil, false
+	}
+	consumed := int(dec.InputOffset())
+	if consumed > len(remaining) {
+		consumed = len(remaining)
+	}
+	newlines := bytes.Count(remaining[:consumed], []byte("\n"))
+	rest := remaining[consumed:]
+	if nlIdx := bytes.IndexByte(rest, '\n'); nlIdx >= 0 {
+		rest = rest[:nlIdx]
+	}
+	return trimmedObj, newlines, bytes.TrimSpace(rest), true
+}
+
+func isDecodableMultilineEnvelope(rawLines [][]byte, idx int) bool {
+	_, _, _, ok := decodeTopLevelMultilineEnvelope(rawLines, idx)
+	return ok
+}
+
+func isSignalEnvelopeTopLevelKey(key string) bool {
+	return key == "envelope" || key == "account" || key == "result"
+}
+
+func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
+	if !bytes.Equal(bytes.TrimSpace(rawLines[idx]), []byte("{")) {
+		return false
+	}
+	next := idx + 1
+	for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
+		next++
+	}
+	if next >= len(rawLines) {
+		return false
+	}
+	// Scan line-by-line tracking JSON nesting depth and whether we expect a
+	// top-level object key at depth 1. Only check for next-frame boundaries
+	// when at depth 1, so nested objects inside arrays or fields (e.g.
+	// `{\n"extra":[\n{\n"result":1\n}\n],\n"envelope":{"timestamp":1700`)
+	// never prematurely terminate the lookahead.
+	depth := 1
+	expectKey := true
+	for k := next; k < len(rawLines); k++ {
+		line := bytes.TrimSpace(rawLines[k])
+		if len(line) == 0 {
+			continue
+		}
+		if depth == 1 && (signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) ||
+			signalTopLevelEnvelopePat.Match(line) || isCompleteTopLevelEnvelopeLine(line) ||
+			(k > next && bytes.Equal(line, []byte("{")) && isDecodableMultilineEnvelope(rawLines, k))) {
+			return false
+		}
+		for i := 0; i < len(line); {
+			b := line[i]
+			switch b {
+			case ' ', '\t', '\r':
+				i++
+			case '{', '[':
+				depth++
+				expectKey = b == '{'
+				i++
+			case '}', ']':
+				depth--
+				if depth <= 0 {
+					return false
+				}
+				expectKey = false
+				i++
+			case ',':
+				if depth == 1 {
+					expectKey = true
+				}
+				i++
+			case ':':
+				if depth == 1 {
+					expectKey = false
+				}
+				i++
+			case '"':
+				start := i
+				i++
+				escaped := false
+				closed := false
+				for i < len(line) {
+					c := line[i]
+					i++
+					if escaped {
+						escaped = false
+						continue
+					}
+					if c == '\\' {
+						escaped = true
+						continue
+					}
+					if c == '"' {
+						closed = true
+						break
+					}
+				}
+				if !closed {
+					// Truncated mid-string: only counts as a truncated envelope key
+					// when expecting a top-level object key at depth 1.
+					return depth == 1 && expectKey && isTruncatedEnvelopeKeyPrefix(line[start:i])
+				}
+				if depth == 1 && expectKey {
+					var key string
+					if err := json.Unmarshal(line[start:i], &key); err == nil && isSignalEnvelopeTopLevelKey(key) {
+						// Check remainder of current line for ':' (or end-of-line cutoff).
+						j := i
+						for j < len(line) && (line[j] == ' ' || line[j] == '\t' || line[j] == '\r') {
+							j++
+						}
+						if j < len(line) {
+							if line[j] == ':' {
+								return true
+							}
+						} else {
+							// Key ended at EOL: peek at next non-empty line to allow ':'
+							// or a pre-colon cutoff (EOF, next frame '{', or log/envelope boundary).
+							n := k + 1
+							for n < len(rawLines) && len(bytes.TrimSpace(rawLines[n])) == 0 {
+								n++
+							}
+							if n >= len(rawLines) {
+								return true
+							}
+							nextLine := bytes.TrimSpace(rawLines[n])
+							if len(nextLine) == 0 || nextLine[0] == ':' || nextLine[0] == '{' ||
+								signalLogLinePrefix.Match(nextLine) || signalStackLinePrefix.Match(nextLine) ||
+								signalTopLevelEnvelopePat.Match(nextLine) || isCompleteTopLevelEnvelopeLine(nextLine) {
+								return true
+							}
+						}
+					}
+					expectKey = false
+				}
+			default:
+				if depth == 1 && expectKey {
+					return false
+				}
+				i++
+			}
+		}
+	}
+	return false
+}
+
+// coalesceReceiveOutput splits receive output into logical entries. Normally
+// each newline-delimited line is one entry, except when a lone "{" line starts
+// a valid multi-line JSON object containing top-level "envelope"/"result" or
+// a cut-off/malformed multi-line Signal receive payload ("envelope", "account",
+// or "result"). Valid multi-line JSON objects are framed directly with
+// json.Decoder regardless of line layout so arbitrary nested objects and
+// multi-key lines stay intact; truncated objects stop before the next top-level
+// envelope, log/stack line, or after an unterminated JSON string.
+func coalesceReceiveOutput(output []byte) [][]byte {
+	rawLines := bytes.Split(output, []byte("\n"))
+	entries := make([][]byte, 0, len(rawLines))
+	for i := 0; i < len(rawLines); i++ {
+		if !bytes.Equal(bytes.TrimSpace(rawLines[i]), []byte("{")) {
+			entries = append(entries, rawLines[i])
+			continue
+		}
+		// Fast exact framing for valid multi-line JSON objects regardless of line layout.
+		if rawObj, newlines, trailing, ok := decodeTopLevelMultilineEnvelope(rawLines, i); ok {
+			entries = append(entries, rawObj)
+			if len(trailing) > 0 {
+				rawLines[i+newlines] = trailing
+				i = i + newlines - 1
+			} else {
+				i += newlines
+			}
+			continue
+		}
+		if !startsMultilineEnvelopeAt(rawLines, i) {
+			entries = append(entries, rawLines[i])
+			continue
+		}
+		// Valid JSON object whose first key matched "envelope"/"account"/"result"
+		// (e.g. `{"envelope":"not an object"}` failing typed decoding later).
+		remaining := bytes.Join(rawLines[i:], []byte("\n"))
+		dec := json.NewDecoder(bytes.NewReader(remaining))
+		var rawObj json.RawMessage
+		if err := dec.Decode(&rawObj); err == nil {
+			consumed := int(dec.InputOffset())
+			if consumed > len(remaining) {
+				consumed = len(remaining)
+			}
+			newlines := bytes.Count(remaining[:consumed], []byte("\n"))
+			entries = append(entries, bytes.TrimSpace(rawObj))
+			rest := remaining[consumed:]
+			if nlIdx := bytes.IndexByte(rest, '\n'); nlIdx >= 0 {
+				rest = rest[:nlIdx]
+			}
+			if trailing := bytes.TrimSpace(rest); len(trailing) > 0 {
+				rawLines[i+newlines] = trailing
+				i = i + newlines - 1
+			} else {
+				i += newlines
+			}
+			continue
+		}
+
+		// Truncated / malformed multi-line envelope: collect lines until a
+		// clear top-level boundary or an unterminated JSON string.
+		trimmed := bytes.TrimSpace(rawLines[i])
+		next := i + 1
+		for next < len(rawLines) && len(bytes.TrimSpace(rawLines[next])) == 0 {
+			next++
+		}
+		block := [][]byte{trimmed}
+		depth := 1
+		bracketDepth := 0
+		k := next
+		for ; k < len(rawLines); k++ {
+			line := bytes.TrimSpace(rawLines[k])
+			if len(line) == 0 {
+				continue
+			}
+			if signalLogLinePrefix.Match(line) || signalStackLinePrefix.Match(line) {
+				break
+			}
+			if bracketDepth == 0 && (isDecodableMultilineEnvelope(rawLines, k) ||
+				startsMultilineEnvelopeAt(rawLines, k) ||
+				signalTopLevelEnvelopePat.Match(line) ||
+				isCompleteTopLevelEnvelopeLine(line)) {
+				break
+			}
+			block = append(block, line)
+			delta, bDelta, inString, _ := jsonContainerDelta(line, false, false)
+			depth += delta
+			bracketDepth += bDelta
+			if bracketDepth < 0 {
+				bracketDepth = 0
+			}
+			// Valid JSON strings cannot span raw newlines; an unterminated
+			// string at end-of-line means this envelope was cut off mid-write,
+			// so stop here instead of swallowing the next line.
+			if inString || depth <= 0 {
+				k++
+				break
+			}
+		}
+		entries = append(entries, bytes.Join(block, []byte("\n")))
+		i = k - 1
+	}
+	return entries
+}
+
+func jsonContainerDelta(line []byte, inString, escaped bool) (int, int, bool, bool) {
+	braceDelta := 0
+	bracketDelta := 0
+	for _, b := range line {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			braceDelta++
+		case '}':
+			braceDelta--
+		case '[':
+			bracketDelta++
+		case ']':
+			bracketDelta--
+		}
+	}
+	return braceDelta, bracketDelta, inString, escaped
+}
+
+func jsonBraceDelta(line []byte, inString, escaped bool) (int, bool, bool) {
+	delta := 0
+	for _, b := range line {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			delta++
+		case '}':
+			delta--
+		}
+	}
+	return delta, inString, escaped
+}
+
+// receiveLineShape classifies a stdout receive line using only fixed labels so
+// arbitrary stdout text (including malformed continuations that could contain
+// sender content) is never copied into structured logs.
+func receiveLineShape(line []byte) string {
+	if match := signalLogLinePrefix.FindSubmatch(line); match != nil {
+		return "log:" + string(match[1])
+	}
+	if signalStackLinePrefix.Match(line) {
+		return "stack"
+	}
+	if len(line) > 0 && line[0] == '{' {
+		return "json"
+	}
+	return "text"
+}
+
+// receiveStderrLineShape classifies a signal-cli stderr diagnostic line without
+// logging message bodies: "<LEVEL> <logger>" for signal-cli log lines,
+// "at <package.Class>" or "Caused by: <package.Class>" for dotted Java stack
+// frames, else stack, json, or text.
+func receiveStderrLineShape(line []byte) string {
+	if match := signalLogLinePrefix.FindSubmatch(line); match != nil {
+		return string(match[1]) + " " + string(match[2])
+	}
+	if match := signalDottedStackPrefix.FindSubmatch(line); match != nil {
+		return string(match[1]) + " " + string(match[2])
+	}
+	if signalStackLinePrefix.Match(line) {
+		return "stack"
+	}
+	if len(line) > 0 && line[0] == '{' {
+		return "json"
+	}
+	return "text"
+}
+
+// receiveStderrShapes returns up to 8 distinct diagnostic shapes observed on
+// signal-cli's stderr for a receive call.
+func receiveStderrShapes(stderr []byte) []string {
+	if len(bytes.TrimSpace(stderr)) == 0 {
+		return nil
+	}
+	const maxShapes = 8
+	seen := make(map[string]struct{}, maxShapes)
+	shapes := make([]string, 0, maxShapes)
+	for _, raw := range bytes.Split(stderr, []byte("\n")) {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
+			continue
+		}
+		shape := receiveStderrLineShape(line)
+		if _, ok := seen[shape]; ok {
+			continue
+		}
+		seen[shape] = struct{}{}
+		shapes = append(shapes, shape)
+		if len(shapes) == maxShapes {
+			break
+		}
+	}
+	return shapes
 }
 
 // receiveFailureOutput is a failed receive call's output without the
@@ -136,13 +627,13 @@ func receiveOutputHasEnvelopes(output []byte) bool {
 // '{', so it is left out too. The account-invalid and poison matchers still
 // read the whole output.
 func receiveFailureOutput(output []byte) []byte {
-	lines := bytes.Split(output, []byte("\n"))
-	kept := lines[:0:0]
-	for _, line := range lines {
-		if strings.HasPrefix(sanitizeSignalOutput(string(line)), "{") {
+	entries := coalesceReceiveOutput(output)
+	kept := entries[:0:0]
+	for _, entry := range entries {
+		if strings.HasPrefix(sanitizeSignalOutput(string(entry)), "{") {
 			continue
 		}
-		kept = append(kept, line)
+		kept = append(kept, entry)
 	}
 	return bytes.Join(kept, []byte("\n"))
 }
@@ -209,9 +700,9 @@ func execSignalReceive(ctx context.Context, configDir string, args ...string) (s
 }
 
 // isSignalIdleReceiveTimeout reports whether a failed receive call hit its
-// deadline with no output.
+// deadline with no meaningful output (empty or bare fragments only).
 func isSignalIdleReceiveTimeout(err error, timedOut bool, output []byte) bool {
-	if len(bytes.TrimSpace(output)) != 0 {
+	if !receiveOutputIsEmptyOrFragments(output) {
 		return false
 	}
 	return timedOut || errors.Is(err, context.DeadlineExceeded)
@@ -501,6 +992,14 @@ type ReceiveRecoveryStatus struct {
 	PendingCount    int    `json:"pending_count"`
 	LastIssueAt     int64  `json:"last_issue_at,omitempty"`
 	LastIssueReason string `json:"last_issue_reason,omitempty"`
+	// FragmentCount counts bare fragments (see receiveLineFragment) skipped
+	// since this process started, plus any earlier versions left in the queue
+	// file. TruncatedCount counts queued cut-off envelopes (see
+	// receiveLineTruncated). Neither is pending: no replay can parse them.
+	FragmentCount   int   `json:"fragment_count,omitempty"`
+	LastFragmentAt  int64 `json:"last_fragment_at,omitempty"`
+	TruncatedCount  int   `json:"truncated_count,omitempty"`
+	LastTruncatedAt int64 `json:"last_truncated_at,omitempty"`
 }
 
 type QRSnapshot struct {
@@ -523,9 +1022,14 @@ type storedReaction struct {
 }
 
 type Bridge struct {
-	mu         sync.RWMutex
-	commandMu  commandGate
-	recoveryMu sync.Mutex
+	mu          sync.RWMutex
+	commandMu   commandGate
+	recoveryMu  sync.Mutex
+	walActiveMu sync.Mutex
+	walReplayMu sync.Mutex
+	activeWALs  map[string]struct{}
+	editOrderMu sync.Mutex
+	lastEditTS  map[string]int64
 
 	store     *db.Store
 	logger    zerolog.Logger
@@ -575,6 +1079,13 @@ type Bridge struct {
 	}
 	lastReceiveRecoveryAt int64
 	lastTmpSweep          time.Time
+
+	// receiveFragments and lastReceiveFragmentAt count the bare fragments
+	// receiveLineFragment rejects. They are atomics because replay counts
+	// them while it holds recoveryMu.
+	receiveFragments      atomic.Int64
+	lastReceiveFragmentAt atomic.Int64
+	walSeq                atomic.Uint64
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
@@ -1927,6 +2438,10 @@ func (b *Bridge) runReceiveLoop(
 		run.beat("account_probe")
 		run.markReady()
 	}
+	// Drain any abandoned pre-restart WAL files synchronously before entering
+	// the live receive loop so older replayed messages or edits can never race
+	// ahead of or overwrite newer live edits, even across restarts.
+	b.drainReceiveWAL(probedAccount)
 	b.goTracked(func() { b.refreshMetadataAndReplay(probedAccount) })
 	if requestSync {
 		b.beginHistorySync()
@@ -1975,8 +2490,10 @@ func (b *Bridge) runReceiveLoop(
 		stopped := ctx.Err() != nil
 		output := stdout
 		diagOutput := stderr
+		var stderrForLog []byte
 		if separateStreams {
 			output = combineSignalStreams(stdout, stderr)
+			stderrForLog = stderr
 		} else {
 			diagOutput = receiveFailureOutput(stdout)
 		}
@@ -1984,10 +2501,13 @@ func (b *Bridge) runReceiveLoop(
 		// prints it, so a call that was stopped, hit its deadline or exited
 		// non-zero can still hold messages the server will never deliver to
 		// this device again. Keep them before deciding what the call's
-		// outcome means; the success path below handles its own output.
+		// outcome means; also account for bare fragments on failed/canceled
+		// polls so they are counted and logged. The success path below handles
+		// its own output.
 		delivered := receiveOutputHasEnvelopes(stdout)
-		if delivered && (err != nil || stopped) {
-			if handleErr := b.handleReceiveOutput(probedAccount, stdout); handleErr != nil {
+		hasFragments := receiveOutputHasFragments(stdout)
+		if (delivered || hasFragments) && (err != nil || stopped) {
+			if handleErr := b.handleReceiveOutputWithStderr(probedAccount, stdout, stderrForLog); handleErr != nil {
 				b.logger.Debug().Err(handleErr).Msg("Failed to process Signal receive payload")
 			}
 		}
@@ -2115,7 +2635,7 @@ func (b *Bridge) runReceiveLoop(
 		if len(bytes.TrimSpace(stdout)) == 0 {
 			continue
 		}
-		if err := b.handleReceiveOutput(probedAccount, stdout); err != nil {
+		if err := b.handleReceiveOutputWithStderr(probedAccount, stdout, stderrForLog); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
 		}
 	}
@@ -2295,6 +2815,11 @@ func (b *Bridge) maybeSweepTmp() {
 }
 
 func (b *Bridge) refreshMetadataAndReplay(account string) {
+	defer func() {
+		if p := recover(); p != nil {
+			b.logger.Error().Interface("panic", p).Msg("Recovered panic in Signal metadata refresh/replay")
+		}
+	}()
 	b.refreshContacts()
 	b.refreshGroupNames()
 	b.drainReceiveWAL(account)
@@ -2318,38 +2843,95 @@ func (b *Bridge) requestSync(account string) error {
 }
 
 func (b *Bridge) handleReceiveOutput(account string, output []byte) error {
+	return b.handleReceiveOutputWithStderr(account, output, nil)
+}
+
+func (b *Bridge) registerActiveWAL(path string) {
+	b.walActiveMu.Lock()
+	if b.activeWALs == nil {
+		b.activeWALs = make(map[string]struct{})
+	}
+	b.activeWALs[path] = struct{}{}
+	b.walActiveMu.Unlock()
+}
+
+func (b *Bridge) unregisterActiveWAL(path string) {
+	b.walActiveMu.Lock()
+	delete(b.activeWALs, path)
+	b.walActiveMu.Unlock()
+}
+
+func (b *Bridge) isActiveWAL(path string) bool {
+	b.walActiveMu.Lock()
+	_, ok := b.activeWALs[path]
+	b.walActiveMu.Unlock()
+	return ok
+}
+
+func (b *Bridge) handleReceiveOutputWithStderr(account string, output, stderr []byte) error {
 	// Durability: signal-cli ACKs the batch to Signal's servers as it
-	// streams it to stdout. If we crash between reading `output` and
-	// committing the DB rows, those messages are gone from the server
-	// forever. Persist the raw batch to a write-ahead log before we
-	// process any of it; drainReceiveWAL on startup replays anything
-	// we didn't finish processing cleanly. DB writes are idempotent
-	// (source_id uniqueness), so replay is safe even for lines we did
-	// commit before the crash.
-	walPath := b.receiveWALPath()
-	if err := appendReceiveWAL(walPath, account, output); err != nil {
-		b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
+	// streams it to stdout. Register and persist each batch with envelopes to
+	// its own per-batch WAL file immediately (never blocking behind startup
+	// WAL replay, and never appending to or deleting a prior process's WAL).
+	// Bare-fragment-only batches skip the WAL.
+	walPath := b.newBatchWALPath()
+	wroteWAL := false
+	if receiveOutputHasEnvelopes(output) {
+		b.registerActiveWAL(walPath)
+		defer b.unregisterActiveWAL(walPath)
+		if err := appendReceiveWAL(walPath, account, output); err != nil {
+			b.logger.Warn().Err(err).Msg("Failed to persist signal-cli batch to WAL — continuing with best-effort processing")
+		} else {
+			wroteWAL = true
+		}
 	}
 
 	failures := parseAttachmentDownloadFailures(output)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		if _, err := b.processReceiveLineWithFailures(account, scanner.Bytes(), true, failures); err != nil {
+	entries := coalesceReceiveOutput(output)
+	stderrShapes := receiveStderrShapes(stderr)
+	// A skipped fragment is logged with fixed stdout line shapes around it
+	// (receiveLineShape never echoes stdout text) plus call-level stderr
+	// shapes when separate streams captured diagnostics.
+	var fragments []int
+	before := "start"
+	logFragments := func(after string) {
+		for _, size := range fragments {
+			evt := b.logger.Warn().Int("bytes", size).Str("before", before).Str("after", after)
+			if len(stderrShapes) > 0 {
+				evt = evt.Strs("stderr_shapes", stderrShapes)
+			}
+			evt.Msg("Skipped a Signal receive fragment that is not JSON")
+		}
+		fragments = fragments[:0]
+	}
+	for _, entry := range entries {
+		if line := bytes.TrimSpace(entry); len(line) > 0 {
+			if line[0] == '{' && receiveLineFragment(line) {
+				fragments = append(fragments, len(line))
+			} else {
+				shape := receiveLineShape(line)
+				logFragments(shape)
+				before = shape
+			}
+		}
+		if _, err := b.processReceiveLineWithFailures(account, entry, true, failures); err != nil {
 			b.logger.Debug().Err(err).Msg("Failed to process Signal receive payload")
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		// Leave the WAL in place — startup drain will retry.
-		return err
+	logFragments("end")
+	// All entries processed (or quarantined to recovery). Drop the WAL.
+	if wroteWAL {
+		_ = os.Remove(walPath)
 	}
-	// All lines processed (or quarantined to recovery). Drop the WAL.
-	_ = os.Remove(walPath)
 	return nil
 }
 
 func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
+}
+
+func (b *Bridge) newBatchWALPath() string {
+	return filepath.Join(b.configDir, fmt.Sprintf("signal-receive-wal.%d.%d.ndjson", now().UnixNano(), b.walSeq.Add(1)))
 }
 
 // appendReceiveWAL writes every JSON line in `output` to the WAL under a
@@ -2371,10 +2953,8 @@ func appendReceiveWAL(path, account string, output []byte) error {
 	defer file.Close()
 	nowMS := now().UnixMilli()
 	account = normalizeSignalAddress(account)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for _, rawEntry := range coalesceReceiveOutput(output) {
+		line := bytes.TrimSpace(rawEntry)
 		if len(line) == 0 {
 			continue
 		}
@@ -2392,9 +2972,6 @@ func appendReceiveWAL(path, account string, output []byte) error {
 			return err
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
 	return file.Sync()
 }
 
@@ -2405,50 +2982,72 @@ func (b *Bridge) drainReceiveWAL(account string) {
 	if b == nil {
 		return
 	}
-	path := b.receiveWALPath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			b.logger.Debug().Err(err).Msg("Failed to read Signal receive WAL")
+	// Serialize startup WAL drains across reconnect generations without
+	// blocking live batch WAL writes (which only touch walActiveMu), so two
+	// overlapping drains can never replay and remove the same abandoned batch
+	// WAL twice.
+	b.walReplayMu.Lock()
+	defer b.walReplayMu.Unlock()
+	paths := []string{b.receiveWALPath()}
+	if dirEntries, err := os.ReadDir(b.configDir); err == nil {
+		for _, entry := range dirEntries {
+			if !entry.Type().IsRegular() {
+				continue
+			}
+			name := entry.Name()
+			if signalBatchWALFilePat.MatchString(name) {
+				paths = append(paths, filepath.Join(b.configDir, name))
+			}
 		}
-		return
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		_ = os.Remove(path)
-		return
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	var records []signalReceiveRecoveryRecord
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var record signalReceiveRecoveryRecord
-		if err := json.Unmarshal(line, &record); err != nil {
-			continue
-		}
-		records = append(records, record)
-	}
-	// The WAL keeps every line of each batch, signal-cli's log lines among
-	// them, so the attachment download failures a crashed batch reported are
-	// still recoverable. Remote ids are unique, so parsing the whole WAL at
-	// once cannot misattribute one batch's failure to another's envelope.
-	rawLines := make([]string, 0, len(records))
-	for _, record := range records {
-		rawLines = append(rawLines, record.Raw)
-	}
-	failures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
 	replayed := 0
-	for _, record := range records {
-		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
-		if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
+	for _, path := range paths {
+		if b.isActiveWAL(path) {
+			continue
 		}
-		replayed++
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				b.logger.Debug().Err(err).Str("path", path).Msg("Failed to read Signal receive WAL")
+			}
+			continue
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			_ = os.Remove(path)
+			continue
+		}
+		// Split directly rather than using bufio.Scanner so a coalesced multi-line
+		// entry larger than 2 MiB never truncates replay and drops later records.
+		var records []signalReceiveRecoveryRecord
+		for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) == 0 {
+				continue
+			}
+			var record signalReceiveRecoveryRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				continue
+			}
+			records = append(records, record)
+		}
+		// The WAL keeps every line of each batch, signal-cli's log lines among
+		// them, so the attachment download failures a crashed batch reported are
+		// still recoverable. Remote ids are unique, so parsing the whole WAL at
+		// once cannot misattribute one batch's failure to another's envelope.
+		rawLines := make([]string, 0, len(records))
+		for _, record := range records {
+			rawLines = append(rawLines, record.Raw)
+		}
+		failures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
+		for _, record := range records {
+			replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
+			if _, err := b.processReceiveLineWithFailures(replayAccount, []byte(record.Raw), true, failures); err != nil {
+				b.logger.Debug().Err(err).Msg("Failed to replay Signal WAL entry")
+			}
+			replayed++
+		}
+		_ = os.Remove(path)
 	}
-	_ = os.Remove(path)
 	if replayed > 0 {
 		b.logger.Info().Int("replayed", replayed).Msg("Drained Signal receive WAL after restart")
 	}
@@ -2476,7 +3075,16 @@ func (b *Bridge) processReceiveLineWithFailures(
 	}
 	payloadAccount, env, err := ParseReceiveEnvelope(account, line)
 	if err != nil {
-		if allowRecovery {
+		switch {
+		case receiveLineFragment(line):
+			// Queued, it would stay pending forever and hold the recovery
+			// alert up. It carries no envelope, so a recovery sync would
+			// recover nothing: count it and move on.
+			b.noteReceiveFragments(1, now().UnixMilli())
+			return true, nil
+		case allowRecovery && receiveLineTruncated(line):
+			b.recordReceiveRecoveryIssue(account, line, receiveRecoveryReasonTruncated, err)
+		case allowRecovery:
 			b.recordReceiveRecoveryIssue(account, line, "unmarshal_failed", err)
 		}
 		return false, nil
@@ -2561,10 +3169,42 @@ func ParseReceiveEnvelope(fallbackAccount string, line []byte) (string, Envelope
 	return payloadAccount, env, nil
 }
 
+func (b *Bridge) noteReceiveFragments(count int, atMS int64) {
+	if count <= 0 {
+		return
+	}
+	b.receiveFragments.Add(int64(count))
+	for {
+		last := b.lastReceiveFragmentAt.Load()
+		if atMS <= last || b.lastReceiveFragmentAt.CompareAndSwap(last, atMS) {
+			return
+		}
+	}
+}
+
+// recoveryRecordFragment and recoveryRecordTruncated classify a queued
+// record's line as receiveLineFragment and receiveLineTruncated do. Versions
+// before them queued both as unmarshal_failed.
+func recoveryRecordFragment(record signalReceiveRecoveryRecord) bool {
+	line := bytes.TrimSpace([]byte(record.Raw))
+	return len(line) > 0 && line[0] == '{' && receiveLineFragment(line)
+}
+
+func recoveryRecordTruncated(record signalReceiveRecoveryRecord) bool {
+	line := bytes.TrimSpace([]byte(record.Raw))
+	return len(line) > 0 && line[0] == '{' && receiveLineTruncated(line)
+}
+
 func (b *Bridge) recordReceiveRecoveryIssue(account string, rawLine []byte, reason string, err error) {
 	if err := b.appendReceiveRecoveryRecord(account, rawLine, reason, err); err != nil {
 		b.logger.Warn().Err(err).Str("reason", reason).Msg("Failed to quarantine Signal receive payload")
 	}
+	b.triggerReceiveRecoverySync(account, reason)
+}
+
+// triggerReceiveRecoverySync asks the primary device for a sync, at most once
+// per receiveRecoveryWindow.
+func (b *Bridge) triggerReceiveRecoverySync(account, reason string) {
 	if !b.shouldTriggerReceiveRecovery() {
 		return
 	}
@@ -2628,18 +3268,25 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		return
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	remaining := make([][]byte, 0)
 	recovered := 0
-	for scanner.Scan() {
-		recordLine := bytes.TrimSpace(scanner.Bytes())
+	dropped := 0
+	var lastDroppedAt int64
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		recordLine := bytes.TrimSpace(rawLine)
 		if len(recordLine) == 0 {
 			continue
 		}
 		var record signalReceiveRecoveryRecord
 		if err := json.Unmarshal(recordLine, &record); err != nil {
 			remaining = append(remaining, append([]byte(nil), recordLine...))
+			continue
+		}
+		if recoveryRecordFragment(record) {
+			// It can never replay and carries no envelope; keep it only as
+			// a count. A truncated record stays, as evidence.
+			dropped++
+			lastDroppedAt = max(lastDroppedAt, record.TimestampMS)
 			continue
 		}
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
@@ -2653,13 +3300,13 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 		}
 		remaining = append(remaining, append([]byte(nil), recordLine...))
 	}
-	if err := scanner.Err(); err != nil {
-		b.logger.Debug().Err(err).Msg("Failed to scan Signal receive recovery queue")
-		return
-	}
 	if err := rewriteRecoveryQueue(path, remaining); err != nil {
 		b.logger.Warn().Err(err).Msg("Failed to rewrite Signal receive recovery queue")
 		return
+	}
+	if dropped > 0 {
+		b.noteReceiveFragments(dropped, lastDroppedAt)
+		b.logger.Info().Int("dropped", dropped).Msg("Dropped Signal recovery records that are bare fragments")
 	}
 	if recovered > 0 {
 		b.logger.Debug().Int("recovered", recovered).Msg("Replayed Signal recovery payloads")
@@ -2707,32 +3354,42 @@ func (b *Bridge) receiveRecoveryStatus() *ReceiveRecoveryStatus {
 	}
 	b.recoveryMu.Lock()
 	defer b.recoveryMu.Unlock()
-	raw, err := os.ReadFile(b.receiveRecoveryPath())
-	if err != nil {
-		return nil
+	status := &ReceiveRecoveryStatus{
+		FragmentCount:  int(b.receiveFragments.Load()),
+		LastFragmentAt: b.lastReceiveFragmentAt.Load(),
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	status := &ReceiveRecoveryStatus{}
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		status.PendingCount++
-		var record signalReceiveRecoveryRecord
-		if err := json.Unmarshal(line, &record); err != nil {
-			if status.LastIssueAt == 0 && status.LastIssueReason == "" {
-				status.LastIssueReason = "invalid_record"
+	if raw, err := os.ReadFile(b.receiveRecoveryPath()); err == nil {
+		for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) == 0 {
+				continue
 			}
-			continue
-		}
-		if record.TimestampMS >= status.LastIssueAt {
-			status.LastIssueAt = record.TimestampMS
-			status.LastIssueReason = strings.TrimSpace(record.Reason)
+			var record signalReceiveRecoveryRecord
+			if err := json.Unmarshal(line, &record); err != nil {
+				status.PendingCount++
+				if status.LastIssueAt == 0 && status.LastIssueReason == "" {
+					status.LastIssueReason = "invalid_record"
+				}
+				continue
+			}
+			switch {
+			case recoveryRecordFragment(record):
+				status.FragmentCount++
+				status.LastFragmentAt = max(status.LastFragmentAt, record.TimestampMS)
+				continue
+			case recoveryRecordTruncated(record):
+				status.TruncatedCount++
+				status.LastTruncatedAt = max(status.LastTruncatedAt, record.TimestampMS)
+				continue
+			}
+			status.PendingCount++
+			if record.TimestampMS >= status.LastIssueAt {
+				status.LastIssueAt = record.TimestampMS
+				status.LastIssueReason = strings.TrimSpace(record.Reason)
+			}
 		}
 	}
-	if status.PendingCount == 0 {
+	if status.PendingCount == 0 && status.FragmentCount == 0 && status.TruncatedCount == 0 {
 		return nil
 	}
 	return status
@@ -2950,7 +3607,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	editTS := firstNonZeroInt64(signalDataMessageTimestamp(env.EditMessage.DataMessage), env.Timestamp)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editTS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3121,7 +3779,8 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	editTS := firstNonZeroInt64(signalDataMessageTimestamp(sent.EditMessage.DataMessage), sent.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editTS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3180,16 +3839,37 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func signalDataMessageTimestamp(dm *signalDataMessage) int64 {
+	if dm == nil {
+		return 0
+	}
+	return dm.Timestamp
+}
+
+func firstNonZeroInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
+	b.editOrderMu.Lock()
+	defer b.editOrderMu.Unlock()
 	targetMessage, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor))
 	if err != nil {
 		return err
 	}
 	if targetMessage == nil {
 		return errSignalEditTargetNotFound
+	}
+	if editTimestamp > 0 && b.lastEditTS != nil && b.lastEditTS[targetMessage.MessageID] > editTimestamp {
+		return nil
 	}
 	updated := *targetMessage
 	updated.Body = dataMessage.displayBody()
@@ -3203,6 +3883,12 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	}
 	if err := b.store.UpsertMessage(&updated); err != nil {
 		return err
+	}
+	if editTimestamp > 0 {
+		if b.lastEditTS == nil {
+			b.lastEditTS = make(map[string]int64)
+		}
+		b.lastEditTS[targetMessage.MessageID] = editTimestamp
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)
