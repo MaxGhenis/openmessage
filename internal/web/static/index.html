@@ -13484,12 +13484,7 @@ body::after {
         msgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
-        if (!canCommitThreadFetch(fetchGeneration)) {
-          if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
-            pruneConfirmedDeletedFromLoadedThread(deletedBoundaryIDs);
-          }
-          return;
-        }
+        if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
