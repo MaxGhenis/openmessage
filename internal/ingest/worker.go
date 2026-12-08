@@ -86,6 +86,7 @@ type workItem struct {
 	inboxID string
 	record  bridge.RawIngressRecord
 	replay  bool
+	syncCh  chan struct{}
 }
 
 type googleReactionSnapshot struct {
@@ -216,6 +217,11 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case item := <-w.work:
+			if item.syncCh != nil {
+				w.drain(ctx)
+				close(item.syncCh)
+				continue
+			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame to exercise stale-replay classification.
@@ -224,6 +230,26 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			w.drain(ctx)
 		}
+	}
+}
+
+// Sync waits until the running worker has processed all currently queued work
+// items and drained any unprocessed inbox rows.
+func (w *Worker) Sync(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("sync ingest worker: context is nil")
+	}
+	done := make(chan struct{})
+	select {
+	case w.work <- workItem{syncCh: done}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

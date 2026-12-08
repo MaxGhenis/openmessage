@@ -47,6 +47,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -88,12 +89,85 @@ type hcdV2 struct {
 	store    *sqlite.Store
 	messages *sqlite.MessageRepository
 	counters *ingest.Counters
+	worker   *ingest.Worker
 	sink     *ingest.Sink
 	echoes   *hcdEchoObserver
 	inspect  *sql.DB
 
 	stopOnce sync.Once
 	stopFn   func()
+}
+
+var (
+	hcdV2TemplateOnce  sync.Once
+	hcdV2TemplateBytes []byte
+	hcdV2TemplateErr   error
+)
+
+func hcdV2Template(t *testing.T) []byte {
+	t.Helper()
+	hcdV2TemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "openmessage-hcd-v2-template-*")
+		if err != nil {
+			hcdV2TemplateErr = fmt.Errorf("MkdirTemp: %w", err)
+			return
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "v2.sqlite3")
+		store, err := sqlite.Open(path)
+		if err != nil {
+			hcdV2TemplateErr = fmt.Errorf("sqlite.Open(): %w", err)
+			return
+		}
+		nowMS := time.Now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID:   hcdAccountID,
+			BridgeKey:   "google_messages",
+			DisplayName: "Google Messages",
+			Mode:        sqlite.AccountModeLive,
+			Enabled:     true,
+			ConfigJSON:  "{}",
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}); err != nil {
+			_ = store.Close()
+			hcdV2TemplateErr = fmt.Errorf("UpsertAccount(): %w", err)
+			return
+		}
+		if err := store.Close(); err != nil {
+			hcdV2TemplateErr = fmt.Errorf("Close(): %w", err)
+			return
+		}
+		if err := checkpointAndCloseSQLite(path); err != nil {
+			hcdV2TemplateErr = err
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			hcdV2TemplateErr = fmt.Errorf("ReadFile(): %w", err)
+			return
+		}
+		hcdV2TemplateBytes = data
+	})
+	if hcdV2TemplateErr != nil {
+		t.Fatalf("seed v2 template: %v", hcdV2TemplateErr)
+	}
+	return hcdV2TemplateBytes
+}
+
+func checkpointAndCloseSQLite(path string) error {
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		return fmt.Errorf("sql.Open(%s): %w", path, err)
+	}
+	if _, err := raw.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		_ = raw.Close()
+		return fmt.Errorf("wal_checkpoint(%s): %w", path, err)
+	}
+	if err := raw.Close(); err != nil {
+		return fmt.Errorf("close(%s): %w", path, err)
+	}
+	return nil
 }
 
 // hcdEchoObserver stands in for messaging.MessageService, which production
@@ -113,23 +187,12 @@ func (o *hcdEchoObserver) ObserveTransportEcho(
 func hcdNewV2(t *testing.T) *hcdV2 {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "v2.sqlite3")
+	if err := os.WriteFile(path, hcdV2Template(t), 0o600); err != nil {
+		t.Fatalf("write v2 template copy: %v", err)
+	}
 	store, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatalf("sqlite.Open(): %v", err)
-	}
-	nowMS := time.Now().UnixMilli()
-	if err := store.UpsertAccount(sqlite.Account{
-		AccountID:   hcdAccountID,
-		BridgeKey:   "google_messages",
-		DisplayName: "Google Messages",
-		Mode:        sqlite.AccountModeLive,
-		Enabled:     true,
-		ConfigJSON:  "{}",
-		CreatedAtMS: nowMS,
-		UpdatedAtMS: nowMS,
-	}); err != nil {
-		_ = store.Close()
-		t.Fatalf("UpsertAccount(): %v", err)
 	}
 	messages, err := sqlite.NewMessageRepository(store, time.Now)
 	if err != nil {
@@ -144,12 +207,13 @@ func hcdNewV2(t *testing.T) *hcdV2 {
 	counters := &ingest.Counters{}
 	echoes := &hcdEchoObserver{}
 	worker, err := ingest.NewWorker(ingest.WorkerConfig{
-		Store:        store,
-		Messages:     messages,
-		Reactions:    reactions,
-		EchoObserver: echoes,
-		Counters:     counters,
-		Logger:       zerolog.Nop(),
+		Store:         store,
+		Messages:      messages,
+		Reactions:     reactions,
+		EchoObserver:  echoes,
+		Counters:      counters,
+		Logger:        zerolog.Nop(),
+		QueueCapacity: 1024,
 		Decoders: []ingest.DecoderRegistration{
 			{
 				Codec:    ingest.GoogleCodec,
@@ -195,6 +259,7 @@ func hcdNewV2(t *testing.T) *hcdV2 {
 		store:    store,
 		messages: messages,
 		counters: counters,
+		worker:   worker,
 		sink:     sink,
 		echoes:   echoes,
 		inspect:  inspect,
@@ -218,37 +283,23 @@ func hcdNewV2(t *testing.T) *hcdV2 {
 
 func (v *hcdV2) stop() { v.stopOnce.Do(v.stopFn) }
 
-// drain waits until the worker has settled: every inbox row is processed and
-// its counters have stopped moving. An empty unprocessed set alone is not
-// enough. A re-fetched frame is replayed from the worker's in-memory queue
-// without ever being an unprocessed row, and a counter is bumped just after
-// its row is marked processed; on a slow machine a test that read the counters
-// the moment the inbox emptied saw them a few frames short.
+// drain waits until the worker has settled: every queued work item (including
+// replays) and every unprocessed inbox row has been processed.
 func (v *hcdV2) drain(t *testing.T) {
 	t.Helper()
-	const quiet = 15 // consecutive unchanged polls, 10 ms apart
-	deadline := time.Now().Add(30 * time.Second)
-	last := v.snapshot()
-	stable := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for {
-		pending, err := v.messages.Unprocessed(context.Background())
+		if err := v.worker.Sync(ctx); err != nil {
+			t.Fatalf("Worker.Sync(): %v", err)
+		}
+		pending, err := v.messages.Unprocessed(ctx)
 		if err != nil {
 			t.Fatalf("Unprocessed(): %v", err)
 		}
-		current := v.snapshot()
-		if len(pending) == 0 && current == last {
-			stable++
-			if stable >= quiet {
-				return
-			}
-		} else {
-			stable = 0
-			last = current
+		if len(pending) == 0 {
+			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("v2 ingest did not settle before the deadline: %d unprocessed frames, counters %+v", len(pending), current)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -468,31 +519,80 @@ func (g *hcdRecordingGM) fetchCursors(conversationID string) []string {
 // App with a file-backed legacy store
 // ---------------------------------------------------------------------------
 
-// hcdNewApp is newTestApp (backfill_test.go) with a file-backed legacy store,
-// so the test can read every legacy column over a second connection, and with
-// the recording client and the history ingress installed through the test
-// seams (gmClient, gmHistory).
+var (
+	hcdLegacyTemplateOnce  sync.Once
+	hcdLegacyTemplateBytes []byte
+	hcdLegacyTemplateErr   error
+)
+
+func hcdLegacyTemplate(t *testing.T) []byte {
+	t.Helper()
+	hcdLegacyTemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "openmessage-hcd-legacy-template-*")
+		if err != nil {
+			hcdLegacyTemplateErr = fmt.Errorf("MkdirTemp: %w", err)
+			return
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "messages.db")
+		store, err := db.New(path)
+		if err != nil {
+			hcdLegacyTemplateErr = fmt.Errorf("db.New(%s): %w", path, err)
+			return
+		}
+		if err := store.Close(); err != nil {
+			hcdLegacyTemplateErr = fmt.Errorf("Close(): %w", err)
+			return
+		}
+		if err := checkpointAndCloseSQLite(path); err != nil {
+			hcdLegacyTemplateErr = err
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			hcdLegacyTemplateErr = fmt.Errorf("ReadFile(): %w", err)
+			return
+		}
+		hcdLegacyTemplateBytes = data
+	})
+	if hcdLegacyTemplateErr != nil {
+		t.Fatalf("seed legacy template: %v", hcdLegacyTemplateErr)
+	}
+	return hcdLegacyTemplateBytes
+}
+
+// hcdNewApp creates an App backed by a copied pre-migrated legacy store so
+// tests can inspect every legacy column over a second connection without
+// re-running FTS5 index creation on every scenario.
 func hcdNewApp(t *testing.T, mock *mockGMClient, history GoogleHistoryIngress) (*App, *hcdRecordingGM, *sql.DB) {
 	t.Helper()
-	// Keep the avatar sync goroutine off so nothing but the catch-up calls
-	// the mock or writes the legacy store.
-	t.Setenv("OPENMESSAGE_GOOGLE_AVATAR_SYNC", "0")
-	a := newTestApp(t, mock)
 	path := filepath.Join(t.TempDir(), "messages.db")
+	if err := os.WriteFile(path, hcdLegacyTemplate(t), 0o600); err != nil {
+		t.Fatalf("write legacy template copy: %v", err)
+	}
 	store, err := db.New(path)
 	if err != nil {
 		t.Fatalf("db.New(%s): %v", path, err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
-	a.Store = store
 	gm := hcdNewRecordingGM(mock)
-	a.gmClient = gm
-	a.gmHistory = history
+	a := &App{
+		Store:     store,
+		Logger:    zerolog.Nop(),
+		gmClient:  gm,
+		gmHistory: history,
+	}
+	// Keep the avatar sync goroutine off so nothing but the catch-up calls
+	// the mock or writes the legacy store.
+	a.StopGoogleAvatarSync()
 	inspect, err := sql.Open("sqlite", path)
 	if err != nil {
+		_ = store.Close()
 		t.Fatalf("sql.Open(legacy inspect): %v", err)
 	}
-	t.Cleanup(func() { _ = inspect.Close() })
+	t.Cleanup(func() {
+		_ = inspect.Close()
+		_ = store.Close()
+	})
 	return a, gm, inspect
 }
 
@@ -1316,32 +1416,52 @@ func hcdKeys[V any](m map[string]V) []string {
 // ---------------------------------------------------------------------------
 
 func TestHistoryCatchUpDifferentialLegacyAndV2AgreeOnFetchedContent(t *testing.T) {
+	t.Parallel()
 	entries := hcdEntryPoints()
-	coverage := &hcdCoverage{}
-	scenarios := 0
-	property := func(s hcdScenario) bool {
-		scenarios++
-		for _, entry := range entries {
-			mock := s.mock()
-			v2 := hcdNewV2(t)
-			ingress := &hcdIngress{sink: v2.sink}
-			a, gm, legacyDB := hcdNewApp(t, mock, ingress)
-			entry.run(t, a, &s)
-			v2.drain(t)
-			ok := hcdCheckDifferential(t, fmt.Sprintf("scenario %d %s", scenarios, entry.name),
-				&s, gm, ingress, legacyDB, v2, coverage)
-			v2.stop()
-			if !ok {
-				return false
-			}
+	const totalScenarios = 15
+	covs := make([]hcdCoverage, len(entries))
+	t.Run("entries", func(t *testing.T) {
+		for i, entry := range entries {
+			i, entry := i, entry
+			t.Run(entry.name, func(t *testing.T) {
+				t.Parallel()
+				scenarios := 0
+				property := func(s hcdScenario) bool {
+					scenarios++
+					mock := s.mock()
+					v2 := hcdNewV2(t)
+					ingress := &hcdIngress{sink: v2.sink}
+					a, gm, legacyDB := hcdNewApp(t, mock, ingress)
+					entry.run(t, a, &s)
+					v2.drain(t)
+					ok := hcdCheckDifferential(t, fmt.Sprintf("scenario %d %s", scenarios, entry.name),
+						&s, gm, ingress, legacyDB, v2, &covs[i])
+					v2.stop()
+					return ok
+				}
+				if err := quick.Check(property, &quick.Config{MaxCount: totalScenarios, Rand: rand.New(rand.NewSource(2026_10_08))}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		}
-		return true
-	}
-	if err := quick.Check(property, &quick.Config{MaxCount: 15, Rand: rand.New(rand.NewSource(2026_10_08))}); err != nil {
-		t.Fatal(err)
+	})
+	var coverage hcdCoverage
+	for _, c := range covs {
+		coverage.compared += c.compared
+		coverage.groups += c.groups
+		coverage.outgoing += c.outgoing
+		coverage.incomingWithSender += c.incomingWithSender
+		coverage.incomingNoSender += c.incomingNoSender
+		coverage.media += c.media
+		coverage.replies += c.replies
+		coverage.reactions += c.reactions
+		coverage.nilStatusStub += c.nilStatusStub
+		coverage.d2 += c.d2
+		coverage.shortCode += c.shortCode
+		coverage.echoes += c.echoes
 	}
 	// The property is not vacuous: every class it is meant to cover occurred.
-	t.Logf("coverage over %d scenarios x %d entry points: %+v", scenarios, len(entries), *coverage)
+	t.Logf("coverage over %d scenarios x %d entry points: %+v", totalScenarios, len(entries), coverage)
 	for name, n := range map[string]int{
 		"compared": coverage.compared, "group placement": coverage.groups, "outgoing": coverage.outgoing,
 		"incoming with sender": coverage.incomingWithSender, "incoming without sender": coverage.incomingNoSender,
@@ -1370,41 +1490,53 @@ func hcdLegacyDump(t *testing.T, legacy *sql.DB) []string {
 }
 
 func TestHistoryTeeLeavesLegacyStoreIdentical(t *testing.T) {
+	t.Parallel()
 	entries := hcdEntryPoints()
-	scenarios := 0
-	teed := 0
-	compared := 0
-	property := func(s hcdScenario) bool {
-		scenarios++
-		for _, entry := range entries {
-			plain, _, plainDB := hcdNewApp(t, s.mock(), nil)
-			entry.run(t, plain, &s)
+	teed := make([]int, len(entries))
+	compared := make([]int, len(entries))
+	t.Run("entries", func(t *testing.T) {
+		for i, entry := range entries {
+			i, entry := i, entry
+			t.Run(entry.name, func(t *testing.T) {
+				t.Parallel()
+				scenarios := 0
+				property := func(s hcdScenario) bool {
+					scenarios++
+					plain, _, plainDB := hcdNewApp(t, s.mock(), nil)
+					entry.run(t, plain, &s)
 
-			v2 := hcdNewV2(t)
-			ingress := &hcdIngress{sink: v2.sink}
-			withTee, _, teeDB := hcdNewApp(t, s.mock(), ingress)
-			entry.run(t, withTee, &s)
-			v2.drain(t)
-			calls, _ := ingress.snapshot()
-			teed += calls
-			v2.stop()
+					v2 := hcdNewV2(t)
+					ingress := &hcdIngress{sink: v2.sink}
+					withTee, _, teeDB := hcdNewApp(t, s.mock(), ingress)
+					entry.run(t, withTee, &s)
+					v2.drain(t)
+					calls, _ := ingress.snapshot()
+					teed[i] += calls
+					v2.stop()
 
-			plainDump := hcdLegacyDump(t, plainDB)
-			teeDump := hcdLegacyDump(t, teeDB)
-			compared += len(plainDump)
-			if !reflect.DeepEqual(plainDump, teeDump) {
-				t.Errorf("scenario %d %s: legacy rows differ with the tee installed\nwithout: %v\nwith:    %v",
-					scenarios, entry.name, plainDump, teeDump)
-				return false
-			}
+					plainDump := hcdLegacyDump(t, plainDB)
+					teeDump := hcdLegacyDump(t, teeDB)
+					compared[i] += len(plainDump)
+					if !reflect.DeepEqual(plainDump, teeDump) {
+						t.Errorf("scenario %d %s: legacy rows differ with the tee installed\nwithout: %v\nwith:    %v",
+							scenarios, entry.name, plainDump, teeDump)
+						return false
+					}
+					return true
+				}
+				if err := quick.Check(property, &quick.Config{MaxCount: 6, Rand: rand.New(rand.NewSource(2026_10_09))}); err != nil {
+					t.Fatal(err)
+				}
+			})
 		}
-		return true
+	})
+	totalTeed, totalCompared := 0, 0
+	for i := range entries {
+		totalTeed += teed[i]
+		totalCompared += compared[i]
 	}
-	if err := quick.Check(property, &quick.Config{MaxCount: 6, Rand: rand.New(rand.NewSource(2026_10_09))}); err != nil {
-		t.Fatal(err)
-	}
-	if teed == 0 || compared == 0 {
-		t.Fatalf("tee calls=%d, legacy rows compared=%d; the comparison proved nothing", teed, compared)
+	if totalTeed == 0 || totalCompared == 0 {
+		t.Fatalf("tee calls=%d, legacy rows compared=%d; the comparison proved nothing", totalTeed, totalCompared)
 	}
 }
 
@@ -1433,6 +1565,7 @@ func hcdV2ContentDump(t *testing.T, v2 *hcdV2) []string {
 }
 
 func TestHistoryDeepBackfillTwiceIsIdempotentInV2(t *testing.T) {
+	t.Parallel()
 	property := func(s hcdScenario) bool {
 		v2 := hcdNewV2(t)
 		ingress := &hcdIngress{sink: v2.sink}
@@ -2019,8 +2152,9 @@ func hcdNewLegacyClient(t *testing.T) *client.Client {
 }
 
 func TestHistoryCatchUpCapturesTheGenerationIngressWithItsClient(t *testing.T) {
-	t.Setenv("OPENMESSAGE_GOOGLE_AVATAR_SYNC", "0")
+	t.Parallel()
 	a := newTestApp(t, nil)
+	a.StopGoogleAvatarSync()
 	// newTestApp stores a typed-nil *mockGMClient; clear the seam so
 	// beginGoogleCatchUp takes the real generation path.
 	a.gmClient = nil

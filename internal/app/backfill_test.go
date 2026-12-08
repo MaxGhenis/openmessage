@@ -1838,6 +1838,10 @@ func TestBackfillConversationByPhoneErrorPropagationAndProgressIsolation(t *test
 }
 
 func TestDeepBackfillAndPhoneBackfillStopAtPageLimit(t *testing.T) {
+	saved := deepBackfillMaxPages
+	deepBackfillMaxPages = 8
+	t.Cleanup(func() { deepBackfillMaxPages = saved })
+
 	for _, mode := range []string{"deep", "phone"} {
 		t.Run(mode, func(t *testing.T) {
 			mock := singleInboxMock("c1", "Lisa")
