@@ -6381,6 +6381,9 @@ body::after {
   const outboxPendingActions = new Set();
   const outboxSettledPendingActions = new Map();
   let threadDateDividerTimer = null;
+  let placeholderVerifyRetryTimer = null;
+  let placeholderVerifyRetryFailures = 0;
+  let pendingPlaceholderRetryIDs = new Set();
   let outboxRefreshNeedSeq = 0;
   let outboxFailedGen = 0;
   let outboxRequestID = 0;
@@ -8890,6 +8893,7 @@ body::after {
       if (!r.ok) throw new Error(await responseError(r));
       customTabs = customTabs.filter(t => t.tab_id !== tabId);
       if (currentTab === tabId) currentTab = '';
+      renderTabs();
       await loadConversations();
     } catch (err) {
       console.error('Failed to delete tab:', err);
@@ -10529,9 +10533,9 @@ body::after {
   function formatDateDivider(ms) {
     const d = new Date(ms);
     const now = new Date();
-    const diffDays = Math.floor((now - d) / 86400000);
-    if (diffDays === 0) return 'Today';
-    if (diffDays === 1) return 'Yesterday';
+    if (isSameDay(ms, now.getTime())) return 'Today';
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (isSameDay(ms, yesterday.getTime())) return 'Yesterday';
     return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
   }
 
@@ -11965,6 +11969,10 @@ body::after {
     scheduledMessagesRetryTimer = null;
     clearTimeout(threadDateDividerTimer);
     threadDateDividerTimer = null;
+    clearTimeout(placeholderVerifyRetryTimer);
+    placeholderVerifyRetryTimer = null;
+    placeholderVerifyRetryFailures = 0;
+    pendingPlaceholderRetryIDs = new Set();
     scheduledMessagesRefreshFailures = 0;
     if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
       $scheduledStrip.innerHTML = '';
@@ -13287,9 +13295,9 @@ body::after {
   async function partitionDeletedServerPlaceholders(convoId, candidates, isStaleRequest) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
-    let failedCount = 0;
+    const failedIDs = new Set();
     if (!candidates.length) {
-      return { deletedIDs, verifiedIDs, failedCount, stale: false };
+      return { deletedIDs, verifiedIDs, failedIDs, failedCount: 0, stale: false };
     }
     await Promise.all(candidates.map(async candidate => {
       const id = messageIDString(candidate);
@@ -13300,11 +13308,61 @@ body::after {
           deletedIDs.add(id);
         }
       } catch (err) {
-        failedCount += 1;
+        if (id) failedIDs.add(id);
         console.warn('Placeholder verification failed:', err);
       }
     }));
-    return { deletedIDs, verifiedIDs, failedCount, stale: isStaleRequest() };
+    return { deletedIDs, verifiedIDs, failedIDs, failedCount: failedIDs.size, stale: isStaleRequest() };
+  }
+
+  function schedulePlaceholderVerificationRetry(convoId, threadToken, candidateIDs) {
+    if (!convoId || !candidateIDs || !candidateIDs.size) return;
+    if (activeConvoId !== convoId || activeThreadToken !== threadToken) return;
+    candidateIDs.forEach(id => pendingPlaceholderRetryIDs.add(id));
+    placeholderVerifyRetryFailures = Math.min(placeholderVerifyRetryFailures + 1, 6);
+    const delay = refreshRetryDelayMs(placeholderVerifyRetryFailures);
+    clearTimeout(placeholderVerifyRetryTimer);
+    placeholderVerifyRetryTimer = setTimeout(async () => {
+      placeholderVerifyRetryTimer = null;
+      if (activeConvoId !== convoId || activeThreadToken !== threadToken) return;
+      const retryIDs = pendingPlaceholderRetryIDs;
+      pendingPlaceholderRetryIDs = new Set();
+      const candidates = loadedMessages.filter(m => isTemporaryOutgoingMessage(m) && retryIDs.has(messageIDString(m)));
+      if (!candidates.length) {
+        if (!pendingPlaceholderRetryIDs.size) placeholderVerifyRetryFailures = 0;
+        return;
+      }
+      const { deletedIDs, verifiedIDs, failedIDs, stale } = await partitionDeletedServerPlaceholders(
+        convoId,
+        candidates,
+        () => activeConvoId !== convoId || activeThreadToken !== threadToken,
+      );
+      if (stale) return;
+      deletedIDs.forEach(id => {
+        prunedTempMessageIDs.add(id);
+        verifiedOlderTempMessageIDs.delete(id);
+      });
+      verifiedIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
+      failedIDs.forEach(id => verifiedOlderTempMessageIDs.delete(id));
+      if (deletedIDs.size > 0) {
+        const previousScrollTop = $messagesArea ? $messagesArea.scrollTop : 0;
+        const previousScrollHeight = $messagesArea ? $messagesArea.scrollHeight : 0;
+        loadedMessages = loadedMessages.filter(m => !deletedIDs.has(messageIDString(m)));
+        updateLoadedMessageBounds();
+        renderLoadedMessages({
+          older: false,
+          previousScrollTop,
+          previousScrollHeight,
+          stickToBottom: false,
+        });
+        scheduleThreadDateDividerRefresh();
+      }
+      if (failedIDs.size > 0 || pendingPlaceholderRetryIDs.size > 0) {
+        schedulePlaceholderVerificationRetry(convoId, threadToken, failedIDs.size > 0 ? failedIDs : pendingPlaceholderRetryIDs);
+      } else {
+        placeholderVerifyRetryFailures = 0;
+      }
+    }, delay);
   }
 
   async function loadMessages(convoId, options = {}) {
@@ -13351,6 +13409,7 @@ body::after {
 
     const draftsOutcome = { failed: false };
     let placeholderCheckFailed = false;
+    let failedOlderPlaceholderIDs = null;
     try {
       if (reset) {
         const msgs = await fetchJSON(
@@ -13387,12 +13446,15 @@ body::after {
         const {
           deletedIDs: deletedOlderIDs,
           verifiedIDs: verifiedOlderIDs,
+          failedIDs: olderFailedIDs,
           failedCount: olderCheckFailed,
           stale: olderCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, olderTempCandidates, isStaleRequest);
         if (olderCheckStale) return;
         if (olderCheckFailed > 0) {
           placeholderCheckFailed = true;
+          failedOlderPlaceholderIDs = olderFailedIDs;
+          olderFailedIDs.forEach(id => verifiedOlderTempMessageIDs.delete(id));
         }
         deletedOlderIDs.forEach(id => prunedTempMessageIDs.add(id));
         verifiedOlderIDs.forEach(id => verifiedOlderTempMessageIDs.add(id));
@@ -13432,12 +13494,14 @@ body::after {
         const {
           deletedIDs: deletedBoundaryIDs,
           verifiedIDs: verifiedExistingIDs,
+          failedIDs: boundaryFailedIDs,
           failedCount: boundaryCheckFailed,
           stale: boundaryCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
         if (boundaryCheckFailed > 0) {
           placeholderCheckFailed = true;
+          boundaryFailedIDs.forEach(id => verifiedOlderTempMessageIDs.delete(id));
         }
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
@@ -13482,11 +13546,15 @@ body::after {
         || (!older && !poll)
         || (!older && wasNearBottom);
       if (older && placeholderCheckFailed) {
-        threadRefreshNeedSeq += 1;
-        threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
-        const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
-        threadRetryUntil = Date.now() + retryDelay;
-        scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
+        if (threadSearchMode === 'centered') {
+          schedulePlaceholderVerificationRetry(convoId, threadToken, failedOlderPlaceholderIDs);
+        } else {
+          threadRefreshNeedSeq += 1;
+          threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
+          const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
+          threadRetryUntil = Date.now() + retryDelay;
+          scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
+        }
       } else if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -13688,6 +13756,7 @@ body::after {
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
+      scheduleThreadDateDividerRefresh();
       requestAnimationFrame(() => {
         const el = messageElementByID(messageID);
         if (el) {
