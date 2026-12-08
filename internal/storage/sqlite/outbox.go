@@ -2809,7 +2809,12 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 		}
 	}
 	if !isolatePerRow {
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			rollbackConn(conn)
+			txActive = false
+			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", ctxErr)
+		}
+		if err := commitConn(conn); err != nil {
 			// On a deferred foreign-key violation SQLite leaves the transaction
 			// open and the writer lock held until ROLLBACK runs explicitly.
 			rollbackConn(conn)
@@ -2832,17 +2837,38 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	// error so callers publish accurate health and wake notifications.
 	recovered = RecoveredLeases{}
 	for _, lease := range expired {
+		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
+		}
+		// Re-check inside this transaction because another writer could have
+		// confirmed, canceled, or renewed the lease after the shared
+		// transaction rolled back.
+		var stillCalled bool
+		checkErr := conn.QueryRowContext(ctx, `
+			SELECT transport_called_at_ms IS NOT NULL
+			FROM outbox
+			WHERE rowid = ?
+			  AND state = 'dispatching'
+			  AND lease_expires_at_ms <= ?
+		`, lease.rowID, nowMS).Scan(&stillCalled)
+		if errors.Is(checkErr, sql.ErrNoRows) {
+			rollbackConn(conn)
+			continue
+		}
+		if checkErr != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: recheck outbox lease %q: %w", lease.outboxID, checkErr)
+		}
+		lease.transportCalled = stillCalled
 		if !lease.hasOutboxID && !lease.transportCalled {
+			rollbackConn(conn)
 			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
 				OutboxID:        lease.outboxID,
 				TransportCalled: false,
 				Err:             fmt.Errorf("recover pre-call outbox lease %q: %w: outbox_id is NULL", lease.outboxID, errOutboxRowUnreadable),
 			})
 			continue
-		}
-		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-			rollbackConn(conn)
-			return recovered, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
 		}
 		recoverErr := recoverOutboxLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
 		if recoverErr != nil {
@@ -2857,7 +2883,11 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 			}
 			return recovered, fmt.Errorf("recover expired outbox leases: %w", recoverErr)
 		}
-		if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: %w", ctxErr)
+		}
+		if commitErr := commitConn(conn); commitErr != nil {
 			rollbackConn(conn)
 			if isRowLeaseFailure(commitErr) {
 				recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
@@ -2876,6 +2906,17 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 		}
 	}
 	return recovered, nil
+}
+
+// commitConn executes COMMIT on a pinned connection with an uncanceled context
+// so caller cancellation racing a durable SQLite commit never returns ctx.Err()
+// and hides committed recoveries from dispatch. Callers check ctx.Err() before
+// calling commitConn.
+func commitConn(conn *sql.Conn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := conn.ExecContext(ctx, `COMMIT`)
+	return err
 }
 
 // rollbackConn issues a best-effort ROLLBACK on a pinned connection using an
