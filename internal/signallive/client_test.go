@@ -724,8 +724,6 @@ func TestBridgeSendMediaRequestSanitizesAttachmentFilename(t *testing.T) {
 		{name: "dropped long extension and cut after a space", filename: strings.Repeat("a", 254) + " ." + strings.Repeat("b", 70), want: strings.Repeat("a", 254)},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -736,20 +734,7 @@ func TestBridgeSendMediaRequestSanitizesAttachmentFilename(t *testing.T) {
 			}
 			var attachmentPath string
 			var attachmentContent []byte
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				for _, arg := range args {
-					if strings.HasPrefix(arg, "--attachment=") {
-						attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-						data, readErr := os.ReadFile(attachmentPath)
-						if readErr != nil {
-							return nil, readErr
-						}
-						attachmentContent = data
-						break
-					}
-				}
-				return output, nil
-			}
+			installDaemonMediaSendForTest(bridge, output, &attachmentPath, &attachmentContent)
 
 			if _, err := bridge.SendMediaRequest(
 				"signal:+15551234567",
@@ -789,11 +774,7 @@ func TestBridgeSendMediaStagesSameFilenameInSeparateDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return output, nil
-	}
+	installDaemonMediaSendForTest(bridge, output, nil, nil)
 
 	// The legacy path retains each successful file for local download.
 	first, err := bridge.SendMedia("signal:+15551234567", []byte("first"), "same.pdf", "application/pdf", "", "")
@@ -967,6 +948,29 @@ func TestSentMessageSyncKeepsAttachmentFilesItDidNotStage(t *testing.T) {
 // legacy MediaID trims the path, so a trailing space would leave the stored
 // reference naming a file that does not exist, breaking the local download
 // and leaking the retained copy.
+func installDaemonMediaSendForTest(
+	bridge *Bridge,
+	response json.RawMessage,
+	attachmentPath *string,
+	attachmentContent *[]byte,
+) {
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		if atts, _ := params["attachments"].([]string); len(atts) > 0 {
+			if attachmentPath != nil {
+				*attachmentPath = atts[0]
+			}
+			if attachmentContent != nil {
+				data, err := os.ReadFile(atts[0])
+				if err != nil {
+					return nil, err
+				}
+				*attachmentContent = data
+			}
+		}
+		return response, nil
+	})
+}
+
 func TestLegacySendMediaLongFilenameStaysDownloadableAndCleanable(t *testing.T) {
 	bridge := &Bridge{
 		account:   "+15551230000",
@@ -978,17 +982,8 @@ func TestLegacySendMediaLongFilenameStaysDownloadableAndCleanable(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	var attachmentPath string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		for _, arg := range args {
-			if strings.HasPrefix(arg, "--attachment=") {
-				attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-			}
-		}
-		return output, nil
-	}
+	installDaemonMediaSendForTest(bridge, output, &attachmentPath, nil)
 
 	filename := strings.Repeat("a", 254) + " " + strings.Repeat("b", 10)
 	msg, err := bridge.SendMedia("signal:+15551234567", []byte("pdf-bytes"), filename, "application/pdf", "", "")
