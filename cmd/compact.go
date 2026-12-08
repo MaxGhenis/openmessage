@@ -433,30 +433,46 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 }
 
 // compactReadAttempts bounds how often readCompactFiles reads again after
-// the store changed under it.
-const compactReadAttempts = 5
+// the store changed under it, and compactReadRetryDelay is the pause between
+// tries when an app that is closing the store may be part way through
+// removing its -shm and -wal.
+const (
+	compactReadAttempts   = 5
+	compactReadRetryDelay = 100 * time.Millisecond
+)
 
 var errWALWithoutSHM = errors.New("the store has a write-ahead log but no shared-memory index (-shm), as after an unclean shutdown or a copy; a dry run cannot read it without creating that file, so open and quit OpenMessage once, or run compact --apply")
 
 // readCompactFiles reads the store's page counts and file sizes. It never
 // opens the live store immutable, which would skip SQLite's locks and could
 // read a main file that a checkpoint is rewriting, and, unless mayCreateSHM,
-// it never lets SQLite create a sidecar file:
+// it never asks SQLite to create a sidecar file:
 //   - With no -wal file, or an empty one, every committed page is in the main
 //     file, and the counts come from its header (readStableHeaderFiles).
 //   - With both -wal and -shm, SQLite reads through them with readonly_shm=1,
 //     which takes its usual locks and sees committed WAL frames but opens the
-//     -shm read-only, so it never creates or changes either file.
+//     -shm read-only, so it never creates or changes it.
 //   - A -wal without its -shm cannot be read without creating the -shm. Only
 //     --apply, which holds the instance lock and has ruled out a running
 //     backend, passes mayCreateSHM and lets SQLite create it.
+//
+// One case remains, an app closing the store just as the read opens it: if
+// SQLite finds the -wal gone by the time it has its lock, it creates an empty
+// -wal, which it treats the same as no WAL.
 func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (compactFiles, error) {
-	if exists, err := pathExists(path + "-journal"); err != nil {
+	if hot, err := hotRollbackJournal(path); err != nil {
 		return compactFiles{}, err
-	} else if exists {
-		return compactFiles{}, fmt.Errorf("%s-journal exists, so a write to the store was interrupted; open and quit OpenMessage once, then retry", path)
+	} else if hot {
+		return compactFiles{}, fmt.Errorf("%s-journal holds an interrupted write that SQLite must roll back first; open and quit OpenMessage once, then retry", path)
 	}
 	for attempt := 1; attempt <= compactReadAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return compactFiles{}, ctx.Err()
+			case <-time.After(compactReadRetryDelay):
+			}
+		}
 		walExists, err := pathExists(path + "-wal")
 		if err != nil {
 			return compactFiles{}, err
@@ -480,6 +496,11 @@ func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (comp
 			return compactFiles{}, err
 		}
 		if !shmExists && !mayCreateSHM {
+			// A closing app removes the -shm just before the -wal, so look
+			// again before calling the store unreadable.
+			if attempt < compactReadAttempts {
+				continue
+			}
 			return compactFiles{}, errWALWithoutSHM
 		}
 		query := "mode=ro"

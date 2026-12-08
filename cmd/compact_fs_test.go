@@ -1,11 +1,15 @@
 package cmd
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,10 +41,17 @@ func canonicalTempDir(t *testing.T) string {
 	return dir
 }
 
+// liveWriter is what openLiveWriter wrote: the page count and free-page
+// count the writer sees once its rows are in the WAL.
+type liveWriter struct {
+	pages, freePages int64
+}
+
 // openLiveWriter opens path the way a running app would, with automatic
 // checkpoints off, and writes rows whose pages so far live only in the WAL.
-// It returns the writer and the page count it sees.
-func openLiveWriter(t *testing.T, path string) (*sql.DB, int64) {
+// The rows reuse the bloated store's free pages, so the page count may stay
+// the same while the free-page count falls.
+func openLiveWriter(t *testing.T, path string) (*sql.DB, liveWriter) {
 	t.Helper()
 	writer, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -61,25 +72,101 @@ func openLiveWriter(t *testing.T, path string) (*sql.DB, int64) {
 			t.Fatalf("insert: %v", err)
 		}
 	}
-	var pages int64
-	if err := writer.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
+	var live liveWriter
+	if err := writer.QueryRow(`PRAGMA page_count`).Scan(&live.pages); err != nil {
 		t.Fatalf("page_count: %v", err)
 	}
-	return writer, pages
+	if err := writer.QueryRow(`PRAGMA freelist_count`).Scan(&live.freePages); err != nil {
+		t.Fatalf("freelist_count: %v", err)
+	}
+	return writer, live
 }
 
-// A dry run beside a live writer reads the pages that so far live only in
-// the WAL, through the writer's own -wal and -shm, and creates no file.
+// requireWALOnlyWrites fails the test unless the writer's view differs from
+// the main file's, so a read that saw only the main file would be caught.
+func requireWALOnlyWrites(t *testing.T, mainOnly compactFiles, live liveWriter) {
+	t.Helper()
+	if live.freePages >= mainOnly.FreePages {
+		t.Fatalf("writer sees %d free pages, want fewer than the main file's %d", live.freePages, mainOnly.FreePages)
+	}
+}
+
+func sameAsLiveWriter(stats *compactFiles, live liveWriter) bool {
+	return stats != nil && stats.Pages == live.pages && stats.FreePages == live.freePages
+}
+
+const liveWriterHelperEnv = "OPENMESSAGE_COMPACT_LIVE_WRITER"
+
+// TestLiveWriterHelperProcess is not a test on its own: startLiveWriterProcess
+// runs it in a child process, so the dry run meets a writer in another
+// process, which has its own file locks and maps the -shm itself, as the app
+// does. It writes, prints "ready <pages> <free pages>", and holds the store
+// open until its stdin closes.
+func TestLiveWriterHelperProcess(t *testing.T) {
+	path := os.Getenv(liveWriterHelperEnv)
+	if path == "" {
+		t.Skip("run by startLiveWriterProcess")
+	}
+	writer, live := openLiveWriter(t, path)
+	fmt.Printf("ready %d %d\n", live.pages, live.freePages)
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	writer.Close()
+}
+
+// startLiveWriterProcess starts TestLiveWriterHelperProcess on path and
+// waits until its rows are in the WAL. The child closes the store when the
+// test ends.
+func startLiveWriterProcess(t *testing.T, path string) liveWriter {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLiveWriterHelperProcess$", "-test.count=1")
+	cmd.Env = append(os.Environ(), liveWriterHelperEnv+"="+path)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		_, _ = io.Copy(io.Discard, stdout)
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("live writer process: %v\n%s", err, stderr.String())
+		}
+	})
+	lines := bufio.NewScanner(stdout)
+	for lines.Scan() {
+		var live liveWriter
+		if _, err := fmt.Sscanf(lines.Text(), "ready %d %d", &live.pages, &live.freePages); err == nil {
+			return live
+		}
+	}
+	stdin.Close()
+	_ = cmd.Wait()
+	t.Fatalf("live writer process never became ready: %v\n%s", lines.Err(), stderr.String())
+	return liveWriter{}
+}
+
+// A dry run beside a live writer in another process reads the pages that so
+// far live only in the WAL, through the writer's own -wal and -shm, and
+// creates or changes no file.
 func TestCompactDryRunReadsALiveWALWithoutCreatingFiles(t *testing.T) {
 	dataDir, _ := buildBloatedLegacyStore(t)
 	path := filepath.Join(dataDir, legacyDatabaseName)
 	mainOnly := legacyStoreStats(t, path)
-	_, livePages := openLiveWriter(t, path)
-	if livePages <= mainOnly.Pages {
-		t.Fatalf("writer sees %d pages, want more than the main file's %d", livePages, mainOnly.Pages)
-	}
+	live := startLiveWriterProcess(t, path)
+	requireWALOnlyWrites(t, mainOnly, live)
 	entries := dirEntries(t, dataDir)
-	mainFile := fileSHA256(t, path)
+	sums := map[string]string{}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		sums[suffix] = fileSHA256(t, path+suffix)
+	}
 
 	deps := testCompactDependencies(t)
 	deps.httpClient = answeringBackend()
@@ -87,14 +174,16 @@ func TestCompactDryRunReadsALiveWALWithoutCreatingFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
-	if out.Before == nil || out.Before.Pages != livePages || out.Before.WALBytes == 0 {
-		t.Fatalf("dry run Before = %+v, want the writer's %d pages and a non-empty WAL", out.Before, livePages)
+	if !sameAsLiveWriter(out.Before, live) || out.Before.WALBytes == 0 {
+		t.Fatalf("dry run Before = %+v, want the writer's %+v and a non-empty WAL", out.Before, live)
 	}
 	if got := dirEntries(t, dataDir); !slices.Equal(got, entries) {
 		t.Errorf("dry run changed the data directory: %v -> %v", entries, got)
 	}
-	if fileSHA256(t, path) != mainFile {
-		t.Error("dry run changed the main file")
+	for suffix, sum := range sums {
+		if fileSHA256(t, path+suffix) != sum {
+			t.Errorf("dry run changed %s", path+suffix)
+		}
 	}
 }
 
@@ -104,7 +193,9 @@ func TestCompactDryRunReadsALiveWALWithoutCreatingFiles(t *testing.T) {
 func TestCompactDryRunRefusesAWALWithoutItsSHM(t *testing.T) {
 	sourceDir, _ := buildBloatedLegacyStore(t)
 	source := filepath.Join(sourceDir, legacyDatabaseName)
-	writer, livePages := openLiveWriter(t, source)
+	mainOnly := legacyStoreStats(t, source)
+	writer, live := openLiveWriter(t, source)
+	requireWALOnlyWrites(t, mainOnly, live)
 	dataDir := t.TempDir()
 	path := filepath.Join(dataDir, legacyDatabaseName)
 	for _, suffix := range []string{"", "-wal"} {
@@ -131,8 +222,8 @@ func TestCompactDryRunRefusesAWALWithoutItsSHM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact --apply: %v", err)
 	}
-	if !out.Applied || out.Before == nil || out.Before.Pages != livePages {
-		t.Fatalf("compact --apply = %+v, want it applied over the WAL's %d pages", out, livePages)
+	if !out.Applied || !sameAsLiveWriter(out.Before, live) {
+		t.Fatalf("compact --apply = %+v, want it applied over the WAL's %+v", out, live)
 	}
 }
 
@@ -141,7 +232,9 @@ func TestCompactDryRunRefusesAWALWithoutItsSHM(t *testing.T) {
 func TestCompactDryRunReadsALeftoverWALAndSHMWithoutChangingThem(t *testing.T) {
 	sourceDir, _ := buildBloatedLegacyStore(t)
 	source := filepath.Join(sourceDir, legacyDatabaseName)
-	writer, livePages := openLiveWriter(t, source)
+	mainOnly := legacyStoreStats(t, source)
+	writer, live := openLiveWriter(t, source)
+	requireWALOnlyWrites(t, mainOnly, live)
 	dataDir := t.TempDir()
 	path := filepath.Join(dataDir, legacyDatabaseName)
 	for _, suffix := range []string{"", "-wal", "-shm"} {
@@ -164,8 +257,8 @@ func TestCompactDryRunReadsALeftoverWALAndSHMWithoutChangingThem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
-	if out.Before == nil || out.Before.Pages != livePages {
-		t.Fatalf("dry run Before = %+v, want the WAL's %d pages", out.Before, livePages)
+	if !sameAsLiveWriter(out.Before, live) {
+		t.Fatalf("dry run Before = %+v, want the WAL's %+v", out.Before, live)
 	}
 	if got := dirEntries(t, dataDir); !slices.Equal(got, entries) {
 		t.Errorf("dry run changed the data directory: %v -> %v", entries, got)
@@ -346,5 +439,37 @@ func TestCompactStopsWhenTheBackupDirectoryIsReplaced(t *testing.T) {
 	}
 	if fileSHA256(t, path) != store {
 		t.Error("compact changed the store after the swap")
+	}
+}
+
+// Only a hot rollback journal stops compact: SQLite ignores a -journal that
+// is empty or starts with a zero byte, as a finished transaction can leave
+// one, so compact reads past it.
+func TestCompactReadsPastAColdRollbackJournal(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	want := legacyStoreStats(t, path)
+	for name, contents := range map[string][]byte{
+		"empty":             {},
+		"zeroed header":     make([]byte, 512),
+		"hot (nonzero 1st)": append([]byte{0xd9}, make([]byte, 511)...),
+	} {
+		if err := os.WriteFile(path+"-journal", contents, 0o600); err != nil {
+			t.Fatalf("%s: write journal: %v", name, err)
+		}
+		hot := len(contents) > 0 && contents[0] != 0
+		if got, err := hotRollbackJournal(path); err != nil || got != hot {
+			t.Errorf("%s: hotRollbackJournal() = %v, %v; want %v", name, got, err, hot)
+		}
+		got, err := readCompactFiles(context.Background(), path, false)
+		if hot {
+			if err == nil {
+				t.Errorf("%s: readCompactFiles() read past a hot journal", name)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("%s: readCompactFiles() = %+v, %v; want %+v", name, got, err, want)
+		}
 	}
 }

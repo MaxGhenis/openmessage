@@ -34,13 +34,28 @@ func (d *noFollowDir) Close() error {
 	return err
 }
 
-func openDirNoFollowAt(dirfd int, name string) (int, error) {
+// The calls on raw descriptors below retry on EINTR, as the os package does:
+// on FUSE and network filesystems a signal can interrupt them even though Go
+// installs its signal handlers with SA_RESTART.
+func ignoringEINTR(call func() error) error {
 	for {
-		fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err := call(); !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func openatIgnoringEINTR(dirfd int, name string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := unix.Openat(dirfd, name, flags, mode)
 		if !errors.Is(err, unix.EINTR) {
 			return fd, err
 		}
 	}
+}
+
+func openDirNoFollowAt(dirfd int, name string) (int, error) {
+	return openatIgnoringEINTR(dirfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }
 
 // errCreateBackupPath marks a failure to create a directory or file for the
@@ -59,7 +74,7 @@ func openTrustedDir(path string, create bool) (*noFollowDir, error) {
 		return nil, fmt.Errorf("backup directory %s is not an absolute clean path", path)
 	}
 	euid := uint32(os.Geteuid())
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := openatIgnoringEINTR(unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open backup ancestor directory /: %w", err)
 	}
@@ -75,7 +90,7 @@ func openTrustedDir(path string, create bool) (*noFollowDir, error) {
 		next := filepath.Join(cur.path, elem)
 		childFd, err := openDirNoFollowAt(cur.fd, elem)
 		if errors.Is(err, unix.ENOENT) && create {
-			if mkErr := unix.Mkdirat(cur.fd, elem, 0o700); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+			if mkErr := ignoringEINTR(func() error { return unix.Mkdirat(cur.fd, elem, 0o700) }); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
 				cur.Close()
 				return nil, fmt.Errorf("%w backup parent directory %s: %w", errCreateBackupPath, next, mkErr)
 			}
@@ -99,7 +114,7 @@ func openTrustedDir(path string, create bool) (*noFollowDir, error) {
 // the current user or root. Even with the sticky bit, a foreign non-root
 // owner could rename or replace entries inside it.
 func (d *noFollowDir) checkTrusted(euid uint32) error {
-	if err := unix.Fstat(d.fd, &d.stat); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fstat(d.fd, &d.stat) }); err != nil {
 		return fmt.Errorf("stat backup ancestor directory %s: %w", d.path, err)
 	}
 	mode := uint32(d.stat.Mode)
@@ -142,7 +157,7 @@ func createBackupDestination(backupDir string) (*backupDestination, error) {
 	}
 	defer parent.Close()
 	base := filepath.Base(backupDir)
-	if err := unix.Mkdirat(parent.fd, base, 0o700); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Mkdirat(parent.fd, base, 0o700) }); err != nil {
 		if errors.Is(err, unix.EEXIST) {
 			return nil, errBackupDirExists
 		}
@@ -153,7 +168,7 @@ func createBackupDestination(backupDir string) (*backupDestination, error) {
 		return nil, fmt.Errorf("%w backup directory %s: open: %w", errCreateBackupPath, backupDir, err)
 	}
 	dest := &backupDestination{dir: &noFollowDir{fd: fd, path: backupDir}, fileFd: -1, filePath: filepath.Join(backupDir, legacyDatabaseName)}
-	if err := unix.Fchmod(fd, 0o700); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fchmod(fd, 0o700) }); err != nil {
 		dest.Close()
 		return nil, fmt.Errorf("%w backup directory %s: secure: %w", errCreateBackupPath, backupDir, err)
 	}
@@ -161,17 +176,17 @@ func createBackupDestination(backupDir string) (*backupDestination, error) {
 		dest.Close()
 		return nil, err
 	}
-	fileFd, err := unix.Openat(fd, legacyDatabaseName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fileFd, err := openatIgnoringEINTR(fd, legacyDatabaseName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		dest.Close()
 		return nil, fmt.Errorf("%w backup file %s: %w", errCreateBackupPath, dest.filePath, err)
 	}
 	dest.fileFd = fileFd
-	if err := unix.Fchmod(fileFd, 0o600); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fchmod(fileFd, 0o600) }); err != nil {
 		dest.Close()
 		return nil, fmt.Errorf("%w backup file %s: secure: %w", errCreateBackupPath, dest.filePath, err)
 	}
-	if err := unix.Fstat(fileFd, &dest.fileStat); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fstat(fileFd, &dest.fileStat) }); err != nil {
 		dest.Close()
 		return nil, fmt.Errorf("%w backup file %s: stat: %w", errCreateBackupPath, dest.filePath, err)
 	}
@@ -198,13 +213,13 @@ func (d *backupDestination) verify() error {
 	if dir.stat.Dev != d.dir.stat.Dev || dir.stat.Ino != d.dir.stat.Ino {
 		return fmt.Errorf("%s was replaced during compaction", d.dir.path)
 	}
-	fd, err := unix.Openat(dir.fd, legacyDatabaseName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := openatIgnoringEINTR(dir.fd, legacyDatabaseName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open %s without following symlinks: %w", d.filePath, err)
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {
 		return fmt.Errorf("stat %s: %w", d.filePath, err)
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Dev != d.fileStat.Dev || st.Ino != d.fileStat.Ino {
@@ -220,7 +235,7 @@ func (d *backupDestination) verifyWritten() error {
 		return err
 	}
 	var st unix.Stat_t
-	if err := unix.Fstat(d.fileFd, &st); err != nil {
+	if err := ignoringEINTR(func() error { return unix.Fstat(d.fileFd, &st) }); err != nil {
 		return fmt.Errorf("stat %s: %w", d.filePath, err)
 	}
 	if st.Size == 0 {
@@ -271,7 +286,7 @@ func sqliteHeaderStats(header []byte, fileSize int64) (db.StorageStats, error) {
 
 // readStableHeaderFiles reads compactFiles from the main file's header for a
 // store whose WAL is absent or empty, so that every committed page is in the
-// main file. It reports stable=false if the WAL gained frames, a rollback
+// main file. It reports stable=false if the WAL gained frames, a hot rollback
 // journal appeared, or the main file changed (inode, size or modification
 // time) while it read, as a writer or a checkpoint would leave it; the caller
 // then reads again. afterRead runs between the read and the second look;
@@ -300,7 +315,7 @@ func readStableHeaderFiles(path string, afterRead func()) (files compactFiles, s
 	if walBytes, err := fileSizeOrZero(path + "-wal"); err != nil || walBytes != 0 {
 		return compactFiles{}, false, err
 	}
-	if exists, err := pathExists(path + "-journal"); err != nil || exists {
+	if hot, err := hotRollbackJournal(path); err != nil || hot {
 		return compactFiles{}, false, err
 	}
 	after, err := os.Lstat(path)
@@ -318,6 +333,30 @@ func readStableHeaderFiles(path string, afterRead func()) (files compactFiles, s
 		FreeBytes:  stats.FreeBytes(),
 		AutoVacuum: stats.AutoVacuum.String(),
 	}, true, nil
+}
+
+// hotRollbackJournal reports whether path-journal holds a transaction that
+// SQLite would roll back before reading the store: like SQLite's own test, a
+// journal that is missing, empty or starts with a zero byte is not hot, and
+// SQLite leaves such a file alone.
+func hotRollbackJournal(path string) (bool, error) {
+	f, err := os.Open(path + "-journal")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var first [1]byte
+	n, err := f.Read(first[:])
+	if n == 0 {
+		if err == nil || errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return first[0] != 0, nil
 }
 
 func pathExists(path string) (bool, error) {

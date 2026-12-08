@@ -850,7 +850,11 @@ func TestCompactSwitchesAFullStoreOnlyAfterTheRewrite(t *testing.T) {
 
 // A pass canceled in the middle of its transaction returns only after
 // SQLite has let go of the write lock, so the moment ReclaimFreePages
-// returns, another connection can begin a write without waiting.
+// returns, another connection can begin a write without waiting. This
+// guards the guarantee more than it proves it: without the pinned
+// connection, database/sql's asynchronous rollback can still finish before
+// the next BEGIN, so the old code fails this test only when it loses that
+// race.
 func TestReclaimFreePagesReleasesTheWriteLockWhenCanceledMidPass(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "messages.db")
 	store, err := New(path)
