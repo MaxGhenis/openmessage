@@ -183,6 +183,123 @@ func TestSubmitTextRejectsCrossConversationReplyAsUnavailable(t *testing.T) {
 	}
 }
 
+func TestMirrorReplyTargetPreservesIncomingSignalSender(t *testing.T) {
+	ctx := context.Background()
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice",
+		SourcePlatform: "signal",
+		LastMessageTS:  1_900_000_000_000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	legacyID := "signal:f48818f15483f503bb133d92360ca8e2fbd8287e"
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      legacyID,
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Alice",
+		SenderNumber:   "+15551234567",
+		Body:           "incoming signal message",
+		TimestampMS:    1_900_000_000_123,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	mirroredID, err := MirrorReplyTarget(legacy, v2, legacyID)
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(): %v", err)
+	}
+	msgRepo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	msg, err := msgRepo.GetMessage(ctx, mirroredID)
+	if err != nil {
+		t.Fatalf("GetMessage(): %v", err)
+	}
+	if msg.SenderIdentityID == nil {
+		t.Fatalf("mirrored incoming Signal message has nil SenderIdentityID, want sender preserved")
+	}
+	ident, err := v2.GetIdentity(*msg.SenderIdentityID)
+	if err != nil {
+		t.Fatalf("GetIdentity(): %v", err)
+	}
+	if ident.CanonicalValue != "+15551234567" {
+		t.Fatalf("mirrored sender canonical value = %q, want +15551234567", ident.CanonicalValue)
+	}
+}
+
+func TestMirrorReplyTargetDoesNotOverwriteExistingSenderIdentity(t *testing.T) {
+	ctx := context.Background()
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice",
+		SourcePlatform: "signal",
+		LastMessageTS:  1_900_000_000_000,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, v2, "signal:+15551234567"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	if err := v2.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "existing-alice-id",
+		AccountID:      "signal-primary",
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15551234567",
+		RawValue:       "+15551234567",
+		DisplayName:    "Alice Current Name",
+		IsSelf:         false,
+		MetadataJSON:   `{"custom":"keep"}`,
+		CreatedAtMS:    1_900_000_000_000,
+		UpdatedAtMS:    1_900_000_000_000,
+	}); err != nil {
+		t.Fatalf("UpsertIdentity(): %v", err)
+	}
+	legacyID := "signal:a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      legacyID,
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Old Historical Name",
+		SenderNumber:   "+15551234567",
+		Body:           "older message",
+		TimestampMS:    1_900_000_000_123,
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	mirroredID, err := MirrorReplyTarget(legacy, v2, legacyID)
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(): %v", err)
+	}
+	msgRepo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	msg, err := msgRepo.GetMessage(ctx, mirroredID)
+	if err != nil {
+		t.Fatalf("GetMessage(): %v", err)
+	}
+	if msg.SenderIdentityID == nil || *msg.SenderIdentityID != "existing-alice-id" {
+		t.Fatalf("SenderIdentityID = %v, want existing-alice-id", msg.SenderIdentityID)
+	}
+	ident, err := v2.GetIdentity("existing-alice-id")
+	if err != nil {
+		t.Fatalf("GetIdentity(): %v", err)
+	}
+	if ident.DisplayName != "Alice Current Name" || ident.MetadataJSON != `{"custom":"keep"}` {
+		t.Fatalf("existing identity was overwritten: %+v", ident)
+	}
+}
+
 var dbMessageForSubmitTest = db.Message{
 	MessageID:      "google-parent",
 	ConversationID: "google-chat",

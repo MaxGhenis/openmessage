@@ -308,7 +308,7 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
-	replyTo, code, err := s.replyRefForLease(ctx, item, message)
+	replyTo, replySend, replyDeleted, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -317,6 +317,46 @@ func (s *MessageService) dispatchTextLease(ctx context.Context, outboxLease sqli
 			code,
 			err,
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if replyDeleted {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetDeletedCode,
+			fmt.Errorf("the message this reply targets (%s) was deleted", *message.ReplyToRemoteID),
+		)
+	}
+	if replySend != nil && replySend.progress == sendUnsent {
+		if err := s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			sqlite.ReplyTargetUnsentCode,
+			fmt.Errorf(
+				"the message this reply targets has not been sent yet (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
+			s.unsentTargetRetryAt(replySend.row),
+		); err != nil {
+			return err
+		}
+		s.wakeIfSendChanged(ctx, replySend.row)
+		return nil
+	}
+	if replySend != nil && replySend.progress == sendNeverSent {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetNeverSentCode,
+			fmt.Errorf(
+				"the message this reply targets was never sent (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
 		)
 	}
 
@@ -482,7 +522,7 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
 		)
 	}
-	replyTo, code, err := s.replyRefForLease(ctx, item, message)
+	replyTo, replySend, replyDeleted, code, err := s.replyRefForLease(ctx, item, message)
 	if err != nil {
 		return s.markPreCallFailure(
 			ctx,
@@ -491,6 +531,46 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 			code,
 			err,
 			s.clock.Now().Add(s.retryDelay),
+		)
+	}
+	if replyDeleted {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetDeletedCode,
+			fmt.Errorf("the message this reply targets (%s) was deleted", *message.ReplyToRemoteID),
+		)
+	}
+	if replySend != nil && replySend.progress == sendUnsent {
+		if err := s.markPreCallFailure(
+			ctx,
+			item,
+			string(bridge.FailureTransient),
+			sqlite.ReplyTargetUnsentCode,
+			fmt.Errorf(
+				"the message this reply targets has not been sent yet (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
+			s.unsentTargetRetryAt(replySend.row),
+		); err != nil {
+			return err
+		}
+		s.wakeIfSendChanged(ctx, replySend.row)
+		return nil
+	}
+	if replySend != nil && replySend.progress == sendNeverSent {
+		return s.rejectPreCall(
+			ctx,
+			item,
+			string(bridge.FailureUnsupported),
+			replyTargetNeverSentCode,
+			fmt.Errorf(
+				"the message this reply targets was never sent (its send %s is %s)",
+				replySend.row.OutboxID,
+				replySend.row.State,
+			),
 		)
 	}
 
@@ -1005,6 +1085,14 @@ func (s *MessageService) targetRefForLease(
 // reactionTargetNeverSentCode is the error code of a reaction rejected before
 // the transport call because its target's send was canceled or rejected.
 const reactionTargetNeverSentCode = "reaction_target_never_sent"
+
+// replyTargetNeverSentCode is the error code of a reply rejected before the
+// transport call because its quoted message's send was canceled or rejected.
+const replyTargetNeverSentCode = "reply_target_never_sent"
+
+// replyTargetDeletedCode is the error code of a reply rejected before the
+// transport call because its quoted message was deleted after enqueue.
+const replyTargetDeletedCode = "reply_target_deleted"
 
 // provisionalTargetWindow is how long after its send went out an own message
 // still named by that send's request ID may yet be renamed by the echo that

@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,6 +15,9 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
@@ -56,7 +61,10 @@ func sendMessageTool(v2Enabled ...bool) mcp.Tool {
 	}
 	if v2Requested(v2Enabled) {
 		options[0] = mcp.WithDescription(description + v2DeliveryDescription)
-		options = append(options, mcp.WithString("idempotency_key", mcp.Description(v2IdempotencyDescription)))
+		options = append(options,
+			mcp.WithString("reply_to_id", mcp.Description(sendMessageReplyToIDDescription)),
+			mcp.WithString("idempotency_key", mcp.Description(v2IdempotencyDescription)),
+		)
 	}
 	options = append(options,
 		mcp.WithDestructiveHintAnnotation(false),
@@ -64,6 +72,17 @@ func sendMessageTool(v2Enabled ...bool) mcp.Tool {
 	)
 	return mcp.NewTool("send_message", options...)
 }
+
+// sendMessageReplyToIDDescription documents reply_to_id on the v2
+// send_message descriptor. send_message finds its conversation from the
+// recipient, so the reply target must belong to that thread.
+const sendMessageReplyToIDDescription = "Optional message_id of the message to quote-reply to, as get_conversation and search_messages return it. It must name a message of the thread this send goes to (this recipient on this platform); the app refuses any other ID as reply_target_unavailable and sends nothing. Prefer send_to_conversation for a reply in a thread you already have. SMS/RCS replies are refused here because resolving a thread from a phone number could create or pick the wrong thread before checking the reply target, and the legacy send route refuses every reply_to_id; neither drops it."
+
+// directSMSReplyRefusal is why send_message refuses reply_to_id over SMS/RCS.
+// Resolving a thread from a phone number could ask the phone to get or create
+// a thread or match an unintended thread before the outbox checks the reply
+// target against it. send_to_conversation names the thread up front.
+const directSMSReplyRefusal = "Message NOT sent: send_message can't quote-reply over SMS/RCS. Resolving a thread from a phone number would happen before checking the reply target against that thread. Use send_to_conversation with reply_to_id and the conversation_id that get_conversation or search_messages gave for the message."
 
 func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHandlerFunc {
 	v2 := activeV2(v2Options)
@@ -79,6 +98,10 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 		if message == "" {
 			return errorResult("message is required"), nil
 		}
+		replyToID, err := replyToIDArg(args)
+		if err != nil {
+			return errorResult(err.Error()), nil
+		}
 
 		switch platform {
 		case "whatsapp":
@@ -88,6 +111,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			if v2 != nil {
 				targetID := conversationID
+				if replyToID != "" {
+					if v2.V2Primary {
+						existing, err := v2read.New(v2.V2Store).GetConversation(conversationID)
+						if err != nil {
+							if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
+								return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+							}
+							return errorResult(fmt.Sprintf("resolve whatsapp conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+						targetID = existing.ConversationID
+					} else {
+						existing, err := a.Store.GetConversation(conversationID)
+						if err != nil {
+							return errorResult(fmt.Sprintf("resolve whatsapp conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+					}
+					return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+				}
 				if v2.V2Primary {
 					var participants []v2wire.ParticipantSeed
 					if !isGroup {
@@ -110,7 +157,10 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				} else if err := ensureDirectConversationExists(a, conversationID, "whatsapp", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, targetID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+			}
+			if replyToID != "" {
+				return errorResult(legacyReplyRefusal), nil
 			}
 			msg, err := sendWhatsAppText(a, conversationID, message, "")
 			if err != nil {
@@ -139,6 +189,30 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			}
 			if v2 != nil {
 				targetID := conversationID
+				if replyToID != "" {
+					if v2.V2Primary {
+						existing, err := v2read.New(v2.V2Store).GetConversation(conversationID)
+						if err != nil {
+							if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqlite.ErrNotFound) {
+								return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+							}
+							return errorResult(fmt.Sprintf("resolve signal conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+						targetID = existing.ConversationID
+					} else {
+						existing, err := a.Store.GetConversation(conversationID)
+						if err != nil {
+							return errorResult(fmt.Sprintf("resolve signal conversation: %v", err)), nil
+						}
+						if existing == nil {
+							return replyTargetUnavailableResult(conversationID, replyToID, ""), nil
+						}
+					}
+					return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+				}
 				if v2.V2Primary {
 					var participants []v2wire.ParticipantSeed
 					if !isGroup && number != "" {
@@ -158,7 +232,10 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				} else if err := ensureDirectConversationExists(a, conversationID, "signal", name, number, isGroup, time.Now().UnixMilli()); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, targetID, message), nil
+				return submitV2Text(ctx, a, v2, args, targetID, message, replyToID), nil
+			}
+			if replyToID != "" {
+				return errorResult(legacyReplyRefusal), nil
 			}
 			msg, err := sendSignalText(a, conversationID, message, "")
 			if err != nil {
@@ -188,6 +265,12 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
 			}
+			if replyToID != "" {
+				if v2 == nil {
+					return errorResult(legacyReplyRefusal), nil
+				}
+				return errorResult(directSMSReplyRefusal), nil
+			}
 			conv, err := getOrCreateGoogleConversation(a, recipient)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
@@ -209,7 +292,8 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 				} else if err := upsertGoogleConversation(a, conv); err != nil {
 					return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
 				}
-				return submitV2Text(ctx, a, v2, args, targetID, message), nil
+				// No reply here: the route refused reply_to_id above.
+				return submitV2Text(ctx, a, v2, args, targetID, message, ""), nil
 			}
 			if err := upsertGoogleConversation(a, conv); err != nil {
 				return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
@@ -313,14 +397,29 @@ func canonicalSignalDirectConversation(recipient string) (conversationID, name, 
 		}
 		return "signal-group:" + groupID, groupID, "", true, nil
 	case strings.HasPrefix(raw, "signal:"):
-		address := strings.TrimSpace(strings.TrimPrefix(raw, "signal:"))
+		address := normalizeSignalDirectAddress(strings.TrimPrefix(raw, "signal:"))
 		if address == "" {
 			return "", "", "", false, fmt.Errorf("signal recipient is required")
 		}
 		return "signal:" + address, address, address, false, nil
 	default:
-		return "signal:" + raw, raw, raw, false, nil
+		address := normalizeSignalDirectAddress(raw)
+		if address == "" {
+			return "", "", "", false, fmt.Errorf("signal recipient is required")
+		}
+		return "signal:" + address, address, address, false, nil
 	}
+}
+
+func normalizeSignalDirectAddress(raw string) string {
+	address := strings.TrimSpace(raw)
+	if address == "" {
+		return ""
+	}
+	if key, err := v2keys.IdentityKey("", "signal", address); err == nil && (key.Kind == "e164" || key.Kind == "signal_aci") {
+		return key.Canonical
+	}
+	return address
 }
 
 func ensureDirectConversationExists(a *app.App, conversationID, platform, name, number string, isGroup bool, ts int64) error {

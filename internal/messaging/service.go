@@ -1217,6 +1217,12 @@ func validateMarkReadCommand(cmd MarkReadCommand) error {
 	return nil
 }
 
+// TextPayloadHash returns the canonical payload digest recorded for a text
+// send with body and optional v2 replyToMessageID.
+func TextPayloadHash(body, replyToMessageID string) (string, error) {
+	return textPayloadHash(body, replyToMessageID)
+}
+
 func textPayloadHash(body, replyToMessageID string) (string, error) {
 	payload, err := json.Marshal(struct {
 		Body             string `json:"body"`
@@ -1227,6 +1233,24 @@ func textPayloadHash(body, replyToMessageID string) (string, error) {
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// MediaPayloadHash returns the canonical payload digest recorded for a media
+// send, applying the same MIME and filename normalization as SendMedia.
+func MediaPayloadHash(
+	blobHash string,
+	size int64,
+	mime string,
+	filename string,
+	caption string,
+	replyToMessageID string,
+) (string, error) {
+	mime = strings.TrimSpace(mime)
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	filename = strings.TrimSpace(filename)
+	return mediaPayloadHash(blobHash, size, mime, filename, caption, replyToMessageID)
 }
 
 func mediaPayloadHash(

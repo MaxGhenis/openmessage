@@ -258,6 +258,237 @@ func TestSubmitTextV2ValidatesReplyTargetByV2MessageID(t *testing.T) {
 	}
 }
 
+func TestSubmitTextV2RejectsCanceledReplyTarget(t *testing.T) {
+	ctx := context.Background()
+	v2 := openV2TestStore(t)
+	seedNativeConversation(t, v2, "signal-primary", "conversation-a")
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		"signal-primary": {TextSend: true},
+	}}
+	service := newSubmitTestService(t, v2, registry, nil)
+	deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+	// Queue an optimistic send and cancel it so it was never sent.
+	queued, err := SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "never sent",
+		IdempotencyKey: "send-to-cancel",
+		NotBefore:      time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(initial): %v", err)
+	}
+	if _, err := service.Cancel(ctx, queued.OutboxID); err != nil {
+		t.Fatalf("Cancel(): %v", err)
+	}
+
+	_, err = SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "reply to canceled",
+		ReplyToID:      queued.LocalMessageID,
+		IdempotencyKey: "reply-canceled",
+	})
+	if !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("SubmitTextV2(reply to canceled) error = %v, want ErrReplyTargetUnavailable", err)
+	}
+}
+
+func TestSubmitV2UnavailableReplyValidatesCompletePayloadHash(t *testing.T) {
+	ctx := context.Background()
+	v2 := openV2TestStore(t)
+	seedNativeConversation(t, v2, "native-account", "conversation-a")
+	seedNativeConversation(t, v2, "native-account", "conversation-b")
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID:       "target-a",
+		ConversationID:  "conversation-a",
+		AccountID:       "native-account",
+		RemoteMessageID: "remote-a",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "target A",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    1_900_000_000_000,
+	})
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID:       "target-b",
+		ConversationID:  "conversation-b",
+		AccountID:       "native-account",
+		RemoteMessageID: "remote-b",
+		Direction:       sqlite.MessageDirectionIncoming,
+		Body:            "target B",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    1_900_000_000_001,
+	})
+	registry := submitTestRegistry{caps: map[string]bridge.CapabilitySet{
+		"native-account": {TextSend: true, MediaSend: true},
+	}}
+	blobs, err := blob.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("blob.New(): %v", err)
+	}
+	service := newSubmitTestService(t, v2, registry, blobs)
+	deps := NativeDeps{V2: v2, Service: service, Registry: registry}
+
+	// 1. Text reply to A, then reuse key + body with different missing/cross-thread target -> conflict.
+	firstText, err := SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "same body",
+		ReplyToID:      "target-a",
+		IdempotencyKey: "idem-text-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(first): %v", err)
+	}
+	for _, wrongTarget := range []string{"missing-target", "target-b"} {
+		_, err := SubmitTextV2(ctx, deps, TextInput{
+			ConversationID: "conversation-a",
+			Body:           "same body",
+			ReplyToID:      wrongTarget,
+			IdempotencyKey: "idem-text-key",
+		})
+		if !errors.Is(err, messaging.ErrIdempotencyConflict) {
+			t.Fatalf("SubmitTextV2(wrong target %q) = %v, want ErrIdempotencyConflict", wrongTarget, err)
+		}
+	}
+
+	// 2. Media reply to A, then delete target A: identical retry deduplicates, changed bytes/MIME/filename/target conflict.
+	firstMedia, err := SubmitMediaV2(ctx, deps, MediaInput{
+		ConversationID: "conversation-a",
+		Content:        bytes.NewReader([]byte("image-bytes-v1")),
+		Filename:       "photo.png",
+		MIME:           "image/png",
+		Caption:        "same caption",
+		ReplyToID:      "target-a",
+		IdempotencyKey: "idem-media-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(first): %v", err)
+	}
+	msgRepo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	if _, err := msgRepo.AppendInbox(ctx, sqlite.InboxRecord{
+		InboxID:      "inbox-delete-target-a",
+		AccountID:    "native-account",
+		Generation:   1,
+		DedupeKey:    "inbox-delete-target-a",
+		Codec:        "test",
+		CodecVersion: 1,
+		Payload:      []byte("{}"),
+	}); err != nil {
+		t.Fatalf("AppendInbox(delete): %v", err)
+	}
+	if err := msgRepo.ProjectMessage(ctx, sqlite.MessageProjection{
+		InboxID: "inbox-delete-target-a",
+		Message: sqlite.Message{
+			MessageID:       "target-a",
+			ConversationID:  "conversation-a",
+			AccountID:       "native-account",
+			RemoteMessageID: "remote-a",
+			Direction:       sqlite.MessageDirectionIncoming,
+			Body:            "",
+			State:           sqlite.MessageStateDeleted,
+			OccurredAtMS:    1_900_000_000_000,
+		},
+	}); err != nil {
+		t.Fatalf("ProjectMessage(delete target-a): %v", err)
+	}
+
+	// Identical text retry after target-a is deleted still deduplicates.
+	retryText, err := SubmitTextV2(ctx, deps, TextInput{
+		ConversationID: "conversation-a",
+		Body:           "same body",
+		ReplyToID:      "target-a",
+		IdempotencyKey: "idem-text-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitTextV2(identical retry after delete): %v", err)
+	}
+	if !retryText.Deduplicated || retryText.OutboxID != firstText.OutboxID {
+		t.Fatalf("retryText = %+v, want deduplicated %q", retryText, firstText.OutboxID)
+	}
+
+	// Identical media retry after target-a is deleted still deduplicates.
+	retryMedia, err := SubmitMediaV2(ctx, deps, MediaInput{
+		ConversationID: "conversation-a",
+		Content:        bytes.NewReader([]byte("image-bytes-v1")),
+		Filename:       "photo.png",
+		MIME:           "image/png",
+		Caption:        "same caption",
+		ReplyToID:      "target-a",
+		IdempotencyKey: "idem-media-key",
+	})
+	if err != nil {
+		t.Fatalf("SubmitMediaV2(identical retry after delete): %v", err)
+	}
+	if !retryMedia.Deduplicated || retryMedia.OutboxID != firstMedia.OutboxID {
+		t.Fatalf("retryMedia = %+v, want deduplicated %q", retryMedia, firstMedia.OutboxID)
+	}
+
+	// Mutated media retries must return ErrIdempotencyConflict.
+	mutatedMediaCases := []struct {
+		name  string
+		input MediaInput
+	}{
+		{
+			name: "changed bytes",
+			input: MediaInput{
+				ConversationID: "conversation-a",
+				Content:        bytes.NewReader([]byte("image-bytes-v2")),
+				Filename:       "photo.png",
+				MIME:           "image/png",
+				Caption:        "same caption",
+				ReplyToID:      "target-a",
+				IdempotencyKey: "idem-media-key",
+			},
+		},
+		{
+			name: "changed MIME",
+			input: MediaInput{
+				ConversationID: "conversation-a",
+				Content:        bytes.NewReader([]byte("image-bytes-v1")),
+				Filename:       "photo.png",
+				MIME:           "image/jpeg",
+				Caption:        "same caption",
+				ReplyToID:      "target-a",
+				IdempotencyKey: "idem-media-key",
+			},
+		},
+		{
+			name: "changed filename",
+			input: MediaInput{
+				ConversationID: "conversation-a",
+				Content:        bytes.NewReader([]byte("image-bytes-v1")),
+				Filename:       "other.png",
+				MIME:           "image/png",
+				Caption:        "same caption",
+				ReplyToID:      "target-a",
+				IdempotencyKey: "idem-media-key",
+			},
+		},
+		{
+			name: "changed target",
+			input: MediaInput{
+				ConversationID: "conversation-a",
+				Content:        bytes.NewReader([]byte("image-bytes-v1")),
+				Filename:       "photo.png",
+				MIME:           "image/png",
+				Caption:        "same caption",
+				ReplyToID:      "missing-target",
+				IdempotencyKey: "idem-media-key",
+			},
+		},
+	}
+	for _, tc := range mutatedMediaCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := SubmitMediaV2(ctx, deps, tc.input)
+			if !errors.Is(err, messaging.ErrIdempotencyConflict) {
+				t.Fatalf("SubmitMediaV2(%s) = %v, want ErrIdempotencyConflict", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestSubmitV2ValidatesDependenciesBeforeReadingConversation(t *testing.T) {
 	tests := []struct {
 		name string

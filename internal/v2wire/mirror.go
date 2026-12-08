@@ -298,6 +298,19 @@ func MirrorReplyTarget(
 	if err != nil {
 		return "", err
 	}
+	return mirrorReplyTargetRow(v2, target, accountID, conversationID)
+}
+
+// mirrorReplyTargetRow projects an already-loaded and validated legacy message
+// row into the validated v2 (accountID, conversationID), avoiding a second
+// legacy lookup that could race with a concurrent WhatsApp alias merge.
+func mirrorReplyTargetRow(
+	v2 *sqlite.Store,
+	target *db.Message,
+	accountID string,
+	conversationID string,
+) (string, error) {
+	legacyMessageID := strings.TrimSpace(target.MessageID)
 	remoteMessageID, err := replyRemoteID(accountID, target)
 	if err != nil {
 		return "", err
@@ -325,10 +338,20 @@ func MirrorReplyTarget(
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
 		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 	}
+	// With v2 ingest enabled, Signal incoming messages and confirmed own sends
+	// are stored under their bare digest/timestamp (without the "signal:" prefix).
+	if accountID == signalAccountID && strings.HasPrefix(remoteMessageID, "signal:") {
+		if bare := strings.TrimPrefix(remoteMessageID, "signal:"); bare != "" {
+			if existing, err := repository.GetMessageByRemote(ctx, accountID, conversationID, bare); err == nil {
+				return existing.MessageID, nil
+			} else if !errors.Is(err, sqlite.ErrNotFound) {
+				return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
+			}
+		}
+	}
 
-	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
-	key := fmt.Sprintf("%x", digest[:])
-	messageID := "legacy-reply:" + key
+	messageID := mirrorReplyMessageID(accountID, conversationID, legacyMessageID)
+	key := strings.TrimPrefix(messageID, "legacy-reply:")
 	inboxID := "legacy-reply-inbox:" + key
 	effectiveInboxID, err := repository.AppendInbox(ctx, sqlite.InboxRecord{
 		InboxID:      inboxID,
@@ -343,20 +366,50 @@ func MirrorReplyTarget(
 		return "", fmt.Errorf("append mirrored reply target %q: %w", legacyMessageID, err)
 	}
 	direction := sqlite.MessageDirectionIncoming
+	var senderIdentityID *string
 	if target.IsFromMe {
 		direction = sqlite.MessageDirectionOutgoing
+	} else if sender := strings.TrimSpace(target.SenderNumber); sender != "" {
+		if identityKey, keyErr := v2keys.IdentityKey(accountID, accountPlatform(accountID), sender); keyErr == nil {
+			nowMS := time.Now().UTC().UnixMilli()
+			derivedID := v2keys.DeriveID("identity", identityKey.AccountID, identityKey.Kind+"\x1f"+identityKey.Canonical)
+			if err := v2.InsertIdentityIfAbsent(sqlite.Identity{
+				IdentityID:     derivedID,
+				AccountID:      identityKey.AccountID,
+				Kind:           sqlite.IdentityKind(identityKey.Kind),
+				CanonicalValue: identityKey.Canonical,
+				RawValue:       sender,
+				DisplayName:    strings.TrimSpace(target.SenderName),
+				IsSelf:         false,
+				MetadataJSON:   "{}",
+				CreatedAtMS:    nowMS,
+				UpdatedAtMS:    nowMS,
+			}); err != nil {
+				return "", fmt.Errorf("mirror reply target sender %q: %w", legacyMessageID, err)
+			}
+			storedIdentity, lookupErr := v2.GetIdentityByCanonical(
+				identityKey.AccountID,
+				sqlite.IdentityKind(identityKey.Kind),
+				identityKey.Canonical,
+			)
+			if lookupErr != nil {
+				return "", fmt.Errorf("load mirrored reply target sender %q: %w", legacyMessageID, lookupErr)
+			}
+			senderIdentityID = &storedIdentity.IdentityID
+		}
 	}
 	if err := repository.ProjectMessage(ctx, sqlite.MessageProjection{
 		InboxID: effectiveInboxID,
 		Message: sqlite.Message{
-			MessageID:       messageID,
-			ConversationID:  conversationID,
-			AccountID:       accountID,
-			RemoteMessageID: remoteMessageID,
-			Direction:       direction,
-			Body:            target.Body,
-			State:           sqlite.MessageStateActive,
-			OccurredAtMS:    target.TimestampMS,
+			MessageID:        messageID,
+			ConversationID:   conversationID,
+			AccountID:        accountID,
+			RemoteMessageID:  remoteMessageID,
+			SenderIdentityID: senderIdentityID,
+			Direction:        direction,
+			Body:             target.Body,
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     target.TimestampMS,
 		},
 	}); err != nil {
 		return "", fmt.Errorf("project mirrored reply target %q: %w", legacyMessageID, err)
@@ -366,6 +419,11 @@ func MirrorReplyTarget(
 		return "", fmt.Errorf("load projected reply target %q: %w", legacyMessageID, err)
 	}
 	return mirrored.MessageID, nil
+}
+
+func mirrorReplyMessageID(accountID, conversationID, legacyMessageID string) string {
+	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + strings.TrimSpace(legacyMessageID)))
+	return fmt.Sprintf("legacy-reply:%x", digest[:])
 }
 
 // MirrorReadCursor dual-writes legacy mark-read state into the v2 canonical
@@ -419,13 +477,19 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 			break
 		}
 		if strings.HasPrefix(legacyID, "signal:") {
-			timestamp := strings.TrimPrefix(legacyID, "signal:")
-			if parsed, err := strconv.ParseInt(timestamp, 10, 64); err == nil && parsed > 0 {
+			suffix := strings.TrimPrefix(legacyID, "signal:")
+			if parsed, err := strconv.ParseInt(suffix, 10, 64); err == nil && parsed > 0 {
 				// The design document says the v2 remote ID should be the bare
 				// timestamp. The merged Signal adapter, however, forwards this ID
 				// to legacy signalQuoteArgs, which resolves it with GetMessageByID.
 				// Retaining the full legacy ID is therefore required until that
 				// forbidden transport seam is changed in a later wave.
+				return legacyID, nil
+			}
+			// Incoming Signal messages in the legacy store use a hex SHA-1 ID
+			// (`signal:<hex>` from signalMessageID) alongside TimestampMS > 0;
+			// signalQuoteArgs resolves them via GetMessageByID too.
+			if isHexDigest(suffix) && target.TimestampMS > 0 {
 				return legacyID, nil
 			}
 		}
@@ -435,6 +499,18 @@ func replyRemoteID(accountID string, target *db.Message) (string, error) {
 		ErrReplyTargetUnavailable,
 		target.MessageID,
 	)
+}
+
+func isHexDigest(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // accountBootstrap returns the bridge key and display name an account gets

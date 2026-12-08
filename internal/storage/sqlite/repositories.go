@@ -426,6 +426,41 @@ func (s *Store) UpsertIdentity(identity Identity) error {
 	return nil
 }
 
+// InsertIdentityIfAbsent inserts identity only when neither its identity_id
+// nor its (account_id, kind, canonical_value) natural key already exists,
+// preserving existing display_name, metadata_json, and is_self atomically.
+func (s *Store) InsertIdentityIfAbsent(identity Identity) error {
+	_, err := s.db.ExecContext(context.Background(), `
+		INSERT OR IGNORE INTO identities (
+			identity_id,
+			account_id,
+			kind,
+			canonical_value,
+			raw_value,
+			display_name,
+			is_self,
+			metadata_json,
+			created_at_ms,
+			updated_at_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		identity.IdentityID,
+		identity.AccountID,
+		identity.Kind,
+		identity.CanonicalValue,
+		identity.RawValue,
+		identity.DisplayName,
+		identity.IsSelf,
+		identity.MetadataJSON,
+		identity.CreatedAtMS,
+		max(identity.UpdatedAtMS, identity.CreatedAtMS),
+	)
+	if err != nil {
+		return fmt.Errorf("insert identity %q: %w", identity.IdentityID, mapConstraintError(err))
+	}
+	return nil
+}
+
 // GetIdentity returns the identity with identityID.
 func (s *Store) GetIdentity(identityID string) (Identity, error) {
 	identity, err := scanIdentity(s.db.QueryRowContext(

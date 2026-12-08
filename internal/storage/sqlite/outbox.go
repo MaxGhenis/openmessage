@@ -1916,6 +1916,10 @@ func (r *OutboxRepository) RetryNotDispatched(
 // reaction is next due just after the send.
 const ReactionTargetUnsentCode = "reaction_target_unsent"
 
+// ReplyTargetUnsentCode is the error code of a text or media reply held by the
+// dispatcher because its quoted outgoing send had not gone out yet.
+const ReplyTargetUnsentCode = "reply_target_unsent"
+
 // commitSendStateChange finishes Cancel and RetryNotDispatched. When the
 // update changed the row, the reactions held for it as their target's send
 // (ReactionTargetUnsentCode) are made due 1 ms after now, in the same
@@ -1987,7 +1991,36 @@ func wakeReactionsHeldFor(
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	wokenReactions, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	replyResult, err := execer.ExecContext(ctx, `
+		UPDATE outbox
+		SET next_attempt_at_ms = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE kind IN ('text', 'media')
+		  AND state = 'not_dispatched'
+		  AND error_code = ?
+		  AND next_attempt_at_ms > ?
+		  AND outbox_id IN (
+		      SELECT reply.outbox_id
+		      FROM outbox AS reply
+		      JOIN messages AS m ON m.message_id = reply.local_message_id
+		      JOIN outbox AS send ON send.account_id = m.account_id
+		                         AND send.conversation_id = m.conversation_id
+		                         AND send.transport_request_id = m.reply_to_remote_id
+		      WHERE send.outbox_id = ?
+		  )
+	`, nowMS+1, nowMS, ReplyTargetUnsentCode, nowMS+1, sendOutboxID)
+	if err != nil {
+		return wokenReactions, err
+	}
+	wokenReplies, err := replyResult.RowsAffected()
+	if err != nil {
+		return wokenReactions, err
+	}
+	return wokenReactions + wokenReplies, nil
 }
 
 // Cancel transitions pending work to a terminal canceled state. Active or
@@ -3107,6 +3140,26 @@ func (r *OutboxRepository) LatestStateForLocalMessage(
 		)
 	}
 	return OutboxState(value), true, nil
+}
+
+// FindByIdempotencyKey returns the account-scoped outbox row for a caller's
+// idempotency key, or ErrNotFound if no submission exists for it.
+func (r *OutboxRepository) FindByIdempotencyKey(
+	ctx context.Context,
+	accountID, idempotencyKey string,
+) (OutboxItem, error) {
+	item, err := scanOutboxItem(r.store.db.QueryRowContext(ctx, `
+		SELECT `+outboxColumns+`
+		FROM outbox
+		WHERE account_id = ? AND idempotency_key = ?
+	`, accountID, idempotencyKey))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, notFound("outbox idempotency key", accountID+"/"+idempotencyKey)
+	}
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("find outbox item by idempotency key %q: %w", idempotencyKey, err)
+	}
+	return item, nil
 }
 
 // FindByTransportRequestID returns the account-scoped row carrying the stable

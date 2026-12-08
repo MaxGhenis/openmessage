@@ -32,32 +32,38 @@ func (s *MessageService) replyRefForLease(
 	ctx context.Context,
 	item sqlite.OutboxItem,
 	message sqlite.Message,
-) (*bridge.MessageRef, string, error) {
+) (*bridge.MessageRef, *ownSend, bool, string, error) {
 	if message.ReplyToRemoteID == nil {
-		return nil, "", nil
+		return nil, nil, false, "", nil
 	}
 	remoteID := *message.ReplyToRemoteID
 	target, found, err := s.replyTarget(ctx, item, remoteID)
 	if err != nil {
-		return nil, "load_reply_target", err
+		return nil, nil, false, "load_reply_target", err
 	}
 	if !found {
-		return &bridge.MessageRef{RemoteID: remoteID}, "", nil
+		return &bridge.MessageRef{RemoteID: remoteID}, nil, false, "", nil
 	}
-	awaiting, err := s.awaitingTransportID(ctx, item, target)
+	if target.State == sqlite.MessageStateDeleted {
+		return nil, nil, true, "", nil
+	}
+	send, provisional, err := s.targetSendProgress(ctx, target)
 	if err != nil {
-		return nil, "load_reply_target", err
+		return nil, nil, false, "load_reply_target", err
 	}
-	if awaiting {
-		return &bridge.MessageRef{RemoteID: target.RemoteMessageID}, "", nil
+	if send != nil {
+		return &bridge.MessageRef{
+			RemoteID:            target.RemoteMessageID,
+			ProvisionalRemoteID: provisional,
+		}, send, false, "", nil
 	}
 	authorID, err := s.messageAuthorID(item, target)
 	if err != nil {
-		return nil, "load_reply_target_author", err
+		return nil, nil, false, "load_reply_target_author", err
 	}
 	mime, hasAttachment, err := s.messages.FirstAttachmentMIME(ctx, target.MessageID)
 	if err != nil {
-		return nil, "load_reply_target_attachment", err
+		return nil, nil, false, "load_reply_target_attachment", err
 	}
 	return &bridge.MessageRef{
 		RemoteID:       target.RemoteMessageID,
@@ -67,7 +73,7 @@ func (s *MessageService) replyRefForLease(
 		Text:           target.Body,
 		HasAttachment:  hasAttachment,
 		AttachmentMIME: mime,
-	}, "", nil
+	}, nil, false, "", nil
 }
 
 // replyTarget finds the message a reply's stored remote ID names in the
@@ -107,18 +113,6 @@ func (s *MessageService) replyTarget(
 		return sqlite.Message{}, false, nil
 	}
 	return target, true, nil
-}
-
-// awaitingTransportID reports whether target is an outgoing message whose
-// remote ID is still the transport request ID of its own outbox row, so the
-// transport has not given it an ID (Signal: a sent timestamp) yet.
-func (s *MessageService) awaitingTransportID(
-	ctx context.Context,
-	item sqlite.OutboxItem,
-	target sqlite.Message,
-) (bool, error) {
-	_, found, err := s.ownSendRow(ctx, item.AccountID, target)
-	return found, err
 }
 
 // ownSendRow returns the outbox row whose transport request ID target's
