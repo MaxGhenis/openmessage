@@ -395,7 +395,7 @@ func TestFailedAndTimedOutReceiveWithLoneBraceCountsFragmentAndStaysIdle(t *test
 		t.Fatal("deadline timeout with stderr error text must not classify as idle")
 	}
 
-	var logBuf bytes.Buffer
+	var logBuf lockedBuffer
 	bridge := &Bridge{
 		logger:    zerolog.New(&logBuf),
 		configDir: t.TempDir(),
@@ -490,14 +490,49 @@ func TestCoalesceReceiveOutputHandlesSameLineExtraKeyAndEnvelope(t *testing.T) {
 	if len(nonEntries) < 3 {
 		t.Fatalf("nested non-envelope object should not coalesce, got %q", nonEntries)
 	}
+
+	// Cutoff followed by a valid multiline envelope whose extra array contains
+	// `{"result": 1}` on its own line must NOT swallow the next message's `{`.
+	cutoffThenNested := "{\n\"envelope\": {\n{\n  \"extra\": [\n    {\"result\": 1}\n  ],\n  \"envelope\": {\"sourceNumber\": \"+15551230001\", \"timestamp\": 1700000000456, \"dataMessage\": {\"message\": \"preserved\"}}\n}\n"
+	nestedEntries := coalesceReceiveOutput([]byte(cutoffThenNested))
+	var sawTruncated, sawComplete bool
+	for _, entry := range nestedEntries {
+		trimmed := bytes.TrimSpace(entry)
+		if bytes.Contains(trimmed, []byte(`"preserved"`)) && bytes.HasPrefix(trimmed, []byte("{")) && bytes.HasSuffix(trimmed, []byte("}")) {
+			sawComplete = true
+		} else if bytes.HasPrefix(trimmed, []byte("{")) && bytes.Contains(trimmed, []byte(`"envelope"`)) && !bytes.Contains(trimmed, []byte(`"preserved"`)) {
+			sawTruncated = true
+		}
+	}
+	if !sawTruncated || !sawComplete {
+		t.Fatalf("expected truncated cutoff AND complete nested-array envelope, got %q", nestedEntries)
+	}
+
+	// Cutoff stopping right before the colon followed by another multiline
+	// envelope must still preserve the truncated envelope record.
+	preColonCutoff := "{\n\"envelope\"\n{\n  \"envelope\": {\"sourceNumber\": \"+15551230001\", \"timestamp\": 1700000000789, \"dataMessage\": {\"message\": \"after-colon\"}}\n}\n"
+	preColonEntries := coalesceReceiveOutput([]byte(preColonCutoff))
+	var sawPreColon, sawAfterColon bool
+	for _, entry := range preColonEntries {
+		trimmed := bytes.TrimSpace(entry)
+		if bytes.Contains(trimmed, []byte(`"after-colon"`)) && bytes.HasPrefix(trimmed, []byte("{")) && bytes.HasSuffix(trimmed, []byte("}")) {
+			sawAfterColon = true
+		} else if bytes.Contains(trimmed, []byte(`"envelope"`)) && !bytes.Contains(trimmed, []byte(`"after-colon"`)) {
+			sawPreColon = true
+		}
+	}
+	if !sawPreColon || !sawAfterColon {
+		t.Fatalf("expected pre-colon cutoff AND complete following envelope, got %q", preColonEntries)
+	}
 }
 
 func TestConcurrentDrainReceiveWALDoesNotDuplicateAbandonedBatch(t *testing.T) {
 	configDir := t.TempDir()
 	bridge := &Bridge{
-		logger:    zerolog.Nop(),
-		configDir: configDir,
-		account:   "+15551230000",
+		logger:                zerolog.Nop(),
+		configDir:             configDir,
+		account:               "+15551230000",
+		lastReceiveRecoveryAt: now().UnixMilli(),
 	}
 	batchPath := filepath.Join(configDir, "signal-receive-wal.1700000000000000000.1.ndjson")
 	rec := signalReceiveRecoveryRecord{
@@ -528,5 +563,69 @@ func TestConcurrentDrainReceiveWALDoesNotDuplicateAbandonedBatch(t *testing.T) {
 	}
 	if _, err := os.Stat(batchPath); !os.IsNotExist(err) {
 		t.Fatalf("expected batch WAL to be removed after drain, stat err = %v", err)
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestApplySignalEditIgnoresOlderReplayAfterNewerLiveEdit(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551230001",
+		Name:           "Alice",
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "sig-1",
+		ConversationID: "signal:+15551230001",
+		SenderNumber:   "+15551230001",
+		Body:           "original",
+		TimestampMS:    1700000000000,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+
+	bridge := &Bridge{
+		store:     store,
+		logger:    zerolog.Nop(),
+		configDir: t.TempDir(),
+		account:   "+15551230000",
+	}
+	// Apply newer live edit first (timestamp 1700000002000).
+	if err := bridge.applySignalEdit("signal:+15551230001", 1700000000000, 1700000002000, "+15551230001", &signalDataMessage{Message: "newer live edit"}, "+15551230000"); err != nil {
+		t.Fatalf("newer edit: %v", err)
+	}
+	// Replay older abandoned-WAL edit (timestamp 1700000001000); must not overwrite.
+	if err := bridge.applySignalEdit("signal:+15551230001", 1700000000000, 1700000001000, "+15551230001", &signalDataMessage{Message: "older replayed edit"}, "+15551230000"); err != nil {
+		t.Fatalf("older edit: %v", err)
+	}
+	msg, err := store.GetMessageByID("sig-1")
+	if err != nil {
+		t.Fatalf("GetMessageByID: %v", err)
+	}
+	if msg == nil || msg.Body != "newer live edit" {
+		t.Fatalf("message body = %+v, want 'newer live edit'", msg)
 	}
 }

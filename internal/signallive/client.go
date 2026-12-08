@@ -256,6 +256,11 @@ func decodeTopLevelMultilineEnvelope(rawLines [][]byte, idx int) (json.RawMessag
 	return trimmedObj, newlines, bytes.TrimSpace(rest), true
 }
 
+func isDecodableMultilineEnvelope(rawLines [][]byte, idx int) bool {
+	_, _, _, ok := decodeTopLevelMultilineEnvelope(rawLines, idx)
+	return ok
+}
+
 func isSignalEnvelopeTopLevelKey(key string) bool {
 	return key == "envelope" || key == "account" || key == "result"
 }
@@ -283,7 +288,8 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 			continue
 		}
 		if signalLogLinePrefix.Match(trimmed) || signalStackLinePrefix.Match(trimmed) ||
-			signalTopLevelEnvelopePat.Match(trimmed) || isCompleteTopLevelEnvelopeLine(trimmed) {
+			signalTopLevelEnvelopePat.Match(trimmed) || isCompleteTopLevelEnvelopeLine(trimmed) ||
+			(k > next && bytes.Equal(trimmed, []byte("{")) && isDecodableMultilineEnvelope(rawLines, k)) {
 			break
 		}
 		if buf.Len() > 0 {
@@ -359,7 +365,7 @@ func startsMultilineEnvelopeAt(rawLines [][]byte, idx int) bool {
 					for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\r' || data[j] == '\n') {
 						j++
 					}
-					if j >= len(data) || data[j] == ':' {
+					if j >= len(data) || data[j] == ':' || (data[j] == '{' && bytes.Contains(data[i:j], []byte("\n"))) {
 						return true
 					}
 				}
@@ -446,7 +452,8 @@ func coalesceReceiveOutput(output []byte) [][]byte {
 			if len(line) == 0 {
 				continue
 			}
-			if startsMultilineEnvelopeAt(rawLines, k) ||
+			if isDecodableMultilineEnvelope(rawLines, k) ||
+				startsMultilineEnvelopeAt(rawLines, k) ||
 				signalLogLinePrefix.Match(line) ||
 				signalStackLinePrefix.Match(line) ||
 				signalTopLevelEnvelopePat.Match(line) ||
@@ -967,6 +974,8 @@ type Bridge struct {
 	walActiveMu sync.Mutex
 	walReplayMu sync.Mutex
 	activeWALs  map[string]struct{}
+	editOrderMu sync.Mutex
+	lastEditTS  map[string]int64
 
 	store     *db.Store
 	logger    zerolog.Logger
@@ -3535,7 +3544,8 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	editTS := firstNonZeroInt64(env.EditMessage.DataMessage.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, editTS, source, env.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3706,7 +3716,8 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	editTS := firstNonZeroInt64(sent.EditMessage.DataMessage.Timestamp, sent.Timestamp, env.Timestamp)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, editTS, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3765,16 +3776,30 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func firstNonZeroInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp, editTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
+	b.editOrderMu.Lock()
+	defer b.editOrderMu.Unlock()
 	targetMessage, err := b.findTimestampTarget(conversationID, targetTimestamp, b.resolveContactAddress(targetAuthor))
 	if err != nil {
 		return err
 	}
 	if targetMessage == nil {
 		return errSignalEditTargetNotFound
+	}
+	if editTimestamp > 0 && b.lastEditTS != nil && b.lastEditTS[targetMessage.MessageID] > editTimestamp {
+		return nil
 	}
 	updated := *targetMessage
 	updated.Body = dataMessage.displayBody()
@@ -3788,6 +3813,12 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	}
 	if err := b.store.UpsertMessage(&updated); err != nil {
 		return err
+	}
+	if editTimestamp > 0 {
+		if b.lastEditTS == nil {
+			b.lastEditTS = make(map[string]int64)
+		}
+		b.lastEditTS[targetMessage.MessageID] = editTimestamp
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(conversationID)
