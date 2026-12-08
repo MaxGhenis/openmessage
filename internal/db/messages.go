@@ -35,6 +35,17 @@ func (s *Store) UpsertMessage(m *Message) error {
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
+	return s.withSearchIndexSyncTx(tx, m.MessageID, func(bool) (bool, error) {
+		if err := upsertMessageTx(tx, m); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
+// withSearchIndexSyncTx executes mutate inside tx and syncs messages_fts_v2
+// around the message body change when mutate reports that a write occurred.
+func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(existed bool) (bool, error)) error {
 	wasClean := false
 	if s.ftsEnabled {
 		var err error
@@ -43,18 +54,19 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 			return err
 		}
 	}
-	beforeRowID, before, existed, err := storedMessageBodyAndRowIDTx(tx, m.MessageID)
+	beforeRowID, before, existed, err := storedMessageBodyAndRowIDTx(tx, messageID)
 	if err != nil {
 		return err
 	}
-	if err := upsertMessageTx(tx, m); err != nil {
+	apply, err := mutate(existed)
+	if err != nil || !apply {
 		return err
 	}
-	afterRowID, after, err := messageSearchBodyAndRowIDTx(tx, m.MessageID)
+	afterRowID, after, err := messageSearchBodyAndRowIDTx(tx, messageID)
 	if err != nil {
 		return err
 	}
-	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, wasClean, beforeRowID, before, afterRowID, after); err != nil {
+	if err := s.updateMessageSearchIndex(tx, messageID, existed, wasClean, beforeRowID, before, afterRowID, after); err != nil {
 		return err
 	}
 	if wasClean {
@@ -143,17 +155,15 @@ func (s *Store) EditMessage(messageID, body string) error {
 	}
 	defer tx.Rollback()
 
-	before, existed, err := storedMessageBodyTx(tx, messageID)
-	if err != nil {
-		return err
-	}
-	if !existed {
-		return ErrMessageNotFound
-	}
-	if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
-		return err
-	}
-	if err := s.updateMessageSearchIndex(tx, messageID, true, before, body); err != nil {
+	if err := s.withSearchIndexSyncTx(tx, messageID, func(existed bool) (bool, error) {
+		if !existed {
+			return false, ErrMessageNotFound
+		}
+		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}); err != nil {
 		return err
 	}
 	return tx.Commit()

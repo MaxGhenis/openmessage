@@ -1697,6 +1697,23 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	if len(newHits) != 1 || newHits[0].MessageID != "m1" {
 		t.Fatalf("new body search hits = %+v, want m1", newHits)
 	}
+	if store.ftsEnabled {
+		filter := normalizedSearchFilter(SearchFilter{Limit: 10})
+		oldIndexed, err := store.searchMessagesIndexed("needle", filter)
+		if err != nil {
+			t.Fatalf("searchMessagesIndexed(old): %v", err)
+		}
+		if len(oldIndexed) != 0 {
+			t.Fatalf("old body still matched in trigram search: %+v", oldIndexed)
+		}
+		newIndexed, err := store.searchMessagesIndexed("replacement", filter)
+		if err != nil {
+			t.Fatalf("searchMessagesIndexed(new): %v", err)
+		}
+		if len(newIndexed) != 1 || newIndexed[0].MessageID != "m1" || !newIndexed[0].Edited {
+			t.Fatalf("new body trigram search hits = %+v, want m1 edited=true", newIndexed)
+		}
+	}
 
 	if err := store.EditMessage("missing", "body"); !errors.Is(err, ErrMessageNotFound) {
 		t.Fatalf("EditMessage(missing) err = %v, want ErrMessageNotFound", err)
