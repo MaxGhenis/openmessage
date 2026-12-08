@@ -529,7 +529,7 @@ pre,
 }
 
 .routes__tab:focus-visible {
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
 
 .routes__tab:hover {
