@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -619,4 +620,332 @@ func TestSearchIndexPathSkipsAMessageWithoutAnID(t *testing.T) {
 	if want := []string{"m3999", "m1000", "m0001"}; !reflect.DeepEqual(messageIDs(got), want) {
 		t.Errorf("searchMessagesIndexed(zebra) = %q, want %q", messageIDs(got), want)
 	}
+}
+
+// Existing pre-versioned stores can hold stale equal-count FTS entries (for
+// example body='' from an older status-only upsert) or missing entries.
+// Reopening the store must detect both and rebuild messages_fts transactionally
+// so authoritative FTS search never omits matching messages.
+func TestSearchIndexRebuildsStaleEqualCountAndMissingEntriesOnReopen(t *testing.T) {
+	t.Run("equal-count stale empty FTS body on legacy store", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "messages.db")
+		store, err := New(path)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		if !store.ftsEnabled {
+			store.Close()
+			t.Skip("fts index not enabled in this sqlite build")
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID:      "m1",
+			ConversationID: "c1",
+			Body:           "unique zebra message",
+			TimestampMS:    1000,
+		}); err != nil {
+			store.Close()
+			t.Fatalf("UpsertMessage(): %v", err)
+		}
+		// Simulate a pre-PR-#276 store: equal row counts, stale empty body in
+		// messages_fts, and no search_index_state row.
+		for _, stmt := range []string{
+			`DELETE FROM messages_fts WHERE message_id = 'm1'`,
+			`INSERT INTO messages_fts(message_id, body) VALUES ('m1', '')`,
+			`DELETE FROM search_index_state`,
+		} {
+			if _, err := store.db.Exec(stmt); err != nil {
+				store.Close()
+				t.Fatalf("corrupt %s: %v", stmt, err)
+			}
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+
+		reopened, err := New(path)
+		if err != nil {
+			t.Fatalf("New(reopen): %v", err)
+		}
+		defer reopened.Close()
+
+		got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
+		if err != nil {
+			t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+		}
+		if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+			t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+		}
+		if clean, err := searchIndexClean(reopened.db); err != nil || !clean {
+			t.Fatalf("searchIndexClean() = %v, %v, want true, nil", clean, err)
+		}
+	})
+
+	t.Run("missing FTS entry on reopen", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "messages.db")
+		store, err := New(path)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		if !store.ftsEnabled {
+			store.Close()
+			t.Skip("fts index not enabled in this sqlite build")
+		}
+		for _, msg := range []*Message{
+			{MessageID: "m1", ConversationID: "c1", Body: "unique zebra message", TimestampMS: 1000},
+			{MessageID: "m2", ConversationID: "c1", Body: "other message", TimestampMS: 2000},
+		} {
+			if err := store.UpsertMessage(msg); err != nil {
+				store.Close()
+				t.Fatalf("UpsertMessage(%s): %v", msg.MessageID, err)
+			}
+		}
+		if _, err := store.db.Exec(`DELETE FROM messages_fts WHERE message_id = 'm1'`); err != nil {
+			store.Close()
+			t.Fatalf("delete fts row: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+
+		reopened, err := New(path)
+		if err != nil {
+			t.Fatalf("New(reopen): %v", err)
+		}
+		defer reopened.Close()
+
+		got, err := reopened.SearchMessagesFiltered("zebra", SearchFilter{})
+		if err != nil {
+			t.Fatalf("SearchMessagesFiltered(zebra): %v", err)
+		}
+		if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+			t.Fatalf("SearchMessagesFiltered(zebra) = %q, want %q", messageIDs(got), want)
+		}
+	})
+}
+
+// An older concurrent writer that updates messages and leaves an equal-count
+// stale FTS entry trips the dirty trigger on messages. While dirty, the running
+// store bypasses FTS and falls back to LIKE without clearing the dirty mark on
+// subsequent synced writes; the next rebuildFTS repairs the index and clears it.
+func TestSearchFallsBackWhenConcurrentLegacyWriterDirtiesIndex(t *testing.T) {
+	store := newTestStore(t)
+	if !store.ftsEnabled {
+		t.Skip("fts index not enabled in this sqlite build")
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           "unique zebra message",
+		Status:         "sent",
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(m1): %v", err)
+	}
+
+	// Simulate an older concurrent writer doing a status-only upsert that keeps
+	// messages.body intact but overwrites messages_fts.body with ''.
+	for _, stmt := range []string{
+		`UPDATE messages SET status = 'delivered' WHERE message_id = 'm1'`,
+		`DELETE FROM messages_fts WHERE message_id = 'm1'`,
+		`INSERT INTO messages_fts(message_id, body) VALUES ('m1', '')`,
+	} {
+		if _, err := store.db.Exec(stmt); err != nil {
+			t.Fatalf("simulate legacy writer (%s): %v", stmt, err)
+		}
+	}
+
+	if clean, err := searchIndexClean(store.db); err != nil || clean {
+		t.Fatalf("searchIndexClean() after legacy write = %v, %v, want false, nil", clean, err)
+	}
+	if pays, err := store.searchIndexPays("zebra", normalizedSearchFilter(SearchFilter{})); err != nil || pays {
+		t.Fatalf("searchIndexPays() while dirty = %v, %v, want false, nil", pays, err)
+	}
+	got, err := store.SearchMessagesFiltered("zebra", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(zebra) while dirty: %v", err)
+	}
+	if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(got), want) {
+		t.Fatalf("SearchMessagesFiltered(zebra) while dirty = %q, want %q", messageIDs(got), want)
+	}
+
+	// A synced write from the current binary must not clear a pre-existing dirty mark.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m2",
+		ConversationID: "c1",
+		Body:           "another message",
+		TimestampMS:    2000,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(m2): %v", err)
+	}
+	if clean, err := searchIndexClean(store.db); err != nil || clean {
+		t.Fatalf("searchIndexClean() after synced write on dirty store = %v, %v, want false, nil", clean, err)
+	}
+
+	// Rebuilding repairs the index and restores clean state.
+	if err := store.rebuildFTS(); err != nil {
+		t.Fatalf("rebuildFTS(): %v", err)
+	}
+	if clean, err := searchIndexClean(store.db); err != nil || !clean {
+		t.Fatalf("searchIndexClean() after rebuildFTS = %v, %v, want true, nil", clean, err)
+	}
+	indexed, err := store.searchMessagesIndexed("zebra", normalizedSearchFilter(SearchFilter{}))
+	if err != nil {
+		t.Fatalf("searchMessagesIndexed(zebra) after rebuild: %v", err)
+	}
+	if want := []string{"m1"}; !reflect.DeepEqual(messageIDs(indexed), want) {
+		t.Fatalf("searchMessagesIndexed(zebra) after rebuild = %q, want %q", messageIDs(indexed), want)
+	}
+}
+
+// A selective filter that retains at most searchIndexMinFilteredRows rows must
+// choose the scan before probing messages_fts at all.
+func TestSearchNarrowFilterSkipsFTSProbe(t *testing.T) {
+	store := routeStore(t)
+	if _, err := store.db.Exec(`DROP TABLE messages_fts`); err != nil {
+		t.Fatalf("DROP TABLE messages_fts: %v", err)
+	}
+	for _, f := range []SearchFilter{
+		{ConversationID: "tiny"},
+		{SinceMS: 1, UntilMS: 3},
+	} {
+		pays, err := store.searchIndexPays("zebra", normalizedSearchFilter(f))
+		if err != nil {
+			t.Fatalf("searchIndexPays(zebra, %+v) probed dropped messages_fts: %v", f, err)
+		}
+		if pays {
+			t.Errorf("searchIndexPays(zebra, %+v) = true, want false", f)
+		}
+	}
+}
+
+// Two common terms occurring in disjoint halves of the store produce zero
+// candidates, but intersecting their postings lists is expensive. Because every
+// trigram exceeds the postings cap, searchIndexPays must reject FTS without
+// routing to the indexed path.
+func TestSearchRejectsDisjointCommonTrigrams(t *testing.T) {
+	store := newTestStore(t)
+	if !store.ftsEnabled {
+		t.Skip("fts index not enabled in this sqlite build")
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(): %v", err)
+	}
+	for i := 0; i < 4000; i++ {
+		body := "alpha common half"
+		if i%2 == 1 {
+			body = "beta disjoint half"
+		}
+		if err := store.upsertMessageAndIndexTx(tx, &Message{
+			MessageID:      fmt.Sprintf("d%04d", i),
+			ConversationID: "c1",
+			Body:           body,
+			TimestampMS:    int64(i + 1),
+		}); err != nil {
+			tx.Rollback()
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+
+	f := normalizedSearchFilter(SearchFilter{})
+	pays, err := store.searchIndexPays("alpha%beta", f)
+	if err != nil {
+		t.Fatalf("searchIndexPays(alpha%%beta): %v", err)
+	}
+	if pays {
+		t.Fatalf("searchIndexPays(alpha%%beta) = true, want false when every trigram is common")
+	}
+	got, err := store.SearchMessagesFiltered("alpha%beta", SearchFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessagesFiltered(alpha%%beta): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("SearchMessagesFiltered(alpha%%beta) = %q, want empty", messageIDs(got))
+	}
+}
+
+// Patterns exceeding SQLite's SQLITE_MAX_LIKE_PATTERN_LENGTH (50,000 bytes,
+// including the surrounding '%' wildcards) must bypass FTS so SearchMessagesFiltered
+// preserves the LIKE scan's error instead of returning an empty slice on zero
+// FTS candidates.
+func TestSearchOversizedLikePatternErrorParity(t *testing.T) {
+	store := routeStore(t)
+	for _, tc := range []struct {
+		name    string
+		query   string
+		wantErr bool
+	}{
+		{"ascii at exact 50000-byte limit", strings.Repeat("z", 49998), false},
+		{"ascii one byte over limit", strings.Repeat("z", 49999), true},
+		{"ascii 50000 bytes plus wildcards", strings.Repeat("z", 50000), true},
+		{"multibyte unicode at exact 50000-byte limit", strings.Repeat("日", 16666), false},
+		{"multibyte unicode over limit", strings.Repeat("日", 16667), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := normalizedSearchFilter(SearchFilter{})
+			_, likeErr := store.searchMessagesLike(tc.query, f)
+			if (likeErr != nil) != tc.wantErr {
+				t.Fatalf("searchMessagesLike(%s) err = %v, wantErr = %v", tc.name, likeErr, tc.wantErr)
+			}
+			_, gotErr := store.SearchMessagesFiltered(tc.query, SearchFilter{})
+			if (gotErr != nil) != tc.wantErr {
+				t.Fatalf("SearchMessagesFiltered(%s) err = %v, wantErr = %v (likeErr = %v)", tc.name, gotErr, tc.wantErr, likeErr)
+			}
+		})
+	}
+}
+
+func BenchmarkSearchNarrowFilterDisjointCommonTerms(b *testing.B) {
+	store, err := New(filepath.Join(b.TempDir(), "bench.db"))
+	if err != nil {
+		b.Fatalf("New(): %v", err)
+	}
+	defer store.Close()
+	if !store.ftsEnabled {
+		b.Skip("fts index not enabled in this sqlite build")
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		b.Fatalf("Begin(): %v", err)
+	}
+	for i := 0; i < 20000; i++ {
+		conv := "bulk"
+		if i < 5 {
+			conv = "tiny"
+		}
+		body := "alpha common half"
+		if i%2 == 1 {
+			body = "beta disjoint half"
+		}
+		if err := store.upsertMessageAndIndexTx(tx, &Message{
+			MessageID:      fmt.Sprintf("b%05d", i),
+			ConversationID: conv,
+			Body:           body,
+			TimestampMS:    int64(i + 1),
+		}); err != nil {
+			tx.Rollback()
+			b.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatalf("Commit(): %v", err)
+	}
+
+	b.Run("narrow-conversation-filter", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, err := store.SearchMessagesFiltered("alpha%beta", SearchFilter{ConversationID: "tiny"}); err != nil {
+				b.Fatalf("SearchMessagesFiltered: %v", err)
+			}
+		}
+	})
+	b.Run("unfiltered-disjoint-common-trigrams", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if _, err := store.SearchMessagesFiltered("alpha%beta", SearchFilter{}); err != nil {
+				b.Fatalf("SearchMessagesFiltered: %v", err)
+			}
+		}
+	})
 }

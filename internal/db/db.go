@@ -554,21 +554,57 @@ func (s *Store) enableFTS() error {
 	return nil
 }
 
+const searchIndexVersion = 1
+
 const searchIndexDDL = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	message_id UNINDEXED,
 	body,
 	tokenize='trigram'
 )`
 
-// rebuildFTS ensures the FTS table exists and is populated. It only pays the
-// cost of a full repopulation when the index is actually out of sync with the
-// messages table (row counts differ). Every write path keeps them equal (see
-// updateMessageSearchIndex and deleteMessages), so on a normal open this is
-// one count query instead of re-indexing the entire archive on every CLI
-// invocation, MCP server start and daemon start.
+const searchIndexStateDDL = `CREATE TABLE IF NOT EXISTS search_index_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	version INTEGER NOT NULL DEFAULT 0,
+	dirty INTEGER NOT NULL DEFAULT 0
+)`
+
+var searchIndexDirtyTriggers = []string{
+	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_insert
+	AFTER INSERT ON messages
+	BEGIN
+		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_update
+	AFTER UPDATE OF message_id, body, status ON messages
+	BEGIN
+		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS trg_messages_search_index_delete
+	AFTER DELETE ON messages
+	BEGIN
+		UPDATE search_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+	END`,
+}
+
+// rebuildFTS ensures the FTS table, its sync-state metadata, and its dirty
+// triggers exist and are synchronized with messages. It only pays the cost of
+// a full repopulation when the index has not yet been built at
+// searchIndexVersion, was dirtied by a writer that bypassed the synced write
+// paths (such as an older binary running concurrently), or has a row-count
+// mismatch. Every current write path keeps messages_fts synchronized and
+// preserves dirty = 0, so a normal open does one metadata+count query instead
+// of re-indexing the entire archive on every CLI, MCP, or daemon start.
 func (s *Store) rebuildFTS() error {
 	if _, err := s.db.Exec(searchIndexDDL); err != nil {
 		return fmt.Errorf("create messages search index: %w", err)
+	}
+	if _, err := s.db.Exec(searchIndexStateDDL); err != nil {
+		return fmt.Errorf("create messages search index state: %w", err)
+	}
+	for _, stmt := range searchIndexDirtyTriggers {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("create messages search index trigger: %w", err)
+		}
 	}
 	s.ftsEnabled = true
 	inSync, err := searchIndexInSync(s.db)
@@ -591,19 +627,43 @@ func (s *Store) rebuildFTS() error {
 	return tx.Commit()
 }
 
-// searchIndexInSync reports whether the search index holds as many rows as
-// messages. It counts both tables in one statement so both counts come from
-// one snapshot: two separate reads can straddle another process's commit of a
-// message and its index entry, see a difference that isn't there, and set off
-// a full rebuild.
+// searchIndexInSync reports whether the search index was built at
+// searchIndexVersion, has not been dirtied by an unsynced writer, and holds as
+// many rows as messages. Everything is read in one statement so all values come
+// from one snapshot: separate reads can straddle another process's commit of a
+// message and its index entry and set off a spurious rebuild.
 func searchIndexInSync(q interface {
 	QueryRow(string, ...any) *sql.Row
 }) (bool, error) {
 	var inSync bool
-	if err := q.QueryRow(`SELECT (SELECT count(*) FROM messages_fts) = (SELECT count(*) FROM messages)`).Scan(&inSync); err != nil {
+	if err := q.QueryRow(`
+		SELECT
+			COALESCE((SELECT version = ? AND dirty = 0 FROM search_index_state WHERE id = 1), 0)
+			AND (SELECT count(*) FROM messages_fts) = (SELECT count(*) FROM messages)
+	`, searchIndexVersion).Scan(&inSync); err != nil {
 		return false, fmt.Errorf("count messages search index: %w", err)
 	}
 	return inSync, nil
+}
+
+// searchIndexClean reports whether search_index_state marks the search index as
+// built at searchIndexVersion and not dirtied by an unsynced writer.
+func searchIndexClean(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (bool, error) {
+	var clean bool
+	if err := q.QueryRow(
+		`SELECT COALESCE((SELECT version = ? AND dirty = 0 FROM search_index_state WHERE id = 1), 0)`,
+		searchIndexVersion,
+	).Scan(&clean); err != nil {
+		return false, fmt.Errorf("check messages search index state: %w", err)
+	}
+	return clean, nil
+}
+
+func markSearchIndexCleanTx(tx *sql.Tx) error {
+	_, err := tx.Exec(`UPDATE search_index_state SET dirty = 0 WHERE id = 1 AND version = ?`, searchIndexVersion)
+	return err
 }
 
 // rebuildSearchIndexTx repopulates the search index from messages inside tx,
@@ -621,6 +681,12 @@ func rebuildSearchIndexTx(tx *sql.Tx) error {
 			return fmt.Errorf("rebuild messages search index: %w", err)
 		}
 	}
+	if _, err := tx.Exec(`
+		INSERT INTO search_index_state (id, version, dirty) VALUES (1, ?, 0)
+		ON CONFLICT(id) DO UPDATE SET version = excluded.version, dirty = 0
+	`, searchIndexVersion); err != nil {
+		return fmt.Errorf("record messages search index state: %w", err)
+	}
 	return nil
 }
 
@@ -632,8 +698,13 @@ func (s *Store) dropFTSArtifacts() error {
 		`DROP TABLE IF EXISTS messages_fts_content`,
 		`DROP TABLE IF EXISTS messages_fts_docsize`,
 		`DROP TABLE IF EXISTS messages_fts_config`,
+		`UPDATE search_index_state SET version = 0, dirty = 1 WHERE id = 1`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
+			// search_index_state may not exist yet if an earlier failure happened before creation.
+			if strings.Contains(stmt, "search_index_state") && strings.Contains(strings.ToLower(err.Error()), "no such table") {
+				continue
+			}
 			return err
 		}
 	}

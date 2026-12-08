@@ -47,6 +47,31 @@ func (s *Store) SearchMessagesFiltered(query string, f SearchFilter) ([]*Message
 // scanned row about 0.45 µs.
 const searchIndexCandidateCost = 16
 
+// searchIndexMinFilteredRows is the minimum number of rows a conversation,
+// sender, or date filter must keep before probing the global trigram index can
+// pay off. Below this threshold a filtered LIKE scan reads only a handful of
+// rows via existing indexes in tens of microseconds, whereas a global FTS
+// probe can traverse large postings lists even when zero rows match.
+const searchIndexMinFilteredRows = 64
+
+// searchIndexTrigramCost is roughly how many scanned rows one FTS5 postings
+// entry costs during a multi-trigram intersection across both probe and query.
+// When every sampled trigram appears in more than scanBound/searchIndexTrigramCost
+// rows (or more than searchIndexMaxTrigramProbe), intersecting postings lists
+// can exceed the cost of scanning messages directly.
+const (
+	searchIndexTrigramCost     = 4
+	searchIndexMaxTrigramProbe = 2048
+	searchIndexMaxTrigramTries = 12
+)
+
+// sqliteMaxLikePatternBytes matches SQLite's default
+// SQLITE_MAX_LIKE_PATTERN_LENGTH. Patterns longer than this fail a LIKE scan
+// with "LIKE or GLOB pattern too complex"; bypassing the index preserves that
+// error instead of returning empty results when FTS finds zero candidates and
+// SQLite never evaluates LIKE.
+const sqliteMaxLikePatternBytes = 50000
+
 // messageCountTTL is how long the search router trusts a message count. It
 // needs only the count's rough size, and counting 80,000 messages takes about
 // 3 ms.
@@ -65,20 +90,73 @@ const messageCountTTL = 10 * time.Minute
 // path 290 ms. A rare one is the case it wins: 17 matches take the scan, which
 // reads every row to find them, 38 ms, and the index path 1 ms.
 //
-// The probe counts the index rows the LIKE pattern selects (searchIndexMatch)
-// and stops one past the most candidates for which the index can still pay.
+// Before running a multi-term global FTS MATCH probe (whose postings-list
+// intersection can be expensive even when zero rows match), searchIndexPays:
+//  1. verifies the pattern fits within SQLite's LIKE length limit,
+//  2. verifies search_index_state is clean (no concurrent unsynced writer),
+//  3. counts rows retained by selective filters first so narrow filters skip
+//     FTS altogether, and
+//  4. checks that at least one trigram in query has a bounded postings list.
+//
 // It never decides a result, only which path finds it.
 func (s *Store) searchIndexPays(query string, f SearchFilter) (bool, error) {
+	if len(searchLikePattern(query)) > sqliteMaxLikePatternBytes {
+		return false, nil
+	}
 	match := searchIndexMatch(query)
 	if match == "" {
+		return false, nil
+	}
+	clean, err := searchIndexClean(s.db)
+	if err != nil {
+		return false, err
+	}
+	if !clean {
 		return false, nil
 	}
 	total, err := s.searchedMessageCount()
 	if err != nil {
 		return false, err
 	}
+	if total == 0 {
+		return false, nil
+	}
 	// cost·n < Limit·N/n
 	most := int(math.Sqrt(float64(f.Limit) * float64(total) / searchIndexCandidateCost))
+	scanBound := total
+	conditions, args := searchFilterConditions(f, "")
+	if len(conditions) > 0 {
+		maxBudget := searchIndexCandidateCost * most
+		filterLimit := maxBudget
+		if filterLimit < searchIndexMinFilteredRows {
+			filterLimit = searchIndexMinFilteredRows
+		}
+		var kept int
+		if err := s.db.QueryRow(
+			`SELECT count(*) FROM (SELECT 1 FROM messages WHERE `+strings.Join(conditions, " AND ")+` LIMIT ?)`,
+			append(args, filterLimit+1)...,
+		).Scan(&kept); err != nil {
+			return false, fmt.Errorf("count messages the search filter keeps: %w", err)
+		}
+		if kept <= searchIndexMinFilteredRows {
+			return false, nil
+		}
+		scanBound = kept
+	}
+	trigramCap := scanBound / searchIndexTrigramCost
+	if limit := most * 8; trigramCap > limit {
+		trigramCap = limit
+	}
+	if trigramCap > searchIndexMaxTrigramProbe {
+		trigramCap = searchIndexMaxTrigramProbe
+	}
+	selective, err := s.hasSelectiveTrigram(query, trigramCap)
+	if err != nil {
+		return false, err
+	}
+	if !selective {
+		return false, nil
+	}
 	var candidates int
 	if err := s.db.QueryRow(
 		`SELECT count(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)`,
@@ -89,20 +167,102 @@ func (s *Store) searchIndexPays(query string, f SearchFilter) (bool, error) {
 	if candidates > most {
 		return false, nil
 	}
-	// cost·n < F
+	// cost·n < F (or total when unfiltered)
 	budget := searchIndexCandidateCost * candidates
-	conditions, args := searchFilterConditions(f, "")
-	if len(conditions) == 0 {
-		return budget < total, nil
+	return budget < scanBound, nil
+}
+
+// hasSelectiveTrigram reports whether at least one sampled trigram from query
+// appears in at most maxRows index entries. Because a single trigram reads a
+// single postings list without intersecting multiple lists, LIMIT maxRows+1
+// bounds the work to O(maxRows) even when all trigrams are common.
+func (s *Store) hasSelectiveTrigram(query string, maxRows int) (bool, error) {
+	trigrams := searchIndexTrigrams(query, searchIndexMaxTrigramTries)
+	if len(trigrams) == 0 {
+		return false, nil
 	}
-	var kept int
-	if err := s.db.QueryRow(
-		`SELECT count(*) FROM (SELECT 1 FROM messages WHERE `+strings.Join(conditions, " AND ")+` LIMIT ?)`,
-		append(args, budget+1)...,
-	).Scan(&kept); err != nil {
-		return false, fmt.Errorf("count messages the search filter keeps: %w", err)
+	for _, tri := range trigrams {
+		var hits int
+		if err := s.db.QueryRow(
+			`SELECT count(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)`,
+			tri, maxRows+1,
+		).Scan(&hits); err != nil {
+			return false, fmt.Errorf("count search index trigram candidates: %w", err)
+		}
+		if hits <= maxRows {
+			return true, nil
+		}
 	}
-	return kept > budget, nil
+	return false, nil
+}
+
+// searchIndexTrigrams extracts up to maxSample distinct quoted 3-character
+// FTS5 trigram queries from query's indexable runs, prioritizing the start and
+// end of each run before evenly spaced interior trigrams.
+func searchIndexTrigrams(query string, maxSample int) []string {
+	if maxSample <= 0 {
+		return nil
+	}
+	if nul := strings.IndexByte(query, 0); nul >= 0 {
+		query = query[:nul]
+	}
+	var priority, interior []string
+	seen := make(map[string]struct{})
+	add := func(dst *[]string, raw string) {
+		q := `"` + strings.ReplaceAll(raw, `"`, `""`) + `"`
+		if _, dup := seen[q]; dup {
+			return
+		}
+		seen[q] = struct{}{}
+		*dst = append(*dst, q)
+	}
+	for _, run := range strings.FieldsFunc(query, func(r rune) bool { return r == '%' || r == '_' }) {
+		starts := fts5CharStarts(run)
+		if len(starts) < 3 {
+			continue
+		}
+		starts = append(starts, len(run))
+		n := len(starts) - 3 // number of trigrams
+		add(&priority, run[starts[0]:starts[3]])
+		if n > 1 {
+			add(&priority, run[starts[n-1]:starts[n+2]])
+		}
+		if n > 2 {
+			step := 1
+			if n-2 > maxSample {
+				step = (n - 2) / maxSample
+			}
+			for i := 1; i < n-1; i += step {
+				add(&interior, run[starts[i]:starts[i+3]])
+			}
+		}
+	}
+	out := make([]string, 0, min(maxSample, len(priority)+len(interior)))
+	for _, q := range priority {
+		if len(out) >= maxSample {
+			return out
+		}
+		out = append(out, q)
+	}
+	for _, q := range interior {
+		if len(out) >= maxSample {
+			return out
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+// fts5CharStarts returns the byte offsets of every non-continuation byte in s,
+// matching FTS5's character boundaries (fts5ExprCountChar).
+func fts5CharStarts(s string) []int {
+	starts := make([]int, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i]&0xC0 != 0x80 {
+			starts = append(starts, i)
+		}
+	}
+	return starts
 }
 
 // searchedMessageCount returns the number of messages, counted at most

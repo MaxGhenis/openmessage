@@ -35,6 +35,14 @@ func (s *Store) UpsertMessage(m *Message) error {
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
+	wasClean := false
+	if s.ftsEnabled {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return err
+		}
+	}
 	before, existed, err := storedMessageBodyTx(tx, m.MessageID)
 	if err != nil {
 		return err
@@ -46,7 +54,13 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 	if err != nil {
 		return err
 	}
-	return s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after)
+	if err := s.updateMessageSearchIndex(tx, m.MessageID, existed, before, after); err != nil {
+		return err
+	}
+	if wasClean {
+		return markSearchIndexCleanTx(tx)
+	}
+	return nil
 }
 
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
@@ -923,10 +937,25 @@ func (s *Store) updateMessageSearchIndex(tx *sql.Tx, messageID string, existed b
 }
 
 func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Result, error) {
+	wasClean := false
 	if s.ftsEnabled {
+		var err error
+		wasClean, err = searchIndexClean(tx)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
 			return nil, err
 		}
 	}
-	return tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	if wasClean {
+		if err := markSearchIndexCleanTx(tx); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
