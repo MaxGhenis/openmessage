@@ -39,16 +39,63 @@ func googleSendStepError(err error) error {
 
 // StartScheduler launches the background loop that sends due scheduled messages.
 // It catches up immediately on startup (for messages whose time passed while the
-// app was closed), then ticks.
+// app was closed), then ticks. StopScheduler stops the loop and waits for it
+// to exit.
 func (a *App) StartScheduler() {
-	go func() {
-		a.processDueScheduledMessages()
-		ticker := time.NewTicker(schedulerTickInterval)
-		defer ticker.Stop()
-		for range ticker.C {
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if a.schedulerClosed {
+		a.schedulerMu.Unlock()
+		return
+	}
+	a.schedulerOnce.Do(func() {
+		stop := make(chan struct{})
+		a.schedulerStop = stop
+		a.schedulerWG.Add(1)
+		go func() {
+			defer a.schedulerWG.Done()
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			a.processDueScheduledMessages()
+			ticker := time.NewTicker(schedulerTickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					a.processDueScheduledMessages()
+				}
+			}
+		}()
+	})
+	a.schedulerMu.Unlock()
+}
+
+// StopScheduler stops the background scheduler loop and waits for it to exit.
+// It is safe to call multiple times or before StartScheduler.
+func (a *App) StopScheduler() {
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if !a.schedulerClosed {
+		a.schedulerClosed = true
+		if a.schedulerStop != nil {
+			select {
+			case <-a.schedulerStop:
+			default:
+				close(a.schedulerStop)
+			}
 		}
-	}()
+	}
+	a.schedulerMu.Unlock()
+	a.schedulerWG.Wait()
 }
 
 func (a *App) processDueScheduledMessages() {

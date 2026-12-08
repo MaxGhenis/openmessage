@@ -576,17 +576,36 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		},
 	}
 
+	localImportCtx, stopLocalImports := context.WithCancel(context.Background())
+	var localImportWG sync.WaitGroup
+	defer func() {
+		stopLocalImports()
+		localImportWG.Wait()
+	}()
+
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
 	// recover() so a panic from one bad row (corrupt iMessage chat.db entry,
 	// nil map in an importer, etc.) can't take down the entire backend — we
 	// just log, skip this tick, and try again next interval.
 	if transports && localImports.shouldStartIncremental() {
+		localImportWG.Add(1)
 		go func() {
+			defer localImportWG.Done()
+			select {
+			case <-localImportCtx.Done():
+				return
+			default:
+			}
 			localImports.safeSyncIncremental()
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
-				localImports.safeSyncIncremental()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncIncremental()
+				}
 			}
 		}()
 	}
@@ -599,15 +618,28 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// recovery lag against the cost of a full scan (~1–2s on a typical
 	// archive of a few thousand rows).
 	if transports && localImports.shouldStartSignalFull() {
+		localImportWG.Add(1)
 		go func() {
+			defer localImportWG.Done()
 			// First full rescan 2 minutes after startup so a crash-restart
 			// cycle doesn't hammer the DB immediately, then every 30 minutes.
-			time.Sleep(2 * time.Minute)
+			timer := time.NewTimer(2 * time.Minute)
+			select {
+			case <-localImportCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			localImports.safeSyncSignalFull()
 			ticker := time.NewTicker(30 * time.Minute)
 			defer ticker.Stop()
-			for range ticker.C {
-				localImports.safeSyncSignalFull()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncSignalFull()
+				}
 			}
 		}()
 	}

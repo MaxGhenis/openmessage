@@ -150,3 +150,95 @@ func TestProcessDueScheduledMessages_SignalDrainDoesNotSpendAnAttempt(t *testing
 		t.Fatalf("after drained sends = %+v, want pending with no attempts spent and the reason recorded", got)
 	}
 }
+
+func TestStartStopScheduler(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	calls := make(chan struct{}, 4)
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls <- struct{}{}
+		close(sending)
+		<-release
+		return &db.Message{MessageID: "m1"}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not run initial catch-up tick")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		a.StopScheduler()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("StopScheduler returned while in-flight send was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not return after in-flight send finished")
+	}
+
+	// Idempotent stop and no-op start after stop.
+	a.StopScheduler()
+	seedDue(t, a, "s2")
+	a.StartScheduler()
+	select {
+	case <-calls:
+		// drain the single initial call
+		select {
+		case <-calls:
+			t.Fatal("scheduler ran after StopScheduler")
+		case <-time.After(50 * time.Millisecond):
+		}
+	default:
+		t.Fatal("expected initial send call")
+	}
+}
+
+func TestAppCloseStopsScheduler(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{ConversationID: "c1", SourcePlatform: "sms"}); err != nil {
+		store.Close()
+		t.Fatalf("conv: %v", err)
+	}
+	a := &App{Store: store, Logger: zerolog.Nop()}
+	a.Connected.Store(true)
+	seedDue(t, a, "s1")
+
+	done := make(chan struct{}, 2)
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		done <- struct{}{}
+		return &db.Message{MessageID: "m1"}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not run initial tick")
+	}
+
+	a.Close()
+	a.StartScheduler()
+	select {
+	case <-done:
+		t.Fatal("scheduler ran after App.Close")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
