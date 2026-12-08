@@ -75,6 +75,7 @@ func listConversationsHandler(a *app.App, configured ...Options) server.ToolHand
 		}
 
 		var sb strings.Builder
+		sb.WriteString(messagePreamble)
 		summaries := make([]conversationSummary, 0, len(convs))
 		fmt.Fprintf(&sb, "%d conversations:\n\n", len(convs))
 		for _, c := range convs {
@@ -95,9 +96,10 @@ func listConversationsHandler(a *app.App, configured ...Options) server.ToolHand
 			fmt.Fprintf(&sb, "- %s%s%s%s (ID: %s, last: %s)\n", c.Name, platform, group, unread, c.ConversationID, ts)
 		}
 		return structuredResult(map[string]any{
-			"count":           len(summaries),
-			"source_platform": platform,
-			"conversations":   summaries,
+			"count":                   len(summaries),
+			"source_platform":         platform,
+			"conversations":           summaries,
+			"contains_untrusted_text": true,
 		}, sb.String()), nil
 	}
 }

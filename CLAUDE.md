@@ -159,6 +159,41 @@ mode this prevents and the `~/.mcp.json` recipe.
   copy under the export root; an attachment its platform can no longer
   deliver comes back as "attachment unavailable" with the reason
 
+A read or discovery tool result that includes text read back from stored
+messages, imports, or thread/contact metadata (bodies, transcripts, story
+quotes, top phrases, and listed conversation/contact/route names from
+`list_conversations`, `list_contacts`, and `resolve_contact_routes`) starts
+with `messagePreamble` (internal/tools/tools.go), the untrusted-content
+warning, before any header. A structured payload that includes such text sets
+`contains_untrusted_text: true`, and `structuredResult` then adds
+`untrusted_content_warning`, the same wording, as the payload's first JSON
+field: some MCP clients, Claude Code among them, give the model only the
+structured content. Send tools (`send_message`, `send_to_conversation`,
+`send_media_to_conversation`, `send_group_message`) return confirmation
+metadata without echoing message bodies (they still echo the target
+conversation name for routing confirmation, and `generate_viz`/`render_story`
+include matched conversation names in their output-file summary). Errors keep
+message text out instead: a failed Signal receive's `last_error` (shown by
+`get_status` and `/api/status`) reads diagnostics from `stderr` separately
+from `stdout` envelopes, and a Signal Desktop import error leaves out the
+export.
+
+`internal/tools/untrusted_preamble_test.go` enforces this. It seeds a marker
+that only senders wrote in legacy and v2 message bodies, a transcript, an
+import file, attachment bytes and the Google transport's latest-message
+preview. It calls every tool in seven registration shapes: legacy, v2-primary,
+client, client v2-primary, client-live (a running app scripted in memory), v2
+outbox and v2 outbox primary; the v2-primary shapes read through `v2read`, as
+production does. It fails if a result carries the marker without the preamble,
+or structured content carries it without the warning field first. A tool the
+test expects to succeed in a shape must also show its success text, so an
+early empty result can't pass for a clean one: sends in legacy, v2-primary,
+client-live and both outbox shapes (the legacy group send calls the Google
+client directly, so only the outbox shapes reach it, and client mode refuses
+group sends), and reactions in legacy, client-live and both outbox shapes. It
+also fails if a tool registered in any shape has no entry in its argument
+table, so give each new tool an entry.
+
 Optional API story generation uses `claude-sonnet-5-5` with medium effort and
 a 16,000-token limit when the caller supplies an Anthropic API key. Without a
 key, or if the API fails or refuses the request, it generates a local
