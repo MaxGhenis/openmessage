@@ -253,7 +253,10 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			return errorResult("message is required"), nil
 		}
 
-		var conversationID string
+		var (
+			conversationID  string
+			ensureRecipient string
+		)
 		switch platform {
 		case "whatsapp":
 			id, _, _, _, err := canonicalWhatsAppDirectConversation(recipient)
@@ -261,12 +264,14 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			ensureRecipient = id
 		case "signal":
 			id, _, _, _, err := canonicalSignalDirectConversation(recipient)
 			if err != nil {
 				return errorResult(err.Error()), nil
 			}
 			conversationID = id
+			ensureRecipient = id
 		case "sms":
 			if !looksLikePhoneNumber(recipient) {
 				return errorResult(fmt.Sprintf("SMS recipient must be a phone number with country code (e.g. +15551234567), got %q", recipient)), nil
@@ -275,12 +280,10 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 			if err != nil {
 				return errorResult(fmt.Sprintf("resolve SMS conversation: %v", err)), nil
 			}
-			if conversation == nil {
-				return errorResult(fmt.Sprintf(
-					"no existing SMS conversation with %s. In transportless client mode, starting a brand-new SMS thread requires the OpenMessage app (send the first message there); replies to existing threads work here — use resolve_contact_routes to find the conversation, then send_to_conversation.", recipient,
-				)), nil
+			if conversation != nil {
+				conversationID = strings.TrimSpace(conversation.ConversationID)
 			}
-			conversationID = conversation.ConversationID
+			ensureRecipient = recipient
 		default:
 			return errorResult(fmt.Sprintf("unsupported platform %q (supported: sms, whatsapp, signal)", platform)), nil
 		}
@@ -289,11 +292,51 @@ func daemonSendMessageHandler(options Options) server.ToolHandlerFunc {
 		if failure != nil {
 			return failure, nil
 		}
+		if platform == "sms" && !isUsableCachedSMSConversationID(conversationID, status.V2Primary) {
+			conversationID = ""
+		}
+		if ensureRecipient != "" && (conversationID == "" || (status.V2Primary && platform != "sms")) {
+			target, err := daemon.EnsureConversation(ctx, ensureRecipient, platform)
+			if err != nil {
+				return errorResult(fmt.Sprintf("failed to resolve or create %s conversation for %s: %v", platform, recipient, err)), nil
+			}
+			conversationID = strings.TrimSpace(target.ConversationID)
+		}
+		if strings.TrimSpace(conversationID) == "" {
+			return errorResult(fmt.Sprintf("failed to resolve %s conversation ID for %s", platform, recipient)), nil
+		}
+		if status.V2Primary && !isHexV2ConversationID(conversationID) {
+			return errorResult(fmt.Sprintf("daemon returned non-canonical conversation ID %q while running in v2-primary mode (restart or update the OpenMessage daemon)", conversationID)), nil
+		}
 		if status.SendsViaOutbox() {
 			return daemonSubmitTextAndWait(ctx, daemon, args, conversationID, message), nil
 		}
 		return daemonLegacySendText(ctx, daemon, args, conversationID, message), nil
 	}
+}
+
+func isUsableCachedSMSConversationID(id string, v2Primary bool) bool {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return false
+	}
+	isV2 := isHexV2ConversationID(trimmed)
+	if v2Primary {
+		return isV2
+	}
+	return !isV2
+}
+
+func isHexV2ConversationID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func daemonSendMediaToConversationHandler(options Options) server.ToolHandlerFunc {
@@ -431,7 +474,7 @@ func daemonReactToMessageHandler(options Options) server.ToolHandlerFunc {
 				// deliver it; its outbox state says what happened (an
 				// uncertain one may have been applied).
 				return v2ReactionResult(
-					messaging.Delivery{OutboxID: result.OutboxID, State: messaging.OutboxState(result.State)},
+					daemonReactDelivery(result),
 					false, key, nil,
 				), nil
 			}
@@ -453,7 +496,7 @@ func daemonReactToMessageHandler(options Options) server.ToolHandlerFunc {
 			// A v2-primary app answered on the compatibility route: the
 			// reaction is on its outbox, under key, and not delivered yet.
 			return v2ReactionResult(
-				messaging.Delivery{OutboxID: result.OutboxID, State: messaging.OutboxState(result.State)},
+				daemonReactDelivery(result),
 				false, key, nil,
 			), nil
 		}
@@ -464,6 +507,16 @@ func daemonReactToMessageHandler(options Options) server.ToolHandlerFunc {
 			"action":     action,
 			"via":        "app",
 		}, fmt.Sprintf("Reaction %s (%s) sent via the running OpenMessage app.", emoji, action)), nil
+	}
+}
+
+// daemonReactDelivery is the outbox delivery an /api/react answer describes.
+func daemonReactDelivery(result localapi.ReactResult) messaging.Delivery {
+	return messaging.Delivery{
+		OutboxID:   result.OutboxID,
+		State:      messaging.OutboxState(result.State),
+		ErrorClass: result.ErrorClass,
+		ErrorCode:  result.ErrorCode,
 	}
 }
 
@@ -524,6 +577,22 @@ func phoneDigitsMatch(wantedDigits, participantNumber string) bool {
 	}
 	return strings.HasSuffix(participantDigits, wantedDigits) ||
 		strings.HasSuffix(wantedDigits, participantDigits)
+}
+
+// smsPathStatusText warns, in one line, when the daemon reports that carrier
+// SMS has stopped reaching the phone while RCS still arrives
+// (freshness.google.sms_path), and says nothing otherwise.
+func smsPathStatusText(raw map[string]any) string {
+	freshness, _ := raw["freshness"].(map[string]any)
+	google, _ := freshness["google"].(map[string]any)
+	path, _ := google["sms_path"].(map[string]any)
+	if stalled, _ := path["stalled"].(bool); !stalled {
+		return ""
+	}
+	silentMS, _ := path["silent_ms"].(float64)
+	return fmt.Sprintf("Google SMS: STOPPED. No incoming SMS for %.0fh while RCS still arrives; "+
+		"the phone has likely stopped receiving SMS (try restarting it). See freshness.google.sms_path.\n",
+		silentMS/float64(time.Hour/time.Millisecond))
 }
 
 // daemonGetStatusHandler serves get_status in client mode: daemon truth when
@@ -589,6 +658,7 @@ func daemonGetStatusHandler(a *app.App, options Options) server.ToolHandlerFunc 
 		appendPlatform("Google Messages", "google")
 		appendPlatform("WhatsApp", "whatsapp")
 		appendPlatform("Signal", "signal")
+		sb.WriteString(smsPathStatusText(raw))
 		if v2Primary, ok := raw["v2_primary"].(bool); ok {
 			fmt.Fprintf(&sb, "App v2 mode: primary=%v send=%v\n", v2Primary, raw["v2_send"])
 		}

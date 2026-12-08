@@ -77,7 +77,11 @@ func TestHTTPMCPRefusesUnauthenticatedCalls(t *testing.T) {
 			if got := postMCP(t, server.URL+"/mcp", ""); got != http.StatusUnauthorized {
 				t.Fatalf("unauthenticated MCP initialize = %d, want 401", got)
 			}
-			if got := postMCP(t, server.URL+"/mcp", "0"+token[1:]); got != http.StatusUnauthorized {
+			wrongToken := "0" + token[1:]
+			if token[0] == '0' {
+				wrongToken = "1" + token[1:]
+			}
+			if got := postMCP(t, server.URL+"/mcp", wrongToken); got != http.StatusUnauthorized {
 				t.Fatalf("wrong-token MCP initialize = %d, want 401", got)
 			}
 			if got := postMCP(t, server.URL+"/mcp", token); got != http.StatusOK {

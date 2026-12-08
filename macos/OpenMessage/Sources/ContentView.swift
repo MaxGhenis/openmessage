@@ -111,7 +111,7 @@ struct WebViewContainer: NSViewRepresentable {
         context.coordinator.webView = webView
         WebViewBridge.shared.webView = webView
         webView.navigationDelegate = context.coordinator
-        context.coordinator.loadUI(url, in: webView)
+        context.coordinator.pageLoader.show(url)
         return webView
     }
 
@@ -119,11 +119,9 @@ struct WebViewContainer: NSViewRepresentable {
         context.coordinator.backend = backend
         context.coordinator.notifications = notifications
         context.coordinator.contacts = contacts
-        // Reload only when the backend's address changes. Compare with what
-        // was asked for, not webView.url: the bootstrap link redirects.
-        if context.coordinator.loadedBaseURL != url {
-            context.coordinator.loadUI(url, in: webView)
-        }
+        // Loads only for a new backend address, never because the page
+        // changed its own URL (see BackendPageLoadPolicy).
+        context.coordinator.pageLoader.show(url)
     }
 
     private static let notificationBridgeScript = """
@@ -186,7 +184,11 @@ struct WebViewContainer: NSViewRepresentable {
         var notifications: NotificationManager
         var contacts: ContactsManager
         weak var webView: WKWebView?
-        var loadedBaseURL: URL?
+        var loadTask: Task<Void, Never>?
+        lazy var pageLoader = BackendPageLoader { [weak self] request in
+            guard let self, let baseURL = request.url else { return }
+            self.loadUI(baseURL)
+        }
 
         init(backend: BackendManager, notifications: NotificationManager, contacts: ContactsManager) {
             self.backend = backend
@@ -234,12 +236,12 @@ struct WebViewContainer: NSViewRepresentable {
         /// /api/ requests need (see LocalControlAuth). If minting fails the
         /// UI loads anyway and explains how to authorize.
         @MainActor
-        func loadUI(_ baseURL: URL, in webView: WKWebView) {
-            loadedBaseURL = baseURL
+        func loadUI(_ baseURL: URL) {
+            loadTask?.cancel()
             let dataDirectory = backend.dataDir
-            Task { @MainActor [weak self, weak webView] in
+            loadTask = Task { @MainActor [weak self] in
                 let url = await LocalControlAuth.authorizedUIURL(baseURL: baseURL, dataDirectory: dataDirectory)
-                guard let self, let webView, self.loadedBaseURL == baseURL else { return }
+                guard !Task.isCancelled, let self, let webView = self.webView else { return }
                 webView.load(URLRequest(url: url))
             }
         }
@@ -253,6 +255,11 @@ struct WebViewContainer: NSViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        @MainActor
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            pageLoader.navigationFailed(error)
         }
 
         @MainActor

@@ -250,7 +250,11 @@ func TestControlLoginSetsCookieOnlyForTheExactToken(t *testing.T) {
 		t.Fatalf("Origin: null login = %d cookies %+v; a no-referrer form post sends a null origin", nullOrigin.Code, nullOrigin.Result().Cookies())
 	}
 
-	wrong := login("0"+a.token[1:], "http://127.0.0.1:7007", "")
+	wrongToken := "0" + a.token[1:]
+	if a.token[0] == '0' {
+		wrongToken = "1" + a.token[1:]
+	}
+	wrong := login(wrongToken, "http://127.0.0.1:7007", "")
 	if wrong.Code != http.StatusSeeOther || wrong.Header().Get("Location") != "/?"+LoginErrorQuery+"=invalid_token" {
 		t.Fatalf("wrong token = %d location %q", wrong.Code, wrong.Header().Get("Location"))
 	}

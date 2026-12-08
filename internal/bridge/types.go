@@ -51,6 +51,15 @@ type ConversationEvent struct {
 	Title                string
 	Participants         []Participant
 	RemoteRevision       string
+
+	// Optional merge controls (zero value preserves full-snapshot replacement):
+	// UpdateOnlyIfExists skips minting a conversation when absent in v2,
+	// KeepParticipantsIfEmpty preserves existing participants when Participants
+	// is empty, and TitleProvenance ("history", "explicit", "cleared",
+	// "derived") prevents stale snapshots from overwriting newer titles.
+	UpdateOnlyIfExists      bool
+	KeepParticipantsIfEmpty bool
+	TitleProvenance         string
 }
 
 type MessageEvent struct {
@@ -145,6 +154,10 @@ const (
 	FailureUpgradeRequired    FailureClass = "upgrade_required"
 	FailureMisconfigured      FailureClass = "misconfigured"
 	FailureUnsupported        FailureClass = "unsupported"
+	// FailureRecipientMismatch refuses a send whose remote conversation now
+	// names different people than the stored conversation it belongs to.
+	// Nothing went out, and resending to the same binding fails the same way.
+	FailureRecipientMismatch FailureClass = "recipient_mismatch"
 )
 
 type DispatchCertainty string
@@ -169,6 +182,10 @@ func (e OpError) Error() string {
 	}
 
 	return fmt.Sprintf("%s: %s: %v", e.Operation, e.Class, e.Cause)
+}
+
+func (e OpError) Unwrap() error {
+	return e.Cause
 }
 
 type Capability string

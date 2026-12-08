@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -1291,13 +1292,13 @@ type fakeTextSendClient struct {
 	sent              *gmproto.SendMessageRequest
 }
 
-func (f *fakeTextSendClient) GetConversation(conversationID string) (*gmproto.Conversation, error) {
+func (f *fakeTextSendClient) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
 	f.conversationCalls++
 	f.conversationID = conversationID
 	return f.conversationResult, f.conversationErr
 }
 
-func (f *fakeTextSendClient) SendMessage(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+func (f *fakeTextSendClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	f.sendCalls++
 	f.sent = payload
 	return f.sendResult, f.sendErr
@@ -1350,13 +1351,13 @@ type fakeReactionSendClient struct {
 	sent              *gmproto.SendReactionRequest
 }
 
-func (f *fakeReactionSendClient) GetConversation(conversationID string) (*gmproto.Conversation, error) {
+func (f *fakeReactionSendClient) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
 	f.conversationCalls++
 	f.conversationID = conversationID
 	return f.conversationResult, f.conversationErr
 }
 
-func (f *fakeReactionSendClient) SendReaction(payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
+func (f *fakeReactionSendClient) SendReaction(_ context.Context, payload *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
 	f.sendCalls++
 	f.sent = payload
 	return f.sendResult, f.sendErr
@@ -1413,7 +1414,7 @@ type fakeMediaSendClient struct {
 	sent           []*gmproto.SendMessageRequest
 }
 
-func (f *fakeMediaSendClient) UploadMedia(data []byte, filename, mime string) (*gmproto.MediaContent, error) {
+func (f *fakeMediaSendClient) UploadMedia(_ context.Context, data []byte, filename, mime string) (*gmproto.MediaContent, error) {
 	f.uploadCalls++
 	f.uploadData = append([]byte(nil), data...)
 	f.uploadFilename = filename
@@ -1421,12 +1422,12 @@ func (f *fakeMediaSendClient) UploadMedia(data []byte, filename, mime string) (*
 	return f.uploadResult, f.uploadErr
 }
 
-func (f *fakeMediaSendClient) GetConversation(conversationID string) (*gmproto.Conversation, error) {
+func (f *fakeMediaSendClient) GetConversation(_ context.Context, conversationID string) (*gmproto.Conversation, error) {
 	f.conversationID = conversationID
 	return f.conversationResult, f.conversationErr
 }
 
-func (f *fakeMediaSendClient) SendMessage(payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+func (f *fakeMediaSendClient) SendMessage(_ context.Context, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
 	f.sent = append(f.sent, payload)
 	index := len(f.sent) - 1
 	var result *gmproto.SendMessageResponse
@@ -1458,7 +1459,7 @@ func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
 func TestSendTextUnansweredLibgmRequests(t *testing.T) {
 	for _, reason := range []error{libgm.ErrPhoneNotResponding, libgm.ErrConnectionClosed} {
 		t.Run(reason.Error(), func(t *testing.T) {
-			sendErr := &libgm.UnansweredRequestError{Action: gmproto.ActionType_SEND_MESSAGE, Reason: reason}
+			sendErr := fmt.Errorf("unanswered request: %w", reason)
 			fake := &fakeTextSendClient{conversationResult: &gmproto.Conversation{}, sendErr: sendErr}
 			a := newTextSendTestAdapter(t, fake)
 			_, err := a.SendText(context.Background(), bridge.TextRequest{
@@ -1472,7 +1473,7 @@ func TestSendTextUnansweredLibgmRequests(t *testing.T) {
 				t.Fatalf("send failure = %+v, want an ambiguous transient failure wrapping %v", failure, reason)
 			}
 
-			lookupErr := &libgm.UnansweredRequestError{Action: gmproto.ActionType_GET_CONVERSATION, Reason: reason}
+			lookupErr := fmt.Errorf("unanswered request: %w", reason)
 			lookupFake := &fakeTextSendClient{conversationErr: lookupErr}
 			a = newTextSendTestAdapter(t, lookupFake)
 			_, err = a.SendText(context.Background(), bridge.TextRequest{
