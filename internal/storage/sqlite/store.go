@@ -23,6 +23,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"fmt"
 	"net/url"
 	"strings"
@@ -98,7 +99,7 @@ func (s *Store) StoreInstanceID() (string, error) {
 }
 
 func storeDSN(path string) string {
-	normalizedPath := strings.ReplaceAll(path, `\`, "/")
+	normalizedPath := filepath.ToSlash(path)
 	if isWindowsAbsolutePath(normalizedPath) {
 		normalizedPath = "/" + normalizedPath
 	}

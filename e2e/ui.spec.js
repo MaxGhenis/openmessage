@@ -6411,10 +6411,12 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   await expect.poll(() => thirdResponded, { timeout: 5000 }).toBe(true);
   await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
 
-  // Release the slower older #2 response; generation guard must ignore it.
+  // Release the slower older #2 response; generation guard must ignore it and
+  // no extra fetch may mask a stale render.
   releaseDelayedSecond();
   await secondFulfilled;
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(250);
+  expect(convoFetches).toBe(3);
   await expect(page.locator('#conversation-list')).toContainText(updatedPreview);
   await expect(page.locator('#conversation-list')).not.toContainText(stalePreview);
 
@@ -6441,7 +6443,7 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   });
 
   await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
-  await expect.poll(() => draftFetches, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => draftFetches, { timeout: 5000 }).toBe(2);
   await expect(page.locator('#messages-area textarea.draft-text')).toHaveValue(recoveredDraft);
   expect(sseReconnects).toBe(0);
 });

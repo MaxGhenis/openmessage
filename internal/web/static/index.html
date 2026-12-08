@@ -6390,6 +6390,7 @@ body::after {
   let threadRefreshFailures = 0;
   let threadRetryUntil = 0;
   let draftsFetchGeneration = 0;
+  let latestDraftsThreadGen = 0;
   let lastDraftsFetchFailed = false;
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
@@ -10621,7 +10622,7 @@ body::after {
     try {
       const r = await fetch(API + url, controller ? { signal: controller.signal } : undefined);
       if (!r.ok) throw new Error(await responseError(r));
-      return r.json();
+      return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
     } finally {
@@ -11926,6 +11927,7 @@ body::after {
     threadRefreshTimer = null;
     threadRefreshFailures = 0;
     threadRetryUntil = 0;
+    latestDraftsThreadGen = 0;
     lastDraftsFetchFailed = false;
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
@@ -12189,10 +12191,16 @@ body::after {
   async function messageExistsOnServer(convoId, messageID) {
     if (!convoId || !messageID) return true;
     const url = `/api/conversations/${encodeURIComponent(convoId)}/messages-around?message_id=${encodeURIComponent(messageID)}&before=1&after=1`;
-    const resp = await fetch(url);
-    if (resp.status === 404) return false;
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutID = controller ? setTimeout(() => controller.abort(), REFRESH_FETCH_TIMEOUT_MS) : null;
+    try {
+      const resp = await fetch(url, controller ? { signal: controller.signal } : undefined);
+      if (resp.status === 404) return false;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return true;
+    } finally {
+      if (timeoutID !== null) clearTimeout(timeoutID);
+    }
   }
 
   function pruneMissingLatestTempMessages(existing, latest) {
@@ -12269,20 +12277,28 @@ body::after {
     return Math.min(1000 * Math.pow(2, Math.max(0, failures - 1)), 15000);
   }
 
-  async function fetchDrafts(convoId, threadToken = activeThreadToken) {
+  async function fetchDrafts(convoId, threadToken = activeThreadToken, threadFetchGen = null) {
     const reqGen = ++draftsFetchGeneration;
+    if (threadToken === activeThreadToken && convoId === activeConvoId && threadFetchGen !== null && threadFetchGen > latestDraftsThreadGen) {
+      latestDraftsThreadGen = threadFetchGen;
+    }
+    const isLatestDraftsRequest = () => (
+      threadToken === activeThreadToken
+      && convoId === activeConvoId
+      && (threadFetchGen !== null ? threadFetchGen >= latestDraftsThreadGen : reqGen === draftsFetchGeneration)
+    );
     try {
       const drafts = await fetchJSON(
         `/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`,
         { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
       );
-      if (threadToken === activeThreadToken && convoId === activeConvoId && reqGen === draftsFetchGeneration) {
+      if (isLatestDraftsRequest()) {
         lastDraftsFetchFailed = false;
       }
       return drafts;
     } catch (e) {
       console.error('Failed to load drafts:', e);
-      if (threadToken === activeThreadToken && convoId === activeConvoId && reqGen === draftsFetchGeneration) {
+      if (isLatestDraftsRequest()) {
         lastDraftsFetchFailed = true;
         threadRefreshFailures = Math.min(threadRefreshFailures + 1, 6);
         const retryDelay = refreshRetryDelayMs(threadRefreshFailures);
@@ -13274,7 +13290,7 @@ body::after {
         );
         msgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
-        const drafts = await fetchDrafts(convoId, threadToken);
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration);
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
@@ -13347,7 +13363,7 @@ body::after {
         } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
 
-        const drafts = await fetchDrafts(convoId, threadToken);
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration);
         if (!canCommitThreadFetch(fetchGeneration)) return;
 
         const hadCommitted = activeThreadHasCommitted;
@@ -14372,6 +14388,7 @@ body::after {
   function scheduleOutboxRefresh(delay = 80, { isRetry = false } = {}) {
     if (state.v2Primary !== true) return;
     const now = Date.now();
+    if (!isRetry && outboxRefreshTimer && outboxRetryUntil > now) return;
     const effectiveDelay = (!isRetry && outboxRetryUntil > now)
       ? Math.max(delay, outboxRetryUntil - now)
       : delay;
@@ -16383,6 +16400,7 @@ body::after {
   function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
     if ($searchInput.value.trim()) return;
     const now = Date.now();
+    if (!isRetry && conversationsRefreshTimer && conversationsRetryUntil > now) return;
     const effectiveDelay = (!isRetry && conversationsRetryUntil > now)
       ? Math.max(delay, conversationsRetryUntil - now)
       : delay;
@@ -16401,6 +16419,7 @@ body::after {
     const scheduledToken = activeThreadToken;
     const scheduledConvoId = conversationId || activeConvoId;
     const now = Date.now();
+    if (!isRetry && threadRefreshTimer && threadRetryUntil > now) return;
     const effectiveDelay = (!isRetry && threadRetryUntil > now)
       ? Math.max(delay, threadRetryUntil - now)
       : delay;
@@ -16528,6 +16547,7 @@ body::after {
       conversationsRefreshFailures = 0;
       conversationsRetryUntil = 0;
       if ($searchInput.value.trim()) {
+        allConversations = convos;
         return;
       }
       renderConversations(convos);
