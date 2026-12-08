@@ -2908,14 +2908,13 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	return recovered, nil
 }
 
-// commitConn executes COMMIT on a pinned connection with an uncanceled context
-// so caller cancellation racing a durable SQLite commit never returns ctx.Err()
-// and hides committed recoveries from dispatch. Callers check ctx.Err() before
-// calling commitConn.
+// commitConn executes COMMIT on a pinned connection with context.Background()
+// (no deadline) so neither caller cancellation nor a slow post-commit WAL
+// checkpoint can replace a durable SQLite commit with a context error and hide
+// committed recoveries from dispatch. Callers check ctx.Err() before calling
+// commitConn.
 func commitConn(conn *sql.Conn) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := conn.ExecContext(ctx, `COMMIT`)
+	_, err := conn.ExecContext(context.Background(), `COMMIT`)
 	return err
 }
 
