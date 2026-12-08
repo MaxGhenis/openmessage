@@ -14,6 +14,8 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
@@ -310,7 +312,7 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		}
 	})
 
-	t.Run("incomplete group snapshot does not displace message-minted thread", func(t *testing.T) {
+	t.Run("incomplete group snapshot does not displace message-minted thread or pollute its roster", func(t *testing.T) {
 		h := newHWTHarness(t, false)
 		// Alice's first message mints a direct thread bound to lr-g1.
 		h.liveMessage(t, hwtMessage{id: "m-alice-1", conversation: "lr-g1", body: "hi", from: hwtAda, at: hwtStart.Add(-time.Hour)}.proto())
@@ -318,8 +320,9 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		minted := h.conversation(t, "lr-g1")
 
 		// Next group snapshot lists Alice without a number alongside addressable Karl.
-		// Because Alice is unaddressable, the incomplete peer roster must not
-		// displace the thread bound to lr-g1.
+		// Because Alice is unaddressable and Karl has no overlap with {Ada}, the
+		// incomplete snapshot must neither displace the thread nor add unconfirmed
+		// Karl to its roster.
 		h.liveConversation(t, lrWith(
 			hwtConversation("lr-g1", "Alice & Karl", true, hwtKarl),
 			lrNumberless("Ada", false, "9"),
@@ -329,11 +332,109 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
 		}
 		after := h.conversation(t, "lr-g1")
-		if after.ConversationID != minted.ConversationID || after.Kind != "group" {
-			t.Fatalf("thread = %s (%s), want %s updated to group without displacement", after.ConversationID, after.Kind, minted.ConversationID)
+		if after.ConversationID != minted.ConversationID {
+			t.Fatalf("thread = %s, want %s kept without displacement", after.ConversationID, minted.ConversationID)
 		}
-		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda}) {
-			t.Fatalf("peers = %v, want both Karl and Ada preserved", got)
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtAda}) {
+			t.Fatalf("peers after disjoint incomplete snapshot = %v, want only Ada until confirmed", got)
+		}
+
+		// Once a complete snapshot arrives naming both Ada and Karl, the overlap on
+		// Ada confirms the thread, updates it to group, and fills in the full roster.
+		h.liveConversation(t, hwtConversation("lr-g1", "Alice & Karl", true, hwtAda, hwtKarl))
+		h.pump(t)
+		confirmed := h.conversation(t, "lr-g1")
+		if confirmed.ConversationID != minted.ConversationID || confirmed.Kind != "group" {
+			t.Fatalf("confirmed thread = %s (%s), want %s (group)", confirmed.ConversationID, confirmed.Kind, minted.ConversationID)
+		}
+		if got := h.peers(t, confirmed.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda}) {
+			t.Fatalf("peers after complete snapshot = %v, want Karl and Ada", got)
+		}
+	})
+
+	t.Run("phone-restore wire reuse with incomplete group snapshot blocks wrong-group send and displaces on complete snapshot", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// Existing group {Karl, Shoshana} bound to wire lr-reused.
+		h.liveConversation(t, hwtConversation("lr-reused", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.liveMessage(t, hwtMessage{id: "m-old-1", conversation: "lr-reused", body: "old group", from: hwtKarl, at: hwtStart.Add(-2 * time.Hour)}.proto())
+		h.pump(t)
+		oldGroup := h.conversation(t, "lr-reused")
+
+		// Phone restore reuses wire lr-reused for {Ada, Bea}, first arriving with Bea numberless.
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-reused", "Ada & Bea", true, hwtAda),
+			lrNumberless("Bea", false, "8"),
+		))
+		h.pump(t)
+		// Must not add Ada into {Karl, Shoshana}'s roster.
+		if got := h.peers(t, oldGroup.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("old group peers after disjoint incomplete snapshot = %v, want {Karl, Shoshana} untouched", got)
+		}
+		// Send-target check against the real remote {Ada, Bea} must contradict and block sends.
+		ref := bridge.ConversationRef{
+			RemoteID: "lr-reused",
+			Kind:     string(sqlite.ConversationKindGroup),
+			Peers: []bridge.IdentityRef{
+				{Kind: "e164", Canonical: hwtKarl},
+				{Kind: "e164", Canonical: hwtShoshana},
+			},
+		}
+		check := CheckGoogleSendTarget(i01AccountID, ref, hwtConversation("lr-reused", "Ada & Bea", true, hwtAda, hwtBea))
+		if !check.Contradicts {
+			t.Fatalf("CheckGoogleSendTarget = %+v, want Contradicts=true to prevent wrong-group send", check)
+		}
+
+		// Later complete {Ada, Bea} snapshot cleanly displaces {Karl, Shoshana} without mixing histories.
+		h.liveConversation(t, hwtConversation("lr-reused", "Ada & Bea", true, hwtAda, hwtBea))
+		h.pump(t)
+		newGroup := h.conversation(t, "lr-reused")
+		if newGroup.ConversationID == oldGroup.ConversationID {
+			t.Fatalf("complete {Ada, Bea} snapshot failed to displace old {Karl, Shoshana} group %s", oldGroup.ConversationID)
+		}
+		if got := h.peers(t, oldGroup.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("displaced old group peers = %v, want {Karl, Shoshana}", got)
+		}
+		if got := h.peers(t, newGroup.ConversationID); !reflect.DeepEqual(got, []string{hwtBea, hwtAda}) {
+			t.Fatalf("new group peers = %v, want {Bea, Ada}", got)
+		}
+	})
+
+	t.Run("reverse arrival order: complete subset group does not steal incomplete superset group", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// First: {Karl, Shoshana, Lee} arrives on lr-superset with Lee numberless,
+		// so its stored peers look like {Karl, Shoshana} but roster_incomplete is persisted.
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-superset", "Karl, Shoshana & Lee", true, hwtKarl, hwtShoshana),
+			lrNumberless(lrLee, false, "7"),
+		))
+		h.pump(t)
+		superset := h.conversation(t, "lr-superset")
+		if !sqlite.ConversationRosterIncomplete(superset.MetadataJSON) {
+			t.Fatalf("superset metadata = %q, want roster_incomplete=true", superset.MetadataJSON)
+		}
+
+		// Second: a complete {Karl, Shoshana} snapshot arrives on a different unbound wire lr-subset.
+		// It must NOT take over lr-superset's row.
+		h.liveConversation(t, hwtConversation("lr-subset", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		subset := h.conversation(t, "lr-subset")
+		if subset.ConversationID == superset.ConversationID {
+			t.Fatalf("complete subset group stole incomplete superset conversation %s", superset.ConversationID)
+		}
+		if got := h.conversation(t, "lr-superset").ConversationID; got != superset.ConversationID {
+			t.Fatalf("superset binding displaced: got %s, want %s", got, superset.ConversationID)
+		}
+
+		// Third: once a complete {Karl, Shoshana, Ada} snapshot arrives on lr-superset,
+		// roster_incomplete is cleared.
+		h.liveConversation(t, hwtConversation("lr-superset", "Karl, Shoshana & Ada", true, hwtKarl, hwtShoshana, hwtAda))
+		h.pump(t)
+		completed := h.conversation(t, "lr-superset")
+		if sqlite.ConversationRosterIncomplete(completed.MetadataJSON) {
+			t.Fatalf("completed metadata = %q, want roster_incomplete cleared", completed.MetadataJSON)
 		}
 	})
 
@@ -697,6 +798,11 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	}
 	// P3
 	cleanRows, fullRows := lrParticipantRows(t, clean), lrParticipantRows(t, full)
+	cleanTarget, cleanTargetErr := clean.store.GetConversationByRemote(i01AccountID, "lr-w")
+	if cleanTargetErr != nil {
+		fail("P4: clean lr-w is unbound after its snapshot: %v", cleanTargetErr)
+		return errors.New(strings.Join(problems, "\n"))
+	}
 	conversations := make(map[string]struct{})
 	for id := range before {
 		conversations[id] = struct{}{}
@@ -707,19 +813,66 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	for id := range fullRows {
 		conversations[id] = struct{}{}
 	}
+	// Determine whether an incomplete group snapshot was disjoint from prior's
+	// stored peers (in which case prior's roster must stay completely unchanged).
+	disjointIncomplete := false
+	if incompleteGroup && priorErr == nil {
+		selfID := lrIdentityID(hwtSelf)
+		priorPeers := make(map[string]struct{})
+		for id := range before[prior.ConversationID] {
+			if id != selfID {
+				priorPeers[id] = struct{}{}
+			}
+		}
+		if len(priorPeers) > 0 {
+			hasNamedPeer := false
+			overlaps := false
+			for _, entry := range c.Entries {
+				if entry.Bad != lrAddressable || entry.Peer < 0 {
+					continue
+				}
+				hasNamedPeer = true
+				if _, ok := priorPeers[lrIdentityID(lrPool[entry.Peer])]; ok {
+					overlaps = true
+					break
+				}
+			}
+			disjointIncomplete = hasNamedPeer && !overlaps
+		}
+	}
 	for id := range conversations {
 		if incompleteGroup {
-			if id == target.ConversationID {
-				for identity, row := range before[id] {
-					if got, ok := fullRows[id][identity]; !ok {
-						fail("P3: incomplete group snapshot dropped stored participant %s from %s", identity, id)
-					} else if got == row {
-						covered["peer left out, unnamed stored member kept"]++
-						if identity == lrIdentityID(hwtSelf) {
-							covered["left out, unnamed stored self row kept"]++
-						}
-					}
+			if id != target.ConversationID {
+				if !reflect.DeepEqual(before[id], fullRows[id]) && !(len(before[id]) == 0 && len(fullRows[id]) == 0) {
+					fail("P3: incomplete group snapshot modified unrelated roster %s: got %v, want %v", id, fullRows[id], before[id])
 				}
+				continue
+			}
+			if disjointIncomplete {
+				if !reflect.DeepEqual(before[id], fullRows[id]) && !(len(before[id]) == 0 && len(fullRows[id]) == 0) {
+					fail("P3: disjoint incomplete group snapshot modified bound roster %s: got %v, want %v", id, fullRows[id], before[id])
+				}
+				continue
+			}
+			// Overlapping or newly-minted incomplete group: exact union of newly
+			// named entries (matching clean's rows) plus every unnamed prior row
+			// preserved verbatim.
+			want := make(map[string]string, len(cleanRows[cleanTarget.ConversationID])+len(before[id]))
+			for identity, row := range cleanRows[cleanTarget.ConversationID] {
+				want[identity] = row
+			}
+			for identity, row := range before[id] {
+				if _, named := want[identity]; named {
+					continue
+				}
+				covered["peer left out, unnamed stored member kept"]++
+				if identity == lrIdentityID(hwtSelf) {
+					covered["left out, unnamed stored self row kept"]++
+				}
+				want[identity] = row
+			}
+			if !reflect.DeepEqual(want, fullRows[id]) && !(len(want) == 0 && len(fullRows[id]) == 0) {
+				fail("P3: incomplete group roster of %s = %v, want %v", id, fullRows[id], want)
 			}
 			continue
 		}
@@ -767,11 +920,6 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 			wantIDs = append(wantIDs, id)
 		}
 	}
-	cleanTarget, cleanTargetErr := clean.store.GetConversationByRemote(i01AccountID, "lr-w")
-	if cleanTargetErr != nil {
-		fail("P4: clean lr-w is unbound after its snapshot: %v", cleanTargetErr)
-		return errors.New(strings.Join(problems, "\n"))
-	}
 	gotIDs := make([]string, 0, len(cleanRows[cleanTarget.ConversationID]))
 	for identity := range cleanRows[cleanTarget.ConversationID] {
 		gotIDs = append(gotIDs, identity)
@@ -794,8 +942,15 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	clean.historyMessage(t, c.snapshot(false), fetched)
 	full.pump(t)
 	clean.pump(t)
-	if a, b := clean.counts().HistoryImported, full.counts().HistoryImported; a != 1 || b != 1 {
-		fail("P5: history_imported = %d, clean %d, want 1 each", b, a)
+	wantFullHistory := uint64(1)
+	if disjointIncomplete {
+		// Disjoint incomplete snapshots leave the bound roster untouched, so a
+		// history frame carrying that same unconfirmed disjoint snapshot must
+		// be refused rather than mixing histories.
+		wantFullHistory = 0
+	}
+	if a, b := clean.counts().HistoryImported, full.counts().HistoryImported; a != 1 || b != wantFullHistory {
+		fail("P5: history_imported = %d (want %d), clean %d (want 1)", b, wantFullHistory, a)
 	}
 	if !incompleteGroup {
 		if a, b := clean.rows(t, "SELECT * FROM messages ORDER BY message_id"), full.rows(t, "SELECT * FROM messages ORDER BY message_id"); !sameRows(a, b) {

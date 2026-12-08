@@ -997,6 +997,7 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
+	peerUnaddressable := len(unaddressable) > unaddressableSelf
 	conversation, err := w.store.GetConversationByRemote(accountID, remoteID)
 	if platform == bridge.PlatformGoogle && rebind {
 		// Google remote IDs are device-local and re-key on a phone swap or
@@ -1008,13 +1009,43 @@ func (w *Worker) refreshConversation(
 			remoteID,
 			conversation,
 			err,
-			len(unaddressable) > unaddressableSelf,
+			peerUnaddressable,
 		)
 	}
 	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {
 		return conversation, nil
 	}
 	existed := err == nil
+	if existed && event.Kind == string(sqlite.ConversationKindGroup) && peerUnaddressable {
+		// An incomplete group snapshot whose addressable peers have zero
+		// overlap with the bound thread's stored peers cannot confirm whether
+		// this wire still belongs to the stored thread or was reused after a
+		// phone restore. Keep the bound thread's metadata and roster intact
+		// until a complete or overlapping snapshot confirms it, so unconfirmed
+		// peers never pollute send-target checks or later rebind decisions.
+		storedPeers, peerErr := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
+		if peerErr != nil {
+			return sqlite.Conversation{}, peerErr
+		}
+		if len(storedPeers) > 0 {
+			hasEventPeer := false
+			for _, item := range prepared {
+				if item.participant.Active && !item.participant.Identity.IsSelf {
+					hasEventPeer = true
+					break
+				}
+			}
+			if hasEventPeer {
+				resolvedPeers, resolveErr := w.resolveEventPeers(accountID, platform, event, false)
+				if resolveErr != nil {
+					return sqlite.Conversation{}, resolveErr
+				}
+				if len(resolvedPeers) == 0 || !rostersConsistent(false, resolvedPeers, storedPeers) {
+					return conversation, nil
+				}
+			}
+		}
+	}
 	var existingParticipants []sqlite.ConversationParticipant
 	var existingTitleDerived bool
 	var existingHasLiveWaState bool
@@ -1088,6 +1119,22 @@ func (w *Worker) refreshConversation(
 		}
 		conversation.UpdatedAtMS = nowMS
 	}
+	isHistorySnapshot := event.TitleProvenance == "history" &&
+		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
+	skipHistoryParticipants := existed &&
+		isHistorySnapshot &&
+		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	if !skipHistoryParticipants {
+		if conversation.Kind == sqlite.ConversationKindGroup {
+			if peerUnaddressable {
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, true)
+			} else if !event.KeepParticipantsIfEmpty || len(prepared) > 0 {
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+			}
+		} else if !peerUnaddressable {
+			conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+		}
+	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
 		return sqlite.Conversation{}, err
 	}
@@ -1099,11 +1146,6 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
-	isHistorySnapshot := event.TitleProvenance == "history" &&
-		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
-	skipHistoryParticipants := existed &&
-		isHistorySnapshot &&
-		(len(existingParticipants) > 0 || existingHasLiveWaState)
 	if !skipHistoryParticipants {
 		participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
 		createOnlyIdentity := !rebind || isHistorySnapshot
