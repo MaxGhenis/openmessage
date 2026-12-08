@@ -415,14 +415,20 @@ final class BackendManager: ObservableObject {
         cancelPendingRestart()
         healthCheckTask?.cancel()
         connectionMonitorTask?.cancel()
-        if let launcher, launcher.process?.isRunning == true {
-            let result = launcher.terminateAndWait(timeout: 2)
-            if case .timedOut = result {
-                _ = launcher.forceTerminateAndWait(timeout: 0.5)
+        // If stop() already initiated a graceful SIGTERM shutdown (e.g. from
+        // MenuBarView's Quit button), preserve main's graceful shutdown instead
+        // of escalating to SIGKILL after 2 seconds.
+        if !stoppingBackend {
+            if let launcher, launcher.process?.isRunning == true {
+                let result = launcher.terminateAndWait(timeout: 2)
+                if case .timedOut = result {
+                    _ = launcher.forceTerminateAndWait(timeout: 0.5)
+                }
+            } else if let adopted = adoptedBackend {
+                _ = adoptedController.terminate(adopted)
             }
-        } else if let adopted = adoptedBackend {
-            _ = adoptedController.terminate(adopted)
         }
+        stoppingBackend = false
         launcher = nil
         adoptedBackend = nil
         stopErrorMessage = nil
