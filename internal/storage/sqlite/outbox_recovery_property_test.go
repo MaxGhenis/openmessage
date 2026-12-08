@@ -34,6 +34,9 @@ const (
 	// updated_at_ms >= created_at_ms.
 	recoveryRowBreaksCheck
 	recoveryRowFaultCount
+	// recoveryRowRollback is a call-scoped RAISE(ROLLBACK) trigger fault that
+	// isolates into a row failure via the per-row fallback path.
+	recoveryRowRollback
 )
 
 // cause returns text that the error of every recovery the fault fails
@@ -46,6 +49,8 @@ func (fault recoveryRowFault) cause() string {
 		return "the update changed no row"
 	case recoveryRowBreaksCheck:
 		return "CHECK constraint failed"
+	case recoveryRowRollback:
+		return "injected rollback"
 	default:
 		return ""
 	}
@@ -285,7 +290,7 @@ func runRecoveryScript(t *testing.T, dir string, script recoveryScript) error {
 		if err != nil {
 			return fmt.Errorf("read rows after: %w", err)
 		}
-		want := model.call(nowMS, step.StoreFault)
+		want := model.call(nowMS, step.StoreFault, step.Rollback)
 		if err := checkRecoveryCall(before, after, recovered, callErr, want, step.Rollback, nowMS); err != nil {
 			return fmt.Errorf("call %d at +%d ms, store fault on %q (rollback %t): %w",
 				index, nowMS-outboxTestTimeMS, step.StoreFault, step.Rollback, err)
@@ -363,7 +368,7 @@ type predictedRecoveryFailure struct {
 	fault  recoveryRowFault
 }
 
-func (model recoveryModel) call(nowMS int64, storeFault string) predictedRecovery {
+func (model recoveryModel) call(nowMS int64, storeFault string, rollback bool) predictedRecovery {
 	var expired []*recoveryModelRow
 	for _, row := range model.rows {
 		if row.leased && row.expiresAtMS <= nowMS {
@@ -376,8 +381,10 @@ func (model recoveryModel) call(nowMS int64, storeFault string) predictedRecover
 	var predicted predictedRecovery
 	for _, row := range expired {
 		switch {
-		case row.id == storeFault:
+		case row.id == storeFault && !rollback:
 			return predictedRecovery{storeError: true}
+		case row.id == storeFault && rollback:
+			predicted.failed = append(predicted.failed, predictedRecoveryFailure{id: row.id, called: row.called, fault: recoveryRowRollback})
 		case row.fault != recoveryRowHealthy:
 			predicted.failed = append(predicted.failed, predictedRecoveryFailure{id: row.id, called: row.called, fault: row.fault})
 		case row.called:

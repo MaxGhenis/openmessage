@@ -362,20 +362,23 @@ func TestRecoverExpiredLeasesIsolatesDeferredForeignKeyViolation(t *testing.T) {
 	}
 }
 
-// A malformed rebuild can leave an expired post-call row with a NULL outbox_id.
-// Recovery must still transition it to uncertain and recover healthy leases.
+// A malformed rebuild can leave expired rows with a NULL outbox_id. Post-call
+// rows still transition to uncertain, while pre-call rows stay dispatching as
+// row-scoped failures so LeaseDueBatch never trips on a NULL outbox_id and
+// fresh sends still lease cleanly.
 func TestRecoverExpiredLeasesHandlesNullOutboxID(t *testing.T) {
 	ctx := context.Background()
 	clock := newOutboxTestClock(outboxTestTimeMS)
 	store, repository := openOutboxTestRepository(t, clock.Now)
-	nullRow := strandLease(t, repository, clock, "null-id", true, outboxTestTimeMS+1_000)
-	healthy := strandLease(t, repository, clock, "healthy", false, outboxTestTimeMS+1_001)
+	nullPostCall := strandLease(t, repository, clock, "null-post", true, outboxTestTimeMS+1_000)
+	nullPreCall := strandLease(t, repository, clock, "null-pre", false, outboxTestTimeMS+1_001)
+	healthy := strandLease(t, repository, clock, "healthy", false, outboxTestTimeMS+1_002)
 	withPinnedConnection(t, store, func(conn *sql.Conn) {
 		mustExecConn(t, conn, `PRAGMA foreign_keys = OFF`)
 		mustExecConn(t, conn, `CREATE TABLE outbox_rebuilt AS SELECT * FROM outbox`)
 		mustExecConn(t, conn, `DROP TABLE outbox`)
 		mustExecConn(t, conn, `ALTER TABLE outbox_rebuilt RENAME TO outbox`)
-		mustExecConn(t, conn, `UPDATE outbox SET outbox_id = NULL WHERE outbox_id = ?`, nullRow.OutboxID)
+		mustExecConn(t, conn, `UPDATE outbox SET outbox_id = NULL WHERE outbox_id IN (?, ?)`, nullPostCall.OutboxID, nullPreCall.OutboxID)
 		mustExecConn(t, conn, `PRAGMA foreign_keys = ON`)
 	})
 
@@ -385,17 +388,56 @@ func TestRecoverExpiredLeasesHandlesNullOutboxID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecoverExpiredLeases() with NULL outbox_id: %v", err)
 	}
-	if recovered.NotDispatched != 1 || recovered.Uncertain != 1 || len(recovered.Failed) != 0 {
-		t.Fatalf("RecoverExpiredLeases() = %+v, want 1 not_dispatched, 1 uncertain, 0 failed", recovered)
+	if recovered.NotDispatched != 1 || recovered.Uncertain != 1 || len(recovered.Failed) != 1 {
+		t.Fatalf("RecoverExpiredLeases() = %+v, want 1 not_dispatched, 1 uncertain, 1 failed", recovered)
 	}
-	var nullState string
-	if err := store.db.QueryRowContext(ctx, `SELECT state FROM outbox WHERE outbox_id IS NULL`).Scan(&nullState); err != nil {
-		t.Fatalf("query NULL outbox_id row: %v", err)
+	if recovered.Failed[0].TransportCalled || !strings.Contains(recovered.Failed[0].Err.Error(), "outbox_id is NULL") {
+		t.Fatalf("unexpected NULL pre-call failure = %+v", recovered.Failed[0])
 	}
-	if nullState != string(OutboxUncertain) {
-		t.Fatalf("NULL outbox_id row state = %q, want uncertain", nullState)
+	// LeaseDueBatch must still lease the recovered healthy row without tripping
+	// on the NULL pre-call row.
+	batch := mustLeaseDueBatch(t, repository, clock.Now(), 8)
+	if len(batch.Failed) != 0 || len(batch.Leases) != 1 || batch.Leases[0].OutboxID != healthy.OutboxID {
+		t.Fatalf("LeaseDueBatch() = %+v, want only healthy row leased", batch)
 	}
-	assertRecoveredPreCall(t, repository, healthy, nowMS)
+}
+
+// When per-row fallback encounters a store error after earlier rows already
+// failed or committed, RecoverExpiredLeases must return both the error and the
+// committed/failed summary so callers publish accurate health and change cues.
+func TestRecoverExpiredLeasesReportsCommittedFallbackWorkOnLaterStoreError(t *testing.T) {
+	ctx := context.Background()
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	rollbackRow := strandLease(t, repository, clock, "rollback", false, outboxTestTimeMS+1_000)
+	healthyPost := strandLease(t, repository, clock, "healthy-post", true, outboxTestTimeMS+1_001)
+	_ = strandLease(t, repository, clock, "overflow", false, outboxTestTimeMS+1_002)
+	mustExec(t, store.db, `
+		CREATE TRIGGER fallback_rollback
+		BEFORE UPDATE OF state ON outbox
+		WHEN OLD.outbox_id = 'outbox-rollback'
+		BEGIN
+			SELECT RAISE(ROLLBACK, 'injected rollback');
+		END`)
+	mustExec(t, store.db, `
+		CREATE TRIGGER fallback_overflow
+		BEFORE UPDATE OF state ON outbox
+		WHEN OLD.outbox_id = 'outbox-overflow'
+		BEGIN
+			SELECT abs(-9223372036854775807 - 1);
+		END`)
+
+	nowMS := outboxTestTimeMS + 2_000
+	clock.Set(nowMS)
+	recovered, err := repository.RecoverExpiredLeases(ctx, clock.Now())
+	if err == nil || !strings.Contains(err.Error(), "integer overflow") {
+		t.Fatalf("RecoverExpiredLeases() error = %v, want integer overflow", err)
+	}
+	if recovered.Uncertain != 1 || recovered.NotDispatched != 0 {
+		t.Fatalf("RecoverExpiredLeases() counts = %+v, want 1 uncertain committed before store error", recovered)
+	}
+	assertRecoveryFailures(t, recovered, []LeaseRecoveryFailure{{OutboxID: rollbackRow.OutboxID}}, "injected rollback")
+	assertRecoveredPostCall(t, repository, healthyPost, nowMS)
 }
 
 // assertRecoveryFailures checks that recovered reports want's rows, in order

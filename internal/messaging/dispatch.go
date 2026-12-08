@@ -194,9 +194,6 @@ func (s *MessageService) DispatchDue(ctx context.Context, limit int) (int, error
 func (s *MessageService) recoverExpiredLeases(ctx context.Context) error {
 	now := s.clock.Now()
 	recovered, err := s.outbox.RecoverExpiredLeases(ctx, now)
-	if err != nil {
-		return err
-	}
 	if recovered.NotDispatched > 0 || recovered.Uncertain > 0 {
 		s.signalChange()
 	}
@@ -208,7 +205,7 @@ func (s *MessageService) recoverExpiredLeases(ctx context.Context) error {
 			TransportCalled: failure.TransportCalled,
 		})
 	}
-	return nil
+	return err
 }
 
 // recordFailedLeases records each due row whose lease failed on its own row

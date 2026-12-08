@@ -2717,6 +2717,10 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	defer conn.Close()
 
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		// If cancellation raced SQLite stepping BEGIN IMMEDIATE, SQLite may
+		// still have opened the write transaction while modernc returns
+		// ctx.Err(). Always roll back before releasing the connection.
+		rollbackConn(conn)
 		return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: begin transaction: %w", err)
 	}
 	txActive := true
@@ -2732,6 +2736,7 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	type expiredLease struct {
 		rowID           int64
 		outboxID        string
+		hasOutboxID     bool
 		transportCalled bool
 	}
 	rows, err := conn.QueryContext(ctx, `
@@ -2750,6 +2755,7 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 			outboxID sql.NullString
 		)
 		err := row.Scan(&lease.rowID, &outboxID, &lease.transportCalled)
+		lease.hasOutboxID = outboxID.Valid
 		if outboxID.Valid {
 			lease.outboxID = outboxID.String
 		} else {
@@ -2764,6 +2770,18 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 	var recovered RecoveredLeases
 	isolatePerRow := false
 	for _, lease := range expired {
+		// A pre-call lease with a NULL outbox_id cannot be safely leased by
+		// LeaseDueBatch (which scans outbox_id into string); leave it
+		// dispatching and report it as a row-scoped failure so it never blocks
+		// fresh sends. Post-call rows move straight to uncertain.
+		if !lease.hasOutboxID && !lease.transportCalled {
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: false,
+				Err:             fmt.Errorf("recover pre-call outbox lease %q: %w: outbox_id is NULL", lease.outboxID, errOutboxRowUnreadable),
+			})
+			continue
+		}
 		failed, txEnded, err := recoverExpiredLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
 		switch {
 		case txEnded:
@@ -2809,11 +2827,22 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 
 	// Per-row transaction fallback: isolates row-scoped RAISE(ROLLBACK) and
 	// deferred foreign-key violations that cannot be contained by a savepoint
-	// inside a shared transaction.
+	// inside a shared transaction. If a later store error aborts the fallback,
+	// return whatever earlier rows already committed or failed alongside the
+	// error so callers publish accurate health and wake notifications.
 	recovered = RecoveredLeases{}
 	for _, lease := range expired {
+		if !lease.hasOutboxID && !lease.transportCalled {
+			recovered.Failed = append(recovered.Failed, LeaseRecoveryFailure{
+				OutboxID:        lease.outboxID,
+				TransportCalled: false,
+				Err:             fmt.Errorf("recover pre-call outbox lease %q: %w: outbox_id is NULL", lease.outboxID, errOutboxRowUnreadable),
+			})
+			continue
+		}
 		if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
+			rollbackConn(conn)
+			return recovered, fmt.Errorf("recover expired outbox leases: begin isolated transaction: %w", err)
 		}
 		recoverErr := recoverOutboxLease(ctx, conn, lease.rowID, lease.outboxID, lease.transportCalled, nowMS)
 		if recoverErr != nil {
@@ -2826,7 +2855,7 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 				})
 				continue
 			}
-			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: %w", recoverErr)
+			return recovered, fmt.Errorf("recover expired outbox leases: %w", recoverErr)
 		}
 		if _, commitErr := conn.ExecContext(ctx, `COMMIT`); commitErr != nil {
 			rollbackConn(conn)
@@ -2838,7 +2867,7 @@ func (r *OutboxRepository) RecoverExpiredLeases(
 				})
 				continue
 			}
-			return RecoveredLeases{}, fmt.Errorf("recover expired outbox leases: commit: %w", commitErr)
+			return recovered, fmt.Errorf("recover expired outbox leases: commit: %w", commitErr)
 		}
 		if lease.transportCalled {
 			recovered.Uncertain++
