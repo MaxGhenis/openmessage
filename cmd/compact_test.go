@@ -166,6 +166,11 @@ func TestCompactDryRunReportsAndChangesNothing(t *testing.T) {
 	if fileSHA256(t, path) != before {
 		t.Error("dry run changed the main file")
 	}
+	for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+		if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
+			t.Errorf("dry run created sidecar %s: %v", sidecar, err)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(dataDir, "compact-backups")); !os.IsNotExist(err) {
 		t.Errorf("dry run created a backup directory: %v", err)
 	}

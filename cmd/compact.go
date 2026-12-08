@@ -310,25 +310,41 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return out, newBackupError(backupFailureExitCode, "create backup parent directory %s: %w", parentDir, err)
 	}
-	resolvedParent, err := verifyTrustedBackupParent(parentDir)
+	parentRoot, resolvedParent, err := openTrustedBackupParent(parentDir)
 	if err != nil {
 		return out, newBackupError(preflightExitCode, "%w", err)
 	}
-	// Use the symlink-free verified parent path for Mkdir, anchoring, and
-	// VACUUM INTO so no symlink ancestor lies between validation and SQLite's
-	// pathname open.
-	backupDir = filepath.Join(resolvedParent, filepath.Base(backupDir))
-	if err := os.Mkdir(backupDir, 0o700); err != nil {
+	defer parentRoot.Close()
+	// Create and anchor backupDir through the verified parent root so no
+	// symlink ancestor can be swapped in during Mkdir or anchoring.
+	backupBase := filepath.Base(backupDir)
+	backupDir = filepath.Join(resolvedParent, backupBase)
+	if err := parentRoot.Mkdir(backupBase, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return out, newBackupError(preflightExitCode, "backup directory already exists: %s (choose a new --backup-dir; compact never overwrites a backup)", backupDir)
 		}
 		return out, newBackupError(backupFailureExitCode, "create backup directory %s: %w", backupDir, err)
 	}
-	backupDirFile, backupDirInfo, err := openAnchoredDir(backupDir, 0o700)
+	backupRoot, err := parentRoot.OpenRoot(backupBase)
 	if err != nil {
-		return out, newBackupError(backupFailureExitCode, "secure backup directory %s: %w", backupDir, err)
+		return out, newBackupError(backupFailureExitCode, "open backup directory %s: %w", backupDir, err)
+	}
+	defer backupRoot.Close()
+	backupDirFile, err := backupRoot.Open(".")
+	if err != nil {
+		return out, newBackupError(backupFailureExitCode, "anchor backup directory %s: %w", backupDir, err)
 	}
 	defer backupDirFile.Close()
+	backupDirInfo, err := backupDirFile.Stat()
+	if err != nil {
+		return out, newBackupError(backupFailureExitCode, "stat backup directory %s: %w", backupDir, err)
+	}
+	if err := backupDirFile.Chmod(0o700); err != nil {
+		return out, newBackupError(backupFailureExitCode, "secure backup directory %s: %w", backupDir, err)
+	}
+	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
+		return out, newBackupError(verificationFailureExitCode, "backup directory changed before backup: %w", err)
+	}
 	backupDB := filepath.Join(backupDir, legacyDatabaseName)
 	if err := vacuumInto(ctx, path, backupDB); err != nil {
 		return out, newBackupError(backupFailureExitCode, "back up the legacy store with VACUUM INTO: %w", err)
@@ -336,7 +352,7 @@ func executeCompact(ctx context.Context, opts compactOptions, deps compactDepend
 	if err := verifySameDir(backupDir, backupDirInfo); err != nil {
 		return out, newBackupError(verificationFailureExitCode, "backup directory changed during backup: %w", err)
 	}
-	if err := chmodNoFollowFile(backupDB, 0o600); err != nil {
+	if err := chmodAnchoredRegularFile(backupRoot, legacyDatabaseName, 0o600); err != nil {
 		return out, newBackupError(backupFailureExitCode, "secure the backup: %w", err)
 	}
 	out.BackupPath = backupDB
@@ -472,7 +488,13 @@ func readOnlyContentDigest(ctx context.Context, path string) (map[string]db.Tabl
 }
 
 func openReadOnlySQLite(ctx context.Context, path string) (*sql.DB, error) {
-	database, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
+	dsn := sqliteReadOnlyDSN(path)
+	// When no WAL sidecar exists, open immutable so a dry run never creates
+	// -wal or -shm sidecar files in a writable directory.
+	if _, err := os.Stat(path + "-wal"); errors.Is(err, os.ErrNotExist) {
+		dsn += "&immutable=1"
+	}
+	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -492,62 +514,95 @@ func isSQLiteBusyError(err error) bool {
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
 }
 
-func verifyTrustedBackupParent(parentDir string) (string, error) {
+func openTrustedBackupParent(parentDir string) (*os.Root, string, error) {
 	resolved, err := filepath.EvalSymlinks(parentDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
+		return nil, "", fmt.Errorf("resolve backup parent directory %s: %w", parentDir, err)
 	}
+	resolved = filepath.Clean(resolved)
 	euid := uint32(os.Geteuid())
-	cur := resolved
-	for {
-		info, err := os.Stat(cur)
-		if err != nil {
-			return "", fmt.Errorf("stat backup ancestor directory %s: %w", cur, err)
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("backup ancestor path %s is not a directory", cur)
-		}
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			sticky := info.Mode()&os.ModeSticky != 0
-			otherWritable := info.Mode().Perm()&0o022 != 0
-			if otherWritable && !sticky {
-				return "", fmt.Errorf("backup ancestor directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", cur, info.Mode().Perm())
-			}
-			// Only the current user or root may own an ancestor directory.
-			// Even with the sticky bit set, a foreign non-root owner could
-			// rename or replace entries inside that directory.
-			if stat.Uid != euid && stat.Uid != 0 {
-				return "", fmt.Errorf("backup ancestor directory %s is owned by another user (uid %d); choose a private --backup-dir", cur, stat.Uid)
-			}
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
+
+	vol := filepath.VolumeName(resolved)
+	rootPath := vol + string(filepath.Separator)
+	curRoot, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("open backup ancestor directory %s: %w", rootPath, err)
 	}
-	return resolved, nil
+	if err := checkTrustedRootDir(curRoot, rootPath, euid); err != nil {
+		curRoot.Close()
+		return nil, "", err
+	}
+
+	rel := strings.TrimPrefix(resolved, rootPath)
+	stepPath := rootPath
+	if rel != "" {
+		for _, elem := range strings.Split(rel, string(filepath.Separator)) {
+			if elem == "" || elem == "." {
+				continue
+			}
+			stepPath = filepath.Join(stepPath, elem)
+			// os.Root.OpenRoot traverses one component with O_NOFOLLOW|O_DIRECTORY,
+			// so a symlink swapped into any ancestor fails instead of validating
+			// the symlink target.
+			nextRoot, err := curRoot.OpenRoot(elem)
+			if err != nil {
+				curRoot.Close()
+				return nil, "", fmt.Errorf("open backup ancestor directory %s: %w", stepPath, err)
+			}
+			curRoot.Close()
+			curRoot = nextRoot
+			if err := checkTrustedRootDir(curRoot, stepPath, euid); err != nil {
+				curRoot.Close()
+				return nil, "", err
+			}
+		}
+	}
+	return curRoot, resolved, nil
 }
 
-func openAnchoredDir(path string, mode os.FileMode) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func checkTrustedRootDir(root *os.Root, displayPath string, euid uint32) error {
+	f, err := root.Open(".")
 	if err != nil {
-		return nil, nil, err
+		return fmt.Errorf("open backup ancestor directory %s: %w", displayPath, err)
 	}
+	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		f.Close()
-		return nil, nil, err
+		return fmt.Errorf("stat backup ancestor directory %s: %w", displayPath, err)
 	}
 	if !info.IsDir() {
-		f.Close()
-		return nil, nil, fmt.Errorf("%s is not a directory", path)
+		return fmt.Errorf("backup ancestor path %s is not a directory", displayPath)
 	}
-	if err := f.Chmod(mode); err != nil {
-		f.Close()
-		return nil, nil, err
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		sticky := info.Mode()&os.ModeSticky != 0
+		otherWritable := info.Mode().Perm()&0o022 != 0
+		if otherWritable && !sticky {
+			return fmt.Errorf("backup ancestor directory %s is writable by group or others without sticky bit (mode %04o); choose a private --backup-dir", displayPath, info.Mode().Perm())
+		}
+		// Only the current user or root may own an ancestor directory.
+		// Even with the sticky bit set, a foreign non-root owner could
+		// rename or replace entries inside that directory.
+		if stat.Uid != euid && stat.Uid != 0 {
+			return fmt.Errorf("backup ancestor directory %s is owned by another user (uid %d); choose a private --backup-dir", displayPath, stat.Uid)
+		}
 	}
-	return f, info, nil
+	return nil
+}
+
+func chmodAnchoredRegularFile(root *os.Root, name string, mode os.FileMode) error {
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", name)
+	}
+	return f.Chmod(mode)
 }
 
 func verifySameDir(path string, expected os.FileInfo) error {
@@ -696,7 +751,7 @@ func writeCompactSummary(w io.Writer, out compactOutput) {
 		fmt.Fprintf(w, "  main file    %s, no free pages, auto_vacuum %s\n", formatByteCount(uint64(before.FileBytes)), before.AutoVacuum)
 		fmt.Fprintf(w, "  WAL          %s\n", formatByteCount(uint64(before.WALBytes)))
 		fmt.Fprintln(w, "Nothing to compact: the daemon returns the pages later deletes free.")
-	case out.After != nil && out.BackupPath == "":
+	case out.After != nil && out.Error == "" && out.BackupPath == "":
 		after := out.After
 		fmt.Fprintln(w, "Checkpointed the store (already incremental with no free pages):")
 		fmt.Fprintf(w, "  main file    %s -> %s\n", formatByteCount(uint64(before.FileBytes)), formatByteCount(uint64(after.FileBytes)))
@@ -705,7 +760,7 @@ func writeCompactSummary(w io.Writer, out compactOutput) {
 		if out.CheckpointBusy {
 			fmt.Fprintln(w, "Another process was reading, so part of the WAL remains; close all readers and retry.")
 		}
-	case out.After != nil:
+	case out.After != nil && out.Error == "":
 		after := out.After
 		fmt.Fprintf(w, "Backup: %s (quick_check ok; it holds the same rows as the store)\n", out.BackupPath)
 		fmt.Fprintf(w, "Rewrote the store in %.1f s:\n", out.RewriteSeconds)

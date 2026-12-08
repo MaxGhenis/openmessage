@@ -599,11 +599,18 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// recovery lag against the cost of a full scan (~1–2s on a typical
 	// archive of a few thousand rows).
 	if !isDemo && transports {
-		// Cancelled before a.Close runs (deferred calls run last first), so
-		// no pass starts on a closed store.
+		// Cancelled and joined before a.Close and instance-lock release
+		// (deferred calls run LIFO), so no pass stays open past shutdown.
 		reclaimCtx, cancelReclaim := context.WithCancel(context.Background())
-		defer cancelReclaim()
-		go newLegacyFreePageReclaimer(a.Store, logger).run(reclaimCtx, legacyReclaimFirstDelay, legacyReclaimInterval)
+		reclaimDone := make(chan struct{})
+		defer func() {
+			cancelReclaim()
+			<-reclaimDone
+		}()
+		go func() {
+			defer close(reclaimDone)
+			newLegacyFreePageReclaimer(a.Store, logger).run(reclaimCtx, legacyReclaimFirstDelay, legacyReclaimInterval)
+		}()
 	}
 	if transports && localImports.shouldStartSignalFull() {
 		go func() {

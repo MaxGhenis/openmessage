@@ -192,16 +192,24 @@ func (s *Store) CompactVerified(ctx context.Context, expectedDigest map[string]T
 		return CompactReport{}, nil, fmt.Errorf("compact: %w", err)
 	}
 	// On a store that already has tables, the new mode waits for the next
-	// VACUUM on this same connection.
+	// VACUUM on this same connection. A FULL -> INCREMENTAL change persists
+	// even without VACUUM, so restore FULL if a pre-vacuum hook or VACUUM fails.
 	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
 		return CompactReport{}, nil, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
 	}
+	restoreFullAutoVacuum := func() {
+		if report.Before.AutoVacuum == AutoVacuumFull {
+			_, _ = conn.ExecContext(ctx, "PRAGMA auto_vacuum=FULL")
+		}
+	}
 	if s.beforeVacuumHook != nil {
 		if err := s.beforeVacuumHook(ctx, conn); err != nil {
+			restoreFullAutoVacuum()
 			return CompactReport{}, nil, fmt.Errorf("compact: before vacuum: %w", err)
 		}
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
+		restoreFullAutoVacuum()
 		return report, nil, fmt.Errorf("compact: vacuum: %w", err)
 	}
 	report.Rewritten = true
