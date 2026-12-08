@@ -196,6 +196,11 @@ func (s *Store) CompactVerified(ctx context.Context, expectedDigest map[string]T
 	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
 		return CompactReport{}, nil, fmt.Errorf("compact: set incremental auto-vacuum: %w", err)
 	}
+	if s.beforeVacuumHook != nil {
+		if err := s.beforeVacuumHook(ctx, conn); err != nil {
+			return CompactReport{}, nil, fmt.Errorf("compact: before vacuum: %w", err)
+		}
+	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
 		return report, nil, fmt.Errorf("compact: vacuum: %w", err)
 	}
@@ -247,6 +252,28 @@ func (s *Store) openMaintenanceDB(busyTimeoutMS int) (*sql.DB, error) {
 	}
 	maintDB.SetMaxOpenConns(1)
 	return maintDB, nil
+}
+
+// CheckpointTruncate runs a TRUNCATE WAL checkpoint (retrying up to
+// compactCheckpointAttempts times if a reader briefly holds a snapshot) so an
+// incremental store with zero free pages but an oversized main file or
+// retained WAL can finish shrinking without needing a full backup/VACUUM.
+func (s *Store) CheckpointTruncate(ctx context.Context) (Checkpoint, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return Checkpoint{}, fmt.Errorf("truncate checkpoint: %w", err)
+	}
+	defer conn.Close()
+	var cp Checkpoint
+	for attempt := 1; ; attempt++ {
+		if cp, err = checkpoint(ctx, conn, "TRUNCATE"); err != nil {
+			return Checkpoint{}, fmt.Errorf("truncate checkpoint: %w", err)
+		}
+		if !cp.Busy || attempt == compactCheckpointAttempts {
+			break
+		}
+	}
+	return cp, nil
 }
 
 // CheckpointPassive runs a non-blocking PASSIVE WAL checkpoint on a dedicated
@@ -402,7 +429,12 @@ func contentDigestFromQuerier(ctx context.Context, tx rowQuerier) (map[string]Ta
 		return nil, fmt.Errorf("digest store content: list tables: %w", err)
 	}
 
-	digests := make(map[string]TableDigest, len(tables))
+	digests := make(map[string]TableDigest, len(tables)+1)
+	schemaDigest, err := schemaDefinitionDigest(ctx, tx)
+	if err != nil {
+		return nil, fmt.Errorf("digest store content: sqlite_schema: %w", err)
+	}
+	digests["sqlite_schema"] = schemaDigest
 	for _, table := range tables {
 		digest, err := tableDigest(ctx, tx, table)
 		if err != nil {
@@ -411,6 +443,44 @@ func contentDigestFromQuerier(ctx context.Context, tx rowQuerier) (map[string]Ta
 		digests[table] = digest
 	}
 	return digests, nil
+}
+
+// schemaDefinitionDigest hashes every non-internal schema definition (tables,
+// indexes, triggers, views) by (type, name, tbl_name, sql), omitting rootpage
+// which VACUUM intentionally reassigns. This catches schema-only changes such
+// as dropped or recreated indexes between backup and rewrite.
+func schemaDefinitionDigest(ctx context.Context, q rowQuerier) (TableDigest, error) {
+	rows, err := q.QueryContext(ctx, `SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL`)
+	if err != nil {
+		return TableDigest{}, err
+	}
+	defer rows.Close()
+	var digest TableDigest
+	var lanes [sha256.Size / 8]uint64
+	for rows.Next() {
+		var kind, name, tblName, sqlText string
+		if err := rows.Scan(&kind, &name, &tblName, &sqlText); err != nil {
+			return TableDigest{}, err
+		}
+		hash := sha256.New()
+		writeDigestValue(hash, kind)
+		writeDigestValue(hash, name)
+		writeDigestValue(hash, tblName)
+		writeDigestValue(hash, sqlText)
+		var rowSum [sha256.Size]byte
+		hash.Sum(rowSum[:0])
+		for i := range lanes {
+			lanes[i] += binary.LittleEndian.Uint64(rowSum[i*8:])
+		}
+		digest.Rows++
+	}
+	if err := rows.Err(); err != nil {
+		return TableDigest{}, err
+	}
+	for i, lane := range lanes {
+		binary.LittleEndian.PutUint64(digest.Sum[i*8:], lane)
+	}
+	return digest, nil
 }
 
 func tableDigest(ctx context.Context, q rowQuerier, table string) (TableDigest, error) {

@@ -632,3 +632,81 @@ func TestCompactRejectsNonStickyGroupWritableBackupParent(t *testing.T) {
 		t.Fatalf("backup directory should not have been created under untrusted parent: %v", statErr)
 	}
 }
+
+func TestCompactRefusesSymlinkedDatabasePointingToLock(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	lockPath := filepath.Join(dataDir, instanceLockName)
+	// Move the real DB to instance.lock and point messages.db -> instance.lock.
+	if err := os.Rename(path, lockPath); err != nil {
+		t.Fatalf("rename messages.db -> instance.lock: %v", err)
+	}
+	if err := os.Symlink(lockPath, path); err != nil {
+		t.Fatalf("symlink messages.db -> instance.lock: %v", err)
+	}
+	before := fileSHA256(t, lockPath)
+
+	_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: true}, testCompactDependencies(t))
+	if got := ExitCode(err); got != preflightExitCode {
+		t.Fatalf("ExitCode = %d, want %d (%v)", got, preflightExitCode, err)
+	}
+	if fileSHA256(t, lockPath) != before {
+		t.Fatal("symlinked messages.db -> instance.lock allowed the database file to be modified")
+	}
+}
+
+func TestCompactCheckpointOnlyRetrySucceedsWithZeroFreeSpace(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	store, err := db.New(path)
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "c1"}); err != nil {
+		store.Close()
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           strings.Repeat("a", 4096),
+		TimestampMS:    1_700_000_000_000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		store.Close()
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+	// Hold a read-only connection open while closing store so the WAL stays non-empty.
+	reader, err := openReadOnlySQLite(ctx, path)
+	if err != nil {
+		store.Close()
+		t.Fatalf("open reader: %v", err)
+	}
+	rtx, err := reader.BeginTx(ctx, nil)
+	if err != nil {
+		reader.Close()
+		store.Close()
+		t.Fatalf("begin reader: %v", err)
+	}
+	var n int
+	_ = rtx.QueryRowContext(ctx, `SELECT count(*) FROM messages`).Scan(&n)
+	store.Close()
+	rtx.Rollback()
+	reader.Close()
+
+	before := legacyStoreStats(t, path)
+	if before.AutoVacuum != "incremental" || before.FreePages != 0 || before.WALBytes == 0 {
+		t.Fatalf("setup: want incremental with 0 free pages and non-empty WAL, got %+v", before)
+	}
+
+	deps := testCompactDependencies(t)
+	deps.availableBytes = func(string) (uint64, error) { return 0, nil }
+	out, err := executeCompact(ctx, compactOptions{dataDir: dataDir, apply: true}, deps)
+	if err != nil {
+		t.Fatalf("checkpoint-only retry with 0 free disk failed: %v", err)
+	}
+	if !out.Applied || out.After == nil || out.After.WALBytes != 0 || out.BackupPath != "" {
+		t.Fatalf("unexpected checkpoint-only output: %+v", out)
+	}
+}

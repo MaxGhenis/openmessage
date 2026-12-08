@@ -12,11 +12,12 @@ import (
 )
 
 type Store struct {
-	db              *sql.DB
-	ftsEnabled      bool
-	filePath        string
-	maintDSN        string
-	afterVacuumHook func(context.Context, *sql.Conn) error
+	db               *sql.DB
+	ftsEnabled       bool
+	filePath         string
+	maintDSN         string
+	beforeVacuumHook func(context.Context, *sql.Conn) error
+	afterVacuumHook  func(context.Context, *sql.Conn) error
 }
 
 type Conversation struct {
@@ -148,10 +149,11 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
+	openedFile := mainDatabaseFile(db)
 	s := &Store{
 		db:       db,
-		filePath: sqliteFilePathFromDSN(dsn),
-		maintDSN: sqliteMaintenanceDSNFromInput(dsn),
+		filePath: openedFile,
+		maintDSN: sqliteMaintenanceDSNFromPath(openedFile),
 	}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -184,14 +186,19 @@ func OpenMaintenance(path string) (*Store, error) {
 		database.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
+	openedFile := mainDatabaseFile(database)
+	if openedFile == "" {
+		openedFile = path
+	}
 	return &Store{
 		db:       database,
-		filePath: path,
-		maintDSN: dsn,
+		filePath: openedFile,
+		maintDSN: sqliteMaintenanceDSNFromPath(openedFile),
 	}, nil
 }
 
-// FilePath returns the store's filesystem path, or empty for in-memory stores.
+// FilePath returns the store's resolved filesystem path, or empty for
+// in-memory/temporary stores.
 func (s *Store) FilePath() string {
 	if s == nil {
 		return ""
@@ -199,46 +206,37 @@ func (s *Store) FilePath() string {
 	return s.filePath
 }
 
+func mainDatabaseFile(database *sql.DB) string {
+	rows, err := database.Query("PRAGMA database_list")
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" {
+			return file
+		}
+	}
+	return ""
+}
+
 func sqliteMaintenanceDSN(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rw"}).String()
 }
 
-func sqliteFilePathFromDSN(dsn string) string {
-	if dsn == "" || dsn == ":memory:" || strings.HasPrefix(dsn, ":memory:?") {
+func sqliteMaintenanceDSNFromPath(path string) string {
+	if path == "" || path == ":memory:" {
 		return ""
 	}
-	if strings.HasPrefix(dsn, "file:") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			return ""
-		}
-		if u.Query().Get("mode") == "memory" {
-			return ""
-		}
-		p := u.Path
-		if p == "" {
-			p = u.Opaque
-		}
-		if p == "" || p == ":memory:" {
-			return ""
-		}
-		return filepath.FromSlash(p)
-	}
-	if idx := strings.IndexByte(dsn, '?'); idx >= 0 {
-		dsn = dsn[:idx]
-	}
-	if dsn == "" || dsn == ":memory:" {
-		return ""
-	}
-	return dsn
-}
-
-func sqliteMaintenanceDSNFromInput(dsn string) string {
-	p := sqliteFilePathFromDSN(dsn)
-	if p == "" {
-		return ""
-	}
-	return sqliteMaintenanceDSN(p)
+	return sqliteMaintenanceDSN(path)
 }
 
 func withImmediateWriteTransactions(dsn string) string {

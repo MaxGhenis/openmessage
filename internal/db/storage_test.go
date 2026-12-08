@@ -697,3 +697,89 @@ func TestCheckpointPassiveUsesSeparateMaintenanceConnection(t *testing.T) {
 		t.Fatalf("CheckpointPassive blocked or failed while sole pooled conn was busy: %v", err)
 	}
 }
+
+func TestReclaimAndCheckpointWorkWithRelativeDataDir(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	if err := os.MkdirAll("state", 0o700); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	store, err := New(filepath.Join("state", "messages.db"))
+	if err != nil {
+		t.Fatalf("New(relative): %v", err)
+	}
+	defer store.Close()
+	writeBlobs(t, store, []int{9000, 9000, 9000, 9000}, []bool{true, true, true, false})
+
+	freed, err := store.ReclaimFreePages(ctx, 100)
+	if err != nil {
+		t.Fatalf("ReclaimFreePages(relative): %v", err)
+	}
+	if freed == 0 {
+		t.Fatal("ReclaimFreePages(relative) freed 0 pages")
+	}
+	if _, err := store.CheckpointPassive(ctx); err != nil {
+		t.Fatalf("CheckpointPassive(relative): %v", err)
+	}
+}
+
+func TestContentDigestDetectsSchemaOnlyIndexDrop(t *testing.T) {
+	ctx := context.Background()
+	store, err := New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	defer store.Close()
+	if _, err := store.db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT); CREATE UNIQUE INDEX idx_items_code ON items(code); INSERT INTO items VALUES (1, 'a')`); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	before, err := store.ContentDigest(ctx)
+	if err != nil {
+		t.Fatalf("ContentDigest(before): %v", err)
+	}
+	if _, err := store.db.Exec(`DROP INDEX idx_items_code`); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	after, err := store.ContentDigest(ctx)
+	if err != nil {
+		t.Fatalf("ContentDigest(after): %v", err)
+	}
+	if changed := ChangedTables(before, after); !reflect.DeepEqual(changed, []string{"sqlite_schema"}) {
+		t.Fatalf("ChangedTables after index drop = %v, want [sqlite_schema]", changed)
+	}
+}
+
+func TestCompactVerifiedBlocksExternalWriterBetweenDigestAndVacuum(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store := openStoreWithoutAutoVacuum(t, path)
+	defer store.Close()
+	fillAndThin(t, store, 30, 1500, 5)
+	expected, err := store.ContentDigest(ctx)
+	if err != nil {
+		t.Fatalf("ContentDigest(): %v", err)
+	}
+
+	var externalWriteErr error
+	store.beforeVacuumHook = func(ctx context.Context, _ *sql.Conn) error {
+		ext, err := sql.Open("sqlite", sqliteMaintenanceDSN(path)+"&_pragma=busy_timeout(50)")
+		if err != nil {
+			return err
+		}
+		defer ext.Close()
+		_, externalWriteErr = ext.ExecContext(ctx, `INSERT INTO conversations (conversation_id, name) VALUES ('blocked', 'Blocked')`)
+		return nil
+	}
+
+	report, _, err := store.CompactVerified(ctx, expected)
+	if err != nil {
+		t.Fatalf("CompactVerified(): %v", err)
+	}
+	if !report.Rewritten {
+		t.Fatal("CompactVerified did not rewrite")
+	}
+	if externalWriteErr == nil {
+		t.Fatal("external writer succeeded between exclusive digest check and VACUUM; expected SQLITE_BUSY/locked error")
+	}
+}

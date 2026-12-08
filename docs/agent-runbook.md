@@ -3255,10 +3255,14 @@ run this short needs no [watchdog
 parking](#parking-the-launchd-watchdog): a relaunch takes two failed probes 5
 minutes apart.
 
-MCP clients that hold the store open keep reading through the rewrite. A
-write from one waits up to 5 s and then fails. A reader that holds a snapshot
-open can keep the final checkpoint from finishing. The command then says so,
-and the next checkpoint shrinks the file.
+Close every process holding `messages.db` open — including the daemon, MCP
+clients (`openmessage serve --mcp-stdio`), and one-shot CLI commands — before
+running `--apply`. Compaction acquires SQLite's exclusive lock to guarantee
+the backup matches what is rewritten, so an idle MCP client holding a shared
+WAL lock will cause `--apply` to fail with exit 2 after taking the backup. If
+an earlier run completed `VACUUM` with a busy checkpoint, rerunning `--apply`
+when the store is already in incremental mode with zero free pages runs only
+the `TRUNCATE` checkpoint without needing space for another backup or rewrite.
 
 The backup stays where the command wrote it. Delete it once the app has run
 normally on the compacted store.
