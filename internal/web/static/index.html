@@ -1911,6 +1911,7 @@ html, body {
 .msg.received .emoji-full-panel { left: 0; }
 
 .emoji-full-panel .emoji-search {
+  flex: 0 0 auto;
   padding: 8px;
   border-bottom: 1px solid var(--border);
 }
@@ -1925,14 +1926,19 @@ html, body {
   color: var(--text-primary);
   font-family: var(--font-sans);
 }
+.emoji-full-panel .emoji-search input::placeholder {
+  color: var(--text-secondary);
+}
 .emoji-full-panel .emoji-search input:focus {
-  border-color: var(--border-accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
 }
 .emoji-full-panel .emoji-grid {
   display: grid;
   grid-template-columns: repeat(8, 1fr);
   gap: 2px;
   padding: 8px;
+  min-height: 0;
   overflow-y: auto;
   flex: 1;
 }
@@ -2912,6 +2918,10 @@ body::after {
   .reaction-pill {
     background: var(--bg-surface);
     box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+  }
+
+  .emoji-full-panel .emoji-search input {
+    border-color: rgba(15, 23, 42, 0.46);
   }
 
   /* Disconnection banner: soften red tones for light mode */
@@ -4860,11 +4870,6 @@ body::after {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-soft);
-}
-
-.emoji-full-panel .emoji-search input {
-  background: var(--bg-surface);
-  border-color: var(--border);
 }
 
 .msg-reply-preview {
@@ -8611,8 +8616,12 @@ body::after {
 
   function toggleContactPopover() {
     if (!$contactPopover || !activeConversation) return;
-    if ($contactPopover.hidden) renderContactPopover();
-    else closeContactPopover();
+    if ($contactPopover.hidden) {
+      closeMessageAndComposePopovers();
+      renderContactPopover();
+    } else {
+      closeContactPopover();
+    }
   }
 
   async function revealAndSelectConversation(convo) {
@@ -10155,6 +10164,7 @@ body::after {
       closeContextMenu();
       return;
     }
+    closeMessageAndComposePopovers();
     $contextMenu.innerHTML = filteredItems.map((item) => {
       if (item.type === 'divider') {
         return '<div class="context-menu-divider"></div>';
@@ -10424,6 +10434,7 @@ body::after {
       showThreadFeedback('Nothing to forward from this message.');
       return;
     }
+    closeMessageAndComposePopovers();
     forwardSendKeys.clear();
     forwardMessage = message;
     if ($forwardPreview) $forwardPreview.textContent = forwardPreviewText(message);
@@ -12646,6 +12657,7 @@ body::after {
     button.dataset.retryBound = '1';
     button.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeMessageAndComposePopovers();
       const currentMsg = (msgEl && msgEl._renderedMessage) || null;
       if (!currentMsg) return;
       retryQueuedSend(currentMsg.MessageID).catch(err => {
@@ -12904,9 +12916,10 @@ body::after {
     el.querySelector('.action-react').addEventListener('click', (e) => {
       e.stopPropagation();
       const currentMsg = el._renderedMessage || message;
-      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
       const picker = document.getElementById('emoji-' + currentMsg.MessageID);
-      if (picker) picker.classList.toggle('show');
+      const wasOpen = picker && picker.classList.contains('show');
+      closeMessageAndComposePopovers();
+      if (picker && !wasOpen) picker.classList.add('show');
     });
     el.querySelector('.action-reply').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -12943,6 +12956,7 @@ body::after {
     if (downloadActionBtn) {
       downloadActionBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        closeMessageAndComposePopovers();
         triggerMessageMediaDownload(el._renderedMessage || message, el);
       });
     }
@@ -13961,6 +13975,7 @@ body::after {
       clearAttachment();
     }
     clearReply();
+    closeComposeEmojiPanel();
     autoResize();
 
     try {
@@ -14195,6 +14210,7 @@ body::after {
       rememberComposeText(sendConvoId, '');
       if (scheduledFile) clearAttachment();
       if (scheduledReply) clearReply();
+      closeComposeEmojiPanel();
       hideScheduleCustom();
       autoResize();
     }
@@ -14240,12 +14256,52 @@ body::after {
     composeResizeObserver.observe($composeInput);
   }
 
-  $composeInput.addEventListener('input', () => {
+  let composeEmojiPointerActive = false;
+  let composeEmojiPointerClearTimer = 0;
+  let insertingComposeEmoji = false;
+
+  function setComposeEmojiPointerGuard(active) {
+    if (composeEmojiPointerClearTimer) {
+      clearTimeout(composeEmojiPointerClearTimer);
+      composeEmojiPointerClearTimer = 0;
+    }
+    composeEmojiPointerActive = !!active;
+  }
+
+  function clearComposeEmojiPointerGuard() {
+    setComposeEmojiPointerGuard(false);
+  }
+
+  function scheduleClearComposeEmojiPointerGuard() {
+    if (!composeEmojiPointerActive) return;
+    if (composeEmojiPointerClearTimer) clearTimeout(composeEmojiPointerClearTimer);
+    composeEmojiPointerClearTimer = setTimeout(() => {
+      composeEmojiPointerClearTimer = 0;
+      composeEmojiPointerActive = false;
+    }, 0);
+  }
+
+  window.addEventListener('pointerup', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('pointercancel', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('mouseup', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('blur', clearComposeEmojiPointerGuard);
+
+  $composeInput.addEventListener('compositionend', (e) => {
+    if (composeEmojiPointerActive || insertingComposeEmoji) return;
+    if (e.data && e.data.length > 0) {
+      closeComposeEmojiPanel();
+    }
+  });
+  $composeInput.addEventListener('input', (e) => {
     rememberActiveComposeText();
     autoResize();
+    if (composeEmojiPointerActive || insertingComposeEmoji) return;
+    if (!e.isComposing && e.inputType !== 'deleteCompositionText') {
+      closeComposeEmojiPanel();
+    }
   });
   $composeInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendMessage();
     }
@@ -14830,19 +14886,42 @@ body::after {
     const search = document.getElementById('compose-emoji-search');
     if (search) {
       search.addEventListener('input', () => filterComposeEmojis(search.value));
+      search.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
+          const firstMatch = Array.from($composeEmojiPanel.querySelectorAll('.emoji-grid button'))
+            .find(btn => btn.style.display !== 'none');
+          if (firstMatch) {
+            e.preventDefault();
+            insertComposeEmoji(firstMatch.dataset.emoji || firstMatch.textContent.trim());
+          }
+        }
+      });
     }
-    $composeEmojiPanel.querySelectorAll('.emoji-grid button').forEach(btn => {
-      btn.addEventListener('click', () => insertComposeEmoji(btn.dataset.emoji || btn.textContent.trim()));
+    $composeEmojiPanel.addEventListener('pointerdown', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+      }
+    });
+    $composeEmojiPanel.addEventListener('mousedown', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+        e.preventDefault();
+      }
+    });
+    $composeEmojiPanel.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('#compose-emoji-grid button') : null;
+      if (!btn) return;
+      setComposeEmojiPointerGuard(false);
+      insertComposeEmoji(btn.dataset.emoji || btn.textContent.trim());
     });
   }
 
-  function filterComposeEmojis(value) {
-    const grid = document.getElementById('compose-emoji-grid');
+  function filterEmojiGrid(grid, value) {
     if (!grid) return;
     const query = String(value || '').toLowerCase().trim();
     grid.querySelectorAll('button').forEach(btn => {
       const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query) || name.split(/\s+/).some(word => word.startsWith(query));
+      const match = !query || name.includes(query);
       btn.style.display = match ? '' : 'none';
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
@@ -14856,44 +14935,78 @@ body::after {
     });
   }
 
-  function closeComposeEmojiPanel() {
+  function filterComposeEmojis(value) {
+    filterEmojiGrid(document.getElementById('compose-emoji-grid'), value);
+  }
+
+  function closeComposeEmojiPanel({ restoreFocus = false } = {}) {
     if (!$composeEmojiPanel) return;
+    clearComposeEmojiPointerGuard();
+    const wasOpen = $composeEmojiPanel.classList.contains('show');
+    const focusInsidePanel = !!(document.activeElement && $composeEmojiPanel.contains(document.activeElement));
     $composeEmojiPanel.classList.remove('show');
     if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && wasOpen && focusInsidePanel) {
+      if ($composeEmojiBtn && !$composeEmojiBtn.disabled) {
+        $composeEmojiBtn.focus();
+      } else if ($composeInput) {
+        $composeInput.focus();
+      }
+    }
+  }
+
+  function closeAllEmojiPanels(exceptPanel = null, { restoreFocus = false } = {}) {
+    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
+    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
+      if (p === exceptPanel) return;
+      if (p === $composeEmojiPanel) {
+        closeComposeEmojiPanel({ restoreFocus });
+      } else {
+        p.classList.remove('show');
+      }
+    });
+  }
+
+  function closeMessageAndComposePopovers(exceptEmojiPanel = null) {
+    closeAllEmojiPanels(exceptEmojiPanel);
+    closeComposeGifPanel();
   }
 
 	  function toggleComposeEmojiPanel() {
 	    if (!$composeEmojiPanel || !$composeEmojiBtn) return;
 	    buildComposeEmojiPanel();
 	    const willOpen = !$composeEmojiPanel.classList.contains('show');
-	    closeComposeGifPanel();
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-	      if (p !== $composeEmojiPanel) p.classList.remove('show');
-    });
-    $composeEmojiPanel.classList.toggle('show', willOpen);
-    $composeEmojiBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-    if (willOpen) {
-      const input = document.getElementById('compose-emoji-search');
-      if (input) {
-        input.value = '';
-        filterComposeEmojis('');
-        input.focus();
-      }
+	    closeMessageAndComposePopovers($composeEmojiPanel);
+	    if (!willOpen) {
+	      closeComposeEmojiPanel();
+	      return;
+	    }
+    $composeEmojiPanel.classList.add('show');
+    $composeEmojiBtn.setAttribute('aria-expanded', 'true');
+    const input = document.getElementById('compose-emoji-search');
+    if (input) {
+      input.value = '';
+      filterComposeEmojis('');
+      input.focus();
     }
   }
 
   function insertComposeEmoji(emoji) {
     if (!emoji || !$composeInput || $composeInput.disabled) return;
-    const start = $composeInput.selectionStart ?? $composeInput.value.length;
-    const end = $composeInput.selectionEnd ?? start;
-    const value = $composeInput.value;
-    $composeInput.value = value.slice(0, start) + emoji + value.slice(end);
-    const nextPos = start + emoji.length;
-    $composeInput.setSelectionRange(nextPos, nextPos);
-    rememberActiveComposeText();
-    autoResize();
-    $composeInput.focus();
+    insertingComposeEmoji = true;
+    try {
+      const start = $composeInput.selectionStart ?? $composeInput.value.length;
+      const end = $composeInput.selectionEnd ?? start;
+      const value = $composeInput.value;
+      $composeInput.value = value.slice(0, start) + emoji + value.slice(end);
+      const nextPos = start + emoji.length;
+      rememberActiveComposeText();
+      autoResize();
+      $composeInput.focus();
+      $composeInput.setSelectionRange(nextPos, nextPos);
+    } finally {
+      insertingComposeEmoji = false;
+    }
   }
 
 	  if ($composeEmojiBtn) {
@@ -15068,9 +15181,7 @@ body::after {
 	    }
 	    buildComposeGifPanel();
 	    const willOpen = !$composeGifPanel.classList.contains('show');
-	    closeComposeEmojiPanel();
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
+	    closeAllEmojiPanels();
 	    $composeGifPanel.classList.toggle('show', willOpen);
 	    $composeGifBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
 	    if (willOpen) {
@@ -15455,6 +15566,7 @@ body::after {
       showThreadFeedback('Attachments are unavailable on this route right now.');
       return;
     }
+    closeMessageAndComposePopovers();
     pendingFile = { file };
     renderAttachmentPreview(file);
     autoResize();
@@ -15531,6 +15643,7 @@ body::after {
 
 	  // File picker button
 	  $attachBtn.addEventListener('click', () => {
+	    closeMessageAndComposePopovers();
 	    if (!conversationCanQueueMediaOutbound(activeConversation)) {
 	      showThreadFeedback('Attachments are unavailable on this route right now.');
 	      return;
@@ -16250,6 +16363,7 @@ body::after {
 
   async function openWhatsAppOverlay() {
     if (!$waOverlay) return;
+    closeMessageAndComposePopovers();
     clearWhatsAppError();
     clearSignalError();
     $waOverlay.classList.add('show');
@@ -16972,9 +17086,7 @@ body::after {
 
   window.sendReaction = async function(messageId, emoji) {
     // Close pickers
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-    closeComposeGifPanel();
+    closeMessageAndComposePopovers();
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
@@ -17021,53 +17133,25 @@ body::after {
   // Toggle full emoji panel from "+" button
   window.toggleFullEmojiPanel = function(event, messageId) {
     event.stopPropagation();
-    // Close the quick picker
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    // Toggle the full panel
     const panel = ensureEmojiFullPanel(messageId);
     if (panel) {
-      // Close any other open panels first
-      document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-        if (p !== panel) p.classList.remove('show');
-      });
+      // Close the quick picker and any other open panels first
+      closeMessageAndComposePopovers(panel);
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
         if (input) { input.value = ''; input.focus(); }
-        // Reset grid to show all emojis
-        panel.querySelectorAll('.emoji-grid button, .emoji-grid .emoji-cat-label').forEach(el => {
-          el.style.display = '';
-        });
+        filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
       }
     }
   };
 
   // Filter emojis in full panel by search term
   window.filterEmojis = function(event, messageId) {
-    const query = event.target.value.toLowerCase().trim();
     const panel = event.target && event.target.closest ? event.target.closest('.emoji-full-panel') : null;
     const resolvedId = emojiPanelMessageID(panel, messageId);
     const grid = (panel && panel.querySelector('.emoji-grid')) || document.getElementById('emoji-grid-' + resolvedId);
-    if (!grid) return;
-    grid.querySelectorAll('button').forEach(btn => {
-      if (!query) {
-        btn.style.display = '';
-      } else {
-        const name = (btn.dataset.name || '').toLowerCase();
-        const match = name.split(/\s+/).some(word => word.startsWith(query)) || name.includes(query);
-        btn.style.display = match ? '' : 'none';
-      }
-    });
-    // Hide category labels if all their emojis are hidden
-    grid.querySelectorAll('.emoji-cat-label').forEach(label => {
-      let next = label.nextElementSibling;
-      let anyVisible = false;
-      while (next && !next.classList.contains('emoji-cat-label')) {
-        if (next.style.display !== 'none') anyVisible = true;
-        next = next.nextElementSibling;
-      }
-      label.style.display = anyVisible ? '' : 'none';
-    });
+    filterEmojiGrid(grid, event.target.value);
   };
 
   // Send reaction from full grid (reads emoji from button text)
@@ -17075,17 +17159,12 @@ body::after {
     const resolvedId = emojiPanelMessageID(btn, messageId);
     const emoji = btn.textContent.trim();
     sendReaction(resolvedId, emoji);
-    // Close the full panel
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
   };
 
   // Close react picker and full panel when clicking elsewhere
 	  document.addEventListener('click', (e) => {
 	    if (!e.target.closest('.emoji-picker') && !e.target.closest('.emoji-full-panel') && !e.target.closest('.gif-compose-panel') && !e.target.closest('.msg-actions') && !e.target.closest('#compose-emoji-btn') && !e.target.closest('#compose-gif-btn')) {
-	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
-	      closeComposeGifPanel();
+	      closeMessageAndComposePopovers();
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
       clearThreadSearchResults();
@@ -17236,6 +17315,7 @@ body::after {
       showThreadFeedback(routeUnavailableMessage('reply', activeConversation));
       return;
     }
+    closeMessageAndComposePopovers();
     replyToMsg = msg;
     $replyToName.textContent = msg.SenderName || 'You';
     $replyToText.textContent = (msg.Body || 'Media').substring(0, 80);
@@ -17253,7 +17333,7 @@ body::after {
 	    if (pendingFile) {
 	      clearAttachment();
 	    }
-	    closeComposeGifPanel();
+	    closeMessageAndComposePopovers();
 	  }
 
   $replyClose.addEventListener('click', clearReply);
@@ -17286,6 +17366,7 @@ body::after {
   }
 
   window.showFullscreen = function(src, type, options = {}) {
+    closeMessageAndComposePopovers();
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
     const isVideo = type === 'video';
@@ -17444,6 +17525,7 @@ body::after {
     // ── Cmd/Ctrl+K: Focus search (works everywhere) ──
     if (mod && e.key === 'k') {
       e.preventDefault();
+      closeMessageAndComposePopovers();
       $searchInput.focus();
       $searchInput.select();
       return;
@@ -17452,6 +17534,7 @@ body::after {
     // ── Escape: one layered stack, top-most surface first. Each step
     // returns so a single press closes exactly one thing. ──
     if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       // Close the context menu if open
       if ($contextMenu && !$contextMenu.hidden) { closeContextMenu(); return; }
@@ -17471,12 +17554,11 @@ body::after {
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
       if (openPanels.length) {
-        openPanels.forEach(p => p.classList.remove('show'));
-        if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+        closeAllEmojiPanels(null, { restoreFocus: true });
         return;
       }
       const openPickers = document.querySelectorAll('.emoji-picker.show');
-      if (openPickers.length) { openPickers.forEach(p => p.classList.remove('show')); return; }
+      if (openPickers.length) { closeAllEmojiPanels(); return; }
       if ($threadSearchResults && !$threadSearchResults.hidden) { clearThreadSearchResults(); return; }
       if ($contactPopover && !$contactPopover.hidden) { closeContactPopover(); return; }
       // Close the new-message dialog if open (its own input handler takes
@@ -17628,6 +17710,7 @@ body::after {
   }
 
   function openNewMsg(prefillNumber = '', platform = 'sms') {
+    closeMessageAndComposePopovers();
     $newMsgOverlay.classList.add('show');
     $newMsgPhone.value = typeof prefillNumber === 'string' ? prefillNumber : '';
     $newMsgError.style.display = 'none';

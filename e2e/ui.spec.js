@@ -1311,7 +1311,297 @@ test('inserts emoji into the compose message', async ({ page }) => {
   await page.locator('#compose-emoji-panel .emoji-grid button').filter({ hasText: '🎉' }).first().click();
 
   await expect(page.locator('#compose-input')).toHaveValue('🎉');
+  await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
   await expect(page.locator('#send-btn')).toBeEnabled();
+});
+
+test('compose emoji drawer supports search/multi-pick and closes on typing or send', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+
+  const panel = page.locator('#compose-emoji-panel');
+  const btn = page.locator('#compose-emoji-btn');
+  const search = page.locator('#compose-emoji-search');
+  const input = page.locator('#compose-input');
+
+  // Opening focuses #compose-emoji-search and keeps it uncollapsed even in a short viewport.
+  await page.setViewportSize({ width: 1000, height: 380 });
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'true');
+  await expect(search).toBeFocused();
+  const searchBox = await search.boundingBox();
+  expect(searchBox).not.toBeNull();
+  expect(searchBox.height).toBeGreaterThanOrEqual(28);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // Enter on empty or zero-match #compose-emoji-search keeps the drawer open without inserting.
+  await search.press('Enter');
+  await expect(input).toHaveValue('');
+  await expect(panel).toHaveClass(/show/);
+  await search.fill('zzzznotanemoji');
+  await search.press('Enter');
+  await expect(input).toHaveValue('');
+  await expect(panel).toHaveClass(/show/);
+
+  // Typing in #compose-emoji-search filters emojis without closing the drawer, and Enter inserts the first match.
+  await search.fill('party');
+  await expect(panel).toHaveClass(/show/);
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🥳"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="🎉"]')).toBeVisible();
+  await expect(page.locator('#compose-emoji-grid button[data-emoji="😀"]')).toBeHidden();
+  await search.press('Enter');
+  await expect(input).toHaveValue('🥳');
+  await expect(panel).toHaveClass(/show/);
+  await expect(input).toBeFocused();
+
+  // Multi-pick: clicking a second emoji keeps the drawer open and keeps focus on #compose-input.
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
+  await expect(input).toHaveValue('🥳🎉');
+  await expect(panel).toHaveClass(/show/);
+  await expect(input).toBeFocused();
+
+  // Modifier and pure navigation keys do not prematurely close the drawer.
+  await page.keyboard.press('Shift');
+  await page.keyboard.press('ArrowLeft');
+  await expect(panel).toHaveClass(/show/);
+
+  // Shift+Enter newline closes the drawer while keeping focus in #compose-input.
+  await page.keyboard.press('Shift+Enter');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(input).toBeFocused();
+
+  // Typing text in #compose-input closes the drawer without stealing focus.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+  await page.keyboard.type('hello');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(input).toBeFocused();
+
+  // Backspace text edit in #compose-input also closes the drawer without stealing focus.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+  await page.keyboard.press('Backspace');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(input).toBeFocused();
+
+  // Clicking outside closes the drawer as before.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#messages-area').click({ position: { x: 16, y: 16 } });
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+
+  // Pressing Enter to send closes the drawer without focusing #compose-emoji-btn.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#compose-emoji-grid button[data-emoji="👍"]').click();
+  await expect(panel).toHaveClass(/show/);
+  await input.press('Enter');
+  await expect(input).toHaveValue('');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(btn).not.toBeFocused();
+
+  // Clicking Send also closes the drawer without focusing #compose-emoji-btn.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#send-btn').click();
+  await expect(input).toHaveValue('');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(btn).not.toBeFocused();
+
+  // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
+  const firstMsg = page.locator('#messages-area .msg').first();
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await firstMsg.hover();
+  await firstMsg.locator('.action-react').click();
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(firstMsg.locator('.emoji-picker')).toHaveClass(/show/);
+
+  await firstMsg.locator('.emoji-picker .emoji-plus').click();
+  await expect(firstMsg.locator('.emoji-full-panel')).toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+  await expect(firstMsg.locator('.emoji-full-panel')).not.toHaveClass(/show/);
+
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(firstMsg.locator('.emoji-picker')).not.toHaveClass(/show/);
+  await firstMsg.hover();
+  await firstMsg.locator('.action-reply').click();
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+  await page.locator('#reply-close').click();
+
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await firstMsg.hover();
+  await firstMsg.locator('.action-forward').click();
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#forward-overlay')).toBeVisible();
+  await page.locator('#forward-close').click();
+
+  // Clicking header contact details or pasting an image into #compose-input closes the drawer.
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#chat-header-name').click();
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(page.locator('#contact-popover')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.evaluate((el) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'paste.png', { type: 'image/png' }));
+    const evt = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+    el.dispatchEvent(evt);
+  });
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await page.locator('#attach-remove').click();
+
+  // Light-mode styling keeps #compose-emoji-search visibly separated in both focused and resting states.
+  await page.emulateMedia({ colorScheme: 'light' });
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(search).toBeFocused();
+  const focusedLightBorder = await search.evaluate((el) => getComputedStyle(el).borderColor);
+  expect(focusedLightBorder).toBe('rgb(49, 92, 255)');
+  await input.focus();
+  const lightStyles = await page.evaluate(() => {
+    const panelEl = document.querySelector('#compose-emoji-panel');
+    const searchEl = document.querySelector('#compose-emoji-search');
+    const pStyle = getComputedStyle(panelEl);
+    const sStyle = getComputedStyle(searchEl);
+    return {
+      panelBg: pStyle.backgroundColor,
+      searchBg: sStyle.backgroundColor,
+      searchBorder: sStyle.borderColor,
+    };
+  });
+  expect(lightStyles.searchBg).not.toBe(lightStyles.panelBg);
+  expect(lightStyles.searchBorder).toBe('rgba(15, 23, 42, 0.46)');
+  await page.keyboard.press('Escape');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(input).toBeFocused();
+  await page.emulateMedia({ colorScheme: 'dark' });
+
+  // Escape from inside #compose-emoji-search restores focus to #compose-emoji-btn (never stuck on hidden input).
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(search).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(btn).toBeFocused();
+
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await openConversation(page, 'Marcus Johnson');
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('compose emoji drawer handles IME composition without misfiring', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+
+  const panel = page.locator('#compose-emoji-panel');
+  const btn = page.locator('#compose-emoji-btn');
+  const search = page.locator('#compose-emoji-search');
+  const input = page.locator('#compose-input');
+
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(search).toBeFocused();
+
+  // Enter during active IME composition in #compose-emoji-search does not insert an emoji.
+  await search.fill('party');
+  await search.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+    const kd229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(kd229, 'keyCode', { value: 229 });
+    el.dispatchEvent(kd229);
+  });
+  await expect(input).toHaveValue('');
+  await expect(panel).toHaveClass(/show/);
+
+  // Escape and Enter during active IME composition in #compose-input do not steal Escape, send, or close the drawer.
+  await input.fill('draft');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+  await input.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true }));
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+    const kd229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(kd229, 'keyCode', { value: 229 });
+    el.dispatchEvent(kd229);
+  });
+  await expect(panel).toHaveClass(/show/);
+  await expect(input).toHaveValue('draft');
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Pointer-cancel / drag-off on an emoji button clears the pointer guard so subsequent typing still closes the drawer.
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+  });
+  await page.waitForTimeout(20);
+  await page.keyboard.type('x');
+  await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Clicking an emoji while IME composition is active inserts the emoji and keeps the drawer open.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.imeSetComposition', { text: 'あ', selectionStart: 1, selectionEnd: 1 });
+  await expect(panel).toHaveClass(/show/);
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(input).toHaveValue(/🎉/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Cancelled composition (WebKit-order compositionend while preedit still present + deleteCompositionText) keeps drawer open.
+  await cdp.send('Input.imeSetComposition', { text: 'a', selectionStart: 1, selectionEnd: 1 });
+  await expect(panel).toHaveClass(/show/);
+  await input.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+    el.value = '';
+    const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: '' });
+    Object.defineProperty(evt, 'inputType', { value: 'deleteCompositionText' });
+    el.dispatchEvent(evt);
+  });
+  await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+  await expect(panel).toHaveClass(/show/);
+
+  // Committed composition closes the drawer cleanly.
+  await cdp.send('Input.imeSetComposition', { text: 'あ', selectionStart: 1, selectionEnd: 1 });
+  await expect(panel).toHaveClass(/show/);
+  await cdp.send('Input.insertText', { text: 'あ' });
+  await expect(panel).not.toHaveClass(/show/);
+  await expect(btn).toHaveAttribute('aria-expanded', 'false');
+  await expect(input).toHaveValue('あ');
 });
 
 test('centers the compose card in the bottom input layer', async ({ page }) => {
