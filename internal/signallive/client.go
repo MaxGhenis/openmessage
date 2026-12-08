@@ -1164,9 +1164,10 @@ func (b *Bridge) QRCode() (QRSnapshot, error) {
 const SignalEditWindow = bridge.SignalEditWindow
 
 var (
-	ErrEditTargetNotFound = errors.New("signal edit target not found")
-	ErrEditNotEditable    = errors.New("signal message cannot be edited")
-	ErrEditWindowExpired  = errors.New("signal edit window expired")
+	ErrEditTargetNotFound  = errors.New("signal edit target not found")
+	ErrEditNotEditable     = errors.New("signal message cannot be edited")
+	ErrEditWindowExpired   = errors.New("signal edit window expired")
+	ErrReplyTargetNotFound = errors.New("signal reply target not found")
 )
 
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
@@ -4690,7 +4691,7 @@ func (b *Bridge) signalQuoteArgs(replyToID, account string) ([]string, error) {
 		}
 	}
 	if target == nil || target.SourcePlatform != "signal" {
-		return nil, errors.New("signal reply target not found")
+		return nil, ErrReplyTargetNotFound
 	}
 	if target.TimestampMS == 0 {
 		return nil, errors.New("signal reply target timestamp is unavailable")

@@ -173,6 +173,20 @@ func TestApplyMessageMutationEditThenDelete(t *testing.T) {
 		t.Fatalf("deleted updated_at_ms = %d, want %d", got.UpdatedAtMS, messageTestTimeMS+400)
 	}
 	assertInboxProcessedAt(t, store, deleteFrame.InboxID, messageTestTimeMS+400)
+
+	if err := repository.ApplyOutboundEdit(
+		context.Background(),
+		message.AccountID,
+		message.ConversationID,
+		message.MessageID,
+		"resurrect attempt",
+	); !errors.Is(err, ErrMessageDeleted) {
+		t.Fatalf("ApplyOutboundEdit(deleted) err = %v, want ErrMessageDeleted", err)
+	}
+	afterDel, err := repository.GetMessage(context.Background(), message.MessageID)
+	if err != nil || afterDel.State != MessageStateDeleted || afterDel.Body != "edited body" {
+		t.Fatalf("deleted message after ApplyOutboundEdit = %+v, err=%v; want deleted/edited body", afterDel, err)
+	}
 }
 
 func TestApplyMessageMutationMissingTargetIsBenignAndObservable(t *testing.T) {

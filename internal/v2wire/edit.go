@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -36,6 +37,51 @@ type EditResult struct {
 	Body           string
 }
 
+type editLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+type editLockManager struct {
+	mu    sync.Mutex
+	locks map[string]*editLockEntry
+}
+
+var outboundEditLocks = &editLockManager{
+	locks: make(map[string]*editLockEntry),
+}
+
+func (m *editLockManager) acquire(ctx context.Context, key string) (func(), error) {
+	m.mu.Lock()
+	entry := m.locks[key]
+	if entry == nil {
+		entry = &editLockEntry{sem: make(chan struct{}, 1)}
+		m.locks[key] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+
+	releaseRef := func() {
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.locks, key)
+		}
+		m.mu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
 // EditMessageV2 validates a v2 edit request, dispatches it through the
 // account's EditSender capability, and updates the normalized v2 message row.
 func EditMessageV2(
@@ -61,6 +107,12 @@ func EditMessageV2(
 	if messageID == "" || body == "" {
 		return EditResult{}, fmt.Errorf("%w: message_id and body are required", messaging.ErrInvalidCommand)
 	}
+
+	unlock, err := outboundEditLocks.acquire(ctx, messageID)
+	if err != nil {
+		return EditResult{}, fmt.Errorf("edit v2 message: %w", err)
+	}
+	defer unlock()
 
 	repository, err := sqlite.NewMessageRepository(deps.V2, time.Now)
 	if err != nil {
@@ -142,7 +194,14 @@ func EditMessageV2(
 		return EditResult{}, err
 	}
 
-	if err := repository.ApplyOutboundEdit(ctx, target.AccountID, target.ConversationID, target.MessageID, body); err != nil {
+	// Transport already accepted the edit; persist locally even if caller ctx
+	// cancels right after dispatch (mirrors dispatch.go storageMutationContext).
+	mutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := repository.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, body); err != nil {
+		if errors.Is(err, sqlite.ErrMessageDeleted) {
+			return EditResult{}, fmt.Errorf("%w: message was deleted while editing", ErrEditNotEditable)
+		}
 		return EditResult{}, err
 	}
 	return EditResult{

@@ -14063,7 +14063,9 @@ body::after {
       }
       await loadConversations();
     } catch (err) {
-      showThreadFeedback(err.message || 'Failed to edit message.', 'send');
+      if (activeConvoId === sendConvoId) {
+        showThreadFeedback(err.message || 'Failed to edit message.', 'send');
+      }
       console.error('Failed to edit message:', err);
     } finally {
       composeSendInFlight = false;
@@ -15091,7 +15093,7 @@ body::after {
     $composeInput.value = value.slice(0, start) + emoji + value.slice(end);
     const nextPos = start + emoji.length;
     $composeInput.setSelectionRange(nextPos, nextPos);
-    rememberActiveComposeText();
+    if (!editingMsg) rememberActiveComposeText();
     autoResize();
     $composeInput.focus();
   }
@@ -15653,6 +15655,11 @@ body::after {
       $fileInput.value = '';
       return;
     }
+    if (editingMsg) {
+      $fileInput.value = '';
+      showThreadFeedback('Finish or cancel editing before attaching a file.');
+      return;
+    }
     if (!conversationCanQueueMediaOutbound(activeConversation)) {
       showThreadFeedback('Attachments are unavailable on this route right now.');
       return;
@@ -15714,7 +15721,7 @@ body::after {
 	    $composeBar.addEventListener('dragover', event => {
 	      if (!dragEventHasFiles(event)) return;
 	      event.preventDefault();
-	      event.dataTransfer.dropEffect = conversationCanQueueMediaOutbound(activeConversation) ? 'copy' : 'none';
+	      event.dataTransfer.dropEffect = !editingMsg && conversationCanQueueMediaOutbound(activeConversation) ? 'copy' : 'none';
 	    });
 	    $composeBar.addEventListener('dragleave', event => {
 	      if (!dragEventHasFiles(event)) return;
@@ -16897,6 +16904,8 @@ body::after {
   }
 
   async function checkStatus() {
+    const wasWAConnected = !!whatsAppStatus.connected;
+    const wasSignalConnected = !!signalStatus.connected;
     try {
       const status = await fetchJSON('/api/status');
       const googleCaps = status.capabilities && status.capabilities.google ? status.capabilities.google : null;
@@ -16921,7 +16930,10 @@ body::after {
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
-      if (v2PrimaryChanged || capabilitiesChanged) {
+      const activePlatform = sourcePlatformOf(activeConversation);
+      const activeConnectionChanged = (activePlatform === 'whatsapp' && wasWAConnected !== !!whatsAppStatus.connected)
+        || (activePlatform === 'signal' && wasSignalConnected !== !!signalStatus.connected);
+      if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
         if (v2PrimaryChanged) syncOutboxMode();
         refreshComposeRouteUI();
         if (activeConvoId && loadedMessages.length) {
@@ -16931,6 +16943,13 @@ body::after {
     } catch {
       browserOnline = browserReportsOnline();
       applyAppStatus({ connected: false });
+      const activePlatform = sourcePlatformOf(activeConversation);
+      if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
+        refreshComposeRouteUI();
+        if (activeConvoId && loadedMessages.length) {
+          renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
+        }
+      }
     }
   }
 
@@ -17475,7 +17494,7 @@ body::after {
 
   // ─── Edit Previous Message ───
   function startEditingMessage(msg) {
-    if (!isMessageEditable(msg, activeConversation)) {
+    if (composeSendInFlight || !isMessageEditable(msg, activeConversation)) {
       return;
     }
     if (replyToMsg) {

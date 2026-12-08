@@ -236,4 +236,20 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	if err != nil || canonAfter == nil || canonAfter.Body != "ok" || !canonAfter.Edited {
 		t.Fatalf("signal:2000 after desktop re-import = %+v, err=%v; want body=ok edited=true", canonAfter, err)
 	}
+
+	// Re-importing when an incoming/existing Desktop-keyed row was edited must also preserve the edited body.
+	if err := store.EditMessage(incomingID, "edited incoming body"); err != nil {
+		t.Fatalf("EditMessage(incomingID): %v", err)
+	}
+	res3, err := importer.ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("re-import incoming ImportFromDB: %v", err)
+	}
+	if res3.MessagesImported != 0 {
+		t.Fatalf("res3.MessagesImported = %d, want 0", res3.MessagesImported)
+	}
+	incomingAfter, err := store.GetMessageByID(incomingID)
+	if err != nil || incomingAfter == nil || incomingAfter.Body != "edited incoming body" || !incomingAfter.Edited {
+		t.Fatalf("incomingID after desktop re-import = %+v, err=%v; want edited incoming body/edited=true", incomingAfter, err)
+	}
 }

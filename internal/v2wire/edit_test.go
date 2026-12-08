@@ -3,6 +3,7 @@ package v2wire
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,4 +225,166 @@ func TestEditMessageV2UpdatesMessageAndEnforcesCapabilitiesAndConstraints(t *tes
 	}); !errors.Is(err, messaging.ErrInvalidCommand) {
 		t.Fatalf("empty body err = %v, want ErrInvalidCommand", err)
 	}
+}
+
+type hookEditSender struct {
+	mu       sync.Mutex
+	requests []bridge.EditRequest
+	onSend   func(bridge.EditRequest)
+}
+
+func (f *hookEditSender) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	if f.onSend != nil {
+		f.onSend(req)
+	}
+	f.mu.Lock()
+	f.requests = append(f.requests, req)
+	f.mu.Unlock()
+	return bridge.SendResult{RemoteMessageID: req.Target.RemoteID, AcceptedAt: time.Now()}, nil
+}
+
+func TestEditMessageV2ConcurrencyAndFailureModes(t *testing.T) {
+	store := openV2TestStore(t)
+	nowMS := time.Now().UnixMilli()
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: "account-whatsapp", BridgeKey: "test", DisplayName: "WA",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertAccount(): %v", err)
+	}
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteConversationID: "whatsapp:15551234567@s.whatsapp.net",
+		Kind:                 sqlite.ConversationKindDirect, Title: "Alice",
+		NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	projectV2TestMessage(t, store, sqlite.Message{
+		MessageID: "msg-cancel", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-cancel-1", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "before cancel", State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	})
+	projectV2TestMessage(t, store, sqlite.Message{
+		MessageID: "msg-delete", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-delete-1", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "before delete", State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	})
+	projectV2TestMessage(t, store, sqlite.Message{
+		MessageID: "msg-race", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-race-1", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "before race", State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	})
+
+	repo, err := sqlite.NewMessageRepository(store, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+
+	t.Run("caller ctx cancel after transport dispatch persists local edit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		sender := &hookEditSender{
+			onSend: func(bridge.EditRequest) { cancel() },
+		}
+		deps := NativeDeps{
+			V2: store,
+			Registry: editTestRegistry{
+				caps:   map[string]bridge.CapabilitySet{"account-whatsapp": {TextSend: true, EditMessage: true}},
+				sender: sender,
+			},
+		}
+		if _, err := EditMessageV2(ctx, deps, EditInput{
+			ConversationID: "conv-wa", MessageID: "msg-cancel", Body: "after cancel",
+		}); err != nil {
+			t.Fatalf("EditMessageV2() after post-send cancel err = %v, want nil", err)
+		}
+		got, err := repo.GetMessage(context.Background(), "msg-cancel")
+		if err != nil || got.Body != "after cancel" || got.State != sqlite.MessageStateEdited {
+			t.Fatalf("stored message = %+v, err=%v; want after cancel / edited", got, err)
+		}
+	})
+
+	t.Run("delete during transport edit cannot resurrect deleted message", func(t *testing.T) {
+		if _, err := repo.AppendInbox(context.Background(), sqlite.InboxRecord{
+			InboxID: "inbox-del-1", AccountID: "account-whatsapp",
+			Generation: 1, DedupeKey: "del-1", Codec: "test.frame", CodecVersion: 1,
+			Payload: []byte("del"), ReceivedAtMS: nowMS + 1,
+		}); err != nil {
+			t.Fatalf("AppendInbox(): %v", err)
+		}
+		sender := &hookEditSender{
+			onSend: func(bridge.EditRequest) {
+				if _, err := repo.ApplyMessageMutation(
+					context.Background(), "account-whatsapp", "conv-wa", "wa-delete-1", "delete", "", "inbox-del-1",
+				); err != nil {
+					t.Errorf("ApplyMessageMutation(delete): %v", err)
+				}
+			},
+		}
+		deps := NativeDeps{
+			V2: store,
+			Registry: editTestRegistry{
+				caps:   map[string]bridge.CapabilitySet{"account-whatsapp": {TextSend: true, EditMessage: true}},
+				sender: sender,
+			},
+		}
+		if _, err := EditMessageV2(context.Background(), deps, EditInput{
+			ConversationID: "conv-wa", MessageID: "msg-delete", Body: "should not resurrect",
+		}); !errors.Is(err, ErrEditNotEditable) {
+			t.Fatalf("EditMessageV2(deleted mid-flight) err = %v, want ErrEditNotEditable", err)
+		}
+		got, err := repo.GetMessage(context.Background(), "msg-delete")
+		if err != nil || got.State != sqlite.MessageStateDeleted {
+			t.Fatalf("stored message after concurrent delete = %+v, err=%v; want deleted", got, err)
+		}
+	})
+
+	t.Run("concurrent double edit keeps wire and DB order aligned", func(t *testing.T) {
+		g2ErrCh := make(chan error, 1)
+		var g2Once sync.Once
+		var sender *hookEditSender
+		deps := NativeDeps{V2: store}
+		sender = &hookEditSender{
+			onSend: func(req bridge.EditRequest) {
+				if req.Body == "edit A" {
+					g2Once.Do(func() {
+						go func() {
+							_, err := EditMessageV2(context.Background(), deps, EditInput{
+								ConversationID: "conv-wa", MessageID: "msg-race", Body: "edit B",
+							})
+							g2ErrCh <- err
+						}()
+						// Give goroutine 2 time to hit EditMessageV2 while edit A is mid-flight.
+						time.Sleep(25 * time.Millisecond)
+					})
+				}
+			},
+		}
+		deps.Registry = editTestRegistry{
+			caps:   map[string]bridge.CapabilitySet{"account-whatsapp": {TextSend: true, EditMessage: true}},
+			sender: sender,
+		}
+
+		if _, err := EditMessageV2(context.Background(), deps, EditInput{
+			ConversationID: "conv-wa", MessageID: "msg-race", Body: "edit A",
+		}); err != nil {
+			t.Fatalf("EditMessageV2(A): %v", err)
+		}
+		if err := <-g2ErrCh; err != nil {
+			t.Fatalf("EditMessageV2(B): %v", err)
+		}
+
+		sender.mu.Lock()
+		lastWire := sender.requests[len(sender.requests)-1].Body
+		sender.mu.Unlock()
+		got, err := repo.GetMessage(context.Background(), "msg-race")
+		if err != nil {
+			t.Fatalf("GetMessage(): %v", err)
+		}
+		if got.Body != lastWire {
+			t.Fatalf("DB body = %q diverged from last wire edit %q", got.Body, lastWire)
+		}
+	})
 }

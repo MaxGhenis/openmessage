@@ -311,6 +311,15 @@ func (a *Adapter) EditMessage(
 			Cause:       err,
 		}
 	}
+	if errors.Is(err, signallive.ErrReplyTargetNotFound) {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_reply_target_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
 	if err != nil {
 		a.ReportError(err)
 		failure := bridge.OpError{

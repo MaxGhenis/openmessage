@@ -83,6 +83,7 @@ func (r *MessageRepository) ApplyMessageMutation(
 			WHERE account_id = ?
 			  AND conversation_id = ?
 			  AND remote_message_id = ?
+			  AND state != 'deleted'
 		`, body, nowMS, accountID, conversationID, remoteMessageID)
 	case "delete":
 		result, err = tx.ExecContext(ctx, `
@@ -170,8 +171,12 @@ func (r *MessageRepository) ApplyMessageMutation(
 	return affected == 1, nil
 }
 
+// ErrMessageDeleted reports that a message cannot be edited because it has already been deleted.
+var ErrMessageDeleted = errors.New("message was deleted")
+
 // ApplyOutboundEdit updates an existing message's body and marks its state as
-// 'edited' after a successful outbound edit dispatch.
+// 'edited' after a successful outbound edit dispatch. Deleted messages are never
+// resurrected.
 func (r *MessageRepository) ApplyOutboundEdit(
 	ctx context.Context,
 	accountID string,
@@ -189,6 +194,7 @@ func (r *MessageRepository) ApplyOutboundEdit(
 		WHERE message_id = ?
 		  AND account_id = ?
 		  AND conversation_id = ?
+		  AND state != 'deleted'
 	`, body, nowMS, messageID, accountID, conversationID)
 	if err != nil {
 		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
@@ -198,6 +204,17 @@ func (r *MessageRepository) ApplyOutboundEdit(
 		return fmt.Errorf("apply outbound edit to message %q: read rows affected: %w", messageID, err)
 	}
 	if affected == 0 {
+		var state string
+		scanErr := r.store.db.QueryRowContext(ctx, `
+			SELECT state
+			FROM messages
+			WHERE message_id = ?
+			  AND account_id = ?
+			  AND conversation_id = ?
+		`, messageID, accountID, conversationID).Scan(&state)
+		if scanErr == nil && MessageState(state) == MessageStateDeleted {
+			return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrMessageDeleted)
+		}
 		return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrNotFound)
 	}
 	return nil

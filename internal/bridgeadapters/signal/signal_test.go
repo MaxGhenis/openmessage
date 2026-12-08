@@ -2253,6 +2253,20 @@ func TestSignalAdapterEditMessageValidatesAndForwards(t *testing.T) {
 		Body: "expired",
 	})
 	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_window_expired")
+
+	poller.textErr = signallive.ErrReplyTargetNotFound
+	_, err = adapter.EditMessage(context.Background(), bridge.EditRequest{
+		AccountID:    "signal-primary",
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Target: bridge.MessageRef{
+			RemoteID: "1700000001000",
+			Outgoing: true,
+			SentAt:   signalAdapterTestEpoch.Add(-10 * time.Minute),
+		},
+		ReplyTo: &bridge.MessageRef{RemoteID: "1700000000500"},
+		Body:    "missing quote",
+	})
+	assertOpError(t, err, bridge.FailureUnsupported, "signal_edit_reply_target_missing")
 }
 
 var (

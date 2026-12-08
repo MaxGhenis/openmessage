@@ -2437,7 +2437,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			case errors.Is(err, whatsapplive.ErrEditTargetNotFound), errors.Is(err, signallive.ErrEditTargetNotFound):
 				httpError(w, err.Error(), http.StatusNotFound)
 			case errors.Is(err, whatsapplive.ErrEditNotEditable), errors.Is(err, signallive.ErrEditNotEditable),
-				errors.Is(err, whatsapplive.ErrEditWindowExpired), errors.Is(err, signallive.ErrEditWindowExpired):
+				errors.Is(err, whatsapplive.ErrEditWindowExpired), errors.Is(err, signallive.ErrEditWindowExpired),
+				errors.Is(err, signallive.ErrReplyTargetNotFound):
 				httpError(w, err.Error(), http.StatusBadRequest)
 			default:
 				httpError(w, "edit message: "+err.Error(), http.StatusBadGateway)

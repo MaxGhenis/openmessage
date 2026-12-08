@@ -6560,12 +6560,31 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   const edits = await editsResp.json();
   expect(edits.some(e => e.account_id === 'whatsapp-primary' && e.body === editedBody)).toBe(true);
 
-  // Clicking .action-edit with an existing unsent compose draft preserves the draft after submitting.
+  // Clicking .action-edit with an existing unsent compose draft preserves the draft after emoji insertion + Escape and after submit.
   const secondEdit = `WhatsApp action-edit ${Date.now()}`;
   await compose.fill('keep my unsent draft');
   await editedMsg.hover();
   await editedMsg.locator('.action-edit').click();
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await page.locator('#compose-emoji-btn').click();
+  await page.locator('#compose-emoji-grid button').first().click();
+  // First Escape closes the open emoji panel; second Escape cancels edit mode without losing the unsent draft.
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('keep my unsent draft');
+
+  await editedMsg.hover();
+  await editedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  // Pasting an image while editing must not attach a file alongside edit mode.
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([1, 2, 3])], 'pic.png', { type: 'image/png' }));
+    document.getElementById('compose-input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   await compose.fill(secondEdit);
   await compose.press('Enter');
   await expect(page.locator('#messages-area .msg.sent').filter({ hasText: secondEdit })).toBeVisible();

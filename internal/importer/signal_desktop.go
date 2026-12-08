@@ -253,6 +253,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			}
 			result.MessagesImported++
 		} else {
+			if existing.Edited {
+				msg.Body = existing.Body
+				msg.Edited = true
+			}
 			result.MessagesDuplicate++
 		}
 		if err := store.UpsertMessage(msg); err != nil {
