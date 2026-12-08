@@ -540,6 +540,11 @@ func repairStartupArtifacts(logger zerolog.Logger, store *db.Store) {
 				Int("fixed", report.FixedGoogleOutgoingAttributionRows).
 				Msg("Repaired legacy Google Messages outgoing attribution rows")
 		}
+		if report.FixedConversationDisplayProtocols > 0 {
+			logger.Info().
+				Int("fixed", report.FixedConversationDisplayProtocols).
+				Msg("Backfilled missing conversation display protocols from message statuses")
+		}
 	}
 	// Drop conversations that a contentless stub (e.g. a group reaction arriving
 	// as an empty message in a 1:1 thread) wrongly floated to the top of recents.

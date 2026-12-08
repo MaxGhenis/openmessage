@@ -15,6 +15,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 func TestSendTextNotConnectedIsClassifiedPreCall(t *testing.T) {
@@ -1535,4 +1536,95 @@ func TestSendTextUnansweredLibgmRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSendSyncsConversationDisplayProtocolToHostStore(t *testing.T) {
+	seed := func(t *testing.T, store *db.Store, convID string) {
+		t.Helper()
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID:    convID,
+			Name:              "Oliver",
+			LastMessageTS:     5000,
+			SourcePlatform:    "sms",
+			DisplayProtocol:   "Text",
+			DisplayProtocolTS: 1000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rcsConv := &gmproto.Conversation{
+		ConversationID:       "remote-rcs-conv",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 3000 * 1000,
+	}
+
+	t.Run("SendText", func(t *testing.T) {
+		fake := &fakeTextSendClient{
+			conversationResult: rcsConv,
+			sendResult:         &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS},
+		}
+		a := newTextSendTestAdapter(t, fake)
+		seed(t, a.host.Store, "remote-rcs-conv")
+		if _, err := a.SendText(context.Background(), bridge.TextRequest{
+			AccountID:    "google-primary",
+			Conversation: bridge.ConversationRef{RemoteID: "remote-rcs-conv"},
+			Body:         "hi",
+			RequestID:    "req-text",
+		}); err != nil {
+			t.Fatalf("SendText: %v", err)
+		}
+		got, _ := a.host.Store.GetConversation("remote-rcs-conv")
+		if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 3000 {
+			t.Fatalf("after SendText = %+v, want RCS@3000", got)
+		}
+	})
+
+	t.Run("SendReaction", func(t *testing.T) {
+		fake := &fakeReactionSendClient{
+			conversationResult: rcsConv,
+			sendResult:         &gmproto.SendReactionResponse{Success: true},
+		}
+		a := newReactionSendTestAdapter(t, fake)
+		seed(t, a.host.Store, "remote-rcs-conv")
+		if _, err := a.SendReaction(context.Background(), bridge.ReactionRequest{
+			AccountID:    "google-primary",
+			Conversation: bridge.ConversationRef{RemoteID: "remote-rcs-conv"},
+			Target:       bridge.MessageRef{RemoteID: "msg-1"},
+			Emoji:        "👍",
+			Action:       bridge.ReactionAdd,
+			RequestID:    "req-react",
+		}); err != nil {
+			t.Fatalf("SendReaction: %v", err)
+		}
+		got, _ := a.host.Store.GetConversation("remote-rcs-conv")
+		if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 3000 {
+			t.Fatalf("after SendReaction = %+v, want RCS@3000", got)
+		}
+	})
+
+	t.Run("SendMedia", func(t *testing.T) {
+		fake := &fakeMediaSendClient{
+			uploadResult:       &gmproto.MediaContent{MediaID: "m-up"},
+			conversationResult: rcsConv,
+			sendResults:        []*gmproto.SendMessageResponse{{Status: gmproto.SendMessageResponse_SUCCESS}},
+		}
+		a := newMediaSendTestAdapter(t, fake)
+		seed(t, a.host.Store, "remote-rcs-conv")
+		if _, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			AccountID:    "google-primary",
+			Conversation: bridge.ConversationRef{RemoteID: "remote-rcs-conv"},
+			Reader:       strings.NewReader("img"),
+			Size:         3,
+			Filename:     "pic.png",
+			MIME:         "image/png",
+			RequestID:    "req-media",
+		}); err != nil {
+			t.Fatalf("SendMedia: %v", err)
+		}
+		got, _ := a.host.Store.GetConversation("remote-rcs-conv")
+		if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 3000 {
+			t.Fatalf("after SendMedia = %+v, want RCS@3000", got)
+		}
+	})
 }

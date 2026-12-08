@@ -4519,3 +4519,135 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 		t.Errorf("304 Content-Disposition = %q", got)
 	}
 }
+
+func TestNewConversationSMSUpdatesAndReturnsDisplayProtocol(t *testing.T) {
+	prev := getOrCreateGoogleConversationWeb
+	t.Cleanup(func() { getOrCreateGoogleConversationWeb = prev })
+
+	var convType gmproto.ConversationType
+	var convTSMicros int64
+	getOrCreateGoogleConversationWeb = func(_ context.Context, _ *client.Client, _ string) (*gmproto.GetOrCreateConversationResponse, error) {
+		return &gmproto.GetOrCreateConversationResponse{
+			Status: gmproto.GetOrCreateConversationResponse_SUCCESS,
+			Conversation: &gmproto.Conversation{
+				ConversationID:       "conv-rcs-web",
+				Name:                 "Oliver",
+				Type:                 convType,
+				LastMessageTimestamp: convTSMicros,
+			},
+		}, nil
+	}
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		Client: func() *client.Client { return &client.Client{} },
+	})
+
+	// Initial lookup stores RCS and returns it.
+	convType = gmproto.ConversationType_RCS
+	convTSMicros = 5000 * 1000
+	resp, err := http.Post(ts.server.URL+"/api/new-conversation", "application/json",
+		strings.NewReader(`{"phone_number":"+12267890525","platform":"sms"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var got struct {
+		ConversationID  string `json:"conversation_id"`
+		DisplayProtocol string `json:"display_protocol"`
+		LastMessageTS   int64  `json:"last_message_ts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ConversationID != "conv-rcs-web" || got.DisplayProtocol != "RCS" || got.LastMessageTS != 5000 {
+		t.Fatalf("first response = %+v, want RCS@5000", got)
+	}
+
+	// Stale SMS lookup does not downgrade RCS.
+	convType = gmproto.ConversationType_SMS
+	convTSMicros = 3000 * 1000
+	resp2, err := http.Post(ts.server.URL+"/api/new-conversation", "application/json",
+		strings.NewReader(`{"phone_number":"+12267890525","platform":"sms"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	var got2 struct {
+		DisplayProtocol string `json:"display_protocol"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&got2); err != nil {
+		t.Fatal(err)
+	}
+	if got2.DisplayProtocol != "RCS" {
+		t.Fatalf("stale SMS lookup changed protocol to %q, want RCS", got2.DisplayProtocol)
+	}
+
+	// Newer SMS lookup on existing thread upgrades/transitions to Text.
+	convType = gmproto.ConversationType_SMS
+	convTSMicros = 6000 * 1000
+	resp3, err := http.Post(ts.server.URL+"/api/new-conversation", "application/json",
+		strings.NewReader(`{"phone_number":"+12267890525","platform":"sms"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	var got3 struct {
+		DisplayProtocol string `json:"display_protocol"`
+	}
+	if err := json.NewDecoder(resp3.Body).Decode(&got3); err != nil {
+		t.Fatal(err)
+	}
+	if got3.DisplayProtocol != "Text" {
+		t.Fatalf("newer SMS lookup protocol = %q, want Text", got3.DisplayProtocol)
+	}
+	stored, err := ts.store.GetConversation("conv-rcs-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.DisplayProtocol != "Text" || stored.DisplayProtocolTS != 6000 {
+		t.Fatalf("stored = %+v, want Text@6000", stored)
+	}
+
+	// /api/search preserves display_protocol in searchResultForConversation.
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID:    "conv-search-rcs",
+		Name:              "SearchOliver",
+		LastMessageTS:     7000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 7000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID:      "m-search-1",
+		ConversationID: "conv-search-rcs",
+		Body:           "searchprotocolneedle",
+		TimestampMS:    7000,
+		Status:         "INCOMING_COMPLETE",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sResp, err := http.Get(ts.server.URL + "/api/search?q=searchprotocolneedle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != 200 {
+		t.Fatalf("/api/search status = %d", sResp.StatusCode)
+	}
+	var results []struct {
+		ConversationID  string `json:"ConversationID"`
+		DisplayProtocol string `json:"display_protocol"`
+	}
+	if err := json.NewDecoder(sResp.Body).Decode(&results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].ConversationID != "conv-search-rcs" || results[0].DisplayProtocol != "RCS" {
+		t.Fatalf("/api/search results = %+v, want DisplayProtocol=RCS", results)
+	}
+}

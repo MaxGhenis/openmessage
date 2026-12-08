@@ -2102,3 +2102,90 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 		}
 	}
 }
+
+func TestBackfillPopulatesDisplayProtocolFromConversationAndMessages(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-rcs",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation RCS: %v", err)
+	}
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-sms",
+		Name:                 "Bank",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation SMS: %v", err)
+	}
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-unknown",
+		Name:                 "Unknown",
+		Type:                 gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation Unknown: %v", err)
+	}
+
+	// Historical SMS tombstone must not clobber conv-rcs's RCS display protocol.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-old-tombstone",
+		ConversationID: "conv-rcs",
+		Timestamp:      1000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_TOMBSTONE_ONE_ON_ONE_SMS_CREATED},
+	})
+	// Unknown conversation gets RCS inferred from Type 4 message.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-type4",
+		ConversationID: "conv-unknown",
+		Timestamp:      5000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "rcs body"},
+			},
+		}},
+	})
+	// Older Type 4 message must not overwrite conv-sms's Text protocol.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-old-type4",
+		ConversationID: "conv-sms",
+		Timestamp:      1000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "old rcs body"},
+			},
+		}},
+	})
+
+	want := map[string]string{
+		"conv-rcs":     "RCS",
+		"conv-sms":     "Text",
+		"conv-unknown": "RCS",
+	}
+	for id, wantProtocol := range want {
+		conv, err := store.GetConversation(id)
+		if err != nil {
+			t.Fatalf("GetConversation(%s): %v", id, err)
+		}
+		if conv.DisplayProtocol != wantProtocol {
+			t.Errorf("%s display_protocol = %q, want %q", id, conv.DisplayProtocol, wantProtocol)
+		}
+	}
+}

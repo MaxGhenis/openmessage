@@ -326,6 +326,7 @@ func (a *Adapter) SendText(
 	if refused := a.refuseMovedThread("send_text", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
+	client.SyncConversationDisplayProtocol(a.host.Store, a.host.Logger, conversation)
 	participantID, sim := app.ExtractSIMAndParticipant(conversation)
 	replyToID := ""
 	if req.ReplyTo != nil {
@@ -440,6 +441,7 @@ func (a *Adapter) SendReaction(
 	if refused := a.refuseMovedThread("send_reaction", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
+	client.SyncConversationDisplayProtocol(a.host.Store, a.host.Logger, conversation)
 	_, sim := app.ExtractSIMAndParticipant(conversation)
 	payload := app.BuildReactionPayload(
 		req.Target.RemoteID,
@@ -702,6 +704,7 @@ func (a *Adapter) SendMedia(
 	if refused := a.refuseMovedThread("send_media", req.AccountID, req.Conversation, conversation); refused != nil {
 		return bridge.SendResult{}, *refused
 	}
+	client.SyncConversationDisplayProtocol(a.host.Store, a.host.Logger, conversation)
 	if err := ctx.Err(); err != nil {
 		return bridge.SendResult{}, preDispatchMediaError("google_media_context_done", err)
 	}

@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
 )
@@ -254,6 +255,7 @@ func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, c
 	if err != nil {
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
+	client.SyncConversationDisplayProtocol(a.Store, a.Logger, conv)
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
 	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 		payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
@@ -325,6 +327,7 @@ func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, 
 	if err != nil {
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
+	client.SyncConversationDisplayProtocol(a.Store, a.Logger, conv)
 	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
 	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 		payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)

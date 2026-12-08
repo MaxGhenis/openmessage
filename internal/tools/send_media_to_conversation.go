@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/v2wire"
@@ -165,6 +166,7 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				}
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
+			client.SyncConversationDisplayProtocol(a.Store, a.Logger, gmConv)
 			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
 			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 				payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)

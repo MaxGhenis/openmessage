@@ -854,6 +854,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
+		protocolUpdated := client.SyncConversationDisplayProtocol(store, logger, conv)
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
@@ -865,6 +866,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending media message")
 
 		if err := ctx.Err(); err != nil {
+			if protocolUpdated {
+				publishConversations()
+			}
 			releaseIdempotentSend(idempotencyKey)
 			httpError(w, "request canceled before send", 499)
 			return
@@ -897,6 +901,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				releaseIdempotentSend(idempotencyKey)
 			} else {
 				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			if protocolUpdated {
+				publishConversations()
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -1944,6 +1951,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
+		protocolUpdated := client.SyncConversationDisplayProtocol(store, logger, conv)
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
@@ -1954,6 +1962,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending message")
 
 		if err := r.Context().Err(); err != nil {
+			if protocolUpdated {
+				publishConversations()
+			}
 			releaseIdempotentSend(idempotencyKey)
 			httpError(w, "request canceled before send", 499)
 			return
@@ -1983,6 +1994,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				releaseIdempotentSend(idempotencyKey)
 			} else {
 				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			if protocolUpdated {
+				publishConversations()
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2392,6 +2406,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		var sim *gmproto.SIMPayload
 		if req.ConversationID != "" {
 			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
+				if client.SyncConversationDisplayProtocol(store, logger, conv) {
+					publishConversations()
+				}
 				_, sim = app.ExtractSIMAndParticipant(conv)
 			} else if markGoogleAuthExpired(err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -2827,40 +2844,62 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				displayName = name
 			}
 			writeJSON(w, map[string]any{
-				"conversation_id": ensured.ConversationID,
-				"name":            displayName,
-				"source_platform": "sms",
+				"conversation_id":  ensured.ConversationID,
+				"name":             displayName,
+				"source_platform":  "sms",
+				"display_protocol": client.ConversationDisplayProtocol(conv.GetType()),
+				"last_message_ts":  conv.GetLastMessageTimestamp() / 1000,
 			})
 			return
 		}
 
+		snapshot, _ := client.BuildConversationSnapshot(conv, "new_conversation")
+		snapshot.ConversationID = convoID
+		snapshot.Name = name
+		if snapshot.LastMessageTS == 0 {
+			snapshot.LastMessageTS = time.Now().UnixMilli()
+		}
+
 		// Insert into local DB only when absent so an existing thread outside
 		// a bounded lookup retains its participants, unread count, and recency.
-		inserted, err := store.InsertConversationIfAbsent(&db.Conversation{
-			ConversationID: convoID,
-			Name:           name,
-			IsGroup:        conv.GetIsGroupChat(),
-			Participants:   "[]",
-			LastMessageTS:  time.Now().UnixMilli(),
-			SourcePlatform: "sms",
-		})
+		inserted, err := store.InsertConversationIfAbsent(snapshot)
 		if err != nil {
 			httpError(w, "create conversation: "+err.Error(), 500)
 			return
 		}
-		displayName := name
-		if !inserted {
-			if existing, err := store.GetConversation(convoID); err == nil && existing != nil && existing.Name != "" {
-				displayName = existing.Name
+		updatedProtocol := false
+		if !inserted && snapshot.DisplayProtocol != "" {
+			updatedProtocol, err = store.UpdateConversationDisplayProtocolIfNewer(convoID, snapshot.DisplayProtocol, snapshot.DisplayProtocolTS)
+			if err != nil {
+				logger.Warn().Err(err).Str("conv_id", convoID).Msg("Failed to update display protocol on conversation lookup")
 			}
-		} else {
+		}
+		displayName := name
+		respLastMessageTS := snapshot.LastMessageTS
+		respDisplayProtocol := snapshot.DisplayProtocol
+		if !inserted {
+			if existing, err := store.GetConversation(convoID); err == nil && existing != nil {
+				if existing.Name != "" {
+					displayName = existing.Name
+				}
+				if existing.LastMessageTS > 0 {
+					respLastMessageTS = existing.LastMessageTS
+				}
+				if existing.DisplayProtocol != "" {
+					respDisplayProtocol = existing.DisplayProtocol
+				}
+			}
+		}
+		if inserted || updatedProtocol {
 			publishConversations()
 		}
 
 		writeJSON(w, map[string]any{
-			"conversation_id": convoID,
-			"name":            displayName,
-			"source_platform": "sms",
+			"conversation_id":  convoID,
+			"name":             displayName,
+			"source_platform":  "sms",
+			"display_protocol": respDisplayProtocol,
+			"last_message_ts":  respLastMessageTS,
 		})
 	})
 
@@ -3014,6 +3053,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
+		protocolUpdated := client.SyncConversationDisplayProtocol(store, logger, conv)
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
@@ -3028,6 +3068,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			Msg("Sending draft message")
 
 		if err := r.Context().Err(); err != nil {
+			if protocolUpdated {
+				publishConversations()
+			}
 			httpError(w, "request canceled before send", 499)
 			return
 		}
@@ -3038,6 +3081,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		draftSendKey := "internal/draft/" + req.DraftID
 		proceed, handled := claimIdempotentSend(w, draftSendKey, draft.ConversationID)
 		if !handled || !proceed {
+			if protocolUpdated {
+				publishConversations()
+			}
 			return
 		}
 		// Finish a committed draft send under a bounded detached context so a
@@ -3063,6 +3109,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				releaseIdempotentSend(draftSendKey)
 			} else {
 				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			if protocolUpdated {
+				publishConversations()
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return

@@ -203,6 +203,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}
+	InferDisplayProtocolFromMessage(h.Store, h.Logger, msg, dbMsg)
 
 	h.Logger.Debug().
 		Str("msg_id", dbMsg.MessageID).
@@ -260,7 +261,61 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	}
 }
 
-func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+// ConversationDisplayProtocol maps a Google Messages conversation type to the
+// stored display_protocol label ("RCS", "Text", or "" when unknown).
+func ConversationDisplayProtocol(convType gmproto.ConversationType) string {
+	switch convType {
+	case gmproto.ConversationType_RCS:
+		return "RCS"
+	case gmproto.ConversationType_SMS:
+		return "Text"
+	default:
+		return ""
+	}
+}
+
+// SyncConversationDisplayProtocol persists a Google Messages conversation's
+// authoritative display protocol when the conversation snapshot includes one,
+// reporting whether stored protocol state changed.
+func SyncConversationDisplayProtocol(store *db.Store, logger zerolog.Logger, conv *gmproto.Conversation) bool {
+	if store == nil || conv == nil {
+		return false
+	}
+	convID := strings.TrimSpace(conv.GetConversationID())
+	protocol := ConversationDisplayProtocol(conv.GetType())
+	if convID == "" || protocol == "" {
+		return false
+	}
+	updated, err := store.UpdateConversationDisplayProtocolIfNewer(convID, protocol, conv.GetLastMessageTimestamp()/1000)
+	if err != nil {
+		logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to sync conversation display protocol")
+		return false
+	}
+	return updated
+}
+
+// InferDisplayProtocolFromMessage infers RCS from a message's protobuf Type when
+// its status string alone does not determine display_protocol.
+func InferDisplayProtocolFromMessage(store *db.Store, logger zerolog.Logger, msg *gmproto.Message, dbMsg *db.Message) {
+	if store == nil || msg == nil || dbMsg == nil {
+		return
+	}
+	if strings.Contains(strings.ToUpper(dbMsg.Status), "RECIPIENT_LOST_RCS") {
+		return
+	}
+	if msg.GetType() == 4 && db.DisplayProtocolFromStatus(dbMsg.Status) == "" && strings.TrimSpace(dbMsg.ConversationID) != "" {
+		if err := store.InferConversationDisplayProtocol(dbMsg.ConversationID, "RCS", dbMsg.TimestampMS); err != nil {
+			logger.Warn().Err(err).Str("conv_id", dbMsg.ConversationID).Msg("Failed to infer RCS display protocol from message type")
+		}
+	}
+}
+
+// BuildConversationSnapshot converts a Google Messages protobuf conversation
+// into a store snapshot and avatar candidates while preserving display protocol.
+func BuildConversationSnapshot(conv *gmproto.Conversation, avatarSource string) (*db.Conversation, []db.ContactAvatarCandidate) {
+	if conv == nil {
+		return nil, nil
+	}
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -271,7 +326,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 			ID        string `json:"id,omitempty"` // participant ID, used to resolve reaction actors to names
 			ContactID string `json:"contact_id,omitempty"`
 		}
-		var infos []pInfo
+		infos := make([]pInfo, 0, len(ps))
 		for _, p := range ps {
 			info := pInfo{
 				Name:      p.GetFullName(),
@@ -292,7 +347,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 					ContactID:      info.ContactID,
 					PhoneNumber:    info.Number,
 					DisplayName:    info.Name,
-					Source:         "live",
+					Source:         avatarSource,
 				})
 			}
 			infos = append(infos, info)
@@ -306,14 +361,30 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 	if conv.GetUnread() {
 		unread = 1
 	}
+	lastTS := conv.GetLastMessageTimestamp() / 1000 // microseconds to milliseconds
+	displayProtocol := ConversationDisplayProtocol(conv.GetType())
+	var displayProtocolTS int64
+	if displayProtocol != "" {
+		displayProtocolTS = lastTS
+	}
 
-	dbConv := &db.Conversation{
-		ConversationID: conv.GetConversationID(),
-		Name:           conv.GetName(),
-		IsGroup:        conv.GetIsGroupChat(),
-		Participants:   participantsJSON,
-		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
-		UnreadCount:    unread,
+	return &db.Conversation{
+		ConversationID:    conv.GetConversationID(),
+		Name:              conv.GetName(),
+		IsGroup:           conv.GetIsGroupChat(),
+		Participants:      participantsJSON,
+		LastMessageTS:     lastTS,
+		UnreadCount:       unread,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   displayProtocol,
+		DisplayProtocolTS: displayProtocolTS,
+	}, avatarCandidates
+}
+
+func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	dbConv, avatarCandidates := BuildConversationSnapshot(conv, "live")
+	if dbConv == nil {
+		return false
 	}
 
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {

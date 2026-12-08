@@ -1636,3 +1636,173 @@ func TestSendGroupMessageTooFewNumbers(t *testing.T) {
 		t.Errorf("expected 'at least 2' error, got: %s", text)
 	}
 }
+
+func TestUpsertGoogleConversationAndSendMediaSyncDisplayProtocol(t *testing.T) {
+	a := testApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-g-zero-ts",
+		Name:           "Alex",
+		LastMessageTS:  5000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// upsertGoogleConversation with zero LastMessageTimestamp preserves local read state & recency while filling blank RCS.
+	if err := upsertGoogleConversation(a, &gmproto.Conversation{
+		ConversationID:       "conv-g-zero-ts",
+		Name:                 "Alex",
+		Unread:               true,
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 0,
+	}); err != nil {
+		t.Fatalf("upsertGoogleConversation(zero-ts): %v", err)
+	}
+	gotZero, err := a.Store.GetConversation("conv-g-zero-ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotZero.LastMessageTS != 5000 || gotZero.UnreadCount != 0 {
+		t.Fatalf("zero-ts snapshot corrupted local state: %+v", gotZero)
+	}
+	if gotZero.DisplayProtocol != "RCS" {
+		t.Fatalf("DisplayProtocol = %q, want RCS", gotZero.DisplayProtocol)
+	}
+
+	// Explicit timestamped snapshot upgrades Text@1000 -> RCS@2000 while keeping higher local LastMessageTS=5000.
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "conv-g-existing",
+		Name:              "Oliver",
+		LastMessageTS:     5000,
+		UnreadCount:       0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertGoogleConversation(a, &gmproto.Conversation{
+		ConversationID:       "conv-g-existing",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 2000 * 1000,
+	}); err != nil {
+		t.Fatalf("upsertGoogleConversation(rcs): %v", err)
+	}
+	got, err := a.Store.GetConversation("conv-g-existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 2000 || got.LastMessageTS != 5000 {
+		t.Fatalf("after RCS snapshot = %+v, want RCS@2000 LastMessageTS=5000", got)
+	}
+
+	// sendMediaToConversationHandler syncs DisplayProtocol from getGoogleConversation.
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "conv-media-rcs",
+		Name:              "Sam",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origUpload := uploadGoogleMedia
+	origGetConv := getGoogleConversation
+	origSendMedia := sendGoogleMediaMessage
+	t.Cleanup(func() {
+		uploadGoogleMedia = origUpload
+		getGoogleConversation = origGetConv
+		sendGoogleMediaMessage = origSendMedia
+	})
+	uploadGoogleMedia = func(_ *app.App, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+		return &gmproto.MediaContent{MediaID: "m-up-1", MimeType: "image/png"}, nil
+	}
+	getGoogleConversation = func(_ *app.App, conversationID string) (*gmproto.Conversation, error) {
+		return &gmproto.Conversation{
+			ConversationID:       conversationID,
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 3000 * 1000,
+		}, nil
+	}
+	sendGoogleMediaMessage = func(_ *app.App, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	}
+
+	imgPath := filepath.Join(t.TempDir(), "pic.png")
+	if err := os.WriteFile(imgPath, []byte("pngdata"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := sendMediaToConversationHandler(a)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"conversation_id": "conv-media-rcs",
+		"file_path":       imgPath,
+		"mime_type":       "image/png",
+	}
+	res, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("sendMediaToConversationHandler: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected tool error: %+v", res.Content)
+	}
+	gotMedia, err := a.Store.GetConversation("conv-media-rcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMedia.DisplayProtocol != "RCS" || gotMedia.DisplayProtocolTS != 3000 {
+		t.Fatalf("after media send = %+v, want RCS@3000", gotMedia)
+	}
+
+	// reactToMessageHandler syncs DisplayProtocol from getGoogleReactionConversation.
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "conv-react-rcs",
+		Name:              "React",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	origReactConv := getGoogleReactionConversation
+	origSendReact := sendGoogleReaction
+	t.Cleanup(func() {
+		getGoogleReactionConversation = origReactConv
+		sendGoogleReaction = origSendReact
+	})
+	getGoogleReactionConversation = func(_ *app.App, conversationID string) (*gmproto.Conversation, error) {
+		return &gmproto.Conversation{
+			ConversationID:       conversationID,
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 4000 * 1000,
+		}, nil
+	}
+	sendGoogleReaction = func(_ *app.App, _ *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error) {
+		return &gmproto.SendReactionResponse{Success: true}, nil
+	}
+	reactHandler := reactToMessageHandler(a)
+	reactReq := mcp.CallToolRequest{}
+	reactReq.Params.Arguments = map[string]any{
+		"conversation_id": "conv-react-rcs",
+		"message_id":      "m-react-1",
+		"emoji":           "👍",
+	}
+	reactRes, err := reactHandler(context.Background(), reactReq)
+	if err != nil {
+		t.Fatalf("reactToMessageHandler: %v", err)
+	}
+	if reactRes.IsError {
+		t.Fatalf("unexpected react error: %+v", reactRes.Content)
+	}
+	gotReact, err := a.Store.GetConversation("conv-react-rcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReact.DisplayProtocol != "RCS" || gotReact.DisplayProtocolTS != 4000 {
+		t.Fatalf("after react = %+v, want RCS@4000", gotReact)
+	}
+}
