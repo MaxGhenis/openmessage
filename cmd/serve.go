@@ -198,6 +198,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
 			return fmt.Errorf("create data dir: %w", err)
 		}
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			return fmt.Errorf("secure data dir: %w", err)
+		}
 		lock, err := acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
 			PID:       os.Getpid(),
 			Process:   "openmessage serve",

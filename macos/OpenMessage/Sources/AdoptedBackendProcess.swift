@@ -45,16 +45,23 @@ struct AdoptedBackendController {
         self.matchesCommand = matchesCommand
     }
 
-    /// Returns true only when the exact adopted process (same PID, kernel start
-    /// timestamp, and matching OpenMessage backend command) is still running.
+    /// Returns true when the exact adopted process is still running.
+    /// Once a process has been adopted with a verified command and kernel start
+    /// timestamp, a transient `/bin/ps` inspection failure while the kernel start
+    /// timestamp still matches is treated as inconclusive (still running) so a
+    /// restart does not prematurely spawn a competing daemon.
     func isSameProcessRunning(_ adopted: AdoptedBackendIdentity) -> Bool {
-        guard let current = inspect(adopted.pid) else {
+        if let current = inspect(adopted.pid) {
+            return current.pid == adopted.pid
+                && current.startTimeSec == adopted.startTimeSec
+                && current.startTimeUsec == adopted.startTimeUsec
+                && matchesCommand(current.command)
+        }
+        guard let latestStart = verifyStartTime(adopted.pid) else {
             return false
         }
-        return current.pid == adopted.pid
-            && current.startTimeSec == adopted.startTimeSec
-            && current.startTimeUsec == adopted.startTimeUsec
-            && matchesCommand(current.command)
+        return latestStart.sec == adopted.startTimeSec
+            && latestStart.usec == adopted.startTimeUsec
     }
 
     /// Revalidates process identity and performs a final direct-kernel start-time

@@ -139,6 +139,42 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 	}
 }
 
+func TestAcquireInstanceLockRejectsSymlinkAndSecuresDataDir(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.Chmod(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(target, []byte("precious data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dataDir, instanceLockName)
+	if err := os.Symlink(target, lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	setClientModeTestEnv(t, dataDir)
+	t.Setenv("OPENMESSAGES_HOST", "127.0.0.1")
+	t.Setenv("OPENMESSAGES_PORT", "0")
+	if err := RunServe(zerolog.Nop(), "--web"); err == nil {
+		t.Fatal("RunServe() succeeded through symlinked instance.lock, want error")
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read victim file: %v", err)
+	}
+	if string(gotTarget) != "precious data" {
+		t.Fatalf("symlink target was modified: %q", string(gotTarget))
+	}
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatalf("stat dataDir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("dataDir perm = %#o, want 0700", perm)
+	}
+}
+
 func TestRunServeV2PrimaryFailsFast(t *testing.T) {
 	tests := []struct {
 		name          string

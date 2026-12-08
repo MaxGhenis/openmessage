@@ -114,6 +114,23 @@ final class AdoptedBackendProcessTests: XCTestCase {
         XCTAssertFalse(signaled, "must not signal if kernel start time changed after command inspection")
     }
 
+    func testTransientCommandInspectionFailureKeepsProcessAliveWhenStartTimeMatches() {
+        var signaled = false
+        let controller = AdoptedBackendController(
+            inspect: { _ in nil },
+            verifyStartTime: { _ in (sec: self.adopted.startTimeSec, usec: self.adopted.startTimeUsec) },
+            sendSignal: { _, _ in
+                signaled = true
+                return (0, 0)
+            },
+            matchesCommand: { $0.contains("openmessage serve") }
+        )
+
+        XCTAssertTrue(controller.isSameProcessRunning(adopted))
+        XCTAssertEqual(controller.terminate(adopted), .terminated)
+        XCTAssertTrue(signaled)
+    }
+
     func testLiveProcessStartTimeReadsCurrentProcess() {
         let start = AdoptedBackendController.processStartTime(for: getpid())
         XCTAssertNotNil(start)
