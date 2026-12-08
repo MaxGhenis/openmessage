@@ -6401,7 +6401,6 @@ body::after {
   let threadRetryUntil = 0;
   let draftsFetchGeneration = 0;
   let latestDraftsThreadGen = 0;
-  let lastDraftsFetchFailed = false;
   let activeProtocolDetail = '';
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
@@ -11950,7 +11949,6 @@ body::after {
     threadRefreshFailures = 0;
     threadRetryUntil = 0;
     latestDraftsThreadGen = 0;
-    lastDraftsFetchFailed = false;
     pendingInitialThreadLoad = !preserveThreadSearch;
     pendingForceBottom = false;
     latestKnownTempMessageIDs = new Set();
@@ -12299,7 +12297,7 @@ body::after {
     return Math.min(1000 * Math.pow(2, Math.max(0, failures - 1)), 15000);
   }
 
-  async function fetchDrafts(convoId, threadToken = activeThreadToken, threadFetchGen = null) {
+  async function fetchDrafts(convoId, threadToken = activeThreadToken, threadFetchGen = null, outcome = null) {
     const reqGen = ++draftsFetchGeneration;
     if (threadToken === activeThreadToken && convoId === activeConvoId && threadFetchGen !== null && threadFetchGen > latestDraftsThreadGen) {
       latestDraftsThreadGen = threadFetchGen;
@@ -12314,14 +12312,11 @@ body::after {
         `/api/drafts?conversation_id=${encodeURIComponent(convoId)}&_t=${Date.now()}`,
         { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
       );
-      if (isLatestDraftsRequest()) {
-        lastDraftsFetchFailed = false;
-      }
       return drafts;
     } catch (e) {
       console.error('Failed to load drafts:', e);
+      if (outcome) outcome.failed = true;
       if (isLatestDraftsRequest()) {
-        lastDraftsFetchFailed = true;
         if (threadFetchGen !== null) {
           threadFailedGen = Math.max(threadFailedGen, threadFetchGen);
         }
@@ -13309,6 +13304,7 @@ body::after {
         : !canCommitThreadFetch(fetchGeneration)
     );
 
+    const draftsOutcome = { failed: false };
     try {
       if (reset) {
         const msgs = await fetchJSON(
@@ -13317,7 +13313,7 @@ body::after {
         );
         msgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
-        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration);
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
@@ -13390,7 +13386,7 @@ body::after {
         } = await partitionDeletedServerPlaceholders(convoId, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
 
-        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration);
+        const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
 
         const hadCommitted = activeThreadHasCommitted;
@@ -13434,7 +13430,7 @@ body::after {
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
-        if (!lastDraftsFetchFailed && fetchGeneration >= threadFailedGen) {
+        if (!draftsOutcome.failed && fetchGeneration >= threadFailedGen) {
           threadRefreshFailures = 0;
           threadRetryUntil = 0;
           threadFailedGen = 0;
@@ -13444,6 +13440,8 @@ body::after {
             threadRefreshTimerIsRetry = false;
             if (startedNeedSeq < threadRefreshNeedSeq) {
               scheduleThreadRefresh(convoId);
+            } else {
+              loadScheduledMessages(convoId);
             }
           }
         }
