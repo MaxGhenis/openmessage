@@ -76,19 +76,34 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
       const l2 = lum(bg);
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
+    const emojiPanel = document.getElementById('compose-emoji-panel');
+    const emojiGrid = document.getElementById('compose-emoji-grid');
+    const emojiPanelCs = emojiPanel ? getComputedStyle(emojiPanel) : null;
+    const emojiGridCs = emojiGrid ? getComputedStyle(emojiGrid) : null;
+    const emojiBorderX = emojiGridCs ? (parseFloat(emojiGridCs.borderLeftWidth) || 0) + (parseFloat(emojiGridCs.borderRightWidth) || 0) : 0;
     const thumb = root.getPropertyValue('--scrollbar-thumb').trim();
     const thumbHover = root.getPropertyValue('--scrollbar-thumb-hover').trim();
-    const surfaceBg = cs.backgroundColor;
+    const composeBarBg = getComputedStyle(document.getElementById('compose-bar')).backgroundColor;
+    const parsedInputBg = parseColor(cs.backgroundColor);
+    const surfaceBg = parsedInputBg && parsedInputBg[3] > 0 ? cs.backgroundColor : composeBarBg;
+    const emojiPanelBg = emojiPanelCs ? emojiPanelCs.backgroundColor : null;
     return {
       rootColorScheme: root.colorScheme,
       inputColorScheme: cs.colorScheme,
       draftColorScheme: draftCs ? draftCs.colorScheme : null,
+      emojiColorScheme: emojiGridCs ? emojiGridCs.colorScheme : null,
       thumb,
       thumbHover,
       thumbContrast: contrastOverSurface(thumb, surfaceBg),
       thumbHoverContrast: contrastOverSurface(thumbHover, surfaceBg),
+      emojiThumbContrast: emojiPanelBg ? contrastOverSurface(thumb, emojiPanelBg) : 0,
       scrollbarWidth: cs.scrollbarWidth,
       scrollbarColor: cs.scrollbarColor,
+      emojiScrollbarWidth: emojiGridCs ? emojiGridCs.scrollbarWidth : null,
+      emojiScrollbarColor: emojiGridCs ? emojiGridCs.scrollbarColor : null,
+      emojiScrollbarWidthPx: emojiGrid ? emojiGrid.offsetWidth - emojiGrid.clientWidth - emojiBorderX : 0,
+      emojiScrollHeight: emojiGrid ? emojiGrid.scrollHeight : 0,
+      emojiClientHeight: emojiGrid ? emojiGrid.clientHeight : 0,
       supportsWebkitScrollbar: CSS.supports('selector(::-webkit-scrollbar)'),
       overflowY: cs.overflowY,
       scrollbarWidthPx: el.offsetWidth - el.clientWidth - borderX,
@@ -105,6 +120,9 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
       hasDraftScrollbarRules:
         selectors.some(s => s.includes('.draft-text::-webkit-scrollbar-thumb')) &&
         selectors.some(s => s.includes('.draft-text::-webkit-scrollbar-track')),
+      hasEmojiScrollbarRules:
+        selectors.some(s => s.includes('.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb')) &&
+        selectors.some(s => s.includes('.emoji-full-panel .emoji-grid::-webkit-scrollbar-track')),
     };
   });
 
@@ -164,8 +182,31 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
     expect(dark.hasDraftScrollbarRules).toBe(true);
   }
 
-  // Light mode updates color-scheme and scrollbar tokens.
+  // Open the emoji picker and verify its scrolling grid shares the themed scrollbar in dark and light modes.
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-panel.show')).toBeVisible();
+  const darkEmoji = await readComposeState();
+  expect(darkEmoji.emojiColorScheme).toBe('dark');
+  expect(darkEmoji.emojiScrollHeight).toBeGreaterThan(darkEmoji.emojiClientHeight);
+  expect(darkEmoji.emojiThumbContrast).toBeGreaterThanOrEqual(3);
+  if (darkEmoji.supportsWebkitScrollbar) {
+    expect(darkEmoji.emojiScrollbarWidthPx).toBe(8);
+    expect(darkEmoji.emojiScrollbarWidth).toBe('auto');
+    expect(darkEmoji.emojiScrollbarColor).toBe('auto');
+    expect(darkEmoji.hasEmojiScrollbarRules).toBe(true);
+  }
+
+  // Light mode updates color-scheme and scrollbar tokens (both focused #compose-input and #compose-emoji-panel).
   await page.emulateMedia({ colorScheme: 'light' });
+  const lightEmoji = await readComposeState();
+  expect(lightEmoji.emojiColorScheme).toBe('light');
+  expect(lightEmoji.emojiThumbContrast).toBeGreaterThanOrEqual(3);
+  if (lightEmoji.supportsWebkitScrollbar) {
+    expect(lightEmoji.emojiScrollbarWidthPx).toBe(8);
+  }
+  await page.locator('#compose-emoji-btn').click();
+  await expect(page.locator('#compose-emoji-panel')).toBeHidden();
+  await input.focus();
   const light = await readComposeState();
   expect(light.rootColorScheme).toBe('light');
   expect(light.inputColorScheme).toBe('light');

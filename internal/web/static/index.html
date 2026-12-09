@@ -5145,13 +5145,15 @@ body::after {
 }
 
 .compose-input::-webkit-scrollbar,
-.draft-text::-webkit-scrollbar {
+.draft-text::-webkit-scrollbar,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 .compose-input::-webkit-scrollbar-track,
-.draft-text::-webkit-scrollbar-track {
+.draft-text::-webkit-scrollbar-track,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -5159,13 +5161,19 @@ body::after {
   margin: 8px 0;
 }
 
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
+  margin: 4px 0;
+}
+
 .compose-input::-webkit-scrollbar-corner,
-.draft-text::-webkit-scrollbar-corner {
+.draft-text::-webkit-scrollbar-corner,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-corner {
   background: transparent;
 }
 
 .compose-input::-webkit-scrollbar-thumb,
-.draft-text::-webkit-scrollbar-thumb {
+.draft-text::-webkit-scrollbar-thumb,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 999px;
   background: var(--scrollbar-thumb);
@@ -5173,7 +5181,8 @@ body::after {
 }
 
 .compose-input::-webkit-scrollbar-thumb:hover,
-.draft-text::-webkit-scrollbar-thumb:hover {
+.draft-text::-webkit-scrollbar-thumb:hover,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
@@ -5182,7 +5191,8 @@ body::after {
    because Chromium 121+ disables ::-webkit-scrollbar* when both are set. */
 @supports not selector(::-webkit-scrollbar) {
   .compose-input,
-  .draft-text {
+  .draft-text,
+  .emoji-full-panel .emoji-grid {
     scrollbar-width: thin;
     scrollbar-color: var(--scrollbar-thumb) transparent;
   }
