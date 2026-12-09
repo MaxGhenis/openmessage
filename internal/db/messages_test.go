@@ -1611,3 +1611,145 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 		t.Fatalf("wrong conversation err = %v, want ErrMessageNotFound", err)
 	}
 }
+
+func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{ConversationID: "c1", Name: "Alice", LastMessageTS: 500}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Body:           "before edit needle",
+		TimestampMS:    500,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+
+	if err := store.EditMessage("m1", "after replacement"); err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+
+	got, err := store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID(): %v", err)
+	}
+	if got.Body != "after replacement" || !got.Edited {
+		t.Fatalf("edited message = %+v, want body=%q edited=true", got, "after replacement")
+	}
+
+	// Status-only redelivery must preserve Edited=true.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		Status:         "read",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("status upsert: %v", err)
+	}
+	got, err = store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID() after status: %v", err)
+	}
+	if !got.Edited || got.Body != "after replacement" {
+		t.Fatalf("message after status upsert = %+v, want edited=true and body preserved", got)
+	}
+
+	// Non-empty unedited redelivery (history sync / transport echo) must preserve edited body and Edited=true.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m1",
+		ConversationID: "c1",
+		SenderName:     "Me",
+		Body:           "before original needle",
+		TimestampMS:    1000,
+		Status:         "delivered",
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+		Edited:         false,
+	}); err != nil {
+		t.Fatalf("unedited redelivery upsert: %v", err)
+	}
+	got, err = store.GetMessageByID("m1")
+	if err != nil {
+		t.Fatalf("GetMessageByID() after redelivery: %v", err)
+	}
+	if !got.Edited || got.Body != "after replacement" || got.Status != "delivered" {
+		t.Fatalf("message after unedited redelivery = %+v, want edited=true, body=\"after replacement\", status=\"delivered\"", got)
+	}
+
+	// FTS index must reflect the new body and drop the old body.
+	oldHits, err := store.SearchMessages("needle", "", 10)
+	if err != nil {
+		t.Fatalf("SearchMessages(old): %v", err)
+	}
+	if len(oldHits) != 0 {
+		t.Fatalf("old body still matched in search: %+v", oldHits)
+	}
+	newHits, err := store.SearchMessages("replacement", "", 10)
+	if err != nil {
+		t.Fatalf("SearchMessages(new): %v", err)
+	}
+	if len(newHits) != 1 || newHits[0].MessageID != "m1" {
+		t.Fatalf("new body search hits = %+v, want m1", newHits)
+	}
+	if store.ftsEnabled {
+		filter := normalizedSearchFilter(SearchFilter{Limit: 10})
+		oldIndexed, err := store.searchMessagesIndexed("needle", filter)
+		if err != nil {
+			t.Fatalf("searchMessagesIndexed(old): %v", err)
+		}
+		if len(oldIndexed) != 0 {
+			t.Fatalf("old body still matched in trigram search: %+v", oldIndexed)
+		}
+		newIndexed, err := store.searchMessagesIndexed("replacement", filter)
+		if err != nil {
+			t.Fatalf("searchMessagesIndexed(new): %v", err)
+		}
+		if len(newIndexed) != 1 || newIndexed[0].MessageID != "m1" || !newIndexed[0].Edited {
+			t.Fatalf("new body trigram search hits = %+v, want m1 edited=true", newIndexed)
+		}
+	}
+
+	if err := store.EditMessage("missing", "body"); !errors.Is(err, ErrMessageNotFound) {
+		t.Fatalf("EditMessage(missing) err = %v, want ErrMessageNotFound", err)
+	}
+
+	// Regression: shortened edited Signal message must outrank an unedited longer Signal Desktop duplicate.
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:1700000100000", ConversationID: "signal:+15551234567",
+		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "1700000100000",
+	}); err != nil {
+		t.Fatalf("seed canonical signal msg: %v", err)
+	}
+	if err := store.EditMessage("signal:1700000100000", "ok"); err != nil {
+		t.Fatalf("EditMessage(signal): %v", err)
+	}
+	desktopDup := &Message{
+		MessageID: "signal:local:zzzdifferenthash", ConversationID: "signal:+15551234567",
+		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "local:zzzdifferenthash",
+	}
+	dropped, err := store.SignalDuplicateWouldBeDropped(desktopDup)
+	if err != nil {
+		t.Fatalf("SignalDuplicateWouldBeDropped(): %v", err)
+	}
+	if !dropped {
+		t.Fatal("SignalDuplicateWouldBeDropped(unedited longer desktop dup) = false, want true")
+	}
+	if err := store.UpsertMessage(desktopDup); err != nil {
+		t.Fatalf("insert dup: %v", err)
+	}
+	if err := store.dedupeSignalMessages(); err != nil {
+		t.Fatalf("dedupeSignalMessages(): %v", err)
+	}
+	kept, err := store.GetMessageByID("signal:1700000100000")
+	if err != nil || kept == nil || !kept.Edited || kept.Body != "ok" {
+		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
+	}
+}

@@ -46,6 +46,7 @@ type DispatchLease struct {
 	Reaction    ReactionSender
 	ReadReceipt ReadReceiptSender
 	Download    MediaDownloader
+	Edit        EditSender
 	release     func()
 	closeOnce   sync.Once
 }
@@ -92,6 +93,7 @@ type registryEntry struct {
 	reaction     ReactionSender
 	readReceipt  ReadReceiptSender
 	download     MediaDownloader
+	edit         EditSender
 	pairer       Pairer
 }
 
@@ -224,6 +226,7 @@ func (r *AccountRegistry) Acquire(
 		Reaction:    narrowReactionSender(entry.reaction),
 		ReadReceipt: narrowReadReceiptSender(entry.readReceipt),
 		Download:    narrowMediaDownloader(entry.download),
+		Edit:        narrowEditSender(entry.edit),
 		release:     func() {},
 	}, nil
 }
@@ -236,6 +239,7 @@ func discoverRegistryEntry(adapter Adapter) *registryEntry {
 	entry.reaction, _ = adapter.(ReactionSender)
 	entry.readReceipt, _ = adapter.(ReadReceiptSender)
 	entry.download, _ = adapter.(MediaDownloader)
+	entry.edit, _ = adapter.(EditSender)
 	// A Pairer accepts a PairMethod but does not reveal which methods it
 	// supports. Store the interface once, while deriving PairQR/PairPhone only
 	// from explicit declared metadata below.
@@ -248,6 +252,7 @@ func discoverRegistryEntry(adapter Adapter) *registryEntry {
 		Reactions:         entry.reaction != nil,
 		ReadReceipts:      entry.readReceipt != nil,
 		MediaDownload:     entry.download != nil,
+		EditMessage:       entry.edit != nil,
 	}
 	if declarer, ok := adapter.(CapabilityDeclarer); ok {
 		entry.caps = mergeCapabilitySets(entry.caps, declarer.DeclaredCapabilities())
@@ -269,6 +274,8 @@ func (e *registryEntry) hasDispatchCapability(capability Capability) (available,
 		return e.readReceipt != nil, true
 	case CapabilityMediaDownload:
 		return e.download != nil, true
+	case CapabilityEditMessage:
+		return e.edit != nil, true
 	default:
 		return false, false
 	}
@@ -288,6 +295,8 @@ func capabilityReported(caps CapabilitySet, capability Capability) bool {
 		return caps.ReadReceipts
 	case CapabilityMediaDownload:
 		return caps.MediaDownload
+	case CapabilityEditMessage:
+		return caps.EditMessage
 	default:
 		return false
 	}
@@ -303,6 +312,7 @@ func mergeCapabilitySets(a, b CapabilitySet) CapabilitySet {
 		PairQR:            a.PairQR || b.PairQR,
 		PairPhone:         a.PairPhone || b.PairPhone,
 		MediaDownload:     a.MediaDownload || b.MediaDownload,
+		EditMessage:       a.EditMessage || b.EditMessage,
 	}
 }
 
@@ -395,6 +405,19 @@ func narrowMediaDownloader(target MediaDownloader) MediaDownloader {
 		return nil
 	}
 	return mediaDownloaderView{target: target}
+}
+
+type editSenderView struct{ target EditSender }
+
+func (v editSenderView) EditMessage(ctx context.Context, req EditRequest) (SendResult, error) {
+	return v.target.EditMessage(ctx, req)
+}
+
+func narrowEditSender(target EditSender) EditSender {
+	if target == nil {
+		return nil
+	}
+	return editSenderView{target: target}
 }
 
 var _ Registry = (*AccountRegistry)(nil)
