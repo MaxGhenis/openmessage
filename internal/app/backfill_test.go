@@ -1838,6 +1838,16 @@ func TestBackfillConversationByPhoneErrorPropagationAndProgressIsolation(t *test
 }
 
 func TestDeepBackfillAndPhoneBackfillStopAtPageLimit(t *testing.T) {
+	saved := deepBackfillMaxPages
+	if saved != 2000 {
+		t.Fatalf("deepBackfillMaxPages = %d, want 2000", saved)
+	}
+	// Lower deepBackfillMaxPages from 2000 to 8 to keep -race runs fast; this
+	// exercises the cutoff against the var rather than proving paging runs all
+	// 2,000 production pages.
+	deepBackfillMaxPages = 8
+	t.Cleanup(func() { deepBackfillMaxPages = saved })
+
 	for _, mode := range []string{"deep", "phone"} {
 		t.Run(mode, func(t *testing.T) {
 			mock := singleInboxMock("c1", "Lisa")
