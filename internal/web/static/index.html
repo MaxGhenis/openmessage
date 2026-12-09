@@ -46,6 +46,9 @@
   --font-mono: 'Public Sans', -apple-system, sans-serif;
   --shadow-soft: 0 24px 48px rgba(0, 0, 0, 0.24);
   --shadow-glow: 0 0 40px rgba(92, 124, 255, 0.08);
+  color-scheme: dark;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.36);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.56);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -2870,6 +2873,9 @@ body::after {
     --shell-3: #f7f9fc;
     --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
     --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+    color-scheme: light;
+    --scrollbar-thumb: rgba(15, 23, 42, 0.24);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.40);
   }
 
   .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
@@ -5136,6 +5142,47 @@ body::after {
   background: var(--bg-surface);
   border-color: var(--border-accent);
   box-shadow: none;
+}
+
+.compose-input::-webkit-scrollbar,
+.draft-text::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.compose-input::-webkit-scrollbar-track,
+.draft-text::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 8px 0;
+}
+
+.compose-input::-webkit-scrollbar-corner,
+.draft-text::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-thumb,
+.draft-text::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+.compose-input::-webkit-scrollbar-thumb:hover,
+.draft-text::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+
+/* Keep scrollbar-width/color scoped to browsers without ::-webkit-scrollbar
+   because Chromium 121+ disables ::-webkit-scrollbar* when both are set. */
+@supports not selector(::-webkit-scrollbar) {
+  .compose-input,
+  .draft-text {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }
 
 .attach-btn,

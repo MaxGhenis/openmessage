@@ -6492,3 +6492,84 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(draftFetches).toBe(2);
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
 });
+
+test('compose input uses themed scrollbar and color-scheme in dark and light modes', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+
+  const input = page.locator('#compose-input');
+  await expect(input).toBeVisible();
+  const longMessage = Array.from({ length: 16 }, (_, i) => `Line ${i + 1}: Multi-line compose draft exceeding max-height.`).join('\n');
+  await input.fill(longMessage);
+  await input.focus();
+
+  const readComposeTheme = () => page.evaluate(() => {
+    const root = getComputedStyle(document.documentElement);
+    const el = document.getElementById('compose-input');
+    const cs = getComputedStyle(el);
+    const selectors = [];
+    const collectRules = (rules) => {
+      for (const rule of rules) {
+        if (rule.selectorText) selectors.push(rule.selectorText);
+        if (rule.cssRules) collectRules(rule.cssRules);
+      }
+    };
+    for (const sheet of document.styleSheets) {
+      try {
+        collectRules(sheet.cssRules);
+      } catch {}
+    }
+    return {
+      rootColorScheme: root.colorScheme,
+      inputColorScheme: cs.colorScheme,
+      thumb: root.getPropertyValue('--scrollbar-thumb').trim(),
+      thumbHover: root.getPropertyValue('--scrollbar-thumb-hover').trim(),
+      scrollbarWidth: cs.scrollbarWidth,
+      scrollbarColor: cs.scrollbarColor,
+      supportsWebkitScrollbar: CSS.supports('selector(::-webkit-scrollbar)'),
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      hasComposeScrollbarRules:
+        selectors.some(s => s.includes('.compose-input::-webkit-scrollbar-thumb')) &&
+        selectors.some(s => s.includes('.compose-input::-webkit-scrollbar-track')),
+      hasDraftScrollbarRules:
+        selectors.some(s => s.includes('.draft-text::-webkit-scrollbar-thumb')),
+    };
+  });
+
+  const dark = await readComposeTheme();
+  expect(dark.rootColorScheme).toBe('dark');
+  expect(dark.inputColorScheme).toBe('dark');
+  expect(dark.thumb).not.toBe('');
+  expect(dark.thumbHover).not.toBe('');
+  expect(dark.scrollHeight).toBeGreaterThan(dark.clientHeight);
+  expect(dark.clientHeight).toBeLessThanOrEqual(160);
+  expect(dark.scrollWidth).toBeLessThanOrEqual(dark.clientWidth + 1);
+  expect(dark.hasComposeScrollbarRules).toBe(true);
+  expect(dark.hasDraftScrollbarRules).toBe(true);
+  if (dark.supportsWebkitScrollbar) {
+    // Chromium 121+ disables ::-webkit-scrollbar* when scrollbar-width/color are set.
+    expect(dark.scrollbarWidth).toBe('auto');
+    expect(dark.scrollbarColor).toBe('auto');
+  }
+
+  await page.emulateMedia({ colorScheme: 'light' });
+  const light = await readComposeTheme();
+  expect(light.rootColorScheme).toBe('light');
+  expect(light.inputColorScheme).toBe('light');
+  expect(light.thumb).not.toBe('');
+  expect(light.thumbHover).not.toBe('');
+  expect(light.thumb).not.toBe(dark.thumb);
+  expect(light.thumbHover).not.toBe(dark.thumbHover);
+
+  // Sidecar-width viewport keeps bounded height without horizontal overflow.
+  await page.setViewportSize({ width: 380, height: 700 });
+  const narrow = await readComposeTheme();
+  expect(narrow.scrollHeight).toBeGreaterThan(narrow.clientHeight);
+  expect(narrow.clientHeight).toBeLessThanOrEqual(160);
+  expect(narrow.scrollWidth).toBeLessThanOrEqual(narrow.clientWidth + 1);
+});
