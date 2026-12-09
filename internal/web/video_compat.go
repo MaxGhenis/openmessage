@@ -383,8 +383,12 @@ func serveLegacyMediaWithCompat(
 		}, nil
 	})
 	if err != nil {
-		if errors.Is(err, errLegacyAutoOversizePassthrough) && streamOversizeFn != nil {
-			streamOversizeFn(w, r)
+		if errors.Is(err, errLegacyAutoOversizePassthrough) {
+			if streamOversizeFn != nil {
+				streamOversizeFn(w, r)
+				return
+			}
+			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, nil)
 			return
 		}
 		writeVideoCompatError(w, err)
@@ -427,29 +431,29 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, acqErr)
 		return
 	}
-	defer releaseFetch()
 	fetched, err := fetchFn(r.Context(), maxInput, true)
 	if err != nil {
-		if errors.Is(err, media.ErrTooLarge) && streamOversizeFn != nil {
-			streamOversizeFn(w, r)
+		if errors.Is(err, media.ErrTooLarge) {
+			if streamOversizeFn != nil {
+				releaseFetch()
+				streamOversizeFn(w, r)
+				return
+			}
+			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, releaseFetch)
 			return
 		}
+		releaseFetch()
 		writeVideoCompatError(w, err)
 		return
 	}
+	releaseFetch()
 	if fetched.oversizeStream != nil {
 		defer fetched.oversizeStream.Close()
 		mimeType := fetched.mimeType
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
-		sniffN := min(len(fetched.data), 512)
-		contentType, disposition := media.ResolveServing(mimeType, fetched.data[:sniffN])
-		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
-		w.Header().Set("Accept-Ranges", "none")
-		if r.Method != http.MethodHead {
-			_, _ = io.Copy(w, io.MultiReader(bytes.NewReader(fetched.data), fetched.oversizeStream))
-		}
+		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType)
 		return
 	}
 	mimeType := fetched.mimeType
@@ -457,4 +461,130 @@ func serveLegacyMediaWithCompat(
 		mimeType = msg.MimeType
 	}
 	writeMediaResponse(w, r, fetched.data, "", mimeType)
+}
+
+func serveLegacyOriginalUncapped(
+	w http.ResponseWriter,
+	r *http.Request,
+	compatCache *media.VideoCompatCache,
+	msg *db.Message,
+	fetchFn func(context.Context, int64, bool) (legacyMediaFetchResult, error),
+	refKey string,
+	compatMode media.VideoCompatMode,
+	heldRelease func(),
+) {
+	release := heldRelease
+	if release == nil && compatCache != nil {
+		var acqErr error
+		release, acqErr = compatCache.AcquireLegacyFetch(r.Context())
+		if acqErr != nil {
+			writeVideoCompatError(w, acqErr)
+			return
+		}
+	}
+	fetched, err := fetchFn(r.Context(), -1, false)
+	if release != nil {
+		release()
+	}
+	if err != nil {
+		if fetched.oversizeStream != nil {
+			_ = fetched.oversizeStream.Close()
+		}
+		writeVideoCompatError(w, err)
+		return
+	}
+	mimeType := fetched.mimeType
+	if mimeType == "" && msg != nil {
+		mimeType = msg.MimeType
+	}
+	if fetched.oversizeStream != nil {
+		defer fetched.oversizeStream.Close()
+		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType)
+		return
+	}
+	if compatCache != nil && compatMode == media.VideoCompatAuto &&
+		int64(len(fetched.data)) > 0 && int64(len(fetched.data)) <= compatCache.MaxCacheBytes() {
+		sniffN := min(len(fetched.data), 512)
+		resolvedMIME, disposition := media.ResolveServing(mimeType, fetched.data[:sniffN])
+		if disposition == media.DispositionInline && strings.HasPrefix(resolvedMIME, "video/") {
+			sourceHash := media.HashBytesSHA256(fetched.data)
+			if storeErr := compatCache.StoreLegacyRaw(sourceHash, fetched.data); storeErr == nil {
+				compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+			}
+		}
+	}
+	writeMediaResponse(w, r, fetched.data, "", mimeType)
+}
+
+func serveSeekableOversizeStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	prefix []byte,
+	rest io.Reader,
+	declaredMIME string,
+) {
+	tmp, err := os.CreateTemp("", "openmessage-media-stream-*")
+	if err != nil {
+		var sniff [512]byte
+		sniffN := copy(sniff[:], prefix)
+		var mr io.Reader
+		if sniffN < len(sniff) && rest != nil {
+			n, rErr := io.ReadFull(rest, sniff[sniffN:])
+			sniffN += n
+			if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+				httpError(w, "read media stream: "+rErr.Error(), http.StatusBadGateway)
+				return
+			}
+		}
+		if len(prefix) > sniffN {
+			mr = io.MultiReader(bytes.NewReader(prefix), rest)
+		} else if rest != nil {
+			mr = io.MultiReader(bytes.NewReader(sniff[:sniffN]), rest)
+		} else {
+			mr = bytes.NewReader(sniff[:sniffN])
+		}
+		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:sniffN])
+		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
+		w.Header().Set("Accept-Ranges", "none")
+		if r == nil || r.Method != http.MethodHead {
+			_, _ = io.Copy(w, mr)
+		}
+		return
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	var totalSize int64
+	if len(prefix) > 0 {
+		n, wErr := tmp.Write(prefix)
+		totalSize += int64(n)
+		if wErr != nil {
+			httpError(w, "buffer media stream: "+wErr.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	if rest != nil {
+		copied, copyErr := io.Copy(tmp, rest)
+		totalSize += copied
+		if copyErr != nil {
+			httpError(w, "read media stream: "+copyErr.Error(), http.StatusBadGateway)
+			return
+		}
+	}
+	var sniff [512]byte
+	sniffN, readErr := tmp.ReadAt(sniff[:], 0)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		httpError(w, "inspect media stream: "+readErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+		httpError(w, "seek media stream: "+seekErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	contentType, disposition := media.ResolveServing(declaredMIME, sniff[:sniffN])
+	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
+	serveMediaReadSeeker(w, r, tmp, totalSize)
 }

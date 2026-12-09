@@ -9901,3 +9901,83 @@ test('keeps original download link when strict compat=h264 503 retries exhaust',
   await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-503-exhaust\?v=0123456789ab$/);
   expect(compatRetries.some(r => r.retry === '1')).toBe(true);
 });
+
+test('retries strict compat=h264 GET once after initial HEAD 200 before failing', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  let compatGetCount = 0;
+  let compatHeadCount = 0;
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head200-retry', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      if (request.method() === 'HEAD') {
+        compatHeadCount += 1;
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(tinyH264MP4.length),
+          },
+        });
+        return;
+      }
+      compatGetCount += 1;
+      if (compatGetCount === 1) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transient compat eviction' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyH264MP4.length),
+        },
+        body: tinyH264MP4,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(compatHeadCount).toBe(2);
+  expect(compatGetCount).toBe(2);
+});

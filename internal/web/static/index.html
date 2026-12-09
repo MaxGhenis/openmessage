@@ -7942,7 +7942,6 @@ body::after {
       el.dataset.mediaLastHeadStatus = String(compatResp.status);
       el.dataset.mediaLastVideoError = compatResp.headers.get('X-OpenMessage-Video-Error') || '';
       if (compatResp.ok) {
-        el.dataset.mediaHeadOk = 'true';
         el.src = compatSrc;
         el.load();
         return true;

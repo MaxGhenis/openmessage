@@ -697,10 +697,7 @@ func probeVideoFile(ctx context.Context, ffprobePath, ffmpegPath, demuxer, input
 					continue
 				}
 				if !info.HasVideo {
-					fps := parseFFprobeRate(s.AvgFrameRate)
-					if fps <= 0 {
-						fps = parseFFprobeRate(s.RFrameRate)
-					}
+					fps := max(parseFFprobeRate(s.AvgFrameRate), parseFFprobeRate(s.RFrameRate))
 					br, _ := strconv.ParseInt(strings.TrimSpace(s.BitRate), 10, 64)
 					if br <= 0 {
 						br = formatBitRate
@@ -760,6 +757,7 @@ var (
 	reFFmpegFormatBitrate = regexp.MustCompile(`bitrate:\s*(\d+)\s*kb/s\b`)
 	reFFmpegVideo         = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Video:\s*([A-Za-z0-9_.-]+)(?:\s*\(([^)]+)\))?[^,]*,\s*([A-Za-z0-9_]+)(?:\s*\([^)]*\))?(?:[^,]*,\s*(\d+)x(\d+))?`)
 	reFFmpegVideoFPS      = regexp.MustCompile(`,\s*(\d+(?:\.\d+)?)\s*fps\b`)
+	reFFmpegVideoTBR      = regexp.MustCompile(`,\s*(\d+(?:\.\d+)?)\s*tbr\b`)
 	reFFmpegStreamBitrate = regexp.MustCompile(`,\s*(\d+)\s*kb/s\b`)
 	reFFmpegAudio         = regexp.MustCompile(`^\s*Stream #0:(\d+)[^:]*:\s*Audio:\s*([A-Za-z0-9_.-]+)`)
 )
@@ -807,6 +805,11 @@ func parseFFmpegInspectOutput(text string) (VideoStreamInfo, error) {
 				}
 				if fm := reFFmpegVideoFPS.FindStringSubmatch(line); len(fm) >= 2 {
 					info.VideoFPS, _ = strconv.ParseFloat(fm[1], 64)
+				}
+				if tm := reFFmpegVideoTBR.FindStringSubmatch(line); len(tm) >= 2 {
+					if tbr, err := strconv.ParseFloat(tm[1], 64); err == nil && tbr > info.VideoFPS {
+						info.VideoFPS = tbr
+					}
 				}
 				if bm := reFFmpegStreamBitrate.FindStringSubmatch(line); len(bm) >= 2 {
 					if kbps, err := strconv.ParseInt(bm[1], 10, 64); err == nil && kbps > 0 {
@@ -1335,24 +1338,28 @@ func (c *VideoCompatCache) openPinnedImmutableMP4(dir, baseName, outETag string,
 	}
 	if info.Size() <= 0 {
 		_ = f.Close()
+		c.removeCacheEntry(dir, baseName)
 		return VideoCompatResult{}, false
 	}
+	// Pin the descriptor before hashing so a concurrent prune cannot unlink
+	// the file while its bytes are being read and fail to account for it.
+	pinned := c.pinFile(baseName, f, info.Size())
 	if verifyHash {
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
-			_ = f.Close()
+			_ = pinned.Close()
 			return VideoCompatResult{}, false
 		}
 		if hex.EncodeToString(h.Sum(nil)) != outETag {
-			_ = f.Close()
+			_ = pinned.Close()
+			c.removeCacheEntry(dir, baseName)
 			return VideoCompatResult{}, false
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			_ = f.Close()
+			_ = pinned.Close()
 			return VideoCompatResult{}, false
 		}
 	}
-	pinned := c.pinFile(baseName, f, info.Size())
 	return VideoCompatResult{
 		File:     pinned,
 		FilePath: filepath.Join(dir, baseName),
@@ -1483,8 +1490,8 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 }
 
 // StoreLegacyRawStream spools prefix + rest into the bounded .orig cache up to
-// maxBytes, returning the computed SHA-256 hash and size, or ErrTooLarge when
-// the stream exceeds the cache budget.
+// MaxCacheBytes while reserving cache budget incrementally as the stream grows,
+// returning the computed SHA-256 hash and size, or ErrTooLarge when exceeded.
 func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []byte, rest io.Reader) (sourceHash string, totalSize int64, err error) {
 	if c == nil {
 		return "", 0, fmt.Errorf("video compat cache unavailable")
@@ -1497,15 +1504,38 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	if int64(len(prefix)) > maxCap {
 		return "", 0, ErrTooLarge
 	}
-	if !c.reserveBudget(cacheDir, "", maxCap) {
-		return "", 0, ErrVideoTranscodeBusy
-	}
-	reserved := maxCap
+
+	const streamReserveChunk int64 = 8 << 20
+	chunk := min(streamReserveChunk, max(maxCap/8, min(64<<10, maxCap)))
+	var reserved int64
 	defer func() {
 		if reserved > 0 {
 			c.releaseReservation(reserved)
 		}
 	}()
+	ensureReserved := func(neededTotal int64) error {
+		if neededTotal > maxCap {
+			return ErrTooLarge
+		}
+		if neededTotal <= reserved {
+			return nil
+		}
+		optimistic := min(max(neededTotal, reserved+chunk), maxCap)
+		if delta := optimistic - reserved; delta > 0 && c.reserveBudget(cacheDir, "", delta) {
+			reserved += delta
+			return nil
+		}
+		exactDelta := neededTotal - reserved
+		if !c.reserveBudget(cacheDir, "", exactDelta) {
+			return ErrVideoTranscodeBusy
+		}
+		reserved += exactDelta
+		return nil
+	}
+
+	if err := ensureReserved(int64(len(prefix))); err != nil {
+		return "", 0, err
+	}
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
@@ -1526,20 +1556,40 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 		}
 	}
 	if rest != nil {
-		if err := ctx.Err(); err != nil {
-			_ = tmpOut.Close()
-			return "", 0, err
-		}
-		remaining := maxCap - totalSize
-		copied, copyErr := io.Copy(mw, io.LimitReader(rest, remaining+1))
-		totalSize += copied
-		if copyErr != nil {
-			_ = tmpOut.Close()
-			return "", 0, copyErr
-		}
-		if copied > remaining {
-			_ = tmpOut.Close()
-			return "", totalSize, ErrTooLarge
+		buf := make([]byte, 256<<10)
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = tmpOut.Close()
+				return "", 0, err
+			}
+			maxRead := (maxCap - totalSize) + 1
+			if maxRead > int64(len(buf)) {
+				maxRead = int64(len(buf))
+			}
+			nr, rErr := rest.Read(buf[:maxRead])
+			if nr > 0 {
+				if totalSize+int64(nr) > maxCap {
+					_ = tmpOut.Close()
+					return "", totalSize + int64(nr), ErrTooLarge
+				}
+				if resErr := ensureReserved(totalSize + int64(nr)); resErr != nil {
+					_ = tmpOut.Close()
+					return "", 0, resErr
+				}
+				nw, wErr := mw.Write(buf[:nr])
+				totalSize += int64(nw)
+				if wErr != nil {
+					_ = tmpOut.Close()
+					return "", 0, wErr
+				}
+			}
+			if rErr != nil {
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				_ = tmpOut.Close()
+				return "", 0, rErr
+			}
 		}
 	}
 	if closeErr := tmpOut.Close(); closeErr != nil {
@@ -1548,6 +1598,10 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	if totalSize <= 0 {
 		return "", 0, ErrNoVideoStream
 	}
+	if reserved > totalSize {
+		c.releaseReservation(reserved - totalSize)
+		reserved = totalSize
+	}
 	sourceHash = hex.EncodeToString(h.Sum(nil))
 	baseName, err := c.origFileName(sourceHash)
 	if err != nil {
@@ -1555,10 +1609,17 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	}
 	finalPath := filepath.Join(cacheDir, baseName)
 	if existing, info, err := openRegularNoSymlink(cacheDir, baseName); err == nil {
-		_ = existing.Close()
 		if info.Size() == totalSize {
-			return sourceHash, totalSize, nil
+			eh := sha256.New()
+			_, copyErr := io.Copy(eh, existing)
+			_ = existing.Close()
+			if copyErr == nil && hex.EncodeToString(eh.Sum(nil)) == sourceHash {
+				return sourceHash, totalSize, nil
+			}
+		} else {
+			_ = existing.Close()
 		}
+		c.unpinForReplace(baseName)
 	}
 	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
 		return "", 0, err
@@ -1566,6 +1627,8 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return "", 0, err
 	}
+	c.releaseReservation(reserved)
+	reserved = 0
 	c.pruneCacheDir(cacheDir, baseName)
 	return sourceHash, totalSize, nil
 }
@@ -1978,6 +2041,10 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, fmt.Errorf("%w: transcoded output is not a valid mp4 container", ErrVideoTranscodeFailed)
 	}
 	outInfo, outProbeErr := probeVideoFile(ctx, ffprobePath, ffmpegPath, outDemuxer, outPath)
+	if outProbeErr == nil && ffprobePath == "" && !copyVideo && outInfo.HasVideo && outInfo.VideoCodec == "h264" && outInfo.VideoLevel <= 0 {
+		// FFmpeg's -i summary omits H.264 level; re-encoded outputs carry -level:v 4.1 explicitly.
+		outInfo.VideoLevel = 41
+	}
 	if outProbeErr != nil || !outInfo.HasVideo || outInfo.VideoCodec != "h264" || !is8Bit420PixFmt(outInfo.VideoPixFmt) ||
 		(mode == VideoCompatH264 && !isUniversalH264ForStrict(outInfo)) {
 		if mode == VideoCompatAuto {
@@ -1996,8 +2063,16 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, err
 	}
 	if _, statErr := os.Lstat(finalPath); statErr == nil {
-		// Content-addressed immutable file with matching SHA-256 already exists.
-		_ = os.Remove(outPath)
+		existingETag, existingSize, hErr := hashFileSHA256(finalPath)
+		if hErr == nil && existingSize == outSize && existingETag == outETag {
+			// Content-addressed immutable file with matching SHA-256 already exists.
+			_ = os.Remove(outPath)
+		} else {
+			c.unpinForReplace(finalBase)
+			if err := os.Rename(outPath, finalPath); err != nil {
+				return VideoCompatResult{}, err
+			}
+		}
 	} else if err := os.Rename(outPath, finalPath); err != nil {
 		return VideoCompatResult{}, err
 	}
@@ -2009,6 +2084,7 @@ func (c *VideoCompatCache) resolveUncached(
 	if prevBase != "" && prevBase != finalBase {
 		c.removeCacheEntry(cacheDir, prevBase)
 	}
+	_ = os.Remove(inPath)
 	c.releaseReservation(inReserve)
 	inReserve = 0
 	c.releaseReservation(outReserve)
@@ -2127,6 +2203,35 @@ type cacheDiskFile struct {
 	modTime time.Time
 }
 
+func (c *VideoCompatCache) detachLinkedPinsLocked(fileName string, fallbackSize int64) {
+	pins := c.linkedPins[fileName]
+	if len(pins) == 0 {
+		return
+	}
+	size := fallbackSize
+	if size <= 0 {
+		for _, p := range pins {
+			size = p.size
+			break
+		}
+	}
+	group := &unlinkedPinGroup{
+		size:          size,
+		remainingRefs: len(pins),
+	}
+	for _, p := range pins {
+		p.unlinkedGroup = group
+	}
+	c.unlinkedPinnedBytes += size
+	delete(c.linkedPins, fileName)
+}
+
+func (c *VideoCompatCache) unpinForReplace(fileName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.detachLinkedPinsLocked(fileName, 0)
+}
+
 func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fileSize int64) bool {
 	if err := os.Remove(filepath.Join(cacheDir, fileName)); err != nil {
 		return false
@@ -2138,17 +2243,7 @@ func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fil
 			delete(c.variantFiles, vk)
 		}
 	}
-	if pins := c.linkedPins[fileName]; len(pins) > 0 {
-		group := &unlinkedPinGroup{
-			size:          fileSize,
-			remainingRefs: len(pins),
-		}
-		for _, p := range pins {
-			p.unlinkedGroup = group
-		}
-		c.unlinkedPinnedBytes += fileSize
-		delete(c.linkedPins, fileName)
-	}
+	c.detachLinkedPinsLocked(fileName, fileSize)
 	c.mu.Unlock()
 	return true
 }

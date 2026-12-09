@@ -2414,19 +2414,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 			defer rc.Close()
-			sniff := make([]byte, 512)
-			n, err := io.ReadFull(rc, sniff)
-			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-				markGoogleAuthExpired(err)
-				httpError(w, googleAPIErrorMessage("download media", err), 502)
-				return
-			}
-			contentType, disposition := media.ResolveServing(msg.MimeType, sniff[:n])
-			setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
-			w.Header().Set("Accept-Ranges", "none")
-			if r.Method != http.MethodHead {
-				_, _ = io.Copy(w, io.MultiReader(bytes.NewReader(sniff[:n]), rc))
-			}
+			serveSeekableOversizeStream(w, r, nil, rc, msg.MimeType)
 		})
 	})
 
