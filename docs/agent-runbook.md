@@ -3242,8 +3242,9 @@ beside the app. With no write-ahead log it reads the counts from the database
 header. Beside a WAL it reads through SQLite with the `-shm` opened
 read-only, so the app's latest commits count, and it never writes to the
 store, the `-wal` or the `-shm`. (If the app quits at that moment, SQLite can
-leave an empty `-wal`, as quitting can.) It stops (exit 3) when a `-wal` has
-no `-shm`, as after an unclean shutdown or a copy, or when
+leave an empty `-wal`, as quitting can.) It stops (exit 3) when a nonempty
+`-wal` has no `-shm`, as after an unclean shutdown or a copy, when a `-wal` or
+`-shm` is not a regular file, or when
 `messages.db-journal` holds an interrupted write: open and quit the app once,
 then run it again. It also stops when `messages.db` holds less than one
 SQLite page (512 bytes), as after an interrupted copy, because SQLite deletes
@@ -3264,13 +3265,14 @@ order, it:
 2. backs the store up with `VACUUM INTO`, which reads it without writing, to
    `--backup-dir` (default `<data-dir>/compact-backups/<UTC stamp>/`;
    `messages.db` 0600 in a 0700 directory), and runs `quick_check` on the
-   backup. It walks to that directory from `/` without following symlinks.
+   backup. It resolves symlinks in the part of that path that already
+   exists, then walks to the directory from `/` without following symlinks.
    It refuses the destination (exit 3) if any directory on the way belongs
    to someone other than you or root, or is group- or world-writable without
    the sticky bit, as a umask of 002 leaves `~/.local`; pass a private
    `--backup-dir` then. It holds the new directory and file open, and stops
-   (exit 5) if the path no longer leads to them before or after a SQLite
-   step;
+   (exit 5) if the path no longer leads to them before or after `VACUUM INTO`,
+   or after the backup's `quick_check` and digest;
 3. digests every ordinary table of the backup and of the store, the search
    index's included: each table's row count and a sum of one SHA-256 per
    row, which ignores row order and rowids. If any table differs, another
@@ -3282,17 +3284,19 @@ order, it:
 5. runs `VACUUM` into incremental auto-vacuum, then a TRUNCATE checkpoint,
    which shrinks the main file to its live pages and empties the WAL. A store
    without auto-vacuum changes mode within that `VACUUM`; a FULL store
-   changes right after it commits. Either way a failed rewrite leaves the
-   mode as it was;
+   changes right after it commits. Either way a failed `VACUUM` leaves the
+   mode as it was, but a failure after it, such as in the checkpoint, exits 6
+   with the store already rewritten in the new mode;
 6. digests the rewritten store once more against the verified backup, stops
    (exit 5) if any table changed, and runs `quick_check`.
 
 It prints paths, sizes and counts, never message content. Exit codes: 2 the
 app runs or another process holds the lock, 3 a preflight check failed (no
-store, a truncated main file, an unreadable WAL or journal, too little disk,
-the backup directory exists or sits under a directory another user could
-change), 4 the backup failed, 5 a check failed, 6 the rewrite failed. A second
-run finds nothing to do and takes no backup.
+store, a truncated main file, a `-wal` or `-shm` that is not a regular file,
+an unreadable WAL or journal, too little disk, the backup directory exists or
+sits under a directory another user could change), 4 the backup failed, 5 a
+check failed, 6 the rewrite failed. A second run finds nothing to do and takes
+no backup.
 
 On a clone of the live store (2026-11-03: a 1.75 GiB file, 1.57 GiB of it
 free, 15 tables, 291,138 rows), `--apply` took 43 s, 9.7 s of it the rewrite.

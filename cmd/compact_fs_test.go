@@ -362,7 +362,8 @@ func TestCompactRefusesATruncatedMainFileAndKeepsItsWAL(t *testing.T) {
 }
 
 // SQLite opens the -wal and -shm by name and blocks opening a FIFO, so
-// compact refuses a sidecar that is not a regular file before SQLite sees it.
+// compact refuses a sidecar that is not a regular file before SQLite sees it,
+// in a dry run and in --apply, with or without a WAL.
 func TestCompactRefusesASidecarThatIsNotARegularFile(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T) (string, string){
 		"a FIFO at -wal": func(t *testing.T) (string, string) {
@@ -376,6 +377,17 @@ func TestCompactRefusesASidecarThatIsNotARegularFile(t *testing.T) {
 		"a FIFO at -shm": func(t *testing.T) (string, string) {
 			dataDir, path := copyWALStore(t, "-wal")
 			if err := unix.Mkfifo(path+"-shm", 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			return dataDir, path
+		},
+		// Without a WAL a dry run reads only the header, but --apply opens the
+		// store through SQLite. A read-only FIFO makes SQLite's read-write
+		// open of the -shm fail, and its read-only retry waits for a writer.
+		"a read-only FIFO at -shm without a WAL": func(t *testing.T) (string, string) {
+			dataDir, _ := buildBloatedLegacyStore(t)
+			path := filepath.Join(dataDir, legacyDatabaseName)
+			if err := unix.Mkfifo(path+"-shm", 0o400); err != nil {
 				t.Fatalf("mkfifo: %v", err)
 			}
 			return dataDir, path
@@ -395,37 +407,46 @@ func TestCompactRefusesASidecarThatIsNotARegularFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dataDir, path := setup(t)
 			entries := dirEntries(t, dataDir)
-			deps := testCompactDependencies(t)
-			done := make(chan error, 1)
-			go func() {
-				_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir}, deps)
-				done <- err
-			}()
-			var err error
-			select {
-			case err = <-done:
-			case <-time.After(30 * time.Second):
-				// SQLite blocks opening a FIFO while it holds its process-wide
-				// mutex. Open the FIFO for writing to release that open, so the
-				// failure doesn't hang every later test in the package.
-				for _, suffix := range []string{"-wal", "-shm"} {
-					if info, err := os.Lstat(path + suffix); err == nil && info.Mode()&os.ModeNamedPipe != 0 {
-						if f, err := os.OpenFile(path+suffix, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
-							f.Close()
+			for _, apply := range []bool{false, true} {
+				deps := testCompactDependencies(t)
+				done := make(chan error, 1)
+				go func() {
+					_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: apply}, deps)
+					done <- err
+				}()
+				var err error
+				select {
+				case err = <-done:
+				case <-time.After(30 * time.Second):
+					// SQLite blocks opening a FIFO while it holds its
+					// process-wide mutex. Open the FIFO for writing to release
+					// that open, so the failure doesn't hang every later test
+					// in the package.
+					for _, suffix := range []string{"-wal", "-shm"} {
+						if info, err := os.Lstat(path + suffix); err == nil && info.Mode()&os.ModeNamedPipe != 0 {
+							_ = os.Chmod(path+suffix, 0o600)
+							if f, err := os.OpenFile(path+suffix, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+								f.Close()
+							}
 						}
 					}
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+					}
+					t.Fatalf("compact (apply %v) hung opening the store", apply)
 				}
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
+				if got := ExitCode(err); got != preflightExitCode || err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+					t.Fatalf("compact (apply %v) = exit %d (%v), want %d refusing a sidecar that is not a regular file", apply, got, err, preflightExitCode)
 				}
-				t.Fatal("dry run hung opening the store")
-			}
-			if got := ExitCode(err); got != preflightExitCode || err == nil || !strings.Contains(err.Error(), "is not a regular file") {
-				t.Fatalf("dry run = exit %d (%v), want %d refusing a sidecar that is not a regular file", got, err, preflightExitCode)
-			}
-			if got := dirEntries(t, dataDir); !slices.Equal(got, entries) {
-				t.Errorf("dry run changed the data directory: %v -> %v", entries, got)
+				// --apply takes the instance lock, which creates instance.lock,
+				// before it reads the store.
+				got := slices.DeleteFunc(dirEntries(t, dataDir), func(name string) bool {
+					return apply && name == instanceLockName
+				})
+				if !slices.Equal(got, entries) {
+					t.Errorf("compact (apply %v) changed the data directory: %v -> %v", apply, entries, got)
+				}
 			}
 		})
 	}

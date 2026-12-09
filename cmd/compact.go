@@ -497,6 +497,12 @@ func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (comp
 		if err != nil {
 			return compactFiles{}, err
 		}
+		// Check the -shm even without a WAL: --apply opens the store through
+		// SQLite later, and that open reaches the -shm whatever the WAL held.
+		shmExists, _, err := sidecarFile(path + "-shm")
+		if err != nil {
+			return compactFiles{}, err
+		}
 		if walBytes == 0 {
 			files, stable, err := readStableHeaderFiles(path, nil)
 			if err != nil {
@@ -506,10 +512,6 @@ func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (comp
 				return files, nil
 			}
 			continue
-		}
-		shmExists, _, err := sidecarFile(path + "-shm")
-		if err != nil {
-			return compactFiles{}, err
 		}
 		if !shmExists && !mayCreateSHM {
 			// A closing app removes the -shm just before the -wal, so look
