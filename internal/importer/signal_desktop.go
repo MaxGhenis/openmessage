@@ -226,6 +226,17 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
+		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
+			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
+			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
+				canon.ConversationID == msg.ConversationID &&
+				canon.SourcePlatform == "signal" &&
+				canon.IsFromMe {
+				existing = canon
+				msg.MessageID = canon.MessageID
+				msg.SourceID = canon.SourceID
+			}
+		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {

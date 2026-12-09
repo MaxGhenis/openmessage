@@ -95,12 +95,16 @@ func TestBridgeSendTextRunsDaemonRPC(t *testing.T) {
 	originalNow := now
 	defer func() { now = originalNow }()
 
+	success, err := os.ReadFile(filepath.Join("testdata", "send-media-success.json"))
+	if err != nil {
+		t.Fatalf("read success fixture: %v", err)
+	}
 	var capturedMethod string
 	var capturedParams map[string]any
 	installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		capturedMethod = method
 		capturedParams = maps.Clone(params)
-		return json.RawMessage("{}"), nil
+		return json.RawMessage(success), nil
 	})
 	now = func() time.Time { return time.UnixMilli(1700000000123) }
 
@@ -116,8 +120,8 @@ func TestBridgeSendTextRunsDaemonRPC(t *testing.T) {
 	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
 		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
-	if msg.MessageID != "signal:local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
-		msg.SourceID != "local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
+	if msg.MessageID != "signal:1700000000123" ||
+		msg.SourceID != "1700000000123" ||
 		msg.ConversationID != "signal:+15551234567" ||
 		msg.SenderName != "Me" ||
 		msg.SenderNumber != "+15551230000" ||
@@ -127,7 +131,7 @@ func TestBridgeSendTextRunsDaemonRPC(t *testing.T) {
 		!msg.IsFromMe ||
 		msg.ReplyToID != "signal:quoted" ||
 		msg.SourcePlatform != "signal" {
-		t.Fatalf("legacy SendText() message = %+v, want fabricated local identity and unchanged db.Message form", msg)
+		t.Fatalf("legacy SendText() message = %+v, want Signal timestamp identity and unchanged db.Message form", msg)
 	}
 }
 
@@ -2810,7 +2814,7 @@ func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		capturedMethod = method
 		capturedParams = maps.Clone(params)
-		return json.RawMessage("{}"), nil
+		return json.RawMessage(`{"timestamp":1700000000999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
 	})
 
 	if _, err := bridge.SendText(conversationID, "replying", "signal:reply-1"); err != nil {

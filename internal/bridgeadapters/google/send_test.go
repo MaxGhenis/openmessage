@@ -911,6 +911,50 @@ func TestSendMediaCaptionUsesStableFollowUpTextPayload(t *testing.T) {
 	}
 }
 
+// The image's echo can come while the caption's call still runs, so the
+// caller is told the image is out (MediaSent) once the phone accepts it,
+// before the caption goes, and not at all when the phone refuses it.
+func TestSendMediaReportsTheImageSentBeforeItsCaption(t *testing.T) {
+	send := func(t *testing.T, status gmproto.SendMessageResponse_Status) (*fakeMediaSendClient, []int, error) {
+		t.Helper()
+		fake := &fakeMediaSendClient{
+			uploadResult: &gmproto.MediaContent{MediaID: "media-id"},
+			conversationResult: &gmproto.Conversation{Participants: []*gmproto.Participant{{
+				ID:         &gmproto.SmallInfo{Number: "+15557654321"},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: 1},
+			}}},
+			sendResults: []*gmproto.SendMessageResponse{
+				{Status: status},
+				{Status: gmproto.SendMessageResponse_SUCCESS},
+			},
+		}
+		a := newMediaSendTestAdapter(t, fake)
+		var reported []int
+		_, err := a.SendMedia(context.Background(), bridge.MediaRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conversation-id"},
+			Reader:       strings.NewReader("x"),
+			Size:         1,
+			Caption:      "a caption",
+			RequestID:    "media-request-id",
+			MediaSent:    func() { reported = append(reported, len(fake.sent)) },
+		})
+		return fake, reported, err
+	}
+
+	fake, reported, err := send(t, gmproto.SendMessageResponse_SUCCESS)
+	if err != nil {
+		t.Fatalf("SendMedia() error = %v", err)
+	}
+	if len(fake.sent) != 2 || len(reported) != 1 || reported[0] != 1 {
+		t.Fatalf("MediaSent called after %v of %d sends, want once, after the image and before its caption", reported, len(fake.sent))
+	}
+
+	if _, reported, err := send(t, gmproto.SendMessageResponse_UNKNOWN); err == nil || len(reported) != 0 {
+		t.Fatalf("refused image: SendMedia() error = %v, MediaSent calls %v; want an error and no call", err, reported)
+	}
+}
+
 func TestSendMediaBoundsAndLengthChecksReaderBeforeUpload(t *testing.T) {
 	tests := []struct {
 		name        string

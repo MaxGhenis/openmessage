@@ -30,6 +30,7 @@ import (
 	"github.com/rs/zerolog"
 	"rsc.io/qr"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -1110,35 +1111,28 @@ func (b *Bridge) QRCode() (QRSnapshot, error) {
 	return snap, nil
 }
 
+const SignalEditWindow = bridge.SignalEditWindow
+
+var (
+	ErrEditTargetNotFound  = errors.New("signal edit target not found")
+	ErrEditNotEditable     = errors.New("signal message cannot be edited")
+	ErrEditWindowExpired   = errors.New("signal edit window expired")
+	ErrReplyTargetNotFound = errors.New("signal reply target not found")
+)
+
 func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
 		return nil, errors.New("signal message body is required")
 	}
 
-	account, err := b.usableAccount()
-	if err != nil {
-		return nil, err
-	}
-	target, isGroup, err := parseConversationTarget(conversationID)
+	account, timestampMS, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
 	if err != nil {
 		return nil, err
 	}
 
-	params := map[string]any{"account": account, "message": body}
-	quoteSpec, err := b.signalQuoteSpec(replyToID, account)
-	if err != nil {
-		return nil, err
-	}
-	applyQuoteRPCParams(params, quoteSpec)
-	signalRecipientParams(params, target, isGroup)
-
-	if err := b.callDaemonCommand("send Signal message", "send", params); err != nil {
-		return nil, err
-	}
-
-	timestamp := now().UnixMilli()
-	messageID := localOutgoingMessageID(conversationID, timestamp, body)
+	remoteID := strconv.FormatInt(timestampMS, 10)
+	messageID := "signal:" + remoteID
 	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
 	msg := &db.Message{
 		MessageID:      messageID,
@@ -1146,12 +1140,12 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 		SenderName:     senderName,
 		SenderNumber:   account,
 		Body:           body,
-		TimestampMS:    timestamp,
+		TimestampMS:    timestampMS,
 		Status:         "sent",
 		IsFromMe:       true,
 		ReplyToID:      strings.TrimSpace(replyToID),
 		SourcePlatform: "signal",
-		SourceID:       strings.TrimPrefix(messageID, "signal:"),
+		SourceID:       remoteID,
 	}
 	return msg, nil
 }
@@ -1162,29 +1156,35 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 // metadata until reconciliation can make uncertain retries safe. A zero reply
 // sends no quote.
 func (b *Bridge) SendTextRequest(conversationID, body string, reply ReplyTarget) (timestampMS int64, err error) {
+	_, timestampMS, err = b.sendTextRequestWithAccount(conversationID, body, reply)
+	return timestampMS, err
+}
+
+func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, err error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return 0, errors.New("signal message body is required")
+		return "", 0, errors.New("signal message body is required")
 	}
 
-	account, err := b.usableAccount()
+	account, err = b.usableAccount()
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	target, isGroup, err := parseConversationTarget(conversationID)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 
 	params := map[string]any{"account": account, "message": body}
 	quoteSpec, err := b.replyQuoteSpec(reply, account)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	applyQuoteRPCParams(params, quoteSpec)
 	signalRecipientParams(params, target, isGroup)
 
-	return b.callDaemonSend("send Signal message", "parse Signal text send result", params)
+	timestampMS, err = b.callDaemonSend("send Signal message", "parse Signal text send result", params)
+	return account, timestampMS, err
 }
 
 var errSignalDaemonNotRunning = errors.New("signal daemon is not running")
@@ -1267,11 +1267,85 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 		if !errors.As(resultErr, &partial) || partial.allRecipientsFailed || timestampMS <= 0 {
 			return 0, commandError(parseOp, resultErr, output)
 		}
-		// Mixed per-recipient results with >=1 SUCCESS: signal-cli exits 0
-		// because the message went out. Per-recipient delivery gaps are M5
-		// reconciliation's job.
 	}
 	return timestampMS, nil
+}
+
+// SendEditRequest edits an existing Signal message via the Signal daemon
+// JSON-RPC send path without reading or mutating legacy stored state.
+func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, newBody string, quote ReplyTarget) (int64, error) {
+	newBody = strings.TrimSpace(newBody)
+	if newBody == "" {
+		return 0, errors.New("signal message body is required")
+	}
+	targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(targetRemoteID), "signal:"))
+	if !ok {
+		return 0, ErrEditNotEditable
+	}
+	account, err := b.usableAccount()
+	if err != nil {
+		return 0, err
+	}
+	target, isGroup, err := parseConversationTarget(conversationID)
+	if err != nil {
+		return 0, err
+	}
+
+	params := map[string]any{
+		"account":       account,
+		"message":       newBody,
+		"editTimestamp": targetTS,
+	}
+	if strings.TrimSpace(quote.RemoteID) != "" || !quote.SentAt.IsZero() {
+		quoteSpec, quoteErr := b.replyQuoteSpec(quote, account)
+		if quoteErr != nil {
+			return 0, quoteErr
+		}
+		applyQuoteRPCParams(params, quoteSpec)
+	}
+	signalRecipientParams(params, target, isGroup)
+	return b.callDaemonSend("edit Signal message", "parse Signal edit send result", params)
+}
+
+// EditMessage sends an edit for an existing outgoing Signal text message and
+// persists the updated body in the legacy store.
+func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
+	var store *db.Store
+	var onMessages func(string)
+	var onConversations func()
+	if b != nil {
+		store = b.store
+		onMessages = b.callbacks.OnMessagesChange
+		onConversations = b.callbacks.OnConversationsChange
+	}
+	return store.EditPlatformMessage(db.PlatformEditParams{
+		ConversationID:        conversationID,
+		TargetMessageID:       targetMessageID,
+		NewBody:               newBody,
+		Platform:              "signal",
+		EditWindow:            SignalEditWindow,
+		Now:                   now,
+		NonEditableSendStatus: bridge.IsNonEditableSendStatus,
+		TargetNotFoundErr:     ErrEditTargetNotFound,
+		NotEditableErr:        ErrEditNotEditable,
+		WindowExpiredErr:      ErrEditWindowExpired,
+		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			targetTS, ok := signalTimestampID(strings.TrimPrefix(strings.TrimSpace(target.MessageID), "signal:"))
+			if !ok {
+				targetTS, ok = signalTimestampID(target.SourceID)
+			}
+			if !ok {
+				return "", false
+			}
+			return strconv.FormatInt(targetTS, 10), true
+		},
+		SendEdit: func(target *db.Message, remoteID, body string) error {
+			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			return err
+		},
+		OnMessagesChange:      onMessages,
+		OnConversationsChange: onConversations,
+	})
 }
 
 func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error) {
@@ -2943,6 +3017,9 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 
 	existingMsg := b.matchLocalOutgoingMessage(conversationID, body, timestamp)
 	messageID := localOutgoingMessageID(conversationID, timestamp, body)
+	if existingMsg == nil && timestamp > 0 {
+		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
+	}
 	messageTimestamp := timestamp
 	replyToID := signalQuoteReplyID(conversationID, sent.Quote)
 	if existingMsg != nil {
@@ -3129,6 +3206,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 	}
 	updated := *targetMessage
 	updated.Body = dataMessage.displayBody()
+	updated.Edited = true
 	updated.MentionsMe = signalMentionsMe(dataMessage.Mentions, account)
 	if replyToID := signalQuoteReplyID(conversationID, dataMessage.Quote); replyToID != "" {
 		updated.ReplyToID = replyToID
@@ -3185,6 +3263,7 @@ func (b *Bridge) materializeMissingSignalEdit(args signalMissingEditArgs) error 
 		TimestampMS:    timestamp,
 		Status:         firstNonEmpty(strings.TrimSpace(args.Status), "received"),
 		IsFromMe:       args.IsFromMe,
+		Edited:         true,
 		MentionsMe:     signalMentionsMe(args.DataMessage.Mentions, args.Account),
 		ReplyToID:      strings.TrimSpace(args.ReplyToID),
 		SourcePlatform: "signal",
@@ -3243,6 +3322,9 @@ func mergeSignalMissingEditPlaceholder(target, placeholder *db.Message) {
 	}
 	target.Body = firstNonEmpty(strings.TrimSpace(placeholder.Body), strings.TrimSpace(target.Body))
 	target.ReplyToID = firstNonEmpty(strings.TrimSpace(placeholder.ReplyToID), strings.TrimSpace(target.ReplyToID))
+	if placeholder.Edited {
+		target.Edited = true
+	}
 	if placeholder.MentionsMe {
 		target.MentionsMe = true
 	}
@@ -4612,8 +4694,14 @@ func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, er
 	if err != nil {
 		return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
 	}
+	if target == nil && !strings.HasPrefix(replyToID, "signal:") {
+		target, err = b.store.GetMessageByID("signal:" + replyToID)
+		if err != nil {
+			return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
+		}
+	}
 	if target == nil || target.SourcePlatform != "signal" {
-		return signalQuoteSpec{}, errors.New("signal reply target not found")
+		return signalQuoteSpec{}, ErrReplyTargetNotFound
 	}
 	if target.TimestampMS == 0 {
 		return signalQuoteSpec{}, errors.New("signal reply target timestamp is unavailable")

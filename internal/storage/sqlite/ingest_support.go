@@ -83,6 +83,7 @@ func (r *MessageRepository) ApplyMessageMutation(
 			WHERE account_id = ?
 			  AND conversation_id = ?
 			  AND remote_message_id = ?
+			  AND state != 'deleted'
 		`, body, nowMS, accountID, conversationID, remoteMessageID)
 	case "delete":
 		result, err = tx.ExecContext(ctx, `
@@ -168,6 +169,65 @@ func (r *MessageRepository) ApplyMessageMutation(
 		)
 	}
 	return affected == 1, nil
+}
+
+// ErrMessageDeleted reports that a message cannot be edited because it has already been deleted.
+var ErrMessageDeleted = errors.New("message was deleted")
+
+// ErrEditConflict reports that a message body changed concurrently before the
+// outbound edit could be committed locally.
+var ErrEditConflict = errors.New("message changed before edit completed")
+
+// ApplyOutboundEdit updates an existing message's body and marks its state as
+// 'edited' after a successful outbound edit dispatch, performing a
+// compare-and-set on expectedBody so concurrent phone edits committed during
+// dispatch are never overwritten. Deleted messages are never resurrected.
+func (r *MessageRepository) ApplyOutboundEdit(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	messageID string,
+	expectedBody string,
+	body string,
+) error {
+	nowMS, err := r.nowMS("apply outbound edit")
+	if err != nil {
+		return err
+	}
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET body = ?, state = 'edited', updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE message_id = ?
+		  AND account_id = ?
+		  AND conversation_id = ?
+		  AND state != 'deleted'
+		  AND body = ?
+	`, body, nowMS, messageID, accountID, conversationID, expectedBody)
+	if err != nil {
+		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("apply outbound edit to message %q: read rows affected: %w", messageID, err)
+	}
+	if affected == 0 {
+		var state string
+		scanErr := r.store.db.QueryRowContext(ctx, `
+			SELECT state
+			FROM messages
+			WHERE message_id = ?
+			  AND account_id = ?
+			  AND conversation_id = ?
+		`, messageID, accountID, conversationID).Scan(&state)
+		if scanErr == nil {
+			if MessageState(state) == MessageStateDeleted {
+				return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrMessageDeleted)
+			}
+			return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrEditConflict)
+		}
+		return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrNotFound)
+	}
+	return nil
 }
 
 // GetLocalInstallationDevice resolves the account's persisted local device by
