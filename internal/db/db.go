@@ -81,6 +81,9 @@ type Message struct {
 	TranscriptModel string `json:"transcript_model,omitempty"`
 	Edited          bool   `json:"edited,omitempty"`
 
+	// AcknowledgedPending is a web-only status, not canonical history.
+	AcknowledgedPending bool `json:"acknowledged_pending,omitempty"`
+
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
 	// can be. Set by v2 reads only; not a legacy-store column.
@@ -613,7 +616,7 @@ func (s *Store) migrate() error {
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
 	`
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.db.Exec(schema + googlePendingSchema); err != nil {
 		return err
 	}
 	// Migrate existing DBs: add columns if missing (ignore errors if they already exist)

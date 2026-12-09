@@ -816,7 +816,7 @@ func (a *App) reconcileRecentConversations(reason string) {
 
 func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, bool) {
 	convID := conv.GetConversationID()
-	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
+	localLatest, err := a.Store.GoogleHistoryBoundary(convID)
 	if err != nil {
 		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
 	}
@@ -839,6 +839,7 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	// stored, where the next reconcile fetches it. Storing page by page, newest
 	// first, left a hole below the stored pages that no reconcile revisits.
 	var fetched []*gmproto.Message
+	coveredLocalBoundary := false
 	for page := 0; page < recentReconcileMaxPages; page++ {
 		if !catchUp.stillCurrent() {
 			// Nothing stored: the next reconcile starts from the same boundary.
@@ -858,6 +859,7 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 
 		msgs := msgResp.GetMessages()
 		if len(msgs) == 0 {
+			coveredLocalBoundary = true
 			break
 		}
 		fetched = append(fetched, msgs...)
@@ -866,11 +868,13 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 			break
 		}
 		if reconcileBatchReachedLocalBoundary(msgs, localLatestTS, localLatestID) {
+			coveredLocalBoundary = true
 			break
 		}
 
 		cursor = msgResp.GetCursor()
 		if cursor == nil {
+			coveredLocalBoundary = true
 			break
 		}
 	}
@@ -880,6 +884,11 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	}
 	for _, msg := range oldestFirst(fetched) {
 		catchUp.storeMessage(convID, conv, msg)
+		if coveredLocalBoundary && catchUp.stillCurrent() {
+			if err := a.Store.ClearGoogleHistoryGap(msg.GetMessageID()); err != nil {
+				a.Logger.Warn().Err(err).Str("msg_id", msg.GetMessageID()).Msg("Could not clear recovered Google history gap")
+			}
+		}
 	}
 	return true, false
 }
@@ -1041,7 +1050,7 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func legacyGoogleMessage(msg *gmproto.Message) *db.Message {
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
@@ -1069,14 +1078,21 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		}
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
+	return dbMsg
+}
+
+func (a *App) storeMessage(msg *gmproto.Message) error {
+	dbMsg := legacyGoogleMessage(msg)
 
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.
 	if db.IsEmptyStubMessage(dbMsg) {
-		return
+		return nil
 	}
 
-	if err := a.Store.UpsertMessage(dbMsg); err != nil {
+	if err := a.Store.StoreGoogleEcho(dbMsg, msg.GetTmpID()); err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
+		return err
 	}
+	return nil
 }

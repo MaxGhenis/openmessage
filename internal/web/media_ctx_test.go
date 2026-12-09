@@ -659,22 +659,26 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 		t.Fatalf("draft-isolated still exists after send: draft=%v err=%v", d, err)
 	}
 
-	// 3. Recorded outgoing message ID starts with "tmp_" so incremental polling prunes it.
-	msgs, err := store.GetMessagesByConversation("conv-draft-r4", 20)
+	// The draft keeps its stable identity in the acknowledged overlay, not
+	// in canonical history. An echo will replace it without a second bubble.
+	msgs, err := store.LatestWebMessages("conv-draft-r4", 20)
 	if err != nil {
-		t.Fatalf("GetMessagesByConversation: %v", err)
+		t.Fatalf("LatestWebMessages: %v", err)
 	}
-	foundTmp := false
+	found := false
 	for _, m := range msgs {
 		if m.Body == "body-draft-isolated" {
-			if !strings.HasPrefix(m.MessageID, "tmp_") {
-				t.Fatalf("draft outgoing MessageID = %q, want tmp_-prefixed ID", m.MessageID)
+			if m.MessageID != "tmp_draft_draft-isolated" || !m.AcknowledgedPending {
+				t.Fatalf("draft receipt = %+v, want stable acknowledged receipt", m)
 			}
-			foundTmp = true
+			found = true
 		}
 	}
-	if !foundTmp {
-		t.Fatal("missing recorded outgoing message for draft-isolated")
+	if !found {
+		t.Fatal("missing acknowledged outgoing text for draft-isolated")
+	}
+	if row, err := store.GetMessageByID("tmp_draft_draft-isolated"); err != nil || row != nil {
+		t.Fatalf("receipt must not be in canonical history: %v, %v", row, err)
 	}
 
 	// 2. Failure during SIM lookup leaves zero durable claim so retry succeeds.
