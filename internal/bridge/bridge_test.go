@@ -152,6 +152,7 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		PairQR:            true,
 		PairPhone:         true,
 		MediaDownload:     true,
+		EditMessage:       true,
 	}
 
 	encoded, err := json.Marshal(want)
@@ -159,7 +160,7 @@ func TestCapabilitySetJSONRoundTrip(t *testing.T) {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
 
-	const wantJSON = `{"start_conversation":true,"text_send":true,"media_send":true,"reactions":true,"read_receipts":true,"pair_qr":true,"pair_phone":true,"media_download":true}`
+	const wantJSON = `{"start_conversation":true,"text_send":true,"media_send":true,"reactions":true,"read_receipts":true,"pair_qr":true,"pair_phone":true,"media_download":true,"edit_message":true}`
 	if string(encoded) != wantJSON {
 		t.Fatalf("json.Marshal() = %s, want %s", encoded, wantJSON)
 	}

@@ -21,7 +21,8 @@ type ReactionTarget struct {
 }
 
 // ReactionTargetArgs builds signal-cli sendReaction's target arguments,
-// "-a <author> -t <sent timestamp>", for a reaction sent from account.
+// "-a <author> -t <sent timestamp>", for a reaction sent from account (the
+// same target identity also passed via JSON-RPC targetAuthor / targetTimestamp).
 //
 // Signal names the message a reaction targets by its author and sent
 // timestamp, never by an ID OpenMessage stores. A reaction that names a
@@ -52,6 +53,14 @@ type ReactionTarget struct {
 // Quotes (QuoteArgs) are more lenient about a sent message's time: a quote
 // carries the quoted text with it.
 func ReactionTargetArgs(target ReactionTarget, account string) ([]string, error) {
+	author, timestampMS, err := resolveReactionTarget(target, account)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"-a", author, "-t", strconv.FormatInt(timestampMS, 10)}, nil
+}
+
+func resolveReactionTarget(target ReactionTarget, account string) (string, int64, error) {
 	author := normalizeSignalAddress(target.AuthorID)
 	var timestampMS int64
 	if target.Outgoing {
@@ -61,10 +70,10 @@ func ReactionTargetArgs(target ReactionTarget, account string) ([]string, error)
 		timestampMS = target.SentAt.UnixMilli()
 	}
 	if author == "" {
-		return nil, errors.New("signal reaction target author is unavailable")
+		return "", 0, errors.New("signal reaction target author is unavailable")
 	}
 	if timestampMS <= 0 {
-		return nil, errors.New("signal reaction target timestamp is unavailable")
+		return "", 0, errors.New("signal reaction target timestamp is unavailable")
 	}
-	return []string{"-a", author, "-t", strconv.FormatInt(timestampMS, 10)}, nil
+	return author, timestampMS, nil
 }

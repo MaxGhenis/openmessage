@@ -402,6 +402,31 @@ func TestDownloadMediaAlwaysReturnsReaderOnSuccess(t *testing.T) {
 	}
 }
 
+func TestDownloadMediaAllowsLocalDiskReadWhilePairedOffline(t *testing.T) {
+	poller := newFakePoller()
+	poller.status = signallive.StatusSnapshot{
+		Paired:    true,
+		Connected: false,
+		Account:   "+15551230000",
+	}
+	poller.downloadData = []byte("offline-cached-attachment")
+	adapter := &Adapter{accountID: "signal-primary", poller: poller}
+
+	stream, err := adapter.DownloadMedia(context.Background(), "signal-primary", bridge.MediaRef{
+		Opaque:   []byte(`{"v":1,"kind":"remote","att_id":"offline.png","conversation_id":"signal:+15551234567"}`),
+		Filename: "offline.png",
+		MIME:     "image/png",
+	})
+	if err != nil {
+		t.Fatalf("DownloadMedia(paired offline) = %v, want local cache read", err)
+	}
+	defer stream.Close()
+	data, _ := io.ReadAll(stream)
+	if string(data) != "offline-cached-attachment" {
+		t.Fatalf("offline data = %q", data)
+	}
+}
+
 func readyDownloadPoller() *fakePoller {
 	poller := newFakePoller()
 	poller.status = signallive.StatusSnapshot{

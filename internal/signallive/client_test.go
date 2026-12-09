@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,7 +81,7 @@ func TestParseSignalAccountsSurvivesStderrNoiseAroundWrappedJSON(t *testing.T) {
 	}
 }
 
-func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
+func TestBridgeSendTextRunsDaemonRPC(t *testing.T) {
 	t.Setenv("OPENMESSAGES_MY_NAME", "")
 	bridge := &Bridge{
 		account:   "+15551230000",
@@ -91,35 +92,36 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 		callbacks: Callbacks{},
 	}
 
-	originalRun := runSignalCLI
 	originalNow := now
-	defer func() {
-		runSignalCLI = originalRun
-		now = originalNow
-	}()
+	defer func() { now = originalNow }()
 
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
-		return []byte("ok"), nil
+	success, err := os.ReadFile(filepath.Join("testdata", "send-media-success.json"))
+	if err != nil {
+		t.Fatalf("read success fixture: %v", err)
 	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage(success), nil
+	})
 	now = func() time.Time { return time.UnixMilli(1700000000123) }
 
 	msg, err := bridge.SendText("signal:+15551234567", "hello from signal", "signal:quoted")
 	if err != nil {
 		t.Fatalf("SendText(): %v", err)
 	}
-	wantArgs := []string{
-		"-a", "+15551230000",
-		"send",
-		"-m", "hello from signal",
-		"+15551234567",
+	wantParams := map[string]any{
+		"account":    "+15551230000",
+		"message":    "hello from signal",
+		"recipients": []string{"+15551234567"},
 	}
-	if !slices.Equal(captured[1:], wantArgs) {
-		t.Fatalf("legacy signal-cli args = %q, want %q", captured[1:], wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
-	if msg.MessageID != "signal:local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
-		msg.SourceID != "local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
+	if msg.MessageID != "signal:1700000000123" ||
+		msg.SourceID != "1700000000123" ||
 		msg.ConversationID != "signal:+15551234567" ||
 		msg.SenderName != "Me" ||
 		msg.SenderNumber != "+15551230000" ||
@@ -129,7 +131,7 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 		!msg.IsFromMe ||
 		msg.ReplyToID != "signal:quoted" ||
 		msg.SourcePlatform != "signal" {
-		t.Fatalf("legacy SendText() message = %+v, want fabricated local identity and unchanged db.Message form", msg)
+		t.Fatalf("legacy SendText() message = %+v, want Signal timestamp identity and unchanged db.Message form", msg)
 	}
 }
 
@@ -141,22 +143,28 @@ func TestBridgeSendTextRequestRunsJSONSendAndReturnsSignalTimestamp(t *testing.T
 	tests := []struct {
 		name           string
 		conversationID string
-		wantTargetArgs []string
+		wantTarget     map[string]any
 	}{
 		{
 			name:           "recipient",
 			conversationID: "signal:+15551234567",
-			wantTargetArgs: []string{"+15551234567"},
+			wantTarget: map[string]any{
+				"account":    "+15551230000",
+				"message":    "hello from durable Signal",
+				"recipients": []string{"+15551234567"},
+			},
 		},
 		{
 			name:           "group",
 			conversationID: "signal-group:test-group",
-			wantTargetArgs: []string{"--group-id", "test-group"},
+			wantTarget: map[string]any{
+				"account": "+15551230000",
+				"message": "hello from durable Signal",
+				"groupId": "test-group",
+			},
 		},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -165,11 +173,13 @@ func TestBridgeSendTextRequestRunsJSONSendAndReturnsSignalTimestamp(t *testing.T
 				configDir: t.TempDir(),
 				logger:    zerolog.Nop(),
 			}
-			var captured []string
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				captured = append([]string{}, args...)
+			var capturedMethod string
+			var capturedParams map[string]any
+			installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				capturedMethod = method
+				capturedParams = maps.Clone(params)
 				return success, nil
-			}
+			})
 
 			timestamp, err := bridge.SendTextRequest(tc.conversationID, "  hello from durable Signal  ", ReplyTarget{})
 			if err != nil {
@@ -178,15 +188,8 @@ func TestBridgeSendTextRequestRunsJSONSendAndReturnsSignalTimestamp(t *testing.T
 			if timestamp != 1700000000123 {
 				t.Fatalf("SendTextRequest() timestamp = %d, want 1700000000123", timestamp)
 			}
-			wantArgs := []string{
-				"--output=json",
-				"-a", "+15551230000",
-				"send",
-				"-m", "hello from durable Signal",
-			}
-			wantArgs = append(wantArgs, tc.wantTargetArgs...)
-			if !slices.Equal(captured, wantArgs) {
-				t.Fatalf("signal-cli args = %q, want %q", captured, wantArgs)
+			if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, tc.wantTarget) {
+				t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, tc.wantTarget)
 			}
 		})
 	}
@@ -224,36 +227,38 @@ func TestBridgeSendTextRequestIncludesSignalQuoteArguments(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{}, args...)
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
 		return success, nil
-	}
+	})
 
 	if _, err := bridge.SendTextRequest(conversationID, "replying", ReplyTarget{RemoteID: "signal:reply-1"}); err != nil {
 		t.Fatalf("SendTextRequest(): %v", err)
 	}
-	wantArgs := []string{
-		"--output=json",
-		"-a", "+15551230000",
-		"send",
-		"-m", "replying",
-		"--quote-timestamp", "1700000000123",
-		"--quote-author", "+15551234567",
-		"--quote-message", "quoted body",
-		"+15551234567",
+	wantParams := map[string]any{
+		"account":        "+15551230000",
+		"message":        "replying",
+		"quoteTimestamp": int64(1700000000123),
+		"quoteAuthor":    "+15551234567",
+		"quoteMessage":   "quoted body",
+		"recipients":     []string{"+15551234567"},
 	}
-	if !slices.Equal(captured, wantArgs) {
-		t.Fatalf("signal-cli args = %q, want %q", captured, wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 }
 
 func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T) {
-	allFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
+	allFailedWithNetwork, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
 	if err != nil {
 		t.Fatalf("read all-failed fixture: %v", err)
+	}
+	confirmedFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-invalid-pre-key.json"))
+	if err != nil {
+		t.Fatalf("read invalid-pre-key fixture: %v", err)
 	}
 	malformed, err := os.ReadFile(filepath.Join("testdata", "send-media-unparseable.txt"))
 	if err != nil {
@@ -261,17 +266,22 @@ func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T
 	}
 	tests := []struct {
 		name              string
-		output            []byte
+		output            json.RawMessage
 		commandErr        error
 		wantNotDispatched bool
 		wantDiagnostics   []string
 	}{
 		{
-			name:              "all recipients failed with nonzero exit",
-			output:            allFailed,
-			commandErr:        errors.New("exit status 1"),
+			name:              "all recipients failed with NETWORK_FAILURE stays uncertain",
+			commandErr:        newDaemonRPCError("exit status 1", allFailedWithNetwork),
+			wantNotDispatched: false,
+			wantDiagnostics:   []string{"exit status 1", "NETWORK_FAILURE"},
+		},
+		{
+			name:              "all recipients confirmed unsent without NETWORK_FAILURE",
+			commandErr:        newDaemonRPCError("exit status 1", confirmedFailed),
 			wantNotDispatched: true,
-			wantDiagnostics:   []string{"exit status 1", "UNREGISTERED_FAILURE"},
+			wantDiagnostics:   []string{"exit status 1", "INVALID_PRE_KEY_FAILURE"},
 		},
 		{
 			name:            "malformed successful output",
@@ -279,21 +289,17 @@ func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T
 			wantDiagnostics: []string{"decode Signal media send JSON"},
 		},
 		{
-			name:            "opaque nonzero exit",
-			output:          []byte("signal-cli transport failed"),
-			commandErr:      errors.New("exit status 2"),
+			name:            "opaque nonzero failure",
+			commandErr:      errors.New("exit status 2: signal-cli transport failed"),
 			wantDiagnostics: []string{"exit status 2", "signal-cli transport failed"},
 		},
 		{
-			name:            "timeout despite all-failed output",
-			output:          allFailed,
-			commandErr:      context.DeadlineExceeded,
-			wantDiagnostics: []string{"context deadline exceeded", "UNREGISTERED_FAILURE"},
+			name:            "timeout despite confirmed all-failed output",
+			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), confirmedFailed)),
+			wantDiagnostics: []string{"context deadline exceeded", "INVALID_PRE_KEY_FAILURE"},
 		},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -302,9 +308,9 @@ func TestBridgeSendTextRequestClassifiesStructuredAndOpaqueFailures(t *testing.T
 				configDir: t.TempDir(),
 				logger:    zerolog.Nop(),
 			}
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+			installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 				return tc.output, tc.commandErr
-			}
+			})
 
 			_, err := bridge.SendTextRequest("signal:+15551234567", "hello", ReplyTarget{})
 			if err == nil || !IsCommandError(err) {
@@ -334,11 +340,9 @@ func TestBridgeSendTextRequestSucceedsOnMixedRecipientResults(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		return mixed, nil
-	}
+	})
 
 	timestamp, err := bridge.SendTextRequest("signal-group:test-group", "hello group", ReplyTarget{})
 	if err != nil {
@@ -457,26 +461,23 @@ func TestBridgeSendMediaRequestStreamsAttachmentAndRemovesTempFileOnSuccess(t *t
 		t.Fatalf("read send result fixture: %v", err)
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var captured []string
+	var capturedMethod string
+	var capturedParams map[string]any
 	var attachmentPath string
 	var attachmentContent []byte
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{}, args...)
-		for _, arg := range args {
-			if strings.HasPrefix(arg, "--attachment=") {
-				attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-				attachmentContent, err = os.ReadFile(attachmentPath)
-				if err != nil {
-					return nil, err
-				}
-				break
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		if atts, _ := params["attachments"].([]string); len(atts) > 0 {
+			attachmentPath = atts[0]
+			var readErr error
+			attachmentContent, readErr = os.ReadFile(attachmentPath)
+			if readErr != nil {
+				return nil, readErr
 			}
 		}
 		return output, nil
-	}
+	})
 
 	timestamp, err := bridge.SendMediaRequest(
 		"signal:a1a98e48-7fa6-402e-9f62-b687098fed68",
@@ -497,29 +498,31 @@ func TestBridgeSendMediaRequestStreamsAttachmentAndRemovesTempFileOnSuccess(t *t
 		t.Fatalf("streamed attachment = %q, want %q", attachmentContent, content)
 	}
 	if attachmentPath == "" {
-		t.Fatal("signal-cli received no anchored attachment path")
+		t.Fatal("daemon received no attachment path")
 	}
 	// signal-cli names the attachment after the path's base name, so the
 	// recipient sees the sender's filename only if the staged file keeps it.
 	assertStagedSignalAttachment(t, bridge.configDir, attachmentPath, "photo.png")
 	assertStagedSignalAttachmentRemoved(t, bridge.configDir, attachmentPath)
-	wantArgs := []string{
-		"--output=json",
-		"-a", "+15551230000",
-		"send",
-		"-m", "signal photo",
-		"--attachment=" + attachmentPath,
-		"a1a98e48-7fa6-402e-9f62-b687098fed68",
+	wantParams := map[string]any{
+		"account":     "+15551230000",
+		"message":     "signal photo",
+		"attachments": []string{attachmentPath},
+		"recipients":  []string{"a1a98e48-7fa6-402e-9f62-b687098fed68"},
 	}
-	if !slices.Equal(captured, wantArgs) {
-		t.Fatalf("signal-cli args = %q, want %q", captured, wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 }
 
 func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.T) {
-	allFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
+	allFailedWithNetwork, err := os.ReadFile(filepath.Join("testdata", "send-media-all-recipients-failed.json"))
 	if err != nil {
 		t.Fatalf("read all-failed fixture: %v", err)
+	}
+	confirmedFailed, err := os.ReadFile(filepath.Join("testdata", "send-media-invalid-pre-key.json"))
+	if err != nil {
+		t.Fatalf("read invalid-pre-key fixture: %v", err)
 	}
 	malformed, err := os.ReadFile(filepath.Join("testdata", "send-media-unparseable.txt"))
 	if err != nil {
@@ -527,17 +530,22 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 	}
 	tests := []struct {
 		name              string
-		output            []byte
+		output            json.RawMessage
 		commandErr        error
 		wantNotDispatched bool
 		wantDiagnostics   []string
 	}{
 		{
-			name:              "all recipients failed with nonzero exit",
-			output:            allFailed,
-			commandErr:        errors.New("exit status 1"),
+			name:              "all recipients failed with NETWORK_FAILURE stays uncertain",
+			commandErr:        newDaemonRPCError("exit status 1", allFailedWithNetwork),
+			wantNotDispatched: false,
+			wantDiagnostics:   []string{"exit status 1", "NETWORK_FAILURE"},
+		},
+		{
+			name:              "all recipients confirmed unsent without NETWORK_FAILURE",
+			commandErr:        newDaemonRPCError("exit status 1", confirmedFailed),
 			wantNotDispatched: true,
-			wantDiagnostics:   []string{"exit status 1", "UNREGISTERED_FAILURE"},
+			wantDiagnostics:   []string{"exit status 1", "INVALID_PRE_KEY_FAILURE"},
 		},
 		{
 			name:            "malformed successful output",
@@ -546,20 +554,16 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 		},
 		{
 			name:            "opaque nonzero exit",
-			output:          []byte("signal-cli transport failed"),
-			commandErr:      errors.New("exit status 2"),
+			commandErr:      errors.New("exit status 2: signal-cli transport failed"),
 			wantDiagnostics: []string{"exit status 2", "signal-cli transport failed"},
 		},
 		{
-			name:            "timeout despite all-failed output",
-			output:          allFailed,
-			commandErr:      context.DeadlineExceeded,
-			wantDiagnostics: []string{"context deadline exceeded", "UNREGISTERED_FAILURE"},
+			name:            "timeout despite confirmed all-failed output",
+			commandErr:      errors.Join(context.DeadlineExceeded, newDaemonRPCError(context.DeadlineExceeded.Error(), confirmedFailed)),
+			wantDiagnostics: []string{"context deadline exceeded", "INVALID_PRE_KEY_FAILURE"},
 		},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -569,15 +573,12 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 				logger:    zerolog.Nop(),
 			}
 			var attachmentPath string
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				for _, arg := range args {
-					if strings.HasPrefix(arg, "--attachment=") {
-						attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-						break
-					}
+			installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+				if atts, _ := params["attachments"].([]string); len(atts) > 0 {
+					attachmentPath = atts[0]
 				}
 				return tc.output, tc.commandErr
-			}
+			})
 
 			_, err := bridge.SendMediaRequest(
 				"signal:+15551234567",
@@ -600,7 +601,7 @@ func TestBridgeSendMediaRequestClassifiesStructuredAndOpaqueFailures(t *testing.
 				}
 			}
 			if attachmentPath == "" {
-				t.Fatal("signal-cli received no attachment path")
+				t.Fatal("daemon received no attachment path")
 			}
 			assertStagedSignalAttachment(t, bridge.configDir, attachmentPath, "photo.png")
 			assertStagedSignalAttachmentRemoved(t, bridge.configDir, attachmentPath)
@@ -624,19 +625,13 @@ func TestBridgeSendMediaRequestSucceedsOnMixedRecipientResults(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
 	var attachmentPath string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		for _, arg := range args {
-			if strings.HasPrefix(arg, "--attachment=") {
-				attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-				break
-			}
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		if atts, _ := params["attachments"].([]string); len(atts) > 0 {
+			attachmentPath = atts[0]
 		}
-		return mixed, nil // exit 0: signal-cli only throws when no recipient succeeded
-	}
+		return mixed, nil
+	})
 
 	timestamp, err := bridge.SendMediaRequest(
 		"signal:group-id",
@@ -654,7 +649,7 @@ func TestBridgeSendMediaRequestSucceedsOnMixedRecipientResults(t *testing.T) {
 		t.Fatalf("SendMediaRequest() timestamp = %d, want 1700000000678", timestamp)
 	}
 	if attachmentPath == "" {
-		t.Fatal("signal-cli received no attachment path")
+		t.Fatal("daemon received no attachment path")
 	}
 	assertStagedSignalAttachment(t, bridge.configDir, attachmentPath, "photo.png")
 	assertStagedSignalAttachmentRemoved(t, bridge.configDir, attachmentPath)
@@ -733,8 +728,6 @@ func TestBridgeSendMediaRequestSanitizesAttachmentFilename(t *testing.T) {
 		{name: "dropped long extension and cut after a space", filename: strings.Repeat("a", 254) + " ." + strings.Repeat("b", 70), want: strings.Repeat("a", 254)},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -745,20 +738,7 @@ func TestBridgeSendMediaRequestSanitizesAttachmentFilename(t *testing.T) {
 			}
 			var attachmentPath string
 			var attachmentContent []byte
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				for _, arg := range args {
-					if strings.HasPrefix(arg, "--attachment=") {
-						attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-						data, readErr := os.ReadFile(attachmentPath)
-						if readErr != nil {
-							return nil, readErr
-						}
-						attachmentContent = data
-						break
-					}
-				}
-				return output, nil
-			}
+			installDaemonMediaSendForTest(bridge, output, &attachmentPath, &attachmentContent)
 
 			if _, err := bridge.SendMediaRequest(
 				"signal:+15551234567",
@@ -798,11 +778,7 @@ func TestBridgeSendMediaStagesSameFilenameInSeparateDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return output, nil
-	}
+	installDaemonMediaSendForTest(bridge, output, nil, nil)
 
 	// The legacy path retains each successful file for local download.
 	first, err := bridge.SendMedia("signal:+15551234567", []byte("first"), "same.pdf", "application/pdf", "", "")
@@ -976,6 +952,29 @@ func TestSentMessageSyncKeepsAttachmentFilesItDidNotStage(t *testing.T) {
 // legacy MediaID trims the path, so a trailing space would leave the stored
 // reference naming a file that does not exist, breaking the local download
 // and leaking the retained copy.
+func installDaemonMediaSendForTest(
+	bridge *Bridge,
+	response json.RawMessage,
+	attachmentPath *string,
+	attachmentContent *[]byte,
+) {
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		if atts, _ := params["attachments"].([]string); len(atts) > 0 {
+			if attachmentPath != nil {
+				*attachmentPath = atts[0]
+			}
+			if attachmentContent != nil {
+				data, err := os.ReadFile(atts[0])
+				if err != nil {
+					return nil, err
+				}
+				*attachmentContent = data
+			}
+		}
+		return response, nil
+	})
+}
+
 func TestLegacySendMediaLongFilenameStaysDownloadableAndCleanable(t *testing.T) {
 	bridge := &Bridge{
 		account:   "+15551230000",
@@ -987,17 +986,8 @@ func TestLegacySendMediaLongFilenameStaysDownloadableAndCleanable(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	var attachmentPath string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		for _, arg := range args {
-			if strings.HasPrefix(arg, "--attachment=") {
-				attachmentPath = strings.TrimPrefix(arg, "--attachment=")
-			}
-		}
-		return output, nil
-	}
+	installDaemonMediaSendForTest(bridge, output, &attachmentPath, nil)
 
 	filename := strings.Repeat("a", 254) + " " + strings.Repeat("b", 10)
 	msg, err := bridge.SendMedia("signal:+15551234567", []byte("pdf-bytes"), filename, "application/pdf", "", "")
@@ -1043,11 +1033,9 @@ func TestSentMessageSyncDoesNotDuplicateWebSentMedia(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read success fixture: %v", err)
 	}
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		return success, nil
-	}
+	})
 
 	// Legacy web send with no caption: the persisted body is the attachment
 	// placeholder — the case the old body+drift heuristic couldn't be trusted on.
@@ -1104,14 +1092,11 @@ func TestBridgeSendMediaRequestRejectsOversizeReaderBeforeCommand(t *testing.T) 
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
 	called := false
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		called = true
 		return nil, nil
-	}
+	})
 
 	_, err := bridge.SendMediaRequest(
 		"signal:+15551234567",
@@ -1126,7 +1111,7 @@ func TestBridgeSendMediaRequestRejectsOversizeReaderBeforeCommand(t *testing.T) 
 		t.Fatalf("SendMediaRequest() error = %v, want declared-size error", err)
 	}
 	if called {
-		t.Fatal("signal-cli was called for an oversize reader")
+		t.Fatal("daemon was called for an oversize reader")
 	}
 	entries, readErr := os.ReadDir(filepath.Join(bridge.configDir, "outgoing-attachments"))
 	if readErr != nil {
@@ -1236,106 +1221,6 @@ func TestSignalHistorySyncStatusTracksProgressAndCompletion(t *testing.T) {
 	}
 	if snap.HistorySync.CompletedAt == 0 {
 		t.Fatalf("expected completed_at on %+v", snap.HistorySync)
-	}
-}
-
-func TestStartReceiveLoopDropsSignalConnectionAfterRepeatedReceiveFailures(t *testing.T) {
-	bridge := &Bridge{
-		logger:    zerolog.Nop(),
-		configDir: t.TempDir(),
-	}
-
-	originalRun := runSignalCLI
-	originalVersionProbe := probeSignalCLIVersion
-	originalRetryDelay := receiveRetryDelay
-	t.Cleanup(func() {
-		_ = bridge.Close()
-		bridge.commandMu.Lock()
-		runSignalCLI = originalRun
-		bridge.commandMu.Unlock()
-		probeSignalCLIVersion = originalVersionProbe
-		receiveRetryDelay = originalRetryDelay
-	})
-	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
-		return []byte("signal-cli 0.14.5"), nil
-	}
-	receiveRetryDelay = testReceiveRetryDelay
-
-	var receiveCalls atomic.Int32
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		if strings.Contains(strings.Join(args, " "), " listAccounts") {
-			return []byte(`[{"number":"+15551230000"}]`), nil
-		}
-		if strings.Contains(strings.Join(args, " "), " receive ") {
-			receiveCalls.Add(1)
-			return []byte("WARN  ReceiveHelper - Connection closed unexpectedly, reconnecting in 100 ms"), context.DeadlineExceeded
-		}
-		return []byte{}, nil
-	}
-
-	startTrackedReceiveLoop(t, bridge, "+15551230000")
-
-	waitForCondition(t, receiveLoopWait, func() bool {
-		status := bridge.Status()
-		return !status.Connected &&
-			!status.Connecting &&
-			status.Paired &&
-			strings.Contains(status.LastError, "Connection closed unexpectedly")
-	})
-	if calls := receiveCalls.Load(); calls < int32(receiveFailureLimit) {
-		t.Fatalf("receive called %d times, want at least %d", calls, receiveFailureLimit)
-	}
-}
-
-func TestStartReceiveLoopIgnoresIdleReceiveTimeouts(t *testing.T) {
-	bridge := &Bridge{
-		logger:    zerolog.Nop(),
-		configDir: t.TempDir(),
-	}
-
-	originalRun := runSignalCLI
-	originalVersionProbe := probeSignalCLIVersion
-	t.Cleanup(func() {
-		_ = bridge.Close()
-		bridge.commandMu.Lock()
-		runSignalCLI = originalRun
-		bridge.commandMu.Unlock()
-		probeSignalCLIVersion = originalVersionProbe
-	})
-	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
-		return []byte("signal-cli 0.14.5"), nil
-	}
-
-	var receiveCalls atomic.Int32
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		if strings.Contains(strings.Join(args, " "), " listAccounts") {
-			return []byte(`[{"number":"+15551230000"}]`), nil
-		}
-		if strings.Contains(strings.Join(args, " "), " receive ") {
-			calls := receiveCalls.Add(1)
-			if calls >= int32(receiveFailureLimit+1) {
-				go bridge.Close()
-			}
-			return []byte{}, context.DeadlineExceeded
-		}
-		return []byte{}, nil
-	}
-
-	startTrackedReceiveLoop(t, bridge, "+15551230000")
-
-	waitForCondition(t, receiveLoopWait, func() bool {
-		return receiveCalls.Load() >= int32(receiveFailureLimit+1)
-	})
-	waitForCondition(t, receiveLoopWait, func() bool {
-		return !bridge.Status().Connected
-	})
-
-	status := bridge.Status()
-	if status.LastError != "" {
-		t.Fatalf("expected idle timeouts to avoid last_error, got %+v", status)
-	}
-	if calls := receiveCalls.Load(); calls < int32(receiveFailureLimit+1) {
-		t.Fatalf("receive called %d times, want at least %d", calls, receiveFailureLimit+1)
 	}
 }
 
@@ -1509,13 +1394,11 @@ func TestResolveContactAddressAtCaptureIsReadOnly(t *testing.T) {
 	const aci = "9f4b50e3-ebf2-413c-a856-161756a6161a"
 	contacts := map[string]string{aci: "+15551234567"}
 	bridge := &Bridge{contactByACI: contacts}
-	originalRunSignalCLI := runSignalCLI
-	defer func() { runSignalCLI = originalRunSignalCLI }()
 	commandCalls := 0
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		commandCalls++
-		return []byte(`[{"number":"+15557654321","uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]`), nil
-	}
+		return json.RawMessage(`[{"number":"+15557654321","uuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]`), nil
+	})
 
 	tests := []struct {
 		name  string
@@ -1741,18 +1624,18 @@ func TestHandleReceiveOutputQuarantinesMalformedSignalPayloadAndRequestsRecovery
 		configDir: t.TempDir(),
 	}
 
-	originalRun := runSignalCLI
 	originalNow := now
 	defer func() {
-		runSignalCLI = originalRun
 		now = originalNow
 	}()
 
 	var syncCalls atomic.Int32
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		syncCalls.Add(1)
-		return []byte("ok"), nil
-	}
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+		if method == "sendSyncRequest" {
+			syncCalls.Add(1)
+		}
+		return json.RawMessage("{}"), nil
+	})
 	now = func() time.Time { return time.UnixMilli(1700000000123) }
 
 	if err := bridge.handleReceiveOutput("+15551230000", []byte("{not json}\n")); err != nil {
@@ -1828,18 +1711,18 @@ func TestHandleReceiveOutputQuarantinesMissingSignalSourceAndRateLimitsRecoveryS
 		configDir: t.TempDir(),
 	}
 
-	originalRun := runSignalCLI
 	originalNow := now
 	defer func() {
-		runSignalCLI = originalRun
 		now = originalNow
 	}()
 
 	var syncCalls atomic.Int32
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		syncCalls.Add(1)
-		return []byte("ok"), nil
-	}
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+		if method == "sendSyncRequest" {
+			syncCalls.Add(1)
+		}
+		return json.RawMessage("{}"), nil
+	})
 	now = func() time.Time { return time.UnixMilli(1700000000123) }
 
 	payload := strings.Join([]string{
@@ -2632,8 +2515,6 @@ func TestBridgeSendReactionRequestMapsActionsWithoutStoredState(t *testing.T) {
 		{name: "switch", action: "switch"},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -2642,14 +2523,16 @@ func TestBridgeSendReactionRequestMapsActionsWithoutStoredState(t *testing.T) {
 				configDir: t.TempDir(),
 				logger:    zerolog.Nop(),
 			}
-			var captured []string
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				captured = append([]string(nil), args...)
-				return []byte("ok"), nil
-			}
+			var capturedMethod string
+			var capturedParams map[string]any
+			installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				capturedMethod = method
+				capturedParams = maps.Clone(params)
+				return json.RawMessage("{}"), nil
+			})
 
-			// An incoming target: its v2 remote ID is a SHA-1, so -t is the
-			// described sent time.
+			// An incoming target: its v2 remote ID is a SHA-1, so targetTimestamp is
+			// the described sent time.
 			err := bridge.SendReactionRequest(
 				"signal:+15551234567",
 				ReactionTarget{
@@ -2663,22 +2546,18 @@ func TestBridgeSendReactionRequestMapsActionsWithoutStoredState(t *testing.T) {
 			if err != nil {
 				t.Fatalf("SendReactionRequest(): %v", err)
 			}
-			want := []string{
-				"-a", "+15551230000",
-				"sendReaction",
-				"-e", "😂",
-				"-a", "+15551234567",
-				"-t", "1700000000123",
+			want := map[string]any{
+				"account":         "+15551230000",
+				"emoji":           "😂",
+				"targetAuthor":    "+15551234567",
+				"targetTimestamp": int64(1700000000123),
+				"recipients":      []string{"+15551234567"},
 			}
 			if tc.wantR {
-				want = append(want, "-r")
+				want["remove"] = true
 			}
-			want = append(want, "+15551234567")
-			if !slices.Equal(captured, want) {
-				t.Fatalf("signal-cli args = %q, want %q", captured, want)
-			}
-			if slices.Contains(captured, "--output=json") || slices.Contains(captured, "--output") {
-				t.Fatalf("reaction requested unused structured output: %q", captured)
+			if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, want) {
+				t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, want)
 			}
 		})
 	}
@@ -2692,13 +2571,13 @@ func TestBridgeSendReactionRequestMapsEmptyAuthorToSelfForGroup(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string(nil), args...)
-		return []byte("ok"), nil
-	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage("{}"), nil
+	})
 
 	// This account's confirmed send: its remote ID is the timestamp signal-cli
 	// reported, while its occurred time is the earlier submit time.
@@ -2710,16 +2589,15 @@ func TestBridgeSendReactionRequestMapsEmptyAuthorToSelfForGroup(t *testing.T) {
 	); err != nil {
 		t.Fatalf("SendReactionRequest(): %v", err)
 	}
-	want := []string{
-		"-a", "+15551230000",
-		"sendReaction",
-		"-e", "👍",
-		"-a", "+15551230000",
-		"-t", "1700000000123",
-		"--group-id", "test-group",
+	want := map[string]any{
+		"account":         "+15551230000",
+		"emoji":           "👍",
+		"targetAuthor":    "+15551230000",
+		"targetTimestamp": int64(1700000000123),
+		"groupId":         "test-group",
 	}
-	if !slices.Equal(captured, want) {
-		t.Fatalf("signal-cli args = %q, want self-authored group target %q", captured, want)
+	if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, want) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, want)
 	}
 }
 
@@ -2731,13 +2609,11 @@ func TestBridgeSendReactionRequestSeparatesPreCallAndCommandFailures(t *testing.
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	calls := 0
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		calls++
 		return nil, errors.New("exit status 1")
-	}
+	})
 
 	ownSend := ReactionTarget{RemoteID: "1700000000123", Outgoing: true}
 	err := bridge.SendReactionRequest("invalid-conversation", ownSend, "👍", "add")
@@ -2745,7 +2621,7 @@ func TestBridgeSendReactionRequestSeparatesPreCallAndCommandFailures(t *testing.
 		t.Fatalf("pre-call error = %v (%T), want unmarked validation error", err, err)
 	}
 	if calls != 0 {
-		t.Fatalf("signal-cli calls after pre-call failure = %d, want 0", calls)
+		t.Fatalf("daemon calls after pre-call failure = %d, want 0", calls)
 	}
 
 	err = bridge.SendReactionRequest("signal:+15551234567", ownSend, "👍", "add")
@@ -2753,7 +2629,7 @@ func TestBridgeSendReactionRequestSeparatesPreCallAndCommandFailures(t *testing.
 		t.Fatalf("send-boundary error = %v (%T), want uncertain CommandError", err, err)
 	}
 	if calls != 1 {
-		t.Fatalf("signal-cli calls after send-boundary failure = %d, want 1", calls)
+		t.Fatalf("daemon calls after send-boundary failure = %d, want 1", calls)
 	}
 }
 
@@ -2796,20 +2672,26 @@ func TestLegacySendReactionCharacterizationPreservesTransportAndLocalState(t *te
 		callbacks: Callbacks{},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
-		return []byte("ok"), nil
-	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage("{}"), nil
+	})
 
 	if err := bridge.SendReaction(conversationID, "signal:target-msg", "😂", "add"); err != nil {
 		t.Fatalf("SendReaction(): %v", err)
 	}
-	if got := strings.Join(captured[1:], " "); !strings.Contains(got, "-a +15551230000 sendReaction -e 😂 -a +15551234567 -t 1700000000123 +15551234567") {
-		t.Fatalf("unexpected signal-cli args: %q", got)
+	wantParams := map[string]any{
+		"account":         "+15551230000",
+		"emoji":           "😂",
+		"targetAuthor":    "+15551234567",
+		"targetTimestamp": int64(1700000000123),
+		"recipients":      []string{"+15551234567"},
+	}
+	if capturedMethod != "sendReaction" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (sendReaction, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 
 	msg, err := store.GetMessageByID("signal:target-msg")
@@ -2866,17 +2748,18 @@ func TestBridgeSendReactionResolvesGroupTargetAuthorACIToNumber(t *testing.T) {
 		contactByACI: map[string]string{},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var calls [][]string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		if len(args) > 0 && args[0] == "listContacts" {
-			return []byte("Number: +15551234567 ACI: d91b5024-f3db-4c82-98f8-2691974d6a9b Name:  Profile name: Michael Thorning Username:  Color:  Blocked: false Message expiration: disabled\n"), nil
-		}
-		return []byte("ok"), nil
+	type rpcCall struct {
+		method string
+		params map[string]any
 	}
+	var calls []rpcCall
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		calls = append(calls, rpcCall{method: method, params: maps.Clone(params)})
+		if method == "listContacts" {
+			return json.RawMessage(`[{"number":"+15551234567","uuid":"d91b5024-f3db-4c82-98f8-2691974d6a9b"}]`), nil
+		}
+		return json.RawMessage("{}"), nil
+	})
 
 	if err := bridge.SendReaction(conversationID, "signal:target-msg", "😂", "add"); err != nil {
 		t.Fatalf("SendReaction(): %v", err)
@@ -2884,9 +2767,16 @@ func TestBridgeSendReactionResolvesGroupTargetAuthorACIToNumber(t *testing.T) {
 	if len(calls) < 2 {
 		t.Fatalf("expected listContacts and sendReaction calls, got %d", len(calls))
 	}
-	got := strings.Join(calls[len(calls)-1], " ")
-	if !strings.Contains(got, "sendReaction -e 😂 -a +15551234567 -t 1700000000123 --group-id test-group") {
-		t.Fatalf("unexpected signal-cli args: %q", got)
+	last := calls[len(calls)-1]
+	wantParams := map[string]any{
+		"account":         "+15551230000",
+		"emoji":           "😂",
+		"targetAuthor":    "+15551234567",
+		"targetTimestamp": int64(1700000000123),
+		"groupId":         "test-group",
+	}
+	if last.method != "sendReaction" || !reflect.DeepEqual(last.params, wantParams) {
+		t.Fatalf("unexpected daemon RPC: %#v, want (sendReaction, %#v)", last, wantParams)
 	}
 }
 
@@ -2919,21 +2809,27 @@ func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
-		return []byte("ok"), nil
-	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage(`{"timestamp":1700000000999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
 
 	if _, err := bridge.SendText(conversationID, "replying", "signal:reply-1"); err != nil {
 		t.Fatalf("SendText(): %v", err)
 	}
-	got := strings.Join(captured[1:], " ")
-	if !strings.Contains(got, "--quote-timestamp 1700000000123 --quote-author +15551234567 --quote-message quoted body") {
-		t.Fatalf("unexpected quote args: %q", got)
+	wantParams := map[string]any{
+		"account":        "+15551230000",
+		"message":        "replying",
+		"quoteTimestamp": int64(1700000000123),
+		"quoteAuthor":    "+15551234567",
+		"quoteMessage":   "quoted body",
+		"recipients":     []string{"+15551234567"},
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 }
 
@@ -2946,36 +2842,22 @@ func TestLegacySendMediaCharacterizationPreservesTransportAndLocalAttachment(t *
 		callbacks: Callbacks{},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	output, err := os.ReadFile(filepath.Join("testdata", "send-media-success.json"))
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
 
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
 		return output, nil
-	}
+	})
 
 	msg, err := bridge.SendMedia("signal:+15551234567", []byte("png-bytes"), "photo.png", "image/png", "signal photo", "")
 	if err != nil {
 		t.Fatalf("SendMedia(): %v", err)
-	}
-	got := strings.Join(captured[1:], " ")
-	// The attachment flag must use `--attachment=path` (not `-a path`) so
-	// signal-cli's greedy nargs='*' parsing doesn't consume the recipient
-	// as a second attachment. See SendMedia for the full rationale.
-	if !strings.Contains(got, "-a +15551230000 send -m signal photo --attachment=") ||
-		!strings.Contains(got, " +15551234567") {
-		t.Fatalf("unexpected signal-cli args: %q", got)
-	}
-	if strings.Contains(got, " -a "+string(os.PathSeparator)) || strings.Contains(got, "send -m signal photo -a /") {
-		t.Fatalf("attachment passed as bare `-a path` — regression of the `No recipients given` bug: %q", got)
-	}
-	if len(captured) < 2 || captured[1] != "--output=json" {
-		t.Fatalf("signal-cli global JSON flag = %v, want --output=json before account/send args", captured)
 	}
 	if msg.MessageID != "signal:1700000000123" ||
 		msg.SourceID != "1700000000123" ||
@@ -2996,17 +2878,14 @@ func TestLegacySendMediaCharacterizationPreservesTransportAndLocalAttachment(t *
 		t.Fatalf("decode retained local attachment: %v", err)
 	}
 	assertStagedSignalAttachment(t, bridge.configDir, attachmentPath, "photo.png")
-	wantArgs := []string{
-		bridge.configDir,
-		"--output=json",
-		"-a", "+15551230000",
-		"send",
-		"-m", "signal photo",
-		"--attachment=" + attachmentPath,
-		"+15551234567",
+	wantParams := map[string]any{
+		"account":     "+15551230000",
+		"message":     "signal photo",
+		"attachments": []string{attachmentPath},
+		"recipients":  []string{"+15551234567"},
 	}
-	if !slices.Equal(captured, wantArgs) {
-		t.Fatalf("legacy signal-cli call = %q, want %q", captured, wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 	if msg.SourceID != strings.TrimPrefix(msg.MessageID, "signal:") {
 		t.Fatalf("source_id = %q, want trimmed message id", msg.SourceID)
@@ -3023,11 +2902,7 @@ func TestLegacySendMediaCharacterizationPreservesTransportAndLocalAttachment(t *
 	}
 }
 
-// Regression: SendMedia to an ACI-only recipient (no phone number) previously
-// failed with "No recipients given" because `-a path` let argparse's nargs='*'
-// consume the following positional recipient as another attachment. The fix is
-// to pass `--attachment=path` so the value is anchored to the flag.
-func TestBridgeSendMediaToACIRecipientKeepsRecipientArg(t *testing.T) {
+func TestBridgeSendMediaToACIRecipientKeepsRecipientParam(t *testing.T) {
 	bridge := &Bridge{
 		account:   "+15551230000",
 		connected: true,
@@ -3036,41 +2911,29 @@ func TestBridgeSendMediaToACIRecipientKeepsRecipientArg(t *testing.T) {
 		callbacks: Callbacks{},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
 	output, err := os.ReadFile(filepath.Join("testdata", "send-media-success.json"))
 	if err != nil {
 		t.Fatalf("read send result fixture: %v", err)
 	}
 
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{}, args...)
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+		capturedParams = maps.Clone(params)
 		return output, nil
-	}
+	})
 
 	const aci = "a1a98e48-7fa6-402e-9f62-b687098fed68"
 	if _, err := bridge.SendMedia("signal:"+aci, []byte("png-bytes"), "photo.png", "image/png", "hello", ""); err != nil {
 		t.Fatalf("SendMedia(): %v", err)
 	}
 
-	// The ACI must appear as a standalone positional after all the flags.
-	// Previously this token was being consumed by the preceding `-a` flag's
-	// greedy attachment list.
-	if len(captured) == 0 || captured[len(captured)-1] != aci {
-		t.Fatalf("recipient ACI was not the final positional arg: %v", captured)
-	}
-
-	// No token may be a bare "-a" directly followed by a filesystem path —
-	// that's the exact shape that triggers the bug.
-	for i := 0; i < len(captured)-1; i++ {
-		if captured[i] == "-a" && strings.HasPrefix(captured[i+1], string(os.PathSeparator)) {
-			t.Fatalf("attachment still passed as bare `-a path` at index %d: %v", i, captured)
-		}
+	recipients, _ := capturedParams["recipients"].([]string)
+	if !slices.Equal(recipients, []string{aci}) {
+		t.Fatalf("recipient ACI params = %#v, want [%s]", capturedParams["recipients"], aci)
 	}
 }
 
-func TestBridgeDownloadMediaRunsSignalCLIAndDecodesAttachment(t *testing.T) {
+func TestBridgeDownloadMediaDecodesDaemonAttachment(t *testing.T) {
 	bridge := &Bridge{
 		account:   "+15551230000",
 		connected: true,
@@ -3080,14 +2943,13 @@ func TestBridgeDownloadMediaRunsSignalCLIAndDecodesAttachment(t *testing.T) {
 		callbacks: Callbacks{},
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
-		return []byte("aGVsbG8="), nil
-	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage(`{"data":"aGVsbG8="}`), nil
+	})
 
 	data, mimeType, err := bridge.DownloadMedia(&db.Message{
 		MessageID:      "signal:m1",
@@ -3100,8 +2962,13 @@ func TestBridgeDownloadMediaRunsSignalCLIAndDecodesAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DownloadMedia(): %v", err)
 	}
-	if got := strings.Join(captured[1:], " "); !strings.Contains(got, "-a +15551230000 getAttachment --id att-123 --recipient +15551234567") {
-		t.Fatalf("unexpected signal-cli args: %q", got)
+	wantParams := map[string]any{
+		"account":   "+15551230000",
+		"id":        "att-123",
+		"recipient": "+15551234567",
+	}
+	if capturedMethod != "getAttachment" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (getAttachment, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 	if string(data) != "hello" {
 		t.Fatalf("data = %q, want hello", string(data))
@@ -3375,24 +3242,29 @@ func TestConnectEmitsSignalQRCodeAndStoresPairedAccount(t *testing.T) {
 		t.Fatalf("New(): %v", err)
 	}
 
+	daemon := newFakeSignalDaemon("+15551230000")
 	originalStartLink := startSignalLink
 	originalRun := runSignalCLI
 	originalVersionProbe := probeSignalCLIVersion
+	originalStarter := startSignalDaemon
+	originalHeartbeat := daemonHeartbeatInterval
 	defer func() {
 		_ = bridge.Close()
-		bridge.commandMu.Lock()
 		runSignalCLI = originalRun
-		bridge.commandMu.Unlock()
 		probeSignalCLIVersion = originalVersionProbe
 		startSignalLink = originalStartLink
+		startSignalDaemon = originalStarter
+		daemonHeartbeatInterval = originalHeartbeat
 	}()
 	probeSignalCLIVersion = func(context.Context) ([]byte, error) {
-		return []byte("signal-cli 0.14.5"), nil
+		return []byte("signal-cli 0.14.10"), nil
+	}
+	daemonHeartbeatInterval = 30 * time.Millisecond
+	startSignalDaemon = func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+		return daemon, nil
 	}
 
 	releaseWait := make(chan struct{})
-	var callsMu sync.Mutex
-	var calls [][]string
 	startSignalLink = func(ctx context.Context, cfg string) (io.ReadCloser, func() error, error) {
 		reader := io.NopCloser(strings.NewReader("sgnl://linkdevice?uuid=test\n"))
 		wait := func() error {
@@ -3408,9 +3280,6 @@ func TestConnectEmitsSignalQRCodeAndStoresPairedAccount(t *testing.T) {
 		return reader, wait, nil
 	}
 	runSignalCLI = func(ctx context.Context, cfg string, args ...string) ([]byte, error) {
-		callsMu.Lock()
-		calls = append(calls, append([]string(nil), args...))
-		callsMu.Unlock()
 		if len(args) >= 3 && args[0] == "--output" && args[2] == "listAccounts" {
 			return []byte(`[{"number":"+15551230000"}]`), nil
 		}
@@ -3429,14 +3298,9 @@ func TestConnectEmitsSignalQRCodeAndStoresPairedAccount(t *testing.T) {
 		return status.Paired && status.Account == "+15551230000"
 	})
 	waitForCondition(t, 2*time.Second, func() bool {
-		callsMu.Lock()
-		defer callsMu.Unlock()
-		for _, args := range calls {
-			if len(args) == 3 && args[0] == "-a" && args[1] == "+15551230000" && args[2] == "sendSyncRequest" {
-				return true
-			}
-		}
-		return false
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		return slices.Contains(daemon.calls, "sendSyncRequest")
 	})
 
 }
@@ -3452,9 +3316,7 @@ func TestCloseDuringSignalPairingSkipsPostCancelAccountProbe(t *testing.T) {
 	originalRun := runSignalCLI
 	defer func() {
 		_ = bridge.Close()
-		bridge.commandMu.Lock()
 		runSignalCLI = originalRun
-		bridge.commandMu.Unlock()
 		startSignalLink = originalStartLink
 	}()
 

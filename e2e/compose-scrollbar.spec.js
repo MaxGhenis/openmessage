@@ -278,12 +278,16 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   const draftTextarea = page.locator('#messages-area textarea.draft-text');
   await expect(draftTextarea).toHaveValue(longDraft);
 
-  // Wait for initial renderThread bottom-scroll and its 180ms holdThreadBottomFollow settle window
-  // before sending real wheel input so user scroll intent disables bottom-follow deterministically.
+  // Wait for initial renderThread bottom-scroll, its queued rAF scroll frames,
+  // and its 180ms holdThreadBottomFollow settle window before sending real wheel
+  // input so user scroll intent disables bottom-follow deterministically.
   await expect.poll(async () => page.evaluate(() => {
     const area = document.getElementById('messages-area');
     return Math.max(0, area.scrollHeight - area.clientHeight - area.scrollTop);
   })).toBeLessThanOrEqual(2);
+  await page.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }));
   await page.waitForTimeout(260);
 
   // Scroll partway up inside #messages-area via real wheel input so bottom-follow turns off,
@@ -320,6 +324,36 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   expect(afterNarrow.scrollTop).toBeLessThanOrEqual(beforeResize.scrollTop + 2);
   expect(afterNarrow.scrollTop).toBeLessThan(afterNarrow.maxScroll - 40);
 
+  // Resizing near the bottom of a thread with a tall draft must neither clamp scrollTop
+  // during textarea collapse nor write scrollTop redundantly (which cancels smooth scrollIntoView).
+  await page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    area.scrollTop = Math.max(0, area.scrollHeight - area.clientHeight - 100);
+    area.dispatchEvent(new Event('scroll'));
+    window.__areaScrollTopWrites = 0;
+    Object.defineProperty(area, 'scrollTop', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) {
+        window.__areaScrollTopWrites += 1;
+        return desc.set.call(this, v);
+      },
+    });
+  });
+  const narrowDraftHeight = await draftTextarea.evaluate(el => el.clientHeight);
+  await page.setViewportSize({ width: 800, height: 800 });
+  await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeGreaterThan(narrowDraftHeight);
+  const furtherNarrowHeight = await draftTextarea.evaluate(el => el.clientHeight);
+  await page.setViewportSize({ width: 920, height: 800 });
+  await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(furtherNarrowHeight);
+  const scrollTopWrites = await page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    delete area.scrollTop;
+    return window.__areaScrollTopWrites;
+  });
+  expect(scrollTopWrites).toBe(0);
+
   // Verify content-box observer reacts when #messages-area loses its 4px vertical scrollbar without outer box change,
   // and that a long draft sole-causing #messages-area overflow keeps its 4px scrollbar width during measurement.
   const scrollbarProbe = await page.evaluate(() => {
@@ -353,21 +387,30 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
     const draft = area.querySelector('textarea.draft-text');
     // Seed enough lines so #messages-area already overflows solely from the draft, then type a wrap-boundary line.
     const fillerLines = Array.from({ length: 34 }, (_, i) => `Filler line ${i + 1}`).join('\n');
-    draft.value = fillerLines;
+    draft.value = `i\n${fillerLines}`;
     draft.dispatchEvent(new Event('input', { bubbles: true }));
     const areaScrollbarBefore = area.offsetWidth - area.clientWidth;
+    const singleLineClientHeight = draft.clientHeight;
 
-    let probeLine = 'word';
-    while (probeLine.length < 300) {
-      const next = probeLine + ' word';
+    let probeLine = 'i';
+    let sawLineWrap = false;
+    let postWrapSteps = 0;
+    while (probeLine.length < 600) {
+      const next = probeLine + 'i';
       draft.value = `${next}\n${fillerLines}`;
       draft.dispatchEvent(new Event('input', { bubbles: true }));
       if (draft.scrollHeight > draft.clientHeight) break;
+      if (draft.clientHeight > singleLineClientHeight) {
+        sawLineWrap = true;
+        postWrapSteps += 1;
+        if (postWrapSteps >= 5) break;
+      }
       probeLine = next;
     }
     return {
       areaScrollbarBefore,
       areaScrollbarAfter: area.offsetWidth - area.clientWidth,
+      sawLineWrap,
       draftScrollHeight: draft.scrollHeight,
       draftClientHeight: draft.clientHeight,
     };
@@ -375,6 +418,7 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   expect(wrapSensitiveOverflow.areaScrollbarBefore).toBe(4);
   expect(wrapSensitiveOverflow.areaScrollbarAfter).toBe(4);
   expect(wrapSensitiveOverflow.draftScrollHeight).toBeLessThanOrEqual(wrapSensitiveOverflow.draftClientHeight);
+  expect(wrapSensitiveOverflow.sawLineWrap).toBe(true);
 
   // Simulate webfont load widening #compose-input glyphs after initial autoResize: document.fonts.ready re-measures and enables scrolling.
   await input.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6 with enough words to wrap when metrics widen.');

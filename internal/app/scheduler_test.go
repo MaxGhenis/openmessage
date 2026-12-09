@@ -131,22 +131,280 @@ func TestProcessDueScheduledMessages_FailsAfterMaxAttempts(t *testing.T) {
 	}
 }
 
-// A Signal send that gave up because signal-cli was finishing an attachment
-// download never ran. A drain can outlast the scheduler's few attempts, so
-// it goes back to pending without spending one.
-func TestProcessDueScheduledMessages_SignalDrainDoesNotSpendAnAttempt(t *testing.T) {
+func TestProcessDueScheduledMessages_UncertainSignalCommandErrorDoesNotRetry(t *testing.T) {
 	a := newSchedulerTestApp(t)
 	seedDue(t, a, "s1")
+	calls := 0
 	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
-		return nil, fmt.Errorf("send Signal message: %w", signallive.ErrReceiveDraining)
+		calls++
+		return nil, signallive.NewCommandError("parse Signal text send result: decode Signal media send JSON")
 	}
 
-	for i := 0; i < scheduleMaxAttempts+2; i++ {
+	for i := 0; i < 3; i++ {
 		a.processDueScheduledMessages()
 	}
 
+	if calls != 1 {
+		t.Fatalf("send calls = %d, want 1 (uncertain post-dispatch Signal error must not retry)", calls)
+	}
 	got, _ := a.Store.GetScheduledMessage("s1")
-	if got.Status != db.ScheduleStatusPending || got.Attempts != 0 || got.LastError == "" {
-		t.Fatalf("after drained sends = %+v, want pending with no attempts spent and the reason recorded", got)
+	if got.Status != db.ScheduleStatusFailed || got.LastError == "" {
+		t.Fatalf("after uncertain Signal failure = %+v, want failed status", got)
+	}
+}
+
+type fakeSignalNotDispatchedError struct {
+	err error
+}
+
+func (e fakeSignalNotDispatchedError) Error() string            { return e.err.Error() }
+func (e fakeSignalNotDispatchedError) Unwrap() error            { return e.err }
+func (e fakeSignalNotDispatchedError) SignalSendNotDispatched() {}
+
+func TestProcessDueScheduledMessages_SignalLaunchFailureStillRetries(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+	calls := 0
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls++
+		if calls == 1 {
+			return nil, fakeSignalNotDispatchedError{
+				err: signallive.NewCommandError("send Signal message: daemon not running"),
+			}
+		}
+		return &db.Message{MessageID: "signal:1700000000123"}, nil
+	}
+
+	a.processDueScheduledMessages()
+	got, _ := a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusPending || got.Attempts != 1 {
+		t.Fatalf("after not-dispatched failure = %+v, want pending with 1 attempt recorded for retry", got)
+	}
+
+	a.processDueScheduledMessages()
+	got, _ = a.Store.GetScheduledMessage("s1")
+	if got.Status != db.ScheduleStatusSent || got.SentMessageID != "signal:1700000000123" || calls != 2 {
+		t.Fatalf("after retry = %+v (calls=%d), want sent", got, calls)
+	}
+}
+
+func TestStartStopScheduler(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	calls := make(chan struct{}, 4)
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		calls <- struct{}{}
+		close(sending)
+		<-release
+		return &db.Message{MessageID: "m1"}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not run initial catch-up tick")
+	}
+
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		a.StopScheduler()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not close schedulerStop")
+	}
+
+	select {
+	case <-stopped:
+		t.Fatal("StopScheduler returned while in-flight send was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not return after in-flight send finished")
+	}
+
+	// Idempotent stop and no-op start after stop.
+	a.StopScheduler()
+	seedDue(t, a, "s2")
+	a.StartScheduler()
+	select {
+	case <-calls:
+		// drain the single initial call
+		select {
+		case <-calls:
+			t.Fatal("scheduler ran after StopScheduler")
+		case <-time.After(50 * time.Millisecond):
+		}
+	default:
+		t.Fatal("expected initial send call")
+	}
+}
+
+func TestStopSchedulerSkipsRemainingDueBatch(t *testing.T) {
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s1")
+	seedDue(t, a, "s2")
+
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	var sendCount int
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		sendCount++
+		if sendCount == 1 {
+			close(sending)
+			<-release
+		}
+		return &db.Message{MessageID: fmt.Sprintf("m%d", sendCount)}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not start sending first due message")
+	}
+
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		a.StopScheduler()
+		close(stopped)
+	}()
+
+	// Wait until StopScheduler has closed schedulerStop so release is
+	// deterministically ordered after the stop signal.
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not close schedulerStop")
+	}
+
+	select {
+	case <-stopped:
+		t.Fatal("StopScheduler returned while in-flight send was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not return after in-flight send finished")
+	}
+
+	s1, err := a.Store.GetScheduledMessage("s1")
+	if err != nil {
+		t.Fatalf("GetScheduledMessage(s1): %v", err)
+	}
+	s2, err := a.Store.GetScheduledMessage("s2")
+	if err != nil {
+		t.Fatalf("GetScheduledMessage(s2): %v", err)
+	}
+	sentCount := 0
+	pendingCount := 0
+	for _, sm := range []*db.ScheduledMessage{s1, s2} {
+		switch sm.Status {
+		case db.ScheduleStatusSent:
+			sentCount++
+		case db.ScheduleStatusPending:
+			pendingCount++
+		}
+	}
+	if sendCount != 1 || sentCount != 1 || pendingCount != 1 {
+		t.Fatalf("after mid-batch stop: sendCount=%d s1=%+v s2=%+v, want 1 sent and 1 remaining pending", sendCount, s1, s2)
+	}
+}
+
+func TestAppCloseStopsScheduler(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{ConversationID: "c1", SourcePlatform: "sms"}); err != nil {
+		store.Close()
+		t.Fatalf("conv: %v", err)
+	}
+	a := &App{Store: store, Logger: zerolog.Nop()}
+	a.Connected.Store(true)
+	seedDue(t, a, "s1")
+
+	sending := make(chan struct{})
+	release := make(chan struct{})
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		close(sending)
+		<-release
+		return &db.Message{MessageID: "m1"}, nil
+	}
+
+	a.StartScheduler()
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not run initial tick")
+	}
+
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
+	closed := make(chan struct{})
+	go func() {
+		a.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("App.Close did not close schedulerStop")
+	}
+
+	// If App.Close skipped StopScheduler, it would return immediately and
+	// close the store underneath the in-flight send.
+	select {
+	case <-closed:
+		t.Fatal("App.Close returned while scheduler send was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("App.Close did not return after in-flight send finished")
+	}
+
+	// Calling Close before StartScheduler must prevent later StartScheduler calls.
+	store2, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("store2: %v", err)
+	}
+	a2 := &App{Store: store2, Logger: zerolog.Nop()}
+	a2.Close()
+	a2.StartScheduler()
+	a2.schedulerMu.Lock()
+	schedulerClosed := a2.schedulerClosed
+	schedulerStop := a2.schedulerStop
+	a2.schedulerMu.Unlock()
+	if !schedulerClosed || schedulerStop != nil {
+		t.Fatalf("after Close+StartScheduler: schedulerClosed=%v schedulerStop=%v, want true, nil", schedulerClosed, schedulerStop)
 	}
 }
