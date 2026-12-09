@@ -1685,16 +1685,25 @@ test('compose emoji drawer handles IME composition without misfiring', async ({ 
   // defers closing long enough for pointerdown/click to cancel the close, insert the emoji, and keep the drawer open.
   const partyPopper = page.locator('#compose-emoji-grid button[data-emoji="🎉"]');
   await partyPopper.hover();
-  const openAfterHoverComposition = await input.evaluate((el) => {
+  const { openAfterComposition, openAfterInput } = await input.evaluate((el) => {
+    const panelEl = document.getElementById('compose-emoji-panel');
     el.value = 'あ';
     el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'あ' }));
+    const openAfterComposition = panelEl.classList.contains('show');
     const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: 'あ' });
     Object.defineProperty(evt, 'inputType', { value: 'insertFromComposition' });
     el.dispatchEvent(evt);
-    return document.getElementById('compose-emoji-panel').classList.contains('show');
+    const openAfterInput = panelEl.classList.contains('show');
+    // Arm pointerdown/mousedown synchronously before Playwright's next IPC roundtrip so slow CI runners cannot outwait the 350ms deferral.
+    const emojiBtn = document.querySelector('#compose-emoji-grid button[data-emoji="🎉"]');
+    emojiBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    emojiBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    return { openAfterComposition, openAfterInput };
   });
+  expect(openAfterComposition).toBe(true);
+  expect(openAfterInput).toBe(true);
+  await expect(panel).toHaveClass(/show/);
   await partyPopper.click();
-  expect(openAfterHoverComposition).toBe(true);
   await expect(panel).toHaveClass(/show/);
   await expect(input).toHaveValue('あ🎉');
   await page.waitForTimeout(420);
@@ -7080,6 +7089,45 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   await expect(thirdEditedMsg).toContainText(`${thirdEdit}🎉`);
   await expect(compose).toBeFocused();
   await expect(compose).toHaveValue('keep my unsent draft');
+
+  // Reopening the emoji drawer while /api/edit is in flight keeps focus in #compose-emoji-search when edit settles,
+  // so pressing Enter picks the emoji instead of accidentally sending the restored draft.
+  let releaseEdit;
+  const editInFlight = new Promise((resolve) => { releaseEdit = resolve; });
+  let markEditSeen;
+  const editSeen = new Promise((resolve) => { markEditSeen = resolve; });
+  await page.route('**/api/edit', async (route) => {
+    markEditSeen();
+    await editInFlight;
+    await route.continue();
+  });
+  try {
+    await thirdEditedMsg.hover();
+    await thirdEditedMsg.locator('.action-edit').click();
+    await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+    await compose.fill(`${thirdEdit}🎉!`);
+    await compose.press('Enter');
+    await editSeen;
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+    await page.locator('#compose-emoji-search').fill('party');
+    releaseEdit();
+    await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+    await expect(page.locator('#schedule-btn')).toBeEnabled();
+    await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+    await expect(page.locator('#compose-emoji-search')).toBeFocused();
+    await expect(compose).toHaveValue('keep my unsent draft');
+    await page.keyboard.press('Enter');
+    await expect(compose).toHaveValue('keep my unsent draft🥳');
+    await expect(compose).toBeFocused();
+    await expect(thirdEditedMsg).toContainText(`${thirdEdit}🎉!`);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+    await compose.fill('keep my unsent draft');
+  } finally {
+    await page.unroute('**/api/edit');
+  }
 
   // Out-of-band edit publishes SSE messages event and patches the existing rendered node in place.
   const sseEdit = `WhatsApp SSE patch ${Date.now()}`;

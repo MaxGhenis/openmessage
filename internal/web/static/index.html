@@ -14073,7 +14073,10 @@ body::after {
           loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
           renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
         }
-        $composeInput.focus();
+        if (!$composeEmojiPanel ||
+            (!$composeEmojiPanel.classList.contains('show') && !$composeEmojiPanel.contains(document.activeElement))) {
+          $composeInput.focus();
+        }
         await loadMessages(sendConvoId, { poll: true });
       }
       await loadConversations();
