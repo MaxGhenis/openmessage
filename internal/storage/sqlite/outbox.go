@@ -271,6 +271,10 @@ type ReconcileRequest struct {
 	AccountID          string
 	TransportRequestID string
 	ResultRemoteID     string
+	// ConfirmedAtMS records the transport confirmation time when known (for
+	// example an echo timestamp on an uncertain send); zero falls back to now
+	// for uncertain rows or preserves any earlier confirmation/store_failed time.
+	ConfirmedAtMS int64
 }
 
 // ReconcileOutcome describes whether a transport result changed durable
@@ -2166,12 +2170,13 @@ func (r *OutboxRepository) ConfirmWithoutResult(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
+			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
-	`, nowMS, outboxID, leaseToken)
+	`, nowMS, nowMS, outboxID, leaseToken)
 	if err != nil {
 		return fmt.Errorf("confirm outbox item %q without result: %w", outboxID, err)
 	}
@@ -2250,6 +2255,7 @@ func (r *OutboxRepository) ConfirmReaction(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
+			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND kind = 'reaction'
@@ -2258,6 +2264,7 @@ func (r *OutboxRepository) ConfirmReaction(
 		  AND transport_called_at_ms IS NOT NULL
 	`,
 		nullableOutboxText(strings.TrimSpace(confirmation.ResultRemoteID)),
+		nowMS,
 		nowMS,
 		confirmation.OutboxID,
 		confirmation.LeaseToken,
@@ -2348,12 +2355,13 @@ func (r *OutboxRepository) Confirm(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
+			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
 		  AND lease_token = ?
 		  AND transport_called_at_ms IS NOT NULL
-	`, resultRemoteID, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
+	`, resultRemoteID, nowMS, nowMS, confirmation.OutboxID, confirmation.LeaseToken)
 	if err != nil {
 		return fmt.Errorf("confirm outbox item %q: update: %w", confirmation.OutboxID, err)
 	}
@@ -2492,6 +2500,10 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		if err != nil {
 			return "", err
 		}
+		confirmedAtMS := req.ConfirmedAtMS
+		if confirmedAtMS <= 0 {
+			confirmedAtMS = nowMS
+		}
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
 			SET state = 'confirmed',
@@ -2500,10 +2512,11 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				error_code = NULL,
 				error_detail = NULL,
 				next_attempt_at_ms = NULL,
+				confirmed_at_ms = COALESCE(confirmed_at_ms, CASE WHEN state = 'store_failed' THEN updated_at_ms ELSE ? END),
 				updated_at_ms = MAX(updated_at_ms, ?)
 			WHERE outbox_id = ?
 			  AND state IN ('uncertain', 'store_failed')
-		`, req.ResultRemoteID, nowMS, outboxID)
+		`, req.ResultRemoteID, confirmedAtMS, nowMS, outboxID)
 		if err != nil {
 			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
@@ -2718,6 +2731,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 			lease_token = NULL,
 			lease_expires_at_ms = NULL,
 			transport_called_at_ms = NULL,
+			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND state = 'dispatching'
@@ -2726,6 +2740,7 @@ func (r *OutboxRepository) MarkStoreFailed(
 	`,
 		transportResultID,
 		nullableOutboxText(detail),
+		nowMS,
 		nowMS,
 		outboxID,
 		leaseToken,
@@ -3125,7 +3140,7 @@ func (r *OutboxRepository) FindStoreFailedDue(
 // latestOutboxStateQuery seeks outbox_local_message_idx and reads its newest
 // entry; read surfaces run it for every outgoing message they render.
 const latestOutboxStateQuery = `
-	SELECT state, updated_at_ms, COALESCE(result_remote_id, '')
+	SELECT state, COALESCE(confirmed_at_ms, updated_at_ms), updated_at_ms, COALESCE(result_remote_id, '')
 	FROM outbox
 	WHERE account_id = ? AND local_message_id = ?
 	ORDER BY created_at_ms DESC, outbox_id DESC
@@ -3136,14 +3151,16 @@ const latestOutboxStateQuery = `
 // local outgoing message.
 type LocalMessageDelivery struct {
 	State          OutboxState
+	ConfirmedAtMS  int64
 	UpdatedAtMS    int64
 	ResultRemoteID string
 }
 
-// LatestDeliveryForLocalMessage returns the delivery state, last update
-// timestamp (for confirmed sends, the dispatch confirmation time), and
-// transport result remote ID (populated on confirmed and store-failed sends) of
-// the most recent outbox row for an optimistic outgoing message.
+// LatestDeliveryForLocalMessage returns the delivery state, first transport
+// confirmation timestamp (falling back to updated_at_ms on legacy rows), last
+// update timestamp, and transport result remote ID (populated on confirmed and
+// store-failed sends) of the most recent outbox row for an optimistic outgoing
+// message.
 func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	ctx context.Context,
 	accountID, localMessageID string,
@@ -3151,7 +3168,7 @@ func (r *OutboxRepository) LatestDeliveryForLocalMessage(
 	var value string
 	scanErr := r.store.db.QueryRowContext(
 		ctx, latestOutboxStateQuery, accountID, localMessageID,
-	).Scan(&value, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
+	).Scan(&value, &delivery.ConfirmedAtMS, &delivery.UpdatedAtMS, &delivery.ResultRemoteID)
 	if errors.Is(scanErr, sql.ErrNoRows) {
 		return LocalMessageDelivery{}, false, nil
 	}

@@ -179,6 +179,7 @@ func TestApplyMessageMutationEditThenDelete(t *testing.T) {
 		message.AccountID,
 		message.ConversationID,
 		message.MessageID,
+		"edited body",
 		"resurrect attempt",
 	); !errors.Is(err, ErrMessageDeleted) {
 		t.Fatalf("ApplyOutboundEdit(deleted) err = %v, want ErrMessageDeleted", err)
@@ -475,9 +476,28 @@ func TestProjectAndImportPreserveEditedState(t *testing.T) {
 		original.AccountID,
 		original.ConversationID,
 		original.MessageID,
+		"original text",
 		"edited text",
 	); err != nil {
 		t.Fatalf("ApplyOutboundEdit(): %v", err)
+	}
+
+	// Compare-and-set mismatch (e.g. concurrent phone edit changed body during
+	// outbound dispatch) must reject with ErrEditConflict without overwriting.
+	clock.Set(messageTestTimeMS + 150)
+	if err := repository.ApplyOutboundEdit(
+		context.Background(),
+		original.AccountID,
+		original.ConversationID,
+		original.MessageID,
+		"stale pre-edit body",
+		"must not overwrite",
+	); !errors.Is(err, ErrEditConflict) {
+		t.Fatalf("ApplyOutboundEdit(stale body) err = %v, want ErrEditConflict", err)
+	}
+	afterConflict, err := repository.GetMessage(context.Background(), original.MessageID)
+	if err != nil || afterConflict.Body != "edited text" {
+		t.Fatalf("after CAS conflict = %+v, err=%v; want \"edited text\" preserved", afterConflict, err)
 	}
 
 	// Late active frame via ProjectMessage or ImportMessage must not revert edited body/state.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -179,4 +180,27 @@ func TestLegacyEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	if _, err := bridge.EditMessage(convoID, "whatsapp:missing", "nope"); !errors.Is(err, ErrEditTargetNotFound) {
 		t.Fatalf("missing err = %v, want ErrEditTargetNotFound", err)
 	}
+
+	// Concurrent unpair/client clearing under b.mu.Lock must not race or panic.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = bridge.EditMessage(convoID, "whatsapp:recent", "updated text")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			bridge.mu.Lock()
+			saved := bridge.client
+			bridge.client = nil
+			bridge.mu.Unlock()
+			bridge.mu.Lock()
+			bridge.client = saved
+			bridge.mu.Unlock()
+		}
+	}()
+	wg.Wait()
 }

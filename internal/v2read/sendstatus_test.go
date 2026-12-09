@@ -186,4 +186,49 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 	if got := statusFor(t, "incoming-msg").Status; got != "" {
 		t.Fatalf("incoming status = %q, want empty", got)
 	}
+
+	// Late ReconcileConfirm on store_failed must keep SentAtMS at the first
+	// confirmation time rather than advancing to the repair timestamp.
+	repairMS := sfUpdatedMS + 20*60*1000
+	repairOutbox, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(repairMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(repair): %v", err)
+	}
+	if _, err := repairOutbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+		AccountID:          "acct",
+		TransportRequestID: "req-storefailed-msg",
+		ResultRemoteID:     "permanent-storefailed",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(store_failed): %v", err)
+	}
+	if got := statusFor(t, "storefailed-msg"); got.SentAtMS != sfUpdatedMS {
+		t.Fatalf("storefailed-msg SentAtMS after late repair = %d, want first confirmation %d (not %d)", got.SentAtMS, sfUpdatedMS, repairMS)
+	}
+
+	// Migrated outgoing rows without outbox rows surface their carried legacy status.
+	for _, tc := range []struct {
+		id     string
+		legacy string
+		want   string
+	}{
+		{id: "migrated-failed", legacy: "OUTGOING_FAILED", want: db.OutgoingSendStatusFailed},
+		{id: "migrated-sending", legacy: "OUTGOING_SENDING", want: db.OutgoingSendStatusSending},
+		{id: "migrated-sent", legacy: "sent", want: "sent"},
+	} {
+		legacyStatus := tc.legacy
+		importSourceMessage(t, messages, sqlite.Message{
+			MessageID:        tc.id,
+			ConversationID:   "conv",
+			AccountID:        "acct",
+			RemoteMessageID:  "remote-" + tc.id,
+			Direction:        sqlite.MessageDirectionOutgoing,
+			Body:             tc.id,
+			LegacySendStatus: &legacyStatus,
+			State:            sqlite.MessageStateActive,
+			OccurredAtMS:     sourceTestTimeMS,
+		})
+		if got := statusFor(t, tc.id).Status; got != tc.want {
+			t.Fatalf("%s status = %q, want %q", tc.id, got, tc.want)
+		}
+	}
 }

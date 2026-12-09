@@ -52,6 +52,7 @@ type Message struct {
 	Direction        MessageDirection
 	Body             string
 	ReplyToRemoteID  *string
+	LegacySendStatus *string
 	State            MessageState
 	OccurredAtMS     int64
 	CreatedAtMS      int64
@@ -625,11 +626,12 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			direction,
 			body,
 			reply_to_remote_id,
+			legacy_send_status,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -640,6 +642,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Direction,
 		message.Body,
 		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -853,16 +856,18 @@ func (r *MessageRepository) upsertMessage(
 			direction,
 			body,
 			reply_to_remote_id,
+			legacy_send_status,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
+			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -872,6 +877,7 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.direction IS NOT excluded.direction
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -884,6 +890,7 @@ func (r *MessageRepository) upsertMessage(
 		message.Direction,
 		message.Body,
 		message.ReplyToRemoteID,
+		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1018,6 +1025,7 @@ const messageColumns = `
 	direction,
 	body,
 	reply_to_remote_id,
+	legacy_send_status,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -1032,6 +1040,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.direction,
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
+	` + alias + `.legacy_send_status,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -1049,6 +1058,7 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Direction,
 		&message.Body,
 		&message.ReplyToRemoteID,
+		&message.LegacySendStatus,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
@@ -1062,8 +1072,20 @@ func sameProjectedMessage(existing Message, candidate Message) bool {
 		existing.Direction == candidate.Direction &&
 		existing.Body == candidate.Body &&
 		optionalStringEqual(existing.ReplyToRemoteID, candidate.ReplyToRemoteID) &&
+		optionalStringEqual(nullableTrimmedString(existing.LegacySendStatus), nullableTrimmedString(candidate.LegacySendStatus)) &&
 		existing.State == candidate.State &&
 		existing.OccurredAtMS == candidate.OccurredAtMS
+}
+
+func nullableTrimmedString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func optionalStringEqual(left, right *string) bool {

@@ -174,14 +174,20 @@ func (r *MessageRepository) ApplyMessageMutation(
 // ErrMessageDeleted reports that a message cannot be edited because it has already been deleted.
 var ErrMessageDeleted = errors.New("message was deleted")
 
+// ErrEditConflict reports that a message body changed concurrently before the
+// outbound edit could be committed locally.
+var ErrEditConflict = errors.New("message changed before edit completed")
+
 // ApplyOutboundEdit updates an existing message's body and marks its state as
-// 'edited' after a successful outbound edit dispatch. Deleted messages are never
-// resurrected.
+// 'edited' after a successful outbound edit dispatch, performing a
+// compare-and-set on expectedBody so concurrent phone edits committed during
+// dispatch are never overwritten. Deleted messages are never resurrected.
 func (r *MessageRepository) ApplyOutboundEdit(
 	ctx context.Context,
 	accountID string,
 	conversationID string,
 	messageID string,
+	expectedBody string,
 	body string,
 ) error {
 	nowMS, err := r.nowMS("apply outbound edit")
@@ -195,7 +201,8 @@ func (r *MessageRepository) ApplyOutboundEdit(
 		  AND account_id = ?
 		  AND conversation_id = ?
 		  AND state != 'deleted'
-	`, body, nowMS, messageID, accountID, conversationID)
+		  AND body = ?
+	`, body, nowMS, messageID, accountID, conversationID, expectedBody)
 	if err != nil {
 		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
 	}
@@ -212,8 +219,11 @@ func (r *MessageRepository) ApplyOutboundEdit(
 			  AND account_id = ?
 			  AND conversation_id = ?
 		`, messageID, accountID, conversationID).Scan(&state)
-		if scanErr == nil && MessageState(state) == MessageStateDeleted {
-			return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrMessageDeleted)
+		if scanErr == nil {
+			if MessageState(state) == MessageStateDeleted {
+				return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrMessageDeleted)
+			}
+			return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrEditConflict)
 		}
 		return fmt.Errorf("message %q in account %q conversation %q: %w", messageID, accountID, conversationID, ErrNotFound)
 	}

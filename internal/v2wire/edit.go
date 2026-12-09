@@ -23,6 +23,10 @@ var (
 	// ErrEditNotEditable reports that the target message cannot be edited
 	// (incoming, attachment, pending/failed send, or deleted).
 	ErrEditNotEditable = errors.New("message cannot be edited")
+
+	// ErrEditConflict reports that the message body changed concurrently before
+	// the outbound edit could be committed locally.
+	ErrEditConflict = sqlite.ErrEditConflict
 )
 
 type EditInput struct {
@@ -173,12 +177,14 @@ func EditMessageV2(
 		if delivery.State != sqlite.OutboxConfirmed && delivery.State != sqlite.OutboxStoreFailed {
 			return EditResult{}, fmt.Errorf("%w: message has not finished sending", ErrEditNotEditable)
 		}
-		if delivery.UpdatedAtMS > sentAtMS {
-			sentAtMS = delivery.UpdatedAtMS
+		if delivery.ConfirmedAtMS > sentAtMS {
+			sentAtMS = delivery.ConfirmedAtMS
 		}
 		if delivery.State == sqlite.OutboxStoreFailed && strings.TrimSpace(delivery.ResultRemoteID) != "" {
 			targetRemoteID = strings.TrimSpace(delivery.ResultRemoteID)
 		}
+	} else if target.LegacySendStatus != nil && bridge.IsNonEditableSendStatus(*target.LegacySendStatus) {
+		return EditResult{}, fmt.Errorf("%w: migrated message send status %q cannot be edited", ErrEditNotEditable, strings.TrimSpace(*target.LegacySendStatus))
 	}
 
 	replyTo, err := messaging.ResolveReplyRef(ctx, deps.V2, target)
@@ -218,7 +224,7 @@ func EditMessageV2(
 	// cancels right after dispatch (mirrors dispatch.go storageMutationContext).
 	mutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := repository.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, body); err != nil {
+	if err := repository.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body); err != nil {
 		if errors.Is(err, sqlite.ErrMessageDeleted) {
 			return EditResult{}, fmt.Errorf("%w: message was deleted while editing", ErrEditNotEditable)
 		}

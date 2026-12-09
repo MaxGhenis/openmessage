@@ -785,11 +785,17 @@ func writeHistory(
 		if legacy.Edited {
 			msgState = sqlite.MessageStateEdited
 		}
+		var legacySendStatus *string
+		if legacy.IsFromMe {
+			if status := strings.TrimSpace(legacy.Status); status != "" {
+				legacySendStatus = &status
+			}
+		}
 		projection := sqlite.MessageProjection{Message: sqlite.Message{
 			MessageID: messageID, ConversationID: conversation.V2ID,
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
 			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
-			ReplyToRemoteID: replyTo, State: msgState,
+			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
 			OccurredAtMS: legacy.TimestampMS,
 		}}
 		if strings.TrimSpace(legacy.MediaID) != "" {
@@ -876,6 +882,8 @@ func writeScheduled(
 		*clockMS = createdAt
 		state.scheduledMessages[localMessageID] = struct{}{}
 		if scheduled.Status == "sending" {
+			sendingStatus := "sending"
+			message.LegacySendStatus = &sendingStatus
 			if err := messages.ImportMessage(ctx, sqlite.MessageProjection{Message: message}); err != nil {
 				return fmt.Errorf("import ambiguous sending message %q: %w", scheduled.ID, err)
 			}

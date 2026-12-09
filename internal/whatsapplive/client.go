@@ -2216,10 +2216,17 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 	var store *db.Store
 	var onMessages func(string)
 	var onConversations func()
+	var ownPhone string
 	if b != nil {
+		b.mu.RLock()
 		store = b.store
 		onMessages = b.callbacks.OnMessagesChange
 		onConversations = b.callbacks.OnConversationsChange
+		cli := b.client
+		if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+			ownPhone = strings.TrimSpace(jidToPhone(*cli.Store.ID))
+		}
+		b.mu.RUnlock()
 	}
 	return store.EditPlatformMessage(db.PlatformEditParams{
 		ConversationID:        conversationID,
@@ -2233,11 +2240,8 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		NotEditableErr:        ErrEditNotEditable,
 		WindowExpiredErr:      ErrEditWindowExpired,
 		ResolveRemoteID: func(target *db.Message) (string, bool) {
-			if b != nil && b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
-				ownPhone := strings.TrimSpace(jidToPhone(*b.client.Store.ID))
-				if ownPhone != "" && strings.HasPrefix(strings.TrimSpace(target.SenderNumber), "+") && strings.TrimSpace(target.SenderNumber) != ownPhone {
-					return "", false
-				}
+			if ownPhone != "" && strings.HasPrefix(strings.TrimSpace(target.SenderNumber), "+") && strings.TrimSpace(target.SenderNumber) != ownPhone {
+				return "", false
 			}
 			id := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
 			return id, id != ""

@@ -357,6 +357,9 @@ func (a *v1API) writeEditError(w http.ResponseWriter, err error) {
 	case errors.Is(err, v2wire.ErrEditNotEditable):
 		httpError(w, err.Error(), http.StatusBadRequest)
 		return
+	case errors.Is(err, v2wire.ErrEditConflict):
+		httpError(w, err.Error(), http.StatusConflict)
+		return
 	case errors.Is(err, bridge.ErrCapabilityUnavailable):
 		httpError(w, err.Error(), http.StatusServiceUnavailable)
 		return

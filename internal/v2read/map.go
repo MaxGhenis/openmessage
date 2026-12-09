@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -355,8 +356,9 @@ func attachmentMediaVersion(attachment sqlite.MessageAttachment) string {
 // — never "failed" — because none of them is a settled failure and an
 // ambiguous send must not be shown as failed. store_failed reads "sent"
 // (the transport delivered; only the local record needs repair). Terminal
-// rejected/canceled read "failed". A message with no outbox row (received, or
-// pre-outbox) carries no status.
+// rejected/canceled read "failed". Migrated outgoing rows without an outbox
+// row preserve their carried legacy send status; incoming or non-migrated rows
+// with no outbox row carry no status.
 func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, string, error) {
 	if strings.TrimSpace(message.MessageID) == "" {
 		return "", 0, "", nil
@@ -370,6 +372,19 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		return "", 0, "", fmt.Errorf("map message %q send status: %w", message.MessageID, err)
 	}
 	if !ok {
+		if message.LegacySendStatus != nil {
+			raw := strings.TrimSpace(*message.LegacySendStatus)
+			if raw != "" {
+				switch {
+				case bridge.IsFailedSendStatus(raw):
+					return db.OutgoingSendStatusFailed, 0, "", nil
+				case bridge.IsSendingSendStatus(raw):
+					return db.OutgoingSendStatusSending, 0, "", nil
+				default:
+					return raw, 0, "", nil
+				}
+			}
+		}
 		return "", 0, "", nil
 	}
 	switch delivery.State {
@@ -377,8 +392,8 @@ func (s *Source) sendInfoForMessage(message sqlite.Message) (string, int64, stri
 		return db.OutgoingSendStatusSending, 0, "", nil
 	case sqlite.OutboxConfirmed, sqlite.OutboxStoreFailed:
 		sentAtMS := int64(0)
-		if delivery.UpdatedAtMS > message.OccurredAtMS {
-			sentAtMS = delivery.UpdatedAtMS
+		if delivery.ConfirmedAtMS > message.OccurredAtMS {
+			sentAtMS = delivery.ConfirmedAtMS
 		}
 		repairedRemoteID := ""
 		if delivery.State == sqlite.OutboxStoreFailed {

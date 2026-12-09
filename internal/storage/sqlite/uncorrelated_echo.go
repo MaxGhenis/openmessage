@@ -535,10 +535,15 @@ func (r *OutboxRepository) applyEchoPairTx(
 		if pair.intent.awaitsCaption() {
 			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
 		}
+		confirmedAtMS := pair.echo.occurredAtMS
+		if confirmedAtMS <= 0 {
+			confirmedAtMS = pair.echo.seenAtMS
+		}
 		outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 			AccountID:          accountID,
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
+			ConfirmedAtMS:      confirmedAtMS,
 		})
 		if err != nil {
 			return false, err
@@ -669,13 +674,14 @@ func (r *OutboxRepository) splitCaptionTx(
 			error_code = NULL,
 			error_detail = NULL,
 			next_attempt_at_ms = NULL,
+			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND kind = 'media'
 		  AND state = 'uncertain'
 		  AND result_remote_id IS NOT NULL
 		  AND result_remote_id <> transport_request_id
-	`, nowMS, outboxID); err != nil {
+	`, nowMS, nowMS, outboxID); err != nil {
 		return false, fmt.Errorf("settle outbox item %q on its caption's echo %q: %w", outboxID, echoRemoteID, err)
 	}
 	return true, nil

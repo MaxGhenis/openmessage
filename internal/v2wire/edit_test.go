@@ -330,8 +330,40 @@ func TestEditMessageV2UpdatesMessageAndEnforcesCapabilitiesAndConstraints(t *tes
 	if lastReq.Target.RemoteID != "wa-sf-remote-confirmed" {
 		t.Fatalf("store_failed Target.RemoteID = %q, want %q", lastReq.Target.RemoteID, "wa-sf-remote-confirmed")
 	}
+	// Migrated outgoing row carrying a failed legacy send status must be rejected.
+	failedStatus := "OUTGOING_FAILED"
+	projectV2TestMessage(t, store, sqlite.Message{
+		MessageID: "msg-wa-migrated-failed", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+		RemoteMessageID: "wa-migrated-fail-1", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "failed on legacy", LegacySendStatus: &failedStatus,
+		State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+	})
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-migrated-failed", Body: "retry via edit",
+	}); !errors.Is(err, ErrEditNotEditable) {
+		t.Fatalf("EditMessageV2(migrated failed) err = %v, want ErrEditNotEditable", err)
+	}
+
+	// Late ReconcileConfirm after MarkStoreFailed must keep SentAt at the first
+	// transport confirmation time rather than reopening an expired edit window.
+	laterMS := sfConfirmedMS + 30*60*1000
+	laterRepo, err := sqlite.NewOutboxRepository(store, func() time.Time { return time.UnixMilli(laterMS) })
+	if err != nil {
+		t.Fatalf("NewOutboxRepository(later): %v", err)
+	}
+	if _, err := laterRepo.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID: "account-whatsapp", TransportRequestID: "req-wa-sf", ResultRemoteID: "wa-sf-remote-confirmed",
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(store_failed): %v", err)
+	}
+	if _, err := EditMessageV2(context.Background(), deps, EditInput{
+		ConversationID: "conv-wa", MessageID: "msg-wa-storefailed", Body: "after late reconcile",
+	}); err != nil {
+		t.Fatalf("EditMessageV2(after late reconcile) error = %v", err)
+	}
+	lastReq = sender.requests[len(sender.requests)-1]
 	if lastReq.Target.SentAt.UnixMilli() != sfConfirmedMS {
-		t.Fatalf("store_failed Target.SentAt = %d, want %d", lastReq.Target.SentAt.UnixMilli(), sfConfirmedMS)
+		t.Fatalf("post-reconcile Target.SentAt = %d, want first confirmation %d (not repair time %d)", lastReq.Target.SentAt.UnixMilli(), sfConfirmedMS, laterMS)
 	}
 }
 
@@ -493,6 +525,46 @@ func TestEditMessageV2ConcurrencyAndFailureModes(t *testing.T) {
 		}
 		if got.Body != lastWire {
 			t.Fatalf("DB body = %q diverged from last wire edit %q", got.Body, lastWire)
+		}
+	})
+
+	t.Run("concurrent phone edit during transport dispatch triggers ErrEditConflict", func(t *testing.T) {
+		projectV2TestMessage(t, store, sqlite.Message{
+			MessageID: "msg-cas", ConversationID: "conv-wa", AccountID: "account-whatsapp",
+			RemoteMessageID: "wa-cas-1", Direction: sqlite.MessageDirectionOutgoing,
+			Body: "initial body", State: sqlite.MessageStateActive, OccurredAtMS: nowMS,
+		})
+		if _, err := repo.AppendInbox(context.Background(), sqlite.InboxRecord{
+			InboxID: "inbox-phone-edit", AccountID: "account-whatsapp",
+			Generation: 1, DedupeKey: "phone-edit-1", Codec: "test.frame", CodecVersion: 1,
+			Payload: []byte("edit"), ReceivedAtMS: nowMS + 1,
+		}); err != nil {
+			t.Fatalf("AppendInbox(phone edit): %v", err)
+		}
+		sender := &hookEditSender{
+			onSend: func(bridge.EditRequest) {
+				if _, err := repo.ApplyMessageMutation(
+					context.Background(), "account-whatsapp", "conv-wa", "wa-cas-1", "edit", "phone edit", "inbox-phone-edit",
+				); err != nil {
+					t.Errorf("ApplyMessageMutation(phone edit): %v", err)
+				}
+			},
+		}
+		deps := NativeDeps{
+			V2: store,
+			Registry: editTestRegistry{
+				caps:   map[string]bridge.CapabilitySet{"account-whatsapp": {TextSend: true, EditMessage: true}},
+				sender: sender,
+			},
+		}
+		if _, err := EditMessageV2(context.Background(), deps, EditInput{
+			ConversationID: "conv-wa", MessageID: "msg-cas", Body: "laptop edit",
+		}); !errors.Is(err, ErrEditConflict) {
+			t.Fatalf("EditMessageV2(concurrent phone edit) err = %v, want ErrEditConflict", err)
+		}
+		got, err := repo.GetMessage(context.Background(), "msg-cas")
+		if err != nil || got.Body != "phone edit" || got.State != sqlite.MessageStateEdited {
+			t.Fatalf("stored message after conflict = %+v, err=%v; want \"phone edit\"", got, err)
 		}
 	})
 }

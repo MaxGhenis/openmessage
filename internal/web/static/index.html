@@ -14403,7 +14403,7 @@ body::after {
     if ($scheduleBtn) {
       const canScheduleText = hasText && conversationSupportsOutbound(activeConversation);
       const canScheduleMedia = hasMedia && conversationSupportsMediaOutbound(activeConversation);
-      $scheduleBtn.disabled = !activeConversation || (!canScheduleText && !canScheduleMedia);
+      $scheduleBtn.disabled = !activeConversation || composeSendInFlight || (!canScheduleText && !canScheduleMedia);
     }
   }
 
@@ -14466,8 +14466,11 @@ body::after {
       ) {
         return;
       }
-      const liveMatch = loadedMessages.find(m => messageIDString(m) === messageIDString(editable)) || editable;
-      startEditingMessage(liveMatch);
+      const liveEditable = latestEditableMessage(activeConversation, loadedMessages);
+      if (!liveEditable) {
+        return;
+      }
+      startEditingMessage(liveEditable);
     } catch (err) {
       console.error('Failed to resolve latest editable message from thread tail:', err);
     }
@@ -14550,13 +14553,17 @@ body::after {
       return;
     }
 
-    if (state.v2Primary === true) {
-      const sendConvoId = activeConvoId;
-      const rawText = $composeInput.value;
-      const scheduledFile = pendingFile ? pendingFile.file : null;
-      const scheduledReply = replyToMsg;
-      const replyId = scheduledReply ? scheduledReply.MessageID : '';
-      try {
+    composeSendInFlight = true;
+    clearThreadFeedback();
+    refreshComposeRouteUI();
+    autoResize();
+    try {
+      if (state.v2Primary === true) {
+        const sendConvoId = activeConvoId;
+        const rawText = $composeInput.value;
+        const scheduledFile = pendingFile ? pendingFile.file : null;
+        const scheduledReply = replyToMsg;
+        const replyId = scheduledReply ? scheduledReply.MessageID : '';
         const intent = scheduledV2Intent(sendConvoId, sendAt, text, scheduledFile, replyId);
         if (hasMedia) {
           await submitV2Media(sendConvoId, scheduledFile, text, replyId, intent.key, sendAt);
@@ -14570,18 +14577,13 @@ body::after {
         settleScheduledCompose(sendConvoId, rawText, scheduledFile, scheduledReply, sendAt);
         loadOutboxRows();
         return;
-      } catch (err) {
-        showThreadFeedback(err.message || 'Failed to schedule message.');
-        return;
       }
-    }
 
-    const sendConvoId = activeConvoId;
-    const rawText = $composeInput.value;
-    const scheduledFile = hasMedia ? pendingFile.file : null;
-    const scheduledReply = replyToMsg;
-    const replyId = scheduledReply ? scheduledReply.MessageID : '';
-    try {
+      const sendConvoId = activeConvoId;
+      const rawText = $composeInput.value;
+      const scheduledFile = hasMedia ? pendingFile.file : null;
+      const scheduledReply = replyToMsg;
+      const replyId = scheduledReply ? scheduledReply.MessageID : '';
       if (hasMedia) {
         const form = new FormData();
         form.append('conversation_id', sendConvoId);
@@ -14607,6 +14609,10 @@ body::after {
       }
     } catch (err) {
       showThreadFeedback(err.message || 'Failed to schedule message.');
+    } finally {
+      composeSendInFlight = false;
+      refreshComposeRouteUI();
+      autoResize();
     }
   }
 

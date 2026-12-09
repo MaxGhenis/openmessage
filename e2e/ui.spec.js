@@ -6803,4 +6803,85 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
   await expect(compose).toHaveValue(latestTailMsg);
   await compose.press('Escape');
+
+  // 5. Centered search ArrowUp re-picks from the reloaded tail if a newer message arrived before reload completes.
+  const newerDuringReloadMsg = `Signal even newer tail ${Date.now()}`;
+  let tailFetchCount = 0;
+  await page.route('**/messages-around?**', async route => {
+    const resp = await route.fetch();
+    const list = await resp.json();
+    const filtered = Array.isArray(list)
+      ? list.filter(m => m && m.Body !== latestTailMsg && m.Body !== newerDuringReloadMsg)
+      : list;
+    await route.fulfill({ response: resp, json: filtered });
+  });
+  await page.route('**/messages?limit=*', async route => {
+    tailFetchCount += 1;
+    if (tailFetchCount === 1) {
+      const resp = await route.fetch();
+      await route.fulfill({ response: resp });
+      await request.post('/_e2e/messages', {
+        data: {
+          conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+          body: newerDuringReloadMsg,
+          is_from_me: true,
+          sender_name: 'Me',
+          timestamp_ms: nowMS + 10_000,
+          status: 'sent',
+        },
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await page.unroute('**/messages-around?**');
+  await compose.click();
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(newerDuringReloadMsg);
+  await page.unroute('**/messages?limit=*');
+  await compose.press('Escape');
+
+  // 6. Scheduling an attachment sets composeSendInFlight so Edit cannot stash and later resurrect the scheduled file.
+  await page.locator('#file-input').setInputFiles({
+    name: 'scheduled-once.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==', 'base64'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  let markScheduleStarted;
+  const scheduleStarted = new Promise(resolve => { markScheduleStarted = resolve; });
+  let releaseSchedule;
+  const scheduleGate = new Promise(resolve => { releaseSchedule = resolve; });
+  await page.route('**/api/v1/outbox/media', async route => {
+    markScheduleStarted();
+    await scheduleGate;
+    const resp = await route.fetch();
+    await route.fulfill({ response: resp });
+  });
+  await page.locator('#schedule-btn').click();
+  await page.locator('.context-menu-item[data-action="sched:9"]').click();
+  await scheduleStarted;
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  const newerSentEl = page.locator('#messages-area .msg.sent').filter({ hasText: newerDuringReloadMsg });
+  await newerSentEl.hover();
+  await newerSentEl.locator('.action-edit').click({ force: true });
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  releaseSchedule();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await page.unroute('**/api/v1/outbox/media');
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await compose.press('Escape');
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
 });

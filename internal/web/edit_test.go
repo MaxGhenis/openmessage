@@ -178,9 +178,13 @@ func (a *v2EditHarnessAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 type v2EditableHarnessAdapter struct {
 	*v2EditHarnessAdapter
 	editErr error
+	onEdit  func(bridge.EditRequest)
 }
 
 func (a *v2EditableHarnessAdapter) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	if a.onEdit != nil {
+		a.onEdit(req)
+	}
 	a.edited = append(a.edited, req)
 	if a.editErr != nil {
 		return bridge.SendResult{}, a.editErr
@@ -328,6 +332,27 @@ func TestV2PrimaryEditEndpointUpdatesV2StoreAndCapabilities(t *testing.T) {
 	if unwiredCode != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/edit v2 unavailable lease = %d, want 503", unwiredCode)
 	}
+
+	// Concurrent phone edit during transport dispatch must return 409 Conflict without overwriting.
+	if _, err := repo.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: "inbox-web-conflict", AccountID: "wa-1",
+		Generation: 1, DedupeKey: "web-conflict-1", Codec: "test.frame", CodecVersion: 1,
+		Payload: []byte("edit"), ReceivedAtMS: nowMS + 1,
+	}); err != nil {
+		t.Fatalf("AppendInbox(conflict): %v", err)
+	}
+	waAdapter.onEdit = func(bridge.EditRequest) {
+		if _, err := repo.ApplyMessageMutation(
+			context.Background(), "wa-1", "conv-wa", "remote-wa-1", "edit", "phone edited", "inbox-web-conflict",
+		); err != nil {
+			t.Errorf("ApplyMessageMutation(phone edit): %v", err)
+		}
+	}
+	conflictCode, _ := postJSONTo(t, handler, "/api/edit", `{"conversation_id":"conv-wa","message_id":"m-wa","body":"stale web edit"}`)
+	if conflictCode != http.StatusConflict {
+		t.Fatalf("POST /api/edit v2 concurrent conflict = %d, want 409", conflictCode)
+	}
+	waAdapter.onEdit = nil
 
 	// Regression: V2Primary must ignore legacy edit callbacks and require an enabled live v2 account in /api/status.
 	v2NoSignalHandler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{
