@@ -1350,16 +1350,15 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(page.locator('#compose-emoji-grid button[data-emoji="🥳"]')).toBeVisible();
   await expect(page.locator('#compose-emoji-grid button[data-emoji="🎉"]')).toBeVisible();
   await expect(page.locator('#compose-emoji-grid button[data-emoji="😀"]')).toBeHidden();
-  await search.press('Enter');
-  await expect(input).toHaveValue('🥳');
-  await expect(panel).toHaveClass(/show/);
-  await expect(input).toBeFocused();
-  await search.evaluate((el) => {
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: true }));
-  });
-  await input.evaluate((el) => {
-    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: true }));
-  });
+  try {
+    await page.keyboard.down('Enter');
+    await expect(input).toHaveValue('🥳');
+    await expect(panel).toHaveClass(/show/);
+    await expect(input).toBeFocused();
+    await page.keyboard.down('Enter');
+  } finally {
+    await page.keyboard.up('Enter');
+  }
   await expect(input).toHaveValue('🥳');
   await expect(panel).toHaveClass(/show/);
 
@@ -1614,15 +1613,108 @@ test('compose emoji drawer handles IME composition without misfiring', async ({ 
   await expect(panel).toHaveClass(/show/);
   await input.focus();
 
-  // Right-clicking or Ctrl-clicking an emoji does not arm the pointer guard.
+  // Touchstart on an emoji button arms the pointer guard while held, then clears on touchend.
   await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
-    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 2 }));
-    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 2 }));
-    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
-    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+    el.dispatchEvent(new Event('touchstart', { bubbles: true }));
+  });
+  await page.keyboard.type('a');
+  await expect(panel).toHaveClass(/show/);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('touchend', { bubbles: true }));
+    return new Promise((resolve) => setTimeout(resolve, 0));
   });
   await page.keyboard.type('x');
   await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Right-click (button: 2) and Apple Ctrl+click do not arm the pointer guard; non-Apple Ctrl+click does.
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 2 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 2 }));
+  });
+  await page.keyboard.type('x');
+  await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
+    try {
+      Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+    } finally {
+      delete navigator.platform;
+    }
+  });
+  await page.keyboard.type('x');
+  await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
+    try {
+      Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64', configurable: true });
+      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+    } finally {
+      delete navigator.platform;
+    }
+  });
+  await page.keyboard.type('a');
+  await expect(panel).toHaveClass(/show/);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, ctrlKey: true }));
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, ctrlKey: true }));
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await page.keyboard.type('x');
+  await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Native Chrome mouse-press IME commit (compositionend + commit input before pointerdown while button is hovered)
+  // defers closing long enough for pointerdown/click to cancel the close, insert the emoji, and keep the drawer open.
+  const partyPopper = page.locator('#compose-emoji-grid button[data-emoji="🎉"]');
+  await partyPopper.hover();
+  await input.evaluate((el) => {
+    el.value = 'あ';
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'あ' }));
+    const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: 'あ' });
+    Object.defineProperty(evt, 'inputType', { value: 'insertFromComposition' });
+    el.dispatchEvent(evt);
+  });
+  await expect(panel).toHaveClass(/show/);
+  await partyPopper.click();
+  await expect(panel).toHaveClass(/show/);
+  await expect(input).toHaveValue('あ🎉');
+  await page.waitForTimeout(220);
+  await expect(panel).toHaveClass(/show/);
+
+  // Hovering an emoji button during keyboard-only IME commit still closes the drawer after the brief deferral.
+  await input.fill('');
+  await expect(panel).not.toHaveClass(/show/);
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+  await partyPopper.hover();
+  await input.evaluate((el) => {
+    el.value = 'あ';
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'あ' }));
+    const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: 'あ' });
+    Object.defineProperty(evt, 'inputType', { value: 'insertFromComposition' });
+    el.dispatchEvent(evt);
+  });
+  await expect(panel).not.toHaveClass(/show/);
+  await input.hover();
   await input.fill('');
   await btn.click();
   await expect(panel).toHaveClass(/show/);

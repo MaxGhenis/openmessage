@@ -14257,13 +14257,46 @@ body::after {
 
   let composeEmojiPointerActive = false;
   let composeEmojiPointerClearTimer = 0;
+  let pendingHoverEmojiCloseTimer = 0;
   let insertingComposeEmoji = false;
+
+  function isApplePlatform() {
+    return /Mac|iPhone|iPad|iPod/i.test((typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '');
+  }
+
+  function isComposeEmojiPrimaryPointer(e) {
+    return e.button === 0 && !(e.ctrlKey && isApplePlatform());
+  }
+
+  function isComposeEmojiButtonHovered() {
+    return !!($composeEmojiPanel && $composeEmojiPanel.classList.contains('show') &&
+      $composeEmojiPanel.querySelector('#compose-emoji-grid button:hover'));
+  }
+
+  function clearPendingHoverEmojiClose() {
+    if (pendingHoverEmojiCloseTimer) {
+      clearTimeout(pendingHoverEmojiCloseTimer);
+      pendingHoverEmojiCloseTimer = 0;
+    }
+  }
+
+  function scheduleHoverEmojiClose() {
+    clearPendingHoverEmojiClose();
+    pendingHoverEmojiCloseTimer = setTimeout(() => {
+      pendingHoverEmojiCloseTimer = 0;
+      if ($composeEmojiPanel && $composeEmojiPanel.classList.contains('show') &&
+          !composeEmojiPointerActive && !insertingComposeEmoji) {
+        closeComposeEmojiPanel();
+      }
+    }, 150);
+  }
 
   function setComposeEmojiPointerGuard(active) {
     if (composeEmojiPointerClearTimer) {
       clearTimeout(composeEmojiPointerClearTimer);
       composeEmojiPointerClearTimer = 0;
     }
+    clearPendingHoverEmojiClose();
     composeEmojiPointerActive = !!active;
   }
 
@@ -14283,11 +14316,17 @@ body::after {
   window.addEventListener('pointerup', scheduleClearComposeEmojiPointerGuard, true);
   window.addEventListener('pointercancel', scheduleClearComposeEmojiPointerGuard, true);
   window.addEventListener('mouseup', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('touchend', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('touchcancel', scheduleClearComposeEmojiPointerGuard, true);
   window.addEventListener('blur', clearComposeEmojiPointerGuard);
 
   $composeInput.addEventListener('compositionend', (e) => {
     if (composeEmojiPointerActive || insertingComposeEmoji) return;
     if (e.data && e.data.length > 0) {
+      if (isComposeEmojiButtonHovered()) {
+        scheduleHoverEmojiClose();
+        return;
+      }
       closeComposeEmojiPanel();
     }
   });
@@ -14295,14 +14334,19 @@ body::after {
     rememberActiveComposeText();
     autoResize();
     if (composeEmojiPointerActive || insertingComposeEmoji) return;
+    if (pendingHoverEmojiCloseTimer) return;
+    if (e.inputType === 'insertFromComposition' && isComposeEmojiButtonHovered()) {
+      scheduleHoverEmojiClose();
+      return;
+    }
     if (!e.isComposing && e.inputType !== 'deleteCompositionText' && e.inputType !== 'insertCompositionText') {
       closeComposeEmojiPanel();
     }
   });
   $composeInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.repeat && !e.isComposing && e.keyCode !== 229) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      sendMessage();
+      if (!e.repeat) sendMessage();
     }
   });
   $sendBtn.addEventListener('click', sendMessage);
@@ -14897,13 +14941,18 @@ body::after {
         }
       });
     }
+    $composeEmojiPanel.addEventListener('touchstart', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+      }
+    }, { passive: true });
     $composeEmojiPanel.addEventListener('pointerdown', (e) => {
-      if (e.button === 0 && !e.ctrlKey && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+      if (isComposeEmojiPrimaryPointer(e) && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
         setComposeEmojiPointerGuard(true);
       }
     });
     $composeEmojiPanel.addEventListener('mousedown', (e) => {
-      if (e.button === 0 && !e.ctrlKey && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+      if (isComposeEmojiPrimaryPointer(e) && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
         setComposeEmojiPointerGuard(true);
         e.preventDefault();
       }
