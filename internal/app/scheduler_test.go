@@ -172,11 +172,21 @@ func TestStartStopScheduler(t *testing.T) {
 		t.Fatal("scheduler did not run initial catch-up tick")
 	}
 
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
 	stopped := make(chan struct{})
 	go func() {
 		a.StopScheduler()
 		close(stopped)
 	}()
+
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not close schedulerStop")
+	}
 
 	select {
 	case <-stopped:
@@ -232,11 +242,23 @@ func TestStopSchedulerSkipsRemainingDueBatch(t *testing.T) {
 		t.Fatal("scheduler did not start sending first due message")
 	}
 
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
 	stopped := make(chan struct{})
 	go func() {
 		a.StopScheduler()
 		close(stopped)
 	}()
+
+	// Wait until StopScheduler has closed schedulerStop so release is
+	// deterministically ordered after the stop signal.
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopScheduler did not close schedulerStop")
+	}
 
 	select {
 	case <-stopped:
@@ -302,11 +324,21 @@ func TestAppCloseStopsScheduler(t *testing.T) {
 		t.Fatal("scheduler did not run initial tick")
 	}
 
+	a.schedulerMu.Lock()
+	stopCh := a.schedulerStop
+	a.schedulerMu.Unlock()
+
 	closed := make(chan struct{})
 	go func() {
 		a.Close()
 		close(closed)
 	}()
+
+	select {
+	case <-stopCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("App.Close did not close schedulerStop")
+	}
 
 	// If App.Close skipped StopScheduler, it would return immediately and
 	// close the store underneath the in-flight send.

@@ -62,6 +62,9 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 			myName = v
 		}
 		imp := &importer.IMessage{DBPath: dbPath, MyName: myName}
+		if hasFlag(args, "--full") {
+			imp.SinceMS = -1
+		}
 		result, err := imp.ImportFromDB(a.Store)
 		if err != nil {
 			return fmt.Errorf("import imessage: %w", err)

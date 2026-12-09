@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,8 +17,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// macOS Core Data epoch: 2001-01-01 00:00:00 UTC in Unix seconds.
-const coreDataEpoch = 978307200
+const (
+	// macOS Core Data epoch: 2001-01-01 00:00:00 UTC in Unix seconds.
+	coreDataEpoch         = 978307200
+	imessageOverlapWindow = 5 * 60 * 1000 // 5 minutes in milliseconds
+)
 
 // IMessage imports messages from the macOS Messages chat.db.
 // Requires Full Disk Access to read ~/Library/Messages/chat.db.
@@ -26,14 +30,33 @@ type IMessage struct {
 	DBPath string
 	// MyName is the display name for outgoing messages (default "Me").
 	MyName string
+	// SinceMS limits import to messages at or after this Unix millisecond timestamp.
+	// When zero, auto-detects the latest imported iMessage timestamp from the
+	// store and imports messages within a 5-minute overlap window. Negative
+	// forces a full import.
+	SinceMS int64
 }
 
-// ImportFromDB reads the iMessage database and imports all messages.
+// ImportFromDB reads the iMessage database and imports new or changed messages.
+// When SinceMS is 0, it auto-detects the latest imported iMessage timestamp
+// from the store and only imports messages within a 5-minute overlap window.
 func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	dbPath := im.DBPath
 	if dbPath == "" {
 		home, _ := os.UserHomeDir()
 		dbPath = filepath.Join(home, "Library", "Messages", "chat.db")
+	}
+
+	sinceMS := im.SinceMS
+	if sinceMS < 0 {
+		sinceMS = 0
+	} else if sinceMS == 0 {
+		if latest, err := store.LatestTimestamp("imessage"); err == nil && latest > 0 {
+			sinceMS = latest - imessageOverlapWindow
+			if sinceMS < 0 {
+				sinceMS = 0
+			}
+		}
 	}
 
 	chatDB, err := sql.Open("sqlite", dbPath+"?mode=ro")
@@ -45,8 +68,8 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 
 	result := &ImportResult{}
 
-	// Get all chats (conversations)
-	chats, err := im.loadChats(chatDB)
+	// Get chats active in the import window.
+	chats, err := im.loadChats(chatDB, sinceMS)
 	if err != nil {
 		return nil, fmt.Errorf("load chats: %w", err)
 	}
@@ -55,21 +78,45 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		convID := "imessage:" + chat.guid
 
 		participants, _ := json.Marshal(chat.participants)
-		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convID,
-			Name:           chat.displayName,
-			IsGroup:        chat.isGroup,
-			Participants:   string(participants),
-			LastMessageTS:  chat.lastMessageTS,
-			SourcePlatform: "imessage",
-		}); err != nil {
+		participantsJSON := string(participants)
+		existingConv, err := store.GetConversation(convID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", chat.guid, err))
 			continue
 		}
-		result.ConversationsCreated++
+		if existingConv == nil {
+			if err := store.UpsertConversation(&db.Conversation{
+				ConversationID: convID,
+				Name:           chat.displayName,
+				IsGroup:        chat.isGroup,
+				Participants:   participantsJSON,
+				LastMessageTS:  chat.lastMessageTS,
+				SourcePlatform: "imessage",
+			}); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", chat.guid, err))
+				continue
+			}
+			result.ConversationsCreated++
+		} else {
+			if existingConv.Name != chat.displayName ||
+				existingConv.IsGroup != chat.isGroup ||
+				existingConv.Participants != participantsJSON ||
+				existingConv.SourcePlatform != "imessage" {
+				if err := store.UpdateConversationMetadata(convID, chat.displayName, chat.isGroup, participantsJSON, "imessage"); err != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", chat.guid, err))
+					continue
+				}
+			}
+			if chat.lastMessageTS > existingConv.LastMessageTS {
+				if err := store.UpdateConversationTimestamp(convID, chat.lastMessageTS); err != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", chat.guid, err))
+					continue
+				}
+			}
+		}
 
-		// Import messages for this chat
-		msgs, err := im.loadMessages(chatDB, chat.rowID)
+		// Import messages for this chat within the window.
+		msgs, err := im.loadMessages(chatDB, chat.rowID, sinceMS)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("messages for %s: %v", chat.guid, err))
 			continue
@@ -87,6 +134,23 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				IsFromMe:       m.isFromMe,
 				SourcePlatform: "imessage",
 				SourceID:       m.guid,
+			}
+
+			existing, err := store.GetMessageByID(msg.MessageID)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", m.guid, err))
+				continue
+			}
+			if existing != nil &&
+				existing.ConversationID == msg.ConversationID &&
+				existing.Body == msg.Body &&
+				existing.TimestampMS == msg.TimestampMS &&
+				existing.SenderName == msg.SenderName &&
+				existing.SenderNumber == msg.SenderNumber &&
+				existing.IsFromMe == msg.IsFromMe &&
+				existing.Status == msg.Status {
+				result.MessagesDuplicate++
+				continue
 			}
 
 			if err := store.UpsertMessage(msg); err != nil {
@@ -122,16 +186,23 @@ type imessageMessage struct {
 	isFromMe    bool
 }
 
-func (im *IMessage) loadChats(chatDB *sql.DB) ([]imessageChat, error) {
-	rows, err := chatDB.Query(`
+func (im *IMessage) loadChats(chatDB *sql.DB, sinceMS int64) ([]imessageChat, error) {
+	query := `
 		SELECT c.ROWID, c.guid, c.display_name, c.style,
 			COALESCE(MAX(m.date), 0) as last_date
 		FROM chat c
 		LEFT JOIN chat_message_join cmj ON c.ROWID = cmj.chat_id
 		LEFT JOIN message m ON cmj.message_id = m.ROWID
 		GROUP BY c.ROWID
-		ORDER BY last_date DESC
-	`)
+	`
+	var args []any
+	if sinceMS > 0 {
+		query += ` HAVING COALESCE(MAX(m.date), 0) >= ?`
+		args = append(args, msToCoreDataNS(sinceMS))
+	}
+	query += ` ORDER BY last_date DESC`
+
+	rows, err := chatDB.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -202,8 +273,8 @@ func (im *IMessage) loadChatParticipants(chatDB *sql.DB, chatRowID int) []map[st
 	return participants
 }
 
-func (im *IMessage) loadMessages(chatDB *sql.DB, chatRowID int) ([]imessageMessage, error) {
-	rows, err := chatDB.Query(`
+func (im *IMessage) loadMessages(chatDB *sql.DB, chatRowID int, sinceMS int64) ([]imessageMessage, error) {
+	query := `
 		SELECT m.guid, COALESCE(m.text, ''), m.attributedBody, m.date, m.is_from_me,
 			COALESCE(h.id, '') as handle_id,
 			COALESCE(h.uncanonicalized_id, h.id, '') as handle_display
@@ -211,8 +282,15 @@ func (im *IMessage) loadMessages(chatDB *sql.DB, chatRowID int) ([]imessageMessa
 		JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
 		LEFT JOIN handle h ON m.handle_id = h.ROWID
 		WHERE cmj.chat_id = ?
-		ORDER BY m.date ASC
-	`, chatRowID)
+	`
+	args := []any{chatRowID}
+	if sinceMS > 0 {
+		query += ` AND m.date >= ?`
+		args = append(args, msToCoreDataNS(sinceMS))
+	}
+	query += ` ORDER BY m.date ASC`
+
+	rows, err := chatDB.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -309,4 +387,11 @@ func coreDataToMS(date int64) int64 {
 	}
 	secs := date / 1_000_000_000
 	return (secs + coreDataEpoch) * 1000
+}
+
+func msToCoreDataNS(ms int64) int64 {
+	if ms <= coreDataEpoch*1000 {
+		return 0
+	}
+	return (ms - coreDataEpoch*1000) * 1_000_000
 }
