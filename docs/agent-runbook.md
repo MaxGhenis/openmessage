@@ -3217,8 +3217,8 @@ gets only the WAL cap.
 
 - **New legacy stores use incremental auto-vacuum.** `db.New` sets
   `auto_vacuum=INCREMENTAL` before the switch to WAL, which writes the first
-  page and fixes the mode. An existing store keeps its mode: SQLite changes
-  it only during a VACUUM.
+  page and fixes the mode. An existing store keeps its mode: SQLite turns
+  auto-vacuum on for a store that already has pages only during a VACUUM.
 - **The daemon returns an incremental store's free pages.** The legacy
   free-page reclaimer (`cmd/legacy_free_pages.go`) runs only in the daemon
   (`serve` with transports, not demo). Its first pass comes 3 minutes after
@@ -3239,17 +3239,21 @@ gets only the WAL cap.
 `openmessage compact` reports the store's main file, free pages, WAL and
 auto-vacuum mode, and what `--apply` would need. It only reads, so it can run
 beside the app. With no write-ahead log it reads the counts from the database
-header. Beside a WAL it reads through SQLite with the `-shm` opened
-read-only, so the app's latest commits count, and it never writes to the
-store, the `-wal` or the `-shm`. (If the app quits at that moment, SQLite can
-leave an empty `-wal`, as quitting can.) It stops (exit 3) when a nonempty
-`-wal` has no `-shm`, as after an unclean shutdown or a copy, when a `-wal` or
-`-shm` is not a regular file, or when
+header. Beside a WAL it reads through SQLite with the `-shm` opened read-only,
+so the app's latest commits count, and it never writes to the store, the
+`-wal` or the `-shm`. (If the app quits at that moment, SQLite can leave an
+empty `-wal`, as quitting can.) It stops (exit 3) when a nonempty `-wal` has
+no `-shm`, as after an unclean shutdown or a copy, or when
 `messages.db-journal` holds an interrupted write: open and quit the app once,
-then run it again. It also stops when `messages.db` holds less than one
-SQLite page (512 bytes), as after an interrupted copy, because SQLite deletes
-a `-wal` beside a main file it takes for empty: keep the `-wal` and restore
-the store from a backup.
+then run it again. It stops too when a `-wal` or `-shm` is not a regular file,
+such as a symlink or a FIFO. Don't open the app then: it would change the mode
+of the file a symlink points to, and SQLite refuses a symlinked `-wal` or
+`-shm` and fails, or can block, on a FIFO. Remove a FIFO. Replace a symlink
+with a copy of the file it points to when that file is this store's own
+regular `-wal` or `-shm`, and remove any other symlink. It also stops when
+`messages.db` holds less than one SQLite page (512 bytes), as after an
+interrupted copy, because SQLite deletes a `-wal` beside a main file it takes
+for empty: keep the `-wal` and restore the store from a backup.
 
 ```
 OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage" openmessage compact
@@ -3284,9 +3288,11 @@ order, it:
 5. runs `VACUUM` into incremental auto-vacuum, then a TRUNCATE checkpoint,
    which shrinks the main file to its live pages and empties the WAL. A store
    without auto-vacuum changes mode within that `VACUUM`; a FULL store
-   changes right after it commits. Either way a failed `VACUUM` leaves the
-   mode as it was, but a failure after it, such as in the checkpoint, exits 6
-   with the store already rewritten in the new mode;
+   changes right after it commits. Either way a `VACUUM` that fails before
+   its rewrite commits leaves the store and its mode as they were. A failure
+   after the rewrite commits, such as in a FULL store's mode switch or the
+   checkpoint, exits 6 with the store already rewritten; a failed switch
+   leaves it FULL;
 6. digests the rewritten store once more against the verified backup, stops
    (exit 5) if any table changed, and runs `quick_check`.
 
