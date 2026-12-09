@@ -47,8 +47,8 @@
   --shadow-soft: 0 24px 48px rgba(0, 0, 0, 0.24);
   --shadow-glow: 0 0 40px rgba(92, 124, 255, 0.08);
   color-scheme: dark;
-  --scrollbar-thumb: rgba(148, 163, 184, 0.36);
-  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.56);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.58);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.75);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -2874,8 +2874,8 @@ body::after {
     --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
     --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
     color-scheme: light;
-    --scrollbar-thumb: rgba(15, 23, 42, 0.24);
-    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.40);
+    --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
   .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
@@ -14287,15 +14287,17 @@ body::after {
     }
   }
 
-  function observeWidthResize(el, onWidthChange) {
+  function observeWidthResize(el, onWidthChange, box = 'border-box') {
     if (typeof ResizeObserver !== 'function' || !el) return;
     let lastWidth = 0;
     let pendingFrame = 0;
+    const isContentBox = box === 'content-box';
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const inlineSize = entry.borderBoxSize?.[0]?.inlineSize;
-      const nextWidth = Math.round(typeof inlineSize === 'number' ? inlineSize : el.offsetWidth);
+      const boxSize = isContentBox ? entry.contentBoxSize?.[0]?.inlineSize : entry.borderBoxSize?.[0]?.inlineSize;
+      const fallback = isContentBox ? (entry.contentRect?.width ?? el.clientWidth) : el.offsetWidth;
+      const nextWidth = Math.round(typeof boxSize === 'number' ? boxSize : fallback);
       if (nextWidth > 0 && nextWidth !== lastWidth) {
         lastWidth = nextWidth;
         if (pendingFrame) return;
@@ -14305,16 +14307,30 @@ body::after {
         });
       }
     });
-    observer.observe(el);
+    observer.observe(el, { box });
+  }
+
+  function autosizeMountedDrafts() {
+    if (!$messagesArea) return;
+    const draftInputs = $messagesArea.querySelectorAll('textarea.draft-text');
+    if (!draftInputs.length) return;
+    const prevScrollTop = $messagesArea.scrollTop;
+    draftInputs.forEach(autosizeDraftTextarea);
+    $messagesArea.scrollTop = prevScrollTop;
   }
 
   observeWidthResize($composeInput, () => {
     if ($composeInput.value) autoResize();
   });
 
-  observeWidthResize($messagesArea, () => {
-    $messagesArea.querySelectorAll('textarea.draft-text').forEach(autosizeDraftTextarea);
-  });
+  observeWidthResize($messagesArea, autosizeMountedDrafts, 'content-box');
+
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(() => {
+      if ($composeInput && $composeInput.value) autoResize();
+      autosizeMountedDrafts();
+    });
+  }
 
   $composeInput.addEventListener('input', () => {
     rememberActiveComposeText();

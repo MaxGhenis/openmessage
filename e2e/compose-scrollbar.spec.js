@@ -55,12 +55,38 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
         collectRules(sheet.cssRules);
       } catch {}
     }
+    const parseColor = (str) => {
+      const m = String(str).match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1] : null;
+    };
+    const contrastOverSurface = (fgStr, bgStr) => {
+      const fg = parseColor(fgStr);
+      const bg = parseColor(bgStr);
+      if (!fg || !bg) return 0;
+      const a = fg[3];
+      const blended = [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+      const lum = ([r, g, b]) => {
+        const c = [r, g, b].map(v => {
+          const n = v / 255;
+          return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const l1 = lum(blended);
+      const l2 = lum(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const thumb = root.getPropertyValue('--scrollbar-thumb').trim();
+    const thumbHover = root.getPropertyValue('--scrollbar-thumb-hover').trim();
+    const surfaceBg = cs.backgroundColor;
     return {
       rootColorScheme: root.colorScheme,
       inputColorScheme: cs.colorScheme,
       draftColorScheme: draftCs ? draftCs.colorScheme : null,
-      thumb: root.getPropertyValue('--scrollbar-thumb').trim(),
-      thumbHover: root.getPropertyValue('--scrollbar-thumb-hover').trim(),
+      thumb,
+      thumbHover,
+      thumbContrast: contrastOverSurface(thumb, surfaceBg),
+      thumbHoverContrast: contrastOverSurface(thumbHover, surfaceBg),
       scrollbarWidth: cs.scrollbarWidth,
       scrollbarColor: cs.scrollbarColor,
       supportsWebkitScrollbar: CSS.supports('selector(::-webkit-scrollbar)'),
@@ -122,6 +148,8 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
   expect(dark.draftColorScheme).toBe('dark');
   expect(dark.thumb).not.toBe('');
   expect(dark.thumbHover).not.toBe('');
+  expect(dark.thumbContrast).toBeGreaterThanOrEqual(3);
+  expect(dark.thumbHoverContrast).toBeGreaterThanOrEqual(3);
   expect(dark.overflowY).toBe('auto');
   expect(dark.offsetHeight).toBe(160);
   expect(dark.scrollHeight).toBeGreaterThan(dark.clientHeight);
@@ -144,6 +172,8 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
   expect(light.draftColorScheme).toBe('light');
   expect(light.thumb).not.toBe('');
   expect(light.thumbHover).not.toBe('');
+  expect(light.thumbContrast).toBeGreaterThanOrEqual(3);
+  expect(light.thumbHoverContrast).toBeGreaterThanOrEqual(3);
   expect(light.thumb).not.toBe(dark.thumb);
   expect(light.thumbHover).not.toBe(dark.thumbHover);
   if (light.supportsWebkitScrollbar) {
@@ -174,4 +204,102 @@ test('compose and draft textareas use themed scrollbars without resize loops or 
   await page.waitForTimeout(100);
   expect(pageErrors).toEqual([]);
   expect(await page.evaluate(() => window.__resizeErrors)).toEqual([]);
+});
+
+test('messages-area observer preserves scrollTop, catches scrollbar width changes, and re-measures after fonts.ready', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__resolveTestFonts = null;
+    const ready = new Promise(resolve => {
+      window.__resolveTestFonts = resolve;
+    });
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready },
+    });
+  });
+
+  const longDraft = Array.from({ length: 28 }, (_, i) => `Draft paragraph ${i + 1}: wrapping text to test scroll preservation across resize.`).join('\n');
+  await page.route('**/api/drafts?*', async route => {
+    const url = new URL(route.request().url());
+    const convoId = url.searchParams.get('conversation_id') || 'conv1';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ DraftID: 'draft-scroll-1', ConversationID: convoId, Body: longDraft, CreatedAt: Date.now() }]),
+    });
+  });
+
+  await page.goto('/');
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+
+  const input = page.locator('#compose-input');
+  const draftTextarea = page.locator('#messages-area textarea.draft-text');
+  await expect(draftTextarea).toHaveValue(longDraft);
+
+  // Scroll partway up inside #messages-area while a tall draft is mounted, then resize and verify scrollTop isn't clamped down.
+  const initialScroll = await page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    const target = Math.max(80, Math.floor((area.scrollHeight - area.clientHeight) / 2));
+    area.scrollTop = target;
+    return area.scrollTop;
+  });
+  expect(initialScroll).toBeGreaterThanOrEqual(80);
+
+  await page.setViewportSize({ width: 920, height: 800 });
+  await page.waitForTimeout(100);
+  const afterNarrowScroll = await page.evaluate(() => document.getElementById('messages-area').scrollTop);
+  expect(afterNarrowScroll).toBeGreaterThanOrEqual(initialScroll - 2);
+
+  // Verify content-box observer reacts when #messages-area loses its 4px vertical scrollbar without outer box change.
+  const scrollbarProbe = await page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    const draft = area.querySelector('textarea.draft-text');
+    draft.value = 'Single line draft';
+    draft.style.height = '123px';
+    const beforeOffsetW = area.offsetWidth;
+    const beforeAreaScrollbar = area.offsetWidth - area.clientWidth;
+
+    const msgs = Array.from(area.children).filter(el => !el.classList.contains('draft-banner'));
+    msgs.forEach(el => { el.style.display = 'none'; });
+    const afterOffsetW = area.offsetWidth;
+    const afterAreaScrollbar = area.offsetWidth - area.clientWidth;
+    return {
+      beforeOffsetW,
+      afterOffsetW,
+      beforeAreaScrollbar,
+      afterAreaScrollbar,
+    };
+  });
+  expect(scrollbarProbe.beforeAreaScrollbar).toBe(4);
+  expect(scrollbarProbe.afterAreaScrollbar).toBe(0);
+  expect(scrollbarProbe.afterOffsetW).toBe(scrollbarProbe.beforeOffsetW);
+  await expect.poll(() => draftTextarea.evaluate(el => el.style.height)).toBe('42px');
+
+  // Simulate webfont load widening #compose-input glyphs after initial autoResize: document.fonts.ready re-measures and enables scrolling.
+  await input.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6 with enough words to wrap when metrics widen.');
+  const beforeFont = await input.evaluate(el => ({
+    height: el.offsetHeight,
+    overflowY: getComputedStyle(el).overflowY,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  }));
+  expect(beforeFont.height).toBeLessThan(160);
+  expect(beforeFont.overflowY).toBe('hidden');
+
+  await page.evaluate(async () => {
+    const el = document.getElementById('compose-input');
+    el.style.letterSpacing = '6px';
+    window.__resolveTestFonts();
+    await document.fonts.ready;
+  });
+  await expect.poll(() => input.evaluate(el => getComputedStyle(el).overflowY)).toBe('auto');
+  const afterFont = await input.evaluate(el => ({
+    height: el.offsetHeight,
+    overflowY: getComputedStyle(el).overflowY,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  }));
+  expect(afterFont.height).toBe(160);
+  expect(afterFont.scrollHeight).toBeGreaterThan(afterFont.clientHeight);
 });
