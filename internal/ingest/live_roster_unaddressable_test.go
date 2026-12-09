@@ -574,6 +574,79 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		}
 	})
 
+	t.Run("incomplete direct snapshot naming no addressable peer cannot turn a group direct", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, hwtConversation("lr-kd", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.liveMessage(t, hwtMessage{id: "lr-kd-0", conversation: "lr-kd", body: "group message", from: hwtKarl, at: hwtStart.Add(-2 * time.Hour)}.proto())
+		h.pump(t)
+		group := h.conversation(t, "lr-kd")
+
+		// A phone restore reuses lr-kd for a 1:1 whose peer arrives without a
+		// number: nothing in the snapshot confirms the binding, so the group
+		// must stay a group with its peers and the send check must refuse.
+		// Applied, the row would turn direct and keep Karl and Shoshana (a
+		// left-out entry may be either), and the check would see direct
+		// against direct with no keyable remote peer and let the send through.
+		incomplete := &gmproto.Conversation{
+			ConversationID: "lr-kd",
+			Name:           "Stranger",
+			Participants: []*gmproto.Participant{
+				hwtParticipant(hwtSelf),
+				lrNumberless("Stranger", false, "5"),
+			},
+		}
+		h.liveConversation(t, incomplete)
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		after := h.conversation(t, "lr-kd")
+		if after.ConversationID != group.ConversationID || after.Kind != sqlite.ConversationKindGroup ||
+			after.Title != group.Title || after.MetadataJSON != group.MetadataJSON {
+			t.Fatalf("thread = %s %s %q %s, want %s group %q %s unchanged",
+				after.ConversationID, after.Kind, after.Title, after.MetadataJSON,
+				group.ConversationID, group.Title, group.MetadataJSON)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("peers = %v, want Karl and Shoshana", got)
+		}
+		if check := CheckGoogleSendTarget(i01AccountID, lrSendRef(t, h, "lr-kd"), incomplete); !check.Contradicts {
+			t.Fatalf("CheckGoogleSendTarget = %+v, want Contradicts=true so the send does not reach the reused wire", check)
+		}
+
+		// A complete 1:1 snapshot naming Ada still moves the wire: Ada gets
+		// a direct thread of her own, and the group keeps its peers and its
+		// message.
+		h.liveConversation(t, hwtConversation("lr-kd", "Ada", false, hwtAda))
+		h.pump(t)
+		direct := h.conversation(t, "lr-kd")
+		if direct.ConversationID == group.ConversationID {
+			t.Fatalf("complete direct snapshot took over the group %s (now %s)", group.ConversationID, direct.Kind)
+		}
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 1 {
+			t.Fatalf("counters = %+v, want 0 quarantined and the binding moved once", counts)
+		}
+		if direct.Kind != sqlite.ConversationKindDirect {
+			t.Fatalf("lr-kd kind = %q, want direct", direct.Kind)
+		}
+		if got := h.peers(t, direct.ConversationID); !reflect.DeepEqual(got, []string{hwtAda}) {
+			t.Fatalf("direct peers = %v, want only Ada", got)
+		}
+		old, err := h.store.GetConversation(group.ConversationID)
+		if err != nil {
+			t.Fatalf("GetConversation(%q): %v", group.ConversationID, err)
+		}
+		if old.Kind != sqlite.ConversationKindGroup || old.Title != group.Title {
+			t.Fatalf("displaced group = %s %q, want group %q", old.Kind, old.Title, group.Title)
+		}
+		if got := h.peers(t, old.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("displaced group peers = %v, want Karl and Shoshana", got)
+		}
+		if _, err := h.messages.GetMessageByRemote(context.Background(), i01AccountID, old.ConversationID, "lr-kd-0"); err != nil {
+			t.Fatalf("lr-kd-0 not in the displaced group %s: %v", old.ConversationID, err)
+		}
+	})
+
 	t.Run("an entry flagged as the account elsewhere in the snapshot cannot prove overlap", func(t *testing.T) {
 		h := newHWTHarness(t, false)
 		// Ada's number is stored as an ordinary member (is_self=0) of the
@@ -993,6 +1066,17 @@ func (c lrCase) bad() int {
 	return count
 }
 
+// namedPeers counts the addressable entries that name a pool peer.
+func (c lrCase) namedPeers() int {
+	count := 0
+	for _, entry := range c.Entries {
+		if entry.Bad == lrAddressable && entry.Peer >= 0 {
+			count++
+		}
+	}
+	return count
+}
+
 // setUp gives a harness the state the case starts from.
 func (c lrCase) setUp(t *testing.T, h *hwtHarness) {
 	t.Helper()
@@ -1057,6 +1141,7 @@ func TestLiveRosterPropertyUnaddressableEntriesChangeNothingElse(t *testing.T) {
 		"complete, unnamed stored member removed",
 		"rebound",
 		"direct corrected to group",
+		"direct naming no peer held on a group",
 	} {
 		if covered[class] == 0 {
 			t.Errorf("no generated case covered %q (coverage %v)", class, covered)
@@ -1075,6 +1160,29 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	before := lrParticipantRows(t, full)
 	beforeRebinds := full.counts().RemoteRebinds
 	prior, priorErr := full.store.GetConversationByRemote(i01AccountID, "lr-w")
+	// The one shape whose full and clean results differ on purpose: a direct
+	// snapshot that names no peer and leaves one out, on a wire bound to a
+	// group with stored peers. refreshConversation holds it, because applied
+	// it would turn the group into a 1:1 that still holds the old peers (a
+	// left-out entry may be any of them), and the send check would then let
+	// a send through to whoever holds the wire now. Its clean twin, a direct
+	// snapshot naming no peer, still turns the group direct, as on main. For
+	// this shape P2 and P3 expect nothing changed instead of the clean
+	// results, and P5 expects the fetched frame, which carries the same
+	// snapshot, refused as contradicting the group. (The group-snapshot
+	// counterpart, which the guard also holds, is never generated: every
+	// generated group snapshot names at least one pool peer.)
+	heldDirect := false
+	var heldConversations []string
+	if !c.Group && c.bad() > c.badSelf() && c.namedPeers() == 0 &&
+		priorErr == nil && prior.Kind == sqlite.ConversationKindGroup {
+		for id := range before[prior.ConversationID] {
+			if id != lrIdentityID(hwtSelf) {
+				heldDirect = true
+			}
+		}
+		heldConversations = full.rows(t, "SELECT * FROM conversations ORDER BY conversation_id")
+	}
 
 	full.liveConversation(t, c.snapshot(true))
 	clean.liveConversation(t, c.snapshot(false))
@@ -1094,7 +1202,15 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	// P2
 	peerLeftOut := c.bad() > c.badSelf()
 	incompleteGroup := c.Group && peerLeftOut
-	if !incompleteGroup {
+	if heldDirect {
+		covered["direct naming no peer held on a group"]++
+		if delta := full.counts().RemoteRebinds - beforeRebinds; delta != 0 {
+			fail("P2: held direct snapshot triggered %d remote_rebinds, want 0", delta)
+		}
+		if after := full.rows(t, "SELECT * FROM conversations ORDER BY conversation_id"); !sameRows(heldConversations, after) {
+			fail("P2: held direct snapshot changed conversation rows:\n  before %v\n  after  %v", heldConversations, after)
+		}
+	} else if !incompleteGroup {
 		if a, b := clean.counts().RemoteRebinds, full.counts().RemoteRebinds; a != b {
 			fail("P2: remote_rebinds = %d, clean %d", b, a)
 		}
@@ -1173,6 +1289,12 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 		}
 	}
 	for id := range conversations {
+		if heldDirect {
+			if !reflect.DeepEqual(before[id], fullRows[id]) && !(len(before[id]) == 0 && len(fullRows[id]) == 0) {
+				fail("P3: held direct snapshot modified roster %s: got %v, want %v", id, fullRows[id], before[id])
+			}
+			continue
+		}
 		if incompleteGroup {
 			if id != target.ConversationID {
 				if !reflect.DeepEqual(before[id], fullRows[id]) && !(len(before[id]) == 0 && len(fullRows[id]) == 0) {
@@ -1275,16 +1397,18 @@ func lrCheck(t *testing.T, c lrCase, covered map[string]int) error {
 	full.pump(t)
 	clean.pump(t)
 	wantFullHistory := uint64(1)
-	if disjointIncomplete {
+	if disjointIncomplete || heldDirect {
 		// Disjoint incomplete snapshots leave the bound roster untouched, so a
 		// history frame carrying that same unconfirmed disjoint snapshot must
-		// be refused rather than mixing histories.
+		// be refused rather than mixing histories. A held direct snapshot
+		// leaves the bound group in place, and the same snapshot in a fetched
+		// frame contradicts it the same way.
 		wantFullHistory = 0
 	}
 	if a, b := clean.counts().HistoryImported, full.counts().HistoryImported; a != 1 || b != wantFullHistory {
 		fail("P5: history_imported = %d (want %d), clean %d (want 1)", b, wantFullHistory, a)
 	}
-	if !incompleteGroup {
+	if !incompleteGroup && !heldDirect {
 		if a, b := clean.rows(t, "SELECT * FROM messages ORDER BY message_id"), full.rows(t, "SELECT * FROM messages ORDER BY message_id"); !sameRows(a, b) {
 			fail("P5: messages differ after history:\n  clean %v\n  full  %v", a, b)
 		}

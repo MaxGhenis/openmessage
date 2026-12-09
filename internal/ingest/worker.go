@@ -1016,17 +1016,23 @@ func (w *Worker) refreshConversation(
 		return conversation, nil
 	}
 	existed := err == nil
-	if existed && event.Kind == string(sqlite.ConversationKindGroup) && peerUnaddressable {
-		// An incomplete group snapshot cannot confirm whether this wire still
+	groupEvent := event.Kind == string(sqlite.ConversationKindGroup)
+	kindChanges := existed && strings.TrimSpace(event.Kind) != "" &&
+		sqlite.ConversationKind(strings.TrimSpace(event.Kind)) != conversation.Kind
+	if existed && peerUnaddressable && (groupEvent || kindChanges) {
+		// An incomplete snapshot cannot confirm whether this wire still
 		// belongs to the bound thread or was reused after a phone restore
-		// unless one of its addressable peers is a stored peer. With zero
-		// overlap, or with no addressable peer at all, keep the bound thread's
-		// kind, metadata and roster intact until a complete or overlapping
-		// snapshot confirms it, so unconfirmed peers never pollute send-target
-		// checks or later rebind decisions. Applying a snapshot that names no
-		// addressable peer would turn a bound 1:1 into a group still holding
-		// its old peer; CheckSendTarget then sees matching kinds and no keyable
-		// remote peer, and lets a send through to whoever holds the wire now.
+		// unless one of its addressable peers is a stored peer. Hold it (keep
+		// the bound thread's kind, metadata and roster intact until a complete
+		// or overlapping snapshot confirms it) when it names no addressable
+		// peer and is a group or would change the thread's kind, and when it
+		// is a group sharing no addressable peer with the thread. Applied, a
+		// snapshot naming no addressable peer would turn a bound 1:1 into a
+		// group, or a bound group into a 1:1, still holding the old peers (a
+		// left-out entry may be any of them); CheckSendTarget then sees
+		// matching kinds and no keyable remote peer, and lets a send through
+		// to whoever holds the wire now. A disjoint group snapshot would add
+		// unconfirmed peers to send-target checks and later rebind decisions.
 		storedPeers, peerErr := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
 		if peerErr != nil {
 			return sqlite.Conversation{}, peerErr
@@ -1047,7 +1053,7 @@ func (w *Worker) refreshConversation(
 			if resolveErr != nil {
 				return sqlite.Conversation{}, resolveErr
 			}
-			if len(resolvedPeers) == 0 || !rostersConsistent(false, resolvedPeers, storedPeers) {
+			if len(resolvedPeers) == 0 || (groupEvent && !rostersConsistent(false, resolvedPeers, storedPeers)) {
 				return conversation, nil
 			}
 		}
