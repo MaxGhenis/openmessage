@@ -278,6 +278,14 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   const draftTextarea = page.locator('#messages-area textarea.draft-text');
   await expect(draftTextarea).toHaveValue(longDraft);
 
+  // Wait for initial renderThread bottom-scroll and its 180ms holdThreadBottomFollow settle window
+  // before sending real wheel input so user scroll intent disables bottom-follow deterministically.
+  await expect.poll(async () => page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    return Math.max(0, area.scrollHeight - area.clientHeight - area.scrollTop);
+  })).toBeLessThanOrEqual(2);
+  await page.waitForTimeout(260);
+
   // Scroll partway up inside #messages-area via real wheel input so bottom-follow turns off,
   // then resize and verify scrollTop stays within a two-sided tolerance (neither jumped to bottom nor clamped).
   const initialDraftHeight = await draftTextarea.evaluate(el => el.clientHeight);
@@ -288,6 +296,7 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
     const area = document.getElementById('messages-area');
     return (area.scrollHeight - area.clientHeight) - area.scrollTop;
   })).toBeGreaterThanOrEqual(80);
+  await page.waitForTimeout(50);
   const beforeResize = await page.evaluate(() => {
     const area = document.getElementById('messages-area');
     return {
