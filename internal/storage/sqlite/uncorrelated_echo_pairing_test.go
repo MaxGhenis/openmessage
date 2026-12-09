@@ -90,7 +90,7 @@ func TestPairEchoesFindsEveryTrueEchoProperty(t *testing.T) {
 
 func TestPairEchoesTwoIdenticalTextsASecondApart(t *testing.T) {
 	// The case closest-first gets wrong: each send is nearer the other's echo.
-	intents := []echoIntent{{"a", 32_000}, {"b", 33_000}}
+	intents := []echoIntent{{transportRequestID: "a", sentAtMS: 32_000}, {transportRequestID: "b", sentAtMS: 33_000}}
 	echoes := []echoCandidate{{remoteMessageID: "echo-a", seenAtMS: 32_780}, {remoteMessageID: "echo-b", seenAtMS: 33_300}}
 	pairs := pairEchoes(intents, echoes)
 	if len(pairs) != 2 || pairs[0].echo.remoteMessageID != "echo-a" || pairs[1].echo.remoteMessageID != "echo-b" {
@@ -103,7 +103,7 @@ func TestPairEchoesTwoIdenticalTextsASecondApart(t *testing.T) {
 // 7 s) is less than leaving two items unpaired, so a linear cost shifts every
 // pair by one. The squared cost does not.
 func TestPairEchoesDoesNotShiftPastAMissingEcho(t *testing.T) {
-	intents := []echoIntent{{"no-echo", 0}, {"next", 5_000}}
+	intents := []echoIntent{{transportRequestID: "no-echo", sentAtMS: 0}, {transportRequestID: "next", sentAtMS: 5_000}}
 	echoes := []echoCandidate{{remoteMessageID: "echo-next", seenAtMS: 5_400}, {remoteMessageID: "phone", seenAtMS: 12_000}}
 	pairs := pairEchoes(intents, echoes)
 	if len(pairs) != 1 || pairs[0].intent.transportRequestID != "next" || pairs[0].echo.remoteMessageID != "echo-next" {
@@ -120,9 +120,49 @@ func TestEchoPairCostBounds(t *testing.T) {
 		// Weeks apart: the squared lag must not overflow into a cheap pair.
 		{30 * 24 * 3600 * 1000, false}, {-30 * 24 * 3600 * 1000, false}, {math.MaxInt64 / 2, false},
 	} {
-		c, ok := echoPairCost(echoIntent{"s", 1_000_000}, echoCandidate{remoteMessageID: "e", seenAtMS: 1_000_000 + tc.lagMS})
+		c, ok := echoPairCost(echoIntent{transportRequestID: "s", sentAtMS: 1_000_000}, echoCandidate{remoteMessageID: "e", seenAtMS: 1_000_000 + tc.lagMS})
 		if got := ok && c < 2*echoUnpairedCost; got != tc.pairable {
 			t.Errorf("lag %d ms: cost %d (ok=%v), pairable=%v, want %v", tc.lagMS, c, ok, got, tc.pairable)
 		}
+	}
+}
+
+// Sol r1 P2-1: an image's echo carries an attachment and no text, and so does
+// an attachment of any kind sent from the phone. A send's media is never
+// paired with an echo of another kind (by top-level MIME type), however well
+// its timing fits. The phone may re-encode an image (PNG to JPEG), and a type
+// it does not know (octet-stream, or none) is compatible with any.
+func TestEchoPairCostRefusesAnotherMediaKind(t *testing.T) {
+	for _, tc := range []struct {
+		sent, echoed string
+		ok           bool
+	}{
+		{"image/png", "image/jpeg", true},
+		{"image/png", "IMAGE/JPEG; x=1", true},
+		{"image/png", "audio/amr", false},
+		{"video/mp4", "image/jpeg", false},
+		{"application/octet-stream", "audio/amr", true},
+		{"image/png", "application/octet-stream", true},
+		{"", "", true},
+	} {
+		_, ok := echoPairCost(
+			echoIntent{transportRequestID: "s", sentAtMS: 1_000_000, class: mediaClass(tc.sent)},
+			echoCandidate{remoteMessageID: "e", seenAtMS: 1_000_500, class: mediaClass(tc.echoed)},
+		)
+		if ok != tc.ok {
+			t.Errorf("send %q, echo %q: pairable=%v, want %v", tc.sent, tc.echoed, ok, tc.ok)
+		}
+	}
+
+	// A voice note sent from the phone fits the image send's timing better
+	// than the image's own echo; it is skipped.
+	intents := []echoIntent{{transportRequestID: "image", sentAtMS: 0, class: mediaClass("image/png")}}
+	echoes := []echoCandidate{
+		{remoteMessageID: "voice", seenAtMS: 500, class: mediaClass("audio/amr")},
+		{remoteMessageID: "echo", seenAtMS: 900, class: mediaClass("image/jpeg")},
+	}
+	pairs := pairEchoes(intents, echoes)
+	if len(pairs) != 1 || pairs[0].echo.remoteMessageID != "echo" {
+		t.Fatalf("pairs = %+v, want only image->echo", pairs)
 	}
 }
