@@ -410,8 +410,12 @@ func foldLocalSignalIntoCanonical(canonical, local *db.Message, canonState, loca
 	}
 	canonIsPlaceholder := signalMessageBodyIsPlaceholder(canonical, canonState)
 	localIsPlaceholder := signalMessageBodyIsPlaceholder(local, localState)
+	unverifiedMediaPlaceholder := !local.Edited &&
+		(localState == nil || !localState.SentAtVerified) &&
+		(localState == nil || !localState.BodySynthesizedKnown) &&
+		isSignalMediaPlaceholder(local.Body)
 	if strings.TrimSpace(local.Body) != "" &&
-		(strings.TrimSpace(canonical.Body) == "" || (canonIsPlaceholder && !localIsPlaceholder)) {
+		(strings.TrimSpace(canonical.Body) == "" || (!unverifiedMediaPlaceholder && canonIsPlaceholder && !localIsPlaceholder)) {
 		canonical.Body = local.Body
 		if mergedState != nil {
 			if localState != nil && localState.BodySynthesizedKnown {

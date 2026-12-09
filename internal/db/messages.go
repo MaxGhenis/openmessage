@@ -277,6 +277,30 @@ func (s *Store) EditMessage(messageID, body string) error {
 		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
 			return false, err
 		}
+		var sourcePlatform string
+		if err := tx.QueryRow(`SELECT source_platform FROM messages WHERE message_id = ?`, messageID).Scan(&sourcePlatform); err != nil {
+			return false, err
+		}
+		if sourcePlatform == "signal" {
+			st, err := getSignalSyncStateTx(tx, messageID)
+			if err != nil {
+				return false, err
+			}
+			st.EditCount++
+			editedAt := time.Now().UnixMilli()
+			if editedAt <= st.LiveEditedAtMS {
+				editedAt = st.LiveEditedAtMS + 1
+			}
+			st.LiveEditedAtMS = editedAt
+			st.BodySynthesized = false
+			st.BodySynthesizedKnown = true
+			if _, ok := parseSignalTimestampMessageID(messageID); ok {
+				st.SentAtVerified = true
+			}
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return false, err
+			}
+		}
 		return true, nil
 	}); err != nil {
 		return err
@@ -436,7 +460,9 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					if err != nil {
 						return "", err
 					}
-					preserveSignalCanonicalFieldsFromExisting(m, existingScoped, canonicalExistingState)
+					preserveSignalCanonicalFieldsFromExisting(m, existingScoped, canonicalExistingState, func(id string) bool {
+						return signalMessageExistsTx(tx, id)
+					})
 				}
 			} else {
 				canonicalSignalSentTS = ts
@@ -445,7 +471,9 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					if err != nil {
 						return "", err
 					}
-					preserveSignalCanonicalFieldsFromExisting(m, existing, canonicalExistingState)
+					preserveSignalCanonicalFieldsFromExisting(m, existing, canonicalExistingState, func(id string) bool {
+						return signalMessageExistsTx(tx, id)
+					})
 				}
 				if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts, canonicalExistingState); err != nil {
 					return "", err

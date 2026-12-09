@@ -2970,3 +2970,154 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
 	}
 }
+
+func TestSignalRound7Regressions(t *testing.T) {
+	t.Run("web-UI EditMessage records Signal sync state and survives projection and sent-sync replay without reverting body or valid ReplyToID", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15557770020"
+		const ts = int64(1700000610000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		const liveReplyID = "signal:1700000600000"
+		if err := store.UpsertMessage(&Message{
+			MessageID: liveReplyID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15557770020",
+			Body: "reply target", TimestampMS: 1700000600000, Status: "received", SourcePlatform: "signal", SourceID: "1700000600000",
+		}); err != nil {
+			t.Fatalf("seed reply target: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		// Initial outbox projection writes "original" with a repaired valid ReplyToID.
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "original", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			ReplyToID:      liveReplyID,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("initial RecordOutgoingMessage: %v", err)
+		}
+		// Web-UI / bridge edit changes body to "corrected".
+		if err := store.EditMessage(canonID, "corrected"); err != nil {
+			t.Fatalf("EditMessage: %v", err)
+		}
+		var editCount int
+		var liveEditedAtMS int64
+		var verified bool
+		if err := store.db.QueryRow(
+			`SELECT edit_count, live_edited_at_ms, sent_at_verified FROM signal_sync_state WHERE message_id = ?`,
+			canonID,
+		).Scan(&editCount, &liveEditedAtMS, &verified); err != nil || editCount != 1 || liveEditedAtMS <= 0 || !verified {
+			t.Fatalf("signal_sync_state after EditMessage = (count=%d, editedAt=%d, verified=%v), err=%v", editCount, liveEditedAtMS, verified, err)
+		}
+
+		// Outbox replay after restart brings back stale "original" and dangling ReplyToID.
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "original", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			ReplyToID:      "signal:dangling-projection",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("replay RecordOutgoingMessage: %v", err)
+		}
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "corrected" || !got.Edited || got.ReplyToID != liveReplyID {
+			t.Fatalf("after projection replay = %+v, want body=%q edited=true reply=%q", got, "corrected", liveReplyID)
+		}
+
+		// Clear sync state edit counters to also verify the Edited && !incomingEdited fallback guard,
+		// and replay sent sync with a dangling quote target.
+		if _, err := store.db.Exec(`UPDATE signal_sync_state SET edit_count = 0, live_edited_at_ms = 0 WHERE message_id = ?`, canonID); err != nil {
+			t.Fatalf("clear sync edit state: %v", err)
+		}
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "original", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			ReplyToID:      "signal:dangling-projection-2",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("fallback guard RecordOutgoingMessage: %v", err)
+		}
+		gotFallback, _ := store.GetMessageByID(canonID)
+		if gotFallback == nil || gotFallback.Body != "corrected" || !gotFallback.Edited || gotFallback.ReplyToID != liveReplyID {
+			t.Fatalf("fallback Edited guard = %+v, want body=%q edited=true reply=%q", gotFallback, "corrected", liveReplyID)
+		}
+
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: ts, SentTimestampMS: ts,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "original",
+			ReplyToID: "signal:dangling-sync",
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage: %v", err)
+		}
+		gotSync, _ := store.GetMessageByID(canonID)
+		if gotSync == nil || gotSync.Body != "corrected" || gotSync.ReplyToID != liveReplyID {
+			t.Fatalf("after sent-sync replay = %+v, want body=%q reply=%q", gotSync, "corrected", liveReplyID)
+		}
+	})
+
+	t.Run("RecordSignalSentSyncMessage preserves unattributed excess reaction count and startup dedupe skips whitespace-only message_id", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15557770021"
+		const ts1 = int64(1700000620000)
+		const ts2 = int64(1700000630000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts2, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID1 := fmt.Sprintf("signal:%d", ts1)
+		if err := store.UpsertMessage(&Message{
+			MessageID: canonID1, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "reacted msg", TimestampMS: ts1, Status: "sent", IsFromMe: true,
+			Reactions:      `[{"emoji":"❤️","count":2,"actors":["+15551110001"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts1),
+		}); err != nil {
+			t.Fatalf("seed partial-actor reactions: %v", err)
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: ts1, SentTimestampMS: ts1,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "reacted msg",
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(reactions): %v", err)
+		}
+		gotReact, _ := store.GetMessageByID(canonID1)
+		if gotReact == nil || !strings.Contains(gotReact.Reactions, `"count":2`) || !strings.Contains(gotReact.Reactions, "+15551110001") {
+			t.Fatalf("reactions count lowered on replay: got %q, want count:2 with +15551110001", gotReact.Reactions)
+		}
+
+		wsDup := &Message{
+			MessageID: "   ", ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "whitespace id", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "   ",
+		}
+		canonID2 := fmt.Sprintf("signal:%d", ts2)
+		if err := store.UpsertMessage(&Message{
+			MessageID: canonID2, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "real", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+		}); err != nil {
+			t.Fatalf("seed canonID2: %v", err)
+		}
+		predicted, err := store.SignalDuplicateWouldBeDropped(wsDup)
+		if err != nil {
+			t.Fatalf("SignalDuplicateWouldBeDropped(ws): %v", err)
+		}
+		if err := store.UpsertMessage(wsDup); err != nil {
+			t.Fatalf("seed wsDup: %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(): %v", err)
+		}
+		keptWS, _ := store.GetMessageByID("   ")
+		keptCanon, _ := store.GetMessageByID(canonID2)
+		if predicted != (keptWS == nil) || keptCanon == nil {
+			t.Fatalf("whitespace ID mismatch: predicted=%v keptWS=%+v keptCanon=%+v", predicted, keptWS, keptCanon)
+		}
+	})
+}

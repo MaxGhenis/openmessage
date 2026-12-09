@@ -18,7 +18,7 @@ var ErrSignalEditTargetNotFound = errors.New("signal edit target not found")
 
 const signalVerifiedRankFilter = `
 		source_platform = 'signal'
-		AND message_id != ''
+		AND trim(message_id, char(9,10,13,32)) != ''
 		AND timestamp_ms > 0
 		AND source_id NOT LIKE 'received:%'
 		AND message_id NOT LIKE 'signal:received:%'
@@ -251,20 +251,34 @@ func resolveMultiRecipientSignalTargetIDTx(tx *sql.Tx, conversationID string, ti
 	return scopedID, nil
 }
 
-func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingState *SignalSyncState) {
+func mergeSignalReplyTarget(current, candidate string, hasMessage func(string) bool) string {
+	trimmedCurrent := strings.TrimSpace(current)
+	trimmedCandidate := strings.TrimSpace(candidate)
+	if trimmedCandidate == "" {
+		return current
+	}
+	if trimmedCurrent == "" {
+		return candidate
+	}
+	if trimmedCurrent != trimmedCandidate && hasMessage != nil && !hasMessage(trimmedCurrent) && hasMessage(trimmedCandidate) {
+		return candidate
+	}
+	return current
+}
+
+func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingState *SignalSyncState, hasMessage func(string) bool) {
 	if dst == nil || existing == nil {
 		return
 	}
 	hasEdits := existingState != nil && (existingState.EditCount > 0 || existingState.LiveEditedAtMS > 0)
+	incomingEdited := dst.Edited
 	if existing.Edited || hasEdits {
 		dst.Edited = true
 	}
-	if strings.TrimSpace(existing.Body) != "" && (strings.TrimSpace(dst.Body) == "" || hasEdits) {
+	if strings.TrimSpace(existing.Body) != "" && (strings.TrimSpace(dst.Body) == "" || hasEdits || (existing.Edited && !incomingEdited)) {
 		dst.Body = existing.Body
 	}
-	if strings.TrimSpace(dst.ReplyToID) == "" {
-		dst.ReplyToID = existing.ReplyToID
-	}
+	dst.ReplyToID = mergeSignalReplyTarget(dst.ReplyToID, existing.ReplyToID, hasMessage)
 	if strings.TrimSpace(dst.MediaID) == "" && strings.TrimSpace(existing.MediaID) != "" {
 		dst.MediaID = existing.MediaID
 		dst.MimeType = existing.MimeType
@@ -398,11 +412,13 @@ func MergeSignalReactionsJSONByActor(canonJSON, aliasJSON string, state *SignalS
 				unattributed = append(unattributed, item)
 				continue
 			}
+			itemActors := map[string]struct{}{}
 			for _, actor := range item.Actors {
 				key := NormalizeSignalReactionActorKey(actor)
 				if key == "" {
 					continue
 				}
+				itemActors[key] = struct{}{}
 				if skipLiveTombstone && state != nil {
 					if meta, ok := state.Reactions[key]; ok && meta.Source == "live" && meta.Emoji == "" {
 						continue
@@ -412,6 +428,12 @@ func MergeSignalReactionsJSONByActor(canonJSON, aliasJSON string, state *SignalS
 					Actor: strings.TrimSpace(actor),
 					Emoji: emoji,
 				}
+			}
+			if extra := item.Count - len(itemActors); extra > 0 {
+				unattributed = append(unattributed, SignalStoredReaction{
+					Emoji: emoji,
+					Count: extra,
+				})
 			}
 		}
 	}
@@ -771,12 +793,9 @@ func (s *Store) foldLocalSignalIntoCanonicalTx(tx *sql.Tx, canonical *Message, s
 			canonical.DecryptionKey = existingLocal.DecryptionKey
 		}
 		canonical.Reactions = MergeSignalReactionsJSONByActor(canonical.Reactions, existingLocal.Reactions, mergeSignalSyncStates(canonState, localState, canonical.MessageID))
-		canonReply := strings.TrimSpace(canonical.ReplyToID)
-		localReply := strings.TrimSpace(existingLocal.ReplyToID)
-		if localReply != "" && (canonReply == "" ||
-			(canonReply != localReply && !signalMessageExistsTx(tx, canonReply) && signalMessageExistsTx(tx, localReply))) {
-			canonical.ReplyToID = existingLocal.ReplyToID
-		}
+		canonical.ReplyToID = mergeSignalReplyTarget(canonical.ReplyToID, existingLocal.ReplyToID, func(id string) bool {
+			return signalMessageExistsTx(tx, id)
+		})
 		CopySignalTranscript(canonical, existingLocal)
 		if err := retargetSignalMessageReferencesTx(tx, aliasID, canonical.MessageID); err != nil {
 			return err
@@ -1155,11 +1174,15 @@ func (s *Store) ReconcileSignalDesktopMessage(
 			return false, false, err
 		}
 		if !existingState.SentAtVerified {
+			sameDesktopAttachment := strings.HasPrefix(strings.TrimSpace(msg.MediaID), "signallocal:") &&
+				strings.TrimSpace(existing.MediaID) == strings.TrimSpace(msg.MediaID)
 			if canonical != nil {
-				// Never fold or delete an unverified legacy signal:local row when
-				// a canonical sent row already exists; it may be a receive-time collision.
-				existing = nil
-			} else if strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
+				if !sameDesktopAttachment {
+					// Never fold or delete an unverified legacy signal:local row when
+					// a canonical sent row already exists; it may be a receive-time collision.
+					existing = nil
+				}
+			} else if !sameDesktopAttachment && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.
 				verifiedID := signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS)
@@ -1498,12 +1521,9 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 			dst.DecryptionKey = localCand.DecryptionKey
 		}
 		dst.Reactions = MergeSignalReactionsJSONByActor(dst.Reactions, localCand.Reactions, mergeSignalSyncStates(canonState, localState, dst.MessageID))
-		canonReply := strings.TrimSpace(dst.ReplyToID)
-		localReply := strings.TrimSpace(localCand.ReplyToID)
-		if localReply != "" && (canonReply == "" ||
-			(canonReply != localReply && !signalMessageExistsTx(tx, canonReply) && signalMessageExistsTx(tx, localReply))) {
-			dst.ReplyToID = localCand.ReplyToID
-		}
+		dst.ReplyToID = mergeSignalReplyTarget(dst.ReplyToID, localCand.ReplyToID, func(id string) bool {
+			return signalMessageExistsTx(tx, id)
+		})
 		if localCand.MentionsMe {
 			dst.MentionsMe = true
 		}
@@ -1657,8 +1677,10 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 	}
 
 	replyToID := p.ReplyToID
-	if replyToID == "" && existing != nil {
-		replyToID = existing.ReplyToID
+	if existing != nil {
+		replyToID = mergeSignalReplyTarget(replyToID, existing.ReplyToID, func(id string) bool {
+			return signalMessageExistsTx(tx, id)
+		})
 	}
 
 	var existingState *SignalSyncState

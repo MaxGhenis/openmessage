@@ -1919,3 +1919,197 @@ func TestSignalDesktopRound5Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestSignalDesktopRound7Regressions(t *testing.T) {
+	t.Run("lagging Signal Desktop does not undo web-UI edit cycle A -> B -> A", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000640000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.RecordOutgoingMessage(&db.Message{
+			MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "A", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("seed original A: %v", err)
+		}
+
+		// Step 1: Web-UI edit A -> B.
+		if err := store.EditMessage(canonID, "B"); err != nil {
+			t.Fatalf("EditMessage(B): %v", err)
+		}
+		// Step 2: Desktop syncs B (editHistory: [A]).
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-cycle", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "B", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts-100),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(sync B) = %+v, %v", res, err)
+		}
+
+		// Step 3: Close Desktop, web-UI edits B -> A.
+		if err := store.EditMessage(canonID, "A"); err != nil {
+			t.Fatalf("EditMessage(A): %v", err)
+		}
+		// Step 4: Re-import stale Desktop snapshot B (editHistory: [A]); must keep A.
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(stale B) = %+v, %v", res, err)
+		}
+
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "A" || !got.Edited {
+			t.Fatalf("after web-UI edit cycle A -> B -> A and stale Desktop sync: got %+v, want body=A edited=true", got)
+		}
+	})
+
+	t.Run("Desktop re-import folds pre-upgrade unverified captionless photo with matching attachment into canonical row while sparing unmatched collision", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const foldTS = int64(1700000650001)
+		const keepTS = int64(1700000650002)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: keepTS, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		const relMatch = "r7/match.jpg"
+		const relOther = "r7/other.jpg"
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: keepTS,
+			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-match", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "", SentAt: foldTS, AttachmentPath: relMatch, ContentType: "image/jpeg",
+				},
+				{
+					ID: "desktop-collision", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "", SentAt: keepTS, AttachmentPath: relOther, ContentType: "image/jpeg",
+				},
+			},
+		})
+		for _, rel := range []string{relMatch, relOther} {
+			p := filepath.Join(supportDir, "attachments.noindex", rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatalf("mkdir attachment: %v", err)
+			}
+			if err := os.WriteFile(p, []byte("jpeg-bytes"), 0o600); err != nil {
+				t.Fatalf("write attachment: %v", err)
+			}
+		}
+		matchRef := encodeSignalDesktopLocalAttachment(filepath.Join(supportDir, "attachments.noindex", relMatch))
+
+		// Seed unverified legacy captionless Desktop copy matching relMatch + canonical v2 row at foldTS.
+		foldLocalID, foldLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", foldTS, "", true)
+		foldCanonID := fmt.Sprintf("signal:%d", foldTS)
+		// Also seed unverified collision row at keepTS with different attachment (must NOT be folded/deleted).
+		keepLocalID, keepLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", keepTS, "", true)
+		keepCanonID := fmt.Sprintf("signal:%d", keepTS)
+
+		for _, m := range []*db.Message{
+			{
+				MessageID: foldLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: foldTS, Status: "sent", IsFromMe: true,
+				MediaID: matchRef, MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: foldLocalSrc,
+			},
+			{
+				MessageID: foldCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: foldTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-match", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", foldTS),
+			},
+			{
+				MessageID: keepLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: keepTS, Status: "sent", IsFromMe: true,
+				MediaID: encodeSignalDesktopLocalAttachment("/tmp/unrelated-different-path.jpg"), MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: keepLocalSrc,
+			},
+			{
+				MessageID: keepCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: keepTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-keep", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", keepTS),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		if err := store.SetSignalBodySynthesized(foldCanonID, true); err != nil {
+			t.Fatalf("SetSignalBodySynthesized(foldCanonID): %v", err)
+		}
+
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+
+		if gone, _ := store.GetMessageByID(foldLocalID); gone != nil {
+			t.Fatalf("pre-upgrade matching-attachment duplicate not folded: %+v", gone)
+		}
+		if keptCanon, _ := store.GetMessageByID(foldCanonID); keptCanon == nil || keptCanon.Body != "[Photo]" {
+			t.Fatalf("folded canonical = %+v, want [Photo]", keptCanon)
+		}
+		if keptCollision, _ := store.GetMessageByID(keepLocalID); keptCollision == nil {
+			t.Fatal("unverified unmatched-attachment signal:local row was unexpectedly deleted")
+		}
+
+		// Known synthesized provenance on foldCanonID must still survive so a later Desktop caption edit upgrades it.
+		supportDirEdit := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: foldTS,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-match", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "beach sunset", SentAt: foldTS, AttachmentPath: relMatch, ContentType: "image/jpeg",
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, foldTS+100),
+			}},
+		})
+		attEdit := filepath.Join(supportDirEdit, "attachments.noindex", relMatch)
+		if err := os.MkdirAll(filepath.Dir(attEdit), 0o700); err != nil {
+			t.Fatalf("mkdir attachment edit: %v", err)
+		}
+		if err := os.WriteFile(attEdit, []byte("jpeg-bytes"), 0o600); err != nil {
+			t.Fatalf("write attachment edit: %v", err)
+		}
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirEdit, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(caption edit) = %+v, %v", res, err)
+		}
+		afterEdit, _ := store.GetMessageByID(foldCanonID)
+		if afterEdit == nil || afterEdit.Body != "beach sunset" {
+			t.Fatalf("canonical caption after pre-upgrade fold + edit = %+v, want beach sunset", afterEdit)
+		}
+	})
+}
