@@ -384,7 +384,7 @@ func (s *Store) EnsureOutgoingTmpAliasEchoed(wireTmpID, canonicalMessageID strin
 	}
 	defer tx.Rollback()
 
-	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, time.Now().UnixMilli()); err != nil {
+	if _, _, err := s.claimExactTmpAliasTx(tx, wireTmpID, wireTmpID, canonicalMessageID, time.Now().UnixMilli(), true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -552,7 +552,7 @@ func (s *Store) restoreProvisionalPlaceholderTx(tx *sql.Tx, snapshotJSON string)
 // reassigning any prior provisional claim on canonicalID or wireTmpID,
 // restoring a displaced distinct placeholder row if needed, and retargeting
 // durable local placeholder references to canonicalID.
-func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID string, nowMS int64) (restoredID string, claimed bool, err error) {
+func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID string, nowMS int64, allowRetireExactClaim bool) (restoredID string, claimed bool, err error) {
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	localID = strings.TrimSpace(localID)
 	canonicalID = strings.TrimSpace(canonicalID)
@@ -592,10 +592,14 @@ func (s *Store) claimExactTmpAliasTx(tx *sql.Tx, wireTmpID, localID, canonicalID
 	}
 	if ownerWireID != "" {
 		if ownerMatchKind != tmpMatchProvisional {
-			// A tagged echo or explicit exact correlation with a newer wireTmpID
-			// proves Google reassigned canonicalID (e.g. after a Bugle ID reset):
-			// retire the superseded exact alias so the new claim can delete its
-			// placeholder instead of violating the unique echoed_message_id index.
+			if !allowRetireExactClaim {
+				// Expected-ID lookups and projections must never evict another send's
+				// exact tagged claim on canonicalID after a Google ID reset.
+				return "", false, nil
+			}
+			// A tagged echo with a newer wireTmpID proves Google reassigned
+			// canonicalID (e.g. after a Bugle ID reset): retire the superseded
+			// exact alias so the new claim can delete its placeholder cleanly.
 			if _, err := tx.Exec(`DELETE FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, ownerWireID); err != nil {
 				return "", false, err
 			}
@@ -945,7 +949,7 @@ func (s *Store) deleteTargetPlaceholderIDsTx(tx *sql.Tx, conversationID, canonic
 	return deletedIDs, nil
 }
 
-func (s *Store) resolveExactTmpPlaceholderTx(tx *sql.Tx, conversationID, wireTmpID, canonicalMessageID string, nowMS int64) (deletedIDs []string, aliasMatched bool, claimed bool, restoredID string, err error) {
+func (s *Store) resolveExactTmpPlaceholderTx(tx *sql.Tx, conversationID, wireTmpID, canonicalMessageID string, nowMS int64, allowRetireExactClaim bool) (deletedIDs []string, aliasMatched bool, claimed bool, restoredID string, err error) {
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	canonicalMessageID = strings.TrimSpace(canonicalMessageID)
 	if wireTmpID == "" || wireTmpID == canonicalMessageID {
@@ -971,7 +975,7 @@ func (s *Store) resolveExactTmpPlaceholderTx(tx *sql.Tx, conversationID, wireTmp
 		claimLocal = wireTmpID
 	}
 	if canonicalMessageID != "" {
-		restoredID, claimed, err = s.claimExactTmpAliasTx(tx, wireTmpID, claimLocal, canonicalMessageID, nowMS)
+		restoredID, claimed, err = s.claimExactTmpAliasTx(tx, wireTmpID, claimLocal, canonicalMessageID, nowMS, allowRetireExactClaim)
 		if err != nil {
 			return nil, false, false, "", err
 		}
@@ -1004,7 +1008,7 @@ func (s *Store) ResolveAndDeleteTmpPlaceholder(wireTmpID, canonicalMessageID str
 	}
 	defer tx.Rollback()
 
-	deletedIDs, matched, _, _, err := s.resolveExactTmpPlaceholderTx(tx, "", wireTmpID, canonicalMessageID, time.Now().UnixMilli())
+	deletedIDs, matched, _, _, err := s.resolveExactTmpPlaceholderTx(tx, "", wireTmpID, canonicalMessageID, time.Now().UnixMilli(), true)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1052,7 +1056,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	nowMS := time.Now().UnixMilli()
 	if checkReconcile {
 		if wireTmpID != "" && wireTmpID != m.MessageID {
-			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS)
+			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, true)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -1097,7 +1101,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 		qrows.Close()
 		if expectedWireID != "" {
-			deletedIDs, aliasMatched, _, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS)
+			deletedIDs, aliasMatched, _, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -1289,7 +1293,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 			var claimed bool
 			var restoredID string
 			if bareRequestID != "" {
-				restoredID, claimed, err = s.claimExactTmpAliasTx(tx, bareRequestID, prefixedID, resultRemoteID, nowMS)
+				restoredID, claimed, err = s.claimExactTmpAliasTx(tx, bareRequestID, prefixedID, resultRemoteID, nowMS, false)
 				if err != nil {
 					return GoogleV2ProjectionResult{}, err
 				}
@@ -1459,7 +1463,7 @@ func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID 
 			return "", false, err
 		}
 		if slot.ownedByGoogleConversation(m.ConversationID) {
-			_, claimed, cerr := s.claimExactTmpAliasTx(tx, wireTmpID, firstNonEmptyString(localID, m.MessageID), expectedRemoteID, time.Now().UnixMilli())
+			_, claimed, cerr := s.claimExactTmpAliasTx(tx, wireTmpID, firstNonEmptyString(localID, m.MessageID), expectedRemoteID, time.Now().UnixMilli(), false)
 			if cerr != nil {
 				return "", false, cerr
 			}
@@ -1897,39 +1901,54 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	var plan []HistoricalTmpRepairPair
 	plannedPlaceholders := make(map[string]bool)
 	plannedCanonicals := make(map[string]bool)
+	expectedWireByCanonical := make(map[string]string)
 
 	expRows, err := tx.Query(`
-		SELECT a.wire_tmp_id, a.local_message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0)
+		SELECT a.wire_tmp_id, p.message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0)
 		FROM outgoing_tmp_aliases a
 		JOIN messages c ON c.message_id = a.expected_remote_id
-		JOIN messages p ON p.message_id = a.local_message_id
+		JOIN messages p ON p.conversation_id = c.conversation_id
 		WHERE a.expected_remote_id != ''
 			AND a.echoed_message_id = ''
 			AND c.is_from_me = 1
 			AND c.conversation_id != ''
 			AND IFNULL(c.source_platform, 'sms') IN ('', 'sms')
-			AND p.conversation_id = c.conversation_id
 			AND (a.conversation_id = '' OR a.conversation_id = c.conversation_id)
+			AND NOT EXISTS (
+				SELECT 1 FROM outgoing_tmp_aliases e
+				WHERE e.echoed_message_id = c.message_id
+					AND e.wire_tmp_id != a.wire_tmp_id
+					AND e.match_kind != ?
+			)
+			AND p.message_id IN (a.wire_tmp_id, a.local_message_id, 'tmp_v2_' || a.wire_tmp_id)
+			AND p.message_id != a.expected_remote_id
+			AND p.is_from_me = 1
+			AND IFNULL(p.source_platform, 'sms') IN ('', 'sms')
+			AND (p.message_id GLOB 'tmp_*' OR p.status IN ('OUTGOING_SENDING', 'OUTGOING_SENT', ''))
 		ORDER BY p.timestamp_ms ASC, p.message_id ASC
-	`)
+	`, tmpMatchProvisional)
 	if err != nil {
 		return nil, err
 	}
 	for expRows.Next() {
-		var wireID, localID, expectedRemote, convID string
+		var wireID, placeholderID, expectedRemote, convID string
 		var ts int64
-		if serr := expRows.Scan(&wireID, &localID, &expectedRemote, &convID, &ts); serr != nil {
+		if serr := expRows.Scan(&wireID, &placeholderID, &expectedRemote, &convID, &ts); serr != nil {
 			expRows.Close()
 			return nil, serr
 		}
-		if plannedPlaceholders[localID] || plannedCanonicals[expectedRemote] {
+		if plannedPlaceholders[placeholderID] {
 			continue
 		}
-		plannedPlaceholders[localID] = true
+		if prevWire := expectedWireByCanonical[expectedRemote]; prevWire != "" && prevWire != wireID {
+			continue
+		}
+		plannedPlaceholders[placeholderID] = true
 		plannedCanonicals[expectedRemote] = true
+		expectedWireByCanonical[expectedRemote] = wireID
 		plan = append(plan, HistoricalTmpRepairPair{
 			ConversationID: convID,
-			PlaceholderID:  localID,
+			PlaceholderID:  placeholderID,
 			CanonicalID:    expectedRemote,
 			TimestampMS:    ts,
 			Kind:           "expected_remote",
@@ -1967,9 +1986,46 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	return plan, nil
 }
 
+func loadRepairTmpCandidateTx(tx *sql.Tx, messageID, conversationID string, isPlaceholder bool) (*tmpCandidate, error) {
+	where := `
+		WHERE m.message_id = ?
+			AND m.conversation_id = ?
+			AND m.is_from_me = 1
+			AND IFNULL(m.source_platform, 'sms') IN ('', 'sms')
+	`
+	if isPlaceholder {
+		where += ` AND m.status IN ('OUTGOING_SENDING', 'OUTGOING_SENT', '')`
+	} else {
+		where += `
+			AND NOT (m.message_id GLOB 'tmp_*')
+			AND m.status IN ` + confirmedGoogleOutgoingStatusSQL + `
+			AND NOT EXISTS (
+				SELECT 1 FROM outgoing_tmp_aliases a
+				WHERE a.echoed_message_id = m.message_id
+					OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
+			)
+		`
+	}
+	rows, err := tx.Query(`
+		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+		FROM messages m
+		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
+		`+where+`
+		LIMIT 1
+	`, messageID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	list, err := scanTmpCandidates(rows)
+	if err != nil || len(list) == 0 {
+		return nil, err
+	}
+	return &list[0], nil
+}
+
 // ApplyTmpPlaceholderRepair executes only the exact pairs produced by
-// PlanTmpPlaceholderRepair inside a single transaction, re-verifying each pair
-// before deleting its placeholder.
+// PlanTmpPlaceholderRepair inside a single transaction, revalidating every
+// planned pair before deleting its placeholder.
 func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, error) {
 	if len(plan) == 0 {
 		return 0, nil
@@ -1987,9 +2043,46 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 
 	for _, item := range plan {
 		if item.Kind == "expected_remote" && item.WireTmpID != "" {
-			deletedIDs, _, _, _, rerr := s.resolveExactTmpPlaceholderTx(tx, item.ConversationID, item.WireTmpID, item.CanonicalID, nowMS)
-			if rerr != nil {
-				return 0, rerr
+			var aliasExpected, aliasEchoed, aliasMatchKind, aliasConv string
+			qerr := tx.QueryRow(`
+				SELECT expected_remote_id, echoed_message_id, match_kind, conversation_id
+				FROM outgoing_tmp_aliases
+				WHERE wire_tmp_id = ?
+			`, item.WireTmpID).Scan(&aliasExpected, &aliasEchoed, &aliasMatchKind, &aliasConv)
+			if errors.Is(qerr, sql.ErrNoRows) {
+				continue
+			}
+			if qerr != nil {
+				return 0, qerr
+			}
+			if aliasExpected != item.CanonicalID || (aliasConv != "" && aliasConv != item.ConversationID) {
+				continue
+			}
+			if aliasEchoed != "" && (aliasEchoed != item.CanonicalID || aliasMatchKind != tmpMatchExact) {
+				continue
+			}
+			canonSlot, cerr := loadMessageSlotStateTx(tx, item.CanonicalID)
+			if cerr != nil {
+				return 0, cerr
+			}
+			if !canonSlot.ownedByGoogleConversation(item.ConversationID) {
+				continue
+			}
+			_, claimed, cerr := s.claimExactTmpAliasTx(tx, item.WireTmpID, item.PlaceholderID, item.CanonicalID, nowMS, false)
+			if cerr != nil {
+				return 0, cerr
+			}
+			if !claimed {
+				continue
+			}
+			deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, item.ConversationID, item.CanonicalID, false, item.PlaceholderID)
+			if derr != nil {
+				return 0, derr
+			}
+			if !strings.HasPrefix(item.PlaceholderID, "tmp_") && len(deletedIDs) > 0 {
+				if merr := migrateMessageReferencesTx(tx, item.PlaceholderID, item.CanonicalID); merr != nil {
+					return 0, merr
+				}
 			}
 			deleted += len(deletedIDs)
 			if len(deletedIDs) > 0 && item.TimestampMS > 0 {
@@ -2000,33 +2093,49 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			continue
 		}
 
-		var tmpExists, canonExists bool
-		if err := tx.QueryRow(`
-			SELECT
-				EXISTS(
-					SELECT 1 FROM messages
-					WHERE message_id = ? AND conversation_id = ? AND is_from_me = 1
-						AND status IN ('OUTGOING_SENDING', 'OUTGOING_SENT', '')
-						AND IFNULL(source_platform, 'sms') IN ('', 'sms')
-				),
-				EXISTS(
-					SELECT 1 FROM messages c
-					WHERE c.message_id = ? AND c.conversation_id = ? AND c.is_from_me = 1
-						AND NOT (c.message_id GLOB 'tmp_*')
-						AND c.status IN `+confirmedGoogleOutgoingStatusSQL+`
-						AND IFNULL(c.source_platform, 'sms') IN ('', 'sms')
-						AND NOT EXISTS (
-							SELECT 1 FROM outgoing_tmp_aliases a
-							WHERE a.echoed_message_id = c.message_id
-								OR (a.echoed_message_id = '' AND a.local_message_id = c.message_id)
-						)
-				)
-		`, item.PlaceholderID, item.ConversationID, item.CanonicalID, item.ConversationID).Scan(&tmpExists, &canonExists); err != nil {
+		tmpCand, err := loadRepairTmpCandidateTx(tx, item.PlaceholderID, item.ConversationID, true)
+		if err != nil {
 			return 0, err
 		}
-		if !tmpExists || !canonExists {
+		if tmpCand == nil || !hasMatchableTmpContent(tmpCand.Body, tmpCand.MimeType) {
 			continue
 		}
+		canonCand, err := loadRepairTmpCandidateTx(tx, item.CanonicalID, item.ConversationID, false)
+		if err != nil {
+			return 0, err
+		}
+		if canonCand == nil || !tmpMatchesCanonical(*tmpCand, *canonCand) {
+			continue
+		}
+		switch item.Kind {
+		case "watermarked_alias":
+			afterSeqByID, hasAlias, werr := loadUnEchoedAliasWatermarksTx(tx, []tmpCandidate{*tmpCand})
+			if werr != nil {
+				return 0, werr
+			}
+			if !hasAlias[tmpCand.MessageID] || afterSeqByID[tmpCand.MessageID] < 0 || canonCand.IngestSeq <= afterSeqByID[tmpCand.MessageID] {
+				continue
+			}
+		case "linked_send_key":
+			linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, *tmpCand, *canonCand)
+			if lerr != nil {
+				return 0, lerr
+			}
+			if !linked {
+				continue
+			}
+		case "corroborated_send_window":
+			_, corroborated, cerr := isHistoricalPlaceholderCorroboratedTx(tx, *tmpCand, *canonCand)
+			if cerr != nil {
+				return 0, cerr
+			}
+			if !corroborated {
+				continue
+			}
+		default:
+			continue
+		}
+
 		snapJSON, serr := snapshotPlaceholderByIDTx(tx, item.PlaceholderID)
 		if serr != nil {
 			return 0, serr
@@ -2035,8 +2144,8 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			return 0, err
 		}
 		toDelete = append(toDelete, item.PlaceholderID)
-		if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || item.TimestampMS > prev {
-			maxDeletedTSByConv[item.ConversationID] = item.TimestampMS
+		if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || tmpCand.TimestampMS > prev {
+			maxDeletedTSByConv[item.ConversationID] = tmpCand.TimestampMS
 		}
 	}
 
@@ -2088,9 +2197,15 @@ func (s *Store) RepairOrphanTmpMessagesWithOptions(opts RepairOrphanOptions) (in
 					AND (a.conversation_id = '' OR a.conversation_id = c.conversation_id)
 					AND (p.conversation_id IS NULL OR p.conversation_id = '' OR p.conversation_id = c.conversation_id)
 					AND (a.conversation_id = c.conversation_id OR p.conversation_id = c.conversation_id)
+					AND NOT EXISTS (
+						SELECT 1 FROM outgoing_tmp_aliases e
+						WHERE e.echoed_message_id = c.message_id
+							AND e.wire_tmp_id != a.wire_tmp_id
+							AND e.match_kind != ?
+					)
 			)
 			OR EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE `+pruneableExpiredTmpAliasPredicate+`)
-	`, unpairedCutoffMS, echoCutoffMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, tmpEchoLookaheadMS, tmpEchoLookbackMS).Scan(&hasWork); err != nil {
+	`, tmpMatchProvisional, unpairedCutoffMS, echoCutoffMS, tmpEchoLookaheadMS, tmpEchoLookbackMS, tmpEchoLookaheadMS, tmpEchoLookbackMS).Scan(&hasWork); err != nil {
 		return 0, err
 	}
 	if !hasWork {
@@ -2141,7 +2256,13 @@ func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDelete
 			AND (a.conversation_id = '' OR a.conversation_id = c.conversation_id)
 			AND (p.conversation_id IS NULL OR p.conversation_id = '' OR p.conversation_id = c.conversation_id)
 			AND (a.conversation_id = c.conversation_id OR p.conversation_id = c.conversation_id)
-	`)
+			AND NOT EXISTS (
+				SELECT 1 FROM outgoing_tmp_aliases e
+				WHERE e.echoed_message_id = c.message_id
+					AND e.wire_tmp_id != a.wire_tmp_id
+					AND e.match_kind != ?
+			)
+	`, tmpMatchProvisional)
 	if err != nil {
 		return 0, err
 	}
@@ -2162,7 +2283,7 @@ func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDelete
 
 	deleted := 0
 	for _, item := range items {
-		deletedIDs, _, _, _, rerr := s.resolveExactTmpPlaceholderTx(tx, item.conversationID, item.wireTmpID, item.expectedRemoteID, nowMS)
+		deletedIDs, _, _, _, rerr := s.resolveExactTmpPlaceholderTx(tx, item.conversationID, item.wireTmpID, item.expectedRemoteID, nowMS, false)
 		if rerr != nil {
 			return 0, rerr
 		}
@@ -2344,36 +2465,78 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 	}
 
 	usedCanonical := make(map[string]bool)
-	var pairs []repairMatchedPair
-	for _, tmp := range tmps {
+	matchedPairByIdx := make([]*repairMatchedPair, len(tmps))
+
+	// Pass 1: reserve watermarked aliases and ID-linked historical send keys before
+	// scanning unlinked corroborated send-window heuristics, so an older window match
+	// cannot steal or trigger ambiguity on a canonical ID owned by a linked send.
+	for idx, tmp := range tmps {
 		aliased := hasAlias[tmp.MessageID]
 		afterSeq := aliasWatermark[tmp.MessageID]
-		var matchedCanon *tmpCandidate
-		var matchedKind string
-		ambiguous := false
 		for i := range canonByConv[tmp.ConversationID] {
 			canon := &canonByConv[tmp.ConversationID][i]
 			if usedCanonical[canon.MessageID] {
 				continue
 			}
-			if aliased && canon.IngestSeq <= afterSeq {
+			if aliased {
+				if canon.IngestSeq <= afterSeq || !tmpMatchesCanonical(tmp, *canon) {
+					continue
+				}
+				usedCanonical[canon.MessageID] = true
+				matchedPairByIdx[idx] = &repairMatchedPair{
+					conversationID: tmp.ConversationID,
+					tmpID:          tmp.MessageID,
+					canonID:        canon.MessageID,
+					tmpTS:          tmp.TimestampMS,
+					kind:           "watermarked_alias",
+				}
+				break
+			}
+			if !opts.RequireCanonicalLink && !opts.RequireHistoricalCorroboration {
 				continue
 			}
 			if !tmpMatchesCanonical(tmp, *canon) {
 				continue
 			}
-			kind := "watermarked_alias"
-			if !aliased {
-				if opts.RequireCanonicalLink {
-					linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, tmp, *canon)
-					if lerr != nil {
-						return nil, nil, lerr
-					}
-					if !linked {
-						continue
-					}
-					kind = "linked_send_key"
-				} else if opts.RequireHistoricalCorroboration {
+			linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, tmp, *canon)
+			if lerr != nil {
+				return nil, nil, lerr
+			}
+			if !linked {
+				continue
+			}
+			usedCanonical[canon.MessageID] = true
+			matchedPairByIdx[idx] = &repairMatchedPair{
+				conversationID: tmp.ConversationID,
+				tmpID:          tmp.MessageID,
+				canonID:        canon.MessageID,
+				tmpTS:          tmp.TimestampMS,
+				kind:           "linked_send_key",
+			}
+			break
+		}
+	}
+
+	// Pass 2: match remaining unaliased historical placeholders using remaining
+	// unreserved canonicals.
+	if !opts.RequireCanonicalLink {
+		for idx, tmp := range tmps {
+			if matchedPairByIdx[idx] != nil || hasAlias[tmp.MessageID] {
+				continue
+			}
+			var matchedCanon *tmpCandidate
+			var matchedKind string
+			ambiguous := false
+			for i := range canonByConv[tmp.ConversationID] {
+				canon := &canonByConv[tmp.ConversationID][i]
+				if usedCanonical[canon.MessageID] {
+					continue
+				}
+				if !tmpMatchesCanonical(tmp, *canon) {
+					continue
+				}
+				kind := "historical_unaliased"
+				if opts.RequireHistoricalCorroboration {
 					corrobKind, corroborated, cerr := isHistoricalPlaceholderCorroboratedTx(tx, tmp, *canon)
 					if cerr != nil {
 						return nil, nil, cerr
@@ -2382,50 +2545,41 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 						continue
 					}
 					kind = corrobKind
-				} else {
-					kind = "historical_unaliased"
 				}
-			}
-			if aliased {
+				if matchedCanon != nil {
+					ambiguous = true
+					break
+				}
 				matchedCanon = canon
 				matchedKind = kind
-				break
 			}
-			// For historical unaliased matching without a unique watermark, require a
-			// unique canonical match inside the window (unless linked directly by ID)
-			// so an app placeholder cannot bind ambiguously to a duplicate phone send.
-			if kind == "linked_send_key" {
-				matchedCanon = canon
-				matchedKind = kind
-				break
+			if ambiguous || matchedCanon == nil {
+				continue
 			}
-			if matchedCanon != nil {
-				ambiguous = true
-				break
+			usedCanonical[matchedCanon.MessageID] = true
+			matchedPairByIdx[idx] = &repairMatchedPair{
+				conversationID: tmp.ConversationID,
+				tmpID:          tmp.MessageID,
+				canonID:        matchedCanon.MessageID,
+				tmpTS:          tmp.TimestampMS,
+				kind:           matchedKind,
 			}
-			matchedCanon = canon
-			matchedKind = kind
 		}
-		if ambiguous || matchedCanon == nil {
+	}
+
+	var pairs []repairMatchedPair
+	for _, p := range matchedPairByIdx {
+		if p == nil {
 			continue
 		}
-		usedCanonical[matchedCanon.MessageID] = true
-		var snapshotJSON string
 		if withSnapshots {
-			var serr error
-			snapshotJSON, serr = snapshotPlaceholderByIDTx(tx, tmp.MessageID)
+			snapshotJSON, serr := snapshotPlaceholderByIDTx(tx, p.tmpID)
 			if serr != nil {
 				return nil, nil, serr
 			}
+			p.snapshotJSON = snapshotJSON
 		}
-		pairs = append(pairs, repairMatchedPair{
-			conversationID: tmp.ConversationID,
-			tmpID:          tmp.MessageID,
-			canonID:        matchedCanon.MessageID,
-			tmpTS:          tmp.TimestampMS,
-			snapshotJSON:   snapshotJSON,
-			kind:           matchedKind,
-		})
+		pairs = append(pairs, *p)
 	}
 	return pairs, canonByConv, nil
 }

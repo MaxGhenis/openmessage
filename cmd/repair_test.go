@@ -226,3 +226,82 @@ func TestRunRepairTmpPlaceholdersDryRunAndApply(t *testing.T) {
 		t.Fatal("uncorroborated placeholder tmp_cli_uncorr must be preserved")
 	}
 }
+
+func TestRunRepairTmpPlaceholdersSymlinkReportAndPreMigrationBackup(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	subDir := filepath.Join(dataDir, "sub")
+	otherDir := filepath.Join(root, "other")
+	for _, dir := range []string{subDir, otherDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("OPENMESSAGES_DATA_DIR", dataDir)
+	t.Setenv("OPENMESSAGES_DEMO", "0")
+	t.Setenv("OPENMESSAGES_APP_SANDBOX", "1")
+
+	dbPath := filepath.Join(dataDir, "messages.db")
+	// Seed an un-migrated SQLite store (no outgoing_tmp_aliases table yet) to verify
+	// --apply backs up pre-migration store files even when Candidates is empty.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE pre_migration_marker (v INTEGER NOT NULL); INSERT INTO pre_migration_marker(v) VALUES (1);`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Remove(sidecar)
+	}
+
+	linkPath := filepath.Join(otherDir, "link")
+	if err := os.Symlink(subDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	danglingWAL := filepath.Join(otherDir, "dangling.json")
+	if err := os.Symlink(filepath.Join("..", "data", "messages.db-wal"), danglingWAL); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(otherDir)
+	for _, badReport := range []string{
+		linkPath + "/../messages.db",
+		linkPath + "/../messages.db-wal",
+		"link/../messages.db",
+		"link/../messages.db-wal",
+		danglingWAL,
+	} {
+		var badOut, badErr bytes.Buffer
+		if rerr := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--report", badReport}, &badOut, &badErr); rerr == nil {
+			t.Fatalf("--report %q succeeded, want refusal", badReport)
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--apply", "--skip-daemon-probe", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("--apply on empty legacy store failed: %v\n%s", err, errBuf.String())
+	}
+	var parsed tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode apply json: %v (%s)", err, out.String())
+	}
+	if !parsed.OK || !parsed.Applied || len(parsed.Candidates) != 0 || parsed.Removed != 0 || parsed.BackupDir == "" {
+		t.Fatalf("apply output = %+v, want OK=true Applied=true Candidates=0 Removed=0 non-empty BackupDir", parsed)
+	}
+
+	backupDB, err := sql.Open("sqlite", filepath.Join(parsed.BackupDir, "messages.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backupDB.Close()
+	var backupAliases int
+	if err := backupDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_tmp_aliases'`).Scan(&backupAliases); err != nil {
+		t.Fatal(err)
+	}
+	if backupAliases != 0 {
+		t.Fatalf("backup DB outgoing_tmp_aliases table count = %d, want 0 (backup must precede db.New migration)", backupAliases)
+	}
+}

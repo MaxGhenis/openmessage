@@ -7343,3 +7343,268 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
+
+test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page, request }) => {
+  const olderDeletedID = 'tmp_r5_aborted_seen_404';
+  let holdOlder404 = true;
+  let markOlder404Started;
+  const older404Started = new Promise(resolve => {
+    markOlder404Started = resolve;
+  });
+  let releaseOlder404;
+  const older404Released = new Promise(resolve => {
+    releaseOlder404 = resolve;
+  });
+
+  let draftsFetchCount = 0;
+  let markAbortedDraftsStarted;
+  const abortedDraftsStarted = new Promise(resolve => {
+    markAbortedDraftsStarted = resolve;
+  });
+  let releaseAbortedDrafts;
+  const abortedDraftsReleased = new Promise(resolve => {
+    releaseAbortedDrafts = resolve;
+  });
+
+  let phase = 'initial';
+
+  try {
+    await useLegacyPrimaryMode(page);
+    const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+
+    await page.route(
+      url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
+      async route => {
+        try {
+          draftsFetchCount += 1;
+          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+            markAbortedDraftsStarted();
+            await abortedDraftsReleased;
+          }
+          const response = await route.fetch();
+          await route.fulfill({ response, json: await response.json() });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const url = new URL(route.request().url());
+          if (url.searchParams.get('message_id') === olderDeletedID) {
+            if (holdOlder404) {
+              holdOlder404 = false;
+              markOlder404Started();
+              await older404Released;
+            }
+            await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'message not found' }) });
+            return;
+          }
+          const response = await route.fetch();
+          await route.fulfill({ response, json: await response.json() });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await interceptConversationMessages(page, pagedConversationID, async ({ route, url }) => {
+      if (url.searchParams.has('before')) {
+        const response = await route.fetch();
+        const payload = await response.json();
+        const list = Array.isArray(payload) ? payload : (payload.messages || []);
+        const olderPlaceholder = syntheticOutgoingMessage({
+          id: olderDeletedID,
+          conversationID: pagedConversationID,
+          timestampMS: Number(list[0]?.TimestampMS || Date.now()),
+          status: 'OUTGOING_SENDING',
+          body: 'Should vanish on 404 after aborted refresh',
+        });
+        return { response, payload, messages: [olderPlaceholder, ...list.slice(0, 99)] };
+      }
+      const fetchURL = new URL(url.toString());
+      fetchURL.searchParams.set('limit', '200');
+      const response = await route.fetch({ url: fetchURL.toString() });
+      const payload = await response.json();
+      const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
+      const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
+      if (phase === 'refresh1_seen_then_aborted') {
+        const staleSeen = syntheticOutgoingMessage({
+          id: olderDeletedID,
+          conversationID: pagedConversationID,
+          timestampMS: topTS - 50,
+          status: 'OUTGOING_SENDING',
+          body: 'Should vanish on 404 after aborted refresh',
+        });
+        const marker1 = syntheticOutgoingMessage({
+          id: 'e2e-r5-aborted-refresh-marker',
+          conversationID: pagedConversationID,
+          timestampMS: topTS,
+          status: 'OUTGOING_DELIVERED',
+          body: 'Aborted refresh 1 marker',
+        });
+        return { response, payload, messages: [marker1, staleSeen, ...list.slice(0, 98)] };
+      }
+      if (phase === 'refresh2_committed') {
+        const marker2 = syntheticOutgoingMessage({
+          id: 'e2e-r5-committed-refresh-marker',
+          conversationID: pagedConversationID,
+          timestampMS: topTS + 50,
+          status: 'OUTGOING_DELIVERED',
+          body: 'Committed refresh 2 marker',
+        });
+        return { response, payload, messages: [marker2, ...list.slice(0, 99)] };
+      }
+      return { response, payload, messages: list.slice(0, 100) };
+    }, { passThroughBefore: false });
+
+    await openConversation(page, 'Paged Thread');
+
+    // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await older404Started;
+
+    // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
+    phase = 'refresh1_seen_then_aborted';
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
+    await abortedDraftsStarted;
+
+    // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
+    phase = 'refresh2_committed';
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
+    await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
+
+    // Release aborted Refresh 1 and the older 404 probe: olderDeletedID must be dropped, never kept.
+    releaseAbortedDrafts();
+    releaseOlder404();
+    await expect(page.locator('#messages-area')).toContainText('Paged message 050');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
+    await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
+  } finally {
+    if (releaseAbortedDrafts) releaseAbortedDrafts();
+    if (releaseOlder404) releaseOlder404();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('older-page server-restored placeholder clears prunedTempMessageIDs and renders cleanly', async ({ page, request }) => {
+  const placeholderID = 'tmp_r5_older_restored_1';
+  let phase = 'initial_latest';
+
+  try {
+    await useLegacyPrimaryMode(page);
+    const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+    let olderPlaceholderTemplate = null;
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const url = new URL(route.request().url());
+          if (url.searchParams.get('message_id') === placeholderID) {
+            if (phase === 'restored_in_older' && olderPlaceholderTemplate) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({ messages: [olderPlaceholderTemplate], total: 1 }),
+              });
+              return;
+            }
+            await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'message not found' }) });
+            return;
+          }
+          const response = await route.fetch();
+          await route.fulfill({ response, json: await response.json() });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await interceptConversationMessages(page, pagedConversationID, async ({ route, url }) => {
+      if (url.searchParams.has('before')) {
+        const response = await route.fetch();
+        const payload = await response.json();
+        const list = Array.isArray(payload) ? payload : (payload.messages || []);
+        const targetTS = Number(olderPlaceholderTemplate?.TimestampMS || (Number(list[0]?.TimestampMS || Date.now()) - 1));
+        olderPlaceholderTemplate = syntheticOutgoingMessage({
+          id: placeholderID,
+          conversationID: pagedConversationID,
+          timestampMS: targetTS,
+          status: 'OUTGOING_SENDING',
+          body: 'Restored on older page',
+        });
+        return { response, payload, messages: [olderPlaceholderTemplate, ...list.slice(0, 99)] };
+      }
+      const fetchURL = new URL(url.toString());
+      fetchURL.searchParams.set('limit', '200');
+      const response = await route.fetch({ url: fetchURL.toString() });
+      const payload = await response.json();
+      const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
+      const newest99 = list.slice(0, 99);
+      const slot0TS = Number(newest99[newest99.length - 1].TimestampMS || 0) - 50;
+      const topTS = Number(newest99[0].TimestampMS || Date.now()) + 500;
+      olderPlaceholderTemplate = syntheticOutgoingMessage({
+        id: placeholderID,
+        conversationID: pagedConversationID,
+        timestampMS: slot0TS,
+        status: 'OUTGOING_SENDING',
+        body: 'Restored on older page',
+      });
+      if (phase === 'initial_latest') {
+        return { response, payload, messages: [...newest99, olderPlaceholderTemplate] };
+      }
+      const marker = syntheticOutgoingMessage({
+        id: phase === 'missing_404' ? 'e2e-r5-older-prune-marker' : 'e2e-r5-older-after-restore-marker',
+        conversationID: pagedConversationID,
+        timestampMS: phase === 'restored_in_older' ? topTS + 50 : topTS,
+        status: 'OUTGOING_DELIVERED',
+        body: phase === 'missing_404' ? 'Pruned boundary marker' : 'Post-restore latest marker',
+      });
+      return { response, payload, messages: [marker, ...newest99] };
+    }, { passThroughBefore: false });
+
+    await openConversation(page, 'Paged Thread');
+    const placeholderMsg = page.locator(`#messages-area .msg[data-msg-id="${placeholderID}"]`);
+    await expect(placeholderMsg).toHaveCount(1);
+
+    // Step 1: Drop from latest page -> 404 populates both confirmedDeletedTempMessageIDs and prunedTempMessageIDs.
+    phase = 'missing_404';
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
+    await expect(page.locator('#messages-area')).toContainText('Pruned boundary marker');
+    await expect(placeholderMsg).toHaveCount(0);
+
+    // Step 2: Server restores placeholder on the older page (200 on /messages-around); scrolling up must render it cleanly.
+    phase = 'restored_in_older';
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect(page.locator('#messages-area')).toContainText('Paged message 050');
+    await expect(placeholderMsg).toHaveCount(1);
+
+    // Step 3: Subsequent latest refresh commits cleanly and keeps the restored older-page placeholder intact.
+    const latestAfterRestore = page.waitForResponse(
+      resp => resp.url().includes(`/api/conversations/${encodeURIComponent(pagedConversationID)}/messages?limit=`) && resp.ok(),
+    );
+    const draftsAfterRestore = page.waitForResponse(
+      resp => resp.url().includes(`/api/drafts?`) && resp.url().includes(`conversation_id=${encodeURIComponent(pagedConversationID)}`) && resp.ok(),
+    );
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
+    await Promise.all([latestAfterRestore, draftsAfterRestore]);
+    await expect(placeholderMsg).toHaveCount(1);
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect(page.locator('#messages-area')).toContainText('Post-restore latest marker');
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});

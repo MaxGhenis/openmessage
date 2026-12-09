@@ -194,9 +194,10 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 	}
 
 	var (
-		store *db.Store
-		lock  *instanceLock
-		err   error
+		store     *db.Store
+		lock      *instanceLock
+		backupDir string
+		err       error
 	)
 	if apply {
 		if !skipProbe && daemonAnswers(defaultBackendProbeURL()) {
@@ -216,6 +217,10 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 			return err
 		}
 		defer lock.Close()
+		backupDir = filepath.Join(dataDir, "repair-backups", time.Now().UTC().Format("20060102-150405"))
+		if cerr := copyStoreFiles(dbPath, backupDir); cerr != nil {
+			return fmt.Errorf("back up legacy store before repair: %w", cerr)
+		}
 		store, err = db.New(dbPath)
 		if err != nil {
 			return fmt.Errorf("open legacy store: %w", clientStoreOpenError(err))
@@ -244,15 +249,11 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 	output := tmpPlaceholderRepairOutput{
 		OK:         true,
 		Applied:    apply,
+		BackupDir:  backupDir,
 		Candidates: candidates,
 		ReportPath: reportPath,
 	}
 	if apply && len(candidates) > 0 {
-		backupDir := filepath.Join(dataDir, "repair-backups", time.Now().UTC().Format("20060102-150405"))
-		if cerr := copyStoreFiles(dbPath, backupDir); cerr != nil {
-			return fmt.Errorf("back up legacy store before repair: %w", cerr)
-		}
-		output.BackupDir = backupDir
 		removed, rerr := store.ApplyTmpPlaceholderRepair(candidates)
 		if rerr != nil {
 			return rerr
@@ -347,29 +348,76 @@ func backupRepairStore(dataDir, storePath string) (string, error) {
 }
 
 func resolvePathThroughSymlinks(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
-	}
-	// If the leaf doesn't exist yet (e.g. a non-existent -wal/-shm sidecar or new
-	// report file), resolve its deepest existing ancestor dir so dir symlinks match.
-	var tail []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
+	return resolvePathThroughSymlinksDepth(path, 0)
+}
+
+func resolvePathThroughSymlinksDepth(path string, depth int) (string, error) {
+	vol := filepath.VolumeName(path)
+	rest := path[len(vol):]
+	var cur string
+	if strings.HasPrefix(rest, string(filepath.Separator)) || strings.HasPrefix(rest, "/") {
+		cur = vol + string(filepath.Separator)
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			cur = resolved
 		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-			parts := append([]string{resolved}, tail...)
-			return filepath.Join(parts...), nil
+	} else {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
 		}
-		cur = parent
+		if resolved, rerr := filepath.EvalSymlinks(cwd); rerr == nil {
+			cur = resolved
+		} else {
+			cur = cwd
+		}
 	}
+	return walkSegmentsResolvingSymlinks(cur, rest, depth)
+}
+
+func walkSegmentsResolvingSymlinks(cur, rest string, depth int) (string, error) {
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool {
+		return r == filepath.Separator || r == '/'
+	}) {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+				cur = resolved
+			}
+			if parent := filepath.Dir(cur); parent != "" {
+				cur = parent
+			}
+		default:
+			next := filepath.Join(cur, seg)
+			if resolved, err := filepath.EvalSymlinks(next); err == nil {
+				cur = resolved
+			} else if depth < 40 {
+				if info, lerr := os.Lstat(next); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+					if target, rerr := os.Readlink(next); rerr == nil {
+						if filepath.IsAbs(target) {
+							resolvedTarget, derr := resolvePathThroughSymlinksDepth(target, depth+1)
+							if derr != nil {
+								return "", derr
+							}
+							cur = resolvedTarget
+						} else {
+							resolvedTarget, derr := walkSegmentsResolvingSymlinks(cur, target, depth+1)
+							if derr != nil {
+								return "", derr
+							}
+							cur = resolvedTarget
+						}
+						continue
+					}
+				}
+				cur = next
+			} else {
+				cur = next
+			}
+		}
+	}
+	return filepath.Clean(cur), nil
 }
 
 func validateRepairReportPath(reportPath, dataDir string, extraStorePaths ...string) error {

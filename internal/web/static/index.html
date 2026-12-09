@@ -6400,6 +6400,7 @@ body::after {
   let confirmedDeletedTempMessageIDs = new Set();
   const confirmedDeletedSeqByID = new Map();
   let lastSeenInServerFetchSeq = new Map();
+  let prunedTempSeqByID = new Map();
   let threadTimelineSeq = 0;
   let threadInvalidationSeq = 0;
   let threadMessagesInvalidated = false;
@@ -12081,6 +12082,7 @@ body::after {
     confirmedDeletedTempMessageIDs = new Set();
     confirmedDeletedSeqByID.clear();
     lastSeenInServerFetchSeq = new Map();
+    prunedTempSeqByID = new Map();
     threadMessagesInvalidated = false;
     threadInvalidationSeq += 1;
     placeholderCheckState = new Map();
@@ -13471,7 +13473,30 @@ body::after {
     scheduleThreadDateDividerRefresh();
   }
 
-  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true } = {}) {
+  function markTempPlaceholderPruned(id, seq) {
+    if (!id) return;
+    prunedTempMessageIDs.add(id);
+    if (seq > 0) {
+      prunedTempSeqByID.set(id, Math.max(prunedTempSeqByID.get(id) || 0, seq));
+    }
+  }
+
+  function unmarkRestoredTempPlaceholder(id, seenSeq) {
+    if (!id) return;
+    lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, seenSeq));
+    const deletedSeq = confirmedDeletedSeqByID.get(id) || 0;
+    if (confirmedDeletedTempMessageIDs.has(id) && seenSeq > deletedSeq) {
+      confirmedDeletedTempMessageIDs.delete(id);
+      confirmedDeletedSeqByID.delete(id);
+    }
+    const prunedSeq = prunedTempSeqByID.get(id) || 0;
+    if (prunedTempMessageIDs.has(id) && seenSeq > prunedSeq) {
+      prunedTempMessageIDs.delete(id);
+      prunedTempSeqByID.delete(id);
+    }
+  }
+
+  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true, restoreBaselineSeq = 0 } = {}) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
     const failedIDs = new Set();
@@ -13479,16 +13504,16 @@ body::after {
       return { deletedIDs, verifiedIDs, failedIDs, failedCount: 0, stale: false };
     }
     const checkSeq = ++placeholderCheckSeq;
-    const checkTimelineSeq = ++threadTimelineSeq;
     const isSameThread = () => activeConvoId === convoId && activeThreadToken === threadToken;
     const PLACEHOLDER_VERIFY_BATCH_SIZE = 4;
     for (let i = 0; i < candidates.length; i += PLACEHOLDER_VERIFY_BATCH_SIZE) {
       if (!isSameThread() || isStaleRequest()) break;
+      const batchTimelineSeq = ++threadTimelineSeq;
       const batch = candidates.slice(i, i + PLACEHOLDER_VERIFY_BATCH_SIZE);
       await Promise.all(batch.map(async candidate => {
         const id = messageIDString(candidate);
         if (!id) return;
-        if (isSameThread() && confirmedDeletedTempMessageIDs.has(id)) {
+        if (isSameThread() && confirmedDeletedTempMessageIDs.has(id) && restoreBaselineSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
           deletedIDs.add(id);
           return;
         }
@@ -13498,18 +13523,24 @@ body::after {
           if (!exists) {
             // Keep real 404s even if an unrelated latest fetch committed mid-probe;
             // only drop the 404 when a strictly fresher server response actually saw id.
-            if (checkTimelineSeq < (lastSeenInServerFetchSeq.get(id) || 0)) return;
+            if (batchTimelineSeq < (lastSeenInServerFetchSeq.get(id) || 0)) return;
             deletedIDs.add(id);
             confirmedDeletedTempMessageIDs.add(id);
-            confirmedDeletedSeqByID.set(id, ++threadTimelineSeq);
-            prunedTempMessageIDs.add(id);
+            const deletedSeq = ++threadTimelineSeq;
+            confirmedDeletedSeqByID.set(id, deletedSeq);
+            markTempPlaceholderPruned(id, deletedSeq);
             verifiedOlderTempMessageIDs.delete(id);
             pendingPlaceholderRetryIDs.delete(id);
             placeholderCheckState.set(id, checkSeq);
-          } else if (!confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+          } else if (
+            (!confirmedDeletedTempMessageIDs.has(id) || restoreBaselineSeq > (confirmedDeletedSeqByID.get(id) || 0))
+            && checkSeq >= (placeholderCheckState.get(id) || 0)
+          ) {
             placeholderCheckState.set(id, checkSeq);
             verifiedIDs.add(id);
-            verifiedOlderTempMessageIDs.add(id);
+            if (!confirmedDeletedTempMessageIDs.has(id)) {
+              verifiedOlderTempMessageIDs.add(id);
+            }
             pendingPlaceholderRetryIDs.delete(id);
           }
         } catch (err) {
@@ -13523,6 +13554,9 @@ body::after {
       }));
     }
     const stale = isStaleRequest();
+    const stillConfirmedDeletedIDs = isSameThread()
+      ? new Set(Array.from(deletedIDs).filter(id => confirmedDeletedTempMessageIDs.has(id)))
+      : new Set();
     const currentFailedIDs = new Set();
     if (isSameThread()) {
       failedIDs.forEach(id => {
@@ -13530,14 +13564,20 @@ body::after {
           currentFailedIDs.add(id);
         }
       });
-      if (stale && deletedIDs.size > 0) {
-        pruneConfirmedDeletedFromLoadedThread(deletedIDs);
+      if (stale && stillConfirmedDeletedIDs.size > 0) {
+        pruneConfirmedDeletedFromLoadedThread(stillConfirmedDeletedIDs);
       }
       if (autoRetry && currentFailedIDs.size > 0) {
         schedulePlaceholderVerificationRetry(convoId, threadToken, currentFailedIDs);
       }
     }
-    return { deletedIDs, verifiedIDs, failedIDs: currentFailedIDs, failedCount: currentFailedIDs.size, stale };
+    return {
+      deletedIDs: stillConfirmedDeletedIDs,
+      verifiedIDs,
+      failedIDs: currentFailedIDs,
+      failedCount: currentFailedIDs.size,
+      stale,
+    };
   }
 
   function schedulePlaceholderVerificationRetry(convoId, threadToken, candidateIDs) {
@@ -13661,14 +13701,26 @@ body::after {
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
         verifiedOlderTempMessageIDs = new Set();
         prunedTempMessageIDs = new Set();
+        prunedTempSeqByID = new Map();
         activeThreadHasCommitted = true;
         activeThreadCommittedGeneration = fetchGeneration;
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       } else if (older) {
+        const olderRequestSeq = ++threadTimelineSeq;
         const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
         if (isStaleRequest()) return;
-        const filteredOlderMsgs = olderMsgs.filter(m => !prunedTempMessageIDs.has(messageIDString(m)));
+        const filteredOlderMsgs = olderMsgs.filter(m => {
+          const id = messageIDString(m);
+          if (!id) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          if (prunedTempMessageIDs.has(id) && olderRequestSeq <= (prunedTempSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
         const latestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const olderTempCandidates = filteredOlderMsgs.filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
@@ -13677,16 +13729,45 @@ body::after {
         });
         const {
           deletedIDs: deletedOlderIDs,
+          verifiedIDs: verifiedOlderIDs,
           stale: olderCheckStale,
-        } = await partitionDeletedServerPlaceholders(convoId, threadToken, olderTempCandidates, isStaleRequest);
+        } = await partitionDeletedServerPlaceholders(
+          convoId,
+          threadToken,
+          olderTempCandidates,
+          isStaleRequest,
+          { restoreBaselineSeq: olderRequestSeq },
+        );
         if (olderCheckStale) return;
+        const effectiveDeletedOlderIDs = new Set(
+          Array.from(deletedOlderIDs).filter(id =>
+            confirmedDeletedTempMessageIDs.has(id)
+            && (lastSeenInServerFetchSeq.get(id) || 0) <= olderRequestSeq
+          )
+        );
         const survivingOlderMsgs = filteredOlderMsgs.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
+        survivingOlderMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (!id) return;
+          unmarkRestoredTempPlaceholder(id, olderRequestSeq);
+          if (verifiedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id)) {
+            verifiedOlderTempMessageIDs.add(id);
+          }
         });
         const survivingLoadedMsgs = loadedMessages.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && (lastSeenInServerFetchSeq.get(id) || 0) <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
         });
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
         let mergedOlder = mergeOlderMessages(survivingOlderMsgs, survivingLoadedMsgs, olderIsFresher);
@@ -13711,17 +13792,6 @@ body::after {
         latestMsgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
 
-        latestMsgs.forEach(m => {
-          const id = messageIDString(m);
-          if (!id) return;
-          lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, latestRequestSeq));
-          const deletedSeq = confirmedDeletedSeqByID.get(id) || 0;
-          if (confirmedDeletedTempMessageIDs.has(id) && latestRequestSeq > deletedSeq) {
-            confirmedDeletedTempMessageIDs.delete(id);
-            confirmedDeletedSeqByID.delete(id);
-            prunedTempMessageIDs.delete(id);
-          }
-        });
         const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
         if (wasThreadInvalidated || latestPageChanged) {
           verifiedOlderTempMessageIDs = new Set();
@@ -13754,6 +13824,12 @@ body::after {
           return;
         }
 
+        latestMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) {
+            unmarkRestoredTempPlaceholder(id, latestRequestSeq);
+          }
+        });
         if (threadInvalidationSeq === startInvalidationSeq) {
           threadMessagesInvalidated = false;
         }
@@ -13769,12 +13845,12 @@ body::after {
           if (isTemporaryOutgoingMessage(m)) {
             const id = messageIDString(m);
             if (!keptIDs.has(id)) {
-              prunedTempMessageIDs.add(id);
+              markTempPlaceholderPruned(id, latestRequestSeq);
             }
           }
         });
         displayLatestMsgs.forEach(m => {
-          prunedTempMessageIDs.delete(messageIDString(m));
+          unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
@@ -17222,21 +17298,8 @@ body::after {
       const payload = parseStreamEvent(evt.data);
       const eventConvoId = payload.conversation_id || '';
       if (!eventConvoId || eventConvoId === activeConvoId) {
-        const affectedIDs = [];
-        if (typeof payload.message_id === 'string' && payload.message_id) {
-          affectedIDs.push(payload.message_id);
-        }
-        if (Array.isArray(payload.deleted_message_ids)) {
-          payload.deleted_message_ids.forEach(id => {
-            if (typeof id === 'string' && id) affectedIDs.push(id);
-          });
-        }
-        if (affectedIDs.length > 0) {
-          affectedIDs.forEach(id => verifiedOlderTempMessageIDs.delete(id));
-        } else {
-          threadInvalidationSeq += 1;
-          threadMessagesInvalidated = true;
-        }
+        threadInvalidationSeq += 1;
+        threadMessagesInvalidated = true;
       }
       scheduleConversationsRefresh();
       scheduleThreadRefresh(eventConvoId);

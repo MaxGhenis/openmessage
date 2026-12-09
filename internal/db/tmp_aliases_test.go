@@ -1843,3 +1843,236 @@ func TestTmpAliasRound4Fixes(t *testing.T) {
 		t.Fatal("ambiguous tmp_plan_ambig must not be matched or deleted")
 	}
 }
+
+func TestTmpAliasRound5Fixes(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, cid := range []string{"conv-r5-p2", "conv-r5-p3", "conv-r5-mut", "conv-r5-dual"} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: cid, Name: cid, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UnixMilli()
+
+	// Round 5 P2: expected_remote lookups/repairs/projections never evict another send's exact tagged claim B -> C,
+	// whereas a new authoritative tagged echo D -> C still retires B cleanly.
+	if _, err := store.ReserveGoogleTmpAlias("wire-r5-b", "tmp_r5_b", "conv-r5-p2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_r5_b", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 10, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r5-c", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 20, SourcePlatform: "sms",
+	}, "wire-r5-b", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_r5_a", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now - 100, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+		VALUES ('wire-r5-a', 'tmp_r5_a', 'canon-r5-c', 'conv-r5-p2', -1, ?)
+	`, now-100); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untagged reconcile, V2 expectedRemote projection, PlanTmpPlaceholderRepair, and RepairOrphanTmpMessagesWithOptions must all leave B -> C and tmp_r5_a intact.
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r5-c", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 20, SourcePlatform: "sms",
+	}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ProjectGoogleV2OutgoingMessage(&Message{
+		MessageID: GoogleV2PlaceholderID("wire-r5-a"), ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 30, SourcePlatform: "sms",
+	}, "wire-r5-a", "canon-r5-c"); err != nil {
+		t.Fatal(err)
+	}
+	p2Plan, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range p2Plan {
+		if item.PlaceholderID == "tmp_r5_a" {
+			t.Fatalf("PlanTmpPlaceholderRepair should skip conflicted expected_remote tmp_r5_a, got %+v", item)
+		}
+	}
+	if repaired, err := store.RepairOrphanTmpMessagesWithOptions(RepairOrphanOptions{IncludeHistoricalUnaliased: true}); err != nil || repaired != 0 {
+		t.Fatalf("RepairOrphanTmpMessagesWithOptions = (%d, %v), want (0, nil)", repaired, err)
+	}
+	if m, _ := store.GetMessageByID("tmp_r5_a"); m == nil {
+		t.Fatal("tmp_r5_a must remain when canon-r5-c is already claimed by wire-r5-b")
+	}
+	var bOwner string
+	if err := store.db.QueryRow(`SELECT wire_tmp_id FROM outgoing_tmp_aliases WHERE echoed_message_id = 'canon-r5-c'`).Scan(&bOwner); err != nil || bOwner != "wire-r5-b" {
+		t.Fatalf("exact claim owner for canon-r5-c = (%q, %v), want wire-r5-b", bOwner, err)
+	}
+
+	// Authoritative tagged echo D -> C still retires exact claim B -> C.
+	if _, err := store.ReserveGoogleTmpAlias("wire-r5-d", "tmp_r5_d", "conv-r5-p2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_r5_d", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 40, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resD, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r5-c", ConversationID: "conv-r5-p2", Body: "p2 msg", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 50, SourcePlatform: "sms",
+	}, "wire-r5-d", false)
+	if err != nil || !resD.MatchedAlias {
+		t.Fatalf("authoritative tagged echo D -> C = (%+v, %v), want MatchedAlias=true", resD, err)
+	}
+	if m, _ := store.GetMessageByID("tmp_r5_d"); m != nil {
+		t.Fatalf("tmp_r5_d should be deleted by tagged echo D -> C: %+v", m)
+	}
+	if err := store.db.QueryRow(`SELECT wire_tmp_id FROM outgoing_tmp_aliases WHERE echoed_message_id = 'canon-r5-c'`).Scan(&bOwner); err != nil || bOwner != "wire-r5-d" {
+		t.Fatalf("exact claim owner after tagged D -> C = (%q, %v), want wire-r5-d", bOwner, err)
+	}
+
+	// Round 5 P3 #1: Pass 1 reserves linked_send_key canonical C before Pass 2 evaluates older corroborated send-window placeholder.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_r5_win", "conv-r5-p3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_r5_win", "tmp_r5_win", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_r5_linked", "conv-r5-p3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_r5_linked", "canon-r5-p3-c", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{MessageID: "tmp_r5_win", ConversationID: "conv-r5-p3", Body: "same historical text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 100, SourcePlatform: "sms"},
+		{MessageID: "canon-r5-p3-b", ConversationID: "conv-r5-p3", Body: "same historical text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 120, SourcePlatform: "sms"},
+		{MessageID: "tmp_r5_linked", ConversationID: "conv-r5-p3", Body: "same historical text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 200, SourcePlatform: "sms"},
+		{MessageID: "canon-r5-p3-c", ConversationID: "conv-r5-p3", Body: "same historical text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 220, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`DELETE FROM message_ingest_seq WHERE message_id = ?`, m.MessageID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p3Plan, err := store.PlanTmpPlaceholderRepair(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kindByPlaceholder := make(map[string]HistoricalTmpRepairPair)
+	for _, item := range p3Plan {
+		if item.ConversationID == "conv-r5-p3" {
+			kindByPlaceholder[item.PlaceholderID] = item
+		}
+	}
+	if got := kindByPlaceholder["tmp_r5_linked"]; got.CanonicalID != "canon-r5-p3-c" || got.Kind != "linked_send_key" {
+		t.Fatalf("tmp_r5_linked plan = %+v, want CanonicalID=canon-r5-p3-c Kind=linked_send_key", got)
+	}
+	if got := kindByPlaceholder["tmp_r5_win"]; got.CanonicalID != "canon-r5-p3-b" || got.Kind != "corroborated_send_window" {
+		t.Fatalf("tmp_r5_win plan = %+v, want CanonicalID=canon-r5-p3-b Kind=corroborated_send_window", got)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair([]HistoricalTmpRepairPair{
+		kindByPlaceholder["tmp_r5_linked"],
+		kindByPlaceholder["tmp_r5_win"],
+	}); err != nil || removed != 2 {
+		t.Fatalf("ApplyTmpPlaceholderRepair(conv-r5-p3) = (%d, %v), want (2, nil)", removed, err)
+	}
+
+	// Round 5 P3 #2: ApplyTmpPlaceholderRepair revalidates full match inside tx and skips mutated pairs.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_r5_mut", "conv-r5-mut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_r5_mut", "canon-r5-mut", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{MessageID: "tmp_r5_mut", ConversationID: "conv-r5-mut", Body: "before edit", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 300, SourcePlatform: "sms"},
+		{MessageID: "canon-r5-mut", ConversationID: "conv-r5-mut", Body: "before edit", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 320, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`DELETE FROM message_ingest_seq WHERE message_id = ?`, m.MessageID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mutPlan, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mutItems []HistoricalTmpRepairPair
+	for _, item := range mutPlan {
+		if item.ConversationID == "conv-r5-mut" {
+			mutItems = append(mutItems, item)
+		}
+	}
+	if len(mutItems) != 1 || mutItems[0].PlaceholderID != "tmp_r5_mut" {
+		t.Fatalf("conv-r5-mut plan = %+v, want [tmp_r5_mut]", mutItems)
+	}
+	if _, err := store.db.Exec(`UPDATE messages SET body = 'changed before apply' WHERE message_id = 'tmp_r5_mut'`); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair(mutItems); err != nil || removed != 0 {
+		t.Fatalf("ApplyTmpPlaceholderRepair after mutation = (%d, %v), want (0, nil)", removed, err)
+	}
+	if m, _ := store.GetMessageByID("tmp_r5_mut"); m == nil {
+		t.Fatal("mutated tmp_r5_mut must not be deleted by ApplyTmpPlaceholderRepair")
+	}
+
+	// Round 5 P3 #3: PlanTmpPlaceholderRepair lists both bare and tmp_v2_ placeholders for expected_remote aliases and Apply deletes only listed IDs.
+	for _, m := range []*Message{
+		{MessageID: "tmp_r5_dual", ConversationID: "conv-r5-dual", Body: "dual exp", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 400, SourcePlatform: "sms"},
+		{MessageID: GoogleV2PlaceholderID("wire-r5-dual"), ConversationID: "conv-r5-dual", Body: "dual exp", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 400, SourcePlatform: "sms"},
+		{MessageID: "canon-r5-dual", ConversationID: "conv-r5-dual", Body: "dual exp", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 420, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+		VALUES ('wire-r5-dual', 'tmp_r5_dual', 'canon-r5-dual', 'conv-r5-dual', -1, ?)
+	`, now+400); err != nil {
+		t.Fatal(err)
+	}
+	fullPlan, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dualPlan []HistoricalTmpRepairPair
+	for _, item := range fullPlan {
+		if item.ConversationID == "conv-r5-dual" {
+			dualPlan = append(dualPlan, item)
+		}
+	}
+	if len(dualPlan) != 2 {
+		t.Fatalf("conv-r5-dual plan len = %d (%+v), want 2 placeholders listed", len(dualPlan), dualPlan)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair(dualPlan[:1]); err != nil || removed != 1 {
+		t.Fatalf("ApplyTmpPlaceholderRepair(dualPlan[:1]) = (%d, %v), want (1, nil)", removed, err)
+	}
+	if m, _ := store.GetMessageByID(dualPlan[0].PlaceholderID); m != nil {
+		t.Fatalf("dualPlan[0] %q should be deleted: %+v", dualPlan[0].PlaceholderID, m)
+	}
+	if m, _ := store.GetMessageByID(dualPlan[1].PlaceholderID); m == nil {
+		t.Fatalf("dualPlan[1] %q must stay intact when only dualPlan[:1] was applied", dualPlan[1].PlaceholderID)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair(dualPlan[1:]); err != nil || removed != 1 {
+		t.Fatalf("ApplyTmpPlaceholderRepair(dualPlan[1:]) = (%d, %v), want (1, nil)", removed, err)
+	}
+	if m, _ := store.GetMessageByID(dualPlan[1].PlaceholderID); m != nil {
+		t.Fatalf("dualPlan[1] %q should be deleted after second apply: %+v", dualPlan[1].PlaceholderID, m)
+	}
+}
