@@ -136,11 +136,7 @@ type signalDesktopActorReaction struct {
 	Timestamp int64
 }
 
-type signalStoredReaction struct {
-	Emoji  string   `json:"emoji"`
-	Count  int      `json:"count"`
-	Actors []string `json:"actors,omitempty"`
-}
+type signalStoredReaction = db.SignalStoredReaction
 
 func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	supportDir := strings.TrimSpace(s.SupportDir)
@@ -440,13 +436,15 @@ func foldLocalSignalIntoCanonical(canonical, local *db.Message, canonState, loca
 		canonical.MimeType = firstNonEmpty(local.MimeType, canonical.MimeType)
 		canonical.DecryptionKey = local.DecryptionKey
 	}
-	if strings.TrimSpace(canonical.Reactions) == "" {
-		canonical.Reactions = local.Reactions
+	if local.Edited {
+		canonical.Edited = true
 	}
+	canonical.Reactions = db.MergeSignalReactionsJSONByActor(canonical.Reactions, local.Reactions, mergedState)
 	if strings.TrimSpace(local.ReplyToID) != "" &&
 		(strings.TrimSpace(canonical.ReplyToID) == "" || (hasMessage != nil && !hasMessage(canonical.ReplyToID) && hasMessage(local.ReplyToID))) {
 		canonical.ReplyToID = local.ReplyToID
 	}
+	db.CopySignalTranscript(canonical, local)
 }
 
 type signalDesktopEditHistoryEntry struct {
@@ -534,7 +532,8 @@ func mergeSignalDesktopMessage(
 	existingIsPlaceholder := signalMessageBodyIsPlaceholder(existing, state)
 	bodyFromExisting := false
 	bodyReplacedByDesktop := false
-	allowPreUpgradeEmptyOrigin := !state.BodySynthesizedKnown &&
+	allowPreUpgradeEmptyOrigin := !existing.Edited &&
+		!state.BodySynthesizedKnown &&
 		state.EditCount == 0 &&
 		state.LiveEditedAtMS == 0 &&
 		(strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
@@ -579,6 +578,9 @@ func mergeSignalDesktopMessage(
 	}
 	if !bodyFromExisting && desktopEditCount > nextState.EditCount {
 		nextState.EditCount = desktopEditCount
+	}
+	if existing.Edited || (bodyReplacedByDesktop && desktopEditCount > 0) {
+		incoming.Edited = true
 	}
 
 	if strings.TrimSpace(existing.Status) != "" && !strings.EqualFold(strings.TrimSpace(existing.Status), "sending") {
@@ -1143,73 +1145,18 @@ func desktopReactionStateMap(reactions []signalDesktopActorReaction) map[string]
 	return out
 }
 
-type activeActorReaction struct {
-	Actor string
-	Emoji string
-}
-
-func parseSignalStoredReactions(reactionsJSON string) ([]signalStoredReaction, error) {
-	trimmed := strings.TrimSpace(reactionsJSON)
-	if trimmed == "" || trimmed == "null" {
-		return nil, nil
-	}
-	var list []signalStoredReaction
-	if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
-		return nil, err
-	}
-	return list, nil
-}
+type activeActorReaction = db.ActiveSignalActorReaction
 
 func encodeSignalStoredReactions(byActor map[string]activeActorReaction, unattributed []signalStoredReaction) string {
-	byEmoji := map[string]*signalStoredReaction{}
-	for _, item := range unattributed {
-		emoji := strings.TrimSpace(item.Emoji)
-		if emoji == "" || item.Count <= 0 {
-			continue
-		}
-		byEmoji[emoji] = &signalStoredReaction{Emoji: emoji, Count: item.Count}
-	}
-	keys := make([]string, 0, len(byActor))
-	for k := range byActor {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		r := byActor[k]
-		if strings.TrimSpace(r.Emoji) == "" || strings.TrimSpace(r.Actor) == "" {
-			continue
-		}
-		entry := byEmoji[r.Emoji]
-		if entry == nil {
-			entry = &signalStoredReaction{Emoji: r.Emoji}
-			byEmoji[r.Emoji] = entry
-		}
-		entry.Count++
-		entry.Actors = appendUnique(entry.Actors, r.Actor)
-	}
-	if len(byEmoji) == 0 {
-		return ""
-	}
-	out := make([]signalStoredReaction, 0, len(byEmoji))
-	for _, entry := range byEmoji {
-		out = append(out, *entry)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Emoji < out[j].Emoji
-	})
-	data, err := json.Marshal(out)
-	if err != nil {
-		return ""
-	}
-	return string(data)
+	return db.EncodeSignalStoredReactions(byActor, unattributed)
 }
 
 func storedReactionsEquivalent(aJSON, bJSON string) bool {
 	if strings.TrimSpace(aJSON) == strings.TrimSpace(bJSON) {
 		return true
 	}
-	aList, errA := parseSignalStoredReactions(aJSON)
-	bList, errB := parseSignalStoredReactions(bJSON)
+	aList, errA := db.ParseSignalStoredReactions(aJSON)
+	bList, errB := db.ParseSignalStoredReactions(bJSON)
 	if errA != nil || errB != nil || len(aList) != len(bList) {
 		return false
 	}
@@ -1245,7 +1192,7 @@ func mergeSignalReactions(
 	desktopReactions []signalDesktopActorReaction,
 	state *db.SignalSyncState,
 ) (string, map[string]db.SignalReactionState) {
-	existingList, err := parseSignalStoredReactions(existingJSON)
+	existingList, err := db.ParseSignalStoredReactions(existingJSON)
 	if err != nil {
 		return existingJSON, state.Reactions
 	}

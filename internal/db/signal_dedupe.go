@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -17,6 +18,7 @@ var ErrSignalEditTargetNotFound = errors.New("signal edit target not found")
 
 const signalVerifiedRankFilter = `
 		source_platform = 'signal'
+		AND message_id != ''
 		AND timestamp_ms > 0
 		AND source_id NOT LIKE 'received:%'
 		AND message_id NOT LIKE 'signal:received:%'
@@ -133,7 +135,8 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 }
 
 func signalDuplicateWouldBeDroppedQuery(q messageQueryRower, m *Message, assumeSentAtVerified bool) (bool, error) {
-	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
+	if strings.TrimSpace(m.MessageID) == "" ||
+		m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
 		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
 		strings.HasPrefix(strings.TrimSpace(m.MessageID), "signal:received:") {
 		return false, nil
@@ -269,10 +272,194 @@ func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingS
 	}
 	if strings.TrimSpace(dst.Reactions) == "" {
 		dst.Reactions = existing.Reactions
+	} else if strings.TrimSpace(existing.Reactions) != "" {
+		dst.Reactions = MergeSignalReactionsJSONByActor(dst.Reactions, existing.Reactions, existingState)
 	}
 	if existing.MentionsMe {
 		dst.MentionsMe = true
 	}
+	CopySignalTranscript(dst, existing)
+}
+
+// SignalStoredReaction matches the JSON array elements stored in messages.reactions.
+type SignalStoredReaction struct {
+	Emoji  string   `json:"emoji"`
+	Count  int      `json:"count"`
+	Actors []string `json:"actors,omitempty"`
+}
+
+// ActiveSignalActorReaction pairs a display actor identifier with their emoji.
+type ActiveSignalActorReaction struct {
+	Actor string
+	Emoji string
+}
+
+// ParseSignalStoredReactions parses a stored messages.reactions JSON payload.
+func ParseSignalStoredReactions(reactionsJSON string) ([]SignalStoredReaction, error) {
+	trimmed := strings.TrimSpace(reactionsJSON)
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var list []SignalStoredReaction
+	if err := json.Unmarshal([]byte(trimmed), &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func appendUniqueSignalActor(items []string, value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return items
+	}
+	for _, existing := range items {
+		if strings.EqualFold(strings.TrimSpace(existing), value) {
+			return items
+		}
+	}
+	return append(items, value)
+}
+
+// EncodeSignalStoredReactions serializes actor-level reactions into sorted JSON.
+func EncodeSignalStoredReactions(byActor map[string]ActiveSignalActorReaction, unattributed []SignalStoredReaction) string {
+	byEmoji := map[string]*SignalStoredReaction{}
+	for _, item := range unattributed {
+		emoji := strings.TrimSpace(item.Emoji)
+		if emoji == "" || item.Count <= 0 {
+			continue
+		}
+		if existing, ok := byEmoji[emoji]; ok {
+			if item.Count > existing.Count {
+				existing.Count = item.Count
+			}
+			continue
+		}
+		byEmoji[emoji] = &SignalStoredReaction{Emoji: emoji, Count: item.Count}
+	}
+	keys := make([]string, 0, len(byActor))
+	for k := range byActor {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		r := byActor[k]
+		if strings.TrimSpace(r.Emoji) == "" || strings.TrimSpace(r.Actor) == "" {
+			continue
+		}
+		entry := byEmoji[r.Emoji]
+		if entry == nil {
+			entry = &SignalStoredReaction{Emoji: r.Emoji}
+			byEmoji[r.Emoji] = entry
+		}
+		entry.Count++
+		entry.Actors = appendUniqueSignalActor(entry.Actors, r.Actor)
+	}
+	if len(byEmoji) == 0 {
+		return ""
+	}
+	out := make([]SignalStoredReaction, 0, len(byEmoji))
+	for _, entry := range byEmoji {
+		out = append(out, *entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Emoji < out[j].Emoji
+	})
+	data, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// MergeSignalReactionsJSONByActor combines aliasJSON reactions into canonJSON
+// by normalized actor key while preserving canonical choices on conflict and
+// honoring any live removal tombstones in state.
+func MergeSignalReactionsJSONByActor(canonJSON, aliasJSON string, state *SignalSyncState) string {
+	if strings.TrimSpace(aliasJSON) == "" {
+		return canonJSON
+	}
+	aliasList, errAlias := ParseSignalStoredReactions(aliasJSON)
+	if errAlias != nil {
+		return canonJSON
+	}
+	canonList, errCanon := ParseSignalStoredReactions(canonJSON)
+	if errCanon != nil {
+		return canonJSON
+	}
+	byActor := map[string]ActiveSignalActorReaction{}
+	var unattributed []SignalStoredReaction
+	collect := func(items []SignalStoredReaction, skipLiveTombstone bool) {
+		for _, item := range items {
+			emoji := strings.TrimSpace(item.Emoji)
+			if emoji == "" {
+				continue
+			}
+			if len(item.Actors) == 0 {
+				unattributed = append(unattributed, item)
+				continue
+			}
+			for _, actor := range item.Actors {
+				key := NormalizeSignalReactionActorKey(actor)
+				if key == "" {
+					continue
+				}
+				if skipLiveTombstone && state != nil {
+					if meta, ok := state.Reactions[key]; ok && meta.Source == "live" && meta.Emoji == "" {
+						continue
+					}
+				}
+				byActor[key] = ActiveSignalActorReaction{
+					Actor: strings.TrimSpace(actor),
+					Emoji: emoji,
+				}
+			}
+		}
+	}
+	collect(aliasList, true)
+	collect(canonList, false)
+	if len(byActor) == 0 && len(unattributed) == 0 {
+		if strings.TrimSpace(canonJSON) == "" {
+			return ""
+		}
+		return canonJSON
+	}
+	return EncodeSignalStoredReactions(byActor, unattributed)
+}
+
+// CopySignalTranscript preserves a non-empty transcript on dst when dst lacks
+// one or src carries a newer transcription timestamp.
+func CopySignalTranscript(dst, src *Message) {
+	if dst == nil || src == nil || strings.TrimSpace(src.Transcript) == "" {
+		return
+	}
+	if strings.TrimSpace(dst.Transcript) == "" || src.TranscribedAtMS > dst.TranscribedAtMS {
+		dst.Transcript = src.Transcript
+		dst.TranscribedAtMS = src.TranscribedAtMS
+		dst.TranscriptModel = src.TranscriptModel
+	}
+}
+
+func persistMessageTranscriptIfNonEmptyTx(tx *sql.Tx, m *Message) error {
+	if m == nil || (strings.TrimSpace(m.Transcript) == "" && m.TranscribedAtMS == 0 && strings.TrimSpace(m.TranscriptModel) == "") {
+		return nil
+	}
+	_, err := tx.Exec(`
+		UPDATE messages
+		SET transcript = ?, transcribed_at = ?, transcript_model = ?
+		WHERE message_id = ?
+			AND (transcript = '' OR ? > transcribed_at)
+	`, m.Transcript, m.TranscribedAtMS, m.TranscriptModel, m.MessageID, m.TranscribedAtMS)
+	return err
+}
+
+func signalMessageExistsTx(tx *sql.Tx, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	var exists bool
+	_ = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?)`, id).Scan(&exists)
+	return exists
 }
 
 // SignalReactionState records provenance for one actor's reaction on a Signal
@@ -583,12 +770,14 @@ func (s *Store) foldLocalSignalIntoCanonicalTx(tx *sql.Tx, canonical *Message, s
 			canonical.MimeType = existingLocal.MimeType
 			canonical.DecryptionKey = existingLocal.DecryptionKey
 		}
-		if strings.TrimSpace(canonical.Reactions) == "" {
-			canonical.Reactions = existingLocal.Reactions
-		}
-		if strings.TrimSpace(canonical.ReplyToID) == "" {
+		canonical.Reactions = MergeSignalReactionsJSONByActor(canonical.Reactions, existingLocal.Reactions, mergeSignalSyncStates(canonState, localState, canonical.MessageID))
+		canonReply := strings.TrimSpace(canonical.ReplyToID)
+		localReply := strings.TrimSpace(existingLocal.ReplyToID)
+		if localReply != "" && (canonReply == "" ||
+			(canonReply != localReply && !signalMessageExistsTx(tx, canonReply) && signalMessageExistsTx(tx, localReply))) {
 			canonical.ReplyToID = existingLocal.ReplyToID
 		}
+		CopySignalTranscript(canonical, existingLocal)
 		if err := retargetSignalMessageReferencesTx(tx, aliasID, canonical.MessageID); err != nil {
 			return err
 		}
@@ -1066,13 +1255,7 @@ func (s *Store) ReconcileSignalDesktopMessage(
 	}
 
 	hasMessage := func(id string) bool {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			return false
-		}
-		var exists bool
-		_ = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?)`, id).Scan(&exists)
-		return exists
+		return signalMessageExistsTx(tx, id)
 	}
 
 	targetReceivedID := msg.MessageID
@@ -1114,7 +1297,15 @@ func (s *Store) ReconcileSignalDesktopMessage(
 			return false, false, err
 		}
 	}
+	CopySignalTranscript(msg, existing)
+	CopySignalTranscript(msg, canonical)
+	if (existing != nil && existing.Edited) || (canonical != nil && canonical.Edited) {
+		msg.Edited = true
+	}
 	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+		return false, false, err
+	}
+	if err := persistMessageTranscriptIfNonEmptyTx(tx, msg); err != nil {
 		return false, false, err
 	}
 	if msg.Reactions == "" {
@@ -1301,20 +1492,22 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 			dst.Body = localCand.Body
 			foldReplacedBody = true
 		}
-		if strings.TrimSpace(dst.ReplyToID) == "" {
-			dst.ReplyToID = localCand.ReplyToID
-		}
 		if strings.TrimSpace(dst.MediaID) == "" && strings.TrimSpace(localCand.MediaID) != "" {
 			dst.MediaID = localCand.MediaID
 			dst.MimeType = localCand.MimeType
 			dst.DecryptionKey = localCand.DecryptionKey
 		}
-		if strings.TrimSpace(dst.Reactions) == "" {
-			dst.Reactions = localCand.Reactions
+		dst.Reactions = MergeSignalReactionsJSONByActor(dst.Reactions, localCand.Reactions, mergeSignalSyncStates(canonState, localState, dst.MessageID))
+		canonReply := strings.TrimSpace(dst.ReplyToID)
+		localReply := strings.TrimSpace(localCand.ReplyToID)
+		if localReply != "" && (canonReply == "" ||
+			(canonReply != localReply && !signalMessageExistsTx(tx, canonReply) && signalMessageExistsTx(tx, localReply))) {
+			dst.ReplyToID = localCand.ReplyToID
 		}
 		if localCand.MentionsMe {
 			dst.MentionsMe = true
 		}
+		CopySignalTranscript(dst, localCand)
 		return nil
 	}
 
@@ -1556,9 +1749,8 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 		if existing.MentionsMe {
 			msg.MentionsMe = true
 		}
-		if strings.TrimSpace(existing.Reactions) != "" {
-			msg.Reactions = existing.Reactions
-		}
+		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, existing.Reactions, existingState)
+		CopySignalTranscript(msg, existing)
 	}
 
 	var cleanupMediaID string
@@ -1611,9 +1803,8 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 		if strings.TrimSpace(msg.DecryptionKey) == "" {
 			msg.DecryptionKey = strings.TrimSpace(placeholder.DecryptionKey)
 		}
-		if strings.TrimSpace(msg.Reactions) == "" {
-			msg.Reactions = strings.TrimSpace(placeholder.Reactions)
-		}
+		msg.Reactions = MergeSignalReactionsJSONByActor(msg.Reactions, placeholder.Reactions, mergeSignalSyncStates(existingState, placeholderState, msg.MessageID))
+		CopySignalTranscript(msg, placeholder)
 		if placeholder.MessageID != msg.MessageID && placeholder.MessageID != foldDeleteID {
 			placeholderDeleteID = placeholder.MessageID
 		}
@@ -1648,6 +1839,9 @@ func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSent
 	}
 
 	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+		return nil, err
+	}
+	if err := persistMessageTranscriptIfNonEmptyTx(tx, msg); err != nil {
 		return nil, err
 	}
 	nextState, err := getSignalSyncStateTx(tx, msg.MessageID)

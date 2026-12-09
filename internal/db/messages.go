@@ -456,6 +456,9 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return "", err
 	}
+	if err := persistMessageTranscriptIfNonEmptyTx(tx, m); err != nil {
+		return err
+	}
 	if canonicalSignalSentTS > 0 {
 		st, err := getSignalSyncStateTx(tx, m.MessageID)
 		if err != nil {
