@@ -275,7 +275,11 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 
 	var firstMismatchErr error
 	var firstExportErr error
-	requirePositiveMatch := !explicit && (strings.TrimSpace(s.MyAddress) != "" || len(candidates) > 1)
+	want := strings.TrimSpace(s.MyAddress)
+	if !explicit && want == "" && len(candidates) > 1 {
+		candidates = prioritizeStableSignalDir(candidates)
+	}
+	requirePositiveMatch := !explicit && want != ""
 	for _, dir := range candidates {
 		dbPath := filepath.Join(dir, "sql", "db.sqlite")
 		if _, err := os.Stat(dbPath); err != nil {
@@ -922,6 +926,9 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 	snapDB := filepath.Join(tmpDir, filepath.Base(dbPath))
+	errBudgetExceeded := func(limit int64) error {
+		return fmt.Errorf("Signal Desktop database snapshot exceeds temp byte budget (%d bytes)", limit)
+	}
 
 	for attempt := 0; attempt < snapshotMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -950,17 +957,35 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 				return "", nil, err
 			}
 		}
-		if err := copyFile(ctx, dbPath, snapDB); err != nil {
+		remainingBudget := int64(-1)
+		if signalSnapshotMaxBytes > 0 {
+			remainingBudget = signalSnapshotMaxBytes
+		}
+		copied, err := copyFile(ctx, dbPath, snapDB, remainingBudget)
+		if err != nil {
 			cleanup()
+			if errors.Is(err, errSnapshotByteBudgetExceeded) {
+				return "", nil, errBudgetExceeded(signalSnapshotMaxBytes)
+			}
 			return "", nil, fmt.Errorf("snapshot Signal DB: %w", err)
+		}
+		if remainingBudget >= 0 {
+			remainingBudget -= copied
 		}
 		// Copy -wal and -journal if present, but omit -shm so SQLite rebuilds the
 		// wal-index cleanly from the copied -wal bytes instead of reading a stale or
 		// out-of-sync shared-memory index from a live Signal Desktop process.
 		for _, suffix := range sqliteSnapshotSuffixes[1:] {
-			if err := copyFile(ctx, dbPath+suffix, snapDB+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			copied, err := copyFile(ctx, dbPath+suffix, snapDB+suffix, remainingBudget)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				cleanup()
+				if errors.Is(err, errSnapshotByteBudgetExceeded) {
+					return "", nil, errBudgetExceeded(signalSnapshotMaxBytes)
+				}
 				return "", nil, fmt.Errorf("snapshot Signal DB%s: %w", suffix, err)
+			}
+			if remainingBudget >= 0 {
+				remainingBudget -= copied
 			}
 		}
 		if snapshotRetryHook != nil {
@@ -980,20 +1005,23 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 	return "", nil, errors.New("Signal Desktop database changed during snapshot")
 }
 
-func copyFile(ctx context.Context, src, dst string) error {
+var errSnapshotByteBudgetExceeded = errors.New("snapshot byte budget exceeded")
+
+func copyFile(ctx context.Context, src, dst string, maxBytes int64) (int64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 	in, _, err := openRegularFile(src)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	buf := make([]byte, 128*1024)
+	var written int64
 	var copyErr error
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1002,7 +1030,13 @@ func copyFile(ctx context.Context, src, dst string) error {
 		}
 		n, readErr := in.Read(buf)
 		if n > 0 {
-			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+			if maxBytes >= 0 && int64(n) > maxBytes-written {
+				copyErr = errSnapshotByteBudgetExceeded
+				break
+			}
+			nw, writeErr := out.Write(buf[:n])
+			written += int64(nw)
+			if writeErr != nil {
 				copyErr = writeErr
 				break
 			}
@@ -1017,9 +1051,22 @@ func copyFile(ctx context.Context, src, dst string) error {
 	closeErr := out.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		_ = os.Remove(dst)
-		return err
+		return written, err
 	}
-	return nil
+	return written, nil
+}
+
+func prioritizeStableSignalDir(candidates []string) []string {
+	stable := make([]string, 0, 1)
+	rest := make([]string, 0, len(candidates))
+	for _, dir := range candidates {
+		if strings.EqualFold(filepath.Base(filepath.Clean(dir)), "Signal") {
+			stable = append(stable, dir)
+		} else {
+			rest = append(rest, dir)
+		}
+	}
+	return append(stable, rest...)
 }
 
 func signalDesktopOSArch(goos, goarch string) (string, bool) {
@@ -1325,7 +1372,7 @@ func decryptSignalWithLinuxKeyring(encryptedKey []byte, backend, profileName str
 
 	if wantKWallet && ctx.Err() == nil {
 		if kwallet, err := signalDesktopLookPath("kwallet-query"); err == nil && kwallet != "" {
-			wallet := resolveKWalletName(ctx)
+			wallet := resolveKWalletName(ctx, backend)
 			type kwalletEntry struct {
 				folder string
 				name   string
@@ -1359,7 +1406,7 @@ func decryptSignalWithLinuxKeyring(encryptedKey []byte, backend, profileName str
 	return "", errors.New("unable to decrypt Signal v11 encryptedKey with Linux keyring secrets")
 }
 
-func resolveKWalletName(ctx context.Context) string {
+func resolveKWalletName(ctx context.Context, backend string) string {
 	if override := strings.TrimSpace(os.Getenv("OPENMESSAGE_KWALLET")); override != "" {
 		return override
 	}
@@ -1379,13 +1426,13 @@ func resolveKWalletName(ctx context.Context) string {
 			return wallet
 		}
 	}
-	if wallet := queryKWalletDBusName(ctx); wallet != "" {
+	if wallet := queryKWalletDBusName(ctx, backend); wallet != "" {
 		return wallet
 	}
 	return "kdewallet"
 }
 
-func queryKWalletDBusName(ctx context.Context) string {
+func queryKWalletDBusName(ctx context.Context, backend string) string {
 	if ctx.Err() != nil {
 		return ""
 	}
@@ -1395,6 +1442,9 @@ func queryKWalletDBusName(ctx context.Context) string {
 	}{
 		{"org.kde.kwalletd6", "/modules/kwalletd6"},
 		{"org.kde.kwalletd5", "/modules/kwalletd5"},
+	}
+	if strings.EqualFold(strings.TrimSpace(backend), "kwallet5") {
+		services[0], services[1] = services[1], services[0]
 	}
 	for _, tool := range []string{"qdbus6", "qdbus", "gdbus"} {
 		bin, err := signalDesktopLookPath(tool)
@@ -1417,7 +1467,6 @@ func queryKWalletDBusName(ctx context.Context) string {
 				}
 			}
 		}
-		return ""
 	}
 	return ""
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +16,61 @@ import (
 	"testing"
 	"time"
 )
+
+func linuxProcessGroupAllZombies(pgid int) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	pgidStr := strconv.Itoa(pgid)
+	var sawMember bool
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		rawStat, err := os.ReadFile(filepath.Join("/proc", name, "stat"))
+		if err != nil {
+			continue
+		}
+		rparen := strings.LastIndexByte(string(rawStat), ')')
+		if rparen < 0 || rparen+1 >= len(rawStat) {
+			continue
+		}
+		fields := strings.Fields(string(rawStat[rparen+1:]))
+		// /proc/<pid>/stat after "(comm)": [0]=state, [1]=ppid, [2]=pgrp
+		if len(fields) < 3 || fields[2] != pgidStr {
+			continue
+		}
+		sawMember = true
+		if fields[0] != "Z" {
+			return false
+		}
+	}
+	return sawMember
+}
+
+func assertProcessGroupTerminated(t *testing.T, childPID int) {
+	t.Helper()
+	if err := syscall.Kill(childPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected direct child %d to be reaped synchronously, kill(0) err=%v", childPID, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(-childPID, 0)
+		if errors.Is(err, syscall.ESRCH) || linuxProcessGroupAllZombies(childPID) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-childPID, syscall.SIGKILL)
+			t.Fatalf("expected process group -%d to be terminated, kill(0) err=%v", childPID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 func TestStartSignalLinkDirectPTYCapturesStreamsAndKillsProcessGroup(t *testing.T) {
 	tmpRoot := t.TempDir()
@@ -117,21 +173,7 @@ wait
 	if err != nil || childPID <= 0 {
 		t.Fatalf("invalid child PID %q: %v", string(rawChildPID), err)
 	}
-	if err := syscall.Kill(childPID, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("expected direct child %d to be reaped synchronously, kill(0) err=%v", childPID, err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		err := syscall.Kill(-childPID, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = syscall.Kill(-childPID, syscall.SIGKILL)
-			t.Fatalf("expected process group -%d to be terminated, kill(0) err=%v", childPID, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	assertProcessGroupTerminated(t, childPID)
 
 	entries, err := os.ReadDir(sigTmpRoot)
 	if err != nil {
@@ -262,16 +304,5 @@ wait
 	if err != nil || childPID <= 0 {
 		t.Fatalf("invalid child PID %q: %v", string(rawChildPID), err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		err := syscall.Kill(-childPID, 0)
-		if errors.Is(err, syscall.ESRCH) {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = syscall.Kill(-childPID, syscall.SIGKILL)
-			t.Fatalf("expected process group -%d to be killed when canceled during wait(), kill(0) err=%v", childPID, err)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	assertProcessGroupTerminated(t, childPID)
 }

@@ -429,6 +429,61 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 		}
 	})
 
+	t.Run("falls through D-Bus clients when qdbus6 fails and prioritizes kwalletd5 for kwallet5 backend", func(t *testing.T) {
+		t.Setenv("OPENMESSAGE_KWALLET", "")
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		want := strings.Repeat("8e", 32)
+		secret := []byte("kde5-dbus-secret")
+		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"encryptedKey":"`+encHex+`","safeStorageBackend":"kwallet5"}`), 0o600); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+
+		var qdbus6Services []string
+		var seenWallets []string
+		stubLinuxSecretLookup(t,
+			func(file string) (string, error) {
+				switch file {
+				case "qdbus6", "gdbus", "kwallet-query":
+					return "/usr/bin/" + file, nil
+				}
+				return "", errors.New("not found")
+			},
+			func(_ context.Context, bin string, args ...string) ([]byte, error) {
+				switch bin {
+				case "/usr/bin/qdbus6":
+					if len(args) > 0 {
+						qdbus6Services = append(qdbus6Services, args[0])
+					}
+					return nil, errors.New("qdbus6 unavailable in KDE5 session")
+				case "/usr/bin/gdbus":
+					if len(args) >= 4 && args[3] == "org.kde.kwalletd5" {
+						return []byte("('KDE5Wallet',)\n"), nil
+					}
+					return nil, errors.New("kwalletd6 inactive")
+				case "/usr/bin/kwallet-query":
+					if len(args) == 5 {
+						seenWallets = append(seenWallets, args[4])
+						return secret, nil
+					}
+				}
+				return nil, errors.New("not found")
+			},
+		)
+
+		got, err := signalDesktopSQLKeyForOS("linux", cfgPath)
+		if err != nil || got != want {
+			t.Fatalf("signalDesktopSQLKeyForOS(kwallet5 fallback) = (%q, %v), want %q", got, err, want)
+		}
+		if len(qdbus6Services) != 2 || qdbus6Services[0] != "org.kde.kwalletd5" {
+			t.Fatalf("expected qdbus6 to query kwalletd5 first for kwallet5 backend, got %v", qdbus6Services)
+		}
+		if !slices.Equal(seenWallets, []string{"KDE5Wallet"}) {
+			t.Fatalf("kwallet wallets = %v, want [KDE5Wallet]", seenWallets)
+		}
+	})
+
 	t.Run("rejects unsupported OS for encryptedKey decryption", func(t *testing.T) {
 		want := strings.Repeat("2a", 32)
 		encHex := encryptSignalTestKey(t, "v10", want, []byte("peanuts"), 1)
@@ -856,6 +911,21 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		}
 	})
 
+	t.Run("stops copyFile immediately when bytes exceed budget", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "db.sqlite")
+		dst := filepath.Join(dir, "copy.sqlite")
+		if err := os.WriteFile(src, bytes.Repeat([]byte("z"), 256), 0o600); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+		if _, err := copyFile(context.Background(), src, dst, 64); !errors.Is(err, errSnapshotByteBudgetExceeded) {
+			t.Fatalf("expected errSnapshotByteBudgetExceeded, got %v", err)
+		}
+		if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected over-budget dst to be removed, stat err=%v", err)
+		}
+	})
+
 	t.Run("captures uncheckpointed frames from a real live WAL database", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "db.sqlite")
@@ -1192,6 +1262,25 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	}
 	if convo, err := store.GetConversation("signal:+15553334444"); err == nil && convo != nil {
 		t.Fatalf("unexpected unverified profile imported into store: %+v", convo)
+	}
+
+	// Address-less manual import (MyAddress == "") keeps Stable default even when Beta is newer.
+	var selectedPaths []string
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		selectedPaths = append(selectedPaths, args[0])
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: "+15550001111",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c-manual-stable", Type: "private", ProfileFullName: "Manual Stable", E164: "+15552223333", ActiveAt: 6000,
+			}},
+		})
+	}
+	manualImp := &SignalDesktop{MyName: "Me", SinceMS: -1}
+	if _, err := manualImp.ImportFromDB(store); err != nil {
+		t.Fatalf("address-less ImportFromDB with both Signal and Signal Beta failed: %v", err)
+	}
+	if len(selectedPaths) != 1 || !strings.HasPrefix(selectedPaths[0], stableDir) {
+		t.Fatalf("expected address-less manual import to pick Stable dir %q first, got %v", stableDir, selectedPaths)
 	}
 }
 
