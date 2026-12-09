@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,7 +97,8 @@ func TestTypingSettingsAndOutboundTypingEndpoint(t *testing.T) {
 		t.Fatalf("typing calls = %+v, want whatsapp composing call", calls)
 	}
 
-	// Disable send_typing_indicators via POST /api/settings and verify /api/typing skips dispatch.
+	// Disable send_typing_indicators via POST /api/settings: server sends clearing stop
+	// for active whatsapp indicator, and subsequent /api/typing skips dispatch as disabled.
 	resp, err = http.Post(
 		ts.server.URL+"/api/settings",
 		"application/json",
@@ -114,6 +116,9 @@ func TestTypingSettingsAndOutboundTypingEndpoint(t *testing.T) {
 	if settings["send_typing_indicators"] {
 		t.Fatalf("POST /api/settings = %+v, want false", settings)
 	}
+	if len(calls) != 2 || calls[1] != (typingCall{"whatsapp", "whatsapp:15551234567@s.whatsapp.net", false}) {
+		t.Fatalf("calls after opt-out = %+v, want clearing stop dispatched from server", calls)
+	}
 
 	resp, err = http.Post(
 		ts.server.URL+"/api/typing",
@@ -129,8 +134,8 @@ func TestTypingSettingsAndOutboundTypingEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if len(calls) != 1 {
-		t.Fatalf("calls after opt-out = %+v, want no extra calls", calls)
+	if len(calls) != 2 {
+		t.Fatalf("calls after extra typing = %+v, want no extra calls", calls)
 	}
 	if typingResp["skipped"] != "disabled" {
 		t.Fatalf("typingResp after opt-out = %+v, want skipped=disabled", typingResp)
@@ -659,5 +664,322 @@ func TestTypingEndpointEnforcesEligibilityBoundsOptOutCancelAndCoalescing(t *tes
 	}
 	if legacyCalls.Load() != 0 {
 		t.Fatalf("legacyCalls = %d, want 0", legacyCalls.Load())
+	}
+}
+
+func TestTypingOptOutDrainsInFlightLeaseAndSendsClearingStop(t *testing.T) {
+	started := make(chan struct{})
+	var cleanedUp atomic.Bool
+	var clearCalls []app.TypingTargetRequest
+	var mu sync.Mutex
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(ctx context.Context, req app.TypingTargetRequest) error {
+			if req.Typing {
+				close(started)
+				<-ctx.Done()
+				time.Sleep(40 * time.Millisecond)
+				cleanedUp.Store(true)
+				return ctx.Err()
+			}
+			t.Errorf("unexpected SendTypingTarget(false) when ClearTypingTarget is wired: %+v", req)
+			return nil
+		},
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			if !cleanedUp.Load() {
+				t.Errorf("ClearTypingTarget ran before in-flight lease finished cleanup")
+			}
+			mu.Lock()
+			clearCalls = append(clearCalls, req)
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551230001",
+		Name:           "Peer",
+		SourcePlatform: "signal",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inFlightDone := make(chan int, 1)
+	go func() {
+		resp, err := http.Post(
+			ts.server.URL+"/api/typing",
+			"application/json",
+			bytes.NewBufferString(`{"conversation_id":"signal:+15551230001","typing":true}`),
+		)
+		if err != nil {
+			t.Error(err)
+			inFlightDone <- 0
+			return
+		}
+		resp.Body.Close()
+		inFlightDone <- resp.StatusCode
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight typing start never ran")
+	}
+
+	resp, err := http.Post(
+		ts.server.URL+"/api/settings",
+		"application/json",
+		bytes.NewBufferString(`{"send_typing_indicators":false}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("settings status = %d, want 200", resp.StatusCode)
+	}
+	if !cleanedUp.Load() {
+		t.Fatal("/api/settings returned before in-flight typing lease finished draining")
+	}
+	mu.Lock()
+	gotClears := append([]app.TypingTargetRequest(nil), clearCalls...)
+	mu.Unlock()
+	if len(gotClears) != 1 || gotClears[0].RemoteID != "signal:+15551230001" || gotClears[0].Typing {
+		t.Fatalf("clearCalls = %+v, want 1 clearing stop with Typing=false", gotClears)
+	}
+	if code := <-inFlightDone; code != http.StatusOK {
+		t.Fatalf("in-flight typing status = %d, want 200", code)
+	}
+}
+
+func TestTypingCoordinatorOrderCoalescingPruningAndSemRelease(t *testing.T) {
+	coord := newTypingDispatchCoordinator()
+	reqTrue := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230002", Typing: true}
+	reqFalse := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230002", Typing: false}
+
+	// 1. Stop A is in flight; Start B cancels A and waits; newer Stop C arrives while A is shutting down.
+	// C must NOT coalesce with A, B must exit superseded, and C must acquire cleanly.
+	leaseA, skip := coord.acquire(context.Background(), "t1", reqFalse, 0)
+	if skip != "" {
+		t.Fatalf("acquire(A) skip = %q", skip)
+	}
+
+	bDone := make(chan string, 1)
+	go func() {
+		l, s := coord.acquire(context.Background(), "t1", reqTrue, 0)
+		if s == "" {
+			l.finish(true)
+		}
+		bDone <- s
+	}()
+
+	// Wait until B cancels A.
+	select {
+	case <-leaseA.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("B never canceled A")
+	}
+
+	cAcquired := make(chan string, 1)
+	go func() {
+		l, s := coord.acquire(context.Background(), "t1", reqFalse, 0)
+		if s == "" {
+			l.finish(true)
+		}
+		cAcquired <- s
+	}()
+
+	// Let C register its latestSeq while A is still unwinding, then release A.
+	time.Sleep(25 * time.Millisecond)
+	leaseA.finish(false)
+
+	if bSkip := <-bDone; bSkip != "superseded" {
+		t.Fatalf("start B skip = %q, want superseded", bSkip)
+	}
+	if cSkip := <-cAcquired; cSkip != "" {
+		t.Fatalf("stop C skip = %q, want \"\" (acquired cleanly after A)", cSkip)
+	}
+
+	// Idle stop entries are pruned from perTarget once inactive and without waiters.
+	coord.mu.Lock()
+	targetCount := len(coord.perTarget)
+	coord.mu.Unlock()
+	if targetCount != 0 {
+		t.Fatalf("len(coord.perTarget) = %d after stop finish, want 0 (pruned)", targetCount)
+	}
+
+	// 2. Filling all semaphore slots with one active lease on target X, cancelling it with stop B,
+	// and finishing A must release the semaphore slot before closing done so B never gets "busy".
+	leases := make([]typingDispatchLease, 0, maxConcurrentTypingDispatch)
+	for i := 0; i < maxConcurrentTypingDispatch; i++ {
+		r := app.TypingTargetRequest{Platform: "signal", RemoteID: fmt.Sprintf("signal:+1555000%04d", i), Typing: true}
+		l, s := coord.acquire(context.Background(), fmt.Sprintf("k-%d", i), r, 0)
+		if s != "" {
+			t.Fatalf("fill sem %d skip = %q", i, s)
+		}
+		leases = append(leases, l)
+	}
+	defer func() {
+		for _, l := range leases[1:] {
+			l.finish(false)
+		}
+	}()
+
+	stopRes := make(chan string, 1)
+	go func() {
+		r := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15550000000", Typing: false}
+		l, s := coord.acquire(context.Background(), "k-0", r, 0)
+		if s == "" {
+			l.finish(true)
+		}
+		stopRes <- s
+	}()
+	select {
+	case <-leases[0].ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("full-capacity stop never canceled active lease 0")
+	}
+	leases[0].finish(false)
+	if s := <-stopRes; s != "" {
+		t.Fatalf("woken waiter at full capacity got skip=%q, want \"\" (sem freed before close(done))", s)
+	}
+}
+
+func TestTypingEndpointReacquiresOnV2TargetKeyChange(t *testing.T) {
+	v2Store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+
+	nowMS := time.Now().UnixMilli()
+	if err := v2Store.UpsertAccount(sqlite.Account{
+		AccountID:   "signal-primary",
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: nowMS,
+		UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2Store.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "v2-rebind",
+		AccountID:            "signal-primary",
+		RemoteConversationID: "signal:+15551110001",
+		Kind:                 sqlite.ConversationKindDirect,
+		NotificationMode:     sqlite.NotificationModeAll,
+		MetadataJSON:         "{}",
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	firstStarted := make(chan struct{})
+	firstCanceled := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var gotRemotes []string
+	var mu sync.Mutex
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		V2Primary: true,
+		V2:        &V2Options{V2Store: v2Store},
+		SendTypingTarget: func(ctx context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			gotRemotes = append(gotRemotes, req.RemoteID)
+			idx := len(gotRemotes)
+			mu.Unlock()
+			if idx == 1 {
+				close(firstStarted)
+				select {
+				case <-ctx.Done():
+					close(firstCanceled)
+				case <-time.After(time.Second):
+				}
+				<-releaseFirst
+				return ctx.Err()
+			}
+			return nil
+		},
+	})
+
+	// 1. Start typing=true on initial remote ID and pause in flight.
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		resp, _ := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"v2-rebind","typing":true}`))
+		if resp != nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not enter SendTypingTarget")
+	}
+
+	// 2. While stop waits on the initial target key lease, rebind the conversation in v2 store
+	// to a new remote ID. Stopping should detect the key change after acquiring and re-acquire
+	// on the new target key before dispatching.
+	stopRespCh := make(chan map[string]any, 1)
+	go func() {
+		resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"v2-rebind","typing":false}`))
+		if err != nil {
+			stopRespCh <- nil
+			return
+		}
+		var b map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&b)
+		resp.Body.Close()
+		stopRespCh <- b
+	}()
+	select {
+	case <-firstCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("stop request did not cancel initial lease")
+	}
+	if err := v2Store.ReassignConversationRemoteID("signal-primary", "signal:+15559990002", "v2-rebind", nowMS+1); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseFirst)
+	<-firstDone
+
+	stopResp := <-stopRespCh
+	if stopResp["sent"] != true {
+		t.Fatalf("rebound stop resp = %+v, want sent=true", stopResp)
+	}
+	mu.Lock()
+	remotes := append([]string(nil), gotRemotes...)
+	mu.Unlock()
+	if len(remotes) != 2 || remotes[0] != "signal:+15551110001" || remotes[1] != "signal:+15559990002" {
+		t.Fatalf("dispatched remotes = %+v, want [signal:+15551110001 signal:+15559990002]", remotes)
+	}
+}
+
+func TestControlJSONDecoderRejectsLargeAndTrailingPayloads(t *testing.T) {
+	ts := newTestServer(t)
+
+	// Small valid JSON object + large trailing whitespace must return 413.
+	largeTrailing := `{"send_typing_indicators":true}` + strings.Repeat(" ", maxControlJSONBodyBytes+128)
+	resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(largeTrailing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("large trailing whitespace status = %d, want 413", resp.StatusCode)
+	}
+
+	// Small valid JSON object + small trailing JSON token must return 400.
+	resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":true}{"extra":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("trailing JSON token status = %d, want 400", resp.StatusCode)
 	}
 }

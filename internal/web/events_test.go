@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -267,5 +268,53 @@ func TestPublishTypingStateDropsExpiredAndSupersededUpdates(t *testing.T) {
 	}, nowMS)
 	if !keep || prepared.TTLMS != 4500 {
 		t.Fatalf("prepareTypingSSEEvent() = (%+v, %v), want TTLMS=4500, keep=true", prepared, keep)
+	}
+}
+
+func TestEventSubscriberAndBrokerPreserveNewestTypingUnderSlowSubscriber(t *testing.T) {
+	// 1. Direct subscriber queue never replaces a newer pending typing stop with an older start.
+	sub := &eventSubscriber{
+		out:     make(chan StreamEvent, 1),
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		pending: make(map[string]StreamEvent),
+	}
+	typingTrue := true
+	typingFalse := false
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c1", SenderNumber: "+15551110001", Typing: &typingFalse, Timestamp: 2000})
+	sub.enqueue(StreamEvent{Type: EventTypeTyping, ConversationID: "c1", SenderNumber: "+15551110001", Typing: &typingTrue, Timestamp: 1000})
+
+	evt, ok := sub.next()
+	if !ok || evt.Typing == nil || *evt.Typing || evt.Timestamp != 2000 {
+		t.Fatalf("sub.next() = (%+v, %v), want newer stop ts=2000", evt, ok)
+	}
+
+	// 2. Concurrent PublishTypingState calls with out-of-order goroutine scheduling never allow
+	// an older start to land behind a newer stop on a slow subscriber.
+	for iter := 0; iter < 50; iter++ {
+		broker := NewEventBroker()
+		id, ch := broker.Subscribe()
+		nowMS := time.Now().UnixMilli()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			broker.PublishTypingState("c1", "Alice", "+15551110001", true, "", nowMS+100, nowMS+10_000)
+		}()
+		go func() {
+			defer wg.Done()
+			broker.PublishTypingState("c1", "Alice", "+15551110001", false, "", nowMS+200, 0)
+		}()
+		wg.Wait()
+
+		events := collectBrokerEvents(ch, 15*time.Millisecond)
+		broker.Unsubscribe(id)
+		if len(events) == 0 {
+			t.Fatalf("iter %d: expected stop event, got none", iter)
+		}
+		last := events[len(events)-1]
+		if last.Typing == nil || *last.Typing {
+			t.Fatalf("iter %d: final SSE typing state = %+v, want stop (false)", iter, events)
+		}
 	}
 }

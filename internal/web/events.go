@@ -83,7 +83,11 @@ func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	key := streamEventKey(evt)
 
 	s.mu.Lock()
-	if _, exists := s.pending[key]; exists {
+	if existing, exists := s.pending[key]; exists {
+		if evt.Type == EventTypeTyping && evt.Timestamp > 0 && existing.Timestamp > 0 && evt.Timestamp < existing.Timestamp {
+			s.mu.Unlock()
+			return
+		}
 		for i, existingKey := range s.order {
 			if existingKey == key {
 				s.order = append(s.order[:i], s.order[i+1:]...)
@@ -369,7 +373,9 @@ func (b *EventBroker) PublishTypingState(
 	if typing && expiresAtMS > 0 && nowMS >= expiresAtMS {
 		return
 	}
-	if !b.acceptTypingEvent(conversationID, senderName, senderNumber, typing, timestampMS, nowMS) {
+	b.typingMu.Lock()
+	if !b.acceptTypingEventLocked(conversationID, senderName, senderNumber, typing, timestampMS, nowMS) {
+		b.typingMu.Unlock()
 		return
 	}
 	evt := StreamEvent{
@@ -385,10 +391,13 @@ func (b *EventBroker) PublishTypingState(
 	if typing && expiresAtMS > 0 {
 		evt.TTLMS = expiresAtMS - nowMS
 	}
+	// Hold typingMu across subscriber enqueue so an older accepted event cannot
+	// pause and overwrite a newer stop queued for a slow subscriber.
 	b.Publish(evt)
+	b.typingMu.Unlock()
 }
 
-func (b *EventBroker) acceptTypingEvent(
+func (b *EventBroker) acceptTypingEventLocked(
 	conversationID string,
 	senderName string,
 	senderNumber string,
@@ -399,9 +408,6 @@ func (b *EventBroker) acceptTypingEvent(
 	convKey := strings.TrimSpace(conversationID)
 	actorKey := convKey + "\x00" + normalizeTypingActorKey(senderNumber, senderName)
 	hasSpecificSender := strings.TrimSpace(senderNumber) != "" || strings.TrimSpace(senderName) != ""
-
-	b.typingMu.Lock()
-	defer b.typingMu.Unlock()
 
 	if b.typingConvClears == nil {
 		b.typingConvClears = make(map[string]int64)

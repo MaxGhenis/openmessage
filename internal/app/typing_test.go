@@ -70,7 +70,7 @@ func TestSendTypingGoogleRCSCacheSkipsSMSAndAvoidsRepeatedLookups(t *testing.T) 
 	var getCalls int
 	var sendCalls []string
 	var sentSIM *gmproto.SIMPayload
-	getGoogleConversationForTyping = func(_ context.Context, _ *App, conversationID string) (*gmproto.Conversation, error) {
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ *client.Client, conversationID string) (*gmproto.Conversation, error) {
 		getCalls++
 		switch conversationID {
 		case "rcs-conv":
@@ -91,7 +91,7 @@ func TestSendTypingGoogleRCSCacheSkipsSMSAndAvoidsRepeatedLookups(t *testing.T) 
 			return nil, errors.New("unexpected lookup")
 		}
 	}
-	sendGoogleTyping = func(_ context.Context, _ *App, conversationID string, sim *gmproto.SIMPayload) error {
+	sendGoogleTyping = func(_ context.Context, _ *App, _ *client.Client, conversationID string, sim *gmproto.SIMPayload) error {
 		sendCalls = append(sendCalls, conversationID)
 		sentSIM = sim
 		return nil
@@ -144,12 +144,12 @@ func TestSendTypingGooglePrepopulatedCacheSkipsLookup(t *testing.T) {
 		sendGoogleTyping = origSend
 	})
 
-	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ *client.Client, _ string) (*gmproto.Conversation, error) {
 		t.Fatal("GetConversation should not be called when cache is warm")
 		return nil, nil
 	}
 	var sent int
-	sendGoogleTyping = func(_ context.Context, _ *App, conversationID string, sim *gmproto.SIMPayload) error {
+	sendGoogleTyping = func(_ context.Context, _ *App, _ *client.Client, conversationID string, sim *gmproto.SIMPayload) error {
 		sent++
 		if conversationID != "rcs-cached" || sim == nil || sim.GetSIMNumber() != 2 {
 			t.Fatalf("unexpected cached send: conv=%q sim=%+v", conversationID, sim)
@@ -250,8 +250,9 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 
 	var getCalls int
 	var sendCalls int
+	var sentClients []*client.Client
 	var returnedParticipants []*gmproto.Participant
-	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ *client.Client, _ string) (*gmproto.Conversation, error) {
 		getCalls++
 		return &gmproto.Conversation{
 			ConversationID: "42",
@@ -259,8 +260,9 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 			Participants:   returnedParticipants,
 		}, nil
 	}
-	sendGoogleTyping = func(_ context.Context, _ *App, _ string, _ *gmproto.SIMPayload) error {
+	sendGoogleTyping = func(_ context.Context, _ *App, cli *client.Client, _ string, _ *gmproto.SIMPayload) error {
 		sendCalls++
+		sentClients = append(sentClients, cli)
 		return nil
 	}
 
@@ -304,7 +306,8 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 		t.Fatalf("after mismatch: getCalls=%d sendCalls=%d, want 1/0", getCalls, sendCalls)
 	}
 
-	// 2. Matching peer verifies roster and caches under gen1.
+	// 2. Matching peer verifies roster and re-fetches on every start so thread renumbering
+	// within the same client generation is caught immediately.
 	returnedParticipants = []*gmproto.Participant{
 		{ID: &gmproto.SmallInfo{Number: "+15550001111"}, IsMe: true, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}},
 		{ID: &gmproto.SmallInfo{Number: "+15551234567"}, FormattedNumber: "+15551234567"},
@@ -313,21 +316,40 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 		t.Fatalf("SendTypingTarget(matching): %v", err)
 	}
 	if err := a.SendTypingTarget(context.Background(), target); err != nil {
-		t.Fatalf("second SendTypingTarget(cached): %v", err)
+		t.Fatalf("second SendTypingTarget(matching): %v", err)
 	}
-	if getCalls != 2 || sendCalls != 2 {
-		t.Fatalf("after cache hit: getCalls=%d sendCalls=%d, want 2/2", getCalls, sendCalls)
+	if getCalls != 3 || sendCalls != 2 {
+		t.Fatalf("after repeated verified start: getCalls=%d sendCalls=%d, want 3/2", getCalls, sendCalls)
+	}
+	if len(sentClients) != 2 || sentClients[0] != cli1 || sentClients[1] != cli1 {
+		t.Fatalf("sentClients = %v, want [cli1 cli1]", sentClients)
 	}
 
-	// 3. Switching Google client generation invalidates cached metadata so the new generation re-checks.
+	// Renumbering thread 42 to another peer within cli1 is refused on the very next start.
+	returnedParticipants = []*gmproto.Participant{
+		{ID: &gmproto.SmallInfo{Number: "+15550001111"}, IsMe: true},
+		{ID: &gmproto.SmallInfo{Number: "+15558887777"}, FormattedNumber: "+15558887777"},
+	}
+	if err := a.SendTypingTarget(context.Background(), target); err == nil {
+		t.Fatal("SendTypingTarget() succeeded after same-generation thread renumber, want refusal")
+	}
+	if getCalls != 4 || sendCalls != 2 {
+		t.Fatalf("after same-gen renumber: getCalls=%d sendCalls=%d, want 4/2", getCalls, sendCalls)
+	}
+
+	// 3. Switching Google client generation restores verification cleanly on the new client.
+	returnedParticipants = []*gmproto.Participant{
+		{ID: &gmproto.SmallInfo{Number: "+15550001111"}, IsMe: true, SimPayload: &gmproto.SIMPayload{SIMNumber: 1}},
+		{ID: &gmproto.SmallInfo{Number: "+15551234567"}, FormattedNumber: "+15551234567"},
+	}
 	cli2 := &client.Client{}
 	gen2 := a.BeginGoogleGeneration(cli2)
 	defer gen2.Release()
 	if err := a.SendTypingTarget(context.Background(), target); err != nil {
 		t.Fatalf("SendTypingTarget(gen2): %v", err)
 	}
-	if getCalls != 3 || sendCalls != 3 {
-		t.Fatalf("after generation change: getCalls=%d sendCalls=%d, want 3/3", getCalls, sendCalls)
+	if getCalls != 5 || sendCalls != 3 || sentClients[2] != cli2 {
+		t.Fatalf("after generation change: getCalls=%d sendCalls=%d sentClients=%v, want 5/3/[cli1 cli1 cli2]", getCalls, sendCalls, sentClients)
 	}
 
 	// 4. Mid-lookup opt-out in store aborts before calling SetTyping.
@@ -336,7 +358,7 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 	cli3 := &client.Client{}
 	gen3 := a.BeginGoogleGeneration(cli3)
 	defer gen3.Release()
-	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ *client.Client, _ string) (*gmproto.Conversation, error) {
 		getCalls++
 		if err := a.Store.SetSendTypingIndicatorsEnabled(false); err != nil {
 			t.Fatal(err)
@@ -355,13 +377,13 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 		t.Fatalf("sendCalls = %d after mid-lookup opt-out, want 0", sendCalls)
 	}
 
-	// 5. Re-enabling settings and releasing generation mid-lookup aborts before SetTyping.
+	// 5. Re-enabling settings and releasing or swapping generation mid-lookup aborts with not_connected before SetTyping.
 	if err := a.Store.SetSendTypingIndicatorsEnabled(true); err != nil {
 		t.Fatal(err)
 	}
 	cli4 := &client.Client{}
 	gen4 := a.BeginGoogleGeneration(cli4)
-	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ string) (*gmproto.Conversation, error) {
+	getGoogleConversationForTyping = func(_ context.Context, _ *App, _ *client.Client, _ string) (*gmproto.Conversation, error) {
 		gen4.Release()
 		return &gmproto.Conversation{
 			ConversationID: "42",
@@ -374,5 +396,87 @@ func TestSendTypingTargetVerifiesBindingInvalidatesClientGenerationAndHonorsOptO
 	}
 	if sendCalls != 0 {
 		t.Fatalf("sendCalls = %d after generation release, want 0", sendCalls)
+	}
+
+	// Swapping directly from cli5 -> cli6 mid-lookup rejects pairing cli5 metadata with cli6.
+	cli5 := &client.Client{}
+	cli6 := &client.Client{}
+	gen5 := a.BeginGoogleGeneration(cli5)
+	defer gen5.Release()
+	getGoogleConversationForTyping = func(_ context.Context, appRef *App, lookupCli *client.Client, _ string) (*gmproto.Conversation, error) {
+		if lookupCli != cli5 {
+			t.Fatalf("lookupCli = %v, want cli5", lookupCli)
+		}
+		_ = appRef.BeginGoogleGeneration(cli6)
+		return &gmproto.Conversation{
+			ConversationID: "42",
+			Type:           gmproto.ConversationType_RCS,
+			Participants:   returnedParticipants,
+		}, nil
+	}
+	if err := a.SendTypingTarget(context.Background(), target); !errors.As(err, &skipErr) || skipErr.Reason != "not_connected" {
+		t.Fatalf("mid-lookup client swap err = %v, want TypingSkipError(not_connected)", err)
+	}
+	if sendCalls != 0 {
+		t.Fatalf("sendCalls = %d after client swap, want 0", sendCalls)
+	}
+}
+
+func TestClearTypingTargetSendsStopWhileDisabled(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.SetSendTypingIndicatorsEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+
+	origWA := sendWhatsAppTyping
+	origSig := sendSignalTyping
+	t.Cleanup(func() {
+		sendWhatsAppTyping = origWA
+		sendSignalTyping = origSig
+	})
+
+	var got []string
+	sendWhatsAppTyping = func(_ context.Context, _ *App, conversationID string, typing bool) error {
+		if typing {
+			t.Fatal("ClearTypingTarget sent typing=true to WhatsApp")
+		}
+		got = append(got, "wa:"+conversationID)
+		return nil
+	}
+	sendSignalTyping = func(_ context.Context, _ *App, conversationID string, typing bool) error {
+		if typing {
+			t.Fatal("ClearTypingTarget sent typing=true to Signal")
+		}
+		got = append(got, "sig:"+conversationID)
+		return nil
+	}
+
+	// Regular SendTypingTarget still refuses while disabled.
+	var skipErr *TypingSkipError
+	if err := a.SendTypingTarget(context.Background(), TypingTargetRequest{
+		Platform: "whatsapp",
+		RemoteID: "15551234567@s.whatsapp.net",
+		Typing:   true,
+	}); !errors.As(err, &skipErr) || skipErr.Reason != "disabled" {
+		t.Fatalf("SendTypingTarget while disabled = %v, want disabled", err)
+	}
+
+	// ClearTypingTarget forces Typing=false and succeeds for WhatsApp and Signal.
+	if err := a.ClearTypingTarget(context.Background(), TypingTargetRequest{
+		Platform: "whatsapp",
+		RemoteID: "15551234567@s.whatsapp.net",
+		Typing:   true,
+	}); err != nil {
+		t.Fatalf("ClearTypingTarget(whatsapp): %v", err)
+	}
+	if err := a.ClearTypingTarget(context.Background(), TypingTargetRequest{
+		Platform: "signal",
+		RemoteID: "signal:+15559998888",
+		Typing:   true,
+	}); err != nil {
+		t.Fatalf("ClearTypingTarget(signal): %v", err)
+	}
+	if len(got) != 2 || got[0] != "wa:15551234567@s.whatsapp.net" || got[1] != "sig:signal:+15559998888" {
+		t.Fatalf("ClearTypingTarget calls = %v", got)
 	}
 }
