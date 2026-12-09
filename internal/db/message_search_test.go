@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -524,7 +525,7 @@ func routeStore(t *testing.T) *Store {
 		}
 		defer os.RemoveAll(dir)
 		path := filepath.Join(dir, "route.db")
-		store, err := New(path)
+		store, err := New(sqliteFileURI(path))
 		if err != nil {
 			routeStoreInitErr = fmt.Errorf("New: %w", err)
 			return
@@ -561,6 +562,13 @@ func routeStore(t *testing.T) *Store {
 				routeStoreInitErr = fmt.Errorf("Commit: %w", err)
 				return
 			}
+			// Check incremental indexing here: New repairs a dirty index when
+			// it reopens a copy, which would hide a regression from the tests.
+			if inSync, err := searchIndexInSync(store.db); err != nil || !inSync {
+				store.Close()
+				routeStoreInitErr = fmt.Errorf("search index out of sync after seeding (in sync: %v, err: %v)", inSync, err)
+				return
+			}
 			if _, err := store.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 				store.Close()
 				routeStoreInitErr = fmt.Errorf("wal_checkpoint: %w", err)
@@ -588,15 +596,57 @@ func routeStore(t *testing.T) *Store {
 	if err := os.WriteFile(path, routeStoreBytes, 0o600); err != nil {
 		t.Fatalf("write route store copy: %v", err)
 	}
-	store, err := New(path)
+	store, err := New(sqliteFileURI(path))
 	if err != nil {
 		t.Fatalf("open route store copy: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
 	if !store.ftsEnabled {
-		t.Skip("fts index not enabled in this sqlite build")
+		t.Fatalf("route store copy opened without FTS, though the template in this process had it")
 	}
 	return store
+}
+
+// sqliteFileURI names path as a SQLite URI. The driver ends a plain file name
+// at its first '?', so New(path) under a TMPDIR or GOTMPDIR holding one would
+// open and write another file. A URI's path is percent-encoded and SQLite
+// decodes it, so '?', '#' and '%' stay part of the file name.
+func sqliteFileURI(path string) string {
+	return "file:" + (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+}
+
+func TestSQLiteFileURIKeepsReservedCharactersInPath(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "route?x=1#y%3F")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	path := filepath.Join(dir, "route.db")
+	store, err := New(sqliteFileURI(path))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "hello", TimestampMS: 1}); err != nil {
+		store.Close()
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+	// New's DSN options still reach the driver after the URI's path.
+	var limit int64
+	if err := store.db.QueryRow("PRAGMA journal_size_limit").Scan(&limit); err != nil || limit != JournalSizeLimitBytes {
+		store.Close()
+		t.Fatalf("journal_size_limit = %d, err %v; want %d", limit, err, JournalSizeLimitBytes)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+		t.Fatalf("database at %q: info %v, err %v; want a non-empty file", path, info, err)
+	}
+	// The plain path would end at the '?' in dir's name.
+	truncated := filepath.Join(root, "route")
+	if _, err := os.Lstat(truncated); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Lstat(%q) err = %v, want not exist: New opened the path cut at '?'", truncated, err)
+	}
 }
 
 // The router takes the index for a rare word and the scan for a common one,
