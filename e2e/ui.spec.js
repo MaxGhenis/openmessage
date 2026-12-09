@@ -6270,9 +6270,9 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 
-  // Ultra-short (<210px and <154px x <326px) viewports place schedule menu without overlapping #schedule-btn.
+  // Ultra-short (<210px, <154px x <326px, and <250px x <150px) viewports place schedule menu without overlapping #schedule-btn.
   await page.locator('#compose-input').fill('Schedule check');
-  for (const vp of [{ width: 340, height: 200 }, { width: 280, height: 110 }]) {
+  for (const vp of [{ width: 340, height: 200 }, { width: 280, height: 110 }, { width: 220, height: 120 }]) {
     await page.setViewportSize(vp);
     await page.locator('#schedule-btn').click();
     await expect(page.locator('#context-menu')).toBeVisible();
@@ -6442,7 +6442,8 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   expect(shrunkBounds.height).toBeLessThan(tallBounds.height);
 
   // Opening a message reaction picker or "+" closes both #compose-emoji-panel and #compose-gif-panel and syncs aria-expanded.
-  await page.setViewportSize({ width: 360, height: 760 });
+  await page.locator('#compose-input').fill('');
+  await page.setViewportSize({ width: 420, height: 820 });
   // Wait for threadViewportResizeObserver's nested bottom-scroll RAFs to settle before hovering .msg.first().
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
   const reactMsg = page.locator('#messages-area .msg').first();
@@ -6451,8 +6452,9 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
       await reactMsg.scrollIntoViewIfNeeded();
       await reactMsg.hover();
       await expect(reactMsg.locator('.action-react')).toBeVisible({ timeout: 500 });
+      await reactMsg.locator('.action-react').click({ timeout: 500 });
+      await expect(reactMsg.locator('.emoji-picker')).toHaveClass(/show/, { timeout: 500 });
     }).toPass();
-    await reactMsg.locator('.action-react').click();
   };
   await openReactionPicker();
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
@@ -6530,6 +6532,126 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
   await expect(page.locator('#compose-emoji-btn')).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('#schedule-custom')).toBeHidden();
+});
+
+test('compose schedule menu Cmd+N IDB session guard and emoji/GIF accessory clearance', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      has_more: false,
+      results: [
+        {
+          title: 'Wave',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/wave.gif',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        },
+      ],
+    }),
+  }));
+
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+
+  // Opening #schedule-custom from an already-open schedule menu via Cmd/Ctrl+N + Enter while IDB waits keeps #schedule-custom visible when that send resolves.
+  await page.locator('#file-input').setInputFiles({
+    name: 'slow-idb-reopen.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill('Async attachment session guard');
+  await page.evaluate(() => {
+    window.__allowIDBComplete = false;
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function(stores, mode) {
+      const tx = origTx.apply(this, arguments);
+      if (stores === 'files' && mode === 'readwrite') {
+        IDBDatabase.prototype.transaction = origTx;
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+        let storedCb = null;
+        let completed = false;
+        desc.set.call(tx, () => {
+          completed = true;
+          if (window.__allowIDBComplete && storedCb) storedCb();
+        });
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          set(cb) { storedCb = cb; },
+        });
+        window.__resumePendingIDBStore = () => {
+          window.__allowIDBComplete = true;
+          if (completed && storedCb) storedCb();
+        };
+      }
+      return tx;
+    };
+  });
+  await page.locator('#schedule-btn').click();
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+n');
+  await expect(page.locator('#compose-input')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#compose-input').fill('Draft while IDB waits');
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await expect(page.locator('#schedule-btn')).toBeEnabled();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+
+  // Emoji and GIF pickers stay completely above #compose-accessories without covering #schedule-custom-go across narrow & wide viewports.
+  for (const vp of [{ width: 360, height: 600 }, { width: 960, height: 720 }]) {
+    await page.setViewportSize(vp);
+    await page.locator('#compose-emoji-btn').click();
+    await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
+    await expect.poll(async () => page.evaluate(() => {
+      const pane = document.querySelector('.chat-pane').getBoundingClientRect();
+      const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+      const panel = document.querySelector('#compose-emoji-panel').getBoundingClientRect();
+      const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
+      const hitGo = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
+      return {
+        panelInsidePaneOK: panel.top >= pane.top - 1,
+        panelAboveAccOK: panel.bottom <= acc.top + 1,
+        goHitId: hitGo ? hitGo.id : '',
+      };
+    })).toEqual({ panelInsidePaneOK: true, panelAboveAccOK: true, goHitId: 'schedule-custom-go' });
+
+    await page.locator('#compose-gif-btn').click();
+    await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+    await expect.poll(async () => page.evaluate(() => {
+      const pane = document.querySelector('.chat-pane').getBoundingClientRect();
+      const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+      const panel = document.querySelector('#compose-gif-panel').getBoundingClientRect();
+      const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
+      const hitGo = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
+      return {
+        panelInsidePaneOK: panel.top >= pane.top - 1,
+        panelAboveAccOK: panel.bottom <= acc.top + 1,
+        goHitId: hitGo ? hitGo.id : '',
+      };
+    })).toEqual({ panelInsidePaneOK: true, panelAboveAccOK: true, goHitId: 'schedule-custom-go' });
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  }
 });
 
 test('GIF picker search supersedes slow trending request and cancels across thread switches', async ({ page }) => {
@@ -7567,6 +7689,77 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
   expect(editBounds.editRight).toBeLessThanOrEqual(editBounds.paneRight + 1);
   await page.locator('#compose-input').press('Escape');
   await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  if (prevViewport) {
+    await page.setViewportSize(prevViewport);
+  }
+
+  // Canceling edit via Escape when #compose-accessories is scrollable (due to #scheduled-strip) restores replyToMsg and resets scrollTop so #reply-close stays clickable.
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'wa3',
+      body: 'Reply target before edit',
+      is_from_me: false,
+      sender_name: 'Mia Torres',
+      timestamp_ms: Date.now(),
+      status: 'received',
+    },
+  });
+  const miaConvoID = targetConvoID || await conversationIDNamed(page, 'Mia Torres');
+  await page.route(/\/api\/schedule\?/, route => {
+    const reqUrl = new URL(route.request().url());
+    const convId = reqUrl.searchParams.get('conversation_id') || '';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(convId === miaConvoID ? [{
+        id: 'sched-wa3-1',
+        conversation_id: miaConvoID,
+        body: 'Scheduled message keeping #compose-accessories scrollable during edit',
+        send_at: Date.now() + 60_000,
+        status: 'pending',
+      }] : []),
+    });
+  });
+  await openConversation(page, 'Sarah Chen');
+  await openConversation(page, 'Mia Torres');
+  await expect(page.locator('#scheduled-strip .scheduled-item')).toBeVisible();
+  const replySeedMsg = page.locator('#messages-area .msg.received').filter({ hasText: 'Reply target before edit' });
+  await expect(replySeedMsg).toBeVisible();
+  await page.setViewportSize({ width: 340, height: 360 });
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await compose.fill('Line 1\nLine 2\nLine 3\nLine 4');
+  await replySeedMsg.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+  await ssePatchedMsg.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Edit', { exact: true }).click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories');
+    acc.scrollTop = acc.scrollHeight;
+  });
+  await compose.press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+  await expect.poll(async () => page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const close = document.querySelector('#reply-close').getBoundingClientRect();
+    const hitClose = document.elementFromPoint(close.left + close.width / 2, close.top + close.height / 2);
+    return {
+      accHeightOK: acc.height >= 48,
+      closeInsideAccOK: close.top >= acc.top - 1 && close.bottom <= acc.bottom + 1,
+      closeHitId: hitClose ? hitClose.id : '',
+    };
+  })).toEqual({
+    accHeightOK: true,
+    closeInsideAccOK: true,
+    closeHitId: 'reply-close',
+  });
+  await page.locator('#reply-close').click();
+  await page.unroute(/\/api\/schedule\?/);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await compose.fill('');
   if (prevViewport) {
     await page.setViewportSize(prevViewport);
   }

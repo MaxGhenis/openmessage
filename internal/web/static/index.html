@@ -4370,9 +4370,10 @@ body::after {
 .context-menu {
   position: fixed;
   z-index: 2000;
-  min-width: 220px;
+  min-width: min(220px, calc(100vw - 16px));
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 8px;
   border: 1px solid var(--border);
@@ -4412,6 +4413,11 @@ body::after {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.context-menu-item > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .context-menu-item:hover:not(:disabled) {
@@ -5235,7 +5241,7 @@ body::after {
   left: 12px;
   right: 12px;
   width: auto;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 70;
   max-width: none;
   max-height: min(360px, var(--compose-popover-max-height, calc(100vh - 260px)));
@@ -5257,7 +5263,7 @@ body::after {
   position: absolute;
   left: 58px;
   right: auto;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 72;
   display: none;
   width: min(720px, calc(100% - 70px));
@@ -10370,23 +10376,27 @@ body::after {
       const targetX = Math.min(Math.max(8, anchor.right - menuWidth), maxLeft);
       const aboveSpace = Math.floor(anchor.top - 16);
       const belowSpace = Math.floor(window.innerHeight - anchor.bottom - 16);
-      if (menuHeight <= aboveSpace || menuHeight <= belowSpace || Math.max(aboveSpace, belowSpace) >= 36) {
-        const placeAbove = menuHeight <= aboveSpace || (menuHeight > belowSpace && aboveSpace >= belowSpace);
-        const availableSpace = placeAbove ? aboveSpace : belowSpace;
+      const positionVertically = (placeAbove, availableSpace) => {
         if (menuHeight > availableSpace) {
           $contextMenu.style.maxHeight = `${availableSpace}px`;
         }
+        const finalWidth = $contextMenu.offsetWidth || menuWidth;
         const finalHeight = $contextMenu.offsetHeight || Math.min(menuHeight, availableSpace);
         const targetY = placeAbove
           ? Math.max(8, Math.floor(anchor.top - finalHeight - 8))
           : Math.min(Math.floor(anchor.bottom + 8), Math.max(8, window.innerHeight - finalHeight - 8));
-        $contextMenu.style.left = `${targetX}px`;
+        $contextMenu.style.left = `${Math.max(8, Math.min(targetX, window.innerWidth - finalWidth - 8))}px`;
         $contextMenu.style.top = `${targetY}px`;
+      };
+      if (menuHeight <= aboveSpace || menuHeight <= belowSpace || Math.max(aboveSpace, belowSpace) >= 36) {
+        const placeAbove = menuHeight <= aboveSpace || (menuHeight > belowSpace && aboveSpace >= belowSpace);
+        positionVertically(placeAbove, placeAbove ? aboveSpace : belowSpace);
         return;
       }
       const leftAvail = Math.floor(anchor.left - 16);
       const rightAvail = Math.floor(window.innerWidth - anchor.right - 16);
-      if (Math.max(leftAvail, rightAvail) >= 120) {
+      const maxSideAvail = Math.max(leftAvail, rightAvail);
+      if (maxSideAvail >= 48 || (maxSideAvail > Math.max(aboveSpace, belowSpace) && maxSideAvail >= 24)) {
         const placeLeft = leftAvail >= rightAvail;
         const sideAvail = placeLeft ? leftAvail : rightAvail;
         if (menuWidth > sideAvail) {
@@ -10397,6 +10407,10 @@ body::after {
         const finalHeight = $contextMenu.offsetHeight || menuHeight;
         $contextMenu.style.left = `${placeLeft ? Math.max(8, Math.floor(anchor.left - finalWidth - 8)) : Math.floor(anchor.right + 8)}px`;
         $contextMenu.style.top = `${Math.max(8, Math.floor(window.innerHeight - finalHeight - 8))}px`;
+        return;
+      }
+      if (Math.max(aboveSpace, belowSpace) >= 16) {
+        positionVertically(aboveSpace >= belowSpace, Math.max(aboveSpace, belowSpace));
         return;
       }
       $contextMenu.style.left = `${targetX}px`;
@@ -14539,7 +14553,11 @@ body::after {
     const barRect = $composeBar.getBoundingClientRect();
     const paneRect = $chatPane.getBoundingClientRect();
     if (!barRect.height || !paneRect.height) return;
-    const availableAbove = Math.max(0, Math.floor(barRect.top - paneRect.top - 12));
+    const accRect = $composeAccessories ? $composeAccessories.getBoundingClientRect() : null;
+    const anchorTop = (accRect && accRect.height > 0) ? Math.min(barRect.top, accRect.top) : barRect.top;
+    const bottomOffset = Math.max(8, Math.ceil(barRect.top - anchorTop) + 8);
+    const availableAbove = Math.max(0, Math.floor((barRect.top - bottomOffset) - paneRect.top - 4));
+    $composeBar.style.setProperty('--compose-popover-bottom-offset', `${bottomOffset}px`);
     $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
   }
 
@@ -14590,10 +14608,12 @@ body::after {
     let lastPaneWidth = 0;
     let lastPaneHeight = 0;
     let lastBarHeight = 0;
+    let lastAccessoriesHeight = 0;
     const chatPaneResizeObserver = new ResizeObserver((entries) => {
       let widthChanged = false;
       let heightChanged = false;
       let barHeightChanged = false;
+      let accessoriesHeightChanged = false;
       for (const entry of entries) {
         if (entry.target === $chatPane) {
           const nextWidth = Math.round(entry.contentRect.width);
@@ -14612,6 +14632,12 @@ body::after {
             lastBarHeight = nextBarHeight;
             barHeightChanged = true;
           }
+        } else if (entry.target === $composeAccessories) {
+          const nextAccHeight = Math.round(entry.contentRect.height);
+          if (nextAccHeight !== lastAccessoriesHeight) {
+            lastAccessoriesHeight = nextAccHeight;
+            accessoriesHeightChanged = true;
+          }
         }
       }
       if ((widthChanged || heightChanged) && $composeInput.value) {
@@ -14623,12 +14649,13 @@ body::after {
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
         $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
       }
-      if (widthChanged || heightChanged || barHeightChanged) {
+      if (widthChanged || heightChanged || barHeightChanged || accessoriesHeightChanged) {
         refreshOpenComposePopoverBounds();
       }
     });
     chatPaneResizeObserver.observe($chatPane);
     if ($composeBar) chatPaneResizeObserver.observe($composeBar);
+    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories);
   }
   if ($chatPane) {
     $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
@@ -17926,6 +17953,7 @@ body::after {
     editingComposeRestoreFile = null;
     $editIndicator.classList.remove('show');
     $editPreviewText.textContent = '';
+    let restoredReply = false;
     if (restoreCompose) {
       $composeInput.value = restoreText;
       if (restoreReply && !replyToMsg && conversationSupportsOutbound(activeConversation)) {
@@ -17933,6 +17961,7 @@ body::after {
         $replyToName.textContent = restoreReply.SenderName || 'You';
         $replyToText.textContent = (restoreReply.Body || 'Media').substring(0, 80);
         $replyIndicator.classList.add('show');
+        restoredReply = true;
       }
       if (restoreFile && !pendingFile && conversationCanQueueMediaOutbound(activeConversation)) {
         restoreAttachment(restoreFile);
@@ -17942,6 +17971,9 @@ body::after {
     }
     refreshComposeRouteUI();
     autoResize();
+    if (restoredReply && $composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = 0;
+    }
   }
 
 	  function clearTransientComposerState() {
