@@ -602,8 +602,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		// Cancelled and joined before a.Close and instance-lock release
 		// (deferred calls run LIFO), so no pass stays open past shutdown.
 		// ReclaimFreePages returns only after its transaction has rolled
-		// back and its maintenance connection has closed, so the join also
-		// waits out a pass that the cancel interrupts mid-transaction.
+		// back (and, with this driver, its maintenance connection has
+		// closed), so the join also waits out a pass that the cancel
+		// interrupts mid-transaction.
 		reclaimCtx, cancelReclaim := context.WithCancel(context.Background())
 		reclaimDone := make(chan struct{})
 		defer func() {

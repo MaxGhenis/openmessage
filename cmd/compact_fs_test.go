@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,10 +134,13 @@ func startLiveWriterProcess(t *testing.T, path string) liveWriter {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
+	wait := sync.OnceValue(func() error {
 		stdin.Close()
 		_, _ = io.Copy(io.Discard, stdout)
-		if err := cmd.Wait(); err != nil {
+		return cmd.Wait()
+	})
+	t.Cleanup(func() {
+		if err := wait(); err != nil {
 			t.Errorf("live writer process: %v\n%s", err, stderr.String())
 		}
 	})
@@ -147,9 +151,8 @@ func startLiveWriterProcess(t *testing.T, path string) liveWriter {
 			return live
 		}
 	}
-	stdin.Close()
-	_ = cmd.Wait()
-	t.Fatalf("live writer process never became ready: %v\n%s", lines.Err(), stderr.String())
+	waitErr := wait()
+	t.Fatalf("live writer process never became ready: %v, %v\n%s", lines.Err(), waitErr, stderr.String())
 	return liveWriter{}
 }
 

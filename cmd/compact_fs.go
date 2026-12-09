@@ -68,7 +68,8 @@ var errCreateBackupPath = errors.New("create")
 // makes each missing component (mode 0700) through its already-checked
 // parent, then opens and checks that component the same way, so a
 // destination under an untrusted ancestor is refused before anything is
-// created below that ancestor.
+// created below that ancestor. Each directory is opened for reading, so a
+// path through a directory the user may search but not list fails closed.
 func openTrustedDir(path string, create bool) (*noFollowDir, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("backup directory %s is not an absolute clean path", path)
@@ -112,7 +113,10 @@ func openTrustedDir(path string, create bool) (*noFollowDir, error) {
 // checkTrusted refuses a directory that another user could change: one that
 // is group- or other-writable without the sticky bit, or owned by anyone but
 // the current user or root. Even with the sticky bit, a foreign non-root
-// owner could rename or replace entries inside it.
+// owner could rename or replace entries inside it. It reads the mode bits
+// and owner only: on macOS an access control list can let another user
+// write to a directory whose mode bits say otherwise, and compact does not
+// read ACLs.
 func (d *noFollowDir) checkTrusted(euid uint32) error {
 	if err := ignoringEINTR(func() error { return unix.Fstat(d.fd, &d.stat) }); err != nil {
 		return fmt.Errorf("stat backup ancestor directory %s: %w", d.path, err)
@@ -338,9 +342,10 @@ func readStableHeaderFiles(path string, afterRead func()) (files compactFiles, s
 // hotRollbackJournal reports whether path-journal holds a transaction that
 // SQLite would roll back before reading the store: like SQLite's own test, a
 // journal that is missing, empty or starts with a zero byte is not hot, and
-// SQLite leaves such a file alone.
+// SQLite leaves such a file alone. It opens the journal without following a
+// symlink or blocking on a FIFO, and refuses anything but a regular file.
 func hotRollbackJournal(path string) (bool, error) {
-	f, err := os.Open(path + "-journal")
+	f, err := os.OpenFile(path+"-journal", os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -348,6 +353,13 @@ func hotRollbackJournal(path string) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s-journal is not a regular file", path)
+	}
 	var first [1]byte
 	n, err := f.Read(first[:])
 	if n == 0 {
