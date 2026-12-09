@@ -855,12 +855,12 @@ func New(configDir string, store *db.Store, logger zerolog.Logger, callbacks Cal
 	}
 	bridge.account = bridge.firstStoredAccount()
 	bridge.lastTmpSweep = now()
-	go sweepSignalTmpRoot(logger, signalRunTmpMaxAge)
+	bridge.goTracked(func() { sweepSignalTmpRoot(logger, signalRunTmpMaxAge) })
 	if bridge.account != "" {
 		// Only a paired install can have produced libsignal litter, so the
 		// legacy system-temp sweep stays scoped to installs that ran the
 		// bridge before per-run temp dirs existed.
-		go sweepLegacyLibsignalTemp(logger)
+		bridge.goTracked(func() { sweepLegacyLibsignalTemp(logger) })
 	}
 	return bridge, nil
 }

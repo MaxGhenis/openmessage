@@ -2,12 +2,50 @@ package cmd
 
 import (
 	"runtime/debug"
+	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/importer"
 )
+
+const iMessageFullRescanInterval = 30 * time.Minute
+
+type imessageSyncScheduler struct {
+	mu           sync.Mutex
+	fullInterval time.Duration
+	lastFullAt   time.Time
+	now          func() time.Time
+}
+
+func (s *imessageSyncScheduler) shouldUseIncremental() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastFullAt.IsZero() {
+		return false
+	}
+	interval := s.fullInterval
+	if interval <= 0 {
+		interval = iMessageFullRescanInterval
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return nowFn().Sub(s.lastFullAt) < interval
+}
+
+func (s *imessageSyncScheduler) recordFullSync() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	s.lastFullAt = nowFn()
+}
 
 type localImportRunner struct {
 	policy                  app.LocalImportPolicy
@@ -50,7 +88,7 @@ func (r *localImportRunner) syncIncremental() {
 			logSyncError(r.logger, r.lastImportErr, platform, err)
 			return
 		}
-		if result == nil || result.MessagesImported == 0 {
+		if result == nil || (result.MessagesImported == 0 && result.ConversationsCreated == 0 && result.ConversationsUpdated == 0) {
 			return
 		}
 
@@ -59,6 +97,7 @@ func (r *localImportRunner) syncIncremental() {
 		r.logger.Info().
 			Int("messages", result.MessagesImported).
 			Int("conversations", result.ConversationsCreated).
+			Int("conversations_updated", result.ConversationsUpdated).
 			Msg(successMsg)
 	}
 

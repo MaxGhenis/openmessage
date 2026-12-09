@@ -167,6 +167,11 @@ type App struct {
 	avatarSyncClosed          bool
 	avatarSyncQueue           chan db.ContactAvatarCandidate
 	avatarSyncStop            chan struct{}
+	schedulerMu               sync.Mutex
+	schedulerOnce             sync.Once
+	schedulerStop             chan struct{}
+	schedulerClosed           bool
+	schedulerWG               sync.WaitGroup
 	whatsAppMu                sync.Mutex
 	WhatsApp                  *whatsapplive.Bridge
 	whatsAppLifecycleMu       sync.RWMutex
@@ -990,6 +995,7 @@ func (a *App) GetBackfillProgress() BackfillSnapshot {
 }
 
 func (a *App) Close() {
+	a.StopScheduler()
 	a.StopGoogleAvatarSync()
 	if cli := a.GetClient(); cli != nil {
 		cli.GM.Disconnect()
