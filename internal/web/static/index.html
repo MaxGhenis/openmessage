@@ -5150,10 +5150,13 @@ body::after {
   height: 8px;
 }
 
-.compose-input::-webkit-scrollbar-track,
-.draft-text::-webkit-scrollbar-track {
+.compose-input::-webkit-scrollbar-track {
   background: transparent;
   margin: 8px 0;
+}
+
+.draft-text::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .compose-input::-webkit-scrollbar-corner,
@@ -12475,8 +12478,10 @@ body::after {
 
   function autosizeDraftTextarea(ta) {
     if (!ta) return;
+    ta.style.overflowY = 'hidden';
     ta.style.height = 'auto';
     ta.style.height = Math.max(42, ta.scrollHeight) + 'px';
+    ta.style.overflowY = '';
   }
 
   function threadDateBucket(timestampMS) {
@@ -14254,9 +14259,18 @@ body::after {
   function autoResize() {
     if (!$composeInput.value) {
       $composeInput.style.height = '';
+      $composeInput.style.overflowY = '';
     } else {
+      const cs = getComputedStyle($composeInput);
+      const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      const maxHeight = parseFloat(cs.maxHeight) || 160;
+      // Hide overflow while measuring at height:auto so collapsing to rows="1"
+      // cannot trigger a temporary scrollbar and cause a premature line wrap.
+      $composeInput.style.overflowY = 'hidden';
       $composeInput.style.height = 'auto';
-      $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
+      const contentHeight = $composeInput.scrollHeight + borderY;
+      $composeInput.style.height = Math.min(contentHeight, maxHeight) + 'px';
+      $composeInput.style.overflowY = contentHeight > maxHeight ? 'auto' : 'hidden';
     }
     const hasText = !!$composeInput.value.trim();
     const hasMedia = !!pendingFile;
@@ -14273,19 +14287,29 @@ body::after {
     }
   }
 
-  if (typeof ResizeObserver === 'function' && $composeInput) {
-    let lastComposeWidth = 0;
-    const composeResizeObserver = new ResizeObserver((entries) => {
+  function observeWidthResize(el, onWidthChange) {
+    if (typeof ResizeObserver !== 'function' || !el) return;
+    let lastWidth = 0;
+    const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const nextWidth = Math.round(entry.contentRect.width);
-      if (nextWidth > 0 && nextWidth !== lastComposeWidth) {
-        lastComposeWidth = nextWidth;
-        if ($composeInput.value) autoResize();
+      const inlineSize = entry.borderBoxSize?.[0]?.inlineSize;
+      const nextWidth = Math.round(typeof inlineSize === 'number' ? inlineSize : el.offsetWidth);
+      if (nextWidth > 0 && nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        onWidthChange();
       }
     });
-    composeResizeObserver.observe($composeInput);
+    observer.observe(el);
   }
+
+  observeWidthResize($composeInput, () => {
+    if ($composeInput.value) autoResize();
+  });
+
+  observeWidthResize($messagesArea, () => {
+    $messagesArea.querySelectorAll('textarea.draft-text').forEach(autosizeDraftTextarea);
+  });
 
   $composeInput.addEventListener('input', () => {
     rememberActiveComposeText();
