@@ -2852,8 +2852,8 @@ func TestBoundedMediaWriteFileEnforcesCapAcrossCopyWriteAtAndTruncate(t *testing
 	}()
 
 	bw := &boundedMediaWriteFile{file: f, maxBytes: 10}
-	// io.Copy routes through ReadFrom -> Write and must stop at maxBytes with media.ErrTooLarge.
-	if _, err := io.Copy(bw, bytes.NewReader(bytes.Repeat([]byte("x"), 25))); !errors.Is(err, media.ErrTooLarge) {
+	// Wrapping in io.TeeReader hides (*bytes.Reader).WriteTo so io.Copy exercises bw.ReadFrom.
+	if _, err := io.Copy(bw, io.TeeReader(bytes.NewReader(bytes.Repeat([]byte("x"), 25)), io.Discard)); !errors.Is(err, media.ErrTooLarge) {
 		t.Fatalf("io.Copy oversized error = %v, want media.ErrTooLarge", err)
 	}
 	if _, err := bw.WriteAt([]byte("123456"), 8); !errors.Is(err, media.ErrTooLarge) {
@@ -2861,5 +2861,20 @@ func TestBoundedMediaWriteFileEnforcesCapAcrossCopyWriteAtAndTruncate(t *testing
 	}
 	if err := bw.Truncate(11); !errors.Is(err, media.ErrTooLarge) {
 		t.Fatalf("Truncate oversized error = %v, want media.ErrTooLarge", err)
+	}
+
+	// Encrypted download slack allows 26 bytes of CBC padding + HMAC over plaintext maxBytes.
+	if err := f.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	slackBW := &boundedMediaWriteFile{file: f, maxBytes: boundedEncryptedMediaWriteLimit(10)}
+	if _, err := io.Copy(slackBW, io.TeeReader(bytes.NewReader(bytes.Repeat([]byte("c"), 36)), io.Discard)); err != nil {
+		t.Fatalf("ciphertext slack io.Copy failed unexpectedly: %v", err)
+	}
+	if _, err := slackBW.Write(bytes.Repeat([]byte("c"), int(whatsmeowEncryptedMediaSlackBytes))); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("exceeding ciphertext slack err = %v, want media.ErrTooLarge", err)
 	}
 }

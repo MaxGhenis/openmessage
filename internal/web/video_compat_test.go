@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -528,6 +529,113 @@ func TestWebCompatAutoOversizeLegacyAndSeekableRangeFallback(t *testing.T) {
 	if rec.Code != http.StatusPartialContent || rec.Header().Get("Accept-Ranges") != "bytes" || !bytes.Equal(rec.Body.Bytes(), rawClip[16:24]) {
 		t.Fatalf("serveSeekableOversizeStream = status %d accept=%q body=%q", rec.Code, rec.Header().Get("Accept-Ranges"), rec.Body.Bytes())
 	}
+}
+
+type blockingResponseWriter struct {
+	header  http.Header
+	code    int
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+	body    bytes.Buffer
+}
+
+func (b *blockingResponseWriter) Header() http.Header {
+	if b.header == nil {
+		b.header = make(http.Header)
+	}
+	return b.header
+}
+
+func (b *blockingResponseWriter) WriteHeader(statusCode int) {
+	b.code = statusCode
+}
+
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return b.body.Write(p)
+}
+
+func TestWebCompatOversizeAndUncappedHoldFetchPermitAcrossTransfer(t *testing.T) {
+	cache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "permits"))
+	rawClip := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("P"), 64)...)
+
+	// 1. Hold 3 of 4 legacy fetch permits manually, then run serveLegacyOriginalUncapped
+	// blocked mid-Write; the 4th permit must stay held until Write unblocks and returns.
+	var heldReleases [3]func()
+	for i := range heldReleases {
+		rel, err := cache.AcquireLegacyFetch(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireLegacyFetch(%d): %v", i, err)
+		}
+		heldReleases[i] = rel
+	}
+	defer func() {
+		for _, rel := range heldReleases {
+			if rel != nil {
+				rel()
+			}
+		}
+	}()
+
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	doneUncapped := make(chan struct{})
+	go func() {
+		defer close(doneUncapped)
+		req, _ := http.NewRequest(http.MethodGet, "/api/media/m-slow-uncapped?compat=auto", nil)
+		bw := &blockingResponseWriter{started: writeStarted, release: releaseWrite}
+		serveLegacyOriginalUncapped(bw, req, cache, &db.Message{MessageID: "m-slow-uncapped", MimeType: "video/mp4"},
+			func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
+				return legacyMediaFetchResult{data: rawClip, mimeType: "video/mp4"}, nil
+			}, "ref-slow-uncapped", media.VideoCompatAuto, nil)
+	}()
+
+	<-writeStarted
+	busyCtx, cancelBusy := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, acqErr := cache.AcquireLegacyFetch(busyCtx)
+	cancelBusy()
+	if acqErr == nil {
+		t.Fatal("expected 5th AcquireLegacyFetch to block while serveLegacyOriginalUncapped write is active")
+	}
+	close(releaseWrite)
+	<-doneUncapped
+
+	rel4, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		t.Fatalf("expected 4th permit released after serveLegacyOriginalUncapped returned: %v", err)
+	}
+	rel4()
+
+	// 2. streamOversizeFn in errLegacyAutoOversizePassthrough holds the 4th fetch permit.
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+	doneOversize := make(chan struct{})
+	go func() {
+		defer close(doneOversize)
+		req, _ := http.NewRequest(http.MethodGet, "/api/media/m-gm-stream?compat=auto", nil)
+		rec := httptest.NewRecorder()
+		serveLegacyMediaWithCompat(rec, req, cache, &db.Message{MessageID: "m-gm-stream", MimeType: "video/mp4"},
+			func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
+				return legacyMediaFetchResult{}, media.ErrTooLarge
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				close(streamStarted)
+				<-releaseStream
+				w.WriteHeader(http.StatusOK)
+			})
+	}()
+
+	<-streamStarted
+	busyCtx2, cancelBusy2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, acqErr2 := cache.AcquireLegacyFetch(busyCtx2)
+	cancelBusy2()
+	if acqErr2 == nil {
+		t.Fatal("expected 5th AcquireLegacyFetch to block while streamOversizeFn spool runs")
+	}
+	close(releaseStream)
+	<-doneOversize
 }
 
 var _ = media.VideoCompatAuto
