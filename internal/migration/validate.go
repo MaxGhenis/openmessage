@@ -145,8 +145,14 @@ func validateTarget(
 	// A scheduled media send's queued message carries the image it will send
 	// (see sqlite.OutboxRepository.EnqueueOutgoingMediaMessage), so the table
 	// holds one row per legacy attachment, pending its remote copy, plus one
-	// per scheduled media send, already downloaded.
-	report.Media.PendingAttachments = report.Target.Counts["message_attachments"] - state.expectedPendingMedia
+	// per scheduled media send, already downloaded. The pending rows are
+	// counted, not inferred from the total, and countsMatch holds them to the
+	// legacy attachments.
+	pending, err := queryCount(ctx, database, `SELECT COUNT(*) FROM message_attachments WHERE state = 'pending'`)
+	if err != nil {
+		return fmt.Errorf("%w: count staged pending attachments: %v", ErrValidation, err)
+	}
+	report.Media.PendingAttachments = pending
 	report.Schedule.PendingMedia = state.expectedPendingMedia
 
 	unchanged, evidenceErr := completeSourceFileEvidence(&report.Source)
@@ -341,6 +347,7 @@ func countsMatch(
 		report.Target.Counts["conversations"] != int64(len(dataset.conversations)) ||
 		report.Target.Counts["conversation_participants"] != state.expectedParticipants ||
 		report.Target.Counts["message_attachments"] != dataset.mediaRows+state.expectedPendingMedia ||
+		report.Media.PendingAttachments != dataset.mediaRows ||
 		report.Target.Counts["outbox"] != dataset.scheduleByStatus["pending"] ||
 		report.Target.Counts["outbox_attachments"] != state.expectedPendingMedia ||
 		report.Target.Counts["read_cursors"] != state.expectedCursors ||
@@ -515,6 +522,10 @@ func messageSpotHash(body string, occurredAt int64, remoteID, attachmentRemoteID
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// validateScheduledBlobs checks every scheduled media send: its outbox
+// attachment names the expected blob, the staged blob's bytes match it, and its
+// queued message carries that blob as its one downloaded attachment. It
+// reports whether all of that holds and how many outbox blobs it read back.
 func validateScheduledBlobs(
 	ctx context.Context,
 	database *sql.DB,
@@ -572,7 +583,45 @@ func validateScheduledBlobs(
 		}
 		verified++
 	}
-	if rows.Err() != nil || len(seen) != len(expectedByOutbox) {
+	// Close the outbox rows before the next query: validation holds a single
+	// connection, so a query issued while they are open would wait forever.
+	if err := closeRows(rows); err != nil || len(seen) != len(expectedByOutbox) {
+		return false, verified
+	}
+
+	// The queued message shows the image from the moment it is queued (see
+	// sqlite.OutboxRepository.EnqueueOutgoingMediaMessage), and the
+	// outgoing-media backfill skips a message that already has an attachment,
+	// so a pending, missing or wrong row here would never be repaired.
+	attachments, err := database.QueryContext(ctx, `
+		SELECT o.outbox_id, a.ordinal, a.state, COALESCE(a.blob_hash, ''),
+		       COALESCE(a.size_bytes, -1), a.mime, a.filename, COALESCE(oa.filename, '')
+		FROM outbox AS o
+		JOIN message_attachments AS a ON a.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments AS oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		ORDER BY o.outbox_id, a.ordinal
+	`)
+	if err != nil {
+		return false, verified
+	}
+	defer attachments.Close()
+	attached := make(map[string]bool, len(expectedByOutbox))
+	for attachments.Next() {
+		var outboxID, state, hash, mime, filename, outboxFilename string
+		var ordinal, size int64
+		if err := attachments.Scan(
+			&outboxID, &ordinal, &state, &hash, &size, &mime, &filename, &outboxFilename,
+		); err != nil {
+			return false, verified
+		}
+		want, ok := expectedByOutbox[outboxID]
+		if !ok || attached[outboxID] || ordinal != 0 || state != "downloaded" ||
+			hash != want.Hash || size != want.Size || mime != want.MIME || filename != outboxFilename {
+			return false, verified
+		}
+		attached[outboxID] = true
+	}
+	if err := closeRows(attachments); err != nil || len(attached) != len(expectedByOutbox) {
 		return false, verified
 	}
 	return true, verified
