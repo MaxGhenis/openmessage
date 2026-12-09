@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const zlib = require('node:zlib');
 const { test, expect } = require('@playwright/test');
 
 const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?';
@@ -9514,6 +9515,337 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await expect(placeholderMsg).toHaveCount(1);
   } finally {
     if (releaseDrafts) releaseDrafts();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+function solidPngBuffer(width, height, r = 42, g = 130, b = 220) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowOffset = y * rowSize;
+    raw[rowOffset] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const px = rowOffset + 1 + x * 3;
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+async function measureMessageViewportAlignment(page, messageID) {
+  return page.locator('#messages-area').evaluate((container, targetID) => {
+    const el = Array.from(container.querySelectorAll('.msg[data-msg-id]'))
+      .find(node => node.dataset.msgId === targetID);
+    if (!el) return { found: false };
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const viewportCenter = cRect.top + cRect.height / 2;
+    const targetCenter = eRect.top + eRect.height / 2;
+    return {
+      found: true,
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      topVisible: eRect.top >= cRect.top - 1,
+      bottomVisible: eRect.bottom <= cRect.bottom + 1,
+      centerOffsetPx: Math.abs(targetCenter - viewportCenter),
+    };
+  }, messageID);
+}
+
+test('centers thread search results without false older-page fetch or async layout drift', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const delayedMediaID = 'e2e-delayed-search-img';
+  const delayedPreviewURL = 'https://example.com/delayed-above-target';
+  const tallMediaPNG = solidPngBuffer(140, 260, 32, 128, 210);
+  const previewThumbPNG = solidPngBuffer(200, 140, 210, 96, 48);
+
+  let olderRequests = 0;
+  let delayedMediaMsgID = '';
+  let releaseDelayedMedia;
+  const delayedMediaGate = new Promise(resolve => {
+    releaseDelayedMedia = resolve;
+  });
+  let releaseDelayedPreview;
+  const delayedPreviewGate = new Promise(resolve => {
+    releaseDelayedPreview = resolve;
+  });
+  let injectMediaAndPreviewAboveTarget = true;
+
+  try {
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const response = await route.fetch();
+          const msgs = await response.json();
+          if (injectMediaAndPreviewAboveTarget && Array.isArray(msgs)) {
+            const targetIdx = msgs.findIndex(m => String(m.Body || '').includes('Paged message 075'));
+            if (targetIdx >= 30) {
+              delayedMediaMsgID = String(msgs[targetIdx - 25].MessageID || '');
+              msgs[targetIdx - 25] = {
+                ...msgs[targetIdx - 25],
+                MediaID: delayedMediaID,
+                MimeType: 'image/png',
+                Body: 'Delayed image above target',
+              };
+              msgs[targetIdx - 10] = {
+                ...msgs[targetIdx - 10],
+                Body: `See ${delayedPreviewURL} above target`,
+              };
+            }
+          }
+          await route.fulfill({ response, json: msgs });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+          await new Promise(resolve => setTimeout(resolve, 80));
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+        return { handled: true };
+      },
+      { passThroughBefore: false },
+    );
+
+    await page.route('**/api/media/*', async route => {
+      try {
+        const reqPath = new URL(route.request().url()).pathname;
+        if (delayedMediaMsgID && reqPath === `/api/media/${encodeURIComponent(delayedMediaMsgID)}`) {
+          await delayedMediaGate;
+          await route.fulfill({ status: 200, contentType: 'image/png', body: tallMediaPNG });
+          return;
+        }
+        await route.continue();
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
+    await page.route('**/api/link-preview?*', async route => {
+      try {
+        const reqURL = new URL(route.request().url());
+        if (reqURL.searchParams.get('url') === delayedPreviewURL) {
+          await delayedPreviewGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              url: delayedPreviewURL,
+              domain: 'example.com',
+              site_name: 'Example',
+              title: 'Delayed Story Above Target',
+              description: 'Expands asynchronously above the centered search result.',
+              image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fdelayed-above.png',
+            }),
+          });
+          return;
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
+    await page.route('**/api/link-preview-image?*', async route => {
+      try {
+        await route.fulfill({ status: 200, contentType: 'image/png', body: previewThumbPNG });
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    await page.locator('#thread-search-input').fill('Paged message 075');
+    const firstResult = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(firstResult).toContainText('Paged message 075');
+    const targetID = await firstResult.getAttribute('data-message-id');
+    expect(targetID).toBeTruthy();
+
+    await firstResult.click();
+    const targetMsg = page.locator(`#messages-area .msg[data-msg-id="${targetID}"]`);
+    await expect(targetMsg).toBeVisible();
+
+    await expect
+      .poll(async () => measureMessageViewportAlignment(page, targetID))
+      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    const initialAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(initialAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    expect(olderRequests).toBe(0);
+
+    // Release delayed image and link preview above the target and verify centering holds.
+    expect(delayedMediaMsgID).toBeTruthy();
+    releaseDelayedMedia();
+    releaseDelayedPreview();
+
+    const delayedImg = page.locator(`#messages-area .msg[data-msg-id="${delayedMediaMsgID}"] img[src*="/api/media/"]`);
+    await expect
+      .poll(async () => delayedImg.evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+    const previewCard = page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Delayed Story Above Target' });
+    await expect(previewCard).toBeVisible();
+    await expect
+      .poll(async () => previewCard.locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(0);
+    const settledAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(settledAlignment.found).toBe(true);
+    expect(settledAlignment.topVisible).toBe(true);
+    expect(settledAlignment.bottomVisible).toBe(true);
+    expect(settledAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Clicking a subsequent search result while already in centered mode also lands centered without older fetches.
+    injectMediaAndPreviewAboveTarget = false;
+    await page.locator('#thread-search-input').fill('Paged message 020');
+    const secondResult = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(secondResult).toContainText('Paged message 020');
+    const secondID = await secondResult.getAttribute('data-message-id');
+    expect(secondID).toBeTruthy();
+
+    await secondResult.click();
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${secondID}"]`)).toBeVisible();
+    await page.waitForTimeout(150);
+    expect(olderRequests).toBe(0);
+    const secondAlignment = await measureMessageViewportAlignment(page, secondID);
+    expect(secondAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(secondAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Manually scrolling to the top after centering still pages in older messages.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(1);
+    await expect(page.locator('#messages-area')).toContainText('Paged message 001');
+  } finally {
+    releaseDelayedMedia();
+    releaseDelayedPreview();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('scrollToMessage centers messages near the top and across render windows without false older fetch', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let olderRequests = 0;
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+        return { handled: true };
+      },
+      { passThroughBefore: false },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // Target the 2nd rendered message so centered scrollTop lands < 120 while hasOlderMessages is true.
+    const nearTopID = await page.locator('#messages-area .msg[data-msg-id]').nth(1).getAttribute('data-msg-id');
+    expect(nearTopID).toBeTruthy();
+
+    await page.evaluate((id) => window.scrollToMessage(id), nearTopID);
+    await expect
+      .poll(async () => measureMessageViewportAlignment(page, nearTopID), { timeout: 5000 })
+      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(0);
+    const nearTopAlignment = await measureMessageViewportAlignment(page, nearTopID);
+    expect(nearTopAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(nearTopAlignment.scrollTop).toBeLessThan(120);
+
+    // Load older messages (> THREAD_RENDER_WINDOW_SIZE = 140) and jump to a message outside the shifted render window.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect
+      .poll(async () => page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.loadedMessages > stats.windowSize;
+      }))
+      .toBe(true);
+
+    // Ensure render window is at the older slice [0, 140) so the newest message is outside the DOM window.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect
+      .poll(async () => page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.windowEnd < stats.loadedMessages;
+      }))
+      .toBe(true);
+
+    const newestMsgID = await page.evaluate(async (convoID) => {
+      const resp = await fetch(`/api/conversations/${encodeURIComponent(convoID)}/messages?limit=1`);
+      const list = await resp.json();
+      return String(list[0].MessageID || '');
+    }, pagedConversationID);
+    expect(newestMsgID).toBeTruthy();
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${newestMsgID}"]`)).toHaveCount(0);
+
+    await page.evaluate((id) => window.scrollToMessage(id), newestMsgID);
+    const newestAlignment = await measureMessageViewportAlignment(page, newestMsgID);
+    expect(newestAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+  } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });

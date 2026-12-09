@@ -7729,6 +7729,9 @@ body::after {
       delete el.dataset.autoplayOnLoad;
       el.play().catch(() => {});
     }
+    if (el.closest && el.closest('#messages-area')) {
+      handleThreadLayoutShift();
+    }
   }
 
   // On a v2 store a failed attachment load asks the server why before giving
@@ -12185,12 +12188,16 @@ body::after {
         if (!shell.isConnected) return;
         if (!preview) {
           shell.remove();
+          handleThreadLayoutShift();
           return;
         }
         shell.outerHTML = renderLinkPreviewHTML(preview);
-        scheduleThreadBottomScroll();
+        handleThreadLayoutShift();
       }).catch(() => {
-        if (shell.isConnected) shell.remove();
+        if (shell.isConnected) {
+          shell.remove();
+          handleThreadLayoutShift();
+        }
       });
     });
   }
@@ -12271,6 +12278,7 @@ body::after {
   const THREAD_RENDER_WINDOW_SIZE = 140;
   const THREAD_RENDER_WINDOW_OVERSCAN = 40;
   const THREAD_RENDER_WINDOW_STEP = 70;
+  const THREAD_JUMP_SETTLE_MS = 3000;
   let loadedMessages = [];
   let loadedDrafts = [];
   let draftEdits = new Map();
@@ -12295,6 +12303,9 @@ body::after {
   let threadIgnoreScrollSyncUntil = 0;
   let threadScrollIntentUntil = 0;
   let threadPointerScrollActive = false;
+  let threadProgrammaticScroll = null;
+  let threadJumpAnchor = null;
+  let threadHighlightState = null;
   let threadRenderWindowStart = 0;
   let lastRenderedWindowStart = 0;
   let lastRenderedWindowEnd = 0;
@@ -12343,6 +12354,8 @@ body::after {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
     }
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
     if (threadContentResizeObserver) {
       threadContentResizeObserver.disconnect();
     }
@@ -12396,6 +12409,10 @@ body::after {
   }
 
   function syncThreadBottomFollowState() {
+    if (threadSearchMode === 'centered' || hasActiveThreadJumpAnchor()) {
+      threadShouldFollowBottom = false;
+      return;
+    }
     threadShouldFollowBottom = isThreadNearBottom();
   }
 
@@ -12416,8 +12433,216 @@ body::after {
     return threadPointerScrollActive || performance.now() < threadScrollIntentUntil;
   }
 
+  function clearThreadProgrammaticScroll() {
+    if (threadProgrammaticScroll && threadProgrammaticScroll.timer) {
+      clearTimeout(threadProgrammaticScroll.timer);
+    }
+    threadProgrammaticScroll = null;
+  }
+
+  function clearThreadJumpAnchor() {
+    if (threadJumpAnchor && threadJumpAnchor.timer) {
+      clearTimeout(threadJumpAnchor.timer);
+    }
+    threadJumpAnchor = null;
+  }
+
+  function hasActiveThreadJumpAnchor() {
+    if (!threadJumpAnchor) return false;
+    if (threadJumpAnchor.threadToken !== activeThreadToken || !activeConvoId) {
+      clearThreadJumpAnchor();
+      return false;
+    }
+    if (performance.now() >= threadJumpAnchor.expiresAt || hasThreadUserScrollIntent()) {
+      clearThreadJumpAnchor();
+      return false;
+    }
+    return true;
+  }
+
+  function isProgrammaticThreadScrollActive() {
+    if (!threadProgrammaticScroll) return false;
+    if (performance.now() >= threadProgrammaticScroll.expiresAt) {
+      clearThreadProgrammaticScroll();
+      return false;
+    }
+    if (
+      threadProgrammaticScroll.mode === 'instant'
+      && $messagesArea
+      && Math.abs($messagesArea.scrollTop - threadProgrammaticScroll.targetScrollTop) > 2
+    ) {
+      // External or script scroll moved away from the instant jump target; release pagination immediately.
+      clearThreadProgrammaticScroll();
+      return false;
+    }
+    return true;
+  }
+
+  function armProgrammaticInstantScroll(targetScrollTop) {
+    clearThreadProgrammaticScroll();
+    const token = {};
+    const release = () => {
+      if (threadProgrammaticScroll && threadProgrammaticScroll.token === token) {
+        clearThreadProgrammaticScroll();
+      }
+    };
+    const timer = setTimeout(release, 120);
+    threadProgrammaticScroll = {
+      token,
+      mode: 'instant',
+      targetScrollTop,
+      expiresAt: performance.now() + 120,
+      timer,
+    };
+    requestAnimationFrame(() => {
+      setTimeout(release, 0);
+    });
+  }
+
+  function finishProgrammaticSmoothScroll() {
+    if (!threadProgrammaticScroll || threadProgrammaticScroll.mode !== 'smooth') return;
+    clearThreadProgrammaticScroll();
+    const prevTop = $messagesArea ? $messagesArea.scrollTop : 0;
+    recenterThreadJumpAnchor();
+    if (!threadProgrammaticScroll && $messagesArea) {
+      armProgrammaticInstantScroll(prevTop);
+    }
+  }
+
+  function armProgrammaticSmoothScroll(targetScrollTop) {
+    clearThreadProgrammaticScroll();
+    const token = {};
+    const timer = setTimeout(() => {
+      if (threadProgrammaticScroll && threadProgrammaticScroll.token === token) {
+        finishProgrammaticSmoothScroll();
+      }
+    }, 2000);
+    threadProgrammaticScroll = {
+      token,
+      mode: 'smooth',
+      targetScrollTop,
+      expiresAt: performance.now() + 2000,
+      timer,
+    };
+  }
+
+  function armThreadJumpAnchor(messageID) {
+    clearThreadJumpAnchor();
+    const id = String(messageID || '');
+    if (!id || !activeConvoId) return;
+    const token = activeThreadToken;
+    const timer = setTimeout(() => {
+      if (threadJumpAnchor && threadJumpAnchor.threadToken === token && threadJumpAnchor.messageID === id) {
+        clearThreadJumpAnchor();
+      }
+    }, THREAD_JUMP_SETTLE_MS);
+    threadJumpAnchor = {
+      messageID: id,
+      threadToken: token,
+      expiresAt: performance.now() + THREAD_JUMP_SETTLE_MS,
+      timer,
+    };
+  }
+
+  function centeredScrollTopForElement(el) {
+    if (!$messagesArea || !el) return null;
+    const containerRect = $messagesArea.getBoundingClientRect();
+    if (!containerRect || containerRect.height <= 0) return null;
+    const elRect = el.getBoundingClientRect();
+    const delta = (elRect.top + elRect.height / 2) - (containerRect.top + containerRect.height / 2);
+    const maxScrollTop = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
+    return Math.min(maxScrollTop, Math.max(0, $messagesArea.scrollTop + delta));
+  }
+
+  function highlightThreadMessage(el) {
+    if (!el) return;
+    if (threadHighlightState) {
+      clearTimeout(threadHighlightState.timer);
+      if (threadHighlightState.el && threadHighlightState.el !== el) {
+        threadHighlightState.el.style.outline = '';
+      }
+    }
+    el.style.outline = '2px solid var(--accent)';
+    const timer = setTimeout(() => {
+      if (threadHighlightState && threadHighlightState.el === el) {
+        threadHighlightState = null;
+      }
+      el.style.outline = '';
+    }, 1500);
+    threadHighlightState = { el, timer };
+  }
+
+  function recenterThreadJumpAnchor() {
+    if (!hasActiveThreadJumpAnchor()) return false;
+    if (threadProgrammaticScroll && threadProgrammaticScroll.mode === 'smooth') return false;
+    const el = messageElementByID(threadJumpAnchor.messageID);
+    if (!el) return false;
+    const targetScrollTop = centeredScrollTopForElement(el);
+    if (targetScrollTop === null) return false;
+    threadShouldFollowBottom = false;
+    if (Math.abs($messagesArea.scrollTop - targetScrollTop) > 1) {
+      armProgrammaticInstantScroll(targetScrollTop);
+      $messagesArea.scrollTop = targetScrollTop;
+    }
+    return true;
+  }
+
+  function jumpToRenderedMessage(messageID, { behavior = 'auto', settle = true } = {}) {
+    const id = String(messageID || '');
+    const el = messageElementByID(id);
+    if (!el || !$messagesArea) return false;
+    threadShouldFollowBottom = false;
+    threadScrollIntentUntil = 0;
+    threadPointerScrollActive = false;
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+    highlightThreadMessage(el);
+    const targetScrollTop = centeredScrollTopForElement(el);
+    if (targetScrollTop === null) {
+      if (behavior === 'smooth') {
+        armProgrammaticSmoothScroll(NaN);
+      } else {
+        armProgrammaticInstantScroll($messagesArea.scrollTop);
+      }
+      el.scrollIntoView({ behavior: behavior === 'smooth' ? 'smooth' : 'auto', block: 'center' });
+      if (settle) {
+        armThreadJumpAnchor(id);
+        requestAnimationFrame(() => recenterThreadJumpAnchor());
+      }
+      return true;
+    }
+    if (settle) {
+      armThreadJumpAnchor(id);
+    }
+    if (
+      behavior === 'smooth'
+      && Math.abs($messagesArea.scrollTop - targetScrollTop) > 2
+      && typeof $messagesArea.scrollTo === 'function'
+    ) {
+      armProgrammaticSmoothScroll(targetScrollTop);
+      $messagesArea.scrollTo({ top: targetScrollTop, behavior: 'smooth' });
+      return true;
+    }
+    armProgrammaticInstantScroll(targetScrollTop);
+    $messagesArea.scrollTop = targetScrollTop;
+    if (settle) {
+      requestAnimationFrame(() => recenterThreadJumpAnchor());
+    }
+    return true;
+  }
+
+  function handleThreadLayoutShift() {
+    if (hasActiveThreadJumpAnchor()) {
+      recenterThreadJumpAnchor();
+      return;
+    }
+    scheduleThreadBottomScroll();
+  }
+
   function scrollThreadToBottom(forceFollow = false) {
     if (forceFollow) {
+      clearThreadProgrammaticScroll();
+      clearThreadJumpAnchor();
       holdThreadBottomFollow();
     }
     if (!$messagesArea) return;
@@ -12430,7 +12655,10 @@ body::after {
   }
 
   function scheduleThreadBottomScroll(forceFollow = false) {
+    if (!forceFollow && (threadSearchMode === 'centered' || hasActiveThreadJumpAnchor())) return;
     if (forceFollow) {
+      clearThreadProgrammaticScroll();
+      clearThreadJumpAnchor();
       holdThreadBottomFollow();
     }
     if (!threadShouldFollowBottom || !$messagesArea) return;
@@ -12452,7 +12680,7 @@ body::after {
     if (!window.ResizeObserver || !$messagesArea) return;
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
-        scheduleThreadBottomScroll();
+        handleThreadLayoutShift();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -12467,7 +12695,7 @@ body::after {
     if (!window.ResizeObserver || !$messagesArea) return;
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
-        scheduleThreadBottomScroll();
+        handleThreadLayoutShift();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -14209,6 +14437,8 @@ body::after {
     threadSearchRequestID++;
     threadSearchMode = 'latest';
     threadSearchAnchorMessageID = '';
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
     if ($threadSearchInput) $threadSearchInput.value = '';
     if ($threadSearchClear) $threadSearchClear.hidden = true;
     clearThreadSearchResults();
@@ -14305,19 +14535,19 @@ body::after {
   }
 
   async function centerThreadOnMessage(messageID) {
-    if (!activeConvoId || !messageID) return;
-    threadSearchMode = 'centered';
-    threadSearchAnchorMessageID = messageID;
+    const targetID = String(messageID || '');
+    if (!activeConvoId || !targetID) return;
     resetLoadedThreadState({ preserveThreadSearch: true });
-    loadScheduledMessages(activeConvoId);
     threadSearchMode = 'centered';
-    threadSearchAnchorMessageID = messageID;
+    threadSearchAnchorMessageID = targetID;
+    threadShouldFollowBottom = false;
+    loadScheduledMessages(activeConvoId);
     const threadToken = activeThreadToken;
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading search result...');
     try {
       const params = new URLSearchParams({
-        message_id: messageID,
+        message_id: targetID,
         before: '60',
         after: '60',
       });
@@ -14331,18 +14561,19 @@ body::after {
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      const anchorIdx = loadedMessages.findIndex(m => messageIDString(m) === targetID);
+      if (anchorIdx >= 0 && loadedMessages.length > THREAD_RENDER_WINDOW_SIZE) {
+        threadRenderWindowStart = clampThreadRenderWindowStart(
+          anchorIdx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2)
+        );
+      }
+      threadShouldFollowBottom = false;
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      requestAnimationFrame(() => {
-        const el = messageElementByID(messageID);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.style.outline = '2px solid var(--accent)';
-          setTimeout(() => { el.style.outline = ''; }, 1500);
-        }
-      });
       showThreadFeedback('Showing thread search result.');
+      jumpToRenderedMessage(targetID, { behavior: 'auto', settle: true });
     } catch (err) {
+      if (threadToken !== activeThreadToken) return;
       console.error('Failed to center thread search result:', err);
       renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
     } finally {
@@ -14353,31 +14584,60 @@ body::after {
   }
 
   $messagesArea.addEventListener('scroll', () => {
-    if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
+    const programmaticActive = isProgrammaticThreadScrollActive();
+    if (!programmaticActive && hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
     if (!activeConvoId || loadingOlderMessages) return;
+    if (programmaticActive) {
+      return;
+    }
     if ($messagesArea.scrollTop < 120) {
-      if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
+      if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) {
+        clearThreadJumpAnchor();
+        return;
+      }
       if (hasOlderMessages) {
+        clearThreadJumpAnchor();
         loadMessages(activeConvoId, {older: true});
       }
       return;
     }
     if (threadDistanceFromBottom() < 120 && lastRenderedWindowEnd < loadedMessages.length) {
+      clearThreadJumpAnchor();
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
+    }
+  });
+
+  $messagesArea.addEventListener('scrollend', () => {
+    if (threadProgrammaticScroll && threadProgrammaticScroll.mode === 'smooth') {
+      finishProgrammaticSmoothScroll();
     }
   });
 
   ['wheel', 'touchstart', 'touchmove'].forEach((eventName) => {
     $messagesArea.addEventListener(eventName, () => {
       armThreadUserScrollIntent();
+      clearThreadProgrammaticScroll();
+      clearThreadJumpAnchor();
     }, {passive: true});
   });
 
   $messagesArea.addEventListener('pointerdown', () => {
     threadPointerScrollActive = true;
     armThreadUserScrollIntent(1200);
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+  });
+
+  $messagesArea.addEventListener('keydown', (event) => {
+    const tag = (event.target && event.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || (event.target && event.target.isContentEditable)) return;
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+      armThreadUserScrollIntent();
+      clearThreadProgrammaticScroll();
+      clearThreadJumpAnchor();
+    }
   });
 
   ['pointerup', 'pointercancel', 'pointerleave'].forEach((eventName) => {
@@ -14388,19 +14648,19 @@ body::after {
 
   $messagesArea.addEventListener('load', (event) => {
     if (event.target instanceof HTMLImageElement) {
-      scheduleThreadBottomScroll();
+      handleThreadLayoutShift();
     }
   }, true);
 
   $messagesArea.addEventListener('loadedmetadata', (event) => {
     if (event.target instanceof HTMLVideoElement) {
-      scheduleThreadBottomScroll();
+      handleThreadLayoutShift();
     }
   }, true);
 
   $messagesArea.addEventListener('loadeddata', (event) => {
     if (event.target instanceof HTMLVideoElement) {
-      scheduleThreadBottomScroll();
+      handleThreadLayoutShift();
     }
   }, true);
 
@@ -18462,11 +18722,25 @@ body::after {
   });
 
   window.scrollToMessage = function(msgId) {
-    const el = messageElementByID(msgId);
+    const targetID = String(msgId || '');
+    if (!targetID) return;
+    let el = messageElementByID(targetID);
+    let windowShifted = false;
+    if (!el) {
+      const idx = loadedMessages.findIndex(m => messageIDString(m) === targetID);
+      if (idx < 0) return;
+      if (loadedMessages.length > THREAD_RENDER_WINDOW_SIZE) {
+        threadRenderWindowStart = clampThreadRenderWindowStart(
+          idx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2)
+        );
+      }
+      threadShouldFollowBottom = false;
+      renderLoadedMessages({ stickToBottom: false });
+      el = messageElementByID(targetID);
+      windowShifted = true;
+    }
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.style.outline = '2px solid var(--accent)';
-      setTimeout(() => { el.style.outline = ''; }, 1500);
+      jumpToRenderedMessage(targetID, { behavior: windowShifted ? 'auto' : 'smooth', settle: true });
     }
   };
 
@@ -18610,6 +18884,8 @@ body::after {
       cancelAnimationFrame(pendingBottomScrollFrame);
       pendingBottomScrollFrame = 0;
     }
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
     if (threadContentResizeObserver) {
       threadContentResizeObserver.disconnect();
     }
