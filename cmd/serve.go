@@ -539,6 +539,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
 	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
 	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
+	imessageSync := &imessageSyncScheduler{}
 	localImports := &localImportRunner{
 		policy:           app.LocalImportPolicyFromEnv(),
 		sandboxed:        app.Sandboxed(),
@@ -568,7 +569,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			}).ImportFromDB(a.Store)
 		},
 		importIMessage: func() (*importer.ImportResult, error) {
-			return (&importer.IMessage{MyName: identityName}).ImportFromDB(a.Store)
+			incremental := imessageSync.shouldUseIncremental()
+			result, err := (&importer.IMessage{
+				MyName:      identityName,
+				Incremental: incremental,
+			}).ImportFromDB(a.Store)
+			if err == nil && !incremental {
+				imessageSync.recordFullSync()
+			}
+			return result, err
 		},
 		publish: func() {
 			events.PublishConversations()

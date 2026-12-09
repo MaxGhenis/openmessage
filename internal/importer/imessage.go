@@ -31,15 +31,19 @@ type IMessage struct {
 	// MyName is the display name for outgoing messages (default "Me").
 	MyName string
 	// SinceMS limits import to messages at or after this Unix millisecond timestamp.
-	// When zero, auto-detects the latest imported iMessage timestamp from the
-	// store and imports messages within a 5-minute overlap window. Negative
-	// forces a full import.
+	// Negative forces a full import even when Incremental is true.
 	SinceMS int64
+	// Incremental auto-detects the latest imported iMessage timestamp (with a
+	// 5-minute overlap window) when SinceMS is zero. Explicit imports leave
+	// Incremental false so backup or foreign chat.db files run full passes.
+	Incremental bool
 }
 
 // ImportFromDB reads the iMessage database and imports new or changed messages.
-// When SinceMS is 0, it auto-detects the latest imported iMessage timestamp
-// from the store and only imports messages within a 5-minute overlap window.
+// By default (Incremental false, SinceMS 0) it runs a full pass while skipping
+// unchanged conversations and messages. When Incremental is true and SinceMS is
+// 0, it limits the scan to a 5-minute overlap window before the store's latest
+// imported iMessage timestamp.
 func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	dbPath := im.DBPath
 	if dbPath == "" {
@@ -50,7 +54,7 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	sinceMS := im.SinceMS
 	if sinceMS < 0 {
 		sinceMS = 0
-	} else if sinceMS == 0 {
+	} else if sinceMS == 0 && im.Incremental {
 		if latest, err := store.LatestTimestamp("imessage"); err == nil && latest > 0 {
 			sinceMS = latest - imessageOverlapWindow
 			if sinceMS < 0 {
@@ -106,6 +110,7 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 					result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", chat.guid, err))
 					continue
 				}
+				result.ConversationsUpdated++
 			}
 			if chat.lastMessageTS > existingConv.LastMessageTS {
 				if err := store.UpdateConversationTimestamp(convID, chat.lastMessageTS); err != nil {
@@ -141,14 +146,7 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", m.guid, err))
 				continue
 			}
-			if existing != nil &&
-				existing.ConversationID == msg.ConversationID &&
-				existing.Body == msg.Body &&
-				existing.TimestampMS == msg.TimestampMS &&
-				existing.SenderName == msg.SenderName &&
-				existing.SenderNumber == msg.SenderNumber &&
-				existing.IsFromMe == msg.IsFromMe &&
-				existing.Status == msg.Status {
+			if imessageRowUnchanged(existing, msg) {
 				result.MessagesDuplicate++
 				continue
 			}
@@ -378,6 +376,31 @@ func decodeAttributedBody(blob []byte) string {
 		return ""
 	}
 	return text
+}
+
+func imessageRowUnchanged(existing, msg *db.Message) bool {
+	if existing == nil {
+		return false
+	}
+	if existing.ConversationID != msg.ConversationID ||
+		existing.Body != msg.Body ||
+		existing.TimestampMS != msg.TimestampMS ||
+		existing.IsFromMe != msg.IsFromMe ||
+		existing.Status != msg.Status ||
+		existing.SourcePlatform != msg.SourcePlatform {
+		return false
+	}
+	// UpsertMessage preserves existing non-empty sender/source fields when the incoming value is empty.
+	if msg.SenderName != "" && existing.SenderName != msg.SenderName {
+		return false
+	}
+	if msg.SenderNumber != "" && existing.SenderNumber != msg.SenderNumber {
+		return false
+	}
+	if msg.SourceID != "" && existing.SourceID != msg.SourceID {
+		return false
+	}
+	return true
 }
 
 // coreDataToMS converts a macOS Core Data timestamp (nanoseconds since 2001-01-01) to milliseconds since Unix epoch.

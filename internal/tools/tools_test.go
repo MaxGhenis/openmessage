@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1085,6 +1086,63 @@ func TestImportMessagesSignal(t *testing.T) {
 	}
 	if !strings.Contains(text, "Messages imported: 15") {
 		t.Fatalf("expected import count in response, got: %s", text)
+	}
+}
+
+func TestImportMessagesIMessageBackupRunsFullPass(t *testing.T) {
+	a := testApp(t)
+	if err := a.Store.UpsertMessage(&db.Message{
+		MessageID:      "imessage:newer",
+		ConversationID: "imessage:c-new",
+		Body:           "newer",
+		TimestampMS:    1_700_000_000_000,
+		SourcePlatform: "imessage",
+	}); err != nil {
+		t.Fatalf("seed newer message: %v", err)
+	}
+
+	backupPath := filepath.Join(t.TempDir(), "backup-chat.db")
+	chatDB, err := sql.Open("sqlite", backupPath)
+	if err != nil {
+		t.Fatalf("open backup chat.db: %v", err)
+	}
+	schema := `
+		CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT, style INTEGER);
+		CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, uncanonicalized_id TEXT);
+		CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+		CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT, attributedBody BLOB, date INTEGER, is_from_me INTEGER, handle_id INTEGER);
+		CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+		INSERT INTO chat (ROWID, guid, display_name, style) VALUES (1, 'iMessage;-;+15550100300', 'Backup', 45);
+		INSERT INTO handle (ROWID, id, uncanonicalized_id) VALUES (1, '+15550100300', 'Backup');
+		INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (1, 1);
+		INSERT INTO message (ROWID, guid, text, attributedBody, date, is_from_me, handle_id)
+			VALUES (1, 'backup-msg-1', 'old backup message', NULL, 700000000000000000, 0, 1);
+		INSERT INTO chat_message_join (chat_id, message_id) VALUES (1, 1);
+	`
+	if _, err := chatDB.Exec(schema); err != nil {
+		chatDB.Close()
+		t.Fatalf("seed backup chat.db: %v", err)
+	}
+	if err := chatDB.Close(); err != nil {
+		t.Fatalf("close backup chat.db: %v", err)
+	}
+
+	handler := importMessagesHandler(a)
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"source": "imessage",
+		"path":   backupPath,
+	}
+	result, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("unexpected error result: %v", result.Content)
+	}
+	text := result.Content[0].(mcp.TextContent).Text
+	if !strings.Contains(text, "Messages imported: 1") {
+		t.Fatalf("expected backup message to import despite newer store timestamp, got: %s", text)
 	}
 }
 

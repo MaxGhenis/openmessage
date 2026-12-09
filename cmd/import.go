@@ -62,9 +62,6 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 			myName = v
 		}
 		imp := &importer.IMessage{DBPath: dbPath, MyName: myName}
-		if hasFlag(args, "--full") {
-			imp.SinceMS = -1
-		}
 		result, err := imp.ImportFromDB(a.Store)
 		if err != nil {
 			return fmt.Errorf("import imessage: %w", err)
@@ -142,6 +139,9 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 func printResult(source string, result *importer.ImportResult) {
 	fmt.Printf("\n%s import complete:\n", source)
 	fmt.Printf("  Conversations created: %d\n", result.ConversationsCreated)
+	if result.ConversationsUpdated > 0 {
+		fmt.Printf("  Conversations updated: %d\n", result.ConversationsUpdated)
+	}
 	fmt.Printf("  Messages imported:     %d\n", result.MessagesImported)
 	fmt.Printf("  Messages duplicate:    %d\n", result.MessagesDuplicate)
 	if len(result.Errors) > 0 {
