@@ -14210,7 +14210,6 @@ body::after {
       rememberComposeText(sendConvoId, '');
       if (scheduledFile) clearAttachment();
       if (scheduledReply) clearReply();
-      closeComposeEmojiPanel();
       hideScheduleCustom();
       autoResize();
     }
@@ -14296,12 +14295,12 @@ body::after {
     rememberActiveComposeText();
     autoResize();
     if (composeEmojiPointerActive || insertingComposeEmoji) return;
-    if (!e.isComposing && e.inputType !== 'deleteCompositionText') {
+    if (!e.isComposing && e.inputType !== 'deleteCompositionText' && e.inputType !== 'insertCompositionText') {
       closeComposeEmojiPanel();
     }
   });
   $composeInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.repeat && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendMessage();
     }
@@ -14350,6 +14349,7 @@ body::after {
       showThreadFeedback('Sending is starting up — try again.');
       return;
     }
+    closeComposeEmojiPanel();
 
     if (state.v2Primary === true) {
       const sendConvoId = activeConvoId;
@@ -14887,7 +14887,7 @@ body::after {
     if (search) {
       search.addEventListener('input', () => filterComposeEmojis(search.value));
       search.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
+        if (e.key === 'Enter' && !e.repeat && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
           const firstMatch = Array.from($composeEmojiPanel.querySelectorAll('.emoji-grid button'))
             .find(btn => btn.style.display !== 'none');
           if (firstMatch) {
@@ -14898,12 +14898,12 @@ body::after {
       });
     }
     $composeEmojiPanel.addEventListener('pointerdown', (e) => {
-      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+      if (e.button === 0 && !e.ctrlKey && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
         setComposeEmojiPointerGuard(true);
       }
     });
     $composeEmojiPanel.addEventListener('mousedown', (e) => {
-      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+      if (e.button === 0 && !e.ctrlKey && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
         setComposeEmojiPointerGuard(true);
         e.preventDefault();
       }

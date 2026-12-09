@@ -1343,7 +1343,8 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(input).toHaveValue('');
   await expect(panel).toHaveClass(/show/);
 
-  // Typing in #compose-emoji-search filters emojis without closing the drawer, and Enter inserts the first match.
+  // Typing in #compose-emoji-search filters emojis without closing the drawer, Enter inserts the first match,
+  // and holding Enter (key repeat) does not re-pick or send the focused #compose-input message.
   await search.fill('party');
   await expect(panel).toHaveClass(/show/);
   await expect(page.locator('#compose-emoji-grid button[data-emoji="🥳"]')).toBeVisible();
@@ -1353,6 +1354,14 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(input).toHaveValue('🥳');
   await expect(panel).toHaveClass(/show/);
   await expect(input).toBeFocused();
+  await search.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: true }));
+  });
+  await input.evaluate((el) => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: true }));
+  });
+  await expect(input).toHaveValue('🥳');
+  await expect(panel).toHaveClass(/show/);
 
   // Multi-pick: clicking a second emoji keeps the drawer open and keeps focus on #compose-input.
   await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
@@ -1507,6 +1516,37 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(btn).toBeFocused();
 
+  // Reopening the emoji drawer while a schedule send request is in flight is preserved on settlement.
+  let releaseSchedule;
+  const scheduleInFlight = new Promise((resolve) => { releaseSchedule = resolve; });
+  let markScheduleSeen;
+  const scheduleSeen = new Promise((resolve) => { markScheduleSeen = resolve; });
+  await page.route('**/api/v1/outbox/messages', async (route) => {
+    markScheduleSeen();
+    await scheduleInFlight;
+    await route.continue();
+  });
+  await page.route('**/api/schedule', async (route) => {
+    markScheduleSeen();
+    await scheduleInFlight;
+    await route.continue();
+  });
+  await input.fill('Schedule check');
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Tomorrow 9:00 AM', { exact: true }).click();
+  await scheduleSeen;
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await search.fill('smile');
+  releaseSchedule();
+  await expect(input).toHaveValue('');
+  await expect(panel).toHaveClass(/show/);
+  await expect(search).toHaveValue('smile');
+  await page.unroute('**/api/v1/outbox/messages');
+  await page.unroute('**/api/schedule');
+
+  await btn.click();
+  await expect(panel).not.toHaveClass(/show/);
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await openConversation(page, 'Marcus Johnson');
@@ -1556,13 +1596,31 @@ test('compose emoji drawer handles IME composition without misfiring', async ({ 
   await expect(panel).toHaveClass(/show/);
   await input.focus();
 
-  // Pointer-cancel / drag-off on an emoji button clears the pointer guard so subsequent typing still closes the drawer.
+  // Pointer-cancel / drag-off arms the guard while pressed, then clears so subsequent typing closes the drawer.
   await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
-    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-    window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
   });
-  await page.waitForTimeout(20);
+  await page.keyboard.type('a');
+  await expect(panel).toHaveClass(/show/);
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }));
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await page.keyboard.type('x');
+  await expect(panel).not.toHaveClass(/show/);
+  await input.fill('');
+  await btn.click();
+  await expect(panel).toHaveClass(/show/);
+  await input.focus();
+
+  // Right-clicking or Ctrl-clicking an emoji does not arm the pointer guard.
+  await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').evaluate((el) => {
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 2 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 2 }));
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ctrlKey: true }));
+    el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+  });
   await page.keyboard.type('x');
   await expect(panel).not.toHaveClass(/show/);
   await input.fill('');
@@ -1576,21 +1634,23 @@ test('compose emoji drawer handles IME composition without misfiring', async ({ 
   await expect(panel).toHaveClass(/show/);
   await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
   await expect(panel).toHaveClass(/show/);
-  await expect(input).toHaveValue(/🎉/);
+  await expect(input).toHaveValue('あ🎉');
   await input.fill('');
   await btn.click();
   await expect(panel).toHaveClass(/show/);
   await input.focus();
 
-  // Cancelled composition (WebKit-order compositionend while preedit still present + deleteCompositionText) keeps drawer open.
+  // Cancelled composition (WebKit deleteCompositionText and Gecko insertCompositionText shapes) keeps drawer open.
   await cdp.send('Input.imeSetComposition', { text: 'a', selectionStart: 1, selectionEnd: 1 });
   await expect(panel).toHaveClass(/show/);
   await input.evaluate((el) => {
     el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
     el.value = '';
-    const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: '' });
-    Object.defineProperty(evt, 'inputType', { value: 'deleteCompositionText' });
-    el.dispatchEvent(evt);
+    for (const inputType of ['deleteCompositionText', 'insertCompositionText']) {
+      const evt = new InputEvent('input', { bubbles: true, isComposing: false, data: '' });
+      Object.defineProperty(evt, 'inputType', { value: inputType });
+      el.dispatchEvent(evt);
+    }
   });
   await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
   await expect(panel).toHaveClass(/show/);
