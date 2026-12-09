@@ -265,9 +265,9 @@ func (w *Worker) Running() bool {
 	return active
 }
 
-// Sync waits until the active Run loop has processed all currently queued work
-// items and completed an unprocessed inbox drain. It returns an error if the
-// worker is not running, stops before completing the drain, or ctx ends.
+// Sync waits until Run has processed all currently queued work items and
+// completed an unprocessed inbox drain. It returns an error if the worker is
+// not running, stops without a later Run completing the drain, or ctx ends.
 func (w *Worker) Sync(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("sync ingest worker: context is nil")
