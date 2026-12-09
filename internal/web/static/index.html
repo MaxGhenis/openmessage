@@ -16742,9 +16742,9 @@ body::after {
       if (activeSearchPromise === run) {
         activeSearchPromise = null;
         activeSearchQuery = '';
-      }
-      if (pendingSearchRefreshQuery === query) {
-        pendingSearchRefreshQuery = '';
+        if (pendingSearchRefreshQuery === query) {
+          pendingSearchRefreshQuery = '';
+        }
       }
       if (followUpQuery) {
         renderSearchResults(followUpQuery).catch(err => console.error('Search refresh failed:', err));

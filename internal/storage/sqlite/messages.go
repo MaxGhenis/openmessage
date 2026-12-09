@@ -71,13 +71,23 @@ type SearchQuery struct {
 	Limit                int
 }
 
+// DisplayProtocolUpdate describes a monotonic conversation display_protocol
+// transition applied atomically inside a message projection/import tx.
+type DisplayProtocolUpdate struct {
+	ConversationID string
+	Protocol       string
+	TimestampMS    int64
+	Authoritative  bool
+}
+
 // MessageProjection describes a normalized message and its attachments.
 // ProjectMessage requires InboxID to identify the durable frame from which the
 // message was decoded; ImportMessage ignores InboxID for historical imports.
 type MessageProjection struct {
-	InboxID     string
-	Message     Message
-	Attachments []MessageAttachment
+	InboxID          string
+	Message          Message
+	Attachments      []MessageAttachment
+	DisplayProtocols []DisplayProtocolUpdate
 }
 
 // MessageRepository owns durable inbox ingestion and normalized projection.
@@ -582,6 +592,9 @@ func (r *MessageRepository) ImportMessage(
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
 		return err
 	}
+	if err := applyMessageDisplayProtocolsTx(ctx, tx, message.ConversationID, projection.DisplayProtocols); err != nil {
+		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		if isSQLiteConstraint(err) {
@@ -827,12 +840,40 @@ func (r *MessageRepository) ProjectMessage(
 			affected,
 		)
 	}
+	if err := applyMessageDisplayProtocolsTx(ctx, tx, message.ConversationID, projection.DisplayProtocols); err != nil {
+		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		if isSQLiteConstraint(err) {
 			return invalidMessageConstraintError(nil, err, "commit message projection")
 		}
 		return fmt.Errorf("project message %q: commit: %w", message.MessageID, err)
+	}
+	return nil
+}
+
+func applyMessageDisplayProtocolsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	defaultConversationID string,
+	updates []DisplayProtocolUpdate,
+) error {
+	for _, update := range updates {
+		convID := strings.TrimSpace(update.ConversationID)
+		if convID == "" {
+			convID = defaultConversationID
+		}
+		if _, err := applyConversationDisplayProtocolTx(
+			ctx,
+			tx,
+			convID,
+			update.Protocol,
+			update.TimestampMS,
+			update.Authoritative,
+		); err != nil {
+			return fmt.Errorf("update conversation %q display protocol: %w", convID, err)
+		}
 	}
 	return nil
 }

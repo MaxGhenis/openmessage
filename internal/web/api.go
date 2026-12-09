@@ -1028,10 +1028,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if convos == nil {
 			convos = []*db.Conversation{}
 		}
-		if !opts.V2Primary {
-			enrichUnifiedConversationIdentities(store, convos)
-		}
-		if err := enrichConversationPreviews(reads, convos); err != nil {
+		if err := enrichConversations(store, reads, opts.V2Primary, convos); err != nil {
 			httpError(w, "conversation previews: "+err.Error(), 500)
 			return
 		}
@@ -1056,6 +1053,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 						return
 					}
 					httpError(w, "get conversation: "+err.Error(), 500)
+					return
+				}
+				if err := enrichConversations(store, reads, opts.V2Primary, []*db.Conversation{convo}); err != nil {
+					httpError(w, "conversation details: "+err.Error(), 500)
 					return
 				}
 				writeJSON(w, convo)
@@ -3916,6 +3917,13 @@ type conversationParticipant struct {
 	ID        string `json:"id"`
 	IsMe      bool   `json:"is_me"`
 	IsMeCamel bool   `json:"isMe"`
+}
+
+func enrichConversations(store *db.Store, reads readsource.ReadSource, v2Primary bool, convos []*db.Conversation) error {
+	if !v2Primary {
+		enrichUnifiedConversationIdentities(store, convos)
+	}
+	return enrichConversationPreviews(reads, convos)
 }
 
 func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conversation) error {

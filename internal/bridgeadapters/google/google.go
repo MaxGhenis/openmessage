@@ -669,6 +669,22 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 		if err == nil {
 			err = r.sink.AppendIngress(context.Background(), record)
 		}
+	case *events.ClientReady:
+		for _, conv := range event.Conversations {
+			if conv == nil {
+				continue
+			}
+			record, recErr := ingest.GoogleConversationRecord(r.request.AccountID, r.request.Generation, conv, receivedAt)
+			if recErr != nil {
+				if err == nil {
+					err = recErr
+				}
+				continue
+			}
+			if appendErr := r.sink.AppendIngress(context.Background(), record); appendErr != nil && err == nil {
+				err = appendErr
+			}
+		}
 	case *gmproto.TypingData:
 		number := event.GetUser().GetNumber()
 		err = r.sink.EmitEphemeral(context.Background(), bridge.EphemeralEvent{

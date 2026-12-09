@@ -4651,3 +4651,56 @@ func TestNewConversationSMSUpdatesAndReturnsDisplayProtocol(t *testing.T) {
 		t.Fatalf("/api/search results = %+v, want DisplayProtocol=RCS", results)
 	}
 }
+
+func TestGetConversationEnrichesUnifiedIdentityAndPreview(t *testing.T) {
+	ts := newTestServer(t)
+
+	if err := ts.store.UpsertUnifiedContact(&db.UnifiedContact{
+		UnifiedID:   "unified-pat",
+		DisplayName: "Pat Unified",
+		Identifiers: `[{"platform":"sms","value":"+15555550199"},{"platform":"whatsapp","value":"15555550199@s.whatsapp.net"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID:    "conv-pat-detail",
+		Name:              "Pat",
+		Participants:      `[{"number":"+15555550199","name":"Pat"}]`,
+		LastMessageTS:     8000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 8000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID:      "m-pat-1",
+		ConversationID: "conv-pat-detail",
+		Body:           "latest detail preview",
+		TimestampMS:    8000,
+		Status:         "OUTGOING_DISPLAYED",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Get(ts.server.URL + "/api/conversations/conv-pat-detail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/conversations/conv-pat-detail status = %d, want 200", resp.StatusCode)
+	}
+	var got db.Conversation
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ConversationID != "conv-pat-detail" ||
+		got.DisplayProtocol != "RCS" ||
+		got.UnifiedID != "unified-pat" ||
+		got.UnifiedName != "Pat Unified" ||
+		got.LastMessagePreview != "latest detail preview" {
+		t.Fatalf("GET /api/conversations/{id} = %+v, want UnifiedID=unified-pat, UnifiedName='Pat Unified', DisplayProtocol=RCS, LastMessagePreview='latest detail preview'", got)
+	}
+}

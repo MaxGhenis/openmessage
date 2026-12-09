@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMergeConversationDisplayProtocolMetadataPrecedence(t *testing.T) {
@@ -221,5 +223,155 @@ func TestUpsertConversationMergingDisplayProtocolAtomic(t *testing.T) {
 	conflictConv.ConversationID = "other-id"
 	if err := store.UpsertOwnedConversationMergingDisplayProtocol(ctx, conflictConv, "RCS", 300, true); !errors.Is(err, ErrConversationIdentityConflict) {
 		t.Fatalf("owned upsert with mismatched ConversationID err = %v, want ErrConversationIdentityConflict", err)
+	}
+}
+
+func TestProjectMessageAppliesDisplayProtocolAtomically(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "proto-atomic.sqlite3"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	const convID = "conv-oliver"
+	if err := store.UpsertAccount(Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(Conversation{
+		ConversationID:       convID,
+		AccountID:            accountID,
+		RemoteConversationID: "200",
+		Kind:                 ConversationKindDirect,
+		NotificationMode:     NotificationModeAll,
+		MetadataJSON:         `{"display_protocol":"Text","display_protocol_ts":1000}`,
+		CreatedAtMS:          1000,
+		UpdatedAtMS:          1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tick := int64(2000)
+	repo, err := NewMessageRepository(store, func() time.Time {
+		tick += 10
+		return time.UnixMilli(tick)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxOK, err := repo.AppendInbox(ctx, InboxRecord{
+		InboxID:    "inbox-ok",
+		AccountID:  accountID,
+		Generation: 1,
+		DedupeKey:  "dedupe-ok",
+		Codec:      "google_gmessages_v1",
+		Payload:    []byte("{}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxFail, err := repo.AppendInbox(ctx, InboxRecord{
+		InboxID:    "inbox-fail",
+		AccountID:  accountID,
+		Generation: 1,
+		DedupeKey:  "dedupe-fail",
+		Codec:      "google_gmessages_v1",
+		Payload:    []byte("{}"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Success case commits message, protocol update, and processed_at_ms together.
+	if err := repo.ProjectMessage(ctx, MessageProjection{
+		InboxID: inboxOK,
+		Message: Message{
+			MessageID:       "msg-ok",
+			ConversationID:  convID,
+			AccountID:       accountID,
+			RemoteMessageID: "remote-ok",
+			Direction:       MessageDirectionOutgoing,
+			Body:            "hello",
+			State:           MessageStateActive,
+			OccurredAtMS:    2000,
+		},
+		DisplayProtocols: []DisplayProtocolUpdate{{
+			Protocol:    "RCS",
+			TimestampMS: 2000,
+		}},
+	}); err != nil {
+		t.Fatalf("ProjectMessage(ok): %v", err)
+	}
+	convAfterOK, err := store.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := ParseConversationDisplayProtocol(convAfterOK.MetadataJSON); proto != "RCS" || ts != 2000 {
+		t.Fatalf("after ProjectMessage ok protocol = (%q, %d), want (RCS, 2000)", proto, ts)
+	}
+
+	// Install a trigger simulating failure during protocol metadata update AFTER
+	// inbox.processed_at_ms has already been executed in the same transaction;
+	// SQLite must roll back both inbox.processed_at_ms and the message row.
+	if _, err := store.db.ExecContext(ctx, `
+		CREATE TRIGGER abort_conv_protocol_update
+		BEFORE UPDATE ON conversations
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated crash on protocol write');
+		END
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	err = repo.ProjectMessage(ctx, MessageProjection{
+		InboxID: inboxFail,
+		Message: Message{
+			MessageID:       "msg-fail",
+			ConversationID:  convID,
+			AccountID:       accountID,
+			RemoteMessageID: "remote-fail",
+			Direction:       MessageDirectionOutgoing,
+			Body:            "rolled back",
+			State:           MessageStateActive,
+			OccurredAtMS:    3000,
+		},
+		DisplayProtocols: []DisplayProtocolUpdate{{
+			Protocol:      "Text",
+			TimestampMS:   3000,
+			Authoritative: true,
+		}},
+	})
+	if err == nil {
+		t.Fatal("expected ProjectMessage to fail when conversation protocol update aborts")
+	}
+
+	if _, err := repo.GetMessage(ctx, "msg-fail"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMessage(msg-fail) err = %v, want ErrNotFound after rollback", err)
+	}
+	unprocessed, err := repo.Unprocessed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unprocessed) != 1 || unprocessed[0].InboxID != inboxFail {
+		t.Fatalf("unprocessed = %+v, want [inboxFail] still pending after rollback", unprocessed)
+	}
+	convAfterFail, err := store.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := ParseConversationDisplayProtocol(convAfterFail.MetadataJSON); proto != "RCS" || ts != 2000 {
+		t.Fatalf("after rolled-back ProjectMessage protocol = (%q, %d), want (RCS, 2000)", proto, ts)
 	}
 }

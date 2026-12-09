@@ -406,3 +406,294 @@ func TestGoogleWorkerUpdatesDisplayProtocolOnStubWithoutCreatingEmptyMessage(t *
 		t.Fatalf("stub fallback failed to update Alice thread to 8500: (%q, %d)", proto, ts)
 	}
 }
+
+func TestGoogleHistorySnapshotZeroPeersDefersProtocolAndDoesNotOvercountSkipped(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "hist-zero-peers.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}, {
+			Codec:    GoogleHistoryCodec,
+			Platform: bridge.PlatformGoogle,
+			History:  true,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind remote "200" to Oliver as Text @ 2000.
+	liveConvRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}, time.UnixMilli(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveConvRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// History message with an embedded RCS snapshot that has zero usable peer
+	// addresses plus a contradicting incoming sender (Bob) must neither write
+	// RCS onto Oliver's bound thread nor overcount history_skipped via deferred
+	// protocol events.
+	badHistMsgRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "NoUsablePeer",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 9000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName: "Bad",
+			ID:       &gmproto.SmallInfo{Number: "+"},
+		}},
+	}, &gmproto.Message{
+		MessageID:      "hist-contradict-msg",
+		ConversationID: "200",
+		Timestamp:      9000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Bob",
+			ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+			FormattedNumber: "+1 555-555-0112",
+		},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "bob on reused 200"},
+			},
+		}},
+	}, time.UnixMilli(9000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, badHistMsgRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliver, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliver.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Oliver protocol = (%q, %d), want (Text, 2000) after contradicted history frame", proto, ts)
+	}
+	if got := counters.Snapshot(accountID).HistorySkipped; got != 1 {
+		t.Fatalf("HistorySkipped = %d, want 1 (contradicted message only, no deferred protocol overcount)", got)
+	}
+
+	// Empty-stub contradicted history frame must also leave HistorySkipped at 1.
+	stubHistRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", nil, &gmproto.Message{
+		MessageID:      "hist-contradict-stub",
+		ConversationID: "200",
+		Timestamp:      9100 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Bob",
+			ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+			FormattedNumber: "+1 555-555-0112",
+		},
+	}, time.UnixMilli(9100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, stubHistRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	if got := counters.Snapshot(accountID).HistorySkipped; got != 1 {
+		t.Fatalf("HistorySkipped after empty stub contradiction = %d, want 1", got)
+	}
+}
+
+func TestGoogleContentlessUnboundFrameDoesNotLeakToSenderDirectThread(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "unbound-group-stub.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create Alice's 1:1 Text thread under remote "300".
+	aliceConvRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "300",
+		Name:                 "Alice",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Alice",
+			ID:              &gmproto.SmallInfo{Number: "+15555550113"},
+			FormattedNumber: "+1 555-555-0113",
+		}},
+	}, time.UnixMilli(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, aliceConvRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Unbound group (no Conversation row for "group-999") sends a contentless RCS
+	// tombstone attributed to Alice. Because gmproto.Message does not identify
+	// whether an unbound thread is direct vs group, Alice's 1:1 Text thread must
+	// not be relabeled to RCS.
+	unboundStubRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "stub-unbound-group",
+			ConversationID: "group-999",
+			Timestamp:      9500 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Alice",
+				ID:              &gmproto.SmallInfo{Number: "+15555550113"},
+				FormattedNumber: "+1 555-555-0113",
+			},
+		},
+	}, time.UnixMilli(9500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, unboundStubRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	aliceAfterGroupStub, err := store.GetConversationByRemote(accountID, "300")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfterGroupStub.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("unbound group contentless stub leaked protocol onto Alice direct thread: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+
+	// Explicit direct protocol-only event on an unbound remote ID still updates
+	// Alice's sole-peer direct thread.
+	aliceSender := bridge.IdentityRef{Raw: "+15555550113", Name: "Alice"}
+	updated, contradicted, err := worker.updateBoundProtocolSafely(accountID, bridge.PlatformGoogle, bridge.ConversationEvent{
+		RemoteConversationID:    "direct-unbound-999",
+		Kind:                    string(sqlite.ConversationKindDirect),
+		UpdateOnlyIfExists:      true,
+		KeepParticipantsIfEmpty: true,
+		KeepTitleIfEmpty:        true,
+		DisplayProtocol:         "RCS",
+		DisplayProtocolTS:       9600,
+		ProtocolSender:          &aliceSender,
+	}, true)
+	if err != nil || contradicted || !updated {
+		t.Fatalf("explicit direct fallback = (%v, %v, %v), want (true, false, nil)", updated, contradicted, err)
+	}
+	aliceAfterDirect, err := store.GetConversationByRemote(accountID, "300")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfterDirect.MetadataJSON); proto != "RCS" || ts != 9600 {
+		t.Fatalf("Alice after explicit direct fallback = (%q, %d), want (RCS, 9600)", proto, ts)
+	}
+}
