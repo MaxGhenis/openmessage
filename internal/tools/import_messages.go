@@ -99,6 +99,9 @@ func importMessagesHandler(a *app.App) server.ToolHandlerFunc {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "Import complete:\n")
 		fmt.Fprintf(&sb, "  Conversations created: %d\n", result.ConversationsCreated)
+		if result.ConversationsUpdated > 0 {
+			fmt.Fprintf(&sb, "  Conversations updated: %d\n", result.ConversationsUpdated)
+		}
 		fmt.Fprintf(&sb, "  Messages imported: %d\n", result.MessagesImported)
 		fmt.Fprintf(&sb, "  Messages duplicate: %d\n", result.MessagesDuplicate)
 		if len(result.Errors) > 0 {

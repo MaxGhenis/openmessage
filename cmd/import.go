@@ -139,6 +139,9 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 func printResult(source string, result *importer.ImportResult) {
 	fmt.Printf("\n%s import complete:\n", source)
 	fmt.Printf("  Conversations created: %d\n", result.ConversationsCreated)
+	if result.ConversationsUpdated > 0 {
+		fmt.Printf("  Conversations updated: %d\n", result.ConversationsUpdated)
+	}
 	fmt.Printf("  Messages imported:     %d\n", result.MessagesImported)
 	fmt.Printf("  Messages duplicate:    %d\n", result.MessagesDuplicate)
 	if len(result.Errors) > 0 {

@@ -39,25 +39,86 @@ func googleSendStepError(err error) error {
 
 // StartScheduler launches the background loop that sends due scheduled messages.
 // It catches up immediately on startup (for messages whose time passed while the
-// app was closed), then ticks.
+// app was closed), then ticks. StopScheduler stops the loop and waits for it
+// to exit.
 func (a *App) StartScheduler() {
-	go func() {
-		a.processDueScheduledMessages()
-		ticker := time.NewTicker(schedulerTickInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			a.processDueScheduledMessages()
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if a.schedulerClosed {
+		a.schedulerMu.Unlock()
+		return
+	}
+	a.schedulerOnce.Do(func() {
+		stop := make(chan struct{})
+		a.schedulerStop = stop
+		a.schedulerWG.Add(1)
+		go func() {
+			defer a.schedulerWG.Done()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			a.processDueScheduledMessagesWithStop(stop)
+			ticker := time.NewTicker(schedulerTickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					a.processDueScheduledMessagesWithStop(stop)
+				}
+			}
+		}()
+	})
+	a.schedulerMu.Unlock()
+}
+
+// StopScheduler stops the background scheduler loop and waits for it to exit.
+// It is safe to call multiple times or before StartScheduler.
+func (a *App) StopScheduler() {
+	if a == nil {
+		return
+	}
+	a.schedulerMu.Lock()
+	if !a.schedulerClosed {
+		a.schedulerClosed = true
+		if a.schedulerStop != nil {
+			select {
+			case <-a.schedulerStop:
+			default:
+				close(a.schedulerStop)
+			}
 		}
-	}()
+	}
+	a.schedulerMu.Unlock()
+	a.schedulerWG.Wait()
 }
 
 func (a *App) processDueScheduledMessages() {
+	a.processDueScheduledMessagesWithStop(nil)
+}
+
+func (a *App) processDueScheduledMessagesWithStop(stop <-chan struct{}) {
 	due, err := a.Store.GetDueScheduledMessages(time.Now().UnixMilli())
 	if err != nil {
 		a.Logger.Warn().Err(err).Msg("Scheduler: failed to load due messages")
 		return
 	}
 	for _, sm := range due {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		a.sendScheduledMessage(sm)
 	}
 }

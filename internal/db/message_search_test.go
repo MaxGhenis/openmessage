@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/quick"
 	"time"
@@ -501,37 +503,98 @@ func TestQualifiedMessageColumnsQualifiesEveryColumn(t *testing.T) {
 	}
 }
 
+var (
+	routeStoreOnce       sync.Once
+	routeStoreBytes      []byte
+	routeStoreFTSEnabled bool
+	routeStoreInitErr    error
+)
+
 // routeStore holds 4,000 messages that all contain "text", 3 that contain
-// "zebra", a conversation of 3,000 messages and one of 5.
+// "zebra", a conversation of 3,000 messages and one of 5. The seeded SQLite
+// image is built once per test process and copied per test so -race runs do
+// not spend minutes rebuilding the same 4,000-row FTS5 trigram index.
 func routeStore(t *testing.T) *Store {
 	t.Helper()
-	store := newTestStore(t)
-	if !store.ftsEnabled {
+	routeStoreOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "openmessage-route-store-*")
+		if err != nil {
+			routeStoreInitErr = fmt.Errorf("MkdirTemp: %w", err)
+			return
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "route.db")
+		store, err := New(path)
+		if err != nil {
+			routeStoreInitErr = fmt.Errorf("New: %w", err)
+			return
+		}
+		routeStoreFTSEnabled = store.ftsEnabled
+		if store.ftsEnabled {
+			tx, err := store.db.Begin()
+			if err != nil {
+				store.Close()
+				routeStoreInitErr = fmt.Errorf("Begin: %w", err)
+				return
+			}
+			for i := 0; i < 4000; i++ {
+				conv := "big"
+				switch {
+				case i < 5:
+					conv = "tiny"
+				case i >= 3005:
+					conv = fmt.Sprintf("c%d", i%50)
+				}
+				body := fmt.Sprintf("filler text number %d", i)
+				if i == 1 || i == 1000 || i == 3999 {
+					body += " zebra"
+				}
+				if err := store.upsertMessageAndIndexTx(tx, &Message{MessageID: fmt.Sprintf("m%04d", i), ConversationID: conv, Body: body, TimestampMS: int64(i)}); err != nil {
+					tx.Rollback()
+					store.Close()
+					routeStoreInitErr = fmt.Errorf("seed: %w", err)
+					return
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				store.Close()
+				routeStoreInitErr = fmt.Errorf("Commit: %w", err)
+				return
+			}
+			if _, err := store.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+				store.Close()
+				routeStoreInitErr = fmt.Errorf("wal_checkpoint: %w", err)
+				return
+			}
+		}
+		if err := store.Close(); err != nil {
+			routeStoreInitErr = fmt.Errorf("Close: %w", err)
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			routeStoreInitErr = fmt.Errorf("ReadFile: %w", err)
+			return
+		}
+		routeStoreBytes = data
+	})
+	if routeStoreInitErr != nil {
+		t.Fatalf("seed route store template: %v", routeStoreInitErr)
+	}
+	if !routeStoreFTSEnabled {
 		t.Skip("fts index not enabled in this sqlite build")
 	}
-	tx, err := store.db.Begin()
+	path := filepath.Join(t.TempDir(), "route.db")
+	if err := os.WriteFile(path, routeStoreBytes, 0o600); err != nil {
+		t.Fatalf("write route store copy: %v", err)
+	}
+	store, err := New(path)
 	if err != nil {
-		t.Fatalf("Begin(): %v", err)
+		t.Fatalf("open route store copy: %v", err)
 	}
-	for i := 0; i < 4000; i++ {
-		conv := "big"
-		switch {
-		case i < 5:
-			conv = "tiny"
-		case i >= 3005:
-			conv = fmt.Sprintf("c%d", i%50)
-		}
-		body := fmt.Sprintf("filler text number %d", i)
-		if i == 1 || i == 1000 || i == 3999 {
-			body += " zebra"
-		}
-		if err := store.upsertMessageAndIndexTx(tx, &Message{MessageID: fmt.Sprintf("m%04d", i), ConversationID: conv, Body: body, TimestampMS: int64(i)}); err != nil {
-			tx.Rollback()
-			t.Fatalf("seed: %v", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatalf("Commit(): %v", err)
+	t.Cleanup(func() { store.Close() })
+	if !store.ftsEnabled {
+		t.Skip("fts index not enabled in this sqlite build")
 	}
 	return store
 }
