@@ -9901,10 +9901,11 @@ test('handles near-top centered async layout shift without older fetch and yield
     expect(scrollAfterShift).toBe(180);
 
     // Real wheel scroll up past < 120 triggers older pagination cleanly.
+    const olderBeforeWheel = olderRequests;
     const areaBox = await page.locator('#messages-area').boundingBox();
     await page.mouse.move(areaBox.x + areaBox.width / 2, areaBox.y + areaBox.height / 2);
     await page.mouse.wheel(0, -600);
-    await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => olderRequests).toBeGreaterThan(olderBeforeWheel);
   } finally {
     releaseDelayedPreview();
     releaseSecondPreview();
@@ -9914,127 +9915,247 @@ test('handles near-top centered async layout shift without older fetch and yield
 
 test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, guards failed search, and restores latest on send', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
-  await openConversation(page, 'Paged Thread');
-  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+  let currentDrafts = [{
+    DraftID: 'draft-centered-preserve',
+    ConversationID: pagedConversationID,
+    Body: 'Initial AI draft body',
+    CreatedAt: Date.now(),
+  }];
+  let holdNextAroundRefresh = false;
+  let reactionOneHeld = false;
+  let aroundOneFulfilled = false;
+  let releaseReactionOneRefresh = () => {};
 
-  const searchInput = page.locator('#thread-search-input');
-  await searchInput.fill('Paged message 025');
-  // Immediately press Enter before 180ms debounce targeting an off-screen message; proves Enter flushed and centered it.
-  await searchInput.press('Enter');
-  await expect(page.locator('#thread-search-results')).toBeHidden();
-  const match025 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 025' }).first();
-  await expect(match025).toBeVisible();
-  const id025 = await match025.getAttribute('data-msg-id');
-  await expect
-    .poll(async () => (await measureMessageViewportAlignment(page, id025)).centerOffsetPx ?? Infinity)
-    .toBeLessThanOrEqual(24);
+  try {
+    await page.route(
+      url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
+      route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(currentDrafts),
+      }),
+    );
 
-  // Wait for debounced dropdown, click the 2nd result (088), then press Enter -> must advance to 3rd (087), not reset to 1st (089).
-  await searchInput.fill('Paged message 08');
-  const secondMatchBtn = page.locator('#thread-search-results .thread-search-result').nth(1);
-  await expect(secondMatchBtn).toContainText('Paged message 088');
-  await secondMatchBtn.click();
-  await expect(page.locator('#thread-search-results')).toBeHidden();
-  const match088 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 088' }).first();
-  await expect(match088).toBeVisible();
-  const id088 = await match088.getAttribute('data-msg-id');
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          if (!holdNextAroundRefresh) {
+            await route.continue();
+            return;
+          }
+          holdNextAroundRefresh = false;
+          const response = await route.fetch();
+          const msgs = await response.json();
+          reactionOneHeld = true;
+          await new Promise(resolve => {
+            releaseReactionOneRefresh = resolve;
+          });
+          await route.fulfill({ response, json: msgs });
+          aroundOneFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
 
-  await searchInput.focus();
-  await searchInput.press('Enter');
-  const match087 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 087' }).first();
-  await expect(match087).toBeVisible();
-  const id087 = await match087.getAttribute('data-msg-id');
-  await expect
-    .poll(async () => (await measureMessageViewportAlignment(page, id087)).centerOffsetPx ?? Infinity)
-    .toBeLessThanOrEqual(24);
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
-  // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089 (each specifically centered, not merely adjacent).
-  await searchInput.press('Shift+Enter');
-  await expect
-    .poll(async () => (await measureMessageViewportAlignment(page, id088)).centerOffsetPx ?? Infinity)
-    .toBeLessThanOrEqual(24);
-  await searchInput.press('Shift+Enter');
-  const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
-  const id089 = await match089.getAttribute('data-msg-id');
-  await expect
-    .poll(async () => (await measureMessageViewportAlignment(page, id089)).centerOffsetPx ?? Infinity)
-    .toBeLessThanOrEqual(24);
+    const searchInput = page.locator('#thread-search-input');
+    await searchInput.fill('Paged message 025');
+    // Immediately press Enter before 180ms debounce targeting an off-screen message; proves Enter flushed and centered it.
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match025 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 025' }).first();
+    await expect(match025).toBeVisible();
+    const id025 = await match025.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id025)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
 
-  // Edit query and immediately press Enter during debounce targeting an out-of-window message; must flush updated query instead of acting on stale results.
-  await searchInput.fill('Paged message 020');
-  await searchInput.press('Enter');
-  await expect(page.locator('#thread-search-results')).toBeHidden();
-  const match020 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' }).first();
-  await expect(match020).toBeVisible();
-  const id020 = await match020.getAttribute('data-msg-id');
-  await expect
-    .poll(async () => (await measureMessageViewportAlignment(page, id020)).centerOffsetPx ?? Infinity)
-    .toBeLessThanOrEqual(24);
+    // Wait for debounced dropdown, click the 2nd result (088), then press Enter -> must advance to 3rd (087), not reset to 1st (089).
+    await searchInput.fill('Paged message 08');
+    const secondMatchBtn = page.locator('#thread-search-results .thread-search-result').nth(1);
+    await expect(secondMatchBtn).toContainText('Paged message 088');
+    await secondMatchBtn.click();
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match088 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 088' }).first();
+    await expect(match088).toBeVisible();
+    const id088 = await match088.getAttribute('data-msg-id');
 
-  // Failed search must not fall back to previous query's cached results on Enter.
-  await page.route(
-    url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/search`
-      && url.searchParams.get('q') === 'failquery',
-    route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom' }) }),
-  );
-  await searchInput.fill('failquery');
-  await searchInput.press('Enter');
-  await expect(page.locator('#thread-search-results')).toContainText('Search failed');
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${id020}"]`)).toBeVisible();
-  await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await searchInput.focus();
+    await searchInput.press('Enter');
+    const match087 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 087' }).first();
+    await expect(match087).toBeVisible();
+    const id087 = await match087.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id087)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
 
-  // Clear button restores the latest messages and near-bottom scroll.
-  await page.locator('#thread-search-clear').click();
-  await expect(searchInput).toHaveValue('');
-  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first()).toBeVisible();
-  await expectThreadNearBottom(page);
+    // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089 (each specifically centered, not merely adjacent).
+    await searchInput.press('Shift+Enter');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id088)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+    await searchInput.press('Shift+Enter');
+    const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
+    const id089 = await match089.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id089)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
 
-  // Jump to an older match, react while centered (reaction pill refreshes in place), then send offline->online.
-  await searchInput.fill('Paged message 040');
-  await searchInput.press('Enter');
-  const match040 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first();
-  await expect(match040).toBeVisible();
-  await match040.hover();
-  await match040.locator('.action-react').click();
-  await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
-  await expect(match040.locator('.reaction-pill')).toContainText('👍');
-  await expect(searchInput).toHaveValue('Paged message 040');
+    // Edit query and immediately press Enter during debounce targeting an out-of-window message; must flush updated query instead of acting on stale results.
+    await searchInput.fill('Paged message 020');
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match020 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' }).first();
+    await expect(match020).toBeVisible();
+    const id020 = await match020.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id020)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
 
-  // Offline send while centered stays queued and restores latest on reconnect rather than vanishing.
-  const offlineCenteredReply = `Offline centered send ${Date.now()}`;
-  await page.evaluate(() => {
-    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
-    window.dispatchEvent(new Event('offline'));
-  });
-  await page.locator('#compose-input').fill(offlineCenteredReply);
-  await page.locator('#compose-input').press('Enter');
-  await expect(page.locator('#thread-feedback')).toContainText(/queued/i);
+    // Failed search must not fall back to previous query's cached results on Enter.
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/search`
+        && url.searchParams.get('q') === 'failquery',
+      route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom' }) }),
+    );
+    await searchInput.fill('failquery');
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toContainText('Search failed');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${id020}"]`)).toBeVisible();
 
-  await page.evaluate(() => {
-    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
-    window.dispatchEvent(new Event('online'));
-  });
-  await expect(searchInput).toHaveValue('');
-  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: offlineCenteredReply }).last()).toBeVisible();
-  await expectThreadNearBottom(page);
+    // Clear button restores the latest messages and near-bottom scroll.
+    await page.locator('#thread-search-clear').click();
+    await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first()).toBeVisible();
+    await expectThreadNearBottom(page);
 
-  // Online send while centered immediately exits centered search and displays sent message at latest bottom.
-  await searchInput.fill('Paged message 040');
-  await searchInput.press('Enter');
-  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+    // Jump to an older match, edit a mocked AI draft, and verify overlapping centered mutation refreshes keep newer reaction/draft state.
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    const match040 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first();
+    await expect(match040).toBeVisible();
+    const preservedDraftTextarea = page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text');
+    await expect(preservedDraftTextarea).toBeVisible();
+    const editedDraftBody = `Unsaved edited draft ${Date.now()}`;
+    await preservedDraftTextarea.fill(editedDraftBody);
 
-  const centeredReply = `Centered send ${Date.now()}`;
-  await page.locator('#compose-input').fill(centeredReply);
-  await page.locator('#compose-input').press('Enter');
-  await expect(searchInput).toHaveValue('');
-  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: centeredReply }).last()).toBeVisible();
-  await expectThreadNearBottom(page);
+    holdNextAroundRefresh = true;
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect.poll(() => reactionOneHeld).toBe(true);
+
+    currentDrafts = [
+      ...currentDrafts,
+      {
+        DraftID: 'draft-newer',
+        ConversationID: pagedConversationID,
+        Body: 'Newer draft after second reaction',
+        CreatedAt: Date.now() + 1,
+      },
+    ];
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="❤️"]').click();
+    await expect(match040.locator('.reaction-pill')).toContainText('❤️');
+    await expect(page.locator('.draft-banner[data-draft-id="draft-newer"]')).toBeVisible();
+
+    releaseReactionOneRefresh();
+    await expect.poll(() => aroundOneFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(match040.locator('.reaction-pill')).toContainText('❤️');
+    await expect(page.locator('.draft-banner[data-draft-id="draft-newer"]')).toBeVisible();
+    await expect(preservedDraftTextarea).toHaveValue(editedDraftBody);
+    await expect(searchInput).toHaveValue('Paged message 040');
+
+    const pngAttachment = {
+      name: 'centered-photo.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 24, 140, 220),
+    };
+
+    // Offline media+text send while centered stays queued, then reconnects via applyAppStatus without an 'online' event
+    // (exercising flushQueuedSends centered-restore branch) while preserving unsaved AI draft edits.
+    const offlineCenteredReply = `Offline centered batch ${Date.now()}`;
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('#file-input').setInputFiles(pngAttachment);
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(offlineCenteredReply);
+    await page.locator('#compose-input').press('Enter');
+    await expect(page.locator('#thread-feedback')).toContainText(/queued/i);
+    await expect(searchInput).toHaveValue('Paged message 040');
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(item => item.type)))
+      .toEqual(expect.arrayContaining(['media', 'text']));
+
+    await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.__openMessageTestHooks.applyAppStatus({
+        v2_primary: true,
+        connected: true,
+        google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+        whatsapp: { connected: true, paired: true },
+        signal: { connected: true, paired: true },
+        backfill: { running: false },
+      });
+    });
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(searchInput).toHaveValue('');
+    const offlinePersistedText = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"])').filter({ hasText: offlineCenteredReply }).last();
+    await expect(offlinePersistedText).toBeVisible();
+    await expect(page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]').last()).toBeVisible();
+    await expect(page.locator('#messages-area .msg .msg-status.status-failed')).toHaveCount(0);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text')).toHaveValue(editedDraftBody);
+    await expectThreadNearBottom(page);
+
+    // Online media+text send while centered persists both parts atomically, restores latest once, and preserves unsaved draft edits.
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+
+    const onlineCenteredReply = `Online centered batch ${Date.now()}`;
+    await page.locator('#file-input').setInputFiles(pngAttachment);
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(onlineCenteredReply);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(searchInput).toHaveValue('');
+    const onlinePersistedText = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"])').filter({ hasText: onlineCenteredReply }).last();
+    await expect(onlinePersistedText).toBeVisible();
+    await expect(page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]').last()).toBeVisible();
+    await expect(page.locator('#messages-area .msg .msg-status.status-failed')).toHaveCount(0);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text')).toHaveValue(editedDraftBody);
+    await expectThreadNearBottom(page);
+  } finally {
+    releaseReactionOneRefresh();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
 });
 
 test('scrollToMessage centers reply clicks, near-bottom polls, render-window edges, and cross-window targets without false older fetch', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
   let olderRequests = 0;
   let nearTopTargetID = '';
+  let holdNextPoll = false;
+  let pollHeld = false;
+  let pollFulfilled = false;
+  let releaseHeldPoll = () => {};
+  let holdNextOlder = false;
+  let olderHeld = false;
+  let olderFulfilled = false;
+  let releaseHeldOlder = () => {};
 
   try {
     await interceptConversationMessages(
@@ -10044,7 +10165,16 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
         if (url.searchParams.has('before')) {
           olderRequests += 1;
           const response = await route.fetch();
-          await route.fulfill({ response, json: await response.json() });
+          const payload = await response.json();
+          if (holdNextOlder) {
+            holdNextOlder = false;
+            olderHeld = true;
+            await new Promise(resolve => {
+              releaseHeldOlder = resolve;
+            });
+          }
+          await route.fulfill({ response, json: payload });
+          olderFulfilled = true;
           return { handled: true };
         }
         const response = await route.fetch();
@@ -10059,6 +10189,16 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
             ReplyToID: nearTopTargetID,
             Body: Array.from({ length: 6 }, (_, idx) => `Tall trailing line ${idx + 1}`).join('\n'),
           };
+        }
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          pollHeld = true;
+          await new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
+          await route.fulfill({ response, json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs } });
+          pollFulfilled = true;
+          return { handled: true };
         }
         return { response, payload, messages: msgs };
       },
@@ -10081,8 +10221,18 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     const nearTopAlignment = await measureMessageViewportAlignment(page, nearTopTargetID);
     expect(nearTopAlignment.scrollTop).toBeLessThan(120);
 
-    // Jumping near bottom (0 < distanceFromBottom < 72px) must not let a poll override centering to the very bottom.
+    // Jumping near bottom (0 < distanceFromBottom < 72px) must not let an in-flight poll started at bottom override centering.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expectThreadNearBottom(page);
+
     const nearBottomID = await page.locator('#messages-area .msg[data-msg-id]').nth(98).getAttribute('data-msg-id');
+    holdNextPoll = true;
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect.poll(() => pollHeld).toBe(true);
+
     await page.evaluate((id) => window.scrollToMessage(id), nearBottomID);
     await expect
       .poll(async () => (await measureMessageViewportAlignment(page, nearBottomID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
@@ -10092,26 +10242,51 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     expect(beforeDistanceFromBottom).toBeGreaterThan(2);
     expect(beforeDistanceFromBottom).toBeLessThan(72);
 
-    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
     await page.waitForTimeout(250);
     const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
     expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
 
-    // Load older messages (> THREAD_RENDER_WINDOW_SIZE = 140) and shift window to [0, 140).
+    // Delayed older fetch started before a jump must not clobber the post-jump render window or snap back to the pre-jump anchor.
+    holdNextOlder = true;
     await page.locator('#messages-area').evaluate((el) => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
     });
+    await expect.poll(() => olderHeld).toBe(true);
+
+    await page.evaluate((id) => window.scrollToMessage(id), nearBottomID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, nearBottomID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+
+    releaseHeldOlder();
+    await expect.poll(() => olderFulfilled).toBe(true);
     await expect
       .poll(async () => page.evaluate(() => {
         const stats = window.__openMessageTestHooks.threadRenderStats();
         return stats.loadedMessages > stats.windowSize;
       }))
       .toBe(true);
-    await page.locator('#messages-area').evaluate((el) => {
-      el.scrollTop = 0;
-      el.dispatchEvent(new Event('scroll'));
-    });
+    await page.waitForTimeout(200);
+    const afterOlderAlignment = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(afterOlderAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(afterOlderAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Shift render window to [0, 140).
+    for (let i = 0; i < 3; i += 1) {
+      const done = await page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.windowEnd < stats.loadedMessages;
+      });
+      if (done) break;
+      await page.locator('#messages-area').evaluate((el) => {
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForTimeout(50);
+    }
     await expect
       .poll(async () => page.evaluate(() => {
         const stats = window.__openMessageTestHooks.threadRenderStats();
@@ -10135,6 +10310,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     const interiorAlignment = await measureMessageViewportAlignment(page, interiorOutsideID);
     expect(interiorAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
     expect(interiorAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await page.waitForTimeout(200);
     expect(olderRequests).toBe(olderBeforeJump);
 
     // Now windowStart > 0: jump to a message right at the window's top edge (statsAfter.windowStart + 1) and verify it recenters instead of pinning to edge.
@@ -10145,8 +10321,11 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     const edgeAlignment = await measureMessageViewportAlignment(page, edgeID);
     expect(edgeAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
     expect(edgeAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await page.waitForTimeout(200);
     expect(olderRequests).toBe(olderBeforeJump);
   } finally {
+    releaseHeldPoll();
+    releaseHeldOlder();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });

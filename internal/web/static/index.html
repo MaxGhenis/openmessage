@@ -11568,30 +11568,64 @@ body::after {
     }
   }
 
-  async function enqueueQueuedSend(item, file = null) {
-    const normalized = normalizeQueuedSend(item);
-    if (!normalized) throw new Error('Invalid queued message.');
-    if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
-      throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
+  async function restoreCenteredThreadAfterSend(convoId) {
+    if (!convoId || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
+    if (!browserIsOffline()) {
+      centeredSendRestoreConvoID = '';
+      await clearThreadSearch({ restoreLatest: true });
+    } else {
+      centeredSendRestoreConvoID = convoId;
     }
-    pendingSendQueue.push(normalized);
-    saveQueuedSends();
-    if (file) {
-      await storePendingSendFile(normalized.id, file);
-    }
-    if (activeConvoId === normalized.conversation_id) {
-      if (threadSearchMode === 'centered') {
-        if (!browserIsOffline()) {
-          centeredSendRestoreConvoID = '';
-          await clearThreadSearch({ restoreLatest: true });
-        } else {
-          centeredSendRestoreConvoID = normalized.conversation_id;
-        }
-      } else {
-        syncQueuedSendsForActiveConversation({stickToBottom: true});
-      }
+  }
+
+  async function finalizeQueuedSendBatch(convoId) {
+    if (convoId && activeConvoId === convoId && threadSearchMode !== 'centered') {
+      syncQueuedSendsForActiveConversation({stickToBottom: true});
     }
     scheduleQueuedSendFlush(0);
+    await restoreCenteredThreadAfterSend(convoId);
+  }
+
+  async function enqueueQueuedSendBatch(entries, { restoreCentered = true, scheduleFlush = true } = {}) {
+    const prepared = (Array.isArray(entries) ? entries : []).map(({ item, file = null }) => {
+      const normalized = normalizeQueuedSend(item);
+      if (!normalized) throw new Error('Invalid queued message.');
+      return { normalized, file };
+    });
+    if (!prepared.length) return [];
+    if (pendingSendQueue.length + prepared.length > PENDING_SEND_MAX_ITEMS) {
+      throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
+    }
+    const storedFileIDs = [];
+    try {
+      for (const entry of prepared) {
+        if (entry.file) {
+          await storePendingSendFile(entry.normalized.id, entry.file);
+          storedFileIDs.push(entry.normalized.id);
+        }
+      }
+    } catch (err) {
+      await Promise.all(storedFileIDs.map(id => deletePendingSendFile(id).catch(() => {})));
+      throw err;
+    }
+    prepared.forEach(entry => pendingSendQueue.push(entry.normalized));
+    saveQueuedSends();
+    const convoIDs = Array.from(new Set(prepared.map(entry => entry.normalized.conversation_id).filter(Boolean)));
+    const activeConvoIncluded = !!(activeConvoId && convoIDs.includes(activeConvoId));
+    if (activeConvoIncluded && threadSearchMode !== 'centered') {
+      syncQueuedSendsForActiveConversation({stickToBottom: true});
+    }
+    if (scheduleFlush) {
+      scheduleQueuedSendFlush(0);
+    }
+    if (restoreCentered && activeConvoIncluded && threadSearchMode === 'centered') {
+      await restoreCenteredThreadAfterSend(activeConvoId);
+    }
+    return prepared.map(entry => entry.normalized);
+  }
+
+  async function enqueueQueuedSend(item, file = null, { restoreCentered = true, scheduleFlush = true } = {}) {
+    const [normalized] = await enqueueQueuedSendBatch([{ item, file }], { restoreCentered, scheduleFlush });
     return normalized;
   }
 
@@ -12354,13 +12388,19 @@ body::after {
   let threadPointerScrollActive = false;
   let threadProgrammaticScroll = null;
   let threadJumpAnchor = null;
+  let threadJumpSeq = 0;
+  let centeredMutationRefreshGen = 0;
+  let centeredMessageMutationGen = 0;
   let threadHighlightState = null;
   let threadRenderWindowStart = 0;
   let lastRenderedWindowStart = 0;
   let lastRenderedWindowEnd = 0;
 
-  function resetLoadedThreadState({ preserveThreadSearch = false } = {}) {
+  function resetLoadedThreadState({ preserveThreadSearch = false, preserveDraftEdits = false } = {}) {
     activeThreadToken += 1;
+    threadJumpSeq += 1;
+    centeredMutationRefreshGen += 1;
+    centeredMessageMutationGen += 1;
     clearTimeout(threadRefreshTimer);
     threadRefreshTimer = null;
     threadRefreshTimerIsRetry = false;
@@ -12413,7 +12453,9 @@ body::after {
     }
     loadedMessages = [];
     loadedDrafts = [];
-    draftEdits = new Map();
+    if (!preserveDraftEdits) {
+      draftEdits = new Map();
+    }
     oldestLoadedTS = 0;
     newestLoadedTS = 0;
     oldestLoadedID = '';
@@ -12678,6 +12720,7 @@ body::after {
     const id = String(messageID || '');
     const el = messageElementByID(id);
     if (!el || !$messagesArea) return false;
+    threadJumpSeq += 1;
     threadShouldFollowBottom = false;
     threadScrollIntentUntil = 0;
     threadPointerScrollActive = false;
@@ -14255,6 +14298,9 @@ body::after {
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
+    const startJumpSeq = threadJumpSeq;
+    let olderJumpOccurred = false;
+    let olderPostJumpAnchor = null;
     const wasNearBottom = !older && threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor() && (threadShouldFollowBottom || isThreadNearBottom());
 
     if (older) loadingOlderMessages = true;
@@ -14382,8 +14428,29 @@ body::after {
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
+        olderJumpOccurred = startJumpSeq !== threadJumpSeq;
+        olderPostJumpAnchor = olderJumpOccurred && !hasActiveThreadJumpAnchor()
+          ? captureThreadViewportAnchor()
+          : null;
+        const postJumpWindowFirstID = olderJumpOccurred && loadedMessages[threadRenderWindowStart]
+          ? messageIDString(loadedMessages[threadRenderWindowStart])
+          : '';
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
-        if (olderMsgs.length > 0) {
+        if (olderJumpOccurred) {
+          if (postJumpWindowFirstID) {
+            const shiftedFirstIdx = loadedMessages.findIndex(m => messageIDString(m) === postJumpWindowFirstID);
+            if (shiftedFirstIdx >= 0) {
+              threadRenderWindowStart = clampThreadRenderWindowStart(shiftedFirstIdx);
+            }
+          }
+          if (hasActiveThreadJumpAnchor()) {
+            const targetIdx = loadedMessages.findIndex(m => messageIDString(m) === String(threadJumpAnchor.messageID));
+            const windowEnd = Math.min(loadedMessages.length, threadRenderWindowStart + THREAD_RENDER_WINDOW_SIZE);
+            if (targetIdx >= 0 && (targetIdx < threadRenderWindowStart || targetIdx >= windowEnd)) {
+              threadRenderWindowStart = clampThreadRenderWindowStart(targetIdx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2));
+            }
+          }
+        } else if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
             previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
           );
@@ -14483,11 +14550,12 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
+      const jumpOccurredSinceStart = startJumpSeq !== threadJumpSeq;
       const allowBottomFollow = threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor();
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
-        || (!older && !poll && allowBottomFollow)
-        || (!older && wasNearBottom && allowBottomFollow && !hasThreadUserScrollIntent());
+        || (!older && !poll && !jumpOccurredSinceStart && allowBottomFollow)
+        || (!older && wasNearBottom && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -14509,13 +14577,18 @@ body::after {
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
-      const jumpAnchoredAfterLoad = !older && !shouldStickToBottom && hasActiveThreadJumpAnchor();
+      const jumpAnchoredAfterLoad = !shouldStickToBottom && hasActiveThreadJumpAnchor();
+      const postJumpPollAnchor = (!older && !shouldStickToBottom && jumpOccurredSinceStart && !jumpAnchoredAfterLoad)
+        ? captureThreadViewportAnchor()
+        : null;
       renderLoadedMessages({
         older,
-        previousScrollTop: (!older && $messagesArea) ? $messagesArea.scrollTop : previousScrollTop,
-        previousScrollHeight,
+        previousScrollTop: ((!older || olderJumpOccurred) && $messagesArea) ? $messagesArea.scrollTop : previousScrollTop,
+        previousScrollHeight: (olderJumpOccurred && $messagesArea) ? $messagesArea.scrollHeight : previousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: previousAnchor,
+        preserveAnchor: older
+          ? (olderJumpOccurred ? (jumpAnchoredAfterLoad ? null : olderPostJumpAnchor) : previousAnchor)
+          : postJumpPollAnchor,
       });
       if (jumpAnchoredAfterLoad) {
         recenterThreadJumpAnchor();
@@ -14579,9 +14652,10 @@ body::after {
     const shouldReload = restoreLatest && activeConvoId && threadSearchMode === 'centered';
     clearThreadSearchUI();
     if (shouldReload) {
+      captureDraftEdits();
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
-      resetLoadedThreadState();
+      resetLoadedThreadState({ preserveDraftEdits: true });
       loadScheduledMessages(activeConvoId);
       await loadMessages(activeConvoId, { reset: true, forceBottom: true });
     }
@@ -14712,27 +14786,44 @@ body::after {
       return;
     }
     const threadToken = activeThreadToken;
+    const msgGen = draftOnly ? 0 : ++centeredMessageMutationGen;
+    const refreshGen = ++centeredMutationRefreshGen;
+    const isSameCenteredThread = () => (
+      threadToken === activeThreadToken
+      && activeConvoId === convoId
+      && threadSearchMode === 'centered'
+    );
     const pivotMsgID = String(targetMessageID || threadSearchAnchorMessageID || '');
+    let appliedMessages = false;
     if (!draftOnly && pivotMsgID) {
       try {
         const msgs = await fetchJSON(messagesAroundURL(convoId, pivotMsgID, 60, 60));
-        if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
+        if (!isSameCenteredThread() || msgGen !== centeredMessageMutationGen) return;
         if (Array.isArray(msgs) && msgs.length) {
           loadedMessages = mergeMessages(loadedMessages, msgs);
           updateLoadedMessageBounds();
           rememberKnownMessages(loadedMessages);
+          appliedMessages = true;
         }
       } catch (err) {
+        if (!isSameCenteredThread() || msgGen !== centeredMessageMutationGen) return;
         console.warn('Failed to refresh centered messages after mutation:', err);
       }
     }
-    const draftsOutcome = { failed: false };
-    const drafts = await fetchDrafts(convoId, threadToken, null, draftsOutcome);
-    if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
-    if (!draftsOutcome.failed) {
-      loadedDrafts = drafts;
-      syncDraftEditCache(loadedDrafts);
+    if (refreshGen === centeredMutationRefreshGen) {
+      const draftsOutcome = { failed: false };
+      const drafts = await fetchDrafts(convoId, threadToken, null, draftsOutcome);
+      if (!isSameCenteredThread()) return;
+      if (refreshGen !== centeredMutationRefreshGen) {
+        if (!appliedMessages || msgGen !== centeredMessageMutationGen) return;
+      } else if (!draftsOutcome.failed) {
+        loadedDrafts = drafts;
+        syncDraftEditCache(loadedDrafts);
+      }
+    } else if (!appliedMessages || msgGen !== centeredMessageMutationGen) {
+      return;
     }
+    if (msgGen && msgGen !== centeredMessageMutationGen && !appliedMessages) return;
     const jumpAnchored = hasActiveThreadJumpAnchor();
     const previousAnchor = jumpAnchored ? null : captureThreadViewportAnchor();
     renderLoadedMessages({
@@ -14749,7 +14840,8 @@ body::after {
   async function centerThreadOnMessage(messageID) {
     const targetID = String(messageID || '');
     if (!activeConvoId || !targetID) return;
-    resetLoadedThreadState({ preserveThreadSearch: true });
+    captureDraftEdits();
+    resetLoadedThreadState({ preserveThreadSearch: true, preserveDraftEdits: true });
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = targetID;
     threadShouldFollowBottom = false;
@@ -15047,6 +15139,7 @@ body::after {
     autoResize();
 
     try {
+      const pendingEntries = [];
       if (hasMedia) {
         const mediaItem = {
           id: queuedSendID(),
@@ -15061,7 +15154,7 @@ body::after {
           timestamp_ms: Date.now(),
           status: 'pending',
         };
-        queuedItems.push(await enqueueQueuedSend(mediaItem, file));
+        pendingEntries.push({ item: mediaItem, file });
       }
       if (text && !sendsCaptionedMedia) {
         const textItem = {
@@ -15071,10 +15164,14 @@ body::after {
           type: 'text',
           body: text,
           reply_to_id: replyToID,
-          timestamp_ms: Date.now() + (queuedItems.length ? 1 : 0),
+          timestamp_ms: Date.now() + (pendingEntries.length ? 1 : 0),
           status: 'pending',
         };
-        queuedItems.push(await enqueueQueuedSend(textItem));
+        pendingEntries.push({ item: textItem });
+      }
+      if (pendingEntries.length) {
+        queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
+        await finalizeQueuedSendBatch(sendConvoId);
       }
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
@@ -16904,6 +17001,7 @@ body::after {
 	    const queuedItems = [];
 
 	    try {
+	      const pendingEntries = [];
 	      const gifItem = {
 	        id: queuedSendID(),
 	        conversation_id: sendConvoId,
@@ -16919,7 +17017,7 @@ body::after {
 	        timestamp_ms: Date.now(),
 	        status: 'pending',
 	      };
-	      queuedItems.push(await enqueueQueuedSend(gifItem));
+	      pendingEntries.push({ item: gifItem });
 
 	      if (text && !supportsMediaCaption) {
 	        const textItem = {
@@ -16932,8 +17030,10 @@ body::after {
 	          timestamp_ms: Date.now() + 1,
 	          status: 'pending',
 	        };
-	        queuedItems.push(await enqueueQueuedSend(textItem));
+	        pendingEntries.push({ item: textItem });
 	      }
+	      queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
+	      await finalizeQueuedSendBatch(sendConvoId);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
@@ -17455,6 +17555,7 @@ body::after {
   }
 
   function applyAppStatus(status = {}) {
+    browserOnline = browserReportsOnline();
     appStatus = status || {};
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
