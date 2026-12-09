@@ -536,6 +536,19 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			Msg("V2 stack enabled")
 	}
 
+	// Keep one persistent SignalDesktop importer per loop so idle 30s/30m ticks
+	// skip snapshotting and spawning Node when Signal Desktop's DB files are unchanged.
+	incrementalSignalImporter := &importer.SignalDesktop{
+		MyName:        identityName,
+		Incremental:   true,
+		SkipUnchanged: true,
+	}
+	fullSignalImporter := &importer.SignalDesktop{
+		MyName:        strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+		SinceMS:       -1, // explicit full scan, ignore incremental window
+		SkipUnchanged: true,
+	}
+
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
 	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
 	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
@@ -556,18 +569,12 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			return (&importer.WhatsAppNative{MyName: identityName}).ImportFromDB(a.Store)
 		},
 		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
-			return (&importer.SignalDesktop{
-				MyName:      identityName,
-				MyAddress:   account,
-				Incremental: true,
-			}).ImportFromDB(a.Store)
+			incrementalSignalImporter.MyAddress = account
+			return incrementalSignalImporter.ImportFromDB(a.Store)
 		},
 		importSignalFull: func(account string) (*importer.ImportResult, error) {
-			return (&importer.SignalDesktop{
-				MyName:    strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
-				MyAddress: account,
-				SinceMS:   -1, // explicit full scan, ignore incremental window
-			}).ImportFromDB(a.Store)
+			fullSignalImporter.MyAddress = account
+			return fullSignalImporter.ImportFromDB(a.Store)
 		},
 		importIMessage: func() (*importer.ImportResult, error) {
 			incremental := imessageSync.shouldUseIncremental()

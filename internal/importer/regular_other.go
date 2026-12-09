@@ -7,6 +7,10 @@ import (
 	"os"
 )
 
+func tempDirAvailableBytes(string) (uint64, bool, error) {
+	return 0, false, nil
+}
+
 func openRegularFile(path string) (*os.File, os.FileInfo, error) {
 	info, err := os.Stat(path)
 	if err != nil {

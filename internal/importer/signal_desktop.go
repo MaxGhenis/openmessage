@@ -18,9 +18,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -53,14 +55,17 @@ var (
 	signalDesktopAddonPathFn   = signalDesktopAddonPath
 	signalDesktopSQLKeyFn      = signalDesktopSQLKey
 	writeSignalDesktopHelperFn = writeSignalDesktopHelper
+	tempDirAvailableBytesFn    = tempDirAvailableBytes
 )
 
 //go:embed signal_desktop_export.cjs
 var signalDesktopExportFS embed.FS
 
 const (
-	signalDesktopHelperTimeout = 30 * time.Second
-	signalAttachmentPrefix     = "signallocal:"
+	signalDesktopSnapshotTimeout   = 60 * time.Second
+	signalDesktopHelperTimeout     = 30 * time.Second
+	signalSnapshotFreeSpaceReserve = 64 << 20
+	signalAttachmentPrefix         = "signallocal:"
 )
 
 // SignalDesktop imports historical messages from Signal Desktop's local archive.
@@ -79,6 +84,28 @@ type SignalDesktop struct {
 	// the store's latest received Signal timestamp. Automatic polling sets this; manual
 	// imports leave it false to import full history.
 	Incremental bool
+	// SkipUnchanged skips snapshotting and running Node when the archive file set
+	// (db.sqlite, -wal, -journal) matches the last successful import for the same
+	// store, profile set, account, and cutoff mode. Automatic polling sets this.
+	SkipUnchanged bool
+
+	mu       sync.Mutex
+	lastSync *signalDesktopSyncState
+}
+
+type signalSnapshotCheck struct {
+	dir   string
+	metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
+}
+
+type signalDesktopSyncState struct {
+	store      *db.Store
+	supportDir string
+	myName     string
+	myAddress  string
+	sinceKey   int64
+	candidates []string
+	checks     []signalSnapshotCheck
 }
 
 type signalDesktopExport struct {
@@ -144,7 +171,30 @@ type signalStoredReaction struct {
 
 var errSignalProfileAccountMismatch = errors.New("Signal Desktop profile account mismatch")
 
+func signalDesktopSinceKey(sinceMS int64, incremental bool) int64 {
+	if sinceMS < 0 {
+		return -1
+	}
+	if sinceMS == 0 && incremental {
+		return -2
+	}
+	return sinceMS
+}
+
 func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
+	explicitSupportDir := strings.TrimSpace(s.SupportDir)
+	myName := strings.TrimSpace(s.MyName)
+	myAddress := strings.TrimSpace(s.MyAddress)
+	sinceKey := signalDesktopSinceKey(s.SinceMS, s.Incremental)
+
+	explicit, candidates, err := s.resolveProfileCandidates(myAddress)
+	if err != nil {
+		return nil, err
+	}
+	if s.isUnchangedSinceLastSync(store, explicitSupportDir, myName, myAddress, sinceKey, candidates) {
+		return &ImportResult{}, nil
+	}
+
 	sinceMS := s.SinceMS
 	if sinceMS < 0 {
 		sinceMS = 0
@@ -160,7 +210,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
-	supportDir, exported, err := s.exportMatchingDesktopProfile(sinceMS)
+	supportDir, exported, checks, cacheable, err := s.exportMatchingDesktopProfile(explicit, candidates, myAddress, sinceMS)
 	if err != nil {
 		return nil, err
 	}
@@ -262,10 +312,24 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		}
 	}
 
+	if s.SkipUnchanged && cacheable && len(result.Errors) == 0 {
+		s.mu.Lock()
+		s.lastSync = &signalDesktopSyncState{
+			store:      store,
+			supportDir: explicitSupportDir,
+			myName:     myName,
+			myAddress:  myAddress,
+			sinceKey:   sinceKey,
+			candidates: slices.Clone(candidates),
+			checks:     checks,
+		}
+		s.mu.Unlock()
+	}
+
 	return result, nil
 }
 
-func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *signalDesktopExport, error) {
+func (s *SignalDesktop) resolveProfileCandidates(want string) (bool, []string, error) {
 	explicit := strings.TrimSpace(s.SupportDir) != "" || strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR")) != ""
 	var candidates []string
 	if override := strings.TrimSpace(s.SupportDir); override != "" {
@@ -274,56 +338,89 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 		candidates = resolveSignalDesktopSupportDirs()
 	}
 	if len(candidates) == 0 {
-		return "", nil, errors.New("Signal Desktop support directory not found")
+		return explicit, nil, errors.New("Signal Desktop support directory not found")
 	}
-
-	var firstMismatchErr error
-	var firstExportErr error
-	want := strings.TrimSpace(s.MyAddress)
 	if !explicit && want == "" && len(candidates) > 1 {
 		candidates = prioritizeStableSignalDir(candidates)
 	}
+	return explicit, candidates, nil
+}
+
+func (s *SignalDesktop) isUnchangedSinceLastSync(store *db.Store, supportDir, myName, myAddress string, sinceKey int64, candidates []string) bool {
+	if !s.SkipUnchanged {
+		return false
+	}
+	s.mu.Lock()
+	prev := s.lastSync
+	s.mu.Unlock()
+	if prev == nil ||
+		prev.store != store ||
+		prev.supportDir != supportDir ||
+		prev.myName != myName ||
+		prev.myAddress != myAddress ||
+		prev.sinceKey != sinceKey ||
+		!slices.Equal(prev.candidates, candidates) {
+		return false
+	}
+	for _, check := range prev.checks {
+		cur, err := statSnapshotSet(filepath.Join(check.dir, "sql", "db.sqlite"))
+		if err != nil || cur != check.metas {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *SignalDesktop) exportMatchingDesktopProfile(explicit bool, candidates []string, want string, sinceMS int64) (string, *signalDesktopExport, []signalSnapshotCheck, bool, error) {
+	var firstMismatchErr error
+	var firstExportErr error
 	requirePositiveMatch := !explicit && want != ""
 	allowProfileFallback := !explicit && want != "" && len(candidates) > 1
+	var checks []signalSnapshotCheck
+	cacheable := true
+
 	for _, dir := range candidates {
 		dbPath := filepath.Join(dir, "sql", "db.sqlite")
 		if _, err := os.Stat(dbPath); err != nil {
 			if !allowProfileFallback {
-				return "", nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
+				return "", nil, nil, false, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
 			}
+			cacheable = false
 			continue
 		}
-		exported, err := s.exportDesktopArchive(dir, dbPath, sinceMS)
+		exported, metas, err := s.exportDesktopArchiveWithMeta(dir, dbPath, sinceMS)
 		if err != nil {
 			if !allowProfileFallback {
-				return "", nil, err
+				return "", nil, nil, false, err
 			}
+			cacheable = false
 			if firstExportErr == nil {
 				firstExportErr = err
 			}
 			continue
 		}
+		checks = append(checks, signalSnapshotCheck{dir: dir, metas: metas})
 		if err := verifySignalDesktopIdentity(exported, s.MyAddress, requirePositiveMatch); err != nil {
 			if errors.Is(err, errSignalProfileAccountMismatch) {
 				if !allowProfileFallback {
-					return "", nil, err
+					return "", nil, nil, false, err
 				}
 				if firstMismatchErr == nil {
 					firstMismatchErr = err
 				}
 				continue
 			}
-			return "", nil, err
+			return "", nil, nil, false, err
 		}
-		return dir, exported, nil
+		return dir, exported, checks, cacheable, nil
 	}
 	if firstMismatchErr != nil {
-		return "", nil, firstMismatchErr
+		return "", nil, nil, false, firstMismatchErr
 	}
 	if firstExportErr != nil {
-		return "", nil, firstExportErr
+		return "", nil, nil, false, firstExportErr
 	}
-	return "", nil, fmt.Errorf("Signal Desktop database not found at %s", filepath.Join(candidates[0], "sql", "db.sqlite"))
+	return "", nil, nil, false, fmt.Errorf("Signal Desktop database not found at %s", filepath.Join(candidates[0], "sql", "db.sqlite"))
 }
 
 func stripSignalDeviceSuffix(raw string) string {
@@ -405,38 +502,48 @@ func verifySignalDesktopIdentity(exported *signalDesktopExport, myAddress string
 }
 
 func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS int64) (*signalDesktopExport, error) {
+	exported, _, err := s.exportDesktopArchiveWithMeta(supportDir, dbPath, sinceMS)
+	return exported, err
+}
+
+func (s *SignalDesktop) exportDesktopArchiveWithMeta(supportDir, dbPath string, sinceMS int64) (*signalDesktopExport, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, error) {
+	var zeroMetas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
 	nodePath, err := signalDesktopNodePathFn()
 	if err != nil {
-		return nil, err
+		return nil, zeroMetas, err
 	}
 	addonPath, err := signalDesktopAddonPathFn()
 	if err != nil {
-		return nil, err
+		return nil, zeroMetas, err
 	}
 	sqlKey, err := signalDesktopSQLKeyFn(filepath.Join(supportDir, "config.json"))
 	if err != nil {
-		return nil, err
+		return nil, zeroMetas, err
 	}
 	helperPath, cleanup, err := writeSignalDesktopHelperFn()
 	if err != nil {
-		return nil, err
+		return nil, zeroMetas, err
 	}
 	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), signalDesktopHelperTimeout)
-	defer cancel()
-
 	// @signalapp/sqlcipher's native databaseOpen hardcodes SQLITE_OPEN_READWRITE|CREATE
 	// and ignores read-only flags/URIs, so closing the live archive can checkpoint
-	// and delete source -wal/-shm files. Always export from an isolated snapshot copy.
-	snapDBPath, cleanupDB, err := snapshotSQLiteFiles(ctx, dbPath)
+	// and delete source -wal/-shm files. Always export from an isolated snapshot copy
+	// using a dedicated snapshot deadline so copying large archives never starves
+	// the helper timeout.
+	snapCtx, snapCancel := context.WithTimeout(context.Background(), signalDesktopSnapshotTimeout)
+	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithMeta(snapCtx, dbPath)
+	snapCancel()
 	if err != nil {
-		return nil, err
+		return nil, zeroMetas, err
 	}
 	defer cleanupDB()
 
+	helperCtx, helperCancel := context.WithTimeout(context.Background(), signalDesktopHelperTimeout)
+	defer helperCancel()
+
 	output, err := runSignalDesktopHelper(
-		ctx,
+		helperCtx,
 		helperPath,
 		nodePath,
 		sqlKey,
@@ -449,14 +556,14 @@ func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS 
 		// Never put stdout in the error: it is the export, every message
 		// body in it, and import_messages hands errors to the model
 		// verbatim, without the untrusted-content preamble.
-		return nil, fmt.Errorf("export Signal Desktop archive: %w%s", err, signalDesktopHelperStderr(err))
+		return nil, zeroMetas, fmt.Errorf("export Signal Desktop archive: %w%s", err, signalDesktopHelperStderr(err))
 	}
 
 	var exported signalDesktopExport
 	if err := json.Unmarshal(output, &exported); err != nil {
-		return nil, fmt.Errorf("decode Signal Desktop export: %w", err)
+		return nil, zeroMetas, fmt.Errorf("decode Signal Desktop export: %w", err)
 	}
-	return &exported, nil
+	return &exported, metas, nil
 }
 
 // signalDesktopHelperStderrLimit caps how much of the helper's stderr an
@@ -776,17 +883,33 @@ type snapshotFileMeta struct {
 	tail    [32]byte
 }
 
-const (
-	snapshotMaxAttempts           = 5
-	defaultMaxSignalSnapshotBytes = int64(2 << 30)
-)
+const snapshotMaxAttempts = 5
 
 var sqliteSnapshotSuffixes = [...]string{"", "-wal", "-journal"}
+
+var snapshotRetryDelays = [...]time.Duration{
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+}
+
+func defaultSnapshotRetryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	idx := attempt - 1
+	if idx >= len(snapshotRetryDelays) {
+		idx = len(snapshotRetryDelays) - 1
+	}
+	return snapshotRetryDelays[idx]
+}
 
 // Swapped by tests.
 var (
 	snapshotRetryHook      func(attempt int)
-	signalSnapshotMaxBytes = defaultMaxSignalSnapshotBytes
+	snapshotRetryDelayFn   = defaultSnapshotRetryDelay
+	signalSnapshotMaxBytes int64 // 0 means check available temp free space unless OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES is set.
 )
 
 func readSnapshotSamples(f *os.File, size int64) (head [100]byte, headLen int, tail [32]byte, tailLen int, err error) {
@@ -857,32 +980,73 @@ func snapshotSetTotalBytes(metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) 
 	return total, nil
 }
 
-func checkSnapshotBudget(metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) error {
+func configuredSnapshotMaxBytes() (int64, error) {
+	if raw := strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES")); raw != "" {
+		limit, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || limit < 0 {
+			return 0, fmt.Errorf("invalid OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES %q", raw)
+		}
+		return limit, nil
+	}
+	return signalSnapshotMaxBytes, nil
+}
+
+func resolveSnapshotCopyLimit(tmpRoot string, metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) (int64, error) {
 	total, err := snapshotSetTotalBytes(metas)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if signalSnapshotMaxBytes > 0 && total > signalSnapshotMaxBytes {
-		return fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, signalSnapshotMaxBytes)
+	explicitCap, err := configuredSnapshotMaxBytes()
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	if explicitCap > 0 {
+		if total > explicitCap {
+			return 0, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, explicitCap)
+		}
+		return explicitCap, nil
+	}
+	avail, ok, err := tempDirAvailableBytesFn(tmpRoot)
+	if err != nil {
+		return 0, fmt.Errorf("check temp dir free space for %s: %w", tmpRoot, err)
+	}
+	if !ok {
+		return -1, nil
+	}
+	reserve := min(avail/8, uint64(signalSnapshotFreeSpaceReserve))
+	usable := avail - reserve
+	if uint64(total) > usable {
+		return 0, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds available temp space (%d bytes free)", total, avail)
+	}
+	if usable > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(usable), nil
 }
 
 func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), error) {
+	snapDB, _, cleanup, err := snapshotSQLiteFilesWithMeta(ctx, dbPath)
+	return snapDB, cleanup, err
+}
+
+func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
+	var zeroMetas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
 	if err := ctx.Err(); err != nil {
-		return "", nil, err
+		return "", zeroMetas, nil, err
 	}
 	before, err := statSnapshotSet(dbPath)
 	if err != nil {
-		return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+		return "", zeroMetas, nil, fmt.Errorf("stat Signal DB: %w", err)
 	}
-	if err := checkSnapshotBudget(before); err != nil {
-		return "", nil, err
+	tmpRoot := os.TempDir()
+	copyLimit, err := resolveSnapshotCopyLimit(tmpRoot, before)
+	if err != nil {
+		return "", zeroMetas, nil, err
 	}
 
-	tmpDir, err := os.MkdirTemp("", "openmessage-signal-db-*")
+	tmpDir, err := os.MkdirTemp(tmpRoot, "openmessage-signal-db-*")
 	if err != nil {
-		return "", nil, fmt.Errorf("create temp Signal DB dir: %w", err)
+		return "", zeroMetas, nil, fmt.Errorf("create temp Signal DB dir: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 	snapDB := filepath.Join(tmpDir, filepath.Base(dbPath))
@@ -893,41 +1057,42 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 	for attempt := 0; attempt < snapshotMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			cleanup()
-			return "", nil, err
+			return "", zeroMetas, nil, err
 		}
 		if attempt > 0 {
 			for _, suffix := range sqliteSnapshotSuffixes {
 				_ = os.Remove(snapDB + suffix)
 			}
-			timer := time.NewTimer(25 * time.Millisecond * time.Duration(attempt))
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				cleanup()
-				return "", nil, ctx.Err()
-			case <-timer.C:
+			delay := snapshotRetryDelayFn(attempt)
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					cleanup()
+					return "", zeroMetas, nil, ctx.Err()
+				case <-timer.C:
+				}
 			}
 			before, err = statSnapshotSet(dbPath)
 			if err != nil {
 				cleanup()
-				return "", nil, fmt.Errorf("stat Signal DB: %w", err)
+				return "", zeroMetas, nil, fmt.Errorf("stat Signal DB: %w", err)
 			}
-			if err := checkSnapshotBudget(before); err != nil {
+			copyLimit, err = resolveSnapshotCopyLimit(tmpRoot, before)
+			if err != nil {
 				cleanup()
-				return "", nil, err
+				return "", zeroMetas, nil, err
 			}
 		}
-		remainingBudget := int64(-1)
-		if signalSnapshotMaxBytes > 0 {
-			remainingBudget = signalSnapshotMaxBytes
-		}
+		remainingBudget := copyLimit
 		copied, err := copyFile(ctx, dbPath, snapDB, remainingBudget)
 		if err != nil {
 			cleanup()
 			if errors.Is(err, errSnapshotByteBudgetExceeded) {
-				return "", nil, errBudgetExceeded(signalSnapshotMaxBytes)
+				return "", zeroMetas, nil, errBudgetExceeded(copyLimit)
 			}
-			return "", nil, fmt.Errorf("snapshot Signal DB: %w", err)
+			return "", zeroMetas, nil, fmt.Errorf("snapshot Signal DB: %w", err)
 		}
 		if remainingBudget >= 0 {
 			remainingBudget -= copied
@@ -940,9 +1105,9 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				cleanup()
 				if errors.Is(err, errSnapshotByteBudgetExceeded) {
-					return "", nil, errBudgetExceeded(signalSnapshotMaxBytes)
+					return "", zeroMetas, nil, errBudgetExceeded(copyLimit)
 				}
-				return "", nil, fmt.Errorf("snapshot Signal DB%s: %w", suffix, err)
+				return "", zeroMetas, nil, fmt.Errorf("snapshot Signal DB%s: %w", suffix, err)
 			}
 			if remainingBudget >= 0 {
 				remainingBudget -= copied
@@ -954,15 +1119,15 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 		after, err := statSnapshotSet(dbPath)
 		if err != nil {
 			cleanup()
-			return "", nil, fmt.Errorf("verify Signal DB snapshot: %w", err)
+			return "", zeroMetas, nil, fmt.Errorf("verify Signal DB snapshot: %w", err)
 		}
 		if before == after {
-			return snapDB, cleanup, nil
+			return snapDB, after, cleanup, nil
 		}
 	}
 
 	cleanup()
-	return "", nil, errors.New("Signal Desktop database changed during snapshot")
+	return "", zeroMetas, nil, errors.New("Signal Desktop database changed during snapshot")
 }
 
 var errSnapshotByteBudgetExceeded = errors.New("snapshot byte budget exceeded")
