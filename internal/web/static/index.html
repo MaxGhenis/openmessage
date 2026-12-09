@@ -11910,6 +11910,16 @@ body::after {
     }, STREAM_STALE_CHECK_MS);
   }
 
+  function refreshActiveThreadOnReconnect() {
+    if (!activeConvoId) return;
+    if (threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId) {
+      centeredSendRestoreConvoID = '';
+      clearThreadSearch({ restoreLatest: true }).catch(err => console.error('Failed to restore latest messages after online:', err));
+      return;
+    }
+    loadMessages(activeConvoId, { poll: true });
+  }
+
   function refreshFromStreamReconnect() {
     checkStatus();
     scheduleOutboxRefresh(0);
@@ -11918,14 +11928,7 @@ body::after {
     } else {
       loadConversations();
     }
-    if (activeConvoId) {
-      if (threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId) {
-        centeredSendRestoreConvoID = '';
-        clearThreadSearch({ restoreLatest: true }).catch(err => console.error('Failed to restore latest messages after online:', err));
-      } else {
-        loadMessages(activeConvoId, {poll: true});
-      }
-    }
+    refreshActiveThreadOnReconnect();
   }
 
   // Reconnect with exponential backoff + jitter so a hard-down server gets
@@ -12956,7 +12959,7 @@ body::after {
 
   async function messageExistsOnServer(convoId, messageID) {
     if (!convoId || !messageID) return true;
-    const url = `/api/conversations/${encodeURIComponent(convoId)}/messages-around?message_id=${encodeURIComponent(messageID)}&before=1&after=1`;
+    const url = messagesAroundURL(convoId, messageID, 1, 1);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutID = controller ? setTimeout(() => controller.abort(), REFRESH_FETCH_TIMEOUT_MS) : null;
     try {
@@ -14044,6 +14047,15 @@ body::after {
     return `/api/conversations/${encodeURIComponent(convoId)}/messages?${params.toString()}`;
   }
 
+  function messagesAroundURL(convoId, messageID, before = 60, after = 60) {
+    const params = new URLSearchParams({
+      message_id: String(messageID || ''),
+      before: String(before),
+      after: String(after),
+    });
+    return `/api/conversations/${encodeURIComponent(convoId)}/messages-around?${params.toString()}`;
+  }
+
   function pruneConfirmedDeletedFromLoadedThread(deletedIDs) {
     if (!deletedIDs || !deletedIDs.size) return;
     if (!loadedMessages.some(m => deletedIDs.has(messageIDString(m)))) return;
@@ -14471,10 +14483,11 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
+      const allowBottomFollow = threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor();
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
-        || (!older && !poll)
-        || (!older && wasNearBottom);
+        || (!older && !poll && allowBottomFollow)
+        || (!older && wasNearBottom && allowBottomFollow && !hasThreadUserScrollIntent());
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -14627,6 +14640,15 @@ body::after {
     });
   }
 
+  function matchesInFlightThreadSearch(convoId, threadToken, query) {
+    return !!(
+      threadSearchInFlight
+      && threadSearchInFlight.convoId === convoId
+      && threadSearchInFlight.threadToken === threadToken
+      && threadSearchInFlight.query === query
+    );
+  }
+
   async function runThreadSearch() {
     clearTimeout(threadSearchTimer);
     threadSearchTimer = 0;
@@ -14639,12 +14661,7 @@ body::after {
     }
     const startConvoId = activeConvoId;
     const startThreadToken = activeThreadToken;
-    if (
-      threadSearchInFlight
-      && threadSearchInFlight.convoId === startConvoId
-      && threadSearchInFlight.threadToken === startThreadToken
-      && threadSearchInFlight.query === query
-    ) {
+    if (matchesInFlightThreadSearch(startConvoId, startThreadToken, query)) {
       return threadSearchInFlight.promise;
     }
     const requestID = ++threadSearchRequestID;
@@ -14688,22 +14705,17 @@ body::after {
     return Array.from($messagesArea.querySelectorAll('[data-msg-id]')).find(el => el.dataset.msgId === id) || null;
   }
 
-  async function refreshActiveThreadAfterMutation(convoId, { draftOnly = false } = {}) {
+  async function refreshActiveThreadAfterMutation(convoId, { draftOnly = false, targetMessageID = '' } = {}) {
     if (!convoId) return;
     if (threadSearchMode !== 'centered' || convoId !== activeConvoId) {
       await loadMessages(convoId, { poll: true });
       return;
     }
     const threadToken = activeThreadToken;
-    const anchorMsgID = threadSearchAnchorMessageID;
-    if (!draftOnly && anchorMsgID) {
+    const pivotMsgID = String(targetMessageID || threadSearchAnchorMessageID || '');
+    if (!draftOnly && pivotMsgID) {
       try {
-        const params = new URLSearchParams({
-          message_id: anchorMsgID,
-          before: '60',
-          after: '60',
-        });
-        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages-around?${params.toString()}`);
+        const msgs = await fetchJSON(messagesAroundURL(convoId, pivotMsgID, 60, 60));
         if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
         if (Array.isArray(msgs) && msgs.length) {
           loadedMessages = mergeMessages(loadedMessages, msgs);
@@ -14714,10 +14726,13 @@ body::after {
         console.warn('Failed to refresh centered messages after mutation:', err);
       }
     }
-    const drafts = await fetchDrafts(convoId, threadToken);
+    const draftsOutcome = { failed: false };
+    const drafts = await fetchDrafts(convoId, threadToken, null, draftsOutcome);
     if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
-    loadedDrafts = drafts;
-    syncDraftEditCache(loadedDrafts);
+    if (!draftsOutcome.failed) {
+      loadedDrafts = drafts;
+      syncDraftEditCache(loadedDrafts);
+    }
     const jumpAnchored = hasActiveThreadJumpAnchor();
     const previousAnchor = jumpAnchored ? null : captureThreadViewportAnchor();
     renderLoadedMessages({
@@ -14743,12 +14758,7 @@ body::after {
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading search result...');
     try {
-      const params = new URLSearchParams({
-        message_id: targetID,
-        before: '60',
-        after: '60',
-      });
-      const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/messages-around?${params.toString()}`);
+      const msgs = await fetchJSON(messagesAroundURL(activeConvoId, targetID, 60, 60));
       if (threadToken !== activeThreadToken) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
       const drafts = await fetchDrafts(activeConvoId, threadToken);
@@ -14893,6 +14903,7 @@ body::after {
     try {
       await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
       draftEdits.delete(String(draftId));
+      loadedDrafts = loadedDrafts.filter(d => String(d.DraftID || '') !== String(draftId));
       banner.remove();
       await refreshActiveThreadAfterMutation(activeConvoId, { draftOnly: true });
     } catch (e) {
@@ -14908,6 +14919,7 @@ body::after {
       const resp = await fetch(`/api/drafts/${encodeURIComponent(draftId)}`, {method: 'DELETE'});
       if (!resp.ok) throw new Error(await responseError(resp));
       draftEdits.delete(String(draftId));
+      loadedDrafts = loadedDrafts.filter(d => String(d.DraftID || '') !== String(draftId));
       await refreshActiveThreadAfterMutation(activeConvoId, { draftOnly: true });
     } catch (e) {
       showThreadFeedback(e.message || 'Failed to discard draft');
@@ -16969,10 +16981,7 @@ body::after {
         const startConvoId = activeConvoId;
         const startThreadToken = activeThreadToken;
         if (!query || !startConvoId) return;
-        const matchesInFlight = threadSearchInFlight
-          && threadSearchInFlight.convoId === startConvoId
-          && threadSearchInFlight.threadToken === startThreadToken
-          && threadSearchInFlight.query === query;
+        const matchesInFlight = matchesInFlightThreadSearch(startConvoId, startThreadToken, query);
         if (threadSearchTimer || query !== lastThreadSearchQuery || matchesInFlight) {
           clearTimeout(threadSearchTimer);
           threadSearchTimer = 0;
@@ -18648,7 +18657,7 @@ body::after {
         scheduleOutboxRefresh(0);
       }
       // Reload to see updated reactions
-      if (conversationId) await refreshActiveThreadAfterMutation(conversationId);
+      if (conversationId) await refreshActiveThreadAfterMutation(conversationId, { targetMessageID: messageId });
     } catch (err) {
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
@@ -19682,14 +19691,7 @@ body::after {
       }
     });
     hydrateNativeAvatars();
-    if (activeConvoId) {
-      if (threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId) {
-        centeredSendRestoreConvoID = '';
-        clearThreadSearch({ restoreLatest: true }).catch(err => console.error('Failed to restore latest messages after online:', err));
-      } else {
-        loadMessages(activeConvoId, {poll: true});
-      }
-    }
+    refreshActiveThreadOnReconnect();
     scheduleOutboxRefresh(0);
     scheduleQueuedSendFlush(0);
     showThreadFeedback('Back online. Queued messages will send when their route is connected.');

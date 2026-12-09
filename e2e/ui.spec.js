@@ -9589,6 +9589,43 @@ async function measureMessageViewportAlignment(page, messageID) {
   }, messageID);
 }
 
+async function routeDelayedLinkPreviews(page, entries, thumbPNG) {
+  await page.route('**/api/link-preview?*', async route => {
+    try {
+      const reqURL = new URL(route.request().url());
+      const match = entries.find(entry => entry.url === reqURL.searchParams.get('url'));
+      if (match) {
+        await match.gate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            url: match.url,
+            domain: 'example.com',
+            site_name: 'Example',
+            title: match.title,
+            description: match.description || '',
+            image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fdelayed.png',
+          }),
+        });
+        return;
+      }
+      const response = await route.fetch();
+      await route.fulfill({ response, json: await response.json() });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+
+  await page.route('**/api/link-preview-image?*', async route => {
+    try {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: thumbPNG });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+}
+
 test('centers thread search results without false older-page fetch or async layout drift', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
   const delayedMediaID = 'e2e-delayed-search-img';
@@ -9667,39 +9704,12 @@ test('centers thread search results without false older-page fetch or async layo
       }
     });
 
-    await page.route('**/api/link-preview?*', async route => {
-      try {
-        const reqURL = new URL(route.request().url());
-        if (reqURL.searchParams.get('url') === delayedPreviewURL) {
-          await delayedPreviewGate;
-          await route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              url: delayedPreviewURL,
-              domain: 'example.com',
-              site_name: 'Example',
-              title: 'Delayed Story Above Target',
-              description: 'Expands asynchronously above the centered search result.',
-              image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fdelayed-above.png',
-            }),
-          });
-          return;
-        }
-        const response = await route.fetch();
-        await route.fulfill({ response, json: await response.json() });
-      } catch (err) {
-        if (!isRouteTeardownError(page, err)) throw err;
-      }
-    });
-
-    await page.route('**/api/link-preview-image?*', async route => {
-      try {
-        await route.fulfill({ status: 200, contentType: 'image/png', body: previewThumbPNG });
-      } catch (err) {
-        if (!isRouteTeardownError(page, err)) throw err;
-      }
-    });
+    await routeDelayedLinkPreviews(page, [{
+      url: delayedPreviewURL,
+      gate: delayedPreviewGate,
+      title: 'Delayed Story Above Target',
+      description: 'Expands asynchronously above the centered search result.',
+    }], previewThumbPNG);
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
@@ -9769,6 +9779,14 @@ test('centers thread search results without false older-page fetch or async layo
     });
     await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(1);
     await expect(page.locator('#messages-area')).toContainText('Paged message 001');
+
+    // Reacting to a newly paged-in older message (outside the original messages-around anchor slice) refreshes its reaction pill in centered mode.
+    const paged005 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 005' }).first();
+    await expect(paged005).toBeVisible();
+    await paged005.hover();
+    await paged005.locator('.action-react').click();
+    await paged005.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect(paged005.locator('.reaction-pill')).toContainText('👍');
   } finally {
     releaseDelayedMedia();
     releaseDelayedPreview();
@@ -9836,39 +9854,10 @@ test('handles near-top centered async layout shift without older fetch and yield
       { passThroughBefore: false },
     );
 
-    await page.route('**/api/link-preview?*', async route => {
-      try {
-        const reqURL = new URL(route.request().url());
-        const targetPreview = reqURL.searchParams.get('url');
-        if (targetPreview === delayedPreviewURL || targetPreview === secondPreviewURL) {
-          await (targetPreview === delayedPreviewURL ? delayedPreviewGate : secondPreviewGate);
-          await route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              url: targetPreview,
-              domain: 'example.com',
-              site_name: 'Example',
-              title: targetPreview === delayedPreviewURL ? 'Near-Top Delayed Card' : 'Near-Top Second Card',
-              image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fnear-top.png',
-            }),
-          });
-          return;
-        }
-        const response = await route.fetch();
-        await route.fulfill({ response, json: await response.json() });
-      } catch (err) {
-        if (!isRouteTeardownError(page, err)) throw err;
-      }
-    });
-
-    await page.route('**/api/link-preview-image?*', async route => {
-      try {
-        await route.fulfill({ status: 200, contentType: 'image/png', body: previewThumbPNG });
-      } catch (err) {
-        if (!isRouteTeardownError(page, err)) throw err;
-      }
-    });
+    await routeDelayedLinkPreviews(page, [
+      { url: delayedPreviewURL, gate: delayedPreviewGate, title: 'Near-Top Delayed Card' },
+      { url: secondPreviewURL, gate: secondPreviewGate, title: 'Near-Top Second Card' },
+    ], previewThumbPNG);
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
@@ -9929,11 +9918,16 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
   await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
   const searchInput = page.locator('#thread-search-input');
-  await searchInput.fill('Paged message');
-  // Immediately press Enter before 180ms debounce without waiting for dropdown.
+  await searchInput.fill('Paged message 025');
+  // Immediately press Enter before 180ms debounce targeting an off-screen message; proves Enter flushed and centered it.
   await searchInput.press('Enter');
   await expect(page.locator('#thread-search-results')).toBeHidden();
-  await expect(page.locator('#messages-area')).toContainText('Paged message 150');
+  const match025 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 025' }).first();
+  await expect(match025).toBeVisible();
+  const id025 = await match025.getAttribute('data-msg-id');
+  await expect
+    .poll(async () => (await measureMessageViewportAlignment(page, id025)).centerOffsetPx ?? Infinity)
+    .toBeLessThanOrEqual(24);
 
   // Wait for debounced dropdown, click the 2nd result (088), then press Enter -> must advance to 3rd (087), not reset to 1st (089).
   await searchInput.fill('Paged message 08');
@@ -9950,20 +9944,32 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
   const match087 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 087' }).first();
   await expect(match087).toBeVisible();
   const id087 = await match087.getAttribute('data-msg-id');
-  expect((await measureMessageViewportAlignment(page, id087)).centerOffsetPx).toBeLessThanOrEqual(24);
+  await expect
+    .poll(async () => (await measureMessageViewportAlignment(page, id087)).centerOffsetPx ?? Infinity)
+    .toBeLessThanOrEqual(24);
 
-  // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089.
+  // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089 (each specifically centered, not merely adjacent).
   await searchInput.press('Shift+Enter');
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${id088}"]`)).toBeVisible();
+  await expect
+    .poll(async () => (await measureMessageViewportAlignment(page, id088)).centerOffsetPx ?? Infinity)
+    .toBeLessThanOrEqual(24);
+  await searchInput.press('Shift+Enter');
+  const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
+  const id089 = await match089.getAttribute('data-msg-id');
+  await expect
+    .poll(async () => (await measureMessageViewportAlignment(page, id089)).centerOffsetPx ?? Infinity)
+    .toBeLessThanOrEqual(24);
 
-  // Edit query and immediately press Enter during debounce; must flush updated query instead of acting on stale results.
-  await searchInput.fill('Paged message 089');
+  // Edit query and immediately press Enter during debounce targeting an out-of-window message; must flush updated query instead of acting on stale results.
+  await searchInput.fill('Paged message 020');
   await searchInput.press('Enter');
   await expect(page.locator('#thread-search-results')).toBeHidden();
-  const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
-  await expect(match089).toBeVisible();
-  const id089 = await match089.getAttribute('data-msg-id');
-  expect((await measureMessageViewportAlignment(page, id089)).centerOffsetPx).toBeLessThanOrEqual(24);
+  const match020 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' }).first();
+  await expect(match020).toBeVisible();
+  const id020 = await match020.getAttribute('data-msg-id');
+  await expect
+    .poll(async () => (await measureMessageViewportAlignment(page, id020)).centerOffsetPx ?? Infinity)
+    .toBeLessThanOrEqual(24);
 
   // Failed search must not fall back to previous query's cached results on Enter.
   await page.route(
@@ -9974,7 +9980,7 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
   await searchInput.fill('failquery');
   await searchInput.press('Enter');
   await expect(page.locator('#thread-search-results')).toContainText('Search failed');
-  await expect(page.locator(`#messages-area .msg[data-msg-id="${id089}"]`)).toBeVisible();
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${id020}"]`)).toBeVisible();
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 
   // Clear button restores the latest messages and near-bottom scroll.
