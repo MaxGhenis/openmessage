@@ -284,87 +284,177 @@ func TestGoogleCaptionEchoBecomesItsOwnMessage(t *testing.T) {
 	}
 }
 
+// Sol r1 P2-3: the Google adapter sends an image with no text and no quote,
+// and its caption, with the quote, as a message of its own. So no frame of
+// the image (its echo, or any status re-delivery of it) speaks for either.
+// The sent message is the only copy of both (the dispatcher sends the caption
+// from it and SendAgain copies it), so it keeps them until the caption's own
+// echo moves them out, and for good if that echo never comes (the caption was
+// refused, or its echo lost). Before, the image echo's projection erased
+// them, and the caption echo that followed paired with nothing.
+func TestGoogleImageEchoKeepsTheCaptionUntilItsEcho(t *testing.T) {
+	for _, captionEchoes := range []bool{true, false} {
+		t.Run(fmt.Sprintf("captionEchoes=%v", captionEchoes), func(t *testing.T) {
+			h := newGoogleEchoHarness(t, nil)
+			h.echo(t, "89000", "hello", complete, googleEchoNow)
+			send := h.enqueueImageReplyingTo(t, "quoted", "  look at this\n", h.messageWithRemoteID(t, "89000"))
+			h.clock.Set(googleEchoNow.Add(time.Second))
+			h.confirm(t, send.OutboxID)
+			keepsCaption := func(when string) {
+				t.Helper()
+				assertShowsSentImage(t, h, send.LocalMessageID, "  look at this\n")
+				if got := h.replyTo(t, send.LocalMessageID); got != "89000" {
+					t.Fatalf("%s: sent image quotes %q, want 89000 until its caption's echo", when, got)
+				}
+			}
+
+			h.imageEcho(t, "89928", complete, googleEchoNow.Add(1400*time.Millisecond))
+			h.assertBound(t, send, "89928")
+			keepsCaption("after the image's echo")
+			h.imageEcho(t, "89928", delivered, googleEchoNow.Add(1450*time.Millisecond))
+			keepsCaption("after its re-delivery")
+
+			if captionEchoes {
+				caption := untaggedEcho("89929", "look at this", complete, googleEchoNow.Add(1500*time.Millisecond+phoneClockOffset))
+				caption.ReplyMessage = &gmproto.ReplyMessage{MessageID: "89000"}
+				h.clock.Set(googleEchoNow.Add(1500 * time.Millisecond))
+				h.appendMessage(t, caption)
+				h.waitDrained(t)
+			}
+			h.imageEcho(t, "89928", delivered, googleEchoNow.Add(time.Minute))
+			h.assertBound(t, send, "89928")
+			matched := uint64(2)
+			if !captionEchoes {
+				keepsCaption("a minute later")
+				if got := h.countV2Messages(t); got != 2 {
+					t.Fatalf("messages = %d (%v), want the quoted text and the image, showing its caption", got, h.remoteIDs(t))
+				}
+				matched = 1
+			} else {
+				assertShowsSentImage(t, h, send.LocalMessageID, "")
+				if got := h.replyTo(t, send.LocalMessageID); got != "" {
+					t.Fatalf("sent image still quotes %q beside its caption, which quotes it too", got)
+				}
+				captionRow := h.messageWithRemoteID(t, "89929")
+				if got := h.shown(t, captionRow); got.body != "look at this" || len(got.attachments) != 0 {
+					t.Fatalf("caption message shows %q %v, want the caption alone", got.body, got.attachments)
+				}
+				if got := h.replyTo(t, captionRow); got != "89000" {
+					t.Fatalf("caption quotes %q, want 89000", got)
+				}
+				if got := h.captionEcho(t, send.OutboxID); got != "89929" {
+					t.Fatalf("caption echo = %q, want 89929", got)
+				}
+				if got := h.countV2Messages(t); got != 3 {
+					t.Fatalf("messages = %d (%v), want the quoted text, the image and its caption", got, h.remoteIDs(t))
+				}
+			}
+			// The image echo and the caption echo are each paired with the
+			// send: the caption is not left over because it was already gone.
+			if snapshot := h.counters.Snapshot(googleEchoAccountID); snapshot.EchoContentMatched != matched || snapshot.EchoErrors != 0 {
+				t.Fatalf("counters = %+v, want %d content matches and no errors", snapshot, matched)
+			}
+		})
+	}
+}
+
 // Sol r1 P2-2: a paired caption's echo stays a row of its own, so pairing it
 // must claim it. Otherwise a later frame of the same text (here a DELIVERED
 // re-delivery of the caption, which gets past the inbox's dedupe, or the
 // startup repair) pairs the same echo again: with a text sent since, which
 // then holds the caption's remote ID, or with a later image's caption, which
-// leaves that image before its own echo is in. The caption comes first here;
-// in the image-first order the image echo's projection erases the caption
-// before its echo arrives, so no claim is written until that is fixed (P2-3).
+// leaves that image before its own echo is in. Whichever echo comes first:
+// in the image-first order the claim needs the image echo to leave the
+// caption for its own echo (P2-3).
 func TestGoogleCaptionEchoIsClaimedOnce(t *testing.T) {
 	at := func(d time.Duration) time.Time { return googleEchoNow.Add(d) }
-	sendCaptioned := func(t *testing.T) (*googleEchoHarness, messaging.Submission) {
-		t.Helper()
-		h := newGoogleEchoHarness(t, nil)
-		image := h.sendImageAt(t, "a", "ok", at(0), at(time.Second))
-		h.echo(t, "95001", "ok", complete, at(1400*time.Millisecond))
-		h.imageEcho(t, "95000", complete, at(1500*time.Millisecond))
-		h.assertBound(t, image, "95000")
-		assertShowsSentImage(t, h, image.LocalMessageID, "")
-		return h, image
+	for _, captionFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("captionFirst=%v", captionFirst), func(t *testing.T) {
+			captionAt, imageAt := 1400*time.Millisecond, 1500*time.Millisecond
+			if !captionFirst {
+				captionAt, imageAt = imageAt, captionAt
+			}
+			sendCaptioned := func(t *testing.T) (*googleEchoHarness, messaging.Submission) {
+				t.Helper()
+				h := newGoogleEchoHarness(t, nil)
+				image := h.sendImageAt(t, "a", "ok", at(0), at(time.Second))
+				if captionFirst {
+					h.echo(t, "95001", "ok", complete, at(captionAt))
+					h.imageEcho(t, "95000", complete, at(imageAt))
+				} else {
+					h.imageEcho(t, "95000", complete, at(imageAt))
+					h.echo(t, "95001", "ok", complete, at(captionAt))
+				}
+				h.assertBound(t, image, "95000")
+				assertShowsSentImage(t, h, image.LocalMessageID, "")
+				if got := h.captionEcho(t, image.OutboxID); got != "95001" {
+					t.Fatalf("image's caption echo = %q, want 95001", got)
+				}
+				return h, image
+			}
+			replayCaption := func(t *testing.T, h *googleEchoHarness) {
+				t.Helper()
+				h.echoStamped(t, "95001", "ok", delivered, at(3300*time.Millisecond), at(captionAt+phoneClockOffset))
+			}
+
+			t.Run("standalone text", func(t *testing.T) {
+				h, image := sendCaptioned(t)
+				text := h.sendAt(t, "b", "ok", at(3*time.Second), at(3*time.Second))
+				replayCaption(t, h)
+				if delivery := h.delivery(t, text.OutboxID); delivery.RemoteMessageID == "95001" {
+					t.Fatalf("text took the image's caption echo: %+v", delivery)
+				}
+				h.echo(t, "95002", "ok", complete, at(3500*time.Millisecond))
+				h.assertBound(t, text, "95002")
+				h.assertBound(t, image, "95000")
+				if caption := h.messageWithRemoteID(t, "95001"); caption == text.LocalMessageID || caption == image.LocalMessageID {
+					t.Fatalf("caption echo merged into a send (rows %v)", h.remoteIDs(t))
+				}
+				if got := h.countV2Messages(t); got != 3 {
+					t.Fatalf("messages = %d (%v), want the image, its caption and the text", got, h.remoteIDs(t))
+				}
+				if got := h.captionEcho(t, image.OutboxID); got != "95001" {
+					t.Fatalf("image's caption echo = %q, want 95001", got)
+				}
+			})
+
+			t.Run("repair", func(t *testing.T) {
+				h, image := sendCaptioned(t)
+				text := h.sendAt(t, "b", "ok", at(3*time.Second), at(3*time.Second))
+				report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background())
+				if err != nil || report.Merged != 0 || report.Failed != 0 {
+					t.Fatalf("repair = %+v, %v; want nothing paired (the caption echo is the image's)", report, err)
+				}
+				if delivery := h.delivery(t, text.OutboxID); delivery.RemoteMessageID == "95001" {
+					t.Fatalf("text took the image's caption echo: %+v", delivery)
+				}
+				h.echo(t, "95002", "ok", complete, at(3500*time.Millisecond))
+				h.assertBound(t, text, "95002")
+				h.assertBound(t, image, "95000")
+				if got := h.countV2Messages(t); got != 3 {
+					t.Fatalf("messages = %d (%v), want the image, its caption and the text", got, h.remoteIDs(t))
+				}
+			})
+
+			t.Run("second image", func(t *testing.T) {
+				h, image := sendCaptioned(t)
+				second := h.sendImageAt(t, "d", "ok", at(3*time.Second), at(3*time.Second))
+				replayCaption(t, h)
+				assertShowsSentImage(t, h, second.LocalMessageID, "ok")
+				h.echo(t, "95003", "ok", complete, at(3400*time.Millisecond))
+				h.imageEcho(t, "95004", complete, at(3500*time.Millisecond))
+				h.assertBound(t, second, "95004")
+				assertShowsSentImage(t, h, second.LocalMessageID, "")
+				assertShowsSentImage(t, h, image.LocalMessageID, "")
+				if got := h.countV2Messages(t); got != 4 {
+					t.Fatalf("messages = %d (%v), want two images and two captions", got, h.remoteIDs(t))
+				}
+				if first, again := h.captionEcho(t, image.OutboxID), h.captionEcho(t, second.OutboxID); first != "95001" || again != "95003" {
+					t.Fatalf("caption echoes = %q and %q, want 95001 and 95003", first, again)
+				}
+			})
+		})
 	}
-	replayCaption := func(t *testing.T, h *googleEchoHarness) {
-		t.Helper()
-		h.echoStamped(t, "95001", "ok", delivered, at(3300*time.Millisecond), at(1400*time.Millisecond+phoneClockOffset))
-	}
-
-	t.Run("standalone text", func(t *testing.T) {
-		h, image := sendCaptioned(t)
-		text := h.sendAt(t, "b", "ok", at(3*time.Second), at(3*time.Second))
-		replayCaption(t, h)
-		if delivery := h.delivery(t, text.OutboxID); delivery.RemoteMessageID == "95001" {
-			t.Fatalf("text took the image's caption echo: %+v", delivery)
-		}
-		h.echo(t, "95002", "ok", complete, at(3500*time.Millisecond))
-		h.assertBound(t, text, "95002")
-		h.assertBound(t, image, "95000")
-		if caption := h.messageWithRemoteID(t, "95001"); caption == text.LocalMessageID || caption == image.LocalMessageID {
-			t.Fatalf("caption echo merged into a send (rows %v)", h.remoteIDs(t))
-		}
-		if got := h.countV2Messages(t); got != 3 {
-			t.Fatalf("messages = %d (%v), want the image, its caption and the text", got, h.remoteIDs(t))
-		}
-		if got := h.captionEcho(t, image.OutboxID); got != "95001" {
-			t.Fatalf("image's caption echo = %q, want 95001", got)
-		}
-	})
-
-	t.Run("repair", func(t *testing.T) {
-		h, image := sendCaptioned(t)
-		text := h.sendAt(t, "b", "ok", at(3*time.Second), at(3*time.Second))
-		report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background())
-		if err != nil || report.Merged != 0 || report.Failed != 0 {
-			t.Fatalf("repair = %+v, %v; want nothing paired (the caption echo is the image's)", report, err)
-		}
-		if delivery := h.delivery(t, text.OutboxID); delivery.RemoteMessageID == "95001" {
-			t.Fatalf("text took the image's caption echo: %+v", delivery)
-		}
-		h.echo(t, "95002", "ok", complete, at(3500*time.Millisecond))
-		h.assertBound(t, text, "95002")
-		h.assertBound(t, image, "95000")
-		if got := h.countV2Messages(t); got != 3 {
-			t.Fatalf("messages = %d (%v), want the image, its caption and the text", got, h.remoteIDs(t))
-		}
-	})
-
-	t.Run("second image", func(t *testing.T) {
-		h, image := sendCaptioned(t)
-		second := h.sendImageAt(t, "d", "ok", at(3*time.Second), at(3*time.Second))
-		replayCaption(t, h)
-		assertShowsSentImage(t, h, second.LocalMessageID, "ok")
-		h.echo(t, "95003", "ok", complete, at(3400*time.Millisecond))
-		h.imageEcho(t, "95004", complete, at(3500*time.Millisecond))
-		h.assertBound(t, second, "95004")
-		assertShowsSentImage(t, h, second.LocalMessageID, "")
-		assertShowsSentImage(t, h, image.LocalMessageID, "")
-		if got := h.countV2Messages(t); got != 4 {
-			t.Fatalf("messages = %d (%v), want two images and two captions", got, h.remoteIDs(t))
-		}
-		if first, again := h.captionEcho(t, image.OutboxID), h.captionEcho(t, second.OutboxID); first != "95001" || again != "95003" {
-			t.Fatalf("caption echoes = %q and %q, want 95001 and 95003", first, again)
-		}
-	})
 }
 
 // Sol r1 P3-1: the Google adapter sends a reply's quote with the caption, not
@@ -446,6 +536,8 @@ func TestGoogleTaggedCaptionEchoSplitsTheCaption(t *testing.T) {
 				image(1500 * time.Millisecond)
 			} else {
 				image(1400 * time.Millisecond)
+				// The image's echo leaves the caption for the caption's (P2-3).
+				assertShowsSentImage(t, h, send.LocalMessageID, "  look\n")
 				caption(1500 * time.Millisecond)
 			}
 

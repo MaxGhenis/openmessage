@@ -462,11 +462,13 @@ func (r *OutboxRepository) applyEchoPairTx(
 // message messageID, now that the caption's echo, echoRemoteID, is in: the
 // message keeps the image, and the echo's own row shows the caption. A
 // reply's quote goes with the caption, since the Google adapter sends the
-// quote with the caption and not with the image. The send then claims the
-// echo as its caption's (caption_remote_id), so no later frame pairs it
-// again. It reports false, changing nothing, when the message no longer shows
-// caption. It leaves the send's updated_at_ms alone: for an unbound send that
-// is when it went out, which its image's echo still pairs against.
+// quote with the caption and not with the image. It is the only way either
+// leaves the message: the image's own frames keep them (keepSentCaption).
+// The send then claims the echo as its caption's (caption_remote_id), so no
+// later frame pairs it again. It reports false, changing nothing, when the
+// message no longer shows caption. It leaves the send's updated_at_ms alone:
+// for an unbound send that is when it went out, which its image's echo still
+// pairs against.
 func (r *OutboxRepository) splitCaptionTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -575,8 +577,9 @@ func (r *OutboxRepository) ReconcileCaptionEcho(
 	if err != nil {
 		return "", err
 	}
-	// The body as stored: if the image echo's projection already erased the
-	// caption, only the quote and the claim are left to change.
+	// The body as stored, which the image's frames leave alone
+	// (keepSentCaption). A build before that erased it on the image echo's
+	// projection, leaving only the quote and the claim to change.
 	applied, err := r.splitCaptionTx(ctx, tx, nowMS, outboxID, messageID, body, req.ResultRemoteID)
 	if err != nil {
 		return "", fmt.Errorf("reconcile caption echo: %w", err)
