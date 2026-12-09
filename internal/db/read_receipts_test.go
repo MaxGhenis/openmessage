@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 )
@@ -1142,19 +1141,17 @@ func TestRound5DBReadReceiptFixes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer s1.Close()
 		if err := s1.UpsertConversation(&Conversation{ConversationID: "conv-seq", SourcePlatform: "signal"}); err != nil {
-			_ = s1.Close()
 			t.Fatal(err)
 		}
 		for i, id := range []string{"m1", "m2"} {
 			if err := s1.UpsertMessage(&Message{
 				MessageID: id, ConversationID: "conv-seq", SenderNumber: "+15550001", TimestampMS: int64(1000 + i), SourcePlatform: "signal",
 			}); err != nil {
-				_ = s1.Close()
 				t.Fatal(err)
 			}
 		}
-		_ = s1.Close()
 
 		raw, err := sql.Open("sqlite", dbPath)
 		if err != nil {
@@ -1172,24 +1169,22 @@ func TestRound5DBReadReceiptFixes(t *testing.T) {
 			}
 		}
 
-		// Hold an exclusive SQLite write lock so New(dbPath) enters ensureMessageIngestSeq before migration completes.
+		// Hold an exclusive SQLite write lock so ensureMessageIngestSeq passes its
+		// initial read check (seeing hasDeleteTrigger == false) and blocks on s1.db.Begin().
 		if _, err := raw.Exec(`BEGIN IMMEDIATE`); err != nil {
 			t.Fatalf("BEGIN IMMEDIATE: %v", err)
 		}
-		type openRes struct {
-			store *Store
-			err   error
-		}
-		openCh := make(chan openRes, 1)
-		var wg sync.WaitGroup
-		wg.Add(1)
+		errCh := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			st, oErr := New(dbPath)
-			openCh <- openRes{store: st, err: oErr}
+			errCh <- s1.ensureMessageIngestSeq(true, true)
 		}()
 
-		time.Sleep(40 * time.Millisecond)
+		select {
+		case earlyErr := <-errCh:
+			t.Fatalf("ensureMessageIngestSeq returned before lock release: %v", earlyErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
 		for _, stmt := range []string{
 			`UPDATE messages SET ingest_seq = rowid << 10`,
 			`UPDATE read_receipt_ingest_state SET next_seq = COALESCE((SELECT MAX(ingest_seq) FROM messages), 0) WHERE id = 1`,
@@ -1201,17 +1196,14 @@ func TestRound5DBReadReceiptFixes(t *testing.T) {
 			}
 		}
 
-		res := <-openCh
-		wg.Wait()
-		if res.err != nil {
-			t.Fatalf("New(dbPath) after concurrent upgrade failed: %v", res.err)
+		if err := <-errCh; err != nil {
+			t.Fatalf("ensureMessageIngestSeq after concurrent upgrade failed: %v", err)
 		}
-		defer res.store.Close()
 
-		if got := lookupSeq(t, res.store, "m1"); got != (1 << 10) {
+		if got := lookupSeq(t, s1, "m1"); got != (1 << 10) {
 			t.Fatalf("m1 ingest_seq = %d, want %d (must not double-scale)", got, 1<<10)
 		}
-		if got := lookupSeq(t, res.store, "m2"); got != (2 << 10) {
+		if got := lookupSeq(t, s1, "m2"); got != (2 << 10) {
 			t.Fatalf("m2 ingest_seq = %d, want %d (must not double-scale)", got, 2<<10)
 		}
 	})

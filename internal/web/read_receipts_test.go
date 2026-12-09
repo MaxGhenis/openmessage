@@ -2082,6 +2082,31 @@ func TestRound5WebReadReceiptFixes(t *testing.T) {
 	if cloned.TargetRowIDs["whatsapp:r5-target"] != 2048 {
 		t.Fatalf("cloneUnreadBatch() aliased TargetRowIDs: got %d, want 2048", cloned.TargetRowIDs["whatsapp:r5-target"])
 	}
+	mergedLargerFloor := mergeUnreadBatches(
+		&db.UnreadReceiptBatch{
+			Conversation:        &db.Conversation{ConversationID: orig.Conversation.ConversationID, SourcePlatform: "whatsapp"},
+			Targets:             orig.Targets,
+			TargetRowIDs:        map[string]int64{"whatsapp:r5-target": 2048},
+			MaxTS:               20_000,
+			LatestCanonicalID:   "whatsapp:r5-target",
+			LastTargetRowID:     2048,
+			BackdatedFloorRowID: 2048,
+			SnapshotMaxRowID:    2048,
+		},
+		&db.UnreadReceiptBatch{
+			Conversation:        &db.Conversation{ConversationID: orig.Conversation.ConversationID, SourcePlatform: "whatsapp"},
+			Targets:             orig.Targets,
+			TargetRowIDs:        map[string]int64{"whatsapp:r5-target-2": 3000},
+			MaxTS:               19_000,
+			LatestCanonicalID:   "whatsapp:r5-target-2",
+			LastTargetRowID:     3000,
+			BackdatedFloorRowID: 4096,
+			SnapshotMaxRowID:    4096,
+		},
+	)
+	if mergedLargerFloor.BackdatedFloorRowID != 4096 {
+		t.Fatalf("mergeUnreadBatches().BackdatedFloorRowID = %d, want 4096", mergedLargerFloor.BackdatedFloorRowID)
+	}
 
 	dispStore, err := db.New(":memory:")
 	if err != nil {

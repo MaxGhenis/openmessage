@@ -359,6 +359,42 @@ func TestReadCursorClampedMessageIDsMergeAndPrune(t *testing.T) {
 		t.Fatalf("partially pruned ClampedMessageIDs = %v, want [m3]", got.ClampedMessageIDs)
 	}
 
+	// Deleting a clamped message row drops its ID from ClampedMessageIDs even without advancing LastReadRowID.
+	seedOutboxTestMessage(t, store, "m4", "account-a", "conversation-a")
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m2ID,
+		LastReadAtMS:      2500,
+		LastReadRowID:     seqs["m2"],
+		ClampedMessageIDs: []string{"m4"},
+		UpdatedAtMS:       3_500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`DELETE FROM messages WHERE message_id = 'm4'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m2ID,
+		LastReadAtMS:      2500,
+		LastReadRowID:     seqs["m2"],
+		UpdatedAtMS:       3_600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ClampedMessageIDs) != 1 || got.ClampedMessageIDs[0] != "m3" {
+		t.Fatalf("ClampedMessageIDs after deleting m4 = %v, want [m3]", got.ClampedMessageIDs)
+	}
+
 	// Advancing past m3 prunes remaining clamped IDs.
 	if err := store.UpsertReadCursor(ReadCursor{
 		AccountID:         "account-a",

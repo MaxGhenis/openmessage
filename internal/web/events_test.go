@@ -79,6 +79,34 @@ func TestEventSubscriberCollapsePreservesReadReceiptFailed(t *testing.T) {
 	}
 }
 
+func TestEventSubscriberCollapseTrimsOldestReadReceiptFailed(t *testing.T) {
+	sub := newEventSubscriber()
+	// Pre-populate more failures than subscriberMaxPending can hold alongside Status+global events.
+	total := subscriberMaxPending + 10
+	for i := 0; i < total; i++ {
+		sub.collapseLocked(StreamEvent{
+			Type:           EventTypeReadReceiptFailed,
+			ConversationID: fmt.Sprintf("conv-%03d", i),
+		})
+	}
+	incomingKey := streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "conv-newest"})
+	sub.collapseLocked(StreamEvent{
+		Type:           EventTypeReadReceiptFailed,
+		ConversationID: "conv-newest",
+	})
+
+	if _, ok := sub.pending[incomingKey]; !ok {
+		t.Fatalf("collapse dropped newest read_receipt_failed %q", incomingKey)
+	}
+	oldestKey := streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "conv-000"})
+	if _, ok := sub.pending[oldestKey]; ok {
+		t.Fatalf("collapse kept oldest read_receipt_failed %q instead of trimming oldest", oldestKey)
+	}
+	if len(sub.order) != subscriberMaxPending {
+		t.Fatalf("collapsed len(order) = %d, want %d", len(sub.order), subscriberMaxPending)
+	}
+}
+
 func TestEventBrokerRejectsNewestSubscriberAtLimit(t *testing.T) {
 	b := NewEventBroker()
 	ids := make([]int, 0, maxEventSubscribers)

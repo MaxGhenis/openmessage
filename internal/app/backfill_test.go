@@ -2279,4 +2279,74 @@ func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("backdated offline arrivals and outgoing empty stubs", func(t *testing.T) {
+		convBackdatedOnly := makeConv("c-bd-only", "BackdatedOnly")
+		convBackdatedOnly.Unread = true
+		convSandwiched := makeConv("c-bd-sand", "BackdatedSandwiched")
+		convSandwiched.Unread = true
+		convOutStub := makeConv("c-out-stub", "OutStub")
+		convOutStub.Unread = true
+
+		outStub := makeStubMsg("stub-out", "c-out-stub", 2000)
+		outStub.SenderParticipant = &gmproto.Participant{IsMe: true}
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convBackdatedOnly, convSandwiched, convOutStub}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-bd-only": {{
+					makeMsg("bd-only-1000", "c-bd-only", "local at 1000", 1000),
+					makeMsg("bd-only-900", "c-bd-only", "offline backdated at 900", 900),
+				}},
+				"c-bd-sand": {{
+					makeMsg("bd-sand-1100", "c-bd-sand", "offline newer", 1100),
+					makeMsg("bd-sand-1000", "c-bd-sand", "local 1000", 1000),
+					makeMsg("bd-sand-900", "c-bd-sand", "offline sandwiched", 900),
+					makeMsg("bd-sand-800", "c-bd-sand", "local 800", 800),
+				}},
+				"c-out-stub": {{
+					outStub,
+					makeMsg("stub-in-1", "c-out-stub", "real unread incoming", 1000),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		for _, convID := range []string{"c-bd-only", "c-bd-sand", "c-out-stub"} {
+			_ = a.Store.UpsertConversation(&db.Conversation{ConversationID: convID, SourcePlatform: "sms"})
+		}
+		for _, existing := range []*db.Message{
+			{MessageID: "bd-only-1000", ConversationID: "c-bd-only", SenderNumber: "+15550001", Body: "local at 1000", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true},
+			{MessageID: "bd-sand-800", ConversationID: "c-bd-sand", SenderNumber: "+15550002", Body: "local 800", TimestampMS: 800, SourcePlatform: "sms", FromHistorySync: true},
+			{MessageID: "bd-sand-1000", ConversationID: "c-bd-sand", SenderNumber: "+15550002", Body: "local 1000", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true},
+		} {
+			if err := a.Store.UpsertMessage(existing); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := a.Backfill(); err != nil {
+			t.Fatalf("Backfill(): %v", err)
+		}
+
+		wantHistory := map[string]bool{
+			"bd-only-1000": true,
+			"bd-only-900":  false,
+			"bd-sand-800":  true,
+			"bd-sand-900":  false,
+			"bd-sand-1000": true,
+			"bd-sand-1100": false,
+			"stub-in-1":    false,
+		}
+		for id, want := range wantHistory {
+			got, err := a.Store.GetMessageByID(id)
+			if err != nil {
+				t.Fatalf("GetMessageByID(%q): %v", id, err)
+			}
+			if got.FromHistorySync != want {
+				t.Fatalf("message %q FromHistorySync = %v, want %v", id, got.FromHistorySync, want)
+			}
+		}
+	})
 }

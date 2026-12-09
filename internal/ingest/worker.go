@@ -2492,7 +2492,7 @@ func (w *Worker) advanceSignalSelfReadCursors(
 			return false, true, curErr
 		}
 		nextSeq := msgSeqs[msgID]
-		minUncoveredSeq, hasUncovered, uncoveredErr := w.messages.GetMinUncoveredLiveIncomingSeq(ctx, conversationID, existingSeq, update.occurredAtMS)
+		minUncoveredSeq, hasUncovered, uncoveredErr := w.messages.GetMinUncoveredLiveIncomingSeq(ctx, conversationID, existingSeq, update.occurredAtMS, update.messageIDs...)
 		if uncoveredErr != nil {
 			return false, true, uncoveredErr
 		}

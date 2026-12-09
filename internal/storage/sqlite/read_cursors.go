@@ -90,13 +90,17 @@ const readCursorColumns = `
 	updated_at_ms
 `
 
-func normalizeClampedMessageIDs(existing, added []string) []string {
-	if len(existing) == 0 && len(added) == 0 {
+func normalizeUniqueNonEmptyStrings(groups ...[]string) []string {
+	total := 0
+	for _, group := range groups {
+		total += len(group)
+	}
+	if total == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(existing)+len(added))
-	merged := make([]string, 0, len(existing)+len(added))
-	for _, group := range [][]string{existing, added} {
+	seen := make(map[string]struct{}, total)
+	merged := make([]string, 0, total)
+	for _, group := range groups {
 		for _, id := range group {
 			trimmed := strings.TrimSpace(id)
 			if trimmed == "" {
@@ -121,7 +125,7 @@ func decodeClampedMessageIDs(raw string) ([]string, error) {
 	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
 		return nil, fmt.Errorf("decode clamped message ids: %w", err)
 	}
-	return normalizeClampedMessageIDs(nil, decoded), nil
+	return normalizeUniqueNonEmptyStrings(decoded), nil
 }
 
 func encodeClampedMessageIDs(ids []string) (string, error) {
@@ -142,10 +146,10 @@ func pruneClampedMessageIDs(
 	ids []string,
 	coveredRowID int64,
 ) ([]string, error) {
-	if len(ids) == 0 || coveredRowID <= 0 {
-		return ids, nil
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	covered := make(map[string]struct{})
+	uncovered := make(map[string]struct{}, len(ids))
 	const chunkSize = 500
 	for start := 0; start < len(ids); start += chunkSize {
 		end := min(start+chunkSize, len(ids))
@@ -160,19 +164,19 @@ func pruneClampedMessageIDs(
 			SELECT message_id
 			FROM messages
 			WHERE conversation_id = ?
-			  AND `+messageSeqExpr+` <= ?
+			  AND `+messageSeqExpr+` > ?
 			  AND message_id IN (`+placeholders+`)
 		`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var coveredID string
-			if scanErr := rows.Scan(&coveredID); scanErr != nil {
+			var keptID string
+			if scanErr := rows.Scan(&keptID); scanErr != nil {
 				_ = rows.Close()
 				return nil, scanErr
 			}
-			covered[coveredID] = struct{}{}
+			uncovered[keptID] = struct{}{}
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
 			_ = rows.Close()
@@ -182,12 +186,12 @@ func pruneClampedMessageIDs(
 			return nil, closeErr
 		}
 	}
-	if len(covered) == 0 {
-		return ids, nil
+	if len(uncovered) == 0 {
+		return nil, nil
 	}
-	kept := make([]string, 0, len(ids))
+	kept := make([]string, 0, len(uncovered))
 	for _, id := range ids {
-		if _, ok := covered[id]; !ok {
+		if _, ok := uncovered[id]; ok {
 			kept = append(kept, id)
 		}
 	}
@@ -217,7 +221,7 @@ func upsertReadCursor(
 	if err != nil {
 		return err
 	}
-	mergedClamped := normalizeClampedMessageIDs(existingClamped, cursor.ClampedMessageIDs)
+	mergedClamped := normalizeUniqueNonEmptyStrings(existingClamped, cursor.ClampedMessageIDs)
 	finalRowID := max(existingRowID, cursor.LastReadRowID)
 	mergedClamped, err = pruneClampedMessageIDs(ctx, tx, cursor.ConversationID, mergedClamped, finalRowID)
 	if err != nil {

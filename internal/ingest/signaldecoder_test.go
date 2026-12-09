@@ -1555,3 +1555,121 @@ func TestSignalSelfReadBackdatedGapAndMultipleClampedIDs(t *testing.T) {
 		t.Fatalf("after self-read 2 cursor = %+v, want both clamped IDs preserved", cur2)
 	}
 }
+
+func TestSignalSelfReadSameMillisecondOtherSenderRemainsUncovered(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-sig-same-ms.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.UnixMilli(1700000006000)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: signalDecoderAccountID, BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	devID := v2keys.LocalInstallationDeviceID(signalDecoderAccountID)
+	if err := store.UpsertDevice(sqlite.Device{
+		DeviceID: devID, AccountID: signalDecoderAccountID,
+		Kind: sqlite.DeviceKindLocalInstallation, State: sqlite.DeviceStateActive, IsCurrent: true,
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "conv-sig-grp-tie"
+	if err := store.UpsertConversation(sqlite.Conversation{
+		ConversationID: convID, AccountID: signalDecoderAccountID, RemoteConversationID: "signal:group:grp-tie",
+		Kind: sqlite.ConversationKindGroup, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sender := range []struct {
+		id, raw, norm string
+	}{
+		{"id-alice", "+15551110001", "+15551110001"},
+		{"id-bob", "+15551110002", "+15551110002"},
+	} {
+		if err := store.UpsertIdentity(sqlite.Identity{
+			IdentityID: sender.id, AccountID: signalDecoderAccountID, RawValue: sender.raw, CanonicalValue: sender.norm,
+			Kind: sqlite.IdentityKind("e164"), MetadataJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgRepo, err := sqlite.NewMessageRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sharedTS = 1700000005000
+	aliceID, bobID := "id-alice", "id-bob"
+	for _, msg := range []sqlite.Message{
+		{
+			MessageID: "msg-alice-tie", ConversationID: convID, AccountID: signalDecoderAccountID,
+			SenderIdentityID: &aliceID,
+			RemoteMessageID:  v2keys.SignalIncomingSourceID("signal:group:grp-tie", "+15551110001", sharedTS),
+			Direction:        sqlite.MessageDirectionIncoming, Body: "from alice", State: sqlite.MessageStateActive, OccurredAtMS: sharedTS,
+		},
+		{
+			MessageID: "msg-bob-tie", ConversationID: convID, AccountID: signalDecoderAccountID,
+			SenderIdentityID: &bobID,
+			RemoteMessageID:  v2keys.SignalIncomingSourceID("signal:group:grp-tie", "+15551110002", sharedTS),
+			Direction:        sqlite.MessageDirectionIncoming, Body: "from bob", State: sqlite.MessageStateActive, OccurredAtMS: sharedTS,
+		},
+	} {
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seqs, err := msgRepo.GetMessageRowIDs(context.Background(), []string{"msg-alice-tie", "msg-bob-tie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seqs["msg-alice-tie"] >= seqs["msg-bob-tie"] {
+		t.Fatalf("unexpected seq order: %+v", seqs)
+	}
+
+	reactRepo, err := sqlite.NewReactionRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store: store, Messages: msgRepo, Reactions: reactRepo, Logger: zerolog.Nop(),
+		Now:      func() time.Time { return now },
+		Decoders: []DecoderRegistration{{Codec: SignalJSONRPCCodec, Platform: bridge.PlatformSignal, Decoder: NewSignalDecoder()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":    signalSelf,
+			"timestamp": now.UnixMilli(),
+			"syncMessage": map[string]any{
+				"readMessages": []map[string]any{
+					{"senderNumber": "+15551110002", "timestamp": sharedTS},
+				},
+			},
+		},
+	})
+	rec := mustBuildSignalRecord(t, line)
+	const inboxID = "inbox-r6-tie"
+	if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: inboxID, AccountID: rec.AccountID, Generation: int64(rec.Generation),
+		DedupeKey: rec.DedupeKey, Codec: rec.Codec, CodecVersion: int64(rec.CodecVersion), Payload: rec.Payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.processRecord(context.Background(), inboxID, rec); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := store.GetReadCursor(devID, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.LastReadRowID >= seqs["msg-alice-tie"] || !reflect.DeepEqual(cur.ClampedMessageIDs, []string{"msg-bob-tie"}) {
+		t.Fatalf("cursor = %+v (aliceSeq=%d, bobSeq=%d), want LastReadRowID < %d and ClampedMessageIDs=[msg-bob-tie]", cur, seqs["msg-alice-tie"], seqs["msg-bob-tie"], seqs["msg-alice-tie"])
+	}
+}

@@ -656,33 +656,101 @@ func (r *MessageRepository) GetMinLiveIncomingSeq(
 
 // GetMinUncoveredLiveIncomingSeq returns the minimum monotonic ingest_seq of any
 // non-history incoming message in conversationID with monotonic seq > afterSeq
-// and occurred_at_ms > afterOccurredAtMS.
+// that is either strictly newer than afterOccurredAtMS or (when coveredMessageIDs
+// is non-empty) at afterOccurredAtMS with a message_id outside coveredMessageIDs.
 func (r *MessageRepository) GetMinUncoveredLiveIncomingSeq(
 	ctx context.Context,
 	conversationID string,
 	afterSeq int64,
 	afterOccurredAtMS int64,
+	coveredMessageIDs ...string,
 ) (minSeq int64, found bool, err error) {
 	if strings.TrimSpace(conversationID) == "" {
 		return 0, false, nil
 	}
-	var nullMinSeq sql.NullInt64
-	err = r.store.db.QueryRowContext(ctx, `
-		SELECT MIN(`+messageSeqExpr+`)
+	covered := normalizeUniqueNonEmptyStrings(coveredMessageIDs)
+	if len(covered) == 0 {
+		var nullMinSeq sql.NullInt64
+		err = r.store.db.QueryRowContext(ctx, `
+			SELECT MIN(`+messageSeqExpr+`)
+			FROM messages
+			WHERE conversation_id = ?
+			  AND direction = 'incoming'
+			  AND from_history_sync = 0
+			  AND occurred_at_ms > ?
+			  AND `+messageSeqExpr+` > ?
+		`, conversationID, afterOccurredAtMS, afterSeq).Scan(&nullMinSeq)
+		if err != nil {
+			return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
+		}
+		if !nullMinSeq.Valid {
+			return 0, false, nil
+		}
+		return nullMinSeq.Int64, true, nil
+	}
+	if len(covered) <= 500 {
+		placeholders := strings.Repeat("?,", len(covered)-1) + "?"
+		args := make([]any, 0, 4+len(covered))
+		args = append(args, conversationID, afterSeq, afterOccurredAtMS, afterOccurredAtMS)
+		for _, id := range covered {
+			args = append(args, id)
+		}
+		var nullMinSeq sql.NullInt64
+		err = r.store.db.QueryRowContext(ctx, `
+			SELECT MIN(`+messageSeqExpr+`)
+			FROM messages
+			WHERE conversation_id = ?
+			  AND direction = 'incoming'
+			  AND from_history_sync = 0
+			  AND `+messageSeqExpr+` > ?
+			  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND message_id NOT IN (`+placeholders+`)))
+		`, args...).Scan(&nullMinSeq)
+		if err != nil {
+			return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
+		}
+		if !nullMinSeq.Valid {
+			return 0, false, nil
+		}
+		return nullMinSeq.Int64, true, nil
+	}
+	coveredSet := make(map[string]struct{}, len(covered))
+	for _, id := range covered {
+		coveredSet[id] = struct{}{}
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT message_id, occurred_at_ms, `+messageSeqExpr+`
 		FROM messages
 		WHERE conversation_id = ?
 		  AND direction = 'incoming'
 		  AND from_history_sync = 0
-		  AND occurred_at_ms > ?
 		  AND `+messageSeqExpr+` > ?
-	`, conversationID, afterOccurredAtMS, afterSeq).Scan(&nullMinSeq)
+		  AND occurred_at_ms >= ?
+		ORDER BY `+messageSeqExpr+` ASC
+	`, conversationID, afterSeq, afterOccurredAtMS)
 	if err != nil {
 		return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
 	}
-	if !nullMinSeq.Valid {
-		return 0, false, nil
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id         string
+			occurredAt int64
+			seq        int64
+		)
+		if scanErr := rows.Scan(&id, &occurredAt, &seq); scanErr != nil {
+			return 0, false, fmt.Errorf("scan min uncovered live incoming seq for conversation %q: %w", conversationID, scanErr)
+		}
+		if occurredAt > afterOccurredAtMS {
+			return seq, true, nil
+		}
+		if _, ok := coveredSet[id]; !ok {
+			return seq, true, nil
+		}
 	}
-	return nullMinSeq.Int64, true, nil
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return 0, false, fmt.Errorf("iterate min uncovered live incoming seq for conversation %q: %w", conversationID, rowsErr)
+	}
+	return 0, false, nil
 }
 
 // ListMessagesByConversationAfter returns an oldest-first page after the

@@ -132,10 +132,11 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeDrafts})] = StreamEvent{Type: EventTypeDrafts}
 	s.order = append(s.order, EventTypeConversations, streamEventKey(StreamEvent{Type: EventTypeMessages}), streamEventKey(StreamEvent{Type: EventTypeDrafts}))
+	avail := max(0, subscriberMaxPending-len(s.order))
+	if len(failedReceipts) > avail {
+		failedReceipts = failedReceipts[len(failedReceipts)-avail:]
+	}
 	for _, evt := range failedReceipts {
-		if len(s.order) >= subscriberMaxPending {
-			break
-		}
 		key := streamEventKey(evt)
 		if _, exists := s.pending[key]; !exists {
 			s.order = append(s.order, key)

@@ -1082,28 +1082,64 @@ func (a *App) storeCatchUpMessages(
 		if localLatestID != "" && msg.GetMessageID() == localLatestID {
 			localIdx = i
 		}
-		if client.MessageIsFromMe(msg) {
-			lastOutIdx = i
-			continue
-		}
 		if db.IsEmptyStubMessage(a.buildBackfillDBMessage(msg, false)) {
 			isStub[i] = true
+			continue
+		}
+		if client.MessageIsFromMe(msg) {
+			lastOutIdx = i
 			continue
 		}
 		lastInIdx = i
 	}
 
-	for i, msg := range ordered {
-		fromHistorySync := true
-		if msg != nil && !client.MessageIsFromMe(msg) && !isStub[i] && i > lastOutIdx {
-			if localLatestTS == 0 {
-				fromHistorySync = i != lastInIdx
-			} else if localIdx >= 0 {
-				fromHistorySync = i <= localIdx
-			} else {
-				fromHistorySync = msg.GetTimestamp()/1000 <= localLatestTS
+	markLive := make([]bool, len(ordered))
+	if localLatestTS == 0 {
+		if lastInIdx > lastOutIdx && lastInIdx >= 0 {
+			markLive[lastInIdx] = true
+		}
+	} else {
+		seenExisting := false
+		markedAny := false
+		lastUnstoredInIdx := -1
+		for i, msg := range ordered {
+			if isStub[i] {
+				continue
+			}
+			aboveBoundary := false
+			if i > lastOutIdx && !client.MessageIsFromMe(msg) {
+				if localIdx >= 0 {
+					aboveBoundary = i > localIdx
+				} else {
+					aboveBoundary = msg.GetTimestamp()/1000 > localLatestTS
+				}
+			}
+			exists := false
+			if !aboveBoundary {
+				if existing, err := a.Store.GetMessageByID(msg.GetMessageID()); err == nil && existing != nil {
+					exists = true
+				}
+			}
+			if exists {
+				seenExisting = true
+			}
+			if client.MessageIsFromMe(msg) || i <= lastOutIdx {
+				continue
+			}
+			if aboveBoundary || (!exists && seenExisting) {
+				markLive[i] = true
+				markedAny = true
+			} else if !exists {
+				lastUnstoredInIdx = i
 			}
 		}
+		if !markedAny && lastUnstoredInIdx > lastOutIdx {
+			markLive[lastUnstoredInIdx] = true
+		}
+	}
+
+	for i, msg := range ordered {
+		fromHistorySync := !markLive[i]
 		catchUp.storeMessageWithHistoryFlag(convID, conv, msg, fromHistorySync)
 	}
 }
