@@ -8,11 +8,84 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 )
+
+const mediaWriteChunkSize = 1 << 20
+
+var mediaWriteIdleTimeout = 30 * time.Second
+
+type writeDeadlineResponseWriter struct {
+	http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func wrapWriteDeadlineResponseWriter(w http.ResponseWriter, timeout time.Duration) (http.ResponseWriter, func()) {
+	if w == nil || timeout <= 0 {
+		return w, func() {}
+	}
+	rc := http.NewResponseController(w)
+	dw := &writeDeadlineResponseWriter{
+		ResponseWriter: w,
+		rc:             rc,
+		timeout:        timeout,
+	}
+	return dw, func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+}
+
+func (w *writeDeadlineResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *writeDeadlineResponseWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > mediaWriteChunkSize {
+			chunk = chunk[:mediaWriteChunkSize]
+		}
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
+		n, err := w.ResponseWriter.Write(chunk)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
+func writeCompatBufferedMediaResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	compatCache *media.VideoCompatCache,
+	data []byte,
+	filename, declaredMIME string,
+) {
+	if compatCache != nil && len(data) > 0 {
+		ctx := context.Background()
+		if r != nil {
+			ctx = r.Context()
+		}
+		releaseResp, err := compatCache.AcquireBufferedResponse(ctx)
+		if err != nil {
+			writeVideoCompatError(w, err)
+			return
+		}
+		defer releaseResp()
+	}
+	dw, clearDeadline := wrapWriteDeadlineResponseWriter(w, mediaWriteIdleTimeout)
+	defer clearDeadline()
+	writeMediaResponse(dw, r, data, filename, declaredMIME)
+}
 
 type legacyMediaHTTPStatusError struct {
 	status int
@@ -236,7 +309,7 @@ func serveLegacyMediaWithCompat(
 	compatCache *media.VideoCompatCache,
 	msg *db.Message,
 	fetchFn func(context.Context, int64, bool) (legacyMediaFetchResult, error),
-	streamOversizeFn func(http.ResponseWriter, *http.Request),
+	streamOversizeFn func(http.ResponseWriter, *http.Request, func()),
 ) {
 	compatMode := videoCompatModeFromRequest(r)
 	if compatMode == media.VideoCompatNone || compatCache == nil {
@@ -390,8 +463,10 @@ func serveLegacyMediaWithCompat(
 					writeVideoCompatError(w, acqErr)
 					return
 				}
-				defer releaseFetch()
-				streamOversizeFn(w, r)
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(releaseFetch) }
+				defer release()
+				streamOversizeFn(w, r, release)
 				return
 			}
 			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, nil)
@@ -422,7 +497,9 @@ func serveLegacyMediaWithCompat(
 		return
 	}
 	if resolved.RawData != nil {
-		writeMediaResponse(w, r, resolved.RawData, "", resolved.MIME)
+		rawData := resolved.RawData
+		resolved.RawData = nil
+		writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", resolved.MIME)
 		return
 	}
 	if compatMode == media.VideoCompatH264 {
@@ -437,15 +514,17 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, acqErr)
 		return
 	}
-	defer releaseFetch()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(releaseFetch) }
+	defer release()
 	fetched, err := fetchFn(r.Context(), maxInput, true)
 	if err != nil {
 		if errors.Is(err, media.ErrTooLarge) {
 			if streamOversizeFn != nil {
-				streamOversizeFn(w, r)
+				streamOversizeFn(w, r, release)
 				return
 			}
-			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, func() {})
+			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, release)
 			return
 		}
 		writeVideoCompatError(w, err)
@@ -457,14 +536,17 @@ func serveLegacyMediaWithCompat(
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
-		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType)
+		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType, release)
 		return
 	}
+	release()
 	mimeType := fetched.mimeType
 	if mimeType == "" && msg != nil {
 		mimeType = msg.MimeType
 	}
-	writeMediaResponse(w, r, fetched.data, "", mimeType)
+	rawData := fetched.data
+	fetched.data = nil
+	writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", mimeType)
 }
 
 func serveLegacyOriginalUncapped(
@@ -477,20 +559,25 @@ func serveLegacyOriginalUncapped(
 	compatMode media.VideoCompatMode,
 	heldRelease func(),
 ) {
-	release := heldRelease
-	if release == nil && compatCache != nil {
+	rawRelease := heldRelease
+	if rawRelease == nil && compatCache != nil {
 		var acqErr error
-		release, acqErr = compatCache.AcquireLegacyFetch(r.Context())
+		rawRelease, acqErr = compatCache.AcquireLegacyFetch(r.Context())
 		if acqErr != nil {
 			writeVideoCompatError(w, acqErr)
 			return
 		}
 	}
-	if release != nil {
-		// Hold the permit through hashing, .orig persistence, and response
-		// write/spooling so slow HTTP readers cannot stack unbounded buffers.
-		defer release()
+	var releaseOnce sync.Once
+	release := func() {
+		if rawRelease != nil {
+			releaseOnce.Do(rawRelease)
+		}
 	}
+	// Hold the fetch permit across download, spooling, and .orig cache persistence,
+	// and release it before writing the HTTP response so slow players cannot starve new fetches.
+	defer release()
+
 	fetched, err := fetchFn(r.Context(), -1, false)
 	if err != nil {
 		if fetched.oversizeStream != nil {
@@ -505,7 +592,7 @@ func serveLegacyOriginalUncapped(
 	}
 	if fetched.oversizeStream != nil {
 		defer fetched.oversizeStream.Close()
-		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType)
+		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType, release)
 		return
 	}
 	if compatCache != nil && compatMode == media.VideoCompatAuto &&
@@ -516,10 +603,19 @@ func serveLegacyOriginalUncapped(
 			sourceHash := media.HashBytesSHA256(fetched.data)
 			if storeErr := compatCache.StoreLegacyRaw(sourceHash, fetched.data); storeErr == nil {
 				compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+				if pinned, ok := compatCache.OpenCachedOrig(sourceHash, resolvedMIME); ok && pinned.File != nil {
+					fetched.data = nil
+					release()
+					writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+					return
+				}
 			}
 		}
 	}
-	writeMediaResponse(w, r, fetched.data, "", mimeType)
+	release()
+	rawData := fetched.data
+	fetched.data = nil
+	writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", mimeType)
 }
 
 func serveSeekableOversizeStream(
@@ -528,9 +624,21 @@ func serveSeekableOversizeStream(
 	prefix []byte,
 	rest io.Reader,
 	declaredMIME string,
+	onSpoolDone func(),
 ) {
+	var spoolOnce sync.Once
+	finishSpool := func() {
+		if c, ok := rest.(io.Closer); ok {
+			_ = c.Close()
+		}
+		if onSpoolDone != nil {
+			spoolOnce.Do(onSpoolDone)
+		}
+	}
+
 	tmp, err := os.CreateTemp("", "openmessage-media-stream-*")
 	if err != nil {
+		defer finishSpool()
 		var sniff [512]byte
 		sniffN := copy(sniff[:], prefix)
 		var mr io.Reader
@@ -553,7 +661,9 @@ func serveSeekableOversizeStream(
 		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, "")
 		w.Header().Set("Accept-Ranges", "none")
 		if r == nil || r.Method != http.MethodHead {
-			_, _ = io.Copy(w, mr)
+			dw, clearDeadline := wrapWriteDeadlineResponseWriter(w, mediaWriteIdleTimeout)
+			defer clearDeadline()
+			_, _ = io.Copy(dw, mr)
 		}
 		return
 	}
@@ -568,6 +678,7 @@ func serveSeekableOversizeStream(
 		n, wErr := tmp.Write(prefix)
 		totalSize += int64(n)
 		if wErr != nil {
+			finishSpool()
 			httpError(w, "buffer media stream: "+wErr.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -576,10 +687,14 @@ func serveSeekableOversizeStream(
 		copied, copyErr := io.Copy(tmp, rest)
 		totalSize += copied
 		if copyErr != nil {
+			finishSpool()
 			httpError(w, "read media stream: "+copyErr.Error(), http.StatusBadGateway)
 			return
 		}
 	}
+	// Upstream spool is complete: close the remote stream and release the fetch
+	// permit before serving the spooled temp file so paused players never block fetches.
+	finishSpool()
 	var sniff [512]byte
 	sniffN, readErr := tmp.ReadAt(sniff[:], 0)
 	if readErr != nil && !errors.Is(readErr, io.EOF) {

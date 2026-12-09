@@ -71,11 +71,13 @@ const (
 	defaultVideoCompatMaxRefs    = 512
 	defaultVideoCompatMaxPass    = 1024
 	defaultMaxOutputBytes        = 128 << 20
-	maxConcurrentVideoTranscodes = 2
-	maxQueuedVideoJobs           = 8
-	maxConcurrentLegacyFetches   = 4
-	maxQueuedLegacyFetches       = 16
-	workerWaitTimeout            = 15 * time.Second
+	maxConcurrentVideoTranscodes   = 2
+	maxQueuedVideoJobs             = 8
+	maxConcurrentLegacyFetches     = 4
+	maxQueuedLegacyFetches         = 16
+	maxConcurrentBufferedResponses = 4
+	maxQueuedBufferedResponses     = 16
+	workerWaitTimeout              = 15 * time.Second
 	videoProbeTimeout            = 15 * time.Second
 	videoTranscodeTimeout        = 120 * time.Second
 	maxProbeStdoutBytes          = 256 << 10
@@ -238,6 +240,8 @@ type VideoCompatCache struct {
 	queuedJobs  atomic.Int32
 	fetchSem    chan struct{}
 	queuedFetch atomic.Int32
+	respSem     chan struct{}
+	queuedResp  atomic.Int32
 
 	pruneMu sync.Mutex
 	mu      sync.RWMutex
@@ -268,6 +272,7 @@ func NewVideoCompatCache(dir string) *VideoCompatCache {
 		maxOutputBytes: maxOut,
 		sem:            make(chan struct{}, maxConcurrentVideoTranscodes),
 		fetchSem:       make(chan struct{}, maxConcurrentLegacyFetches),
+		respSem:        make(chan struct{}, maxConcurrentBufferedResponses),
 		passthrough:    make(map[string]struct{}),
 		hashETags:      make(map[string]string),
 		variantFiles:   make(map[string]string),
@@ -1381,6 +1386,12 @@ func (c *VideoCompatCache) openPinnedImmutableMP4(dir, baseName, outETag string,
 	return VideoCompatResult{}, false
 }
 
+// OpenCachedOrig opens an independent pinned descriptor for an already-cached
+// .orig payload when present and non-empty.
+func (c *VideoCompatCache) OpenCachedOrig(sourceHash, mime string) (VideoCompatResult, bool) {
+	return c.openCachedOrig(sourceHash, mime)
+}
+
 func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatResult, bool) {
 	if c == nil || !isValidSHA256Hex(sourceHash) {
 		return VideoCompatResult{}, false
@@ -1420,18 +1431,21 @@ func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatR
 	return VideoCompatResult{}, false
 }
 
-func hashRegularFileSHA256(cacheDir, baseName string) (string, int64, error) {
-	f, _, err := openRegularNoSymlink(cacheDir, baseName)
+func hashRegularFileSHA256(cacheDir, baseName string) (string, os.FileInfo, error) {
+	f, info, err := openRegularNoSymlink(cacheDir, baseName)
 	if err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
 	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	if n != info.Size() {
+		return "", nil, io.ErrUnexpectedEOF
+	}
+	return hex.EncodeToString(h.Sum(nil)), info, nil
 }
 
 func (c *VideoCompatCache) publishCacheTempFile(
@@ -1439,14 +1453,28 @@ func (c *VideoCompatCache) publishCacheTempFile(
 	expectedSize int64,
 	verifyExistingHash bool,
 ) (bool, error) {
+	var preInfo os.FileInfo
+	var preHashMatched bool
+	if verifyExistingHash {
+		if existingHash, info, hErr := hashRegularFileSHA256(cacheDir, finalBase); hErr == nil &&
+			info.Size() == expectedSize && existingHash == expectedHash {
+			preInfo = info
+			preHashMatched = true
+		}
+	}
+
 	c.pruneMu.Lock()
 	defer c.pruneMu.Unlock()
 
 	if verifyExistingHash {
-		if existingHash, existingSize, hErr := hashRegularFileSHA256(cacheDir, finalBase); hErr == nil &&
-			existingSize == expectedSize && existingHash == expectedHash {
-			_ = os.Remove(tmpPath)
-			return true, nil
+		if preHashMatched {
+			if f, curInfo, err := openRegularNoSymlink(cacheDir, finalBase); err == nil {
+				_ = f.Close()
+				if os.SameFile(preInfo, curInfo) && curInfo.Size() == expectedSize {
+					_ = os.Remove(tmpPath)
+					return true, nil
+				}
+			}
 		}
 	} else if f, info, err := openRegularNoSymlink(cacheDir, finalBase); err == nil {
 		_ = f.Close()
@@ -1709,22 +1737,18 @@ func (c *VideoCompatCache) StoreLegacyRef(refKey string, mode VideoCompatMode, s
 	}
 }
 
-// AcquireLegacyFetch bounds concurrent legacy transport media downloads.
-func (c *VideoCompatCache) AcquireLegacyFetch(ctx context.Context) (func(), error) {
-	if c == nil {
-		return func() {}, nil
-	}
-	if c.queuedFetch.Add(1) > maxQueuedLegacyFetches {
-		c.queuedFetch.Add(-1)
+func acquirePermit(ctx context.Context, sem chan struct{}, queued *atomic.Int32, maxQueued int32) (func(), error) {
+	if queued.Add(1) > maxQueued {
+		queued.Add(-1)
 		return nil, ErrVideoTranscodeBusy
 	}
-	defer c.queuedFetch.Add(-1)
+	defer queued.Add(-1)
 
 	waitCtx, cancel := context.WithTimeout(ctx, workerWaitTimeout)
 	defer cancel()
 	select {
-	case c.fetchSem <- struct{}{}:
-		return func() { <-c.fetchSem }, nil
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
 	case <-waitCtx.Done():
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -1733,24 +1757,25 @@ func (c *VideoCompatCache) AcquireLegacyFetch(ctx context.Context) (func(), erro
 	}
 }
 
-func (c *VideoCompatCache) acquireWorkerSlot(ctx context.Context) (func(), error) {
-	if c.queuedJobs.Add(1) > maxQueuedVideoJobs {
-		c.queuedJobs.Add(-1)
-		return nil, ErrVideoTranscodeBusy
+// AcquireLegacyFetch bounds concurrent legacy transport media downloads.
+func (c *VideoCompatCache) AcquireLegacyFetch(ctx context.Context) (func(), error) {
+	if c == nil {
+		return func() {}, nil
 	}
-	defer c.queuedJobs.Add(-1)
+	return acquirePermit(ctx, c.fetchSem, &c.queuedFetch, maxQueuedLegacyFetches)
+}
 
-	waitCtx, cancel := context.WithTimeout(ctx, workerWaitTimeout)
-	defer cancel()
-	select {
-	case c.sem <- struct{}{}:
-		return func() { <-c.sem }, nil
-	case <-waitCtx.Done():
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, ErrVideoTranscodeBusy
+// AcquireBufferedResponse bounds concurrent uncached in-memory media responses
+// independently of legacy fetch permits so slow HTTP readers cannot starve fetches.
+func (c *VideoCompatCache) AcquireBufferedResponse(ctx context.Context) (func(), error) {
+	if c == nil {
+		return func() {}, nil
 	}
+	return acquirePermit(ctx, c.respSem, &c.queuedResp, maxQueuedBufferedResponses)
+}
+
+func (c *VideoCompatCache) acquireWorkerSlot(ctx context.Context) (func(), error) {
+	return acquirePermit(ctx, c.sem, &c.queuedJobs, maxQueuedVideoJobs)
 }
 
 // DoLegacyRef coalesces concurrent legacy v1 attachment fetches/transcodes for
@@ -2058,7 +2083,11 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, fmt.Errorf("%w: %v", ErrVideoTranscodeFailed, err)
 	}
 
-	outETag, outSize, err := hashRegularFileSHA256(cacheDir, filepath.Base(outPath))
+	outETag, outFileInfo, err := hashRegularFileSHA256(cacheDir, filepath.Base(outPath))
+	var outSize int64
+	if err == nil && outFileInfo != nil {
+		outSize = outFileInfo.Size()
+	}
 	if err != nil || outSize <= 0 || outSize > outBudgetCap || outSize > c.maxOutputBytes || outSize > c.maxBytes {
 		if mode == VideoCompatAuto {
 			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil

@@ -983,4 +983,22 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 		t.Fatalf("expected regular file after replacing symlink, mode=%v err=%v", linfo, err)
 	}
+
+	// 3. publishCacheTempFile hashes existing target before acquiring pruneMu, then reuses matching inode.
+	reuseBase := HashBytesSHA256([]byte("reuse-orig")) + ".orig"
+	reusePath := filepath.Join(dir, reuseBase)
+	if err := os.WriteFile(reusePath, goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpReuse := filepath.Join(dir, ".compat-orig-reuse.tmp")
+	if err := os.WriteFile(tmpReuse, goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reusedMatch, err := c.publishCacheTempFile(dir, tmpReuse, reuseBase, goodETag, int64(len(goodPayload)), true)
+	if err != nil || !reusedMatch {
+		t.Fatalf("publishCacheTempFile(match) = (%v, %v), want (true, nil)", reusedMatch, err)
+	}
+	if _, statErr := os.Stat(tmpReuse); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp file removed on reuse, statErr=%v", statErr)
+	}
 }
