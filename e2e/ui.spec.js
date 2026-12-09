@@ -6205,8 +6205,81 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     goHitId: 'schedule-custom-go',
   });
 
-  // Sending via text/media or GIF closes #schedule-custom if open.
+  // Narrow short viewport (340x360) with visible connection banner + 4-line draft keeps #compose-accessories non-zero so #reply-close and #schedule-custom-go remain reachable.
+  await page.setViewportSize({ width: 340, height: 360 });
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await page.locator('#compose-input').fill('Line 1\nLine 2\nLine 3\nLine 4');
+  await expect.poll(async () => page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
+    const close = document.querySelector('#reply-close').getBoundingClientRect();
+    const hitGo = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
+    const hitClose = document.elementFromPoint(close.left + close.width / 2, close.top + close.height / 2);
+    return {
+      accHeightOK: acc.height >= 48,
+      closeVisibleOK: close.height >= 16 && close.width >= 16,
+      goInsideAccOK: go.top >= acc.top - 1 && go.bottom <= acc.bottom + 1,
+      goHitId: hitGo ? hitGo.id : '',
+      closeHitId: hitClose ? hitClose.id : '',
+    };
+  })).toMatchObject({
+    accHeightOK: true,
+    closeVisibleOK: true,
+    goInsideAccOK: true,
+    goHitId: 'schedule-custom-go',
+  });
+  await page.locator('#compose-accessories').evaluate(el => { el.scrollTop = 0; });
+  await expect(page.locator('#reply-close')).toBeVisible();
+  await page.locator('#reply-close').click();
+  await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+  await page.locator('#attach-remove').click();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+
+  // Ultra-short (<210px) viewport places schedule menu without overlapping #schedule-btn.
+  await page.setViewportSize({ width: 340, height: 200 });
+  await page.locator('#schedule-btn').click();
+  await expect(page.locator('#context-menu')).toBeVisible();
+  const shortMenuPos = await page.evaluate(() => {
+    const menu = document.querySelector('#context-menu').getBoundingClientRect();
+    const sched = document.querySelector('#schedule-btn').getBoundingClientRect();
+    const separated = menu.bottom <= sched.top + 1
+      || menu.top >= sched.bottom - 1
+      || menu.right <= sched.left + 1
+      || menu.left >= sched.right - 1;
+    return {
+      menuTopOK: menu.top >= 0,
+      menuBottomOK: menu.bottom <= window.innerHeight + 1,
+      menuLeftOK: menu.left >= 0,
+      menuRightOK: menu.right <= window.innerWidth + 1,
+      noButtonOverlap: separated,
+    };
+  });
+  expect(shortMenuPos).toEqual({
+    menuTopOK: true,
+    menuBottomOK: true,
+    menuLeftOK: true,
+    menuRightOK: true,
+    noButtonOverlap: true,
+  });
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#context-menu')).toBeHidden();
+
+  // Sending via text/media or GIF leaves #schedule-custom open when enqueue fails, and closes it after enqueue succeeds.
   await page.setViewportSize({ width: 340, height: 760 });
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.evaluate(() => {
+    window.__origMathRandom = Math.random;
+    Math.random = () => {
+      Math.random = window.__origMathRandom;
+      delete window.__origMathRandom;
+      throw new Error('Injected enqueue failure');
+    };
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
 
@@ -6216,6 +6289,18 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await page.evaluate(() => {
+    window.__origMathRandom = Math.random;
+    Math.random = () => {
+      Math.random = window.__origMathRandom;
+      delete window.__origMathRandom;
+      throw new Error('Injected GIF enqueue failure');
+    };
+  });
+  await page.locator('#compose-gif-grid .gif-tile').first().click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
@@ -6315,7 +6400,26 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     };
   })).toEqual({ paneOverflow: 0, draftPresent: true, draftClipped: false });
 
-  // Switching conversations clears open emoji picker and custom schedule strip.
+  // Opening Contacts over an open #schedule-custom closes only Contacts on the first Escape press.
+  await page.setViewportSize({ width: 960, height: 720 });
+  await page.locator('#compose-input').fill('Schedule before contacts');
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#contacts-btn').click();
+  await expect(page.locator('#contacts-overlay')).toHaveClass(/show/);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#contacts-overlay')).not.toHaveClass(/show/);
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+  await expect(page.locator('#schedule-btn')).toBeFocused();
+
+  // Reopen #schedule-custom and emoji picker, then switch conversations to verify both clear.
+  await page.setViewportSize({ width: 340, height: 760 });
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-emoji-btn').click();
   await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
   await page.locator('#chat-back-btn').click();
@@ -6326,6 +6430,7 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
 });
 
 test('GIF picker search supersedes slow trending request and cancels across thread switches', async ({ page }) => {
+  let whatsappGifSend = true;
   await page.route('**/api/status', route => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -6334,7 +6439,7 @@ test('GIF picker search supersedes slow trending request and cancels across thre
       google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
       whatsapp: { connected: true, paired: true },
       signal: { connected: true, paired: true },
-      capabilities: { whatsapp: { send_gif: true, animated_webp: false } },
+      capabilities: { whatsapp: { send_gif: whatsappGifSend, animated_webp: false } },
     }),
   }));
 
@@ -6344,8 +6449,14 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   const catsGate = new Promise(resolve => { releaseCats = resolve; });
   let releaseSlowCheck;
   const slowCheckGate = new Promise(resolve => { releaseSlowCheck = resolve; });
+  let releaseAbortPage2;
+  const abortPage2Gate = new Promise(resolve => { releaseAbortPage2 = resolve; });
   let dogsCalls = 0;
+  let catsCalls = 0;
   let failPuppiesOnce = true;
+  let failAppendPage2Once = true;
+  let appendAbortPage2Calls = 0;
+  let rafClosePage2Calls = 0;
   await page.route(/\/api\/gifs(?:\/trending)?\?/, async route => {
     const reqUrl = new URL(route.request().url());
     const url = reqUrl.href;
@@ -6377,10 +6488,27 @@ test('GIF picker search supersedes slow trending request and cancels across thre
     }
     if (url.includes('q=appendfail')) {
       if (reqUrl.searchParams.get('page') === '2') {
+        if (failAppendPage2Once) {
+          failAppendPage2Once = false;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Page 2 backend error' }),
+          });
+          return;
+        }
         await route.fulfill({
-          status: 500,
+          status: 200,
           contentType: 'application/json',
-          body: JSON.stringify({ error: 'Page 2 backend error' }),
+          body: JSON.stringify({
+            has_more: false,
+            results: [{
+              title: 'Append Page 2',
+              preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+              url: 'https://media.klipy.com/fake/page2.gif',
+              mime_type: 'image/gif',
+            }],
+          }),
         });
         return;
       }
@@ -6393,6 +6521,62 @@ test('GIF picker search supersedes slow trending request and cancels across thre
             title: 'Append Page 1',
             preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
             url: 'https://media.klipy.com/fake/page1.gif',
+            mime_type: 'image/gif',
+          }],
+        }),
+      });
+      return;
+    }
+    if (url.includes('q=appendabort')) {
+      if (reqUrl.searchParams.get('page') === '2') {
+        appendAbortPage2Calls += 1;
+        if (appendAbortPage2Calls === 1) {
+          await abortPage2Gate;
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            has_more: false,
+            results: [{
+              title: 'Append Abort Page 2',
+              preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+              url: 'https://media.klipy.com/fake/abort-page2.gif',
+              mime_type: 'image/gif',
+            }],
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          has_more: true,
+          results: [{
+            title: 'Append Abort Page 1',
+            preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+            url: 'https://media.klipy.com/fake/abort-page1.gif',
+            mime_type: 'image/gif',
+          }],
+        }),
+      });
+      return;
+    }
+    if (url.includes('q=rafclose')) {
+      if (reqUrl.searchParams.get('page') === '2') {
+        rafClosePage2Calls += 1;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          has_more: true,
+          results: [{
+            title: 'RAF Page 1',
+            preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+            url: 'https://media.klipy.com/fake/raf-page1.gif',
             mime_type: 'image/gif',
           }],
         }),
@@ -6416,6 +6600,7 @@ test('GIF picker search supersedes slow trending request and cancels across thre
       return;
     }
     if (url.includes('q=cats')) {
+      catsCalls += 1;
       await catsGate;
     }
     if (url.includes('q=slowcheck')) {
@@ -6449,9 +6634,8 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
   expect(dogsCalls).toBe(1);
 
-  // Switching threads during the 500ms debounce clears stale search input & results.
+  // Switching threads during the 500ms debounce clears stale search input & results without firing q=cats.
   await page.locator('#compose-gif-search').fill('cats');
-  await page.waitForTimeout(80);
   await page.locator('#conversation-list .convo-name').getByText('Marcus Johnson', { exact: true }).first().click();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
 
@@ -6460,10 +6644,12 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
   await expect(page.locator('#compose-gif-search')).toHaveValue('');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+  expect(catsCalls).toBe(0);
 
   // Start an in-flight search, switch threads before it finishes, and confirm aborted response stays silent.
   await page.locator('#compose-gif-search').fill('cats');
   await page.waitForRequest(req => req.url().includes('q=cats'));
+  await expect.poll(() => catsCalls).toBe(1);
   await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
   releaseCats();
@@ -6487,20 +6673,86 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
   await expect(page.locator('#compose-gif-status')).toBeHidden();
 
-  // Page-2 pagination failure surfaces in #compose-gif-load-status and clears cleanly on reopen or new search.
+  // Page-2 pagination failure surfaces in #compose-gif-load-status and resumes cleanly on reopen.
+  // Switching threads or closing before the rAF autofill tick must not fetch page 2 in the background or poison reopen.
+  await page.locator('#conversation-list .convo-name').getByText('Weekend Hiking Group', { exact: true }).first().click();
+  await page.locator('#compose-gif-btn').click();
   await page.locator('#compose-gif-search').fill('appendfail');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 1"]')).toBeVisible();
   await expect(page.locator('#compose-gif-load-status')).toContainText('Page 2 backend error');
   await expect(page.locator('#compose-gif-status')).toBeHidden();
+
+  // Status refresh updating WhatsApp GIF capability repaints tiles and banner even while page-2 error is visible.
+  whatsappGifSend = false;
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/status') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
+  await expect(page.locator('#compose-gif-load-status')).toContainText('Page 2 backend error');
+  await expect(page.locator('#compose-gif-status')).toContainText('FFmpeg is required');
+  const waAppendTile = page.locator('#compose-gif-grid .gif-tile[aria-label^="Append Page 1"]');
+  await expect(waAppendTile).toHaveClass(/is-unavailable/);
+  await expect(waAppendTile).toHaveAttribute('aria-disabled', 'true');
+  whatsappGifSend = true;
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/status') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
+  await expect(page.locator('#compose-gif-status')).toBeHidden();
+
   await page.keyboard.press('Escape');
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
   await expect(page.locator('#compose-gif-status')).toBeHidden();
-  await expect(page.locator('#compose-gif-load-status')).not.toContainText('Page 2 backend error');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 1"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 2"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-load-status')).not.toContainText('Page 2 backend error');
+
+  // Closing mid-page-2 request resumes pagination on reopen when page 1 fits without scrollbars.
+  const page2Inflight = page.waitForRequest(req => req.url().includes('q=appendabort') && req.url().includes('page=2'));
+  await page.locator('#compose-gif-search').fill('appendabort');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 1"]')).toBeVisible();
+  await page2Inflight;
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  releaseAbortPage2();
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 1"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 2"]')).toBeVisible();
+
+  // Pending rAF autofill queued right before closing or switching threads must not fire page 2 or restore stale search results.
+  await page.evaluate(() => {
+    window.__deferredGifRafCallbacks = [];
+    window.__origGifTestRAF = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb) => {
+      window.__deferredGifRafCallbacks.push(cb);
+      return window.__deferredGifRafCallbacks.length;
+    };
+  });
+  await page.locator('#compose-gif-search').fill('rafclose');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="RAF Page 1"]')).toBeVisible();
+  await page.locator('#compose-gif-search').fill('cats');
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
+  await page.evaluate(() => {
+    const cbs = window.__deferredGifRafCallbacks || [];
+    window.requestAnimationFrame = window.__origGifTestRAF;
+    delete window.__origGifTestRAF;
+    delete window.__deferredGifRafCallbacks;
+    cbs.forEach(cb => cb(performance.now()));
+  });
+  await page.waitForTimeout(50);
+  expect(rafClosePage2Calls).toBe(0);
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-search')).toHaveValue('');
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+
   await page.locator('#compose-gif-search').fill('dogs');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
+  failAppendPage2Once = true;
   await page.locator('#compose-gif-search').fill('appendfail');
   await expect(page.locator('#compose-gif-load-status')).toContainText('Page 2 backend error');
   await page.locator('#compose-gif-search').fill('slowcheck');
