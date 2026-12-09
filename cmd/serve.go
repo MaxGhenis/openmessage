@@ -539,6 +539,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
 	// incremental), plus Signal Desktop's belt-and-suspenders 30m full rescan.
 	// Both respect OPENMESSAGES_DISABLE_LOCAL_IMPORT, sandbox mode, and demo mode.
+	imessageSync := &imessageSyncScheduler{}
 	localImports := &localImportRunner{
 		policy:           app.LocalImportPolicyFromEnv(),
 		sandboxed:        app.Sandboxed(),
@@ -568,7 +569,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 			}).ImportFromDB(a.Store)
 		},
 		importIMessage: func() (*importer.ImportResult, error) {
-			return (&importer.IMessage{MyName: identityName}).ImportFromDB(a.Store)
+			incremental := imessageSync.shouldUseIncremental()
+			result, err := (&importer.IMessage{
+				MyName:      identityName,
+				Incremental: incremental,
+			}).ImportFromDB(a.Store)
+			if err == nil && !incremental {
+				imessageSync.recordFullSync()
+			}
+			return result, err
 		},
 		publish: func() {
 			events.PublishConversations()
@@ -576,17 +585,38 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		},
 	}
 
+	localImportCtx, stopLocalImports := context.WithCancel(context.Background())
+	var localImportWG sync.WaitGroup
+	defer func() {
+		stopLocalImports()
+		if !waitForWaitGroup(&localImportWG, localImportStopTimeout) {
+			logger.Warn().Msg("Timed out waiting for local import loops to stop; continuing shutdown")
+		}
+	}()
+
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
 	// recover() so a panic from one bad row (corrupt iMessage chat.db entry,
 	// nil map in an importer, etc.) can't take down the entire backend — we
 	// just log, skip this tick, and try again next interval.
 	if transports && localImports.shouldStartIncremental() {
+		localImportWG.Add(1)
 		go func() {
+			defer localImportWG.Done()
+			select {
+			case <-localImportCtx.Done():
+				return
+			default:
+			}
 			localImports.safeSyncIncremental()
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for range ticker.C {
-				localImports.safeSyncIncremental()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncIncremental()
+				}
 			}
 		}()
 	}
@@ -617,15 +647,28 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		}()
 	}
 	if transports && localImports.shouldStartSignalFull() {
+		localImportWG.Add(1)
 		go func() {
+			defer localImportWG.Done()
 			// First full rescan 2 minutes after startup so a crash-restart
 			// cycle doesn't hammer the DB immediately, then every 30 minutes.
-			time.Sleep(2 * time.Minute)
+			timer := time.NewTimer(2 * time.Minute)
+			select {
+			case <-localImportCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			localImports.safeSyncSignalFull()
 			ticker := time.NewTicker(30 * time.Minute)
 			defer ticker.Stop()
-			for range ticker.C {
-				localImports.safeSyncSignalFull()
+			for {
+				select {
+				case <-localImportCtx.Done():
+					return
+				case <-ticker.C:
+					localImports.safeSyncSignalFull()
+				}
 			}
 		}()
 	}
@@ -846,6 +889,26 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 // clientProbeTimeout bounds the startup daemon probe in MCP client mode so a
 // hung daemon cannot stall MCP initialization.
 const clientProbeTimeout = 3 * time.Second
+
+// localImportStopTimeout bounds RunServe shutdown waiting for active local
+// import loops so a slow or hung external DB import cannot wedge exit.
+const localImportStopTimeout = 3 * time.Second
+
+func waitForWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
 
 // runServeMCPClient serves the MCP-stdio-only shape as a transportless client
 // of the running OpenMessage daemon. It never starts transport supervisors,
