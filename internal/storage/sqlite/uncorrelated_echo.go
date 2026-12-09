@@ -91,7 +91,9 @@ type UncorrelatedEchoRequest struct {
 // the caption as it was typed, which other platforms send unchanged. Pairing
 // a caption moves it out of the sent message, where it showed until then,
 // leaving it to the echo's own row, so the conversation reads as the phone
-// shows it: the image, then the caption. All six media sends on the live
+// shows it: the image, then the caption. Since that echo stays a row no send
+// binds, the send records it as its caption's echo (caption_remote_id), so it
+// is never paired again (see splitCaptionTx). All six media sends on the live
 // store (none with a caption) had one such echo, first seen 0.27-0.59 s after
 // the send went out.
 
@@ -128,12 +130,13 @@ const (
 )
 
 // unsplitCaptionPredicate selects sent media intents whose local row still
-// shows the caption, bound or not: no echo of the caption has been paired yet.
+// shows the caption, bound or not, and whose caption has no echo paired yet.
 // A caption that is only whitespace is selected too, and never pairs: its
 // captionText is empty.
 const unsplitCaptionPredicate = `
 	o.kind = 'media'
 	AND m.body <> ''
+	AND o.caption_remote_id IS NULL
 	AND ` + sendWentOutPredicate
 
 // mediaEchoPredicate and textEchoPredicate tell the two kinds of echo apart.
@@ -155,6 +158,7 @@ type echoGroup struct {
 }
 
 type echoIntent struct {
+	outboxID           string
 	transportRequestID string
 	sentAtMS           int64
 	// captionOf is the local message of a media send whose caption this
@@ -259,8 +263,8 @@ func echoPairCost(intent echoIntent, echo echoCandidate) (int64, bool) {
 // reconcileEchoGroupTx pairs the sends of one echo group with the group's
 // unclaimed echo rows, plus incoming (a frame not projected yet, of the
 // group's kind), and acts on each pair: a send is reconciled to its echo, and
-// a caption moves out of its sent message. It reports how many pairs changed
-// durable state and whether incoming was one of them.
+// a caption moves out of its sent message, claiming its echo. It reports how
+// many pairs changed durable state and whether incoming was one of them.
 func (r *OutboxRepository) reconcileEchoGroupTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -269,7 +273,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incoming *echoCandidate,
 ) (int, bool, error) {
 	intentQuery := `
-		SELECT o.transport_request_id, o.updated_at_ms, '', ''
+		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', ''
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ?
@@ -279,7 +283,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	echoPredicate := mediaEchoPredicate
 	if !group.media {
 		intentQuery = `
-			SELECT o.transport_request_id, o.updated_at_ms,
+			SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms,
 				CASE WHEN o.kind = 'media' THEN m.message_id ELSE '' END,
 				CASE WHEN o.kind = 'media' THEN m.body ELSE '' END
 			FROM outbox AS o
@@ -297,7 +301,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	var intents []echoIntent
 	for rows.Next() {
 		var intent echoIntent
-		if err := rows.Scan(&intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption); err != nil {
+		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan unbound intent: %w", err)
 		}
@@ -318,10 +322,14 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	}
 
 	// An echo row is claimed once it is some intent's own local row: that is
-	// what binding it does. The check is per conversation by construction,
-	// so a remote ID Google reused in another thread blocks nothing here.
-	// Bounding the phone stamp too lets the conversation-time index serve
-	// this, and drops rows that were stored long after they were sent.
+	// what binding it does. A caption's echo stays a row of its own, so it is
+	// claimed instead by the media send whose caption it took
+	// (caption_remote_id), counted in the conversation that send's message is
+	// in now: a repair can move a message without its send. Both checks are
+	// per conversation, so a remote ID Google reused in another thread blocks
+	// nothing here. Bounding the phone stamp too lets the conversation-time
+	// index serve this, and drops rows that were stored long after they were
+	// sent.
 	echoArgs := []any{
 		accountID, group.conversationID,
 		firstSent - echoMaxLagMS - echoMaxStampSkewMS, lastSent + echoMaxLagMS + echoMaxStampSkewMS,
@@ -343,6 +351,13 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		  AND `+echoPredicate+`
 		  AND NOT EXISTS (
 		      SELECT 1 FROM outbox AS o WHERE o.local_message_id = e.message_id
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM outbox AS oc
+		      JOIN messages AS mc ON mc.message_id = oc.local_message_id
+		      WHERE oc.account_id = e.account_id
+		        AND oc.caption_remote_id = e.remote_message_id
+		        AND mc.conversation_id = e.conversation_id
 		  )
 	`, echoArgs...)
 	if err != nil {
@@ -366,12 +381,20 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	}
 	if incoming != nil && !incomingIsRow && stampFitsSeen(incoming.occurredAtMS, incoming.seenAtMS) {
 		// Not yet a row: either new, or a status re-delivery of a message
-		// already bound to an intent (whose row then holds this remote ID).
+		// already bound to an intent (whose row then holds this remote ID),
+		// or of a caption echo already claimed whose own row has not
+		// projected yet.
 		var bound int
 		err := tx.QueryRowContext(ctx, `
 			SELECT 1 FROM messages
 			WHERE account_id = ? AND conversation_id = ? AND remote_message_id = ?
-		`, accountID, group.conversationID, incoming.remoteMessageID).Scan(&bound)
+			UNION ALL
+			SELECT 1 FROM outbox AS oc
+			JOIN messages AS mc ON mc.message_id = oc.local_message_id
+			WHERE oc.account_id = ? AND oc.caption_remote_id = ? AND mc.conversation_id = ?
+			LIMIT 1
+		`, accountID, group.conversationID, incoming.remoteMessageID,
+			accountID, incoming.remoteMessageID, group.conversationID).Scan(&bound)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			echoes = append(echoes, *incoming)
@@ -399,8 +422,9 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 
 // applyEchoPairTx acts on one pair and reports whether it changed durable
 // state. A send is reconciled to its echo, which merges any echo row into the
-// send's local row (repointLocalMessage). A caption is cleared from its media
-// send's local row; the echo keeps its own row, or projects as one.
+// send's local row (repointLocalMessage). A caption is split from its media
+// send's local row (splitCaptionTx); the echo keeps its own row, or projects
+// as one.
 func (r *OutboxRepository) applyEchoPairTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -423,20 +447,147 @@ func (r *OutboxRepository) applyEchoPairTx(
 	if err != nil {
 		return false, err
 	}
+	return r.splitCaptionTx(
+		ctx,
+		tx,
+		nowMS,
+		pair.intent.outboxID,
+		pair.intent.captionOf,
+		pair.intent.caption,
+		pair.echo.remoteMessageID,
+	)
+}
+
+// splitCaptionTx moves the caption of media send outboxID out of its sent
+// message messageID, now that the caption's echo, echoRemoteID, is in: the
+// message keeps the image, and the echo's own row shows the caption. A
+// reply's quote goes with the caption, since the Google adapter sends the
+// quote with the caption and not with the image. The send then claims the
+// echo as its caption's (caption_remote_id), so no later frame pairs it
+// again. It reports false, changing nothing, when the message no longer shows
+// caption. It leaves the send's updated_at_ms alone: for an unbound send that
+// is when it went out, which its image's echo still pairs against.
+func (r *OutboxRepository) splitCaptionTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	nowMS int64,
+	outboxID string,
+	messageID string,
+	caption string,
+	echoRemoteID string,
+) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
 		UPDATE messages
 		SET body = '',
+			reply_to_remote_id = NULL,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ? AND body = ?
-	`, nowMS, pair.intent.captionOf, pair.intent.caption)
+	`, nowMS, messageID, caption)
 	if err != nil {
-		return false, fmt.Errorf("split caption from message %q: %w", pair.intent.captionOf, err)
+		return false, fmt.Errorf("split caption from message %q: %w", messageID, err)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return false, fmt.Errorf("split caption from message %q: read rows affected: %w", pair.intent.captionOf, err)
+		return false, fmt.Errorf("split caption from message %q: read rows affected: %w", messageID, err)
 	}
-	return affected == 1, nil
+	if affected != 1 {
+		return false, nil
+	}
+	result, err = tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET caption_remote_id = ?
+		WHERE outbox_id = ? AND caption_remote_id IS NULL
+	`, echoRemoteID, outboxID)
+	if err != nil {
+		return false, fmt.Errorf("claim caption echo %q for outbox item %q: %w", echoRemoteID, outboxID, err)
+	}
+	affected, err = result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("claim caption echo %q for outbox item %q: read rows affected: %w", echoRemoteID, outboxID, err)
+	}
+	if affected != 1 {
+		return false, fmt.Errorf("claim caption echo %q for outbox item %q: its caption already has an echo", echoRemoteID, outboxID)
+	}
+	return true, nil
+}
+
+// ReconcileCaptionEcho applies the echo of a media send's caption that names
+// the send's transport request (see bridge.CaptionParentRequestID; req holds
+// the parent's ID): the caption moves out of the sent message, as when its
+// echo is paired by content (splitCaptionTx). The tag is exact, so neither
+// the echo's text nor its timing is checked. It returns Reconciled when the
+// caption moved, Noop when its echo is already claimed or the send has not
+// gone out yet (a status re-delivery or the startup repair finishes it), and
+// NotFound when no media send has that request ID.
+func (r *OutboxRepository) ReconcileCaptionEcho(
+	ctx context.Context,
+	req ReconcileRequest,
+) (ReconcileOutcome, error) {
+	checks := []struct {
+		name  string
+		value string
+	}{
+		{name: "account ID", value: req.AccountID},
+		{name: "transport request ID", value: req.TransportRequestID},
+		{name: "remote result ID", value: req.ResultRemoteID},
+	}
+	for _, check := range checks {
+		if strings.TrimSpace(check.value) == "" {
+			return "", fmt.Errorf("reconcile caption echo: %s is empty", check.name)
+		}
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("reconcile caption echo: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var (
+		outboxID  string
+		state     OutboxState
+		claimed   sql.NullString
+		messageID string
+		body      string
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT o.outbox_id, o.state, o.caption_remote_id, m.message_id, m.body
+		FROM outbox AS o
+		JOIN messages AS m ON m.message_id = o.local_message_id
+		WHERE o.account_id = ? AND o.transport_request_id = ? AND o.kind = 'media'
+	`, req.AccountID, req.TransportRequestID).Scan(&outboxID, &state, &claimed, &messageID, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReconcileOutcomeNotFound, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reconcile caption echo: read media send: %w", err)
+	}
+	if claimed.Valid {
+		return ReconcileOutcomeNoop, nil
+	}
+	switch state {
+	case OutboxConfirmed, OutboxUncertain, OutboxStoreFailed:
+	default:
+		return ReconcileOutcomeNoop, nil
+	}
+
+	nowMS, err := r.nowMS("reconcile caption echo")
+	if err != nil {
+		return "", err
+	}
+	// The body as stored: if the image echo's projection already erased the
+	// caption, only the quote and the claim are left to change.
+	applied, err := r.splitCaptionTx(ctx, tx, nowMS, outboxID, messageID, body, req.ResultRemoteID)
+	if err != nil {
+		return "", fmt.Errorf("reconcile caption echo: %w", err)
+	}
+	if !applied {
+		return ReconcileOutcomeNoop, nil
+	}
+	if err := commitReconcile(tx, ReconcileOutcomeReconciled, req.TransportRequestID); err != nil {
+		return "", err
+	}
+	return ReconcileOutcomeReconciled, nil
 }
 
 // ReconcileUncorrelatedEcho pairs the sends in an echo's group (see
@@ -576,7 +727,7 @@ type EchoDuplicateRepairReport struct {
 // echo's copy. Each echo group is repaired in its own transaction; a group
 // that fails is counted and skipped so it cannot block the rest. It is
 // idempotent: a repaired send is bound, and a split caption gone from its
-// send, so neither is selected again.
+// send with its echo claimed, so neither is selected again.
 func (r *OutboxRepository) RepairUncorrelatedEchoDuplicates(ctx context.Context) (EchoDuplicateRepairReport, error) {
 	var report EchoDuplicateRepairReport
 	attached, err := r.BackfillOutgoingMediaAttachments(ctx)

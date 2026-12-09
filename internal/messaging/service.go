@@ -906,7 +906,10 @@ func (s *MessageService) SendAgain(
 }
 
 // ObserveTransportEcho correlates an accepted transport result to an existing
-// durable intent. Missing and inapplicable echoes are successful no-ops.
+// durable intent. Missing and inapplicable echoes are successful no-ops. The
+// echo of a caption sent as a message of its own names its media send's
+// request ID plus bridge.CaptionRequestIDSuffix; it moves the caption out of
+// the sent message (sqlite.OutboxRepository.ReconcileCaptionEcho).
 // ObserveTransportEcho reconciles on the caller's context deliberately (no
 // detached mutation context): echoes are at-least-once and reconciliation is
 // idempotent, so a canceled write is simply replayed by the next delivery —
@@ -932,11 +935,17 @@ func (s *MessageService) ObserveTransportEcho(
 		}
 	}
 
-	outcome, err := s.outbox.ReconcileConfirm(ctx, sqlite.ReconcileRequest{
+	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
 		TransportRequestID: echo.TransportRequestID,
 		ResultRemoteID:     echo.RemoteMessageID,
-	})
+	}
+	reconcile := s.outbox.ReconcileConfirm
+	if parent, ok := bridge.CaptionParentRequestID(echo.TransportRequestID); ok {
+		req.TransportRequestID = parent
+		reconcile = s.outbox.ReconcileCaptionEcho
+	}
+	outcome, err := reconcile(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("observe transport echo: %w", err)
 	}

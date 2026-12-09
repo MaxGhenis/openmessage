@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -184,6 +185,19 @@ type MediaRequest struct {
 
 type MediaSender interface {
 	SendMedia(ctx context.Context, req MediaRequest) (SendResult, error)
+}
+
+// CaptionRequestIDSuffix marks the request ID of a caption that a media
+// sender sends as a message of its own (the Google adapter does): the media
+// request's RequestID plus this suffix, so the caption's echo names the media
+// send it belongs to (see CaptionParentRequestID).
+const CaptionRequestIDSuffix = ":caption"
+
+// CaptionParentRequestID returns the media request ID a caption's request ID
+// was made from (see CaptionRequestIDSuffix), and whether id is one.
+func CaptionParentRequestID(id string) (string, bool) {
+	parent, ok := strings.CutSuffix(id, CaptionRequestIDSuffix)
+	return parent, ok && strings.TrimSpace(parent) != ""
 }
 
 type ReactionRequest struct {

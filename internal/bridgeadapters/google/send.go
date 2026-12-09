@@ -796,7 +796,7 @@ func (a *Adapter) SendMedia(
 			replyToID,
 			participantID,
 			sim,
-			req.RequestID+":caption",
+			req.RequestID+bridge.CaptionRequestIDSuffix,
 		)
 		captionCtx, cancelCaption := context.WithTimeout(ctx, a.lookupTimeout())
 		captionResponse, err := transport.SendMessage(captionCtx, captionPayload)
