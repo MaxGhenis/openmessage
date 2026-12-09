@@ -10,11 +10,16 @@ import (
 	"time"
 )
 
-// searchIndexEntries returns every (message_id, body) pair the search index
-// holds, sorted.
+// searchIndexEntries returns every (message_id, body) pair currently indexed
+// in searchIndexTable (joined via the external-content _docsize table), sorted.
 func searchIndexEntries(t testing.TB, s *Store) []string {
 	t.Helper()
-	return sortedMessagePairs(t, s, `SELECT message_id, body FROM messages_fts ORDER BY message_id, body`)
+	return sortedMessagePairs(t, s, `
+		SELECT m.message_id, m.body
+		FROM `+searchIndexTable+`_docsize d
+		JOIN messages m ON m.rowid = d.id
+		ORDER BY m.message_id, m.body
+	`)
 }
 
 // messageEntries returns every stored (message_id, body) pair, sorted.
@@ -49,7 +54,11 @@ func sortedMessagePairs(t testing.TB, s *Store, query string) []string {
 // re-inserts an entry moves it to a new rowid.
 func searchIndexRowIDs(t testing.TB, s *Store) map[int64]string {
 	t.Helper()
-	rows, err := s.db.Query(`SELECT rowid, message_id FROM messages_fts`)
+	rows, err := s.db.Query(`
+		SELECT d.id, m.message_id
+		FROM ` + searchIndexTable + `_docsize d
+		JOIN messages m ON m.rowid = d.id
+	`)
 	if err != nil {
 		t.Fatalf("read search index rowids: %v", err)
 	}
@@ -356,6 +365,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 		}
 	}
 	before := searchIndexRowIDs(t, store)
+	beforeData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`)
 
 	resave := &Message{MessageID: "m1", ConversationID: "c1", Body: "needle", TimestampMS: 1000, Status: "received"}
 	if err := store.UpsertMessage(resave); err != nil {
@@ -370,6 +380,9 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	if got := searchIndexRowIDs(t, store); !reflect.DeepEqual(got, before) {
 		t.Fatalf("search index rowids after unchanged saves = %v, want %v untouched", got, before)
 	}
+	if gotData := sortedMessagePairs(t, store, `SELECT CAST(id AS TEXT), hex(block) FROM `+searchIndexTable+`_data ORDER BY id`); !reflect.DeepEqual(gotData, beforeData) {
+		t.Fatalf("search index _data blocks changed after unchanged saves")
+	}
 
 	if err := store.UpsertMessage(&Message{MessageID: "m1", ConversationID: "c1", Body: "haystack", TimestampMS: 1000}); err != nil {
 		t.Fatalf("edit: %v", err)
@@ -379,7 +392,7 @@ func TestSaveTouchesSearchIndexOnlyWhenTheBodyChanges(t *testing.T) {
 	}
 	// Search the index itself: SearchMessages answers from LIKE over messages
 	// whenever the index query fails or finds nothing.
-	rows, err := store.db.Query(`SELECT message_id FROM messages_fts WHERE messages_fts MATCH '"needle"' ORDER BY message_id`)
+	rows, err := store.db.Query(`SELECT message_id FROM ` + searchIndexTable + ` WHERE ` + searchIndexTable + ` MATCH '"needle"' ORDER BY message_id`)
 	if err != nil {
 		t.Fatalf("MATCH needle: %v", err)
 	}
@@ -458,8 +471,11 @@ func TestSearchIndexRebuildRollsBackWhole(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	// Make the index stale, as a write by an older build can.
-	if _, err := store.db.Exec(`DELETE FROM messages_fts WHERE message_id = 'm1'`); err != nil {
+	// Make the index stale by removing m1's entry from the external-content index.
+	if _, err := store.db.Exec(`
+		INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rowid, message_id, body)
+		SELECT 'delete', rowid, message_id, body FROM messages WHERE message_id = 'm1'
+	`); err != nil {
 		t.Fatalf("drop an index entry: %v", err)
 	}
 	stale := searchIndexEntries(t, store)
