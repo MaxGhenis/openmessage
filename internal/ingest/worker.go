@@ -1435,13 +1435,18 @@ func (w *Worker) existingConversation(
 // deliver), or with one that cannot be keyed (such as a bare "+"), is left off
 // the roster instead of making the whole snapshot unusable. That also keeps the
 // stale-binding check from failing open on such an entry: an error there would
-// skip the snapshot without marking its remote ID contradicted.
+// skip the snapshot without marking its remote ID contradicted. The mint gets
+// the snapshot with those entries still in it: refreshConversation leaves
+// them off the roster itself and marks a group missing a peer
+// roster_incomplete, as a live mint is, so a complete snapshot of the visible
+// subset on another wire cannot claim the minted thread.
 func (w *Worker) applyHistoryConversation(
 	accountID string,
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	snapshot := event
 	usable := make([]bridge.Participant, 0, len(event.Participants))
 	for _, participant := range event.Participants {
 		raw := identityRaw(participant.Identity)
@@ -1493,7 +1498,7 @@ func (w *Worker) applyHistoryConversation(
 	}
 	// Either a fresh mint, or an earlier attempt of this frame committed the
 	// thread row and failed before its roster: write both again.
-	if _, err := w.refreshConversation(accountID, platform, event, false); err != nil {
+	if _, err := w.refreshConversation(accountID, platform, snapshot, false); err != nil {
 		return false, err
 	}
 	progress.setConversation(remoteID, true)

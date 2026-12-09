@@ -197,7 +197,14 @@ func (w *Worker) googleConversationEventTarget(
 	if err != nil {
 		return sqlite.Conversation{}, err
 	}
-	if len(storedPeers) == 0 || rostersConsistent(direct, eventPeers, storedPeers) {
+	// A group marked roster_incomplete can have more members than its stored
+	// peers ({A, <B>} is stored as {A}), so a direct roster equal to them does
+	// not show the wire still names it; taking it would turn the group and its
+	// history into the 1:1 with A. The direct snapshot finds or mints its own
+	// thread below instead.
+	incompleteGroup := stored.Kind == sqlite.ConversationKindGroup &&
+		sqlite.ConversationRosterIncomplete(stored.MetadataJSON)
+	if len(storedPeers) == 0 || (rostersConsistent(direct, eventPeers, storedPeers) && !(direct && incompleteGroup)) {
 		return stored, nil
 	}
 

@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -698,6 +699,98 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		}
 		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
 			t.Fatalf("peers = %v, want Karl and Shoshana", got)
+		}
+	})
+
+	t.Run("history-first incomplete group is not claimed by a complete subset", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// After a re-pair every wire is unbound, so a fetched frame can be
+		// the first v2 sees of {Karl, Shoshana, Lee}, with Lee numberless.
+		// The group it mints must be marked like a live mint.
+		h.historyMessage(t, lrWith(
+			hwtConversation("lr-hist", "Karl, Shoshana & Lee", true, hwtKarl, hwtShoshana),
+			lrNumberless(lrLee, false, "7"),
+		), hwtMessage{id: "lr-hist-1", conversation: "lr-hist", body: "fetched", from: hwtKarl, at: hwtStart.Add(-2 * time.Hour)}.proto())
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.HistoryConversations != 1 || counts.HistoryImported != 1 {
+			t.Fatalf("counters = %+v, want the thread minted and its message imported", counts)
+		}
+		hist := h.conversation(t, "lr-hist")
+		if hist.Kind != sqlite.ConversationKindGroup {
+			t.Fatalf("fixture: kind = %q, want group", hist.Kind)
+		}
+		if got := h.peers(t, hist.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("fixture: peers = %v, want Karl and Shoshana", got)
+		}
+		if !sqlite.ConversationRosterIncomplete(hist.MetadataJSON) {
+			t.Errorf("history-minted metadata = %q, want roster_incomplete", hist.MetadataJSON)
+		}
+
+		// A complete {Karl, Shoshana} snapshot on another unbound wire is a
+		// different group: it must not take the history row or its message.
+		h.liveConversation(t, hwtConversation("lr-hsub", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		if got := h.conversation(t, "lr-hsub").ConversationID; got == hist.ConversationID {
+			t.Fatalf("complete subset snapshot claimed the history-minted group %s", hist.ConversationID)
+		}
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		if got := h.conversation(t, "lr-hist").ConversationID; got != hist.ConversationID {
+			t.Fatalf("lr-hist binding displaced: got %s, want %s", got, hist.ConversationID)
+		}
+		if got := h.message(t, "lr-hist", "lr-hist-1"); got.ConversationID != hist.ConversationID {
+			t.Fatalf("lr-hist-1 filed in %s, want the history-minted group %s", got.ConversationID, hist.ConversationID)
+		}
+	})
+
+	t.Run("complete direct snapshot does not take over an incomplete group", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-gd", "Karl & Lee", true, hwtKarl),
+			lrNumberless(lrLee, false, "7"),
+		))
+		h.liveMessage(t, hwtMessage{id: "lr-gd-0", conversation: "lr-gd", body: "group message", from: hwtKarl, at: hwtStart.Add(-2 * time.Hour)}.proto())
+		h.pump(t)
+		group := h.conversation(t, "lr-gd")
+		if group.Kind != sqlite.ConversationKindGroup || !sqlite.ConversationRosterIncomplete(group.MetadataJSON) {
+			t.Fatalf("fixture: thread = %s %q, want an incomplete group", group.Kind, group.MetadataJSON)
+		}
+		if got := h.peers(t, group.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl}) {
+			t.Fatalf("fixture: peers = %v, want only Karl", got)
+		}
+
+		// A phone restore reuses lr-gd for the 1:1 with Karl. The group's
+		// stored peers equal that roster only because Lee has no number, so
+		// the 1:1 must get its own thread and the group keep its history.
+		h.liveConversation(t, hwtConversation("lr-gd", "Karl", false, hwtKarl))
+		h.pump(t)
+		direct := h.conversation(t, "lr-gd")
+		if direct.ConversationID == group.ConversationID {
+			t.Fatalf("complete direct snapshot took over the incomplete group %s (now %s, metadata %q)",
+				group.ConversationID, direct.Kind, direct.MetadataJSON)
+		}
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 1 {
+			t.Fatalf("counters = %+v, want 0 quarantined and the binding moved once", counts)
+		}
+		if direct.Kind != sqlite.ConversationKindDirect {
+			t.Fatalf("lr-gd kind = %q, want direct", direct.Kind)
+		}
+		if got := h.peers(t, direct.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl}) {
+			t.Fatalf("direct peers = %v, want only Karl", got)
+		}
+		old, err := h.store.GetConversation(group.ConversationID)
+		if err != nil {
+			t.Fatalf("GetConversation(%q): %v", group.ConversationID, err)
+		}
+		if old.Kind != sqlite.ConversationKindGroup || !sqlite.ConversationRosterIncomplete(old.MetadataJSON) {
+			t.Fatalf("displaced group = %s %q, want the incomplete group kept", old.Kind, old.MetadataJSON)
+		}
+		if got := h.peers(t, old.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl}) {
+			t.Fatalf("displaced group peers = %v, want only Karl", got)
+		}
+		if _, err := h.messages.GetMessageByRemote(context.Background(), i01AccountID, old.ConversationID, "lr-gd-0"); err != nil {
+			t.Fatalf("lr-gd-0 not in the displaced group %s: %v", old.ConversationID, err)
 		}
 	})
 }
