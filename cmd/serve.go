@@ -557,8 +557,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		},
 		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
 			return (&importer.SignalDesktop{
-				MyName:    identityName,
-				MyAddress: account,
+				MyName:      identityName,
+				MyAddress:   account,
+				Incremental: true,
 			}).ImportFromDB(a.Store)
 		},
 		importSignalFull: func(account string) (*importer.ImportResult, error) {

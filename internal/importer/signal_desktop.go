@@ -72,9 +72,13 @@ type SignalDesktop struct {
 	// MyAddress is the account identifier (usually phone number) to use for outgoing messages.
 	MyAddress string
 	// SinceMS limits the import to messages at or after this Unix millisecond timestamp.
-	// When zero, the importer auto-detects the latest imported Signal timestamp and only imports newer rows.
-	// Negative means force a full import.
+	// When zero and Incremental is false, the importer scans full history by default.
+	// Negative forces a full import even when Incremental is true.
 	SinceMS int64
+	// Incremental limits zero-SinceMS imports to a 5-minute overlap window before
+	// the store's latest received Signal timestamp. Automatic polling sets this; manual
+	// imports leave it false to import full history.
+	Incremental bool
 }
 
 type signalDesktopExport struct {
@@ -144,7 +148,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 	sinceMS := s.SinceMS
 	if sinceMS < 0 {
 		sinceMS = 0
-	} else if sinceMS == 0 {
+	} else if sinceMS == 0 && s.Incremental {
 		// Incremental window anchored on the latest RECEIVED ts, not the
 		// latest overall ts. If we anchored on the latter, a recent user
 		// outgoing would advance the window past incoming messages that
@@ -152,7 +156,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		// the latest incoming keeps the window covering any inbound drift
 		// without paying for a full scan every poll.
 		if latest, err := store.LatestReceivedTimestamp("signal"); err == nil && latest > 0 {
-			sinceMS = latest - 5*60*1000
+			sinceMS = max(0, latest-5*60*1000)
 		}
 	}
 
@@ -280,17 +284,18 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 		candidates = prioritizeStableSignalDir(candidates)
 	}
 	requirePositiveMatch := !explicit && want != ""
+	allowProfileFallback := !explicit && want != "" && len(candidates) > 1
 	for _, dir := range candidates {
 		dbPath := filepath.Join(dir, "sql", "db.sqlite")
 		if _, err := os.Stat(dbPath); err != nil {
-			if explicit || len(candidates) == 1 {
+			if !allowProfileFallback {
 				return "", nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
 			}
 			continue
 		}
 		exported, err := s.exportDesktopArchive(dir, dbPath, sinceMS)
 		if err != nil {
-			if explicit || len(candidates) == 1 {
+			if !allowProfileFallback {
 				return "", nil, err
 			}
 			if firstExportErr == nil {
@@ -300,7 +305,7 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(sinceMS int64) (string, *si
 		}
 		if err := verifySignalDesktopIdentity(exported, s.MyAddress, requirePositiveMatch); err != nil {
 			if errors.Is(err, errSignalProfileAccountMismatch) {
-				if explicit {
+				if !allowProfileFallback {
 					return "", nil, err
 				}
 				if firstMismatchErr == nil {
