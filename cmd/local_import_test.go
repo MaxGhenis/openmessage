@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -162,5 +164,29 @@ func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 				t.Errorf("publish calls = %d, want %d", publishes, wantPublishes)
 			}
 		})
+	}
+}
+
+func TestWaitForWaitGroup(t *testing.T) {
+	var fast sync.WaitGroup
+	fast.Add(1)
+	go fast.Done()
+	if !waitForWaitGroup(&fast, time.Second) {
+		t.Fatal("waitForWaitGroup timed out on fast worker")
+	}
+
+	var stuck sync.WaitGroup
+	release := make(chan struct{})
+	stuck.Add(1)
+	go func() {
+		defer stuck.Done()
+		<-release
+	}()
+	if waitForWaitGroup(&stuck, 20*time.Millisecond) {
+		t.Fatal("waitForWaitGroup returned true while worker was still blocked")
+	}
+	close(release)
+	if !waitForWaitGroup(&stuck, time.Second) {
+		t.Fatal("waitForWaitGroup did not observe released worker")
 	}
 }

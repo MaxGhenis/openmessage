@@ -61,7 +61,7 @@ func (a *App) StartScheduler() {
 				return
 			default:
 			}
-			a.processDueScheduledMessages()
+			a.processDueScheduledMessagesWithStop(stop)
 			ticker := time.NewTicker(schedulerTickInterval)
 			defer ticker.Stop()
 			for {
@@ -69,7 +69,12 @@ func (a *App) StartScheduler() {
 				case <-stop:
 					return
 				case <-ticker.C:
-					a.processDueScheduledMessages()
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					a.processDueScheduledMessagesWithStop(stop)
 				}
 			}
 		}()
@@ -99,12 +104,21 @@ func (a *App) StopScheduler() {
 }
 
 func (a *App) processDueScheduledMessages() {
+	a.processDueScheduledMessagesWithStop(nil)
+}
+
+func (a *App) processDueScheduledMessagesWithStop(stop <-chan struct{}) {
 	due, err := a.Store.GetDueScheduledMessages(time.Now().UnixMilli())
 	if err != nil {
 		a.Logger.Warn().Err(err).Msg("Scheduler: failed to load due messages")
 		return
 	}
 	for _, sm := range due {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		a.sendScheduledMessage(sm)
 	}
 }

@@ -580,7 +580,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	var localImportWG sync.WaitGroup
 	defer func() {
 		stopLocalImports()
-		localImportWG.Wait()
+		if !waitForWaitGroup(&localImportWG, localImportStopTimeout) {
+			logger.Warn().Msg("Timed out waiting for local import loops to stop; continuing shutdown")
+		}
 	}()
 
 	// Run once immediately, then every 30 seconds. Each tick is wrapped in a
@@ -858,6 +860,26 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 // clientProbeTimeout bounds the startup daemon probe in MCP client mode so a
 // hung daemon cannot stall MCP initialization.
 const clientProbeTimeout = 3 * time.Second
+
+// localImportStopTimeout bounds RunServe shutdown waiting for active local
+// import loops so a slow or hung external DB import cannot wedge exit.
+const localImportStopTimeout = 3 * time.Second
+
+func waitForWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
 
 // runServeMCPClient serves the MCP-stdio-only shape as a transportless client
 // of the running OpenMessage daemon. It never starts transport supervisors,
