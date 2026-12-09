@@ -47,6 +47,8 @@ var (
 )
 
 type daemonReceiveNotification struct {
+	Subscription     int
+	HasSubscription  bool
 	Line             []byte
 	Exception        string
 	AttachmentErrors map[string]string
@@ -365,7 +367,7 @@ func defaultStartSignalDaemon(ctx context.Context, configDir string, logger zero
 		tracker:     tracker,
 		waitDone:    waitDone,
 		cleanupAll:  cleanupAll,
-		jsonRPCConn: newJSONRPCConn(stdio, configDir, tracker),
+		jsonRPCConn: newJSONRPCConnWithLogger(stdio, configDir, tracker, logger),
 	}
 	go func() {
 		proc.waitErr = cmd.Wait()
@@ -705,7 +707,7 @@ func (b *Bridge) runDaemonReceiveLoop(
 			active, hadIngressObserver := b.ingressObserverState()
 			if ctx.Err() != nil && hadIngressObserver {
 				b.walMu.Lock()
-				wrote, err := appendReceiveWALNotificationsLocked(b.receiveWALPath(), probedAccount, pending)
+				wrote, err := appendReceiveWALNotificationsLocked(b.receiveWALPath(), probedAccount, pending, b.logger)
 				if err != nil {
 					b.logger.Warn().Err(err).Msg("Failed to persist shutdown-drained Signal batch to WAL")
 					b.walMu.Unlock()
@@ -871,6 +873,15 @@ func (b *Bridge) runDaemonReceiveLoop(
 						failReceiveStreak = false
 						invalidErr = nil
 					}
+					continue
+				}
+				if item.HasSubscription && (!subActive || item.Subscription != subID) {
+					b.logger.Debug().
+						Int("subscription", item.Subscription).
+						Int("active_subscription", subID).
+						Bool("sub_active", subActive).
+						Str("exception", item.Exception).
+						Msg("Ignoring Signal daemon receive exception for non-active subscription")
 					continue
 				}
 				excErr := errors.New(item.Exception)
@@ -1155,10 +1166,6 @@ func (b *Bridge) renewDaemonSubscription(
 	if ctx.Err() != nil {
 		return subID, false, false, false, ctx.Err()
 	}
-	if isDaemonTimeoutError(newSubErr) {
-		b.logger.Warn().Err(newSubErr).Msg("Signal daemon subscribeReceive timed out during renewal; keeping daemon alive and retrying on next heartbeat")
-		return subID, false, false, false, nil
-	}
 	var nextSubID int
 	if newSubErr == nil {
 		newSubErr = json.Unmarshal(newRes, &nextSubID)
@@ -1258,7 +1265,7 @@ func (b *Bridge) handleDaemonReceiveBatch(account string, batch []daemonReceiveN
 	defer b.walMu.Unlock()
 
 	walPath := b.receiveWALPath()
-	wrote, appendErr := appendReceiveWALNotificationsLocked(walPath, account, batch)
+	wrote, appendErr := appendReceiveWALNotificationsLocked(walPath, account, batch, b.logger)
 	if appendErr != nil {
 		b.logger.Warn().Err(appendErr).Msg("Failed to persist signal-cli daemon batch to WAL — trying direct ingress with in-memory fallback")
 	}
@@ -1372,6 +1379,7 @@ type jsonRPCConn struct {
 	conn      rpcTransport
 	configDir string
 	tracker   *daemonStderrTracker
+	logger    zerolog.Logger
 
 	writeSem    chan struct{}
 	writeClosed atomic.Bool
@@ -1396,10 +1404,15 @@ type jsonRPCConn struct {
 }
 
 func newJSONRPCConn(conn rpcTransport, configDir string, tracker *daemonStderrTracker) *jsonRPCConn {
+	return newJSONRPCConnWithLogger(conn, configDir, tracker, zerolog.Nop())
+}
+
+func newJSONRPCConnWithLogger(conn rpcTransport, configDir string, tracker *daemonStderrTracker, logger zerolog.Logger) *jsonRPCConn {
 	c := &jsonRPCConn{
 		conn:              conn,
 		configDir:         configDir,
 		tracker:           tracker,
+		logger:            logger,
 		writeSem:          make(chan struct{}, 1),
 		pending:           make(map[string]chan rpcCallResult),
 		queueWake:         make(chan struct{}, 1),
@@ -1557,6 +1570,7 @@ func (c *jsonRPCConn) Close() error {
 				closeTimer.Stop()
 				err = errors.Join(err, closeErr)
 			case <-closeTimer.C:
+				c.logger.Warn().Str("config_dir", c.configDir).Msg("Timed out waiting for Signal JSON-RPC transport Close; blocked pipe write or stdin handle may outlive restart")
 			}
 		}
 		c.failPending(net.ErrClosed)
@@ -1931,8 +1945,9 @@ func decodeRPCExceptionString(raw json.RawMessage) string {
 
 func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonReceiveNotification {
 	var wrapper struct {
-		Result    json.RawMessage `json:"result"`
-		Exception json.RawMessage `json:"exception"`
+		Subscription *int            `json:"subscription"`
+		Result       json.RawMessage `json:"result"`
+		Exception    json.RawMessage `json:"exception"`
 	}
 	var line []byte
 	var exceptionRaw json.RawMessage
@@ -1964,6 +1979,10 @@ func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonRec
 	}
 	exc := decodeRPCExceptionString(exceptionRaw)
 	notif := daemonReceiveNotification{Line: bytes.Clone(line), Exception: exc}
+	if wrapper.Subscription != nil {
+		notif.Subscription = *wrapper.Subscription
+		notif.HasSubscription = true
+	}
 	if c.tracker != nil && len(line) > 0 {
 		if _, env, err := ParseReceiveEnvelope("", line); err == nil {
 			if missing := c.missingOrIncompleteAttachments(envelopeAttachments(&env)); len(missing) > 0 {

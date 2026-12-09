@@ -1739,7 +1739,7 @@ func (b *Bridge) Close() error {
 		return err
 	}
 	path := b.receiveWALPath()
-	if err := appendReceiveWALRecordsLocked(path, b.walMemory); err != nil {
+	if err := appendReceiveWALRecordsLocked(path, b.walMemory, b.logger); err != nil {
 		b.logger.Error().Err(err).Int("lost_records", len(b.walMemory)).Msg("Failed to flush in-memory Signal WAL records on close; incoming messages lost")
 		return fmt.Errorf("flush %d in-memory Signal WAL record(s) on close: %w", len(b.walMemory), err)
 	}
@@ -2234,11 +2234,19 @@ func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
 }
 
-var walFileWrite = func(file *os.File, payload []byte) (int, error) {
-	return file.Write(payload)
-}
+var (
+	walFileStat = func(file *os.File) (os.FileInfo, error) {
+		return file.Stat()
+	}
+	walFileWrite = func(file *os.File, payload []byte) (int, error) {
+		return file.Write(payload)
+	}
+	walFileTruncate = func(file *os.File, size int64) error {
+		return file.Truncate(size)
+	}
+)
 
-func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {
+func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord, logger zerolog.Logger) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -2259,15 +2267,14 @@ func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryR
 		return err
 	}
 	defer file.Close()
-	var origSize int64
-	hasOrigSize := false
-	if info, statErr := file.Stat(); statErr == nil {
-		origSize = info.Size()
-		hasOrigSize = true
+	info, statErr := walFileStat(file)
+	if statErr != nil {
+		return fmt.Errorf("stat Signal receive WAL: %w", statErr)
 	}
+	origSize := info.Size()
 	rollback := func() {
-		if hasOrigSize {
-			_ = file.Truncate(origSize)
+		if truncErr := walFileTruncate(file, origSize); truncErr != nil {
+			logger.Warn().Err(truncErr).Str("wal_path", path).Int64("orig_size", origSize).Msg("Failed to truncate partial Signal receive WAL after write error")
 		}
 	}
 	if _, err := walFileWrite(file, payload.Bytes()); err != nil {
@@ -2284,7 +2291,7 @@ func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryR
 // appendReceiveWALNotifications writes every notification in batch to the WAL
 // and calls Sync before acknowledging/processing, preserving both raw payload
 // lines and receive-time attachment failure causes across crashes.
-func appendReceiveWALNotificationsLocked(path, account string, batch []daemonReceiveNotification) (bool, error) {
+func appendReceiveWALNotificationsLocked(path, account string, batch []daemonReceiveNotification, logger zerolog.Logger) (bool, error) {
 	if len(batch) == 0 {
 		return false, nil
 	}
@@ -2307,11 +2314,11 @@ func appendReceiveWALNotificationsLocked(path, account string, batch []daemonRec
 	if len(records) == 0 {
 		return false, nil
 	}
-	return true, appendReceiveWALRecordsLocked(path, records)
+	return true, appendReceiveWALRecordsLocked(path, records, logger)
 }
 
 func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNotification) (bool, error) {
-	return appendReceiveWALNotificationsLocked(path, account, batch)
+	return appendReceiveWALNotificationsLocked(path, account, batch, zerolog.Nop())
 }
 
 func rewriteReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {

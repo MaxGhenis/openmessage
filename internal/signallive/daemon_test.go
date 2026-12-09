@@ -350,6 +350,16 @@ func parseFakeSubscriptionID(raw any) int {
 	}
 }
 
+func (d *fakeSignalDaemon) registerSubscriptionLocked() int {
+	if d.activeSubs == nil {
+		d.activeSubs = map[int]struct{}{}
+	}
+	d.nextSubID++
+	id := d.nextSubID
+	d.activeSubs[id] = struct{}{}
+	return id
+}
+
 func (d *fakeSignalDaemon) Call(_ context.Context, method string, params any) (json.RawMessage, error) {
 	p, _ := params.(map[string]any)
 	d.mu.Lock()
@@ -377,12 +387,7 @@ func (d *fakeSignalDaemon) Call(_ context.Context, method string, params any) (j
 		if subscribeErr != nil {
 			return nil, subscribeErr
 		}
-		if d.activeSubs == nil {
-			d.activeSubs = map[int]struct{}{}
-		}
-		d.nextSubID++
-		id := d.nextSubID
-		d.activeSubs[id] = struct{}{}
+		id := d.registerSubscriptionLocked()
 		return json.RawMessage(strconv.Itoa(id)), nil
 	case "unsubscribeReceive":
 		id := parseFakeSubscriptionID(p["subscription"])
@@ -3702,7 +3707,7 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 }
 
 func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
-	t.Run("P1 renewal recovers when unsubscribeReceive and subscribeReceive time out without Unknown subscription id", func(t *testing.T) {
+	t.Run("P1 and P2 renewal subscribeReceive timeout with late registration restarts daemon instead of duplicating subscriptions", func(t *testing.T) {
 		origRenew := daemonSubscriptionRenewEvery
 		daemonSubscriptionRenewEvery = 25 * time.Millisecond
 		t.Cleanup(func() { daemonSubscriptionRenewEvery = origRenew })
@@ -3712,8 +3717,7 @@ func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
 
 		var unsubCalls atomic.Int32
 		var subCalls atomic.Int32
-		recoveredCh := make(chan struct{})
-		var recoveredOnce sync.Once
+		var lateSubID atomic.Int32
 		daemon.onCall = func(method string, params map[string]any) (json.RawMessage, error, bool) {
 			switch method {
 			case "unsubscribeReceive":
@@ -3725,13 +3729,13 @@ func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
 					return nil, context.DeadlineExceeded, true
 				}
 			case "subscribeReceive":
-				n := subCalls.Add(1)
-				if n == 2 {
-					// First re-subscribe after timed-out unsubscribe also times out while slow download finishes.
+				if n := subCalls.Add(1); n == 2 {
+					// Model signal-cli registering the subscription late after our 10s RPC timeout.
+					daemon.mu.Lock()
+					lateID := daemon.registerSubscriptionLocked()
+					daemon.mu.Unlock()
+					lateSubID.Store(int32(lateID))
 					return nil, context.DeadlineExceeded, true
-				}
-				if n >= 3 {
-					recoveredOnce.Do(func() { close(recoveredCh) })
 				}
 			}
 			return nil, nil, false
@@ -3743,25 +3747,29 @@ func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
 			t.Fatal(err)
 		}
 		select {
-		case <-recoveredCh:
 		case exit := <-run.Done():
-			t.Fatalf("poller exited before delayed subscribeReceive recovered: exit=%+v unsub=%d sub=%d", exit, unsubCalls.Load(), subCalls.Load())
+			if exit.Kind != PollerFailureTransient {
+				t.Fatalf("subscribeReceive timeout exit = %+v, want PollerFailureTransient to restart cleanly", exit)
+			}
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for delayed subscribeReceive recovery: unsub=%d sub=%d", unsubCalls.Load(), subCalls.Load())
+			t.Fatal("timed out waiting for daemon exit after subscribeReceive timeout")
 		}
 
-		// Second renewal happens after recoveredCh closes: unsubscribeReceive should run again cleanly for subID=2.
 		if got := unsubCalls.Load(); got != 1 {
-			t.Fatalf("expected exactly 1 unsubscribeReceive call while subActive stayed false, got %d", got)
+			t.Fatalf("unsubscribeReceive count = %d, want 1", got)
+		}
+		if got := subCalls.Load(); got != 2 {
+			t.Fatalf("subscribeReceive count = %d, want 2 (must restart rather than register a duplicate third subscription)", got)
 		}
 		daemon.mu.Lock()
-		closedMidRun := daemon.closed
+		closedOnExit := daemon.closed
+		subCount := len(daemon.activeSubs)
 		daemon.mu.Unlock()
-		if closedMidRun {
-			t.Fatal("daemon was torn down during renewal timeout recovery")
+		if !closedOnExit {
+			t.Fatal("expected daemon to be closed after subscribeReceive timeout")
 		}
-		if err := run.Stop(context.Background()); err != nil {
-			t.Fatalf("run.Stop(): %v", err)
+		if lateSubID.Load() == 0 || subCount != 1 {
+			t.Fatalf("expected only late-registered subscription to remain prior to restart: lateID=%d activeSubs=%d", lateSubID.Load(), subCount)
 		}
 	})
 
@@ -3910,6 +3918,196 @@ func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
 		_ = pd.closeTransportAndWaitReader(context.Background())
 		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
 			t.Fatalf("closeTransportAndWaitReader blocked %v on stalled CloseWrite, want bounded", elapsed)
+		}
+	})
+}
+
+func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
+	t.Run("P2 stale subscription exceptions are ignored while subscription zero still counts", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		bridge := &Bridge{
+			account:      "+15551230000",
+			configDir:    cfgDir,
+			logger:       zerolog.Nop(),
+			groupNames:   map[string]string{},
+			contactByACI: map[string]string{},
+		}
+
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+
+		stdio := newStdioTransport(stdoutR, stdinW)
+		rpc := newJSONRPCConn(stdio, cfgDir, newDaemonStderrTracker())
+		pd := &processDaemon{jsonRPCConn: rpc, stdio: stdio, tracker: rpc.tracker}
+		t.Cleanup(func() { _ = pd.Close(context.Background()) })
+
+		emitAuthFail := func(subID int) {
+			notif, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "receive",
+				"params": map[string]any{
+					"subscription": subID,
+					"exception":    map[string]any{"message": "Authorization failed"},
+				},
+			})
+			_, _ = stdoutW.Write(append(notif, '\n'))
+		}
+
+		sendSecond := make(chan struct{})
+		batch1Written := make(chan struct{})
+		go func() {
+			reader := bufio.NewReader(stdinR)
+			for {
+				line, readErr := reader.ReadBytes('\n')
+				if readErr != nil {
+					_ = stdoutW.Close()
+					return
+				}
+				var req struct {
+					Method string `json:"method"`
+					ID     string `json:"id"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					continue
+				}
+				switch req.Method {
+				case "listAccounts":
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+				case "listContacts", "listGroups", "unsubscribeReceive":
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+				case "subscribeReceive":
+					// Match signal-cli 0.14.10's 0-based first subscription ID.
+					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 0})
+					_, _ = stdoutW.Write(append(resp, '\n'))
+					// Stale ghost subscription 99 plus one real subscription 0 event must NOT park reauth.
+					emitAuthFail(99)
+					emitAuthFail(0)
+					close(batch1Written)
+					<-sendSecond
+					// A second genuine event on subscription 0 reaches limit=2 and parks reauth.
+					emitAuthFail(0)
+				}
+			}
+		}()
+
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return pd, nil })
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			close(sendSecond)
+			t.Fatal(err)
+		}
+		<-batch1Written
+		select {
+		case exit := <-run.Done():
+			close(sendSecond)
+			t.Fatalf("poller parked early on stale+single auth failure: %+v", exit)
+		case <-time.After(60 * time.Millisecond):
+		}
+		close(sendSecond)
+		select {
+		case exit := <-run.Done():
+			if exit.Kind != PollerFailureReauth {
+				t.Fatalf("exit = %+v, want PollerFailureReauth after 2 real subscription=0 exceptions", exit)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for PollerFailureReauth")
+		}
+	})
+
+	t.Run("P3-1 Stat failure returns before writing and Truncate failure logs warning", func(t *testing.T) {
+		walPath := filepath.Join(t.TempDir(), "signal-receive-wal.ndjson")
+		if err := os.WriteFile(walPath, []byte(`{"raw":"seed"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedBytes, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := []signalReceiveRecoveryRecord{{TimestampMS: 1, Account: "+15551230000", Reason: "wal", Raw: `{"raw":"new"}`}}
+
+		// Case A: Stat error must return before walFileWrite runs.
+		origStat := walFileStat
+		origWrite := walFileWrite
+		origTrunc := walFileTruncate
+		t.Cleanup(func() {
+			walFileStat = origStat
+			walFileWrite = origWrite
+			walFileTruncate = origTrunc
+		})
+
+		wroteOnStatErr := false
+		walFileStat = func(*os.File) (os.FileInfo, error) { return nil, errors.New("stat boom") }
+		walFileWrite = func(file *os.File, payload []byte) (int, error) {
+			wroteOnStatErr = true
+			return file.Write(payload)
+		}
+		err = appendReceiveWALRecordsLocked(walPath, rec, zerolog.Nop())
+		if err == nil || !strings.Contains(err.Error(), "stat boom") {
+			t.Fatalf("Stat failure err = %v, want stat boom", err)
+		}
+		if wroteOnStatErr {
+			t.Fatal("walFileWrite ran despite Stat failure")
+		}
+		gotAfterStat, err := os.ReadFile(walPath)
+		if err != nil || !bytes.Equal(gotAfterStat, seedBytes) {
+			t.Fatalf("WAL mutated after Stat failure: %q", gotAfterStat)
+		}
+
+		// Case B: Truncate error after short write must log a warning.
+		walFileStat = origStat
+		walFileWrite = func(file *os.File, payload []byte) (int, error) {
+			n, _ := file.Write(payload[:min(5, len(payload))])
+			return n, errors.New("disk full")
+		}
+		walFileTruncate = func(*os.File, int64) error { return errors.New("truncate boom") }
+		var logBuf bytes.Buffer
+		err = appendReceiveWALRecordsLocked(walPath, rec, zerolog.New(&logBuf))
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("write failure err = %v, want disk full", err)
+		}
+		if !strings.Contains(logBuf.String(), "Failed to truncate partial Signal receive WAL") || !strings.Contains(logBuf.String(), "truncate boom") {
+			t.Fatalf("Truncate failure not logged: %q", logBuf.String())
+		}
+	})
+
+	t.Run("P3-2 jsonRPCConn Close logs warning when conn Close times out", func(t *testing.T) {
+		origDrain := daemonPipeDrainGrace
+		daemonPipeDrainGrace = 15 * time.Millisecond
+		t.Cleanup(func() { daemonPipeDrainGrace = origDrain })
+
+		r, w := io.Pipe()
+		unblock := make(chan struct{})
+		tr := &mockNoDeadlineWriteTransport{
+			r:       r,
+			writeFn: func([]byte) (int, error) { return 0, io.ErrClosedPipe },
+			closeFn: func() error { <-unblock; return nil },
+		}
+		var logBuf bytes.Buffer
+		rpc := newJSONRPCConnWithLogger(tr, t.TempDir(), nil, zerolog.New(&logBuf))
+		t.Cleanup(func() {
+			_ = r.Close()
+			_ = w.Close()
+		})
+		t.Cleanup(func() { close(unblock) })
+
+		_ = rpc.Close()
+		if !strings.Contains(logBuf.String(), "Timed out waiting for Signal JSON-RPC transport Close") {
+			t.Fatalf("expected timeout leak warning on Close, got %q", logBuf.String())
 		}
 	})
 }
