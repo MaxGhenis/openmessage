@@ -3,8 +3,10 @@ package signallive
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,8 +228,60 @@ func TestClearTypingWaitsBrieflyForGateAndYieldsToPriority(t *testing.T) {
 
 	// ClearTyping still yields immediately when a priority waiter arrives.
 	bridge.commandMu.priorityWaiters.Store(1)
-	defer bridge.commandMu.priorityWaiters.Store(0)
 	if err := bridge.ClearTyping(context.Background(), "signal:+15551234567"); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		bridge.commandMu.priorityWaiters.Store(0)
 		t.Fatalf("ClearTyping with priorityWaiters = %v, want busy", err)
+	}
+	bridge.commandMu.priorityWaiters.Store(0)
+
+	// Cancelled typing runs attach signalTypingStopGrace (< signalStopGrace = 3s) so
+	// they do not hold commandMu past opt-out drains or stop handoffs.
+	var cmd exec.Cmd
+	configureSignalStop(withSignalStopGrace(context.Background(), signalTypingStopGrace), &cmd, "", "")
+	if cmd.WaitDelay != signalTypingStopGrace || cmd.WaitDelay >= signalStopGrace {
+		t.Fatalf("typing cmd.WaitDelay = %v, want %v (< %v)", cmd.WaitDelay, signalTypingStopGrace, signalStopGrace)
+	}
+
+	// Parallel ClearTyping calls sharing an overall deadline wait past 400ms instead of
+	// failing busy on the second call when the first holds the gate for 450ms.
+	var callMu sync.Mutex
+	calls = nil
+	runSignalCLI = func(callCtx context.Context, _ string, args ...string) ([]byte, error) {
+		if grace, ok := callCtx.Value(signalStopGraceKey{}).(time.Duration); !ok || grace != signalTypingStopGrace {
+			t.Errorf("runSignalCLI typing grace = (%v, %v), want %v", grace, ok, signalTypingStopGrace)
+		}
+		time.Sleep(450 * time.Millisecond)
+		callMu.Lock()
+		calls = append(calls, append([]string(nil), args...))
+		callMu.Unlock()
+		return nil, nil
+	}
+	overallCtx, cancelOverall := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelOverall()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, target := range []string{"signal:+15551234567", "signal:+15559876543"} {
+		i, target := i, target
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = bridge.ClearTyping(overallCtx, target)
+		}()
+	}
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("parallel ClearTyping errs = %v, want both nil", errs)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("parallel calls = %d, want 2", len(calls))
+	}
+
+	// ClearTyping still returns busy cleanly once caller deadline expires while gate is held.
+	bridge.commandMu.Lock()
+	defer bridge.commandMu.Unlock()
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancelShort()
+	if err := bridge.ClearTyping(shortCtx, "signal:+15551234567"); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("short-deadline ClearTyping err = %v, want busy", err)
 	}
 }

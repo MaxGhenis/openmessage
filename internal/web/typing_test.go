@@ -1043,9 +1043,12 @@ func TestTypingCoordinatorWaitsForStopsAcrossCanceledStartAndFullSem(t *testing.
 func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
-	firstClearStarted := make(chan struct{})
+	var inFlight atomic.Int32
+	var clearEnds atomic.Int32
+	bothClearsInFlight := make(chan struct{})
 	releaseClears := make(chan struct{})
-	var firstClearOnce sync.Once
+	var bothOnce sync.Once
+	var clearsCompleted atomic.Bool
 
 	ts := newTestServerWithOptions(t, APIOptions{
 		SendTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
@@ -1055,13 +1058,22 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 			return nil
 		},
 		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			if inFlight.Add(1) == 2 {
+				bothOnce.Do(func() { close(bothClearsInFlight) })
+			}
 			mu.Lock()
-			events = append(events, fmt.Sprintf("clear:%s", req.ConversationID))
+			events = append(events, fmt.Sprintf("clear-start:%s", req.ConversationID))
 			mu.Unlock()
-			firstClearOnce.Do(func() { close(firstClearStarted) })
 			select {
 			case <-releaseClears:
 			case <-time.After(time.Second):
+			}
+			inFlight.Add(-1)
+			mu.Lock()
+			events = append(events, fmt.Sprintf("clear-end:%s", req.ConversationID))
+			mu.Unlock()
+			if clearEnds.Add(1) == 2 {
+				clearsCompleted.Store(true)
 			}
 			return nil
 		},
@@ -1089,7 +1101,7 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 	}
 
 	// Disable and immediately race re-enable while clearing is in progress:
-	// opt-out must serialize ahead of re-enable and run clears in parallel.
+	// both clears must overlap concurrently AND re-enable must not finish until clears complete.
 	disableDone := make(chan int, 1)
 	go func() {
 		resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
@@ -1102,11 +1114,12 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 	}()
 
 	select {
-	case <-firstClearStarted:
+	case <-bothClearsInFlight:
 	case <-time.After(time.Second):
-		t.Fatal("clears never started")
+		t.Fatal("clears did not run concurrently")
 	}
 
+	enableFinishedBeforeClears := atomic.Bool{}
 	enableDone := make(chan int, 1)
 	go func() {
 		resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":true}`))
@@ -1115,11 +1128,24 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 			return
 		}
 		resp.Body.Close()
+		if !clearsCompleted.Load() {
+			enableFinishedBeforeClears.Store(true)
+		}
+		mu.Lock()
+		events = append(events, "enable-returned")
+		mu.Unlock()
 		enableDone <- resp.StatusCode
 	}()
 
-	// Re-enable waits until disable finishes draining/clearing, then enables cleanly.
-	time.Sleep(30 * time.Millisecond)
+	// Re-enable must remain blocked (and DB setting still false) while clearing stops are held open.
+	select {
+	case code := <-enableDone:
+		t.Fatalf("re-enable returned prematurely (status=%d) while clears were still running", code)
+	case <-time.After(45 * time.Millisecond):
+	}
+	if enabled, err := ts.store.SendTypingIndicatorsEnabled(); err != nil || enabled {
+		t.Fatalf("setting became (%v, %v) while opt-out clears were still blocked, want (false, nil)", enabled, err)
+	}
 	close(releaseClears)
 
 	if code := <-disableDone; code != http.StatusOK {
@@ -1127,6 +1153,9 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 	}
 	if code := <-enableDone; code != http.StatusOK {
 		t.Fatalf("enable status = %d, want 200", code)
+	}
+	if enableFinishedBeforeClears.Load() {
+		t.Fatal("re-enable completed before opt-out clears finished")
 	}
 
 	// Send after re-enable works and is NOT erased by the prior disable.
@@ -1143,7 +1172,132 @@ func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.
 	mu.Lock()
 	gotEvents := append([]string(nil), events...)
 	mu.Unlock()
-	if len(gotEvents) != 5 {
-		t.Fatalf("events = %v, want 2 sends, 2 parallel clears, 1 post-reenable send", gotEvents)
+	if len(gotEvents) != 8 {
+		t.Fatalf("events = %v, want 8 ordered events (2 sends, 2 clear-start, 2 clear-end, enable-returned, post-reenable send)", gotEvents)
+	}
+	// Both clear-starts must occur before the first clear-end, and enable-returned must follow both clear-ends.
+	if !strings.HasPrefix(gotEvents[2], "clear-start:") || !strings.HasPrefix(gotEvents[3], "clear-start:") ||
+		!strings.HasPrefix(gotEvents[4], "clear-end:") || !strings.HasPrefix(gotEvents[5], "clear-end:") ||
+		gotEvents[6] != "enable-returned" {
+		t.Fatalf("unexpected serialization/overlap order in events = %v", gotEvents)
+	}
+}
+
+func TestTypingSettingsOptOutEnforcesOverallDeadlineAndCapsConcurrency(t *testing.T) {
+	// 1. Single overall opt-out deadline bounds hanging clears cleanly.
+	origTimeout := typingOptOutTotalTimeout
+	typingOptOutTotalTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
+
+	clearCanceled := make(chan struct{}, 1)
+	slowSrv := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+		ClearTypingTarget: func(ctx context.Context, _ app.TypingTargetRequest) error {
+			<-ctx.Done()
+			select {
+			case clearCanceled <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		},
+	})
+	if err := slowSrv.store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15550009999",
+		Name:           "Slow Clear",
+		SourcePlatform: "signal",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(slowSrv.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"signal:+15550009999","typing":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	start := time.Now()
+	resp, err = http.Post(slowSrv.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("deadline opt-out status = %d, want 200", resp.StatusCode)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("deadline opt-out took %v, want bounded near %v", elapsed, typingOptOutTotalTimeout)
+	}
+	select {
+	case <-clearCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("overall deadline never canceled slow clear")
+	}
+
+	// 2. Opt-out clears across >16 active targets are capped at maxConcurrentTypingDispatch (16),
+	// and stale entries past typingTargetRetention are ignored by CancelAll.
+	typingOptOutTotalTimeout = 2500 * time.Millisecond
+	var activeClears, peakClears, totalClears atomic.Int32
+	capSrv := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+		ClearTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error {
+			cur := activeClears.Add(1)
+			for {
+				prev := peakClears.Load()
+				if cur <= prev || peakClears.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			activeClears.Add(-1)
+			totalClears.Add(1)
+			return nil
+		},
+	})
+
+	nowMS := time.Now().UnixMilli()
+	targetCount := maxConcurrentTypingDispatch + 4
+	for i := 0; i < targetCount; i++ {
+		id := fmt.Sprintf("whatsapp:1555111%04d@s.whatsapp.net", i)
+		if err := capSrv.store.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Name:           id,
+			SourcePlatform: "whatsapp",
+			LastMessageTS:  nowMS,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(capSrv.server.URL+"/api/typing", "application/json", bytes.NewBufferString(fmt.Sprintf(`{"conversation_id":%q,"typing":true}`, id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	resp, err = http.Post(capSrv.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("capped opt-out status = %d, want 200", resp.StatusCode)
+	}
+	if peak := peakClears.Load(); peak <= 1 || peak > maxConcurrentTypingDispatch {
+		t.Fatalf("peak concurrent clears = %d, want in (1, %d]", peak, maxConcurrentTypingDispatch)
+	}
+	if total := int(totalClears.Load()); total != targetCount {
+		t.Fatalf("total clears = %d, want %d", total, targetCount)
+	}
+
+	// CancelAll ignores stale targets whose last start exceeded typingTargetRetention.
+	coord := newTypingDispatchCoordinator()
+	coord.perTarget["stale"] = &typingTargetState{
+		lastDelivered:    true,
+		lastTyping:       true,
+		lastDispatchedAt: time.Now().Add(-typingTargetRetention - time.Second),
+		lastReq:          app.TypingTargetRequest{Platform: "whatsapp", RemoteID: "whatsapp:stale@s.whatsapp.net"},
+	}
+	if cleared := coord.CancelAll(context.Background()); len(cleared) != 0 {
+		t.Fatalf("CancelAll returned %+v for stale entry, want empty", cleared)
 	}
 }

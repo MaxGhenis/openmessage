@@ -24,9 +24,12 @@ const (
 	typingStopHandoffWait       = 2 * time.Second
 	typingStopSemWait           = 1 * time.Second
 	typingDrainWait             = 1500 * time.Millisecond
-	typingOptOutTotalTimeout    = 2500 * time.Millisecond
 	typingTargetRetention       = 60 * time.Second
 )
+
+// typingOptOutTotalTimeout bounds the combined drain and clearing-stop dispatch
+// when send_typing_indicators is turned off. Var so tests can compress it.
+var typingOptOutTotalTimeout = 2500 * time.Millisecond
 
 type inFlightTypingLease struct {
 	cancel context.CancelFunc
@@ -189,6 +192,7 @@ func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingT
 	}
 
 	c.mu.Lock()
+	now := time.Now()
 	clearTargets := make([]app.TypingTargetRequest, 0, len(activeStartReqs))
 	addedKeys := make(map[string]struct{}, len(activeStartReqs))
 	for key, req := range activeStartReqs {
@@ -202,7 +206,9 @@ func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingT
 			// after this opt-out epoch bump (for example in standalone unit calls).
 			continue
 		}
-		if _, already := addedKeys[key]; !already && entry.lastDelivered && entry.lastTyping && strings.TrimSpace(entry.lastReq.RemoteID) != "" {
+		if _, already := addedKeys[key]; !already && entry.lastDelivered && entry.lastTyping &&
+			!entry.lastDispatchedAt.IsZero() && now.Sub(entry.lastDispatchedAt) < typingTargetRetention &&
+			strings.TrimSpace(entry.lastReq.RemoteID) != "" {
 			req := entry.lastReq
 			req.Typing = false
 			clearTargets = append(clearTargets, req)

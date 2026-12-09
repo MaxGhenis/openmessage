@@ -2908,8 +2908,9 @@ func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) 
 }
 
 const (
-	signalTypingCommandTimeout = 2 * time.Second
-	signalClearTypingGateWait  = 400 * time.Millisecond
+	signalTypingCommandTimeout    = 2 * time.Second
+	signalTypingStopGrace         = 400 * time.Millisecond
+	signalClearTypingFallbackWait = 2 * time.Second
 )
 
 type typingSkipError struct {
@@ -2939,11 +2940,17 @@ func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing b
 	return b.sendTyping(ctx, conversationID, typing, 0)
 }
 
-// ClearTyping sends a one-off opt-out typing stop, waiting briefly on the
-// signal-cli gate when a recently canceled start is winding down while still
-// yielding to higher-priority commands and receive drains.
+// ClearTyping sends a one-off opt-out typing stop, waiting on the signal-cli
+// gate until ctx's deadline (or signalClearTypingFallbackWait when ctx has no
+// deadline) while still yielding to higher-priority commands and receive drains.
 func (b *Bridge) ClearTyping(ctx context.Context, conversationID string) error {
-	return b.sendTyping(ctx, conversationID, false, signalClearTypingGateWait)
+	gateWait := signalClearTypingFallbackWait
+	if ctx != nil {
+		if _, hasDeadline := ctx.Deadline(); hasDeadline {
+			gateWait = -1
+		}
+	}
+	return b.sendTyping(ctx, conversationID, false, gateWait)
 }
 
 func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing bool, gateWait time.Duration) error {
@@ -2974,7 +2981,7 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 		return &typingSkipError{reason: "busy"}
 	}
 	var locked bool
-	if gateWait > 0 {
+	if gateWait != 0 {
 		locked = b.commandMu.tryLockLowPriorityWithin(gateWait, ctx.Done())
 	} else {
 		locked = b.commandMu.tryLockLowPriority()
@@ -2988,6 +2995,7 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 	}
 	callCtx, cancel := context.WithTimeout(ctx, signalTypingCommandTimeout)
 	defer cancel()
+	callCtx = withSignalStopGrace(callCtx, signalTypingStopGrace)
 	args := []string{"-a", account, "sendTyping"}
 	if !typing {
 		args = append(args, "-s")
