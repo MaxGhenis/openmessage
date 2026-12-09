@@ -303,6 +303,11 @@ func (a *App) sendTypingTarget(ctx context.Context, req TypingTargetRequest, all
 	case "whatsapp":
 		return sendWhatsAppTyping(ctx, a, id, req.Typing)
 	case "signal":
+		if !req.Typing && allowStopWhenDisabled {
+			if sigBridge := a.GetSignal(); sigBridge != nil {
+				return sigBridge.ClearTyping(ctx, id)
+			}
+		}
 		return sendSignalTyping(ctx, a, id, req.Typing)
 	case "sms":
 		if strings.HasPrefix(id, sqlite.DisplacedRemoteIDPrefix) {

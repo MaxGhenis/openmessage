@@ -983,3 +983,167 @@ func TestControlJSONDecoderRejectsLargeAndTrailingPayloads(t *testing.T) {
 		t.Fatalf("trailing JSON token status = %d, want 400", resp.StatusCode)
 	}
 }
+
+func TestTypingCoordinatorWaitsForStopsAcrossCanceledStartAndFullSem(t *testing.T) {
+	coord := newTypingDispatchCoordinator()
+	reqTrue := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230009", Typing: true}
+	reqFalse := app.TypingTargetRequest{Platform: "signal", RemoteID: "signal:+15551230009", Typing: false}
+
+	// 1. A stop waiting past the 150ms start handoff window waits up to typingStopHandoffWait instead of returning busy.
+	leaseA, skip := coord.acquire(context.Background(), "slow-target", reqTrue, 0)
+	if skip != "" {
+		t.Fatalf("acquire(A) skip = %q", skip)
+	}
+	stopErrCh := make(chan string, 1)
+	go func() {
+		l, s := coord.acquire(context.Background(), "slow-target", reqFalse, 0)
+		if s == "" {
+			l.finish(true)
+		}
+		stopErrCh <- s
+	}()
+	select {
+	case <-leaseA.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("stop never canceled A")
+	}
+	time.Sleep(typingCancelHandoffWait + 60*time.Millisecond)
+	leaseA.finish(false)
+	if s := <-stopErrCh; s != "" {
+		t.Fatalf("stop after >150ms unwind got skip=%q, want \"\"", s)
+	}
+
+	// 2. When all 16 semaphore slots are full on other targets, a stop waits briefly for capacity instead of dropping busy.
+	otherLeases := make([]typingDispatchLease, 0, maxConcurrentTypingDispatch)
+	for i := 0; i < maxConcurrentTypingDispatch; i++ {
+		r := app.TypingTargetRequest{Platform: "signal", RemoteID: fmt.Sprintf("signal:+1555100%04d", i), Typing: true}
+		l, s := coord.acquire(context.Background(), fmt.Sprintf("other-%d", i), r, 0)
+		if s != "" {
+			t.Fatalf("fill sem %d skip = %q", i, s)
+		}
+		otherLeases = append(otherLeases, l)
+	}
+	defer func() {
+		for _, l := range otherLeases[1:] {
+			l.finish(false)
+		}
+	}()
+
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		otherLeases[0].finish(false)
+	}()
+	stopLease, stopSkip := coord.acquire(context.Background(), "slow-target", reqFalse, 0)
+	if stopSkip != "" {
+		t.Fatalf("stop at temporarily full sem got skip=%q, want \"\"", stopSkip)
+	}
+	stopLease.finish(true)
+}
+
+func TestTypingSettingsOptOutSerializesToggleAndRunsClearsInParallel(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	firstClearStarted := make(chan struct{})
+	releaseClears := make(chan struct{})
+	var firstClearOnce sync.Once
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			events = append(events, fmt.Sprintf("send:%s:%v", req.ConversationID, req.Typing))
+			mu.Unlock()
+			return nil
+		},
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			events = append(events, fmt.Sprintf("clear:%s", req.ConversationID))
+			mu.Unlock()
+			firstClearOnce.Do(func() { close(firstClearStarted) })
+			select {
+			case <-releaseClears:
+			case <-time.After(time.Second):
+			}
+			return nil
+		},
+	})
+
+	nowMS := time.Now().UnixMilli()
+	for _, id := range []string{"signal:+15550001111", "whatsapp:15550002222@s.whatsapp.net"} {
+		platform := "signal"
+		if strings.HasPrefix(id, "whatsapp:") {
+			platform = "whatsapp"
+		}
+		if err := ts.store.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Name:           id,
+			SourcePlatform: platform,
+			LastMessageTS:  nowMS,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(fmt.Sprintf(`{"conversation_id":%q,"typing":true}`, id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+
+	// Disable and immediately race re-enable while clearing is in progress:
+	// opt-out must serialize ahead of re-enable and run clears in parallel.
+	disableDone := make(chan int, 1)
+	go func() {
+		resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+		if err != nil {
+			disableDone <- 0
+			return
+		}
+		resp.Body.Close()
+		disableDone <- resp.StatusCode
+	}()
+
+	select {
+	case <-firstClearStarted:
+	case <-time.After(time.Second):
+		t.Fatal("clears never started")
+	}
+
+	enableDone := make(chan int, 1)
+	go func() {
+		resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":true}`))
+		if err != nil {
+			enableDone <- 0
+			return
+		}
+		resp.Body.Close()
+		enableDone <- resp.StatusCode
+	}()
+
+	// Re-enable waits until disable finishes draining/clearing, then enables cleanly.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseClears)
+
+	if code := <-disableDone; code != http.StatusOK {
+		t.Fatalf("disable status = %d, want 200", code)
+	}
+	if code := <-enableDone; code != http.StatusOK {
+		t.Fatalf("enable status = %d, want 200", code)
+	}
+
+	// Send after re-enable works and is NOT erased by the prior disable.
+	resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"signal:+15550001111","typing":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if body["sent"] != true {
+		t.Fatalf("post-reenable typing resp = %+v, want sent=true", body)
+	}
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 5 {
+		t.Fatalf("events = %v, want 2 sends, 2 parallel clears, 1 post-reenable send", gotEvents)
+	}
+}

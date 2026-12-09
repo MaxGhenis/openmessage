@@ -2907,7 +2907,10 @@ func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) 
 	return ""
 }
 
-const signalTypingCommandTimeout = 2 * time.Second
+const (
+	signalTypingCommandTimeout = 2 * time.Second
+	signalClearTypingGateWait  = 400 * time.Millisecond
+)
 
 type typingSkipError struct {
 	reason string
@@ -2933,6 +2936,17 @@ func (e *typingSkipError) TypingSkipReason() string {
 // Typing updates are strictly low-priority and non-blocking: they drop
 // immediately when signal-cli is busy, draining, or servicing real requests.
 func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
+	return b.sendTyping(ctx, conversationID, typing, 0)
+}
+
+// ClearTyping sends a one-off opt-out typing stop, waiting briefly on the
+// signal-cli gate when a recently canceled start is winding down while still
+// yielding to higher-priority commands and receive drains.
+func (b *Bridge) ClearTyping(ctx context.Context, conversationID string) error {
+	return b.sendTyping(ctx, conversationID, false, signalClearTypingGateWait)
+}
+
+func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing bool, gateWait time.Duration) error {
 	if b == nil {
 		return &typingSkipError{reason: "not_connected"}
 	}
@@ -2956,7 +2970,16 @@ func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if b.receiveDraining.Load() || !b.commandMu.tryLockLowPriority() {
+	if b.receiveDraining.Load() {
+		return &typingSkipError{reason: "busy"}
+	}
+	var locked bool
+	if gateWait > 0 {
+		locked = b.commandMu.tryLockLowPriorityWithin(gateWait, ctx.Done())
+	} else {
+		locked = b.commandMu.tryLockLowPriority()
+	}
+	if !locked {
 		return &typingSkipError{reason: "busy"}
 	}
 	if b.receiveDraining.Load() || b.commandMu.priorityWaiters.Load() > 0 {
