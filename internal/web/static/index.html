@@ -12488,10 +12488,18 @@ body::after {
 
   function autosizeDraftTextarea(ta) {
     if (!ta) return;
+    // Keep #messages-area's vertical scrollbar intact while collapsing ta so the
+    // draft does not momentarily measure 4px wider than its post-resize width.
+    const area = $messagesArea && $messagesArea.contains(ta) && $messagesArea.scrollHeight > $messagesArea.clientHeight
+      ? $messagesArea
+      : null;
+    const prevAreaOverflowY = area ? area.style.overflowY : '';
+    if (area) area.style.overflowY = 'scroll';
     ta.style.overflowY = 'hidden';
     ta.style.height = 'auto';
     ta.style.height = Math.max(42, ta.scrollHeight) + 'px';
     ta.style.overflowY = '';
+    if (area) area.style.overflowY = prevAreaOverflowY;
   }
 
   function threadDateBucket(timestampMS) {
@@ -14326,7 +14334,11 @@ body::after {
     if (!draftInputs.length) return;
     const prevScrollTop = $messagesArea.scrollTop;
     draftInputs.forEach(autosizeDraftTextarea);
-    $messagesArea.scrollTop = prevScrollTop;
+    // Avoid writing scrollTop unless clamping changed it, since assigning the
+    // same value still cancels in-progress smooth scrollIntoView animations.
+    if ($messagesArea.scrollTop !== prevScrollTop) {
+      $messagesArea.scrollTop = prevScrollTop;
+    }
   }
 
   observeWidthResize($composeInput, () => {
