@@ -81,6 +81,7 @@ type MessageService struct {
 	transportTimeout       time.Duration
 	mediaTransportTimeout  time.Duration
 	transportShutdownGrace time.Duration
+	skipStoredEchoRecheck  bool
 	transport              transportCalls
 	passes                 dispatchPasses
 	leaseFailures          failureRecord[FailedLease]
@@ -153,6 +154,17 @@ func (s *MessageService) SetMediaTransportTimeout(timeout time.Duration) {
 		return
 	}
 	s.mediaTransportTimeout = timeout
+}
+
+// SetStoredEchoRecheck turns off, or back on, pairing a media send whose
+// outcome was just recorded with an image echo stored while it was
+// dispatching (pairStoredMediaEchoes). It is on by default; a test that
+// models a build without it turns it off.
+func (s *MessageService) SetStoredEchoRecheck(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.skipStoredEchoRecheck = !enabled
 }
 
 // SendText atomically creates an optimistic outgoing message and its durable

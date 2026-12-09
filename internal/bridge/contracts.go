@@ -181,6 +181,13 @@ type MediaRequest struct {
 	Caption      string
 	ReplyTo      *MessageRef
 	RequestID    string
+	// MediaSent, when set, is called once the media part is accepted, before
+	// any caption a sender sends as a message of its own after it (the
+	// Google adapter does), so the caller knows when the media went out. It
+	// may be called from the transport's goroutine, even after the caller
+	// stopped waiting for SendMedia. A sender that sends the caption inside
+	// the media message need not call it.
+	MediaSent func()
 }
 
 type MediaSender interface {

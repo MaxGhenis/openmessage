@@ -98,7 +98,13 @@ type UncorrelatedEchoRequest struct {
 // the send went out. An image's echo shows only that the image went out, so a
 // send left uncertain with a caption to send (the caption was refused, or its
 // call timed out) takes the image's remote ID from it but stays uncertain,
-// until its caption's own echo settles it (awaitsCaption).
+// until its caption's own echo settles it (awaitsCaption). The caption's call
+// can run up to its timeout after the image went out, so the image's echo can
+// come while the send is still dispatching, when it pairs with nothing
+// (sendWentOutPredicate) and projects as a message of its own. So once the
+// dispatcher records the send's outcome, it pairs the send with the echoes
+// stored meanwhile, measured from when its image went out
+// (PairStoredMediaEchoes).
 
 // captionText is the text a media send's caption goes out as on Google, and
 // so the body of its echo; empty when no caption goes out.
@@ -205,6 +211,19 @@ type echoPair struct {
 	echo   echoCandidate
 }
 
+// finalizedSend is a media send whose outcome the dispatcher just recorded
+// (see PairStoredMediaEchoes). Only its own pair is acted on, so pairing it
+// never binds another send as a side effect. It is measured from when its
+// image went out, sentAtMS, when the sender reported it. And no echo first
+// seen before its transport call started, calledAtMS, is taken for its own:
+// its echo has usually not come yet, and an image sent from the phone just
+// before can fit well enough to pair with it in the echo's absence.
+type finalizedSend struct {
+	requestID  string
+	calledAtMS int64
+	sentAtMS   int64
+}
+
 // pairEchoes aligns intents with echoes in time order. Sends of one account
 // go out one at a time and their echoes arrive in that order, so the k-th
 // paired send takes the k-th paired echo: pairs never cross. Among such
@@ -280,14 +299,16 @@ func echoPairCost(intent echoIntent, echo echoCandidate) (int64, bool) {
 // reconcileEchoGroupTx pairs the sends of one echo group with the group's
 // unclaimed echo rows, plus incoming (a frame not projected yet, of the
 // group's kind), and acts on each pair: a send is reconciled to its echo, and
-// a caption moves out of its sent message, claiming its echo. It reports how
-// many pairs changed durable state and whether incoming was one of them.
+// a caption moves out of its sent message, claiming its echo. With finalized,
+// only that send's pair is acted on (see finalizedSend). It reports how many
+// pairs changed durable state and whether incoming was one of them.
 func (r *OutboxRepository) reconcileEchoGroupTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
 	group echoGroup,
 	incoming *echoCandidate,
+	finalized *finalizedSend,
 ) (int, bool, error) {
 	intentQuery := `
 		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state
@@ -325,6 +346,9 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		}
 		if intent.captionOf != "" && captionText(intent.caption) != group.body {
 			continue
+		}
+		if finalized != nil && intent.transportRequestID == finalized.requestID && finalized.sentAtMS > 0 {
+			intent.sentAtMS = finalized.sentAtMS
 		}
 		intents = append(intents, intent)
 	}
@@ -424,6 +448,9 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	changed := 0
 	incomingMatched := false
 	for _, pair := range pairEchoes(intents, echoes) {
+		if finalized != nil && (pair.intent.transportRequestID != finalized.requestID || pair.echo.seenAtMS < finalized.calledAtMS) {
+			continue
+		}
 		applied, err := r.applyEchoPairTx(ctx, tx, accountID, group, pair)
 		if err != nil {
 			return 0, false, err
@@ -781,7 +808,7 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		remoteMessageID: req.RemoteMessageID,
 		seenAtMS:        req.SeenAtMS,
 		occurredAtMS:    req.OccurredAtMS,
-	})
+	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reconcile uncorrelated echo: %w", err)
 	}
@@ -794,6 +821,70 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		return ReconcileOutcomeEnriched, nil
 	}
 	return ReconcileOutcomeNoop, nil
+}
+
+// PairStoredMediaEchoes pairs media send outboxID, whose outcome the
+// dispatcher just recorded, with an image echo stored while it was
+// dispatching: until the outcome is in, no echo pairs with the send
+// (sendWentOutPredicate), so one that came meanwhile projected as a message
+// of its own. The Google adapter sends a caption after the image, in a call
+// that can run up to its timeout, so the image's echo can come well before
+// the outcome, and is measured from when the image went out, imageSentAtMS
+// (zero when the sender did not report it: then from updated_at_ms, as
+// elsewhere). calledAtMS is when the send's transport call started: no echo
+// first seen before it can be the send's (see finalizedSend). The group is
+// aligned as the live path aligns it (pairEchoes), but only this send's pair
+// is acted on. It reports how many pairs changed durable state, 0 when the
+// send is not an unbound Google media send that went out.
+func (r *OutboxRepository) PairStoredMediaEchoes(
+	ctx context.Context,
+	outboxID string,
+	calledAtMS int64,
+	imageSentAtMS int64,
+) (int, error) {
+	if strings.TrimSpace(outboxID) == "" {
+		return 0, fmt.Errorf("pair stored media echoes: outbox ID is empty")
+	}
+	// Answer a send with nothing to pair (another platform, already bound,
+	// or not gone out) from a read, without taking the write lock.
+	var accountID, conversationID, requestID string
+	err := r.store.db.QueryRowContext(ctx, `
+		SELECT o.account_id, m.conversation_id, o.transport_request_id
+		FROM outbox AS o
+		JOIN accounts AS a ON a.account_id = o.account_id
+		JOIN messages AS m ON m.message_id = o.local_message_id
+		WHERE o.outbox_id = ?
+		  AND a.bridge_key = 'google_messages'
+		  AND `+unboundMediaIntentPredicate, outboxID).Scan(&accountID, &conversationID, &requestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("pair stored media echoes of %q: read send: %w", outboxID, err)
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("pair stored media echoes of %q: begin transaction: %w", outboxID, err)
+	}
+	defer tx.Rollback()
+	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, echoGroup{
+		conversationID: conversationID,
+		media:          true,
+	}, nil, &finalizedSend{
+		requestID:  requestID,
+		calledAtMS: calledAtMS,
+		sentAtMS:   imageSentAtMS,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("pair stored media echoes of %q: %w", outboxID, err)
+	}
+	if changed > 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("pair stored media echoes of %q: commit: %w", outboxID, err)
+		}
+	}
+	return changed, nil
 }
 
 // EchoDuplicateRepairReport counts what RepairUncorrelatedEchoDuplicates saw.
@@ -898,7 +989,7 @@ func (r *OutboxRepository) repairEchoGroup(ctx context.Context, accountID string
 		return 0, fmt.Errorf("repair echo duplicates in %q: begin transaction: %w", group.conversationID, err)
 	}
 	defer tx.Rollback()
-	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil)
+	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("repair echo duplicates in %q: %w", group.conversationID, err)
 	}

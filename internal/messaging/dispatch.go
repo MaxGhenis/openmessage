@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -567,6 +568,14 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		RequestID:    item.TransportRequestID,
 	}
 	request.ReplyTo = replyTo
+	// When the call started and when the media went out, on the outbox's
+	// clock, for pairing the send with an echo that comes before its outcome
+	// is recorded (pairStoredMediaEchoes).
+	calledAtMS := s.clock.Now().UnixMilli()
+	var imageSentAtMS atomic.Int64
+	request.MediaSent = func() {
+		imageSentAtMS.CompareAndSwap(0, s.clock.Now().UnixMilli())
+	}
 	closeReader = false
 	closeLease = false
 	result, sendErr := callTransport(s, ctx, item, mediaOperation, s.mediaTransportTimeout,
@@ -577,6 +586,8 @@ func (s *MessageService) dispatchMediaLease(ctx context.Context, outboxLease sql
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
+	// Runs once the outcome below is recorded, whichever it is.
+	defer s.pairStoredMediaEchoes(mutationCtx, item.OutboxID, calledAtMS, &imageSentAtMS)
 	if sendErr != nil {
 		return s.recordSendError(mutationCtx, item, sendErr, mediaOperation)
 	}
@@ -1099,6 +1110,29 @@ func (s *MessageService) wakeIfSendChanged(ctx context.Context, read sqlite.Outb
 	if woken, err := s.outbox.WakeReactionsHeldFor(mutationCtx, read.OutboxID); err == nil && woken > 0 {
 		s.signalChange()
 		s.signalWake()
+	}
+}
+
+// pairStoredMediaEchoes pairs a media send whose outcome was just recorded
+// with an image echo stored while it was dispatching
+// (sqlite.OutboxRepository.PairStoredMediaEchoes). The Google adapter sends
+// a caption after the image, in a call of its own that can run up to its
+// timeout, and the image's echo that comes meanwhile pairs with nothing, so it
+// showed as a second copy of the image. The send is measured from when its
+// image went out (bridge.MediaRequest.MediaSent), not from when the caption's
+// call ended. Should it fail, the echo stays as it was, for a re-delivery or
+// the startup repair.
+func (s *MessageService) pairStoredMediaEchoes(
+	ctx context.Context,
+	outboxID string,
+	calledAtMS int64,
+	imageSentAtMS *atomic.Int64,
+) {
+	if s.skipStoredEchoRecheck {
+		return
+	}
+	if paired, err := s.outbox.PairStoredMediaEchoes(ctx, outboxID, calledAtMS, imageSentAtMS.Load()); err == nil && paired > 0 {
+		s.signalChange()
 	}
 }
 

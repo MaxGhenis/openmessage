@@ -514,7 +514,8 @@ func newGoogleEchoHarness(t *testing.T, decoder bridge.Decoder) *googleEchoHarne
 }
 
 // newGoogleEchoHarnessWithObserver lets a test hand the worker a different
-// echo observer built from the harness's service (nil keeps the service).
+// echo observer built from the harness's service (nil keeps the service);
+// with one, the service skips its stored-echo recheck too.
 func newGoogleEchoHarnessWithObserver(
 	t *testing.T,
 	decoder bridge.Decoder,
@@ -558,6 +559,10 @@ func newGoogleEchoHarnessWithObserver(
 	var echoObserver EchoObserver = service
 	if wrapObserver != nil {
 		echoObserver = wrapObserver(service)
+		// Every wrapped observer here stands for a build before content
+		// correlation, which also never paired a media send with the echo
+		// stored while it was dispatching.
+		service.SetStoredEchoRecheck(false)
 	}
 	worker, err := NewWorker(WorkerConfig{
 		Store:        store,
@@ -876,6 +881,11 @@ type googleEchoTextSender struct {
 	// mediaErr, when set, is what an image send returns once its image is
 	// out, as the Google adapter does when the caption that follows fails.
 	mediaErr error
+	// mediaSent, when set, is told once an image is out, and the send then
+	// waits for releaseMedia, as a caption still being sent holds it. The
+	// test's goroutine does the rest (echoes, the clock) meanwhile.
+	mediaSent    chan<- struct{}
+	releaseMedia <-chan struct{}
 }
 
 func (s *googleEchoTextSender) SendText(
@@ -897,8 +907,10 @@ func (s *googleEchoTextSender) SendText(
 	}, nil
 }
 
-// SendMedia accepts an image send, reading its bytes, and records its
-// caption. It then returns mediaErr, if set.
+// SendMedia accepts an image send, reading its bytes, records its caption
+// and reports the image out (MediaSent), as the Google adapter does before
+// it sends the caption. It then waits for releaseMedia, if mediaSent is set,
+// and returns mediaErr, if set.
 func (s *googleEchoTextSender) SendMedia(
 	_ context.Context,
 	request bridge.MediaRequest,
@@ -907,6 +919,13 @@ func (s *googleEchoTextSender) SendMedia(
 		return bridge.SendResult{}, err
 	}
 	s.captions = append(s.captions, request.Caption)
+	if request.MediaSent != nil {
+		request.MediaSent()
+	}
+	if s.mediaSent != nil {
+		s.mediaSent <- struct{}{}
+		<-s.releaseMedia
+	}
 	if s.mediaErr != nil {
 		return bridge.SendResult{}, s.mediaErr
 	}

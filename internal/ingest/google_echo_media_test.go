@@ -707,6 +707,167 @@ func TestGoogleCaptionEchoSettlesUncertainImageSend(t *testing.T) {
 	}
 }
 
+// dispatchImageHeldAfterImage queues an image with caption and dispatches it
+// at +1 s on another goroutine. The sender reports the image out (MediaSent)
+// at +1 s, then holds the call, as a caption still being sent holds it, so
+// the send stays dispatching until finish lets the call end at the given
+// time and waits for the dispatch.
+func (h *googleEchoHarness) dispatchImageHeldAfterImage(t *testing.T, key, caption string) (messaging.Submission, func(at time.Time)) {
+	t.Helper()
+	sent, release := make(chan struct{}), make(chan struct{})
+	h.sender.mediaSent, h.sender.releaseMedia = sent, release
+	send := h.enqueueImage(t, key, caption)
+	h.clock.Set(googleEchoNow.Add(time.Second))
+	dispatched := make(chan error, 1)
+	go func() {
+		processed, err := h.service.DispatchDue(context.Background(), 1)
+		if err == nil && processed != 1 {
+			err = fmt.Errorf("dispatched %d sends, want 1", processed)
+		}
+		dispatched <- err
+	}()
+	released := false
+	// A test that stops early still lets the call end before the harness
+	// closes the store (cleanups run last-registered first).
+	t.Cleanup(func() {
+		if !released {
+			close(release)
+			select {
+			case <-dispatched:
+			case <-time.After(5 * time.Second):
+				t.Error("DispatchDue() did not return")
+			}
+		}
+	})
+	select {
+	case <-sent:
+	case err := <-dispatched:
+		t.Fatalf("DispatchDue() = %v before the image went out", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the image was not sent")
+	}
+	finish := func(at time.Time) {
+		t.Helper()
+		h.clock.Set(at)
+		released = true
+		close(release)
+		select {
+		case err := <-dispatched:
+			if err != nil {
+				t.Fatalf("DispatchDue(): %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("DispatchDue() did not return")
+		}
+	}
+	return send, finish
+}
+
+// Sol r1 P2-5: the Google adapter sends a caption after its image, in a call
+// of its own that can run up to its timeout, and the send's outcome is
+// recorded only when that call ends. The image's echo comes about 0.4 s after
+// the image went out, so behind a slow caption it comes while the send is
+// still dispatching, pairs with nothing and projects as a message of its own.
+// Once the outcome is in, the dispatcher pairs the send with it, measured
+// from when the image went out. Before, nothing looked at that echo again,
+// and a re-delivery or the startup repair measured the send from the end of
+// the caption's call: a caption call over about 5 s left the image shown
+// twice for good.
+func TestGoogleImageEchoDuringCaptionSendPairsAtFinalization(t *testing.T) {
+	for _, captionCall := range []time.Duration{time.Second, 10 * time.Second} {
+		t.Run(fmt.Sprintf("captionCall=%v", captionCall), func(t *testing.T) {
+			h := newGoogleEchoHarness(t, nil)
+			send, finish := h.dispatchImageHeldAfterImage(t, "slow-caption", "look at this")
+			h.imageEcho(t, "96001", complete, googleEchoNow.Add(1400*time.Millisecond))
+			if got := h.countV2Messages(t); got != 2 {
+				t.Fatalf("messages while dispatching = %d (%v), want the send beside its image's echo", got, h.remoteIDs(t))
+			}
+			finalized := googleEchoNow.Add(time.Second + captionCall)
+			finish(finalized)
+
+			h.assertBound(t, send, "96001")
+			if got := h.countV2Messages(t); got != 1 {
+				t.Fatalf("messages = %d (%v), want the sent image alone", got, h.remoteIDs(t))
+			}
+			assertShowsSentImage(t, h, send.LocalMessageID, "look at this")
+
+			// A re-delivery of the image changes nothing; the caption's echo
+			// moves the caption out.
+			h.imageEcho(t, "96001", delivered, finalized.Add(200*time.Millisecond))
+			h.echo(t, "96002", "look at this", complete, finalized.Add(400*time.Millisecond))
+			h.assertBound(t, send, "96001")
+			assertShowsSentImage(t, h, send.LocalMessageID, "")
+			if got := h.shown(t, h.messageWithRemoteID(t, "96002")); got.body != "look at this" || len(got.attachments) != 0 {
+				t.Fatalf("caption message shows %q %v, want the caption alone", got.body, got.attachments)
+			}
+			if got := h.countV2Messages(t); got != 2 {
+				t.Fatalf("messages = %d (%v), want the image and its caption", got, h.remoteIDs(t))
+			}
+			if report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background()); err != nil || report.Merged != 0 || report.Failed != 0 {
+				t.Fatalf("repair = %+v, %v; want nothing left to pair", report, err)
+			}
+			if snapshot := h.counters.Snapshot(googleEchoAccountID); snapshot.EchoErrors != 0 {
+				t.Fatalf("counters = %+v, want no reconcile errors", snapshot)
+			}
+		})
+	}
+}
+
+// Sol r1 P2-5 with P2-4: a caption whose call timed out (after 45 s, the
+// Google adapter's bound) may or may not have gone out, so the send is left
+// uncertain. Its image's echo, which came while the caption was being sent,
+// binds the send once that outcome is in, and leaves it uncertain for the
+// caption's own echo to settle. Before, the echo stayed a second copy of the
+// image, too far from the outcome for any later pairing.
+func TestGoogleImageEchoDuringTimedOutCaptionBindsButStaysUncertain(t *testing.T) {
+	h := newGoogleEchoHarness(t, nil)
+	h.sender.mediaErr = bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Operation:   "send_media",
+		Fingerprint: "google_caption_send_failed",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause:       errors.New("send Google media caption: context deadline exceeded"),
+	}
+	send, finish := h.dispatchImageHeldAfterImage(t, "timed-out-caption", "look at this")
+	h.imageEcho(t, "96001", complete, googleEchoNow.Add(1400*time.Millisecond))
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages while dispatching = %d (%v), want the send beside its image's echo", got, h.remoteIDs(t))
+	}
+	finish(googleEchoNow.Add(46 * time.Second))
+
+	if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "send_media" || delivery.RemoteMessageID != "96001" {
+		t.Fatalf("delivery = %+v, want uncertain (send_media), bound to its image's echo 96001", delivery)
+	}
+	if got := h.remoteIDs(t)[send.LocalMessageID]; got != "96001" {
+		t.Fatalf("sent image holds %q, want its echo 96001 (rows %v)", got, h.remoteIDs(t))
+	}
+	if got := h.countV2Messages(t); got != 1 {
+		t.Fatalf("messages = %d (%v), want the sent image alone", got, h.remoteIDs(t))
+	}
+	assertShowsSentImage(t, h, send.LocalMessageID, "look at this")
+}
+
+// The pairing at a media send's finalization sees only echoes stored so far,
+// which for most sends do not yet include the send's own. An image sent from
+// the phone 2 s before fits well enough to pair with it when nothing else is
+// there, but no echo first seen before the send's call started can be the
+// send's: it is left for the send's own echo to win when it comes.
+func TestGoogleImageEchoFromBeforeTheSendIsNotPairedAtFinalization(t *testing.T) {
+	h := newGoogleEchoHarness(t, nil)
+	h.imageEcho(t, "97001", complete, googleEchoNow.Add(time.Second)) // sent from the phone
+	send := h.sendImageAt(t, "after-phone-image", "", googleEchoNow.Add(2*time.Second), googleEchoNow.Add(3*time.Second))
+	assertUnpaired(t, h, send, "97001")
+	h.imageEcho(t, "97002", complete, googleEchoNow.Add(3400*time.Millisecond))
+
+	h.assertBound(t, send, "97002")
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages = %d (%v), want the sent image and the phone's", got, h.remoteIDs(t))
+	}
+	if snapshot := h.counters.Snapshot(googleEchoAccountID); snapshot.EchoErrors != 0 {
+		t.Fatalf("counters = %+v, want no reconcile errors", snapshot)
+	}
+}
+
 // An image's echo is never taken for a text's, nor a text's for an image's,
 // however well its timing fits: each send waits for an echo of its own kind.
 func TestGoogleEchoKindsNeverCross(t *testing.T) {
