@@ -5150,13 +5150,13 @@ body::after {
   height: 8px;
 }
 
-.compose-input::-webkit-scrollbar-track {
-  background: transparent;
-  margin: 8px 0;
-}
-
+.compose-input::-webkit-scrollbar-track,
 .draft-text::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-track {
+  margin: 8px 0;
 }
 
 .compose-input::-webkit-scrollbar-corner,
@@ -14290,6 +14290,7 @@ body::after {
   function observeWidthResize(el, onWidthChange) {
     if (typeof ResizeObserver !== 'function' || !el) return;
     let lastWidth = 0;
+    let pendingFrame = 0;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
@@ -14297,7 +14298,11 @@ body::after {
       const nextWidth = Math.round(typeof inlineSize === 'number' ? inlineSize : el.offsetWidth);
       if (nextWidth > 0 && nextWidth !== lastWidth) {
         lastWidth = nextWidth;
-        onWidthChange();
+        if (pendingFrame) return;
+        pendingFrame = requestAnimationFrame(() => {
+          pendingFrame = 0;
+          onWidthChange();
+        });
       }
     });
     observer.observe(el);
