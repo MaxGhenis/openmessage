@@ -20,13 +20,17 @@ const (
 	recentReconcileConversationLimit = 50
 	recentReconcileMessageLimit      = 30
 	recentReconcileMaxPages          = 4
+)
+
+var (
 	// windowBackfillMaxPages bounds one conversation's paging in a window
 	// backfill (50 messages a page), so a reply that never crosses the window
-	// boundary cannot page forever.
+	// boundary cannot page forever. (A var so tests can exercise the limit cheaply.)
 	windowBackfillMaxPages = 400
 	// deepBackfillMaxPages bounds one conversation's paging in an unwindowed
 	// deep or phone backfill (50 messages a page), so a reply stream that never
-	// exhausts or keeps advancing cursors cannot page forever.
+	// exhausts or keeps advancing cursors cannot page forever. (A var so tests
+	// can exercise the limit cheaply.)
 	deepBackfillMaxPages = 2000
 )
 
