@@ -1209,11 +1209,17 @@ func (c *VideoCompatCache) origFileName(sourceHash string) (string, error) {
 	return sourceHash + ".orig", nil
 }
 
-func (c *VideoCompatCache) pinFile(baseName string, f *os.File, size int64) *PinnedMediaFile {
+func (c *VideoCompatCache) pinFileIfSameFile(cacheDir, baseName string, f *os.File, openInfo os.FileInfo) (*PinnedMediaFile, bool) {
 	c.mu.Lock()
+	curInfo, err := os.Lstat(filepath.Join(cacheDir, baseName))
+	if err != nil || !os.SameFile(curInfo, openInfo) {
+		c.mu.Unlock()
+		_ = f.Close()
+		return nil, false
+	}
 	c.nextPinID++
 	pinID := c.nextPinID
-	pin := &activePin{id: pinID, baseName: baseName, size: size}
+	pin := &activePin{id: pinID, baseName: baseName, size: openInfo.Size()}
 	byName := c.linkedPins[baseName]
 	if byName == nil {
 		byName = make(map[uint64]*activePin)
@@ -1227,7 +1233,7 @@ func (c *VideoCompatCache) pinFile(baseName string, f *os.File, size int64) *Pin
 		onClose: func() {
 			c.releasePin(pin)
 		},
-	}
+	}, true
 }
 
 func (c *VideoCompatCache) releasePin(pin *activePin) {
@@ -1332,41 +1338,47 @@ func (c *VideoCompatCache) OpenCached(sourceHash string, mode VideoCompatMode, r
 }
 
 func (c *VideoCompatCache) openPinnedImmutableMP4(dir, baseName, outETag string, verifyHash bool) (VideoCompatResult, bool) {
-	f, info, err := openRegularNoSymlink(dir, baseName)
-	if err != nil {
-		return VideoCompatResult{}, false
-	}
-	if info.Size() <= 0 {
-		_ = f.Close()
-		c.removeCacheEntry(dir, baseName)
-		return VideoCompatResult{}, false
-	}
-	// Pin the descriptor before hashing so a concurrent prune cannot unlink
-	// the file while its bytes are being read and fail to account for it.
-	pinned := c.pinFile(baseName, f, info.Size())
-	if verifyHash {
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			_ = pinned.Close()
+	for attempt := 0; attempt < 2; attempt++ {
+		f, info, err := openRegularNoSymlink(dir, baseName)
+		if err != nil {
 			return VideoCompatResult{}, false
 		}
-		if hex.EncodeToString(h.Sum(nil)) != outETag {
-			_ = pinned.Close()
-			c.removeCacheEntry(dir, baseName)
+		if info.Size() <= 0 {
+			_ = f.Close()
+			c.removeCacheEntryIfSameFile(dir, baseName, info)
 			return VideoCompatResult{}, false
 		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			_ = pinned.Close()
-			return VideoCompatResult{}, false
+		// Pin the descriptor before hashing so a concurrent prune/replace cannot
+		// unlink the inode unseen or account the wrong file version.
+		pinned, ok := c.pinFileIfSameFile(dir, baseName, f, info)
+		if !ok {
+			continue
 		}
+		if verifyHash {
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err != nil {
+				_ = pinned.Close()
+				return VideoCompatResult{}, false
+			}
+			if hex.EncodeToString(h.Sum(nil)) != outETag {
+				_ = pinned.Close()
+				c.removeCacheEntryIfSameFile(dir, baseName, info)
+				return VideoCompatResult{}, false
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				_ = pinned.Close()
+				return VideoCompatResult{}, false
+			}
+		}
+		return VideoCompatResult{
+			File:     pinned,
+			FilePath: filepath.Join(dir, baseName),
+			ETag:     outETag,
+			Size:     info.Size(),
+			MIME:     "video/mp4",
+		}, true
 	}
-	return VideoCompatResult{
-		File:     pinned,
-		FilePath: filepath.Join(dir, baseName),
-		ETag:     outETag,
-		Size:     info.Size(),
-		MIME:     "video/mp4",
-	}, true
+	return VideoCompatResult{}, false
 }
 
 func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatResult, bool) {
@@ -1382,27 +1394,34 @@ func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatR
 	if err != nil {
 		return VideoCompatResult{}, false
 	}
-	f, info, err := openRegularNoSymlink(dir, baseName)
-	if err != nil {
-		return VideoCompatResult{}, false
+	for attempt := 0; attempt < 2; attempt++ {
+		f, info, err := openRegularNoSymlink(dir, baseName)
+		if err != nil {
+			return VideoCompatResult{}, false
+		}
+		if info.Size() <= 0 {
+			_ = f.Close()
+			c.removeCacheEntryIfSameFile(dir, baseName, info)
+			return VideoCompatResult{}, false
+		}
+		pinned, ok := c.pinFileIfSameFile(dir, baseName, f, info)
+		if !ok {
+			continue
+		}
+		return VideoCompatResult{
+			Passthrough: true,
+			File:        pinned,
+			FilePath:    filepath.Join(dir, baseName),
+			ETag:        sourceHash,
+			Size:        info.Size(),
+			MIME:        mime,
+		}, true
 	}
-	if info.Size() <= 0 {
-		_ = f.Close()
-		return VideoCompatResult{}, false
-	}
-	pinned := c.pinFile(baseName, f, info.Size())
-	return VideoCompatResult{
-		Passthrough: true,
-		File:        pinned,
-		FilePath:    filepath.Join(dir, baseName),
-		ETag:        sourceHash,
-		Size:        info.Size(),
-		MIME:        mime,
-	}, true
+	return VideoCompatResult{}, false
 }
 
-func hashFileSHA256(path string) (string, int64, error) {
-	f, err := os.Open(path)
+func hashRegularFileSHA256(cacheDir, baseName string) (string, int64, error) {
+	f, _, err := openRegularNoSymlink(cacheDir, baseName)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1413,6 +1432,42 @@ func hashFileSHA256(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func (c *VideoCompatCache) publishCacheTempFile(
+	cacheDir, tmpPath, finalBase, expectedHash string,
+	expectedSize int64,
+	verifyExistingHash bool,
+) (bool, error) {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+
+	if verifyExistingHash {
+		if existingHash, existingSize, hErr := hashRegularFileSHA256(cacheDir, finalBase); hErr == nil &&
+			existingSize == expectedSize && existingHash == expectedHash {
+			_ = os.Remove(tmpPath)
+			return true, nil
+		}
+	} else if f, info, err := openRegularNoSymlink(cacheDir, finalBase); err == nil {
+		_ = f.Close()
+		if info.Size() == expectedSize {
+			_ = os.Remove(tmpPath)
+			return true, nil
+		}
+	}
+
+	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
+		return false, err
+	}
+	finalPath := filepath.Join(cacheDir, finalBase)
+	c.mu.Lock()
+	c.detachLinkedPinsLocked(finalBase, 0)
+	err := os.Rename(tmpPath, finalPath)
+	c.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func passthroughCacheKey(sourceHash string, mode VideoCompatMode, normMIME string) string {
@@ -1453,7 +1508,6 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if err != nil {
 		return err
 	}
-	finalPath := filepath.Join(cacheDir, baseName)
 	if f, info, err := openRegularNoSymlink(cacheDir, baseName); err == nil {
 		_ = f.Close()
 		if info.Size() == int64(len(data)) {
@@ -1479,10 +1533,7 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if err := tmpOut.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), false); err != nil {
 		return err
 	}
 	c.pruneCacheDir(cacheDir, baseName)
@@ -1607,24 +1658,7 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	if err != nil {
 		return "", 0, err
 	}
-	finalPath := filepath.Join(cacheDir, baseName)
-	if existing, info, err := openRegularNoSymlink(cacheDir, baseName); err == nil {
-		if info.Size() == totalSize {
-			eh := sha256.New()
-			_, copyErr := io.Copy(eh, existing)
-			_ = existing.Close()
-			if copyErr == nil && hex.EncodeToString(eh.Sum(nil)) == sourceHash {
-				return sourceHash, totalSize, nil
-			}
-		} else {
-			_ = existing.Close()
-		}
-		c.unpinForReplace(baseName)
-	}
-	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
-		return "", 0, err
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, totalSize, true); err != nil {
 		return "", 0, err
 	}
 	c.releaseReservation(reserved)
@@ -2024,7 +2058,7 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, fmt.Errorf("%w: %v", ErrVideoTranscodeFailed, err)
 	}
 
-	outETag, outSize, err := hashFileSHA256(outPath)
+	outETag, outSize, err := hashRegularFileSHA256(cacheDir, filepath.Base(outPath))
 	if err != nil || outSize <= 0 || outSize > outBudgetCap || outSize > c.maxOutputBytes || outSize > c.maxBytes {
 		if mode == VideoCompatAuto {
 			return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
@@ -2059,21 +2093,7 @@ func (c *VideoCompatCache) resolveUncached(
 		return VideoCompatResult{}, err
 	}
 	finalPath := filepath.Join(cacheDir, finalBase)
-	if err := os.Chmod(outPath, videoCompatFileMode); err != nil {
-		return VideoCompatResult{}, err
-	}
-	if _, statErr := os.Lstat(finalPath); statErr == nil {
-		existingETag, existingSize, hErr := hashFileSHA256(finalPath)
-		if hErr == nil && existingSize == outSize && existingETag == outETag {
-			// Content-addressed immutable file with matching SHA-256 already exists.
-			_ = os.Remove(outPath)
-		} else {
-			c.unpinForReplace(finalBase)
-			if err := os.Rename(outPath, finalPath); err != nil {
-				return VideoCompatResult{}, err
-			}
-		}
-	} else if err := os.Rename(outPath, finalPath); err != nil {
+	if _, err := c.publishCacheTempFile(cacheDir, outPath, finalBase, outETag, outSize, true); err != nil {
 		return VideoCompatResult{}, err
 	}
 
@@ -2226,12 +2246,6 @@ func (c *VideoCompatCache) detachLinkedPinsLocked(fileName string, fallbackSize 
 	delete(c.linkedPins, fileName)
 }
 
-func (c *VideoCompatCache) unpinForReplace(fileName string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.detachLinkedPinsLocked(fileName, 0)
-}
-
 func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fileSize int64) bool {
 	if err := os.Remove(filepath.Join(cacheDir, fileName)); err != nil {
 		return false
@@ -2248,13 +2262,23 @@ func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fil
 	return true
 }
 
+func (c *VideoCompatCache) removeCacheEntryIfSameFile(cacheDir, fileName string, expectedInfo os.FileInfo) {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	curInfo, err := os.Lstat(filepath.Join(cacheDir, fileName))
+	if err != nil || !os.SameFile(curInfo, expectedInfo) {
+		return
+	}
+	_ = c.removeCacheEntryLocked(cacheDir, fileName, curInfo.Size())
+}
+
 func (c *VideoCompatCache) removeCacheEntry(cacheDir, fileName string) {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
 	info, err := os.Lstat(filepath.Join(cacheDir, fileName))
 	if err != nil {
 		return
 	}
-	c.pruneMu.Lock()
-	defer c.pruneMu.Unlock()
 	_ = c.removeCacheEntryLocked(cacheDir, fileName, info.Size())
 }
 

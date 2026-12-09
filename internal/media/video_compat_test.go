@@ -896,3 +896,91 @@ func TestVideoCompatIncrementalStreamReserveAndCorruptEviction(t *testing.T) {
 		t.Fatalf("expected corrupt cached MP4 deleted during discovery, stat err=%v", err)
 	}
 }
+
+func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "publish-safety")
+	c := NewVideoCompatCache(dir)
+	if _, err := c.ensureDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	vk := VariantCacheKey(HashBytesSHA256([]byte("pub-src")), VideoCompatH264, "video/mp4")
+	goodPayload := []byte("fresh-replacement-mp4-payload")
+	goodETag := HashBytesSHA256(goodPayload)
+	baseName, _ := publishedMP4FileName(vk, goodETag)
+	finalPath := filepath.Join(dir, baseName)
+
+	// 1. removeCacheEntryIfSameFile does not delete a freshly published replacement inode.
+	oldCorrupt := []byte("corrupt-old-inode")
+	if err := os.WriteFile(finalPath, oldCorrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := os.Lstat(finalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOpen, oldPinInfo, err := openRegularNoSymlink(dir, baseName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedOld, ok := c.pinFileIfSameFile(dir, baseName, oldOpen, oldPinInfo)
+	if !ok || pinnedOld == nil {
+		t.Fatal("expected initial pin on old inode")
+	}
+
+	tmpFresh := filepath.Join(dir, ".compat-out-fresh.tmp")
+	if err := os.WriteFile(tmpFresh, goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reused, err := c.publishCacheTempFile(dir, tmpFresh, baseName, goodETag, int64(len(goodPayload)), true)
+	if err != nil || reused {
+		t.Fatalf("publishCacheTempFile = (%v, %v), want replaced", reused, err)
+	}
+
+	// Old pinned bytes must now sit in unlinkedPinnedBytes until pinnedOld.Close().
+	c.mu.RLock()
+	unlinkedNow := c.unlinkedPinnedBytes
+	linkedLeft := len(c.linkedPins[baseName])
+	c.mu.RUnlock()
+	if unlinkedNow != int64(len(oldCorrupt)) || linkedLeft != 0 {
+		t.Fatalf("pin state after replace: unlinkedPinnedBytes=%d want %d, linkedLeft=%d want 0", unlinkedNow, len(oldCorrupt), linkedLeft)
+	}
+
+	// Calling removeCacheEntryIfSameFile with stale oldInfo must keep fresh replacement intact.
+	c.removeCacheEntryIfSameFile(dir, baseName, oldInfo)
+	gotBytes, err := os.ReadFile(finalPath)
+	if err != nil || !bytes.Equal(gotBytes, goodPayload) {
+		t.Fatalf("expected fresh replacement preserved after stale removeCacheEntryIfSameFile, err=%v", err)
+	}
+
+	_ = pinnedOld.Close()
+	c.mu.RLock()
+	unlinkedAfterClose := c.unlinkedPinnedBytes
+	c.mu.RUnlock()
+	if unlinkedAfterClose != 0 {
+		t.Fatalf("expected unlinkedPinnedBytes=0 after Close, got %d", unlinkedAfterClose)
+	}
+
+	// 2. publishCacheTempFile skips symlinked targets via openRegularNoSymlink and replaces them safely.
+	symTarget := filepath.Join(t.TempDir(), "outside.dat")
+	if err := os.WriteFile(symTarget, goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symBase := HashBytesSHA256([]byte("sym-orig")) + ".orig"
+	symPath := filepath.Join(dir, symBase)
+	if err := os.Symlink(symTarget, symPath); err != nil {
+		t.Fatal(err)
+	}
+	tmpOrig := filepath.Join(dir, ".compat-orig-sym.tmp")
+	if err := os.WriteFile(tmpOrig, goodPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reusedSym, err := c.publishCacheTempFile(dir, tmpOrig, symBase, goodETag, int64(len(goodPayload)), true)
+	if err != nil || reusedSym {
+		t.Fatalf("publishCacheTempFile(symlink) = (%v, %v), want replaced", reusedSym, err)
+	}
+	linfo, err := os.Lstat(symPath)
+	if err != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		t.Fatalf("expected regular file after replacing symlink, mode=%v err=%v", linfo, err)
+	}
+}

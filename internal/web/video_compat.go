@@ -385,6 +385,12 @@ func serveLegacyMediaWithCompat(
 	if err != nil {
 		if errors.Is(err, errLegacyAutoOversizePassthrough) {
 			if streamOversizeFn != nil {
+				releaseFetch, acqErr := compatCache.AcquireLegacyFetch(r.Context())
+				if acqErr != nil {
+					writeVideoCompatError(w, acqErr)
+					return
+				}
+				defer releaseFetch()
 				streamOversizeFn(w, r)
 				return
 			}
@@ -431,22 +437,20 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, acqErr)
 		return
 	}
+	defer releaseFetch()
 	fetched, err := fetchFn(r.Context(), maxInput, true)
 	if err != nil {
 		if errors.Is(err, media.ErrTooLarge) {
 			if streamOversizeFn != nil {
-				releaseFetch()
 				streamOversizeFn(w, r)
 				return
 			}
-			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, releaseFetch)
+			serveLegacyOriginalUncapped(w, r, compatCache, msg, fetchFn, refKey, compatMode, func() {})
 			return
 		}
-		releaseFetch()
 		writeVideoCompatError(w, err)
 		return
 	}
-	releaseFetch()
 	if fetched.oversizeStream != nil {
 		defer fetched.oversizeStream.Close()
 		mimeType := fetched.mimeType
@@ -482,10 +486,12 @@ func serveLegacyOriginalUncapped(
 			return
 		}
 	}
-	fetched, err := fetchFn(r.Context(), -1, false)
 	if release != nil {
-		release()
+		// Hold the permit through hashing, .orig persistence, and response
+		// write/spooling so slow HTTP readers cannot stack unbounded buffers.
+		defer release()
 	}
+	fetched, err := fetchFn(r.Context(), -1, false)
 	if err != nil {
 		if fetched.oversizeStream != nil {
 			_ = fetched.oversizeStream.Close()

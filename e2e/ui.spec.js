@@ -9529,16 +9529,25 @@ const tinyH264MP4 = Buffer.from(
 );
 
 async function compatMP4VideoThread(page, messageID, onMediaRequest) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  const convosResp = await page.request.get('/api/conversations?limit=200');
+  const convos = await convosResp.json();
+  const sarah = Array.isArray(convos) ? convos.find(c => c && c.Name === 'Sarah Chen') : null;
+  const sarahID = sarah ? sarah.ConversationID : '';
+  const other = Array.isArray(convos) ? convos.find(c => c && c.Name && c.Name !== 'Sarah Chen') : null;
+  if (other && (await page.locator('#chat-header-name').textContent()) === 'Sarah Chen') {
+    await openConversation(page, other.Name);
+  }
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    if (!Array.isArray(messages) || url.searchParams.has('before') || (sarahID && conversationID !== sarahID)) {
       await route.fulfill({ response, json: messages });
       return;
     }
-    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
     messages.unshift({
       MessageID: messageID,
       ConversationID: conversationID,

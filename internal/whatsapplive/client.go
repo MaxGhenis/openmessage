@@ -277,6 +277,18 @@ func (w *boundedMediaWriteFile) ReadFrom(r io.Reader) (int64, error) {
 	}
 }
 
+// whatsmeowEncryptedMediaSlackBytes accounts for AES-CBC PKCS7 padding (1-16
+// bytes) plus the 10-byte HMAC trailer when DownloadMediaWithPathToFile writes
+// encrypted bytes before decrypting and truncating to plaintext FileLength.
+const whatsmeowEncryptedMediaSlackBytes int64 = 64
+
+func boundedEncryptedMediaWriteLimit(maxBytes int64) int64 {
+	if maxBytes <= 0 || maxBytes > (1<<62) {
+		return maxBytes
+	}
+	return maxBytes + whatsmeowEncryptedMediaSlackBytes
+}
+
 var downloadMediaToFileWithPath = func(cli *whatsmeow.Client, ctx context.Context, directPath string, encFileHash, fileHash, mediaKey []byte, mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool, maxBytes int64) ([]byte, error) {
 	tmp, err := os.CreateTemp("", "openmessage-wa-dl-*.tmp")
 	if err != nil {
@@ -287,7 +299,7 @@ var downloadMediaToFileWithPath = func(cli *whatsmeow.Client, ctx context.Contex
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}()
-	bw := &boundedMediaWriteFile{file: tmp, maxBytes: maxBytes}
+	bw := &boundedMediaWriteFile{file: tmp, maxBytes: boundedEncryptedMediaWriteLimit(maxBytes)}
 	if err := cli.DownloadMediaWithPathToFile(ctx, directPath, encFileHash, fileHash, mediaKey, mediaType, mmsType, allowNoHash, bw); err != nil {
 		return nil, err
 	}
