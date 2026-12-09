@@ -784,6 +784,11 @@ func (a *Adapter) SendMedia(
 			),
 		}
 	}
+	// The image is out. Its echo can come while the caption's own call below
+	// still runs, so the caller is told now rather than when SendMedia returns.
+	if req.MediaSent != nil {
+		req.MediaSent()
+	}
 
 	if caption := strings.TrimSpace(req.Caption); caption != "" {
 		replyToID := ""
@@ -796,7 +801,7 @@ func (a *Adapter) SendMedia(
 			replyToID,
 			participantID,
 			sim,
-			req.RequestID+":caption",
+			req.RequestID+bridge.CaptionRequestIDSuffix,
 		)
 		captionCtx, cancelCaption := context.WithTimeout(ctx, a.lookupTimeout())
 		captionResponse, err := transport.SendMessage(captionCtx, captionPayload)

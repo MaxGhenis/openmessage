@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -513,7 +514,8 @@ func newGoogleEchoHarness(t *testing.T, decoder bridge.Decoder) *googleEchoHarne
 }
 
 // newGoogleEchoHarnessWithObserver lets a test hand the worker a different
-// echo observer built from the harness's service (nil keeps the service).
+// echo observer built from the harness's service (nil keeps the service);
+// with one, the service skips its stored-echo recheck too.
 func newGoogleEchoHarnessWithObserver(
 	t *testing.T,
 	decoder bridge.Decoder,
@@ -557,6 +559,10 @@ func newGoogleEchoHarnessWithObserver(
 	var echoObserver EchoObserver = service
 	if wrapObserver != nil {
 		echoObserver = wrapObserver(service)
+		// Every wrapped observer here stands for a build before content
+		// correlation, which also never paired a media send with the echo
+		// stored while it was dispatching.
+		service.SetStoredEchoRecheck(false)
 	}
 	worker, err := NewWorker(WorkerConfig{
 		Store:        store,
@@ -870,6 +876,16 @@ type googleEchoTextSender struct {
 	// uncertain makes sends end with an unknown outcome, as a timed-out
 	// transport call does.
 	uncertain bool
+	// captions lists the caption of each image sent.
+	captions []string
+	// mediaErr, when set, is what an image send returns once its image is
+	// out, as the Google adapter does when the caption that follows fails.
+	mediaErr error
+	// mediaSent, when set, is told once an image is out, and the send then
+	// waits for releaseMedia, as a caption still being sent holds it. The
+	// test's goroutine does the rest (echoes, the clock) meanwhile.
+	mediaSent    chan<- struct{}
+	releaseMedia <-chan struct{}
 }
 
 func (s *googleEchoTextSender) SendText(
@@ -883,6 +899,35 @@ func (s *googleEchoTextSender) SendText(
 			Dispatch:  bridge.DispatchUncertain,
 			Cause:     errors.New("transport call timed out"),
 		}
+	}
+	return bridge.SendResult{
+		RemoteMessageID: request.RequestID,
+		AcceptedAt:      s.clock.Now(),
+		EchoExpected:    true,
+	}, nil
+}
+
+// SendMedia accepts an image send, reading its bytes, records its caption
+// and reports the image out (MediaSent), as the Google adapter does before
+// it sends the caption. It then waits for releaseMedia, if mediaSent is set,
+// and returns mediaErr, if set.
+func (s *googleEchoTextSender) SendMedia(
+	_ context.Context,
+	request bridge.MediaRequest,
+) (bridge.SendResult, error) {
+	if _, err := io.Copy(io.Discard, request.Reader); err != nil {
+		return bridge.SendResult{}, err
+	}
+	s.captions = append(s.captions, request.Caption)
+	if request.MediaSent != nil {
+		request.MediaSent()
+	}
+	if s.mediaSent != nil {
+		s.mediaSent <- struct{}{}
+		<-s.releaseMedia
+	}
+	if s.mediaErr != nil {
+		return bridge.SendResult{}, s.mediaErr
 	}
 	return bridge.SendResult{
 		RemoteMessageID: request.RequestID,
@@ -917,19 +962,33 @@ func (r *googleEchoRegistry) Acquire(
 	if accountID != googleEchoAccountID {
 		return nil, bridge.ErrAccountNotRegistered
 	}
-	if capability != bridge.CapabilityTextSend || r.sender == nil {
+	media, sendsMedia := r.sender.(bridge.MediaSender)
+	switch {
+	case capability == bridge.CapabilityTextSend && r.sender != nil:
+		return &bridge.DispatchLease{
+			AccountID: googleEchoAccountID,
+			Platform:  bridge.PlatformGoogle,
+			Ctx:       ctx,
+			Text:      r.sender,
+		}, nil
+	case capability == bridge.CapabilityMediaSend && sendsMedia:
+		return &bridge.DispatchLease{
+			AccountID: googleEchoAccountID,
+			Platform:  bridge.PlatformGoogle,
+			Ctx:       ctx,
+			Media:     media,
+		}, nil
+	default:
 		return nil, bridge.ErrCapabilityUnavailable
 	}
-	return &bridge.DispatchLease{
-		AccountID: googleEchoAccountID,
-		Platform:  bridge.PlatformGoogle,
-		Ctx:       ctx,
-		Text:      r.sender,
-	}, nil
 }
 
 func (r *googleEchoRegistry) Capabilities(accountID string) bridge.CapabilitySet {
-	return bridge.CapabilitySet{TextSend: accountID == googleEchoAccountID && r.sender != nil}
+	_, sendsMedia := r.sender.(bridge.MediaSender)
+	return bridge.CapabilitySet{
+		TextSend:  accountID == googleEchoAccountID && r.sender != nil,
+		MediaSend: accountID == googleEchoAccountID && sendsMedia,
+	}
 }
 
 type googleEchoClock struct {

@@ -598,6 +598,24 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 	// out-of-window losses depend on this wider sweep. 30 minutes balances
 	// recovery lag against the cost of a full scan (~1–2s on a typical
 	// archive of a few thousand rows).
+	if !isDemo && transports {
+		// Cancelled and joined before a.Close and instance-lock release
+		// (deferred calls run LIFO), so no pass stays open past shutdown.
+		// ReclaimFreePages returns only after its transaction has rolled
+		// back (and, with this driver, its maintenance connection has
+		// closed), so the join also waits out a pass that the cancel
+		// interrupts mid-transaction.
+		reclaimCtx, cancelReclaim := context.WithCancel(context.Background())
+		reclaimDone := make(chan struct{})
+		defer func() {
+			cancelReclaim()
+			<-reclaimDone
+		}()
+		go func() {
+			defer close(reclaimDone)
+			newLegacyFreePageReclaimer(a.Store, logger).run(reclaimCtx, legacyReclaimFirstDelay, legacyReclaimInterval)
+		}()
+	}
 	if transports && localImports.shouldStartSignalFull() {
 		go func() {
 			// First full rescan 2 minutes after startup so a crash-restart

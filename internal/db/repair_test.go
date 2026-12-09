@@ -251,16 +251,19 @@ func TestRepairLegacyArtifactsFixesBlankSignalMessagesAndRebuildsFTS(t *testing.
 		t.Fatalf("body = %q, want %q", msg.Body, repairedSignalBlankMessageBody)
 	}
 
-	var ftsBody string
+	var matchedID string
 	if err := store.db.QueryRow(`
-		SELECT body
-		FROM messages_fts
-		WHERE message_id = 'signal:empty'
-	`).Scan(&ftsBody); err != nil {
-		t.Fatalf("query messages_fts: %v", err)
+		SELECT message_id
+		FROM `+searchIndexTable+`
+		WHERE `+searchIndexTable+` MATCH ?
+	`, `"`+repairedSignalBlankMessageBody+`"`).Scan(&matchedID); err != nil {
+		t.Fatalf("query %s MATCH repaired body: %v", searchIndexTable, err)
 	}
-	if ftsBody != repairedSignalBlankMessageBody {
-		t.Fatalf("messages_fts body = %q, want %q", ftsBody, repairedSignalBlankMessageBody)
+	if matchedID != "signal:empty" {
+		t.Fatalf("%s MATCH matchedID = %q, want %q", searchIndexTable, matchedID, "signal:empty")
+	}
+	if _, err := store.db.Exec(`INSERT INTO ` + searchIndexTable + `(` + searchIndexTable + `, rank) VALUES('integrity-check', 1)`); err != nil {
+		t.Fatalf("%s content-aware integrity-check: %v", searchIndexTable, err)
 	}
 }
 

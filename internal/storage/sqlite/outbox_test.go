@@ -274,6 +274,20 @@ func TestOutboxEnqueueOutgoingMediaMessageRoundTripAndDeduplicates(t *testing.T)
 	if gotMessage.Body != message.Body {
 		t.Fatalf("optimistic media message body = %q, want caption %q", gotMessage.Body, message.Body)
 	}
+	// The message shows the image it sends from the moment it is queued.
+	attachments, err := NewMessageAttachmentRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewMessageAttachmentRepository(): %v", err)
+	}
+	shown, err := attachments.GetForDownload(ctx, item.LocalMessageID, 0)
+	if err != nil {
+		t.Fatalf("GetForDownload(): %v", err)
+	}
+	if shown.State != "downloaded" || shown.BlobHash == nil || *shown.BlobHash != attachment.BlobHash ||
+		shown.SizeBytes == nil || *shown.SizeBytes != attachment.SizeBytes ||
+		shown.MIME != attachment.MIME || shown.Filename != attachment.Filename || shown.RemoteID != "" {
+		t.Fatalf("optimistic media message attachment = %+v, want the sent blob %+v", shown, attachment)
+	}
 
 	clock.Set(outboxTestTimeMS + 500)
 	duplicate := item
@@ -295,6 +309,7 @@ func TestOutboxEnqueueOutgoingMediaMessageRoundTripAndDeduplicates(t *testing.T)
 	assertRowCount(t, store.db, "outbox", 1)
 	assertRowCount(t, store.db, "messages", 1)
 	assertRowCount(t, store.db, "outbox_attachments", 1)
+	assertRowCount(t, store.db, "message_attachments", 1)
 
 	if _, err := repository.GetOutboxAttachment(ctx, "missing"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("GetOutboxAttachment(missing) error = %v, want sql.ErrNoRows", err)
@@ -327,6 +342,57 @@ func TestOutboxEnqueueOutgoingMediaMessageRollsBackAttachmentInsertFailure(t *te
 	assertRowCount(t, store.db, "outbox", 0)
 	assertRowCount(t, store.db, "messages", 0)
 	assertRowCount(t, store.db, "outbox_attachments", 0)
+	assertRowCount(t, store.db, "message_attachments", 0)
+}
+
+// Sent media messages queued before sends carried their image get it from
+// their outbox attachment, once; a message that already shows an attachment,
+// and a text send, are left alone.
+func TestBackfillOutgoingMediaAttachments(t *testing.T) {
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	seedMessageIdentity(t, store, "identity-a", "account-a")
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+	ctx := context.Background()
+
+	bare := outboxTestMediaItem("bare")
+	kept := outboxTestMediaItem("kept")
+	for _, item := range []NewOutboxItem{bare, kept} {
+		if _, _, err := repository.EnqueueOutgoingMediaMessage(ctx, item, outboxTestOutgoingMessage(item, ""), outboxTestAttachment()); err != nil {
+			t.Fatalf("EnqueueOutgoingMediaMessage(%s): %v", item.OutboxID, err)
+		}
+	}
+	text := outboxTestItem("text")
+	if _, _, err := repository.EnqueueOutgoingMessage(ctx, text, outboxTestOutgoingMessage(text, "hi")); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(): %v", err)
+	}
+	mustExec(t, store.db, `DELETE FROM message_attachments WHERE message_id = ?`, bare.LocalMessageID)
+	mustExec(t, store.db, `UPDATE message_attachments SET mime = 'image/jpeg' WHERE message_id = ?`, kept.LocalMessageID)
+
+	clock.Set(outboxTestTimeMS + 1000)
+	for run, want := range []int{1, 0} {
+		attached, err := repository.BackfillOutgoingMediaAttachments(ctx)
+		if err != nil || attached != want {
+			t.Fatalf("BackfillOutgoingMediaAttachments() run %d = %d, %v; want %d", run, attached, err, want)
+		}
+	}
+	attachments, err := NewMessageAttachmentRepository(store, clock.Now)
+	if err != nil {
+		t.Fatalf("NewMessageAttachmentRepository(): %v", err)
+	}
+	backfilled, err := attachments.GetForDownload(ctx, bare.LocalMessageID, 0)
+	if err != nil {
+		t.Fatalf("GetForDownload(bare): %v", err)
+	}
+	want := outboxTestAttachment()
+	if backfilled.State != "downloaded" || backfilled.BlobHash == nil || *backfilled.BlobHash != want.BlobHash ||
+		backfilled.MIME != want.MIME || backfilled.Filename != want.Filename || backfilled.CreatedAtMS != outboxTestTimeMS+1000 {
+		t.Fatalf("backfilled attachment = %+v, want the sent blob %+v", backfilled, want)
+	}
+	if untouched, err := attachments.GetForDownload(ctx, kept.LocalMessageID, 0); err != nil || untouched.MIME != "image/jpeg" {
+		t.Fatalf("kept attachment = %+v, %v; want it untouched", untouched, err)
+	}
+	assertRowCount(t, store.db, "message_attachments", 2)
 }
 
 func TestOutboxEnqueueValidatesMediaAttachmentPair(t *testing.T) {
@@ -2473,10 +2539,10 @@ func TestOutboxMigrationIsChecksummedAndStrict(t *testing.T) {
 	store, _ := openOutboxTestRepository(t, func() time.Time {
 		return time.UnixMilli(outboxTestTimeMS)
 	})
-	if len(embeddedMigrations) != 11 {
-		t.Fatalf("embedded migrations = %d, want 11", len(embeddedMigrations))
+	if len(embeddedMigrations) != 12 {
+		t.Fatalf("embedded migrations = %d, want 12", len(embeddedMigrations))
 	}
-	assertPragmaInt(t, store.db, "user_version", 11)
+	assertPragmaInt(t, store.db, "user_version", 12)
 	ledger := readLedgerRow(t, store.db, 5)
 	if ledger.name != "outbox" {
 		t.Fatalf("migration 0005 name = %q, want outbox", ledger.name)
@@ -2583,8 +2649,8 @@ func TestOutboxSendAgainMigrationAppliesToBlankAndExistingV8DatabaseWithRows(t *
 			}
 		})
 		after := readLedgerRows(t, store.db)
-		if len(after) != 11 {
-			t.Fatalf("migrated ledger rows = %d, want 11", len(after))
+		if len(after) != 12 {
+			t.Fatalf("migrated ledger rows = %d, want 12", len(after))
 		}
 		if !slices.Equal(after[:8], before) {
 			t.Fatalf("migrations 0001-0008 changed:\nbefore: %+v\nafter:  %+v", before, after[:8])
@@ -2613,7 +2679,7 @@ func TestOutboxSendAgainMigrationAppliesToBlankAndExistingV8DatabaseWithRows(t *
 
 func assertOutboxSendAgainMigration(t *testing.T, store *Store) {
 	t.Helper()
-	assertPragmaInt(t, store.db, "user_version", 11)
+	assertPragmaInt(t, store.db, "user_version", 12)
 	ledger := readLedgerRow(t, store.db, 9)
 	if ledger.name != "outbox_send_again" {
 		t.Fatalf("migration 0009 name = %q, want outbox_send_again", ledger.name)
@@ -2715,8 +2781,8 @@ func TestOutboxAttachmentsMigrationAppliesToBlankAndExistingV5Database(t *testin
 			}
 		})
 		after := readLedgerRows(t, store.db)
-		if len(after) != 11 {
-			t.Fatalf("migrated ledger rows = %d, want 11", len(after))
+		if len(after) != 12 {
+			t.Fatalf("migrated ledger rows = %d, want 12", len(after))
 		}
 		if !slices.Equal(after[:5], before) {
 			t.Fatalf("migrations 0001-0005 changed:\nbefore: %+v\nafter:  %+v", before, after[:5])
@@ -2727,7 +2793,7 @@ func TestOutboxAttachmentsMigrationAppliesToBlankAndExistingV5Database(t *testin
 
 func assertOutboxAttachmentsMigration(t *testing.T, store *Store) {
 	t.Helper()
-	assertPragmaInt(t, store.db, "user_version", 11)
+	assertPragmaInt(t, store.db, "user_version", 12)
 	ledger := readLedgerRow(t, store.db, 6)
 	if ledger.name != "outbox_attachments" {
 		t.Fatalf("migration 0006 name = %q, want outbox_attachments", ledger.name)
@@ -2782,7 +2848,7 @@ func TestReactionsReadMigrationAppliesToBlankAndReopens(t *testing.T) {
 
 func assertReactionsReadMigration(t *testing.T, store *Store) {
 	t.Helper()
-	assertPragmaInt(t, store.db, "user_version", 11)
+	assertPragmaInt(t, store.db, "user_version", 12)
 	ledger := readLedgerRow(t, store.db, 7)
 	if ledger.name != "reactions_read" {
 		t.Fatalf("migration 0007 name = %q, want reactions_read", ledger.name)

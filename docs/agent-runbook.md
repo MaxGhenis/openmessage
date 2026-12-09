@@ -539,6 +539,33 @@ only while signal-cli has no account, has stayed offline for five minutes or
 has gone silent, so while signal-cli keeps receiving it won't back-fill this
 span. Draft #231 proposes keeping the local imports off on v2-primary.
 
+## How open web UIs learn about changes (v2-primary)
+
+Every open tab, the macOS app's embedded UI included, listens on `/api/events`.
+A `conversations` event refetches the conversation list and outbox; the paired
+`messages` event refetches the conversation list, outbox, and open thread with
+its drafts (failed refreshes retry with exponential backoff even while the SSE
+stream stays healthy). On a v2-primary install `PrimaryNotifier`
+(`internal/v2wire/notifier.go`) sends those events:
+
+- at once, when a send changes state or an ingest batch lands;
+- otherwise on a 5 s tick, but only if `PRAGMA data_version` moved on
+  `v2/store.sqlite3` or `messages.db`. `internal/storage/dataversion` reads it
+  over a read-only connection of its own. It moves on any commit from any
+  process, so a draft the `draft_message` MCP tool writes from an MCP client
+  appears within about 5 s, and an idle install sends nothing.
+
+Until 2026-10-09 the notifier published on every 5 s tick whether or not
+anything had changed, so each open tab refetched everything every 5 s while
+idle. The stream does not depend on those events to stay alive: the handler
+sends its own `heartbeat` every 25 s, and the UI reconnects after 45 s on a
+silent stream (or sooner on an explicit SSE error).
+
+If a tab stays stale well past 5 s after a write, look in the daemon log for
+`cannot read a store revision`. A probe that cannot read fails open: it
+publishes on every tick, which is the old behaviour, until it can read again
+(`reads the store revision again`).
+
 ## Google thread ids are device-local: phone swaps re-key everything
 
 Google Messages conversation and message ids are the phone's own row ids, not
@@ -3233,6 +3260,139 @@ reaction named nobody (`[{"emoji":"👍","count":1}]`) keeps it as an anonymous
 reactor (`reactor_key = 'anon:👍'`, `migration/transform.go`). Reacting 👍 to it on v2 adds "me" beside
 it, so the pill reads 2 with only "You" listed.
 
+## Disk use: the WAL cap and free pages
+
+Both stores set `journal_size_limit` to 64 MiB, which limits the retained WAL
+size when a later write restarts the WAL after a complete checkpoint. Until PR
+#277 neither set `journal_size_limit`, and SQLite never shrinks a WAL file on
+its own: after a checkpoint it writes the file from the start again, so the
+file kept the largest size it ever reached for as long as any process held the
+store open. The daemon and every MCP client hold it open, and on 2026-11-03
+`messages.db-wal` stood at 1.0 GB. Each store now sets the limit on every
+connection through its DSN (`db.JournalSizeLimitBytes`,
+`sqlite.journalSizeLimitBytes`), since the pragma holds per connection. Once a
+checkpoint has copied every frame back and no reader still uses the WAL, the
+next commit truncates the file to 64 MiB, or to that one transaction if it is
+larger. An oversized WAL can therefore remain after a successful checkpoint
+until the next write restarts the WAL; if it stays well above 64 MiB across
+writes, checkpoints can't finish, usually because a reader keeps an old
+snapshot open.
+
+Deletes leave pages on SQLite's freelist. Later writes reuse them, but the
+file doesn't shrink. On 2026-11-03, 1.69 GB of the legacy store's 1.88 GB sat
+on the freelist, left by the delete-and-re-add churn and search-index
+rebuilds that PR #273 stopped. The v2 store's freelist held nothing, so v2
+gets only the WAL cap.
+
+- **New legacy stores use incremental auto-vacuum.** `db.New` sets
+  `auto_vacuum=INCREMENTAL` before the switch to WAL, which writes the first
+  page and fixes the mode. An existing store keeps its mode: SQLite turns
+  auto-vacuum on for a store that already has pages only during a VACUUM.
+- **The daemon returns an incremental store's free pages.** The legacy
+  free-page reclaimer (`cmd/legacy_free_pages.go`) runs only in the daemon
+  (`serve` with transports, not demo). Its first pass comes 3 minutes after
+  start, then one every 15 minutes. A pass starts once the freelist holds
+  16 MiB and runs `PRAGMA incremental_vacuum` in 4 MiB steps, 200 ms apart,
+  until a step comes up short, then runs a non-blocking `PASSIVE` checkpoint
+  (retrying on subsequent intervals if an active reader delays it) so the main
+  file shrinks on disk even when the reclaim wrote fewer than 1,000 WAL frames.
+  It logs `returned the legacy store's free pages to the filesystem` with
+  `freed_bytes`.
+- **A store without auto-vacuum needs one rewrite.** On such a store the
+  reclaimer logs once per daemon run: `the legacy store holds free pages that
+  only a rewrite can return; quit the app and run openmessage compact
+  --apply`.
+
+### Compacting the legacy store
+
+`openmessage compact` reports the store's main file, free pages, WAL and
+auto-vacuum mode, and what `--apply` would need. It only reads, so it can run
+beside the app. With no write-ahead log it reads the counts from the database
+header. Beside a WAL it reads through SQLite with the `-shm` opened read-only,
+so the app's latest commits count, and it never writes to the store, the
+`-wal` or the `-shm`. (If the app quits at that moment, SQLite can leave an
+empty `-wal`, as quitting can.) It stops (exit 3) when a nonempty `-wal` has
+no `-shm`, as after an unclean shutdown or a copy, or when
+`messages.db-journal` holds an interrupted write: open and quit the app once,
+then run it again. It stops too when a `-wal` or `-shm` is not a regular file,
+such as a symlink or a FIFO. Don't open the app then: it would change the mode
+of the file a symlink points to, and SQLite refuses a symlinked `-wal` or
+`-shm` and fails, or can block, on a FIFO. Remove a FIFO. Replace a symlink
+with a copy of the file it points to when that file is this store's own
+regular `-wal` or `-shm`, and remove any other symlink. It also stops when
+`messages.db` holds less than one SQLite page (512 bytes), as after an
+interrupted copy, because SQLite deletes a `-wal` beside a main file it takes
+for empty: keep the `-wal` and restore the store from a backup.
+
+```
+OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage" openmessage compact
+```
+
+`--apply` rewrites the store. Quit the app first: it refuses while another
+process holds the instance lock or anything answers on the app's port. In
+order, it:
+
+1. checks free disk. The backup, VACUUM's temporary copy (in `SQLITE_TMPDIR`,
+   else `TMPDIR`) and the WAL during the rewrite each need about the size of
+   the live pages plus a tenth and 64 MiB, added up per filesystem;
+2. backs the store up with `VACUUM INTO`, which reads it without writing, to
+   `--backup-dir` (default `<data-dir>/compact-backups/<UTC stamp>/`;
+   `messages.db` 0600 in a 0700 directory), and runs `quick_check` on the
+   backup. It resolves symlinks in the part of that path that already
+   exists, then walks to the directory from `/` without following symlinks.
+   It refuses the destination (exit 3) if any directory on the way belongs
+   to someone other than you or root, or is group- or world-writable without
+   the sticky bit, as a umask of 002 leaves `~/.local`; pass a private
+   `--backup-dir` then. It holds the new directory and file open, and stops
+   (exit 5) if the path no longer leads to them before or after `VACUUM INTO`,
+   or after the backup's `quick_check` and digest;
+3. digests every ordinary table of the backup and of the store, the search
+   index's included: each table's row count and a sum of one SHA-256 per
+   row, which ignores row order and rowids. If any table differs, another
+   process wrote between the two reads, and it stops (exit 5) without
+   rewriting anything;
+4. opens the store with `db.OpenMaintenance` (URI-encoded `mode=rw`, skipping
+   migrations and deduplication so no rows are altered) and verifies its
+   digest still matches the backup;
+5. runs `VACUUM` into incremental auto-vacuum, then a TRUNCATE checkpoint,
+   which shrinks the main file to its live pages and empties the WAL. A store
+   without auto-vacuum changes mode within that `VACUUM`; a FULL store
+   changes right after it commits. Either way a `VACUUM` that fails before
+   its rewrite commits leaves the store and its mode as they were. A failure
+   after the rewrite commits, such as in a FULL store's mode switch or the
+   checkpoint, exits 6 with the store already rewritten; a failed switch
+   leaves it FULL;
+6. digests the rewritten store once more against the verified backup, stops
+   (exit 5) if any table changed, and runs `quick_check`.
+
+It prints paths, sizes and counts, never message content. Exit codes: 2 the
+app runs or another process holds the lock, 3 a preflight check failed (no
+store, a truncated main file, a `-wal` or `-shm` that is not a regular file,
+an unreadable WAL or journal, too little disk, the backup directory exists or
+sits under a directory another user could change), 4 the backup failed, 5 a
+check failed, 6 the rewrite failed. A second run finds nothing to do and takes
+no backup.
+
+On a clone of the live store (2026-11-03: a 1.75 GiB file, 1.57 GiB of it
+free, 15 tables, 291,138 rows), `--apply` took 43 s, 9.7 s of it the rewrite.
+The file went to 178 MiB with no free pages, the backup took another 178 MiB,
+and free disk dipped 0.73 GiB at the peak. The app stays down that long. A
+run this short needs no [watchdog
+parking](#parking-the-launchd-watchdog): a relaunch takes two failed probes 5
+minutes apart.
+
+Close every process holding `messages.db` open — including the daemon, MCP
+clients (`openmessage serve --mcp-stdio`), and one-shot CLI commands — before
+running `--apply`. Compaction acquires SQLite's exclusive lock to guarantee
+the backup matches what is rewritten, so an idle MCP client holding a shared
+WAL lock will cause `--apply` to fail with exit 2 after taking the backup. If
+an earlier run completed `VACUUM` with a busy checkpoint, rerunning `--apply`
+when the store is already in incremental mode with zero free pages runs only
+the `TRUNCATE` checkpoint without needing space for another backup or rewrite.
+
+The backup stays where the command wrote it. Delete it once the app has run
+normally on the compacted store.
+
 ## Deploying a new build to a live install
 
 **`RELEASE=1` is required.** Without it `build.sh` stamps the dev bundle id
@@ -3288,7 +3448,10 @@ open -a OpenMessage
 ```
 
 The identifier check must print `Identifier=openmessage`; if it prints `STOP`,
-stop before the swap. A quick swap needs no
+stop before the swap. To compact the legacy store in the same downtime, run
+`OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage"
+"$R/openmessage" compact --apply` after the `mv` and before `open -a
+OpenMessage` (see [Compacting the legacy store](#compacting-the-legacy-store)). A quick swap needs no
 [watchdog parking](#parking-the-launchd-watchdog): a relaunch takes two failed
 probes 5 minutes apart. If you park it, remove
 `$HOME/Library/Application Support/OpenMessage/watchdog-disabled` right after
