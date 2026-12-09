@@ -62,8 +62,67 @@ type e2eAdapter struct {
 	reactions *e2eReactionScript
 }
 
+type e2eEditableAdapter struct {
+	e2eAdapter
+	edits *e2eEditScript
+}
+
 func (e2eAdapter) DeclaredCapabilities() bridge.CapabilitySet {
 	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true}
+}
+
+func (e2eEditableAdapter) DeclaredCapabilities() bridge.CapabilitySet {
+	return bridge.CapabilitySet{TextSend: true, MediaSend: true, Reactions: true, EditMessage: true}
+}
+
+type e2eEditCall struct {
+	AccountID      string `json:"account_id"`
+	ConversationID string `json:"conversation_id"`
+	TargetRemoteID string `json:"target_remote_id"`
+	Body           string `json:"body"`
+}
+
+type e2eEditScript struct {
+	mu    sync.Mutex
+	calls []e2eEditCall
+}
+
+func (s *e2eEditScript) record(call e2eEditCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, call)
+}
+
+func (s *e2eEditScript) snapshot() []e2eEditCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]e2eEditCall(nil), s.calls...)
+}
+
+func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	window := bridge.SignalEditWindow
+	if a.Platform() == bridge.PlatformWhatsApp {
+		window = bridge.WhatsAppEditWindow
+	}
+	if req.Target.SentAt.IsZero() || time.Since(req.Target.SentAt) > window {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "e2e_edit_window_expired",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       fmt.Errorf("edit window expired"),
+		}
+	}
+	a.edits.record(e2eEditCall{
+		AccountID:      req.AccountID,
+		ConversationID: req.Conversation.RemoteID,
+		TargetRemoteID: req.Target.RemoteID,
+		Body:           req.Body,
+	})
+	return bridge.SendResult{
+		RemoteMessageID: req.Target.RemoteID,
+		AcceptedAt:      time.Now(),
+	}, nil
 }
 
 // SendReaction gives a scripted account the reaction sender the scripted
@@ -174,6 +233,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		"signal-primary":   scripted.New("signal-primary", bridge.PlatformSignal),
 	}
 	reactionScripts := map[string]*e2eReactionScript{}
+	editScript := &e2eEditScript{}
 	for _, adapter := range adapters {
 		for i := 0; i < 128; i++ {
 			adapter.EnqueueMediaResult(bridge.SendResult{
@@ -182,7 +242,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			})
 		}
 		reactionScripts[adapter.AccountID()] = &e2eReactionScript{}
-		if err := registry.Register(e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}); err != nil {
+		baseAdapter := e2eAdapter{Adapter: adapter, reactions: reactionScripts[adapter.AccountID()]}
+		var regAdapter bridge.Adapter = baseAdapter
+		if adapter.Platform() == bridge.PlatformWhatsApp || adapter.Platform() == bridge.PlatformSignal {
+			regAdapter = e2eEditableAdapter{e2eAdapter: baseAdapter, edits: editScript}
+		}
+		if err := registry.Register(regAdapter); err != nil {
 			_ = v2Store.Close()
 			_ = store.Close()
 			_ = os.RemoveAll(dataDir)
@@ -578,7 +643,11 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		case "uncertain":
 			adapter.EnqueueTextError(bridge.OpError{Class: bridge.FailureTransient, Operation: "send_text", Fingerprint: "e2e_uncertain", Dispatch: bridge.DispatchUncertain, Cause: fmt.Errorf("scripted uncertain result")})
 		case "success":
-			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: fmt.Sprintf("e2e-remote-%d", nextID.Add(1)), AcceptedAt: time.Now()})
+			remoteID := fmt.Sprintf("e2e-remote-%d", nextID.Add(1))
+			if adapter.Platform() == bridge.PlatformSignal {
+				remoteID = fmt.Sprintf("%d", nextID.Add(1))
+			}
+			adapter.EnqueueTextResult(bridge.SendResult{RemoteMessageID: remoteID, AcceptedAt: time.Now()})
 		default:
 			http.Error(w, "next_result must be success or uncertain", http.StatusBadRequest)
 			return
@@ -619,11 +688,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		writeJSON(w, map[string]any{"success": true})
 	})
 
+	mux.HandleFunc("GET /_e2e/edits", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, editScript.snapshot())
+	})
+
 	mux.Handle("/", withPrimaryFixtureProjection(
-		withConfirmedMediaProjection(
-			withSyntheticReadReceipts(base, &syntheticReadReceipts),
-			v2Store,
-		),
+		withSyntheticReadReceipts(base, &syntheticReadReceipts),
 		store,
 	))
 
@@ -636,76 +706,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		_ = os.RemoveAll(dataDir)
 	}
 	return server, cleanup, nil
-}
-
-// withConfirmedMediaProjection closes the e2e adapter's confirmation seam.
-// The production media outbox durably owns the uploaded blob, but a confirmed
-// outgoing message is not yet given a message_attachments row. V2-primary
-// reads therefore cannot produce the final /api/media URL. Project the already
-// confirmed durable attachment before serving a thread; no transport result or
-// state is fabricated here.
-func withConfirmedMediaProjection(next http.Handler, store *sqlite.Store) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages") {
-			if err := projectConfirmedMediaAttachments(r.Context(), store); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func projectConfirmedMediaAttachments(ctx context.Context, store *sqlite.Store) error {
-	outbox, err := sqlite.NewOutboxRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	messages, err := sqlite.NewMessageRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	attachments, err := sqlite.NewMessageAttachmentRepository(store, time.Now)
-	if err != nil {
-		return err
-	}
-	rows, err := outbox.ListConfirmedSince(ctx, -1, 1000)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if row.Kind != sqlite.OutboxKindMedia || row.LocalMessageID == nil {
-			continue
-		}
-		message, err := messages.GetMessage(ctx, *row.LocalMessageID)
-		if err != nil {
-			return fmt.Errorf("project confirmed media %q: get message: %w", row.OutboxID, err)
-		}
-		attachment, err := outbox.GetOutboxAttachment(ctx, row.OutboxID)
-		if err != nil {
-			return fmt.Errorf("project confirmed media %q: get attachment: %w", row.OutboxID, err)
-		}
-		size := attachment.SizeBytes
-		if err := messages.ImportMessage(ctx, sqlite.MessageProjection{
-			Message: message,
-			Attachments: []sqlite.MessageAttachment{{
-				MessageID: message.MessageID,
-				Ordinal:   attachment.Ordinal,
-				Filename:  attachment.Filename,
-				MIME:      attachment.MIME,
-				SizeBytes: &size,
-			}},
-		}); err != nil {
-			return fmt.Errorf("project confirmed media %q: import attachment: %w", row.OutboxID, err)
-		}
-		if err := attachments.MarkDownloaded(
-			ctx, message.MessageID, attachment.Ordinal, attachment.BlobHash,
-			attachment.SizeBytes, attachment.MIME,
-		); err != nil {
-			return fmt.Errorf("project confirmed media %q: publish blob: %w", row.OutboxID, err)
-		}
-	}
-	return nil
 }
 
 func v2ConversationIDForLegacy(store *db.Store, legacyID string) string {
@@ -1137,6 +1137,11 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 	if strings.TrimSpace(status) == "" {
 		status = syntheticStatus(isFromMe)
 	}
+	sourceID := ""
+	if platform == "signal" {
+		// Signal edits require a positive base-10 timestamp-style remote ID.
+		sourceID = fmt.Sprintf("%d", id)
+	}
 	msg := &db.Message{
 		MessageID:      fmt.Sprintf("e2e-%d", id),
 		ConversationID: conversationID,
@@ -1148,6 +1153,7 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 		IsFromMe:       isFromMe,
 		MentionsMe:     mentionsMe,
 		SourcePlatform: platform,
+		SourceID:       sourceID,
 	}
 	if err := store.UpsertMessage(msg); err != nil {
 		return nil, err

@@ -23,7 +23,11 @@ var targetCountTables = []string{
 	"read_cursors",
 }
 
-const migration0011Checksum = "a0b486411095e4b1960dba219a0eefbafc243363d450875ba93443fcc0e367f3"
+const (
+	migration0011Checksum = "a0b486411095e4b1960dba219a0eefbafc243363d450875ba93443fcc0e367f3"
+	migration0012Checksum = "2036294984a86c2a23ff623678de7b8d6b151874bb8f424344ae6fabd67ad485"
+	migration0013Checksum = "42ea31dad26fce1270a77b2ec1e493f3ad8004c7c0599479bd52b41a5349257a"
+)
 
 func checkpointAndSyncSQLite(ctx context.Context, path string) error {
 	database, err := sql.Open("sqlite", path)
@@ -139,7 +143,17 @@ func validateTarget(
 
 	report.Validation.BlobReferencesValid, report.Media.ScheduledBlobsVerified =
 		validateScheduledBlobs(ctx, database, options.TempBlobPath, state.scheduledBlobs)
-	report.Media.PendingAttachments = report.Target.Counts["message_attachments"]
+	// A scheduled media send's queued message carries the image it will send
+	// (see sqlite.OutboxRepository.EnqueueOutgoingMediaMessage), so the table
+	// holds one row per legacy attachment, pending its remote copy, plus one
+	// per scheduled media send, already downloaded. The pending rows are
+	// counted, not inferred from the total, and countsMatch holds them to the
+	// legacy attachments.
+	pending, err := queryCount(ctx, database, `SELECT COUNT(*) FROM message_attachments WHERE state = 'pending'`)
+	if err != nil {
+		return fmt.Errorf("%w: count staged pending attachments: %v", ErrValidation, err)
+	}
+	report.Media.PendingAttachments = pending
 	report.Schedule.PendingMedia = state.expectedPendingMedia
 
 	unchanged, evidenceErr := completeSourceFileEvidence(&report.Source)
@@ -151,8 +165,10 @@ func validateTarget(
 	countsMatched := countsMatch(dataset, state, report, actualHistory, actualScheduled, actualHistoryByPlatform)
 	report.Validation.CountsMatched = countsMatched
 	report.Validation.Passed = quick == "ok" &&
-		report.Target.SchemaVersion == 11 && len(report.Target.MigrationChecksums) == 11 &&
+		report.Target.SchemaVersion == 13 && len(report.Target.MigrationChecksums) == 13 &&
 		report.Target.MigrationChecksums[10] == migration0011Checksum &&
+		report.Target.MigrationChecksums[11] == migration0012Checksum &&
+		report.Target.MigrationChecksums[12] == migration0013Checksum &&
 		len(fkViolations) == 0 && orphanTotal(orphans) == 0 &&
 		countsMatched && report.Validation.SampledHashesMatched &&
 		report.Validation.BlobReferencesValid && report.Validation.SourceUnchanged &&
@@ -186,7 +202,7 @@ func fillTableReconciliations(
 	add("conversations", int64(len(dataset.conversations)), report.Target.Counts["conversations"], report.Target.Counts["conversations"], "migrated")
 	add("conversation_participants", state.expectedParticipants, report.Target.Counts["conversation_participants"], report.Target.Counts["conversation_participants"], "derived")
 	add("messages", int64(len(dataset.messages)), actualHistory, actualHistory, "migrated_history")
-	add("message_attachments", dataset.mediaRows, report.Target.Counts["message_attachments"], report.Target.Counts["message_attachments"], "pending_remote_ref")
+	add("message_attachments", dataset.mediaRows+state.expectedPendingMedia, report.Target.Counts["message_attachments"], report.Target.Counts["message_attachments"], "pending_remote_ref_or_scheduled_media_blob")
 	add("contacts", int64(len(dataset.contacts)), int64(len(state.contactIdentityKeys)), state.contactRowsMapped, "address_book_identities")
 	add("unified_contacts", int64(len(dataset.unified)), report.Target.Counts["people"], report.Target.Counts["people"], "people")
 	add("scheduled_messages", int64(len(dataset.scheduled)), report.Target.Counts["outbox"], int64(len(dataset.scheduled)), "mapped_or_counted_skip")
@@ -332,7 +348,8 @@ func countsMatch(
 		report.Target.Counts["person_identities"] != state.expectedLinks ||
 		report.Target.Counts["conversations"] != int64(len(dataset.conversations)) ||
 		report.Target.Counts["conversation_participants"] != state.expectedParticipants ||
-		report.Target.Counts["message_attachments"] != dataset.mediaRows ||
+		report.Target.Counts["message_attachments"] != dataset.mediaRows+state.expectedPendingMedia ||
+		report.Media.PendingAttachments != dataset.mediaRows ||
 		report.Target.Counts["outbox"] != dataset.scheduleByStatus["pending"] ||
 		report.Target.Counts["outbox_attachments"] != state.expectedPendingMedia ||
 		report.Target.Counts["read_cursors"] != state.expectedCursors ||
@@ -507,6 +524,10 @@ func messageSpotHash(body string, occurredAt int64, remoteID, attachmentRemoteID
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// validateScheduledBlobs checks every scheduled media send: its outbox
+// attachment names the expected blob, the staged blob's bytes match it, and its
+// queued message carries that blob as its one downloaded attachment. It
+// reports whether all of that holds and how many outbox blobs it read back.
 func validateScheduledBlobs(
 	ctx context.Context,
 	database *sql.DB,
@@ -564,7 +585,45 @@ func validateScheduledBlobs(
 		}
 		verified++
 	}
-	if rows.Err() != nil || len(seen) != len(expectedByOutbox) {
+	// Close the outbox rows before the next query: validation holds a single
+	// connection, so a query issued while they are open would wait forever.
+	if err := closeRows(rows); err != nil || len(seen) != len(expectedByOutbox) {
+		return false, verified
+	}
+
+	// The queued message shows the image from the moment it is queued (see
+	// sqlite.OutboxRepository.EnqueueOutgoingMediaMessage), and the
+	// outgoing-media backfill skips a message that already has an attachment,
+	// so a pending, missing or wrong row here would never be repaired.
+	attachments, err := database.QueryContext(ctx, `
+		SELECT o.outbox_id, a.ordinal, a.state, COALESCE(a.blob_hash, ''),
+		       COALESCE(a.size_bytes, -1), a.mime, a.filename, COALESCE(oa.filename, '')
+		FROM outbox AS o
+		JOIN message_attachments AS a ON a.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments AS oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		ORDER BY o.outbox_id, a.ordinal
+	`)
+	if err != nil {
+		return false, verified
+	}
+	defer attachments.Close()
+	attached := make(map[string]bool, len(expectedByOutbox))
+	for attachments.Next() {
+		var outboxID, state, hash, mime, filename, outboxFilename string
+		var ordinal, size int64
+		if err := attachments.Scan(
+			&outboxID, &ordinal, &state, &hash, &size, &mime, &filename, &outboxFilename,
+		); err != nil {
+			return false, verified
+		}
+		want, ok := expectedByOutbox[outboxID]
+		if !ok || attached[outboxID] || ordinal != 0 || state != "downloaded" ||
+			hash != want.Hash || size != want.Size || mime != want.MIME || filename != outboxFilename {
+			return false, verified
+		}
+		attached[outboxID] = true
+	}
+	if err := closeRows(attachments); err != nil || len(attached) != len(expectedByOutbox) {
 		return false, verified
 	}
 	return true, verified

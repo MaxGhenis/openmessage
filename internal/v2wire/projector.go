@@ -265,6 +265,7 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Messag
 		Body:           message.Body,
 		TimestampMS:    row.UpdatedAtMS,
 		IsFromMe:       true,
+		Edited:         message.State == sqlite.MessageStateEdited,
 		ReplyToID:      legacyReplyID(row.AccountID, message.ReplyToRemoteID),
 	}
 	switch row.AccountID {

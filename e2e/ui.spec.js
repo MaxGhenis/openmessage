@@ -6205,7 +6205,7 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     goHitId: 'schedule-custom-go',
   });
 
-  // Narrow short viewport (340x360) with visible connection banner + 4-line draft keeps #compose-accessories non-zero so #reply-close and #schedule-custom-go remain reachable.
+  // Narrow short viewport (340x360) with visible connection banner + 4-line draft keeps #compose-accessories non-zero so #schedule-custom-go and #reply-close remain reachable.
   await page.setViewportSize({ width: 340, height: 360 });
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   await expect(page.locator('#connection-banner')).toBeVisible();
@@ -6213,94 +6213,198 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect.poll(async () => page.evaluate(() => {
     const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
     const go = document.querySelector('#schedule-custom-go').getBoundingClientRect();
-    const close = document.querySelector('#reply-close').getBoundingClientRect();
     const hitGo = document.elementFromPoint(go.left + go.width / 2, go.top + go.height / 2);
-    const hitClose = document.elementFromPoint(close.left + close.width / 2, close.top + close.height / 2);
     return {
       accHeightOK: acc.height >= 48,
-      closeVisibleOK: close.height >= 16 && close.width >= 16,
       goInsideAccOK: go.top >= acc.top - 1 && go.bottom <= acc.bottom + 1,
       goHitId: hitGo ? hitGo.id : '',
-      closeHitId: hitClose ? hitClose.id : '',
     };
-  })).toMatchObject({
+  })).toEqual({
     accHeightOK: true,
-    closeVisibleOK: true,
     goInsideAccOK: true,
     goHitId: 'schedule-custom-go',
   });
-  await page.locator('#compose-accessories').evaluate(el => { el.scrollTop = 0; });
-  await expect(page.locator('#reply-close')).toBeVisible();
+
+  // Triggering setReplyTo while scrolled to bottom inside #compose-accessories resets scrollTop so #reply-close is immediately hit-testable.
+  await targetMessage.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await expect.poll(async () => page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const close = document.querySelector('#reply-close').getBoundingClientRect();
+    const hitClose = document.elementFromPoint(close.left + close.width / 2, close.top + close.height / 2);
+    return {
+      accHeightOK: acc.height >= 48,
+      closeInsideAccOK: close.top >= acc.top - 1 && close.bottom <= acc.bottom + 1,
+      closeHitId: hitClose ? hitClose.id : '',
+    };
+  })).toEqual({
+    accHeightOK: true,
+    closeInsideAccOK: true,
+    closeHitId: 'reply-close',
+  });
   await page.locator('#reply-close').click();
   await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+
+  // Reply-only narrow short viewport keeps #reply-close non-zero and immediately clickable without #schedule-custom.
+  await page.locator('#schedule-custom-cancel').click();
+  await expect(page.locator('#schedule-custom')).toBeHidden();
   await page.locator('#attach-remove').click();
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await targetMessage.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Reply', { exact: true }).click();
+  await expect.poll(async () => page.evaluate(() => {
+    const acc = document.querySelector('#compose-accessories').getBoundingClientRect();
+    const close = document.querySelector('#reply-close').getBoundingClientRect();
+    const hitClose = document.elementFromPoint(close.left + close.width / 2, close.top + close.height / 2);
+    return {
+      accHeightOK: acc.height >= 30,
+      closeInsideAccOK: close.top >= acc.top - 1 && close.bottom <= acc.bottom + 1,
+      closeHitId: hitClose ? hitClose.id : '',
+    };
+  })).toEqual({
+    accHeightOK: true,
+    closeInsideAccOK: true,
+    closeHitId: 'reply-close',
+  });
+  await page.locator('#reply-close').click();
+  await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 
-  // Ultra-short (<210px) viewport places schedule menu without overlapping #schedule-btn.
-  await page.setViewportSize({ width: 340, height: 200 });
-  await page.locator('#schedule-btn').click();
-  await expect(page.locator('#context-menu')).toBeVisible();
-  const shortMenuPos = await page.evaluate(() => {
-    const menu = document.querySelector('#context-menu').getBoundingClientRect();
-    const sched = document.querySelector('#schedule-btn').getBoundingClientRect();
-    const separated = menu.bottom <= sched.top + 1
-      || menu.top >= sched.bottom - 1
-      || menu.right <= sched.left + 1
-      || menu.left >= sched.right - 1;
-    return {
-      menuTopOK: menu.top >= 0,
-      menuBottomOK: menu.bottom <= window.innerHeight + 1,
-      menuLeftOK: menu.left >= 0,
-      menuRightOK: menu.right <= window.innerWidth + 1,
-      noButtonOverlap: separated,
-    };
-  });
-  expect(shortMenuPos).toEqual({
-    menuTopOK: true,
-    menuBottomOK: true,
-    menuLeftOK: true,
-    menuRightOK: true,
-    noButtonOverlap: true,
-  });
-  await page.keyboard.press('Escape');
-  await expect(page.locator('#context-menu')).toBeHidden();
+  // Ultra-short (<210px and <154px x <326px) viewports place schedule menu without overlapping #schedule-btn.
+  await page.locator('#compose-input').fill('Schedule check');
+  for (const vp of [{ width: 340, height: 200 }, { width: 280, height: 110 }]) {
+    await page.setViewportSize(vp);
+    await page.locator('#schedule-btn').click();
+    await expect(page.locator('#context-menu')).toBeVisible();
+    const shortMenuPos = await page.evaluate(() => {
+      const menu = document.querySelector('#context-menu').getBoundingClientRect();
+      const sched = document.querySelector('#schedule-btn').getBoundingClientRect();
+      const separated = menu.bottom <= sched.top + 1
+        || menu.top >= sched.bottom - 1
+        || menu.right <= sched.left + 1
+        || menu.left >= sched.right - 1;
+      return {
+        menuTopOK: menu.top >= 0,
+        menuBottomOK: menu.bottom <= window.innerHeight + 1,
+        menuLeftOK: menu.left >= 0,
+        menuRightOK: menu.right <= window.innerWidth + 1,
+        noButtonOverlap: separated,
+      };
+    });
+    expect(shortMenuPos).toEqual({
+      menuTopOK: true,
+      menuBottomOK: true,
+      menuLeftOK: true,
+      menuRightOK: true,
+      noButtonOverlap: true,
+    });
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#context-menu')).toBeHidden();
+  }
 
-  // Sending via text/media or GIF leaves #schedule-custom open when enqueue fails, and closes it after enqueue succeeds.
-  await page.setViewportSize({ width: 340, height: 760 });
-  await expect(page.locator('#schedule-custom')).toBeVisible();
-  await page.evaluate(() => {
-    window.__origMathRandom = Math.random;
+  const failSecondQueuedSendID = (message) => page.evaluate((msg) => {
+    const origRandom = Math.random;
+    let queuedCalls = 0;
     Math.random = () => {
-      Math.random = window.__origMathRandom;
-      delete window.__origMathRandom;
-      throw new Error('Injected enqueue failure');
+      if ((new Error().stack || '').includes('queuedSendID')) {
+        queuedCalls += 1;
+        if (queuedCalls === 2) {
+          Math.random = origRandom;
+          throw new Error(msg);
+        }
+      }
+      return origRandom();
     };
+  }, message);
+
+  // Enqueue failure after item 1 of media+text or GIF+text rolls back item 1 cleanly and keeps #schedule-custom open.
+  await page.setViewportSize({ width: 340, height: 760 });
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#file-input').setInputFiles({
+    name: 'rollback-media.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
   });
+  await page.locator('#compose-input').fill('Media + text rollback');
+  const queueBeforeTextFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  await failSecondQueuedSendID('Injected second-item enqueue failure');
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await expect(page.locator('#compose-input')).toHaveValue('Media + text rollback');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeTextFail);
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
 
+  // Reopening #schedule-custom while an async attachment enqueue awaits IndexedDB must not be hidden when that send resolves.
+  await page.locator('#file-input').setInputFiles({
+    name: 'slow-idb.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill('Async attachment');
+  await page.locator('#schedule-btn').click();
+  await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.evaluate(() => {
+    window.__allowIDBComplete = false;
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function(stores, mode) {
+      const tx = origTx.apply(this, arguments);
+      if (stores === 'files' && mode === 'readwrite') {
+        IDBDatabase.prototype.transaction = origTx;
+        const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+        let storedCb = null;
+        let completed = false;
+        desc.set.call(tx, () => {
+          completed = true;
+          if (window.__allowIDBComplete && storedCb) storedCb();
+        });
+        Object.defineProperty(tx, 'oncomplete', {
+          configurable: true,
+          set(cb) { storedCb = cb; },
+        });
+        window.__resumePendingIDBStore = () => {
+          window.__allowIDBComplete = true;
+          if (completed && storedCb) storedCb();
+        };
+      }
+      return tx;
+    };
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
+  await page.locator('#compose-input').fill('New scheduled draft');
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await page.evaluate(() => window.__resumePendingIDBStore && window.__resumePendingIDBStore());
+  await expect(page.locator('#schedule-custom')).toBeHidden();
+  await expect(page.locator('#schedule-btn')).toBeEnabled();
+  await page.locator('#compose-input').fill('');
+
+  // GIF+text send keeps #schedule-custom open if second item fails, rolls back GIF item, and hides #schedule-custom on retry.
   await page.locator('#compose-input').fill('GIF schedule check');
   await page.locator('#schedule-btn').click();
   await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
-  await page.evaluate(() => {
-    window.__origMathRandom = Math.random;
-    Math.random = () => {
-      Math.random = window.__origMathRandom;
-      delete window.__origMathRandom;
-      throw new Error('Injected GIF enqueue failure');
-    };
-  });
+  const queueBeforeGifFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  await failSecondQueuedSendID('Injected GIF second-item enqueue failure');
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-input')).toHaveValue('GIF schedule check');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeGifFail);
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
@@ -6415,14 +6519,13 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#schedule-btn')).toBeFocused();
 
-  // Reopen #schedule-custom and emoji picker, then switch conversations to verify both clear.
-  await page.setViewportSize({ width: 340, height: 760 });
+  // Reopen #schedule-custom and emoji picker at wide viewport, then switch directly from conversation list to test clearTransientComposerState.
   await page.locator('#schedule-btn').click();
   await page.locator('#context-menu .context-menu-item').getByText('Custom date & time…', { exact: true }).click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-emoji-btn').click();
   await expect(page.locator('#compose-emoji-panel')).toHaveClass(/show/);
-  await page.locator('#chat-back-btn').click();
+  await expect(page.locator('#schedule-custom')).toBeVisible();
   await openConversation(page, 'Marcus Johnson');
   await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
   await expect(page.locator('#compose-emoji-btn')).toHaveAttribute('aria-expanded', 'false');
@@ -6564,9 +6667,39 @@ test('GIF picker search supersedes slow trending request and cancels across thre
       });
       return;
     }
+    if (url.includes('q=emptyappendfail')) {
+      if (reqUrl.searchParams.get('page') === '2') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Empty page 2 error' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ has_more: true, results: [] }),
+      });
+      return;
+    }
     if (url.includes('q=rafclose')) {
       if (reqUrl.searchParams.get('page') === '2') {
         rafClosePage2Calls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            has_more: false,
+            results: [{
+              title: 'RAF Page 2',
+              preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+              url: 'https://media.klipy.com/fake/raf-page2.gif',
+              mime_type: 'image/gif',
+            }],
+          }),
+        });
+        return;
       }
       await route.fulfill({
         status: 200,
@@ -6644,6 +6777,7 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
   await expect(page.locator('#compose-gif-search')).toHaveValue('');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+  await page.waitForTimeout(550);
   expect(catsCalls).toBe(0);
 
   // Start an in-flight search, switch threads before it finishes, and confirm aborted response stays silent.
@@ -6709,11 +6843,35 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Page 2"]')).toBeVisible();
   await expect(page.locator('#compose-gif-load-status')).not.toContainText('Page 2 backend error');
 
-  // Closing mid-page-2 request resumes pagination on reopen when page 1 fits without scrollbars.
+  // Page-1 empty result with has_more followed by page-2 error preserves the status error across route refreshes.
+  await page.locator('#compose-gif-search').fill('emptyappendfail');
+  await expect(page.locator('#compose-gif-status')).toContainText('Empty page 2 error');
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/status') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
+  await expect(page.locator('#compose-gif-status')).toContainText('Empty page 2 error');
+
+  // Closing mid-page-2 request preserves tile focus across background route refresh and resumes pagination on reopen.
   const page2Inflight = page.waitForRequest(req => req.url().includes('q=appendabort') && req.url().includes('page=2'));
   await page.locator('#compose-gif-search').fill('appendabort');
-  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 1"]')).toBeVisible();
+  const abortTile1 = page.locator('#compose-gif-grid .gif-tile').first();
+  await expect(abortTile1).toBeVisible();
   await page2Inflight;
+  await abortTile1.focus();
+  await expect(abortTile1).toBeFocused();
+  whatsappGifSend = false;
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/status') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
+  await expect(abortTile1).toHaveAttribute('aria-disabled', 'true');
+  await expect(abortTile1).toBeFocused();
+  whatsappGifSend = true;
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/api/status') && resp.status() === 200),
+    page.evaluate(() => window.dispatchEvent(new Event('online'))),
+  ]);
   await page.keyboard.press('Escape');
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
   releaseAbortPage2();
@@ -6722,7 +6880,7 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 1"]')).toBeVisible();
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Append Abort Page 2"]')).toBeVisible();
 
-  // Pending rAF autofill queued right before closing or switching threads must not fire page 2 or restore stale search results.
+  // Pending rAF autofill queued right before closing or switching threads must not fire page 2 while dataset.loaded remains set.
   await page.evaluate(() => {
     window.__deferredGifRafCallbacks = [];
     window.__origGifTestRAF = window.requestAnimationFrame;
@@ -6733,7 +6891,6 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   });
   await page.locator('#compose-gif-search').fill('rafclose');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="RAF Page 1"]')).toBeVisible();
-  await page.locator('#compose-gif-search').fill('cats');
   await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
   await page.evaluate(() => {
@@ -6747,8 +6904,7 @@ test('GIF picker search supersedes slow trending request and cancels across thre
   expect(rafClosePage2Calls).toBe(0);
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
-  await expect(page.locator('#compose-gif-search')).toHaveValue('');
-  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Slow Trending"]')).toBeVisible();
+  await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="RAF Page 2"]')).toBeVisible();
 
   await page.locator('#compose-gif-search').fill('dogs');
   await expect(page.locator('#compose-gif-grid .gif-tile[aria-label="Matched Dog"]')).toBeVisible();
@@ -7233,4 +7389,397 @@ test('retries transient conversation/draft refresh failures and ignores stale co
   expect(convoFetches).toBe(3);
   expect(draftFetches).toBe(2);
   expect(await page.evaluate(() => window.__mockSSEConnections)).toBe(1);
+});
+
+test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {
+  // 1. WhatsApp: seed a recent outgoing message, trigger ArrowUp in empty box, cancel with Escape, then edit and submit.
+  const originalBody = `WhatsApp draft typo ${Date.now()}`;
+  const editedBody = `WhatsApp fixed message ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'wa3',
+      body: originalBody,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+
+  await openConversation(page, 'Mia Torres');
+  const waSentMsg = page.locator('#messages-area .msg.sent').filter({ hasText: originalBody });
+  await expect(waSentMsg).toBeVisible();
+  await waSentMsg.hover();
+  await expect(waSentMsg.locator('.action-edit')).toBeVisible();
+
+  // Existing incoming messages must hide the edit button completely.
+  const waIncomingMsg = page.locator('#messages-area .msg.received').first();
+  if (await waIncomingMsg.count()) {
+    await waIncomingMsg.hover();
+    await expect(waIncomingMsg.locator('.action-edit')).toBeHidden();
+  }
+
+  const compose = page.locator('#compose-input');
+  await compose.click();
+
+  // Non-empty compose box: ArrowUp must NOT enter edit mode.
+  await compose.fill('in-progress message');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('in-progress message');
+
+  // Empty compose box: ArrowUp enters edit mode for the latest editable message.
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(page.locator('#edit-preview-text')).toContainText(originalBody.slice(0, 40));
+  await expect(compose).toHaveValue(originalBody);
+
+  // Escape exits edit mode cleanly without modifying the message.
+  await compose.press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+  await expect(page.locator('#chat-header-name')).toHaveText('Mia Torres');
+
+  // Trigger ArrowUp again, edit text, and press Enter to submit.
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await compose.fill(editedBody);
+  await compose.press('Enter');
+
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+  const editedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: editedBody });
+  await expect(editedMsg).toBeVisible();
+  await expect(editedMsg.locator('.msg-edited')).toHaveText('Edited');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: originalBody })).toHaveCount(0);
+
+  const editsResp = await request.get('/_e2e/edits');
+  const edits = await editsResp.json();
+  expect(edits.some(e => e.account_id === 'whatsapp-primary' && e.body === editedBody)).toBe(true);
+
+  // Clicking .action-edit with an existing unsent compose draft preserves the draft after emoji insertion + Escape and after submit.
+  const secondEdit = `WhatsApp action-edit ${Date.now()}`;
+  await compose.fill('keep my unsent draft');
+  await editedMsg.hover();
+  await editedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await page.locator('#compose-emoji-btn').click();
+  await page.locator('#compose-emoji-grid button').first().click();
+  // First Escape closes the open emoji panel; second Escape cancels edit mode without losing the unsent draft.
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#compose-emoji-panel')).not.toHaveClass(/show/);
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('keep my unsent draft');
+
+  await editedMsg.hover();
+  await editedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  // Pasting an image while editing must not attach a file alongside edit mode.
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([1, 2, 3])], 'pic.png', { type: 'image/png' }));
+    document.getElementById('compose-input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await compose.fill(secondEdit);
+  await compose.press('Enter');
+  const secondEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: secondEdit });
+  await expect(secondEditedMsg).toBeVisible();
+  await expect(secondEditedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(secondEditedMsg.locator('.msg-edited')).toHaveText('Edited');
+  await expect(compose).toHaveValue('keep my unsent draft');
+
+  // Context-menu "Edit" enters edit mode and updates in place.
+  const thirdEdit = `WhatsApp context-edit ${Date.now()}`;
+  await secondEditedMsg.click({ button: 'right' });
+  await page.locator('#context-menu .context-menu-item').getByText('Edit', { exact: true }).click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(secondEdit);
+  await compose.fill(thirdEdit);
+  await compose.press('Enter');
+  const thirdEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: thirdEdit });
+  await expect(thirdEditedMsg).toBeVisible();
+  await expect(thirdEditedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(compose).toHaveValue('keep my unsent draft');
+
+  // Out-of-band edit publishes SSE messages event and patches the existing rendered node in place.
+  const sseEdit = `WhatsApp SSE patch ${Date.now()}`;
+  const targetMsgID = await thirdEditedMsg.getAttribute('data-msg-id');
+  const targetConvoID = new URL(page.url()).searchParams.get('conversation');
+  const sseEditResp = await page.request.post('/api/edit', {
+    data: { conversation_id: targetConvoID, message_id: targetMsgID, body: sseEdit },
+  });
+  expect(sseEditResp.ok()).toBe(true);
+  const ssePatchedMsg = page.locator(`#messages-area .msg[data-msg-id="${targetMsgID}"]`);
+  await expect(ssePatchedMsg).toContainText(sseEdit);
+  await expect(ssePatchedMsg.locator('.msg-edited')).toHaveCount(1);
+  await expect(ssePatchedMsg.locator('.msg-edited')).toHaveText('Edited');
+
+  // Entering edit mode disables scheduling and preserves prior reply target + attachment across Escape cancel.
+  if (await waIncomingMsg.count()) {
+    await waIncomingMsg.hover();
+    await waIncomingMsg.locator('.action-reply').click();
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+  }
+  await page.locator('#file-input').setInputFiles({
+    name: 'preserve-across-edit.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==', 'base64'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  await ssePatchedMsg.hover();
+  await ssePatchedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await expect(page.locator('#reply-indicator')).not.toHaveClass(/show/);
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await compose.press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(page.locator('#schedule-btn')).toBeEnabled();
+  await expect(compose).toHaveValue('keep my unsent draft');
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  if (await waIncomingMsg.count()) {
+    await expect(page.locator('#reply-indicator')).toHaveClass(/show/);
+    await page.locator('#reply-close').click();
+  }
+  await page.locator('#attach-remove').click();
+  await compose.fill('');
+
+  // Narrow split-pane viewport: #edit-indicator stays clipped within .chat-pane without overflow.
+  const prevViewport = page.viewportSize();
+  await page.setViewportSize({ width: 340, height: 720 });
+  await ssePatchedMsg.hover();
+  await ssePatchedMsg.locator('.action-edit').click();
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  const editBounds = await page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane');
+    const paneRect = pane.getBoundingClientRect();
+    const editRect = document.querySelector('#edit-indicator').getBoundingClientRect();
+    return {
+      paneOverflow: pane.scrollWidth - pane.clientWidth,
+      paneRight: paneRect.right,
+      editRight: editRect.right,
+    };
+  });
+  expect(editBounds.paneOverflow).toBeLessThanOrEqual(1);
+  expect(editBounds.editRight).toBeLessThanOrEqual(editBounds.paneRight + 1);
+  await page.locator('#compose-input').press('Escape');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  if (prevViewport) {
+    await page.setViewportSize(prevViewport);
+  }
+
+  // checkStatus() disconnect flips WhatsApp edit capability off and hides .action-edit.
+  await page.route('**/api/status', async route => {
+    const resp = await route.fetch();
+    const json = await resp.json();
+    if (json.whatsapp) json.whatsapp.connected = false;
+    await route.fulfill({ response: resp, json });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(ssePatchedMsg.locator('.action-edit')).toBeHidden();
+  await page.unroute('**/api/status');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await ssePatchedMsg.hover();
+  await expect(ssePatchedMsg.locator('.action-edit')).toBeVisible();
+});
+
+test('supports ArrowUp edit on Signal and leaves unsupported platforms and expired messages as no-ops', async ({ page, request }) => {
+  // 1. Google Messages (SMS/RCS): ArrowUp in empty compose box must be a harmless no-op.
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'conv1',
+      body: `Google recent msg ${Date.now()}`,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+  await openConversation(page, 'Sarah Chen');
+  const googleSentMsg = page.locator('#messages-area .msg.sent').last();
+  await googleSentMsg.hover();
+  await expect(googleSentMsg.locator('.action-edit')).toBeHidden();
+  const compose = page.locator('#compose-input');
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+
+  // 2. WhatsApp expired message (> 15m old) when no recent editable message exists: no-op.
+  const expiredBody = `Old WhatsApp msg ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'wa1',
+      body: expiredBody,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now() - 20 * 60 * 1000,
+      status: 'sent',
+    },
+  });
+  const waRow = page.locator('#conversation-list > .convo-item').filter({
+    has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
+  }).filter({ hasText: 'WhatsApp' }).first();
+  await waRow.click();
+  const expiredMsg = page.locator('#messages-area .msg').filter({ hasText: expiredBody });
+  await expect(expiredMsg).toBeVisible();
+  await expiredMsg.hover();
+  await expect(expiredMsg.locator('.action-edit')).toBeHidden();
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await expect(compose).toHaveValue('');
+
+  // 3. Signal: recent outgoing message is editable via ArrowUp.
+  const sigOrig = `Signal typo ${Date.now()}`;
+  const sigFixed = `Signal corrected ${Date.now()}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: sigOrig,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: Date.now(),
+      status: 'sent',
+    },
+  });
+  await openConversation(page, 'Priya Shah');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: sigOrig })).toBeVisible();
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(sigOrig);
+  await compose.fill(sigFixed);
+  await compose.press('Enter');
+  const sigEditedMsg = page.locator('#messages-area .msg.sent').filter({ hasText: sigFixed });
+  await expect(sigEditedMsg).toBeVisible();
+  await expect(sigEditedMsg.locator('.msg-edited')).toHaveText('Edited');
+
+  // 4. ArrowUp while viewing a centered thread search slice resolves the real latest tail message, not the older slice.
+  const olderSearchHit = `Signal search slice hit ${Date.now()}`;
+  const latestTailMsg = `Signal true tail latest ${Date.now()}`;
+  const nowMS = Date.now();
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: olderSearchHit,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: nowMS - 120_000,
+      status: 'sent',
+    },
+  });
+  await request.post('/_e2e/messages', {
+    data: {
+      conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+      body: latestTailMsg,
+      is_from_me: true,
+      sender_name: 'Me',
+      timestamp_ms: nowMS + 5_000,
+      status: 'sent',
+    },
+  });
+  // Simulate a centered historical search window that excludes latestTailMsg.
+  await page.route('**/messages-around?**', async route => {
+    const resp = await route.fetch();
+    const list = await resp.json();
+    const filtered = Array.isArray(list) ? list.filter(m => m && m.Body !== latestTailMsg) : list;
+    await route.fulfill({ response: resp, json: filtered });
+  });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: latestTailMsg })).toHaveCount(0);
+  await page.unroute('**/messages-around?**');
+  await compose.click();
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(latestTailMsg);
+  await compose.press('Escape');
+
+  // 5. Centered search ArrowUp re-picks from the reloaded tail if a newer message arrived before reload completes.
+  const newerDuringReloadMsg = `Signal even newer tail ${Date.now()}`;
+  let tailFetchCount = 0;
+  await page.route('**/messages-around?**', async route => {
+    const resp = await route.fetch();
+    const list = await resp.json();
+    const filtered = Array.isArray(list)
+      ? list.filter(m => m && m.Body !== latestTailMsg && m.Body !== newerDuringReloadMsg)
+      : list;
+    await route.fulfill({ response: resp, json: filtered });
+  });
+  await page.route('**/messages?limit=*', async route => {
+    tailFetchCount += 1;
+    if (tailFetchCount === 1) {
+      const resp = await route.fetch();
+      await route.fulfill({ response: resp });
+      await request.post('/_e2e/messages', {
+        data: {
+          conversation_id: 'signal:b2b98e48-2222-4000-a000-000000000002',
+          body: newerDuringReloadMsg,
+          is_from_me: true,
+          sender_name: 'Me',
+          timestamp_ms: nowMS + 10_000,
+          status: 'sent',
+        },
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('#thread-search-input').fill(olderSearchHit);
+  await expect(page.locator('#thread-search-results .thread-search-result').first()).toBeVisible();
+  await page.locator('#thread-search-results .thread-search-result').first().click();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: olderSearchHit })).toBeVisible();
+  await page.unroute('**/messages-around?**');
+  await compose.click();
+  await compose.fill('');
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await expect(compose).toHaveValue(newerDuringReloadMsg);
+  await page.unroute('**/messages?limit=*');
+  await compose.press('Escape');
+
+  // 6. Scheduling an attachment sets composeSendInFlight so Edit cannot stash and later resurrect the scheduled file.
+  await page.locator('#file-input').setInputFiles({
+    name: 'scheduled-once.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==', 'base64'),
+  });
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  let markScheduleStarted;
+  const scheduleStarted = new Promise(resolve => { markScheduleStarted = resolve; });
+  let releaseSchedule;
+  const scheduleGate = new Promise(resolve => { releaseSchedule = resolve; });
+  await page.route('**/api/v1/outbox/media', async route => {
+    markScheduleStarted();
+    await scheduleGate;
+    const resp = await route.fetch();
+    await route.fulfill({ response: resp });
+  });
+  await page.locator('#schedule-btn').click();
+  await page.locator('.context-menu-item[data-action="sched:9"]').click();
+  await scheduleStarted;
+  await expect(page.locator('#schedule-btn')).toBeDisabled();
+  await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+  const newerSentEl = page.locator('#messages-area .msg.sent').filter({ hasText: newerDuringReloadMsg });
+  await newerSentEl.hover();
+  await newerSentEl.locator('.action-edit').click({ force: true });
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
+  releaseSchedule();
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+  await page.unroute('**/api/v1/outbox/media');
+  await compose.click();
+  await compose.press('ArrowUp');
+  await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
+  await compose.press('Escape');
+  await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
 });

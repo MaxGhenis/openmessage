@@ -98,10 +98,14 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 		now = originalNow
 	}()
 
+	success, err := os.ReadFile(filepath.Join("testdata", "send-media-success.json"))
+	if err != nil {
+		t.Fatalf("read success fixture: %v", err)
+	}
 	var captured []string
 	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
 		captured = append([]string{configDir}, args...)
-		return []byte("ok"), nil
+		return success, nil
 	}
 	now = func() time.Time { return time.UnixMilli(1700000000123) }
 
@@ -110,6 +114,7 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 		t.Fatalf("SendText(): %v", err)
 	}
 	wantArgs := []string{
+		"--output=json",
 		"-a", "+15551230000",
 		"send",
 		"-m", "hello from signal",
@@ -118,8 +123,8 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 	if !slices.Equal(captured[1:], wantArgs) {
 		t.Fatalf("legacy signal-cli args = %q, want %q", captured[1:], wantArgs)
 	}
-	if msg.MessageID != "signal:local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
-		msg.SourceID != "local:ff9f0accc4bd325d662c082170f55eea5c1f550d" ||
+	if msg.MessageID != "signal:1700000000123" ||
+		msg.SourceID != "1700000000123" ||
 		msg.ConversationID != "signal:+15551234567" ||
 		msg.SenderName != "Me" ||
 		msg.SenderNumber != "+15551230000" ||
@@ -129,7 +134,7 @@ func TestBridgeSendTextRunsSignalCLI(t *testing.T) {
 		!msg.IsFromMe ||
 		msg.ReplyToID != "signal:quoted" ||
 		msg.SourcePlatform != "signal" {
-		t.Fatalf("legacy SendText() message = %+v, want fabricated local identity and unchanged db.Message form", msg)
+		t.Fatalf("legacy SendText() message = %+v, want Signal timestamp identity and unchanged db.Message form", msg)
 	}
 }
 
@@ -2925,7 +2930,7 @@ func TestBridgeSendTextIncludesSignalQuoteArguments(t *testing.T) {
 	var captured []string
 	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
 		captured = append([]string{configDir}, args...)
-		return []byte("ok"), nil
+		return []byte(`{"timestamp":1700000000999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
 	}
 
 	if _, err := bridge.SendText(conversationID, "replying", "signal:reply-1"); err != nil {

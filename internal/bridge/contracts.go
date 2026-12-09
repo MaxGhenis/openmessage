@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -180,10 +181,30 @@ type MediaRequest struct {
 	Caption      string
 	ReplyTo      *MessageRef
 	RequestID    string
+	// MediaSent, when set, is called once the media part is accepted, before
+	// any caption a sender sends as a message of its own after it (the
+	// Google adapter does), so the caller knows when the media went out. It
+	// may be called from the transport's goroutine, even after the caller
+	// stopped waiting for SendMedia. A sender that sends the caption inside
+	// the media message need not call it.
+	MediaSent func()
 }
 
 type MediaSender interface {
 	SendMedia(ctx context.Context, req MediaRequest) (SendResult, error)
+}
+
+// CaptionRequestIDSuffix marks the request ID of a caption that a media
+// sender sends as a message of its own (the Google adapter does): the media
+// request's RequestID plus this suffix, so the caption's echo names the media
+// send it belongs to (see CaptionParentRequestID).
+const CaptionRequestIDSuffix = ":caption"
+
+// CaptionParentRequestID returns the media request ID a caption's request ID
+// was made from (see CaptionRequestIDSuffix), and whether id is one.
+func CaptionParentRequestID(id string) (string, bool) {
+	parent, ok := strings.CutSuffix(id, CaptionRequestIDSuffix)
+	return parent, ok && strings.TrimSpace(parent) != ""
 }
 
 type ReactionRequest struct {
@@ -197,6 +218,19 @@ type ReactionRequest struct {
 
 type ReactionSender interface {
 	SendReaction(ctx context.Context, req ReactionRequest) (SendResult, error)
+}
+
+type EditRequest struct {
+	AccountID    string
+	Conversation ConversationRef
+	Target       MessageRef
+	ReplyTo      *MessageRef
+	Body         string
+	RequestID    string
+}
+
+type EditSender interface {
+	EditMessage(ctx context.Context, req EditRequest) (SendResult, error)
 }
 
 type ReadReceiptRequest struct {

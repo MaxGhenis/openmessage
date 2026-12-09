@@ -1832,11 +1832,13 @@ func (w *Worker) echoSeenAt(receivedAt time.Time) time.Time {
 	return receivedAt
 }
 
-// observeUncorrelatedEcho correlates an outgoing Google text echo whose TmpID
-// is empty to its send (see sqlite.ReconcileUncorrelatedEcho). Like a TmpID
-// echo, it is best-effort: a fault is counted and the frame projects anyway.
-// Echoes of messages sent from the phone itself match nothing and are not
-// counted.
+// observeUncorrelatedEcho correlates an outgoing Google echo whose TmpID is
+// empty to its send (see sqlite.ReconcileUncorrelatedEcho): a text echo, or
+// the echo of an image, which carries an attachment and no text. The
+// attachment's type goes with it, so an attachment of another kind sent from
+// the phone is never taken for a send's echo. Like a TmpID echo, it is
+// best-effort: a fault is counted and the frame projects anyway. Echoes of
+// messages sent from the phone itself match nothing and are not counted.
 func (w *Worker) observeUncorrelatedEcho(
 	ctx context.Context,
 	accountID string,
@@ -1845,18 +1847,25 @@ func (w *Worker) observeUncorrelatedEcho(
 	remoteMessageID string,
 	receivedAt time.Time,
 ) {
-	if platform != bridge.PlatformGoogle || strings.TrimSpace(event.Body) == "" || len(event.Attachments) > 0 {
+	media := len(event.Attachments) > 0
+	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") {
 		return
 	}
 	observer, ok := w.echoes.(UncorrelatedEchoObserver)
 	if !ok {
 		return
 	}
+	var mime string
+	if media {
+		mime = event.Attachments[0].MIME
+	}
 	outcome, err := observer.ObserveUncorrelatedEcho(ctx, messaging.UncorrelatedEcho{
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
 		Body:                 event.Body,
+		Media:                media,
+		MIME:                 mime,
 		SeenAt:               w.echoSeenAt(receivedAt),
 		OccurredAt:           event.OccurredAt,
 	})
