@@ -90,6 +90,12 @@ func (p *Projector) Run(ctx context.Context) error {
 	if now == nil {
 		now = time.Now
 	}
+	if err := p.RepairLegacyBareProjections(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair had errors")
+	}
 	cursor := newProjectorCursor(now().Add(-projectorReplayWindow).UnixMilli())
 	ticker := time.NewTicker(projectorFallbackInterval)
 	defer ticker.Stop()
@@ -112,6 +118,51 @@ func (p *Projector) Run(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// RepairLegacyBareProjections scans legacy pending un-prefixed Google SMS/RCS
+// messages and reconciles any that correspond to confirmed V2 outbox entries,
+// even when older than the 24-hour projector replay window.
+func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
+	if p == nil || p.Legacy == nil || p.Outbox == nil || p.V2Store == nil {
+		return nil
+	}
+	bareRows, err := p.Legacy.ListPendingGoogleBarePlaceholders()
+	if err != nil {
+		return fmt.Errorf("repair bare v2 projections: list candidates: %w", err)
+	}
+	if len(bareRows) == 0 {
+		return nil
+	}
+	repository, err := sqlite.NewMessageRepository(p.V2Store, time.Now)
+	if err != nil {
+		return fmt.Errorf("repair bare v2 projections: create message repository: %w", err)
+	}
+
+	var repairErr error
+	for _, bare := range bareRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row, err := p.Outbox.FindPendingRowByTransportRequestID(ctx, googleAccountID, bare.MessageID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			repairErr = errors.Join(repairErr, err)
+			continue
+		}
+		if row.State != sqlite.OutboxConfirmed || row.ConversationID != bare.ConversationID {
+			continue
+		}
+		if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
+			continue
+		}
+		if err := p.projectMessageRow(ctx, repository, row); err != nil {
+			repairErr = errors.Join(repairErr, err)
+		}
+	}
+	return repairErr
 }
 
 func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projectorCursor) error {
@@ -238,14 +289,19 @@ func (p *Projector) projectMessageRow(
 		legacyMessage.MimeType = attachment.MIME
 	}
 
-	if row.AccountID == googleAccountID {
-		// The Google receive path does not persist a correlation from a
-		// permanent message ID back to TmpID. Therefore an echo that beat this
-		// insert cannot be detected reliably from legacy rows; do not invent a
-		// body/time heuristic just to emit the documented residual-race WARN.
-		// Correct TmpID identity preserves the normal delete-swap reconciliation.
-	}
-	if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
+	if row.AccountID == googleAccountID && legacyMessage.Status == "OUTGOING_SENDING" {
+		remoteID := ""
+		if row.ResultRemoteID != nil {
+			remoteID = strings.TrimSpace(*row.ResultRemoteID)
+		}
+		res, err := p.Legacy.ProjectGoogleV2OutgoingMessage(legacyMessage, row.TransportRequestID, remoteID)
+		if err != nil {
+			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
+		if !res.NotifyEvents {
+			return nil
+		}
+	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
 		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 	}
 	if p.Events != nil {
@@ -270,7 +326,7 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Messag
 	}
 	switch row.AccountID {
 	case googleAccountID:
-		projected.MessageID = row.TransportRequestID
+		projected.MessageID = db.GoogleV2PlaceholderID(row.TransportRequestID)
 		projected.Status = "OUTGOING_SENDING"
 	case whatsappAccountID:
 		if resultRemoteID == "" {

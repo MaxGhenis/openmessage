@@ -36,7 +36,7 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 		{
 			name: "google tmp delete swap", conversationID: "google-chat", platform: "sms",
 			accountID: googleAccountID, requestID: "google-request", remoteID: "google-request",
-			messageID: "google-request", status: "OUTGOING_SENDING", sourcePlatform: "sms",
+			messageID: db.GoogleV2PlaceholderID("google-request"), status: "OUTGOING_SENDING", sourcePlatform: "sms",
 			replyRemoteID: "google-reply", replyLegacyID: "google-reply",
 			preinsertEcho: true,
 		},
@@ -122,10 +122,10 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				if err := legacy.UpsertMessage(&permanent); err != nil {
 					t.Fatalf("UpsertMessage(permanent echo): %v", err)
 				}
-				if err := legacy.DeleteMessageByID(test.requestID); err != nil {
+				if err := legacy.DeleteMessageByID(test.messageID); err != nil {
 					t.Fatalf("DeleteMessageByID(tmp): %v", err)
 				}
-				if tmp, err := legacy.GetMessageByID(test.requestID); err != nil || tmp != nil {
+				if tmp, err := legacy.GetMessageByID(test.messageID); err != nil || tmp != nil {
 					t.Fatalf("tmp after echo swap = %+v, error %v", tmp, err)
 				}
 			}
@@ -155,7 +155,7 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 		replyRemoteID  string
 		replyLegacyID  string
 	}{
-		{name: "google", conversationID: "google-media", platform: "sms", accountID: googleAccountID, requestID: "google-media-request", remoteID: "google-media-request", messageID: "google-media-request", status: "OUTGOING_SENDING", sourcePlatform: "sms", replyRemoteID: "google-media-reply", replyLegacyID: "google-media-reply"},
+		{name: "google", conversationID: "google-media", platform: "sms", accountID: googleAccountID, requestID: "google-media-request", remoteID: "google-media-request", messageID: db.GoogleV2PlaceholderID("google-media-request"), status: "OUTGOING_SENDING", sourcePlatform: "sms", replyRemoteID: "google-media-reply", replyLegacyID: "google-media-reply"},
 		{name: "whatsapp", conversationID: "whatsapp:media", platform: "whatsapp", accountID: whatsappAccountID, requestID: "wa-media-request", remoteID: "wa-media-remote", messageID: "whatsapp:wa-media-remote", status: "sent", sourcePlatform: "whatsapp", sourceID: "wa-media-remote", replyRemoteID: "wa-media-reply", replyLegacyID: "whatsapp:wa-media-reply"},
 		{name: "signal", conversationID: "signal:media", platform: "signal", accountID: signalAccountID, requestID: "signal-media-request", remoteID: "1700000000456", messageID: "signal:1700000000456", status: "sent", sourcePlatform: "signal", sourceID: "1700000000456", replyRemoteID: "signal:1600000000456", replyLegacyID: "signal:1600000000456"},
 	}
@@ -297,7 +297,7 @@ func TestProjectorMalformedRowDoesNotBlockLaterConfirmations(t *testing.T) {
 	if err := projector.projectConfirmedSince(context.Background(), &cursor); err == nil {
 		t.Fatal("projectConfirmedSince() succeeded despite malformed row")
 	}
-	got, err := legacy.GetMessageByID("healthy-request")
+	got, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("healthy-request"))
 	if err != nil || got == nil || got.Body != "must remain visible" {
 		t.Fatalf("healthy later projection = %+v, %v", got, err)
 	}
@@ -528,3 +528,247 @@ func (e *projectorTestEvents) PublishMessages(conversationID string) {
 func (e *projectorTestEvents) PublishConversations() { e.conversations++ }
 
 var _ messaging.Clock = messaging.SystemClock{}
+
+func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-replay", "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, "google-replay"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_200_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-replay", AccountID: googleAccountID,
+			ConversationID: "google-replay", Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-replay", RequestID: "google-req-replay",
+			RemoteID: "google-req-replay", Body: "replay text",
+		},
+	)
+
+	events := &projectorTestEvents{}
+	p1 := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor1 := newProjectorCursor(confirmedAtMS - 1)
+	if err := p1.projectConfirmedSince(context.Background(), &cursor1); err != nil {
+		t.Fatalf("initial projectConfirmedSince(): %v", err)
+	}
+
+	// Simulate canonical Google echo reconciling the projected placeholder.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "canon-replay-1", ConversationID: "google-replay", Body: "replay text",
+		TimestampMS: confirmedAtMS + 200, Status: "OUTGOING_COMPLETE", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, matched, err := legacy.ResolveAndDeleteTmpPlaceholder("google-req-replay", "canon-replay-1"); err != nil || !matched || deleted != 1 {
+		t.Fatalf("ResolveAndDeleteTmpPlaceholder = (%d, %v, %v), want (1, true, nil)", deleted, matched, err)
+	}
+
+	// Startup 24h replay on restart must NOT wipe echoed_message_id or re-insert google-req-replay.
+	p2 := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: &projectorTestEvents{}, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor2 := newProjectorCursor(confirmedAtMS - int64((24 * time.Hour).Milliseconds()))
+	if err := p2.projectConfirmedSince(context.Background(), &cursor2); err != nil {
+		t.Fatalf("replay projectConfirmedSince(): %v", err)
+	}
+	msgs, err := legacy.GetMessagesByConversation("google-replay", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "canon-replay-1" {
+		t.Fatalf("messages after 24h replay = %+v, want only canon-replay-1", msgs)
+	}
+}
+
+func TestProjectorGooglePreUpgradeBareRowCleanupAndProvisionalReassign(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-upgrade", "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, "google-upgrade"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_500_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+
+	const bareReqID = "req-pre-upgrade-1"
+	const remoteID = "canon-v2-1"
+
+	// Simulate pre-upgrade bare placeholder plus another send whose tmp_other was provisionally displaced by remoteID.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: bareReqID, ConversationID: "google-upgrade", Body: "upgrade text",
+		TimestampMS: clock.Now().UnixMilli(), Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.RegisterOutgoingTmpAlias("other-wire", "tmp_other_pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_other_pending", ConversationID: "google-upgrade", Body: "upgrade text",
+		TimestampMS: clock.Now().UnixMilli() + 10, Status: "OUTGOING_SENDING", IsFromMe: true, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Untagged echo remoteID provisionally consumes tmp_other_pending.
+	if _, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: remoteID, ConversationID: "google-upgrade", Body: "upgrade text",
+		TimestampMS: clock.Now().UnixMilli() + 50, Status: "OUTGOING_COMPLETE", IsFromMe: true, SourcePlatform: "sms",
+	}, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := legacy.GetMessageByID("tmp_other_pending"); m != nil {
+		t.Fatalf("tmp_other_pending should have been provisionally consumed, got %+v", m)
+	}
+
+	// Confirmed V2 outbox item arrives with authoritative ResultRemoteID = remoteID.
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-upgrade", AccountID: googleAccountID,
+			ConversationID: "google-upgrade", Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-upgrade", RequestID: bareReqID,
+			RemoteID: remoteID, Body: "upgrade text",
+		},
+	)
+	events := &projectorTestEvents{}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	if staleBare, _ := legacy.GetMessageByID(bareReqID); staleBare != nil {
+		t.Fatalf("pre-upgrade bare placeholder %s was not removed: %+v", bareReqID, staleBare)
+	}
+	if stalePrefixed, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID(bareReqID)); stalePrefixed != nil {
+		t.Fatalf("prefixed placeholder %s should not remain: %+v", db.GoogleV2PlaceholderID(bareReqID), stalePrefixed)
+	}
+	if restoredOther, err := legacy.GetMessageByID("tmp_other_pending"); err != nil || restoredOther == nil {
+		t.Fatalf("provisional placeholder tmp_other_pending was not restored on ResultRemoteID claim (m=%+v err=%v)", restoredOther, err)
+	}
+	if events.messages != 1 || events.conversations != 1 {
+		t.Fatalf("published events = %+v, want one messages + one conversations notification", events)
+	}
+}
+
+func TestProjectorRound2BareUpgradeAndEarlyExpectedRemote(t *testing.T) {
+	now := time.UnixMilli(1_950_000_000_000)
+	clock := &projectorTestClock{now: now}
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	outbox := newProjectorTestOutbox(t, v2, clock)
+
+	const (
+		convPrimary = "conv-r2-v2"
+		convForeign = "conv-r2-foreign"
+	)
+	seedLegacyConversation(t, legacy, convPrimary, "sms", false)
+	seedLegacyConversation(t, legacy, convForeign, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convPrimary); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Old confirmed V2 bare projection (>24h old) whose ResultRemoteID is already in legacy DB:
+	// RepairLegacyBareProjections must delete bareReqOld and claim ResultRemoteID exact.
+	oldTime := now.Add(-72 * time.Hour)
+	oldClock := &projectorTestClock{now: oldTime}
+	oldOutbox := newProjectorTestOutbox(t, v2, oldClock)
+	const bareReqOld = "req-v2-old-bare-1"
+	enqueueConfirmedProjectorMessage(t, v2, oldOutbox, oldClock, projectorMessageSeed{
+		OutboxID: "outbox-old-1", AccountID: googleAccountID, ConversationID: convPrimary,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-old-1", RequestID: bareReqOld,
+		RemoteID: "canon-old-v2-1", Body: "old v2",
+	})
+
+	// Legacy store has pre-upgrade bare placeholder AND the canonical echo,
+	// plus another message at a newer timestamp whose recency must not rewind.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: bareReqOld, ConversationID: convPrimary, Body: "old v2", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: oldTime.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "canon-old-v2-1", ConversationID: convPrimary, Body: "old v2", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: oldTime.UnixMilli() + 500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "canon-newer-msg", ConversationID: convPrimary, Body: "newer", IsFromMe: false, Status: "delivered", TimestampMS: now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.BumpConversationTimestamp(convPrimary, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Old confirmed V2 bare projection (>24h old) whose ResultRemoteID has NOT arrived yet:
+	// RepairLegacyBareProjections must upgrade bare -> tmp_v2_..., persist expected_remote_id,
+	// and reconcile deterministically when ResultRemoteID arrives later UNTAGGED (TmpID == "").
+	const bareReqDelayed = "req-v2-old-bare-delayed"
+	oldClock.now = oldTime.Add(10 * time.Second)
+	enqueueConfirmedProjectorMessage(t, v2, oldOutbox, oldClock, projectorMessageSeed{
+		OutboxID: "outbox-delayed", AccountID: googleAccountID, ConversationID: convPrimary,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-delayed", RequestID: bareReqDelayed,
+		RemoteID: "canon-delayed-remote", Body: "delayed untagged",
+	})
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: bareReqDelayed, ConversationID: convPrimary, Body: "delayed untagged", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: oldTime.UnixMilli() + 10_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Ownership guard: a pre-existing row in a FOREIGN conversation with bareReqForeign's ID
+	// must NOT be deleted when ProjectGoogleV2OutgoingMessage runs in convPrimary.
+	const bareReqForeign = "req-v2-foreign-collision"
+	enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-foreign-col", AccountID: googleAccountID, ConversationID: convPrimary,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-msg-foreign-col", RequestID: bareReqForeign,
+		RemoteID: "canon-foreign-remote", Body: "primary body",
+	})
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: bareReqForeign, ConversationID: convForeign, Body: "foreign msg", IsFromMe: false, Status: "delivered", TimestampMS: now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "canon-foreign-remote", ConversationID: convPrimary, Body: "primary body", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now.UnixMilli(), SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	projector := &Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Now: clock.Now}
+	if err := projector.RepairLegacyBareProjections(context.Background()); err != nil {
+		t.Fatalf("RepairLegacyBareProjections: %v", err)
+	}
+	cursor := newProjectorCursor(now.Add(-projectorReplayWindow).UnixMilli())
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince: %v", err)
+	}
+
+	if gone, _ := legacy.GetMessageByID(bareReqOld); gone != nil {
+		t.Fatalf("over-24h bare projection %s should have been deleted, got %+v", bareReqOld, gone)
+	}
+	if gone, _ := legacy.GetMessageByID(bareReqDelayed); gone != nil {
+		t.Fatalf("over-24h bare projection %s should be upgraded to tmp_v2_, got %+v", bareReqDelayed, gone)
+	}
+	if kept, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID(bareReqDelayed)); kept == nil {
+		t.Fatalf("expected upgraded tmp_v2_ placeholder for %s", bareReqDelayed)
+	}
+	if foreign, _ := legacy.GetMessageByID(bareReqForeign); foreign == nil {
+		t.Fatal("foreign conversation message was improperly deleted during V2 projection")
+	}
+
+	// Untagged canonical echo arrives later for canon-delayed-remote: expected_remote_id reconciles tmp_v2_!
+	reconcileRes, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: "canon-delayed-remote", ConversationID: convPrimary, Body: "delayed untagged", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now.UnixMilli() + 500, SourcePlatform: "sms",
+	}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone, _ := legacy.GetMessageByID(db.GoogleV2PlaceholderID(bareReqDelayed)); gone != nil {
+		t.Fatalf("tmp_v2_ placeholder should be deleted via expected_remote_id on untagged arrival: %+v (res=%+v)", gone, reconcileRes)
+	}
+	convAfter, err := legacy.GetConversation(convPrimary)
+	if err != nil || convAfter.LastMessageTS < now.UnixMilli() {
+		t.Fatalf("conversation LastMessageTS rewound unexpectedly: %+v, err=%v", convAfter, err)
+	}
+}

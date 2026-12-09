@@ -17,14 +17,16 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/ingest"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
-// RunRepair handles "openmessage repair google-idspace ..." and
-// "openmessage repair whatsapp-lid ...".
+// RunRepair handles "openmessage repair google-idspace ...",
+// "openmessage repair whatsapp-lid ...", and
+// "openmessage repair tmp-placeholders ...".
 //
-// A repair rewrites the v2 store, so --apply refuses to run while the daemon
+// A repair rewrites the store, so --apply refuses to run while the daemon
 // holds the instance lock or answers on its API, and copies the store files
 // aside first.
 func RunRepair(logger zerolog.Logger, args ...string) error {
@@ -37,9 +39,12 @@ func RunRepair(logger zerolog.Logger, args ...string) error {
 		return runRepairGoogleIDSpace(context.Background(), logger, args[1:], os.Stdout, os.Stderr)
 	case "whatsapp-lid":
 		return runRepairWhatsAppLID(context.Background(), logger, args[1:], os.Stdout, os.Stderr)
+	case "tmp-placeholders":
+		return runRepairTmpPlaceholders(logger, args[1:], os.Stdout, os.Stderr)
 	default:
 		fmt.Fprintln(os.Stderr, "Usage: openmessage repair google-idspace --since <RFC3339|unix-ms> [--account google-primary] [--apply] [--json] [--report path]")
 		fmt.Fprintln(os.Stderr, "       openmessage repair whatsapp-lid [--account whatsapp-primary] [--session path|''] [--desktop-db path|''] [--desktop-lid-db path|''] [--apply] [--json] [--report path]")
+		fmt.Fprintln(os.Stderr, "       openmessage repair tmp-placeholders [--include-corroborated-sends] [--apply] [--json] [--report path]")
 		return errors.New("repair: unknown target")
 	}
 }
@@ -84,6 +89,9 @@ func runRepairGoogleIDSpace(ctx context.Context, logger zerolog.Logger, args []s
 	}
 
 	dataDir := app.DefaultDataDir()
+	if err := validateRepairReportPath(reportPath, dataDir, reference); err != nil {
+		return err
+	}
 	store, storePath, release, err := openRepairStore(dataDir, "openmessage repair google-idspace", apply, skipProbe)
 	if err != nil {
 		return err
@@ -141,6 +149,140 @@ func runRepairGoogleIDSpace(ctx context.Context, logger zerolog.Logger, args []s
 		return json.NewEncoder(stdout).Encode(output)
 	}
 	writeRepairSummary(stdout, output)
+	return nil
+}
+
+type tmpPlaceholderRepairOutput struct {
+	OK         bool                         `json:"ok"`
+	Applied    bool                         `json:"applied"`
+	BackupDir  string                       `json:"backup_dir,omitempty"`
+	ReportPath string                       `json:"report_path,omitempty"`
+	Candidates []db.HistoricalTmpRepairPair `json:"candidates,omitempty"`
+	Removed    int                          `json:"removed"`
+	Error      string                       `json:"error,omitempty"`
+}
+
+func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("repair tmp-placeholders", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		apply                 bool
+		asJSON                bool
+		reportPath            string
+		skipProbe             bool
+		includeSendWindowBool bool
+	)
+	fs.BoolVar(&apply, "apply", false, "apply the planned tmp_ placeholder repair (default: dry run)")
+	fs.BoolVar(&asJSON, "json", false, "write the report as JSON to stdout")
+	fs.StringVar(&reportPath, "report", "", "also write the JSON report to this path")
+	fs.BoolVar(&skipProbe, "skip-daemon-probe", false, "do not probe the daemon API before applying (tests only)")
+	fs.BoolVar(&includeSendWindowBool, "include-corroborated-sends", false, "also match unique pre-upgrade send-window pairs corroborated by outgoing_send_keys/scheduled_messages")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	dataDir := app.DefaultDataDir()
+	dbPath := filepath.Join(dataDir, "messages.db")
+	if err := validateRepairReportPath(reportPath, dataDir, dbPath); err != nil {
+		return err
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("legacy store %q: %w", dbPath, err)
+	}
+
+	var (
+		store *db.Store
+		lock  *instanceLock
+		err   error
+	)
+	if apply {
+		if !skipProbe && daemonAnswers(defaultBackendProbeURL()) {
+			return errors.New("the OpenMessage daemon is answering on its API; quit the app (park the watchdog first) before applying")
+		}
+		commit, _ := buildRevision()
+		lock, err = acquireInstanceLock(filepath.Join(dataDir, instanceLockName), instanceLockRecord{
+			PID:       os.Getpid(),
+			Process:   "openmessage repair tmp-placeholders",
+			StartedAt: time.Now().UTC().Format(time.RFC3339),
+			Commit:    commit,
+		})
+		if err != nil {
+			if errors.Is(err, errInstanceLockHeld) {
+				return fmt.Errorf("another OpenMessage process holds the instance lock; quit the app before applying: %w", err)
+			}
+			return err
+		}
+		defer lock.Close()
+		store, err = db.New(dbPath)
+		if err != nil {
+			return fmt.Errorf("open legacy store: %w", clientStoreOpenError(err))
+		}
+		defer store.Close()
+	} else {
+		tmpDir, merr := os.MkdirTemp("", "openmessage-repair-tmp-")
+		if merr != nil {
+			return merr
+		}
+		defer os.RemoveAll(tmpDir)
+		if cerr := copyStoreFiles(dbPath, tmpDir); cerr != nil {
+			return fmt.Errorf("copy legacy store for dry run: %w", cerr)
+		}
+		store, err = db.New(filepath.Join(tmpDir, filepath.Base(dbPath)))
+		if err != nil {
+			return fmt.Errorf("open legacy store snapshot: %w", err)
+		}
+		defer store.Close()
+	}
+
+	candidates, err := store.PlanTmpPlaceholderRepair(includeSendWindowBool)
+	if err != nil {
+		return err
+	}
+	output := tmpPlaceholderRepairOutput{
+		OK:         true,
+		Applied:    apply,
+		Candidates: candidates,
+		ReportPath: reportPath,
+	}
+	if apply && len(candidates) > 0 {
+		backupDir := filepath.Join(dataDir, "repair-backups", time.Now().UTC().Format("20060102-150405"))
+		if cerr := copyStoreFiles(dbPath, backupDir); cerr != nil {
+			return fmt.Errorf("back up legacy store before repair: %w", cerr)
+		}
+		output.BackupDir = backupDir
+		removed, rerr := store.ApplyTmpPlaceholderRepair(candidates)
+		if rerr != nil {
+			return rerr
+		}
+		output.Removed = removed
+		logger.Info().Str("backup_dir", backupDir).Int("removed", removed).Msg("applied tmp placeholder repair plan")
+	}
+	if reportPath != "" {
+		if werr := writeRepairReport(reportPath, output); werr != nil {
+			return werr
+		}
+	}
+	if asJSON {
+		return json.NewEncoder(stdout).Encode(output)
+	}
+	mode := "DRY RUN"
+	if output.Applied {
+		mode = "APPLIED"
+	}
+	fmt.Fprintf(stdout, "%s: matched %d tmp_ placeholder(s), removed %d\n", mode, len(output.Candidates), output.Removed)
+	for _, c := range output.Candidates {
+		if c.Kind != "" {
+			fmt.Fprintf(stdout, "- [%s] conv=%s tmp=%s -> canon=%s ts=%d\n", c.Kind, c.ConversationID, c.PlaceholderID, c.CanonicalID, c.TimestampMS)
+		} else {
+			fmt.Fprintf(stdout, "- conv=%s tmp=%s -> canon=%s ts=%d\n", c.ConversationID, c.PlaceholderID, c.CanonicalID, c.TimestampMS)
+		}
+	}
+	if output.BackupDir != "" {
+		fmt.Fprintf(stdout, "backup: %s\n", output.BackupDir)
+	}
 	return nil
 }
 
@@ -204,7 +346,72 @@ func backupRepairStore(dataDir, storePath string) (string, error) {
 	return backupDir, nil
 }
 
+func resolvePathThroughSymlinks(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	// If the leaf doesn't exist yet (e.g. a non-existent -wal/-shm sidecar or new
+	// report file), resolve its deepest existing ancestor dir so dir symlinks match.
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		cur = parent
+	}
+}
+
+func validateRepairReportPath(reportPath, dataDir string, extraStorePaths ...string) error {
+	if strings.TrimSpace(reportPath) == "" {
+		return nil
+	}
+	resolvedReport, err := resolvePathThroughSymlinks(reportPath)
+	if err != nil {
+		return fmt.Errorf("resolve --report path %q: %w", reportPath, err)
+	}
+	reportInfo, reportStatErr := os.Stat(resolvedReport)
+
+	bases := []string{
+		filepath.Join(dataDir, "messages.db"),
+		filepath.Join(dataDir, "v2", "store.sqlite3"),
+	}
+	for _, extra := range extraStorePaths {
+		if strings.TrimSpace(extra) != "" {
+			bases = append(bases, extra)
+		}
+	}
+	for _, base := range bases {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			candidate := base + suffix
+			resolvedCandidate, cerr := resolvePathThroughSymlinks(candidate)
+			if cerr == nil && resolvedCandidate == resolvedReport {
+				return fmt.Errorf("--report path %q must not point to store file %q", reportPath, candidate)
+			}
+			if reportStatErr == nil {
+				if candInfo, stErr := os.Stat(candidate); stErr == nil && os.SameFile(reportInfo, candInfo) {
+					return fmt.Errorf("--report path %q must not point to store file %q", reportPath, candidate)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func writeRepairReport(path string, output any) error {
+	if err := validateRepairReportPath(path, app.DefaultDataDir()); err != nil {
+		return err
+	}
 	payload, err := json.MarshalIndent(output, "", "  ")
 	if err != nil {
 		return err

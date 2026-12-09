@@ -2,11 +2,16 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
 
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 var (
@@ -87,6 +92,115 @@ func newSendTmpID(preferred string) string {
 		return preferred
 	}
 	return fmt.Sprintf("tmp_%012d", rand.Int63n(1e12))
+}
+
+// IsUUID reports whether s is a canonical 36-character hyphenated UUID.
+func IsUUID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	_, err := uuid.Parse(s)
+	return err == nil
+}
+
+// NewGoogleWireTmpID returns a fresh UUIDv4 string suitable for Google
+// Messages' SendMessageRequest.TmpID field (which drops non-UUID values).
+func NewGoogleWireTmpID() string {
+	return uuid.NewString()
+}
+
+// ResolveGoogleSendTmpIDs returns a collision-free tmp_-prefixed local
+// placeholder message ID alongside a fresh canonical UUIDv4 TmpID to send on
+// the Google Messages wire. Explicit Web UI tmp_ IDs (excluding reserved
+// internal prefixes tmp_om_ / tmp_v2_) preserve client correlation when empty
+// of DB collisions; empty or non-tmp_ caller keys use tmp_om_<wireTmpID>.
+func ResolveGoogleSendTmpIDs(localOrKey string) (localID, wireTmpID string) {
+	wireTmpID = NewGoogleWireTmpID()
+	trimmed := strings.TrimSpace(localOrKey)
+	if strings.HasPrefix(trimmed, "tmp_") &&
+		!strings.HasPrefix(trimmed, db.GoogleGeneratedPlaceholderPrefix) &&
+		!strings.HasPrefix(trimmed, db.GoogleV2PlaceholderPrefix) {
+		return trimmed, wireTmpID
+	}
+	return db.GoogleGeneratedPlaceholderPrefix + wireTmpID, wireTmpID
+}
+
+// GoogleSendDispatch carries the local placeholder ID and wire UUID TmpID for a
+// Google Messages send.
+type GoogleSendDispatch struct {
+	LocalMessageID string
+	WireTmpID      string
+}
+
+// ErrGooglePreDispatch marks an error that happened before sending to Google
+// Messages (for example, failing to reserve a local tmp alias). Callers must
+// treat it as guaranteed non-dispatched rather than an ambiguous transport
+// timeout.
+var ErrGooglePreDispatch = errors.New("pre-dispatch send preparation failed")
+
+// IsGooglePreDispatchError reports whether err indicates a send aborted
+// before any request was dispatched to Google Messages.
+func IsGooglePreDispatchError(err error) bool {
+	return errors.Is(err, ErrGooglePreDispatch)
+}
+
+// DispatchGoogleWithTmpAlias allocates a collision-free local placeholder ID
+// (via store.ReserveGoogleTmpAlias when store is non-nil), registers the
+// wire-to-local alias before sending, invokes send with the canonical UUID
+// wireTmpID, and deletes the alias only when the send is definitively rejected
+// or fails before dispatch.
+func DispatchGoogleWithTmpAlias(
+	store *db.Store,
+	logger zerolog.Logger,
+	conversationID string,
+	localOrKey string,
+	send func(wireTmpID string) (*gmproto.SendMessageResponse, error),
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+	const maxReserveAttempts = 3
+	var dispatch GoogleSendDispatch
+	if store != nil {
+		var reserveErr error
+		for attempt := 0; attempt < maxReserveAttempts; attempt++ {
+			wireTmpID := NewGoogleWireTmpID()
+			localID, err := store.ReserveGoogleTmpAlias(wireTmpID, localOrKey, conversationID)
+			if err == nil {
+				dispatch = GoogleSendDispatch{
+					LocalMessageID: localID,
+					WireTmpID:      wireTmpID,
+				}
+				reserveErr = nil
+				break
+			}
+			reserveErr = err
+		}
+		if reserveErr != nil {
+			return GoogleSendDispatch{}, nil, fmt.Errorf("%w: reserve google tmp alias: %w", ErrGooglePreDispatch, reserveErr)
+		}
+	} else {
+		localID, wireTmpID := ResolveGoogleSendTmpIDs(localOrKey)
+		dispatch = GoogleSendDispatch{
+			LocalMessageID: localID,
+			WireTmpID:      wireTmpID,
+		}
+	}
+	resp, err := send(dispatch.WireTmpID)
+	if store != nil && dispatch.WireTmpID != "" {
+		shouldDelete := (err == nil && resp != nil && resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS) ||
+			isGuaranteedNotDispatchedGoogleError(err)
+		if shouldDelete {
+			if derr := store.DeleteOutgoingTmpAlias(dispatch.WireTmpID); derr != nil {
+				logger.Warn().Err(derr).Str("wire_tmp_id", dispatch.WireTmpID).Msg("Failed to delete outgoing tmp alias")
+			}
+		}
+	}
+	return dispatch, resp, err
+}
+
+func isGuaranteedNotDispatchedGoogleError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return IsGooglePreDispatchError(err) || IsGoogleAuthExpiredError(err) || isGoogleAuthInvalid(err) || strings.Contains(err.Error(), ErrNotConnected)
 }
 
 // BuildSendPayloadWithTmpID is BuildSendPayload with an optional caller-owned

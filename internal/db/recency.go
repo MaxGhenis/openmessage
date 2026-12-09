@@ -1,6 +1,9 @@
 package db
 
-import "strings"
+import (
+	"database/sql"
+	"strings"
+)
 
 // MessageHasContent reports whether a message carries real conversational
 // content. Empty placeholder/reaction-artifact messages — e.g. an emoji
@@ -20,6 +23,13 @@ func MessageHasContent(m *Message) bool {
 // message's timestamp, but only when the message carries real content (see
 // MessageHasContent) and only ever forwards in time. Contentless messages are
 // ignored so they cannot float a conversation to the top of the inbox.
+func advanceConversationRecencyTx(tx *sql.Tx, m *Message) error {
+	if !MessageHasContent(m) {
+		return nil
+	}
+	return bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS)
+}
+
 func (s *Store) AdvanceConversationRecency(m *Message) error {
 	if !MessageHasContent(m) {
 		return nil

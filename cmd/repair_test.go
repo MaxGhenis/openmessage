@@ -3,6 +3,8 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,7 +13,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	_ "modernc.org/sqlite"
 
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
@@ -100,5 +104,125 @@ func TestRepairDryRunReadsACopyOfTheReferenceSnapshot(t *testing.T) {
 		if _, err := os.Stat(reference + suffix); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("the repair created %s next to the reference snapshot: %v", reference+suffix, err)
 		}
+	}
+}
+
+func TestRunRepairTmpPlaceholdersDryRunAndApply(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("OPENMESSAGES_DATA_DIR", dataDir)
+	t.Setenv("OPENMESSAGES_DEMO", "0")
+	t.Setenv("OPENMESSAGES_APP_SANDBOX", "1")
+
+	dbPath := filepath.Join(dataDir, "messages.db")
+	store, err := db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-repair-cli", Name: "Repair CLI", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_cli_corrob", "conv-repair-cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_cli_corrob", "tmp_cli_corrob", db.OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	for _, spec := range []struct {
+		tmpID, canonID, body string
+		ts                   int64
+	}{
+		{"tmp_cli_corrob", "canon-cli-1", "corroborated", now + 100},
+		{"tmp_cli_uncorr", "canon-cli-2", "uncorroborated", now + 200},
+	} {
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: spec.tmpID, ConversationID: "conv-repair-cli", Body: spec.body, IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: spec.ts, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: spec.canonID, ConversationID: "conv-repair-cli", Body: spec.body, IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: spec.ts + 400, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Close()
+
+	// Clear message_ingest_seq so both placeholder and canonical rows model pre-upgrade historical rows.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`DELETE FROM message_ingest_seq WHERE message_id IN ('tmp_cli_corrob', 'tmp_cli_uncorr', 'canon-cli-1', 'canon-cli-2')`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// P3 #8 (already on main): refuse --report pointing at live store or sidecar files.
+	for _, badReport := range []string{dbPath, dbPath + "-wal", filepath.Join(dataDir, "v2", "store.sqlite3-shm")} {
+		var badOut, badErr bytes.Buffer
+		if rerr := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--report", badReport}, &badOut, &badErr); rerr == nil {
+			t.Fatalf("--report %q succeeded, want refusal", badReport)
+		}
+	}
+
+	// Default mode without --include-corroborated-sends skips unlinked send-window heuristics.
+	var defaultOut, defaultErr bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--json"}, &defaultOut, &defaultErr); err != nil {
+		t.Fatalf("default dry run failed: %v\n%s", err, defaultErr.String())
+	}
+	var defaultParsed tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(defaultOut.Bytes(), &defaultParsed); err != nil {
+		t.Fatalf("decode default json: %v (%s)", err, defaultOut.String())
+	}
+	if len(defaultParsed.Candidates) != 0 {
+		t.Fatalf("default candidates without --include-corroborated-sends = %+v, want empty", defaultParsed.Candidates)
+	}
+
+	// With --include-corroborated-sends: dry-run and --apply operate from the exact same plan.
+	var dryOut, dryErr bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--include-corroborated-sends", "--json"}, &dryOut, &dryErr); err != nil {
+		t.Fatalf("dry run failed: %v\n%s", err, dryErr.String())
+	}
+	var dryParsed tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(dryOut.Bytes(), &dryParsed); err != nil {
+		t.Fatalf("decode dry run json: %v (%s)", err, dryOut.String())
+	}
+	if !dryParsed.OK || dryParsed.Applied || dryParsed.Removed != 0 || len(dryParsed.Candidates) != 1 || dryParsed.Candidates[0].PlaceholderID != "tmp_cli_corrob" {
+		t.Fatalf("dry run output = %+v, want OK=true Applied=false Removed=0 Candidates=[tmp_cli_corrob]", dryParsed)
+	}
+
+	reportFile := filepath.Join(t.TempDir(), "repair-report.json")
+	var applyOut, applyErr bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--include-corroborated-sends", "--apply", "--skip-daemon-probe", "--json", "--report", reportFile}, &applyOut, &applyErr); err != nil {
+		t.Fatalf("apply failed: %v\n%s", err, applyErr.String())
+	}
+	var applyParsed tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(applyOut.Bytes(), &applyParsed); err != nil {
+		t.Fatalf("decode apply json: %v (%s)", err, applyOut.String())
+	}
+	if !applyParsed.OK || !applyParsed.Applied || applyParsed.Removed != 1 || applyParsed.BackupDir == "" || applyParsed.ReportPath != reportFile {
+		t.Fatalf("apply output = %+v, want OK=true Applied=true Removed=1 with BackupDir and ReportPath", applyParsed)
+	}
+	if _, err := os.Stat(filepath.Join(applyParsed.BackupDir, "messages.db")); err != nil {
+		t.Fatalf("expected backup messages.db in %s: %v", applyParsed.BackupDir, err)
+	}
+	if _, err := os.Stat(reportFile); err != nil {
+		t.Fatalf("expected report file %s: %v", reportFile, err)
+	}
+
+	verifyStore, err := db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verifyStore.Close()
+	if m, _ := verifyStore.GetMessageByID("tmp_cli_corrob"); m != nil {
+		t.Fatalf("corroborated placeholder tmp_cli_corrob should be removed: %+v", m)
+	}
+	if m, _ := verifyStore.GetMessageByID("tmp_cli_uncorr"); m == nil {
+		t.Fatal("uncorroborated placeholder tmp_cli_uncorr must be preserved")
 	}
 }

@@ -558,3 +558,288 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 		t.Fatal("typing = false, want true")
 	}
 }
+
+func TestHandleMessage_RemovesAliasedAndUntaggedTmpPlaceholdersSafely(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Web UI placeholder mapped to a wire UUID via outgoing_tmp_aliases.
+	const wireUUID = "22222222-3333-4444-8555-666666666666"
+	if err := store.RegisterOutgoingTmpAlias(wireUUID, "tmp_mx_aliased"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "tmp_mx_aliased",
+		ConversationID: "c1",
+		Body:           "via web ui",
+		Status:         "OUTGOING_SENDING",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Two identical untagged sends ("ok"); second must survive a status update on the first canonical echo.
+	for _, m := range []*db.Message{
+		{MessageID: "tmp_ok_1", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2000},
+		{MessageID: "tmp_ok_2", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2500},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+	// Echo with wireUUID removes tmp_mx_aliased.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17790",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			TmpID:          wireUUID,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "via web ui"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_mx_aliased"); m != nil {
+		t.Fatalf("tmp_mx_aliased should have been removed via UUID alias, got %+v", m)
+	}
+
+	// First untagged echo removes tmp_ok_1 only.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_1"); m != nil {
+		t.Fatalf("tmp_ok_1 should have been removed by fallback, got %+v", m)
+	}
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("tmp_ok_2 should remain until its own echo arrives")
+	}
+
+	// A read-receipt status update for 17791 (without TmpID) must NOT consume tmp_ok_2.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17791",
+			ConversationID: "c1",
+			Timestamp:      2200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m == nil {
+		t.Fatal("status update on 17791 must not delete tmp_ok_2")
+	}
+
+	// Self-echoed TmpID == MessageID should be treated as uncorrelated on fresh arrival.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "17792",
+			ConversationID: "c1",
+			Timestamp:      2600 * 1000,
+			TmpID:          "17792",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "ok"}},
+			}},
+		},
+	})
+	if m, _ := store.GetMessageByID("tmp_ok_2"); m != nil {
+		t.Fatalf("tmp_ok_2 should have been removed when self-echoed TmpID==MessageID, got %+v", m)
+	}
+}
+
+func TestHandleMessage_UncorrelatedWireTmpIDFallsThroughAndRecordsEarlyEcho(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1", Name: "Test", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Placeholder exists, but its outgoing_tmp_aliases row failed to register / expired.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_unaliased", ConversationID: "c1", Body: "fallback text", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18010",
+			ConversationID: "c1",
+			Timestamp:      1500 * 1000,
+			TmpID:          "99999999-9999-4999-8999-999999999999",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "fallback text"}},
+			}},
+		},
+	})
+	if m, err := store.GetMessageByID("tmp_unaliased"); err != nil || m == nil {
+		t.Fatalf("expected uncorrelated tagged echo NOT to fall through to heuristic deletion of tmp_unaliased, got m=%+v err=%v", m, err)
+	}
+	// Whereas an untagged echo still reconciles tmp_unaliased via heuristic fallback.
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18010-untagged",
+			ConversationID: "c1",
+			Timestamp:      1550 * 1000,
+			TmpID:          "",
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "fallback text"}},
+			}},
+		},
+	})
+	if m, err := store.GetMessageByID("tmp_unaliased"); err != nil || m != nil {
+		t.Fatalf("expected untagged echo to reconcile tmp_unaliased via fallback, got m=%+v err=%v", m, err)
+	}
+
+	// Early tagged echo arriving before placeholder insertion records wireTmpID -> canonicalID.
+	const earlyWireID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	h.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "18011",
+			ConversationID: "c1",
+			Timestamp:      2500 * 1000,
+			TmpID:          earlyWireID,
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"},
+			},
+			MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "early tagged"}},
+			}},
+		},
+	})
+	resolved, err := store.RecordOutgoingMessageForWireTmpID(&db.Message{
+		MessageID: "v2-early-req", ConversationID: "c1", Body: "early tagged", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 2400,
+	}, earlyWireID, "")
+	if err != nil || resolved != "18011" {
+		t.Fatalf("RecordOutgoingMessageForWireTmpID after early tagged echo = (%q, %v), want 18011", resolved, err)
+	}
+	if m, _ := store.GetMessageByID("v2-early-req"); m != nil {
+		t.Fatalf("stale placeholder v2-early-req should not be inserted: %+v", m)
+	}
+}
+
+func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c1", Name: "Test", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const wireA = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const wireB = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	if err := store.RegisterOutgoingTmpAlias(wireA, "tmp_om_A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_om_A", ConversationID: "c1", Body: "dup", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RegisterOutgoingTmpAlias(wireB, "tmp_om_B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "tmp_om_B", ConversationID: "c1", Body: "dup", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 1100, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EventHandler{Store: store, Logger: zerolog.Nop()}
+	mkMsg := func(id, wireTmpID, body string, status gmproto.MessageStatusType, ts int64) *libgm.WrappedMessage {
+		var info []*gmproto.MessageInfo
+		if body != "" {
+			info = []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+			}}
+		}
+		return &libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID: id, ConversationID: "c1", Timestamp: ts * 1000, TmpID: wireTmpID,
+				SenderParticipant: &gmproto.Participant{IsMe: true, FullName: "Me", ID: &gmproto.SmallInfo{Number: "+15550000"}},
+				MessageStatus:     &gmproto.MessageStatus{Status: status},
+				MessageInfo:       info,
+			},
+		}
+	}
+
+	// Failed untagged event must not touch pending placeholders.
+	h.handleMessage(mkMsg("18900", "", "dup", gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC, 1150))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("failed untagged event deleted tmp_om_A")
+	}
+
+	// Untagged arrival for B reaches contentless first, then hydrates body -> provisionally claims tmp_om_A.
+	h.handleMessage(mkMsg("18901", "", "", gmproto.MessageStatusType_OUTGOING_COMPLETE, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("contentless 18901 deleted tmp_om_A")
+	}
+	h.handleMessage(mkMsg("18901", "", "dup", gmproto.MessageStatusType_OUTGOING_COMPLETE, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
+		t.Fatalf("hydrated 18901 should provisionally consume tmp_om_A, got %+v", m)
+	}
+
+	// Tagged status update for B restores tmp_om_A and deletes tmp_om_B.
+	h.handleMessage(mkMsg("18901", wireB, "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1200))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m == nil {
+		t.Fatal("tagged update for B did not restore displaced tmp_om_A")
+	}
+	if m, _ := store.GetMessageByID("tmp_om_B"); m != nil {
+		t.Fatalf("tagged update for B left tmp_om_B: %+v", m)
+	}
+
+	// Untagged arrival for A now cleans up restored tmp_om_A.
+	h.handleMessage(mkMsg("18902", "", "dup", gmproto.MessageStatusType_OUTGOING_DELIVERED, 1300))
+	if m, _ := store.GetMessageByID("tmp_om_A"); m != nil {
+		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
+	}
+}

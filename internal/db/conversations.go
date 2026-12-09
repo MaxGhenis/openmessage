@@ -160,7 +160,15 @@ func (s *Store) SetConversationSubjectState(id, subjectState string) error {
 }
 
 func (s *Store) BumpConversationTimestamp(id string, ts int64) error {
-	_, err := s.db.Exec(`
+	return bumpConversationTimestampExec(s.db, id, ts)
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func bumpConversationTimestampExec(exec sqlExecer, id string, ts int64) error {
+	_, err := exec.Exec(`
 		UPDATE conversations
 		SET last_message_ts = CASE
 			WHEN last_message_ts < ? THEN ?
@@ -204,6 +212,9 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 	if _, err := tx.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
 		return err
 	}
+	if err := s.migrateProvisionalAliasesConversationTx(tx, sourceID, targetID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE drafts SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
 		return err
 	}
@@ -230,6 +241,9 @@ func (s *Store) DeleteConversation(id string) error {
 	}
 	defer tx.Rollback()
 
+	if err := s.deleteAliasesForConversationTx(tx, id); err != nil {
+		return err
+	}
 	if _, err := s.deleteMessages(tx, `conversation_id = ?`, id); err != nil {
 		return err
 	}

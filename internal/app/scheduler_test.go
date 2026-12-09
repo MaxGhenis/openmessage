@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -369,5 +370,30 @@ func TestAppCloseStopsScheduler(t *testing.T) {
 	a2.schedulerMu.Unlock()
 	if !schedulerClosed || schedulerStop != nil {
 		t.Fatalf("after Close+StartScheduler: schedulerClosed=%v schedulerStop=%v, want true, nil", schedulerClosed, schedulerStop)
+	}
+}
+
+func TestGoogleSendStepErrorPreDispatchRemainsRetryable(t *testing.T) {
+	preErr := googleSendStepError(fmt.Errorf("reserve tmp alias: %w", ErrGooglePreDispatch))
+	if !errors.Is(preErr, ErrGooglePreDispatch) {
+		t.Fatalf("expected ErrGooglePreDispatch to be preserved, got %v", preErr)
+	}
+	if errors.Is(preErr, errScheduledSendUnconfirmed) {
+		t.Fatalf("pre-dispatch error must not be wrapped with errScheduledSendUnconfirmed: %v", preErr)
+	}
+	ambigErr := googleSendStepError(errors.New("network timeout"))
+	if !errors.Is(ambigErr, errScheduledSendUnconfirmed) {
+		t.Fatalf("ambiguous error must wrap errScheduledSendUnconfirmed: %v", ambigErr)
+	}
+
+	a := newSchedulerTestApp(t)
+	seedDue(t, a, "s-pre")
+	a.sendTextOverride = func(cid, body, rt string) (*db.Message, error) {
+		return nil, preErr
+	}
+	a.processDueScheduledMessages()
+	got, err := a.Store.GetScheduledMessage("s-pre")
+	if err != nil || got == nil || got.Status != db.ScheduleStatusPending || got.Attempts != 1 {
+		t.Fatalf("scheduled message after pre-dispatch failure = (%+v, %v), want pending with Attempts=1", got, err)
 	}
 }
