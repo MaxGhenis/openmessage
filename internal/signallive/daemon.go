@@ -1687,6 +1687,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	var n int
 	var writeErr error
 	skipAbort := false
+	timedOut := false
 	if deadlineErr == nil {
 		var armed atomic.Bool
 		armed.Store(true)
@@ -1717,24 +1718,33 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 			wn, werr := c.conn.Write(payload)
 			writeCh <- writeRes{n: wn, err: werr}
 		}()
-		rem := time.Until(deadline)
-		if rem < 0 {
-			rem = 0
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if !hasDeadline {
+			rem := time.Until(deadline)
+			if rem < 0 {
+				rem = 0
+			}
+			timer = time.NewTimer(rem)
+			timerC = timer.C
 		}
-		timer := time.NewTimer(rem)
-		timedOut := false
+		stopTimer := func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 		canceled := false
 		select {
 		case res := <-writeCh:
-			timer.Stop()
+			stopTimer()
 			n, writeErr = res.n, res.err
 			if writeErr == nil {
 				return nil
 			}
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer()
 			canceled = true
-		case <-timer.C:
+		case <-timerC:
 			timedOut = true
 		}
 		if canceled || timedOut {
@@ -1780,10 +1790,14 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	var resolvedErr error
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		resolvedErr = ctxErr
-	} else if hasDeadline && (errors.Is(writeErr, os.ErrDeadlineExceeded) || writeErr == nil) {
+	} else if timedOut {
+		if hasDeadline {
+			resolvedErr = context.DeadlineExceeded
+		} else {
+			resolvedErr = os.ErrDeadlineExceeded
+		}
+	} else if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
 		resolvedErr = context.DeadlineExceeded
-	} else if !hasDeadline && writeErr == nil {
-		resolvedErr = os.ErrDeadlineExceeded
 	} else {
 		resolvedErr = writeErr
 	}
@@ -1943,9 +1957,30 @@ func decodeRPCExceptionString(raw json.RawMessage) string {
 	return string(trimmed)
 }
 
+func parseRPCSubscriptionID(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(trimmed, &n) == nil {
+		return n, true
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			if parsed, err := strconv.Atoi(s); err == nil {
+				return parsed, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonReceiveNotification {
 	var wrapper struct {
-		Subscription *int            `json:"subscription"`
+		Subscription json.RawMessage `json:"subscription"`
 		Result       json.RawMessage `json:"result"`
 		Exception    json.RawMessage `json:"exception"`
 	}
@@ -1979,8 +2014,8 @@ func (c *jsonRPCConn) buildReceiveNotification(params json.RawMessage) daemonRec
 	}
 	exc := decodeRPCExceptionString(exceptionRaw)
 	notif := daemonReceiveNotification{Line: bytes.Clone(line), Exception: exc}
-	if wrapper.Subscription != nil {
-		notif.Subscription = *wrapper.Subscription
+	if sub, ok := parseRPCSubscriptionID(wrapper.Subscription); ok {
+		notif.Subscription = sub
 		notif.HasSubscription = true
 	}
 	if c.tracker != nil && len(line) > 0 {

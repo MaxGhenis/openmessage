@@ -3953,6 +3953,16 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 		pd := &processDaemon{jsonRPCConn: rpc, stdio: stdio, tracker: rpc.tracker}
 		t.Cleanup(func() { _ = pd.Close(context.Background()) })
 
+		var outMu sync.Mutex
+		outClosed := false
+		writeStdout := func(payload []byte) {
+			outMu.Lock()
+			defer outMu.Unlock()
+			if outClosed {
+				return
+			}
+			_, _ = stdoutW.Write(payload)
+		}
 		emitAuthFail := func(subID int) {
 			notif, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
@@ -3962,17 +3972,25 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 					"exception":    map[string]any{"message": "Authorization failed"},
 				},
 			})
-			_, _ = stdoutW.Write(append(notif, '\n'))
+			writeStdout(append(notif, '\n'))
 		}
 
 		sendSecond := make(chan struct{})
+		var closeSecondOnce sync.Once
+		closeSendSecond := func() { closeSecondOnce.Do(func() { close(sendSecond) }) }
+		t.Cleanup(closeSendSecond)
 		batch1Written := make(chan struct{})
+		readerDone := make(chan struct{})
 		go func() {
+			defer close(readerDone)
 			reader := bufio.NewReader(stdinR)
 			for {
 				line, readErr := reader.ReadBytes('\n')
 				if readErr != nil {
+					outMu.Lock()
+					outClosed = true
 					_ = stdoutW.Close()
+					outMu.Unlock()
 					return
 				}
 				var req struct {
@@ -3985,21 +4003,25 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 				switch req.Method {
 				case "listAccounts":
 					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": []map[string]any{{"number": "+15551230000"}}})
-					_, _ = stdoutW.Write(append(resp, '\n'))
+					writeStdout(append(resp, '\n'))
 				case "listContacts", "listGroups", "unsubscribeReceive":
 					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
-					_, _ = stdoutW.Write(append(resp, '\n'))
+					writeStdout(append(resp, '\n'))
 				case "subscribeReceive":
 					// Match signal-cli 0.14.10's 0-based first subscription ID.
 					resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": 0})
-					_, _ = stdoutW.Write(append(resp, '\n'))
+					writeStdout(append(resp, '\n'))
 					// Stale ghost subscription 99 plus one real subscription 0 event must NOT park reauth.
 					emitAuthFail(99)
 					emitAuthFail(0)
 					close(batch1Written)
-					<-sendSecond
-					// A second genuine event on subscription 0 reaches limit=2 and parks reauth.
-					emitAuthFail(0)
+					go func() {
+						select {
+						case <-sendSecond:
+							emitAuthFail(0)
+						case <-readerDone:
+						}
+					}()
 				}
 			}
 		}()
@@ -4008,17 +4030,21 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 
 		run, err := bridge.StartPoller(context.Background())
 		if err != nil {
-			close(sendSecond)
 			t.Fatal(err)
 		}
-		<-batch1Written
+		select {
+		case <-batch1Written:
+		case exit := <-run.Done():
+			t.Fatalf("poller exited before batch1 finished: %+v", exit)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for batch1Written")
+		}
 		select {
 		case exit := <-run.Done():
-			close(sendSecond)
 			t.Fatalf("poller parked early on stale+single auth failure: %+v", exit)
 		case <-time.After(60 * time.Millisecond):
 		}
-		close(sendSecond)
+		closeSendSecond()
 		select {
 		case exit := <-run.Done():
 			if exit.Kind != PollerFailureReauth {
@@ -4108,6 +4134,57 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 		_ = rpc.Close()
 		if !strings.Contains(logBuf.String(), "Timed out waiting for Signal JSON-RPC transport Close") {
 			t.Fatalf("expected timeout leak warning on Close, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("CI fix writeRequest ErrNoDeadline without ctx deadline returns pre-write ErrDeadlineExceeded", func(t *testing.T) {
+		origHB := daemonHeartbeatTimeout
+		daemonHeartbeatTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { daemonHeartbeatTimeout = origHB })
+
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+		tr := &splitErrNoDeadlineTransport{r: stdoutR, w: stdinW}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+
+		_, err := rpc.Call(context.Background(), "send", nil)
+		if !isDaemonPreWriteError(err) || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked ErrNoDeadline Call(Background) = %v, want pre-write os.ErrDeadlineExceeded", err)
+		}
+	})
+}
+
+func TestPR328Round6ReviewFixesCoverage(t *testing.T) {
+	t.Run("P3 buildReceiveNotification decodes string subscription IDs without dropping envelope", func(t *testing.T) {
+		rpc := &jsonRPCConn{}
+
+		nStrNum := rpc.buildReceiveNotification(json.RawMessage(`{
+			"subscription": "0",
+			"result": {
+				"account": "+15551230000",
+				"envelope": {"source": "+15557654321", "timestamp": 1700000400001, "dataMessage": {"message": "string-id"}}
+			}
+		}`))
+		if !nStrNum.HasSubscription || nStrNum.Subscription != 0 || !strings.Contains(string(nStrNum.Line), "string-id") {
+			t.Fatalf("string numeric subscription notification = %+v, want HasSubscription=true Subscription=0 with Line", nStrNum)
+		}
+
+		nNonNum := rpc.buildReceiveNotification(json.RawMessage(`{
+			"subscription": "sub-opaque",
+			"result": {
+				"account": "+15551230000",
+				"envelope": {"source": "+15557654321", "timestamp": 1700000400002, "dataMessage": {"message": "opaque-id"}}
+			}
+		}`))
+		if nNonNum.HasSubscription || !strings.Contains(string(nNonNum.Line), "opaque-id") {
+			t.Fatalf("opaque string subscription notification = %+v, want HasSubscription=false with preserved Line", nNonNum)
 		}
 	})
 }
