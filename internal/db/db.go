@@ -79,6 +79,7 @@ type Message struct {
 	Transcript      string `json:"transcript,omitempty"`
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
+	Edited          bool   `json:"edited,omitempty"`
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
@@ -90,6 +91,10 @@ type Message struct {
 	// that showed a failed load can fetch again when it changes. Set by v2
 	// reads only; not a legacy-store column.
 	MediaVersion string `json:"media_version,omitempty"`
+
+	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
+	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
+	SentAtMS int64 `json:"sent_at_ms,omitempty"`
 }
 
 type Contact struct {
@@ -562,7 +567,8 @@ func (s *Store) migrate() error {
 		mime_type TEXT NOT NULL DEFAULT '',
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
-		reply_to_id TEXT NOT NULL DEFAULT ''
+		reply_to_id TEXT NOT NULL DEFAULT '',
+		edited INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conversation_id, timestamp_ms);
@@ -624,6 +630,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcript TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",

@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 12 || len(report.Target.MigrationChecksums) != 12 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 12 with 12 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -1158,5 +1158,133 @@ func TestTransformToleratesMalformedSignalMedia(t *testing.T) {
 	// Attachments were dropped (no pending row with a ref), not fabricated.
 	if got := mustQueryInt64(t, target, `SELECT COUNT(*) FROM message_attachments WHERE remote_ref != x''`); got != 0 {
 		t.Fatalf("attachment rows with a ref = %d, want 0 (unresolvable)", got)
+	}
+}
+
+func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: "whatsapp:15551234567@s.whatsapp.net", Name: "Alice", SourcePlatform: "whatsapp",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "whatsapp:m1", ConversationID: "whatsapp:15551234567@s.whatsapp.net",
+		Body: "original", TimestampMS: fixtureBaseMS, Status: "sent", IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "m1",
+	}))
+	mustNoError(t, store.EditMessage("whatsapp:m1", "edited body"))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+	reader := v2read.New(v2)
+	convs, err := reader.ListConversations(10)
+	if err != nil || len(convs) != 1 {
+		t.Fatalf("migrated conversations = %+v, err=%v; want 1", convs, err)
+	}
+	msgs, err := reader.GetMessagesByConversation(convs[0].ConversationID, 10)
+	if err != nil || len(msgs) != 1 || !msgs[0].Edited || msgs[0].Body != "edited body" {
+		t.Fatalf("migrated whatsapp messages = %+v, err=%v; want edited=true", msgs, err)
+	}
+
+	// Pre-edited legacy DB (missing edited column) must still migrate cleanly as Active.
+	legacyDB, err := sql.Open("sqlite", sourcePath)
+	mustNoError(t, err)
+	_, err = legacyDB.Exec(`ALTER TABLE messages DROP COLUMN edited`)
+	mustNoError(t, err)
+	mustNoError(t, legacyDB.Close())
+
+	stagedLegacy := filepath.Join(root, "legacy.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   stagedLegacy,
+		TempBlobPath:    filepath.Join(root, "legacy-blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical-legacy"),
+		TargetStorePath: filepath.Join(root, "canonical-legacy", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+	v2Legacy, err := sqlite.Open(stagedLegacy)
+	mustNoError(t, err)
+	defer v2Legacy.Close()
+	legacyConvs, err := v2read.New(v2Legacy).ListConversations(10)
+	if err != nil || len(legacyConvs) != 1 {
+		t.Fatalf("pre-edited migrated conversations = %+v, err=%v; want 1", legacyConvs, err)
+	}
+	legacyMsgs, err := v2read.New(v2Legacy).GetMessagesByConversation(legacyConvs[0].ConversationID, 10)
+	if err != nil || len(legacyMsgs) != 1 || legacyMsgs[0].Edited {
+		t.Fatalf("pre-edited migrated whatsapp messages = %+v, err=%v; want edited=false", legacyMsgs, err)
+	}
+}
+
+func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+	const convID = "whatsapp:15551234567@s.whatsapp.net"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "whatsapp",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "whatsapp:m-failed", ConversationID: convID,
+		Body: "failed send", TimestampMS: fixtureBaseMS, Status: "OUTGOING_FAILED",
+		IsFromMe: true, SourcePlatform: "whatsapp", SourceID: "m-failed",
+	}))
+	mustNoError(t, store.CreateScheduledMessage(&legacydb.ScheduledMessage{
+		ID: "sched-sending-1", ConversationID: convID,
+		Body: "ambiguous sending", SendAt: fixtureBaseMS + 60_000,
+		Status: legacydb.ScheduleStatusSending, CreatedAt: fixtureBaseMS + 1_000,
+	}))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+	convs, err := v2read.New(v2).ListConversations(10)
+	if err != nil || len(convs) != 1 {
+		t.Fatalf("migrated conversations = %+v, err=%v; want 1", convs, err)
+	}
+	msgs, err := v2read.New(v2).GetMessagesByConversation(convs[0].ConversationID, 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("migrated messages = %+v, err=%v; want 2", msgs, err)
+	}
+	byBody := map[string]string{}
+	for _, m := range msgs {
+		byBody[m.Body] = m.Status
+	}
+	if byBody["failed send"] != legacydb.OutgoingSendStatusFailed {
+		t.Fatalf("migrated failed send Status = %q, want %q", byBody["failed send"], legacydb.OutgoingSendStatusFailed)
+	}
+	if byBody["ambiguous sending"] != legacydb.OutgoingSendStatusSending {
+		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
 	}
 }

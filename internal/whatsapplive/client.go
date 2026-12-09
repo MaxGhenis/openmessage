@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"rsc.io/qr"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
 )
@@ -275,6 +276,16 @@ var getProfilePictureInfo = func(cli *whatsmeow.Client, ctx context.Context, jid
 var leaveGroup = func(cli *whatsmeow.Client, ctx context.Context, jid watypes.JID) error {
 	return cli.LeaveGroup(ctx, jid)
 }
+
+var nowFunc = time.Now
+
+const WhatsAppEditWindow = bridge.WhatsAppEditWindow
+
+var (
+	ErrEditTargetNotFound = errors.New("whatsapp edit target not found")
+	ErrEditNotEditable    = errors.New("whatsapp message cannot be edited")
+	ErrEditWindowExpired  = errors.New("whatsapp edit window expired")
+)
 
 var downloadProfilePhoto = func(ctx context.Context, rawURL string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -2154,6 +2165,96 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 	return nil
 }
 
+// SendEditRequest edits an existing WhatsApp message without reading or
+// mutating legacy stored state.
+func (b *Bridge) SendEditRequest(conversationID, targetRemoteID, replyToID, newBody, requestID string) (time.Time, error) {
+	return b.sendEditRequest(conversationID, targetRemoteID, replyToID, newBody, requestID, true)
+}
+
+func (b *Bridge) sendEditRequest(conversationID, targetRemoteID, replyToID, newBody, requestID string, markPreDispatch bool) (time.Time, error) {
+	newBody = strings.TrimSpace(newBody)
+	targetRemoteID = strings.TrimPrefix(strings.TrimSpace(targetRemoteID), "whatsapp:")
+	if strings.TrimSpace(conversationID) == "" || targetRemoteID == "" || newBody == "" {
+		return time.Time{}, markSendNotDispatched(errors.New("conversation_id, target message id, and body are required"), markPreDispatch)
+	}
+	chatJID, err := parseConversationJID(conversationID)
+	if err != nil {
+		return time.Time{}, markSendNotDispatched(err, markPreDispatch)
+	}
+
+	cli, err := b.ensureSendClient()
+	if err != nil {
+		return time.Time{}, markSendNotDispatched(err, markPreDispatch)
+	}
+	var reqID watypes.MessageID
+	if strings.TrimSpace(requestID) != "" {
+		reqID = deriveWebMessageID(requestID)
+	} else {
+		reqID = cli.GenerateMessageID()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	editMsg := cli.BuildEdit(chatJID, watypes.MessageID(targetRemoteID), outgoingTextMessage(newBody, replyToID))
+	resp, err := sendTextMessage(cli, ctx, chatJID, editMsg, whatsmeow.SendRequestExtra{ID: reqID})
+	if err != nil {
+		b.reportConnectionError(err)
+		return time.Time{}, fmt.Errorf("send WhatsApp edit: %w", err)
+	}
+
+	acceptedAt := nowFunc()
+	if !resp.Timestamp.IsZero() {
+		acceptedAt = resp.Timestamp
+	}
+	return acceptedAt, nil
+}
+
+// EditMessage sends an edit for an existing outgoing WhatsApp text message and
+// persists the updated body in the legacy store.
+func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*db.Message, error) {
+	var store *db.Store
+	var onMessages func(string)
+	var onConversations func()
+	var ownPhone string
+	if b != nil {
+		b.mu.RLock()
+		store = b.store
+		onMessages = b.callbacks.OnMessagesChange
+		onConversations = b.callbacks.OnConversationsChange
+		cli := b.client
+		if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+			ownPhone = strings.TrimSpace(jidToPhone(*cli.Store.ID))
+		}
+		b.mu.RUnlock()
+	}
+	return store.EditPlatformMessage(db.PlatformEditParams{
+		ConversationID:        conversationID,
+		TargetMessageID:       targetMessageID,
+		NewBody:               newBody,
+		Platform:              "whatsapp",
+		EditWindow:            WhatsAppEditWindow,
+		Now:                   nowFunc,
+		NonEditableSendStatus: bridge.IsNonEditableSendStatus,
+		TargetNotFoundErr:     ErrEditTargetNotFound,
+		NotEditableErr:        ErrEditNotEditable,
+		WindowExpiredErr:      ErrEditWindowExpired,
+		ResolveRemoteID: func(target *db.Message) (string, bool) {
+			if ownPhone != "" && strings.HasPrefix(strings.TrimSpace(target.SenderNumber), "+") && strings.TrimSpace(target.SenderNumber) != ownPhone {
+				return "", false
+			}
+			id := firstNonEmpty(strings.TrimSpace(target.SourceID), strings.TrimPrefix(target.MessageID, "whatsapp:"))
+			return id, id != ""
+		},
+		SendEdit: func(target *db.Message, remoteID, body string) error {
+			_, err := b.sendEditRequest(target.ConversationID, remoteID, target.ReplyToID, body, "", false)
+			return err
+		},
+		OnMessagesChange:      onMessages,
+		OnConversationsChange: onConversations,
+	})
+}
+
 func (b *Bridge) LeaveGroup(conversationID string) error {
 	if strings.TrimSpace(conversationID) == "" {
 		return errors.New("conversation_id is required")
@@ -2924,6 +3025,7 @@ func (b *Bridge) handleProtocolMessage(evt *waevents.Message) bool {
 		}
 		conv, _ := b.store.GetConversation(existing.ConversationID)
 		existing.Body = b.formatMentionedBody(newBody, edited, conv)
+		existing.Edited = true
 		if err := b.store.UpsertMessage(existing); err != nil {
 			b.logger.Debug().Err(err).Str("target_msg_id", targetID).Msg("Failed to apply WhatsApp edit")
 			return true
@@ -5931,7 +6033,7 @@ func (b *Bridge) canonicalJID(jid watypes.JID) watypes.JID {
 func (b *Bridge) normalizeConversationJID(jid watypes.JID) watypes.JID {
 	rawJID := jid.ToNonAD()
 	canonical := b.canonicalJID(rawJID)
-	if rawJID != canonical {
+	if rawJID != canonical && b.store != nil {
 		rawID := waConversationID(rawJID)
 		canonicalID := waConversationID(canonical)
 		if err := b.store.MergeConversationIDs(rawID, canonicalID); err != nil {
