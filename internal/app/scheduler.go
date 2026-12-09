@@ -149,16 +149,10 @@ func (a *App) sendScheduledMessage(sm *db.ScheduledMessage) {
 	}
 	if err != nil {
 		a.Logger.Warn().Err(err).Str("scheduled_id", sm.ID).Msg("Scheduler: send failed")
-		if errors.Is(err, errScheduledSendUnconfirmed) {
+		if errors.Is(err, errScheduledSendUnconfirmed) ||
+			(signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
 			_ = a.Store.MarkScheduledMessageFailed(sm.ID, err.Error())
 			a.emitConversationsChange()
-			return
-		}
-		// signal-cli was finishing an attachment download for a receive
-		// call, which can take minutes; the send never ran. Retry without
-		// spending one of the few attempts.
-		if signallive.IsReceiveDrainingError(err) {
-			_ = a.Store.RequeueScheduledMessage(sm.ID, err.Error())
 			return
 		}
 		a.retryOrFail(sm, err.Error())

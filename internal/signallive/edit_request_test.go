@@ -2,9 +2,11 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"testing"
 	"time"
 
@@ -39,14 +41,13 @@ func TestSendEditRequestRunsSignalCLIWithEditTimestamp(t *testing.T) {
 		logger:    zerolog.Nop(),
 	}
 
-	originalRun := runSignalCLI
-	defer func() { runSignalCLI = originalRun }()
-
-	var captured []string
-	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		captured = append([]string(nil), args...)
-		return []byte(`{"timestamp":1700000009999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
-	}
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage(`{"timestamp":1700000009999,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
 
 	ts, err := bridge.SendEditRequest(
 		"signal:+15551234567",
@@ -60,27 +61,25 @@ func TestSendEditRequestRunsSignalCLIWithEditTimestamp(t *testing.T) {
 	if ts != 1700000009999 {
 		t.Fatalf("timestamp = %d, want 1700000009999", ts)
 	}
-	wantArgs := []string{
-		"--output=json",
-		"-a", "+15551230000",
-		"send",
-		"-m", "edited signal body",
-		"--edit-timestamp", "1700000000222",
-		"--quote-timestamp", "1700000000100",
-		"--quote-author", "+15551234567",
-		"--quote-message", "quoted text",
-		"+15551234567",
+	wantParams := map[string]any{
+		"account":        "+15551230000",
+		"message":        "edited signal body",
+		"editTimestamp":  int64(1700000000222),
+		"quoteTimestamp": int64(1700000000100),
+		"quoteAuthor":    "+15551234567",
+		"quoteMessage":   "quoted text",
+		"recipients":     []string{"+15551234567"},
 	}
-	if !slices.Equal(captured, wantArgs) {
-		t.Fatalf("signal-cli args = %q, want %q", captured, wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 
 	// Non-timestamp IDs must be rejected before invoking signal-cli.
 	called := false
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		called = true
 		return nil, nil
-	}
+	})
 	for _, badID := range []string{"", "local:abc", "signal:local:abc", "missing-edit:abc", "received:abc"} {
 		if _, err := bridge.SendEditRequest("signal:+15551234567", badID, "new", ReplyTarget{}); !errors.Is(err, ErrEditNotEditable) {
 			t.Fatalf("SendEditRequest(%q) err = %v, want ErrEditNotEditable", badID, err)
@@ -119,18 +118,10 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 
 	fixedNow := time.UnixMilli(1700100000000)
 	originalNow := now
-	originalRun := runSignalCLI
 	defer func() {
 		now = originalNow
-		runSignalCLI = originalRun
 	}()
 	now = func() time.Time { return fixedNow }
-
-	var captured []string
-	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		captured = append([]string(nil), args...)
-		return []byte(`{"timestamp":1700100000111,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
-	}
 
 	bridge := &Bridge{
 		account:   "+15551230000",
@@ -139,6 +130,14 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 		store:     store,
 		logger:    zerolog.Nop(),
 	}
+
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
+		return json.RawMessage(`{"timestamp":1700100000111,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+	})
 
 	recentTS := fixedNow.Add(-2 * time.Hour).UnixMilli()
 	expiredTS := fixedNow.Add(-25 * time.Hour).UnixMilli()
@@ -176,16 +175,14 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	if updated.Body != "after" || !updated.Edited {
 		t.Fatalf("updated message = %+v", updated)
 	}
-	wantArgs := []string{
-		"--output=json",
-		"-a", "+15551230000",
-		"send",
-		"-m", "after",
-		"--edit-timestamp", "1700092800000",
-		"--group-id", "group-123",
+	wantParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after",
+		"editTimestamp": int64(1700092800000),
+		"groupId":       "group-123",
 	}
-	if !slices.Equal(captured, wantArgs) {
-		t.Fatalf("group edit args = %q, want %q", captured, wantArgs)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantParams) {
+		t.Fatalf("group edit daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 
 	if _, err := bridge.EditMessage(convoID, "signal:1700010000000", "nope"); !errors.Is(err, ErrEditWindowExpired) {

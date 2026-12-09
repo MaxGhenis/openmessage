@@ -133,14 +133,17 @@ func (f attachmentDownloadFailures) forEnvelope(env *signalEnvelope) map[string]
 	return matched
 }
 
-// envelopeAttachmentIDs lists the attachment ids an envelope carries in any
-// of the places the decoders read attachments from.
-func envelopeAttachmentIDs(env *signalEnvelope) []string {
-	var ids []string
+// envelopeAttachments returns the attachment descriptors an envelope carries in
+// any of the places the decoders read attachments from.
+func envelopeAttachments(env *signalEnvelope) []signalAttachment {
+	if env == nil {
+		return nil
+	}
+	var out []signalAttachment
 	add := func(attachments []signalAttachment) {
 		for _, attachment := range attachments {
-			if id := strings.TrimSpace(attachment.ID); id != "" {
-				ids = append(ids, id)
+			if strings.TrimSpace(attachment.ID) != "" {
+				out = append(out, attachment)
 			}
 		}
 	}
@@ -155,6 +158,22 @@ func envelopeAttachmentIDs(env *signalEnvelope) []string {
 		add(sent.Attachments)
 		if sent.EditMessage != nil && sent.EditMessage.DataMessage != nil {
 			add(sent.EditMessage.DataMessage.Attachments)
+		}
+	}
+	return out
+}
+
+// envelopeAttachmentIDs lists the attachment ids an envelope carries in any
+// of the places the decoders read attachments from.
+func envelopeAttachmentIDs(env *signalEnvelope) []string {
+	atts := envelopeAttachments(env)
+	if len(atts) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(atts))
+	for _, attachment := range atts {
+		if id := strings.TrimSpace(attachment.ID); id != "" {
+			ids = append(ids, id)
 		}
 	}
 	return ids
@@ -182,25 +201,4 @@ func sanitizeSignalAttachmentID(id string) string {
 // turns FileNotFoundException into "Could not find attachment with ID: <id>").
 func isSignalAttachmentNotStored(output []byte) bool {
 	return bytes.Contains(bytes.ToLower(output), []byte("could not find attachment with id"))
-}
-
-// signalAttachmentPayload returns the base64 line getAttachment printed. The
-// command's output is combined with stderr, where signal-cli can log an
-// account-state line (for example "Messages have been last received N days
-// ago") before the payload, so whole log lines are skipped. Anything else
-// besides the one payload line (a log line spliced into the middle of it, for
-// instance) is refused rather than decoded into wrong bytes.
-func signalAttachmentPayload(output []byte) (string, error) {
-	payload := ""
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(strings.ReplaceAll(line, "\r", ""))
-		if line == "" || signalLogLevelPrefix.MatchString(line) {
-			continue
-		}
-		if payload != "" {
-			return "", errors.New("signal-cli printed more than one non-log line for the attachment")
-		}
-		payload = line
-	}
-	return payload, nil
 }
