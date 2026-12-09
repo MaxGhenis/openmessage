@@ -734,6 +734,20 @@ func (r *run) AppendHistoryConversation(ctx context.Context, conversation *gmpro
 	})
 }
 
+// AppendReconciledConversation commits one fresh connect/reconcile
+// conversation listing on the history codec with authoritative equal-timestamp
+// display_protocol resolution.
+func (r *run) AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error {
+	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
+		return ingest.GoogleAuthoritativeHistoryConversationRecord(
+			r.request.AccountID,
+			r.request.Generation,
+			conversation,
+			receivedAt,
+		)
+	})
+}
+
 // AppendHistoryMessage commits one message a catch-up fetched from
 // conversationID with this generation's client, as a history frame carrying
 // the conversation snapshot it was fetched under (app.GoogleHistoryIngress).

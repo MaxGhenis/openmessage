@@ -54,6 +54,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnPhoneRespondingChange: generation.PhoneResponding,
 		OnConnectionLost:        generation.ConnectionLost,
 		OnSessionInvalid:        generation.SessionInvalid,
+		OnLiveConversation:      a.recordLiveConversation,
 	}
 
 	a.clientMu.Lock()

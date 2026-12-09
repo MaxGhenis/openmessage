@@ -16692,6 +16692,7 @@ body::after {
       return activeSearchPromise;
     }
     const requestID = ++searchRequestID;
+    pendingSearchRefreshQuery = '';
     const run = (async () => {
       const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
       if (requestID !== searchRequestID || $searchInput.value.trim() !== query) return false;

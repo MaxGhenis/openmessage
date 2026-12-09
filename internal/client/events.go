@@ -44,6 +44,7 @@ type EventHandler struct {
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
+	OnLiveConversation       func(string)
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -258,6 +259,13 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+	if h.OnLiveConversation != nil && conv != nil {
+		convID := conv.GetConversationID()
+		if convID == "" {
+			convID = conv.GetSomeKindOfGroupID().GetConversationID()
+		}
+		h.OnLiveConversation(convID)
+	}
 	if !h.storeConversation(conv) {
 		return
 	}

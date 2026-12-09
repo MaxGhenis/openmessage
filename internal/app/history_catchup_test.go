@@ -365,7 +365,10 @@ type hcdIngress struct {
 	offers []hcdOffer
 }
 
-var _ GoogleHistoryIngress = (*hcdIngress)(nil)
+var (
+	_ GoogleHistoryIngress              = (*hcdIngress)(nil)
+	_ GoogleAuthoritativeHistoryIngress = (*hcdIngress)(nil)
+)
 
 func (h *hcdIngress) AppendHistoryConversation(ctx context.Context, conversation *gmproto.Conversation) error {
 	if err := h.begin(hcdOffer{Kind: "conv", ConversationID: conversation.GetConversationID()}); err != nil {
@@ -375,6 +378,20 @@ func (h *hcdIngress) AppendHistoryConversation(ctx context.Context, conversation
 		return nil
 	}
 	record, err := ingest.GoogleHistoryConversationRecord(hcdAccountID, hcdGeneration, conversation, time.Now())
+	if err != nil {
+		return err
+	}
+	return h.sink.AppendHistoryIngress(ctx, record)
+}
+
+func (h *hcdIngress) AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error {
+	if err := h.begin(hcdOffer{Kind: "conv", ConversationID: conversation.GetConversationID()}); err != nil {
+		return err
+	}
+	if h.sink == nil {
+		return nil
+	}
+	record, err := ingest.GoogleAuthoritativeHistoryConversationRecord(hcdAccountID, hcdGeneration, conversation, time.Now())
 	if err != nil {
 		return err
 	}
@@ -2367,4 +2384,167 @@ func TestHistoryShallowBackfillTeesFirstPageThroughGMClient(t *testing.T) {
 	if progress := a.GetBackfillProgress(); progress.HistoryTeed != 0 {
 		t.Errorf("shallow backfill reported history_teed=%d in deep progress, want 0", progress.HistoryTeed)
 	}
+}
+
+func TestCatchUpRecoversOfflineEqualTimestampProtocolSwitch(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	seedInitialText := func(t *testing.T, a *App, convID, phone string) {
+		t.Helper()
+		liveConv := &gmproto.Conversation{
+			ConversationID:       convID,
+			Name:                 "Peer " + convID,
+			Type:                 gmproto.ConversationType_SMS,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Peer " + convID,
+				ID:              &gmproto.SmallInfo{Number: phone},
+				FormattedNumber: phone,
+			}},
+		}
+		if err := a.storeConversationWithAuthority(liveConv, true); err != nil {
+			t.Fatalf("seed legacy %s: %v", convID, err)
+		}
+		rec, err := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, liveConv, time.UnixMilli(5000))
+		if err != nil {
+			t.Fatalf("GoogleConversationRecord(%s): %v", convID, err)
+		}
+		if err := v2.sink.AppendIngress(context.Background(), rec); err != nil {
+			t.Fatalf("AppendIngress(%s): %v", convID, err)
+		}
+	}
+
+	rcsSwitched := &gmproto.Conversation{
+		ConversationID:       "conv-offline-rcs",
+		Name:                 "Peer conv-offline-rcs",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer conv-offline-rcs",
+			ID:              &gmproto.SmallInfo{Number: "+15555550171"},
+			FormattedNumber: "+1 555-555-0171",
+		}},
+	}
+	backfillSwitched := &gmproto.Conversation{
+		ConversationID:       "conv-startup-rcs",
+		Name:                 "Peer conv-startup-rcs",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer conv-startup-rcs",
+			ID:              &gmproto.SmallInfo{Number: "+15555550172"},
+			FormattedNumber: "+1 555-555-0172",
+		}},
+	}
+	racedConv := &gmproto.Conversation{
+		ConversationID:       "conv-live-raced",
+		Name:                 "Peer conv-live-raced",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer conv-live-raced",
+			ID:              &gmproto.SmallInfo{Number: "+15555550173"},
+			FormattedNumber: "+1 555-555-0173",
+		}},
+	}
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{rcsSwitched, racedConv}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			"conv-offline-rcs": {{makeMsg("m-offline-1", "conv-offline-rcs", "hi", 4900)}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	ingress := &hcdIngress{sink: v2.sink}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+	seedInitialText(t, a, "conv-offline-rcs", "+15555550171")
+	seedInitialText(t, a, "conv-startup-rcs", "+15555550172")
+	seedInitialText(t, a, "conv-live-raced", "+15555550173")
+	v2.drain(t)
+	beforeLiveAppended := v2.snapshot().Appended
+	beforeLiveProjected := v2.snapshot().Projected
+
+	// Simulate a live *gmproto.Conversation push arriving via EventHandler while
+	// reconcile is iterating convos (after conv-offline-rcs FetchMessages and
+	// before conv-live-raced is persisted).
+	liveHandler := &client.EventHandler{
+		Store:              a.Store,
+		Logger:             zerolog.Nop(),
+		OnLiveConversation: a.recordLiveConversation,
+	}
+	racedRecorded := false
+	mock.afterFetchMessages = func(convID string, page int) {
+		if convID == "conv-offline-rcs" && page == 0 && !racedRecorded {
+			racedRecorded = true
+			liveHandler.Handle(&gmproto.Conversation{
+				ConversationID:       "conv-live-raced",
+				Name:                 "Peer conv-live-raced",
+				Type:                 gmproto.ConversationType_SMS,
+				LastMessageTimestamp: 5000 * 1000,
+			})
+		}
+	}
+
+	a.reconcileRecentConversations("listen_recovered")
+	v2.drain(t)
+	if !racedRecorded {
+		t.Fatal("afterFetchMessages hook did not run")
+	}
+
+	legacyOffline, err := a.Store.GetConversation("conv-offline-rcs")
+	if err != nil || legacyOffline.DisplayProtocol != "RCS" {
+		t.Fatalf("legacy conv-offline-rcs after reconcile = (%+v, %v), want RCS", legacyOffline, err)
+	}
+	v2Offline, err := sqliteV2Proto(v2.store, "conv-offline-rcs")
+	if err != nil || v2Offline != "RCS" {
+		t.Fatalf("v2 conv-offline-rcs after reconcile = (%q, %v), want RCS", v2Offline, err)
+	}
+
+	// Concurrent live conversation must keep its live Text@5000 over raced RPC snapshot.
+	legacyRaced, err := a.Store.GetConversation("conv-live-raced")
+	if err != nil || legacyRaced.DisplayProtocol != "Text" {
+		t.Fatalf("legacy conv-live-raced = (%+v, %v), want Text", legacyRaced, err)
+	}
+	v2Raced, err := sqliteV2Proto(v2.store, "conv-live-raced")
+	if err != nil || v2Raced != "Text" {
+		t.Fatalf("v2 conv-live-raced = (%q, %v), want Text", v2Raced, err)
+	}
+
+	// Startup connect Backfill() also recovers equal-TS switches without
+	// counting catch-up rows as live delivery.
+	mock.afterFetchMessages = nil
+	mock.conversations[gmproto.ListConversationsRequest_INBOX] = [][]*gmproto.Conversation{{backfillSwitched}}
+	if err := a.Backfill(); err != nil {
+		t.Fatalf("Backfill(): %v", err)
+	}
+	v2.drain(t)
+
+	legacyStartup, err := a.Store.GetConversation("conv-startup-rcs")
+	if err != nil || legacyStartup.DisplayProtocol != "RCS" {
+		t.Fatalf("legacy conv-startup-rcs after Backfill = (%+v, %v), want RCS", legacyStartup, err)
+	}
+	v2Startup, err := sqliteV2Proto(v2.store, "conv-startup-rcs")
+	if err != nil || v2Startup != "RCS" {
+		t.Fatalf("v2 conv-startup-rcs after Backfill = (%q, %v), want RCS", v2Startup, err)
+	}
+
+	after := v2.snapshot()
+	if after.Appended != beforeLiveAppended || after.Projected != beforeLiveProjected {
+		t.Fatalf("catch-up bumped live counters from (%d, %d) to (%d, %d)",
+			beforeLiveAppended, beforeLiveProjected, after.Appended, after.Projected)
+	}
+	if after.HistoryAppended == 0 {
+		t.Fatalf("expected HistoryAppended > 0, got %+v", after)
+	}
+}
+
+func sqliteV2Proto(store *sqlite.Store, remoteID string) (string, error) {
+	conv, err := store.GetConversationByRemote(hcdAccountID, remoteID)
+	if err != nil {
+		return "", err
+	}
+	proto, _ := sqlite.ParseConversationDisplayProtocol(conv.MetadataJSON)
+	return proto, nil
 }

@@ -700,9 +700,20 @@ func (r *MessageRepository) ProjectMessage(
 	ctx context.Context,
 	projection MessageProjection,
 ) error {
+	_, err := r.ProjectMessageOutcome(ctx, projection)
+	return err
+}
+
+// ProjectMessageOutcome behaves like ProjectMessage and reports whether the
+// projection took the already-processed inbox replay path without writing
+// DisplayProtocols inside this transaction.
+func (r *MessageRepository) ProjectMessageOutcome(
+	ctx context.Context,
+	projection MessageProjection,
+) (replayed bool, err error) {
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("project message %q: begin transaction: %w", projection.Message.MessageID, err)
+		return false, fmt.Errorf("project message %q: begin transaction: %w", projection.Message.MessageID, err)
 	}
 	defer tx.Rollback()
 
@@ -720,13 +731,13 @@ func (r *MessageRepository) ProjectMessage(
 		&receivedAtMS,
 		&processedAtMS,
 	); errors.Is(err, sql.ErrNoRows) {
-		return invalidMessageError(
+		return false, invalidMessageError(
 			orphanMessageError(ErrOrphanMessageInbox),
 			"source inbox %q does not exist",
 			projection.InboxID,
 		)
 	} else if err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: read inbox %q: %w",
 			projection.Message.MessageID,
 			projection.InboxID,
@@ -734,7 +745,7 @@ func (r *MessageRepository) ProjectMessage(
 		)
 	}
 	if inboxAccountID != projection.Message.AccountID {
-		return invalidMessageError(
+		return false, invalidMessageError(
 			ErrCrossAccountMessage,
 			"source inbox %q account %q does not match message account %q",
 			projection.InboxID,
@@ -746,7 +757,7 @@ func (r *MessageRepository) ProjectMessage(
 	// Before the replay check, so that a replayed image frame is compared with
 	// the row as its first projection left it.
 	if err := keepSentCaption(ctx, tx, &message); err != nil {
-		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+		return false, fmt.Errorf("project message %q: %w", message.MessageID, err)
 	}
 	if processedAtMS.Valid {
 		existing, err := scanMessage(tx.QueryRowContext(ctx, `
@@ -764,7 +775,7 @@ func (r *MessageRepository) ProjectMessage(
 		if errors.Is(err, sql.ErrNoRows) {
 			naturalKeyExists = false
 		} else if err != nil {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"project message %q: read processed inbox natural key: %w",
 				message.MessageID,
 				err,
@@ -774,10 +785,10 @@ func (r *MessageRepository) ProjectMessage(
 		// rolled back. This keeps SQLite authoritative for orphan/cross-account
 		// validation even when the source inbox has already been processed.
 		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
-			return err
+			return false, err
 		}
 		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,
 				ErrInboxProjectionConflict,
@@ -787,18 +798,18 @@ func (r *MessageRepository) ProjectMessage(
 				message.RemoteMessageID,
 			)
 		}
-		return nil
+		return true, nil
 	}
 
 	nowMS, err := r.nowMS("project message")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
-		return err
+		return false, err
 	}
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
-		return err
+		return false, err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -808,7 +819,7 @@ func (r *MessageRepository) ProjectMessage(
 	`, nowMS, projection.InboxID, message.AccountID)
 	if err != nil {
 		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(
+			return false, invalidMessageConstraintError(
 				nil,
 				err,
 				"mark source inbox %q processed at %d after receipt at %d",
@@ -817,7 +828,7 @@ func (r *MessageRepository) ProjectMessage(
 				receivedAtMS,
 			)
 		}
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: mark inbox %q processed: %w",
 			message.MessageID,
 			projection.InboxID,
@@ -826,14 +837,14 @@ func (r *MessageRepository) ProjectMessage(
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: read processed inbox rows affected: %w",
 			message.MessageID,
 			err,
 		)
 	}
 	if affected != 1 {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: mark inbox %q processed: affected %d rows, want 1",
 			message.MessageID,
 			projection.InboxID,
@@ -841,16 +852,16 @@ func (r *MessageRepository) ProjectMessage(
 		)
 	}
 	if err := applyMessageDisplayProtocolsTx(ctx, tx, message.ConversationID, projection.DisplayProtocols); err != nil {
-		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+		return false, fmt.Errorf("project message %q: %w", message.MessageID, err)
 	}
 
 	if err := tx.Commit(); err != nil {
 		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(nil, err, "commit message projection")
+			return false, invalidMessageConstraintError(nil, err, "commit message projection")
 		}
-		return fmt.Errorf("project message %q: commit: %w", message.MessageID, err)
+		return false, fmt.Errorf("project message %q: commit: %w", message.MessageID, err)
 	}
-	return nil
+	return false, nil
 }
 
 func applyMessageDisplayProtocolsTx(

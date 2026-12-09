@@ -697,3 +697,302 @@ func TestGoogleContentlessUnboundFrameDoesNotLeakToSenderDirectThread(t *testing
 		t.Fatalf("Alice after explicit direct fallback = (%q, %d), want (RCS, 9600)", proto, ts)
 	}
 }
+
+func TestGoogleHistorySnapshotBeatsMessageOnTimestampTie(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "hist-tie-snapshot.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}, {
+			Codec:    GoogleHistoryCodec,
+			Platform: bridge.PlatformGoogle,
+			History:  true,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind remote "200" to Oliver as RCS @ 2000 first.
+	liveConvRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}, time.UnixMilli(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveConvRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// History frame carries an updated Text snapshot @ 9200 alongside a
+	// timestamp-tied RCS message @ 9200 from Oliver. At equal timestamp 9200,
+	// the deferred snapshot must be applied before the message's RCS inference.
+	histRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 9200 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}, &gmproto.Message{
+		MessageID:      "hist-msg-tie",
+		ConversationID: "200",
+		Timestamp:      9200 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "oliver msg at tie"},
+			},
+		}},
+	}, time.UnixMilli(9200))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, histRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliver, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliver.MetadataJSON); proto != "Text" || ts != 9200 {
+		t.Fatalf("Oliver after tied snapshot+msg = (%q, %d), want (Text, 9200)", proto, ts)
+	}
+
+	// Still-contradicted empty stub alongside zero-peer snapshot must NOT
+	// write onto Oliver's thread even though deferred snapshots run before
+	// message protocol events.
+	badStubWithZeroPeerSnap, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "NoUsablePeer",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 9500 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName: "Bad",
+			ID:       &gmproto.SmallInfo{Number: "+"},
+		}},
+	}, &gmproto.Message{
+		MessageID:      "hist-contradict-stub-with-snap",
+		ConversationID: "200",
+		Timestamp:      9500 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Bob",
+			ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+			FormattedNumber: "+1 555-555-0112",
+		},
+	}, time.UnixMilli(9500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, badStubWithZeroPeerSnap); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliverAfterBad, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliverAfterBad.MetadataJSON); proto != "Text" || ts != 9200 {
+		t.Fatalf("Oliver after contradicted empty-stub+zero-peer snap = (%q, %d), want (Text, 9200)", proto, ts)
+	}
+}
+
+func TestGoogleWorkerReplayFillsMissingProtocol(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "replay-proto.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a live RCS message frame and process it once to populate the
+	// conversation, message row, and processed inbox row.
+	liveRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "msg-replay-1",
+			ConversationID: "400",
+			Timestamp:      7000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello replay"},
+				},
+			}},
+		},
+	}, time.UnixMilli(7000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	conv, err := store.GetConversationByRemote(accountID, "400")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an upgraded row whose inbox frame is already marked processed
+	// while metadata_json has no display_protocol yet.
+	conv.MetadataJSON = "{}"
+	if err := store.UpsertConversation(conv); err != nil {
+		t.Fatal(err)
+	}
+	unprocessed, err := messages.Unprocessed(ctx)
+	if err != nil || len(unprocessed) != 0 {
+		t.Fatalf("Unprocessed = (%+v, %v), want empty before replay", unprocessed, err)
+	}
+
+	events, err := NewGoogleDecoder(counters).Decode(ctx, liveRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := messages.Unprocessed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = records
+	// Look up the already-processed inbox record directly by AppendInbox dedupe return.
+	replayedInboxID, err := messages.AppendInbox(ctx, sqlite.InboxRecord{
+		InboxID:      "unused-new-id",
+		AccountID:    liveRec.AccountID,
+		Generation:   int64(liveRec.Generation),
+		DedupeKey:    liveRec.DedupeKey,
+		Codec:        liveRec.Codec,
+		CodecVersion: int64(liveRec.CodecVersion),
+		Payload:      liveRec.Payload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := worker.applyEvents(ctx, bridge.PlatformGoogle, false, liveRec, replayedInboxID, events, nil)
+	if err != nil || !changed {
+		t.Fatalf("applyEvents replay = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	afterReplay, err := store.GetConversation(conv.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(afterReplay.MetadataJSON); proto != "RCS" || ts != 7000 {
+		t.Fatalf("after replay protocol = (%q, %d), want (RCS, 7000)", proto, ts)
+	}
+}

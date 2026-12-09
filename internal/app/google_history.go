@@ -38,6 +38,13 @@ type GoogleHistoryIngress interface {
 	) error
 }
 
+// GoogleAuthoritativeHistoryIngress is optionally implemented by history
+// ingress owners whose fresh connect/reconcile conversation listings resolve
+// equal-timestamp display_protocol ties while remaining on the history codec.
+type GoogleAuthoritativeHistoryIngress interface {
+	AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error
+}
+
 // googleCatchUp is one catch-up's view of Google: the client it fetches with,
 // the token that detects a client change, and the history ingress of the same
 // generation, all captured together. Every fetched conversation and message is
@@ -124,6 +131,28 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 		}
 	}
 	return c.app.storeConversation(conversation)
+}
+
+func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conversation, fetchSeq uint64) error {
+	if c.closed {
+		return ErrGoogleHistoryClosed
+	}
+	authoritative := conversation != nil && !c.app.hasLiveConversationSince(conversation.GetConversationID(), fetchSeq)
+	if c.history != nil && conversation != nil {
+		if authoritative {
+			if authHistory, ok := c.history.(GoogleAuthoritativeHistoryIngress); ok {
+				c.record(authHistory.AppendReconciledConversation(context.Background(), conversation))
+			} else {
+				c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+			}
+		} else {
+			c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+		}
+		if c.closed {
+			return ErrGoogleHistoryClosed
+		}
+	}
+	return c.app.storeConversationWithAuthority(conversation, authoritative)
 }
 
 // storeMessage offers the message to v2, together with the snapshot of the

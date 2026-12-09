@@ -200,6 +200,9 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	liveConvMu                sync.Mutex
+	liveConvSeq               atomic.Uint64
+	liveConvAt                map[string]uint64
 }
 
 type GoogleStatusSnapshot struct {
@@ -653,6 +656,7 @@ func (a *App) LoadAndConnect() error {
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
+		OnLiveConversation: a.recordLiveConversation,
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
 			if !responding {
@@ -795,6 +799,44 @@ func (a *App) StartRecentReconcile(reason string) bool {
 	}
 	go a.reconcileRecentConversations(reason)
 	return true
+}
+
+func (a *App) currentLiveConversationSeq() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.liveConvSeq.Load()
+}
+
+func (a *App) recordLiveConversation(convID string) {
+	if a == nil {
+		return
+	}
+	convID = strings.TrimSpace(convID)
+	if convID == "" {
+		return
+	}
+	seq := a.liveConvSeq.Add(1)
+	a.liveConvMu.Lock()
+	if a.liveConvAt == nil {
+		a.liveConvAt = make(map[string]uint64)
+	}
+	a.liveConvAt[convID] = seq
+	a.liveConvMu.Unlock()
+}
+
+func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64) bool {
+	if a == nil {
+		return false
+	}
+	convID = strings.TrimSpace(convID)
+	if convID == "" {
+		return false
+	}
+	a.liveConvMu.Lock()
+	seq := a.liveConvAt[convID]
+	a.liveConvMu.Unlock()
+	return seq > sinceSeq
 }
 
 var pendingMediaRefreshSchedule = []time.Duration{
