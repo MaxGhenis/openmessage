@@ -126,3 +126,43 @@ func TestEchoPairCostBounds(t *testing.T) {
 		}
 	}
 }
+
+// Sol r1 P2-1: an image's echo carries an attachment and no text, and so does
+// an attachment of any kind sent from the phone. A send's media is never
+// paired with an echo of another kind (by top-level MIME type), however well
+// its timing fits. The phone may re-encode an image (PNG to JPEG), and a type
+// it does not know (octet-stream, or none) is compatible with any.
+func TestEchoPairCostRefusesAnotherMediaKind(t *testing.T) {
+	for _, tc := range []struct {
+		sent, echoed string
+		ok           bool
+	}{
+		{"image/png", "image/jpeg", true},
+		{"image/png", "IMAGE/JPEG; x=1", true},
+		{"image/png", "audio/amr", false},
+		{"video/mp4", "image/jpeg", false},
+		{"application/octet-stream", "audio/amr", true},
+		{"image/png", "application/octet-stream", true},
+		{"", "", true},
+	} {
+		_, ok := echoPairCost(
+			echoIntent{transportRequestID: "s", sentAtMS: 1_000_000, class: mediaClass(tc.sent)},
+			echoCandidate{remoteMessageID: "e", seenAtMS: 1_000_500, class: mediaClass(tc.echoed)},
+		)
+		if ok != tc.ok {
+			t.Errorf("send %q, echo %q: pairable=%v, want %v", tc.sent, tc.echoed, ok, tc.ok)
+		}
+	}
+
+	// A voice note sent from the phone fits the image send's timing better
+	// than the image's own echo; it is skipped.
+	intents := []echoIntent{{transportRequestID: "image", sentAtMS: 0, class: mediaClass("image/png")}}
+	echoes := []echoCandidate{
+		{remoteMessageID: "voice", seenAtMS: 500, class: mediaClass("audio/amr")},
+		{remoteMessageID: "echo", seenAtMS: 900, class: mediaClass("image/jpeg")},
+	}
+	pairs := pairEchoes(intents, echoes)
+	if len(pairs) != 1 || pairs[0].echo.remoteMessageID != "echo" {
+		t.Fatalf("pairs = %+v, want only image->echo", pairs)
+	}
+}

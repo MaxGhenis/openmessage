@@ -900,6 +900,49 @@ func TestGoogleEchoKindsNeverCross(t *testing.T) {
 	}
 }
 
+// phoneVoiceNote is a voice note sent from the phone: like an image's echo,
+// an outgoing message with one media part, no text and no TmpID.
+func phoneVoiceNote(remoteID string, occurredAt time.Time) *gmproto.Message {
+	message := untaggedImageEcho(remoteID, complete, occurredAt)
+	media := message.MessageInfo[0].GetMediaContent()
+	media.MimeType, media.MediaName = "audio/amr", "voice.amr"
+	return message
+}
+
+// assertShowsPhoneAttachment checks that the row holding remoteID, a message
+// sent from the phone, shows its own attachment, not downloaded yet, and no
+// text.
+func assertShowsPhoneAttachment(t *testing.T, h *googleEchoHarness, remoteID string) {
+	t.Helper()
+	if got := h.shown(t, h.messageWithRemoteID(t, remoteID)); got.body != "" || len(got.attachments) != 1 || got.attachments[0] != "pending:" {
+		t.Fatalf("message %s shows %q %v, want its own attachment, pending", remoteID, got.body, got.attachments)
+	}
+}
+
+// Sol r1 P2-1: an image's echo is an outgoing message with an attachment and
+// no text, and so is an attachment of any kind sent from the phone. A voice
+// note seen between an image's confirm and the image's echo fit the send's
+// timing best and took its remote ID: its frame then projected onto the sent
+// image, dropping the voice note's media, and the image's own echo became a
+// second copy of it. A send is never paired with media of another kind.
+func TestGoogleImageEchoIsNotTakenFromAPhoneAttachmentOfAnotherKind(t *testing.T) {
+	h := newGoogleEchoHarness(t, nil)
+	send := h.sendImageAt(t, "image", "", googleEchoNow, googleEchoNow)
+	h.clock.Set(googleEchoNow.Add(300 * time.Millisecond))
+	h.appendMessage(t, phoneVoiceNote("95001", googleEchoNow.Add(300*time.Millisecond+phoneClockOffset)))
+	h.waitDrained(t)
+	assertUnpaired(t, h, send, "95001")
+	assertShowsPhoneAttachment(t, h, "95001")
+
+	h.imageEcho(t, "95002", complete, googleEchoNow.Add(550*time.Millisecond))
+	h.assertBound(t, send, "95002")
+	assertShowsSentImage(t, h, send.LocalMessageID, "")
+	assertShowsPhoneAttachment(t, h, "95001")
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages = %d (%v), want the sent image and the phone's voice note", got, h.remoteIDs(t))
+	}
+}
+
 // Images sent before this fix: the sent message has no attachment and the
 // echo projected beside it. The startup repair gives the message its image,
 // merges the echo into it and moves any caption out, once. A caption of only
@@ -937,6 +980,34 @@ func TestRepairMergesImageEchoesIntoSentImages(t *testing.T) {
 
 	if again, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background()); err != nil || again != (sqlite.EchoDuplicateRepairReport{}) {
 		t.Fatalf("second repair = %+v, %v; want nothing to do", again, err)
+	}
+}
+
+// Sol r1 P2-1, through the startup repair: a voice note sent from the phone,
+// stored 0.5 s after an image's send went out, fits the send better than the
+// image's own echo at 0.9 s. Paired, it was merged into the sent image, which
+// deleted the voice note and left the image's echo beside it.
+func TestRepairDoesNotMergeAPhoneAttachmentOfAnotherKind(t *testing.T) {
+	h := newGoogleEchoHarnessWithObserver(t, nil, preFixObserver)
+	send := h.sendImageAt(t, "image", "", googleEchoNow, googleEchoNow)
+	h.clock.Set(googleEchoNow.Add(500 * time.Millisecond))
+	h.appendMessage(t, phoneVoiceNote("95001", googleEchoNow.Add(500*time.Millisecond+phoneClockOffset)))
+	h.waitDrained(t)
+	h.imageEcho(t, "95002", complete, googleEchoNow.Add(900*time.Millisecond))
+	h.dropSentAttachments(t)
+	if got := h.countV2Messages(t); got != 3 {
+		t.Fatalf("messages before repair = %d (%v), want the send, the voice note and the image's echo", got, h.remoteIDs(t))
+	}
+
+	report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background())
+	if err != nil || report.Attached != 1 || report.Merged != 1 || report.Failed != 0 {
+		t.Fatalf("repair = %+v, %v; want 1 attached and 1 pair", report, err)
+	}
+	h.assertBound(t, send, "95002")
+	assertShowsSentImage(t, h, send.LocalMessageID, "")
+	assertShowsPhoneAttachment(t, h, "95001")
+	if got := h.countV2Messages(t); got != 2 {
+		t.Fatalf("messages after repair = %d (%v), want the sent image and the phone's voice note", got, h.remoteIDs(t))
 	}
 }
 

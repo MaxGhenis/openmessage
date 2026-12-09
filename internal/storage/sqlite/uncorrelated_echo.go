@@ -68,13 +68,15 @@ const EchoMaxLag = time.Duration(echoMaxLagMS) * time.Millisecond
 // UncorrelatedEchoRequest is an outgoing message frame that names no
 // transport request. SeenAtMS is when this machine received the frame;
 // OccurredAtMS is the phone's stamp on the message. Media is whether the frame
-// carries an attachment.
+// carries an attachment, and MIME is that attachment's type (empty when it
+// names none).
 type UncorrelatedEchoRequest struct {
 	AccountID            string
 	RemoteConversationID string
 	RemoteMessageID      string
 	Body                 string
 	Media                bool
+	MIME                 string
 	SeenAtMS             int64
 	OccurredAtMS         int64
 }
@@ -104,12 +106,34 @@ type UncorrelatedEchoRequest struct {
 // (sendWentOutPredicate) and projects as a message of its own. So once the
 // dispatcher records the send's outcome, it pairs the send with the echoes
 // stored meanwhile, measured from when its image went out
-// (PairStoredMediaEchoes).
+// (PairStoredMediaEchoes). A voice note, a video or any other attachment sent
+// from the phone is an outgoing message with an attachment and no text as
+// well, so a send is never paired with an echo whose attachment is of another
+// kind than the one it sent (mediaClass); a kind unknown on either side
+// matches any. Two of one kind, such as an image sent from the phone between
+// a send's confirm and its image's echo, are told apart by time alone.
 
 // captionText is the text a media send's caption goes out as on Google, and
 // so the body of its echo; empty when no caption goes out.
 func captionText(caption string) string {
 	return strings.TrimSpace(caption)
+}
+
+// mediaClass is the kind of media a MIME type names: its top-level type
+// (image, video, audio, ...), lowercased. The phone may re-encode a sent
+// image (a PNG echoes as a JPEG), so the subtype says nothing. It is empty
+// when the type is unknown: empty, malformed, or application/octet-stream,
+// which a send or a frame gets when it names no type.
+func mediaClass(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if i := strings.IndexByte(mime, ';'); i >= 0 {
+		mime = strings.TrimSpace(mime[:i])
+	}
+	major, _, ok := strings.Cut(mime, "/")
+	if !ok || major == "" || mime == "application/octet-stream" {
+		return ""
+	}
+	return major
 }
 
 // sendWentOutPredicate selects intents the transport accepted (or may have
@@ -178,6 +202,9 @@ type echoIntent struct {
 	caption string
 	// state is the send's outbox state (see sendWentOutPredicate).
 	state OutboxState
+	// class is the kind of media a media send sent (mediaClass); empty when
+	// unknown, and for a text send or a caption.
+	class string
 }
 
 // awaitsCaption reports whether a media send's image echo must leave the
@@ -197,6 +224,9 @@ type echoCandidate struct {
 	// occurredAtMS is the phone's stamp; only an incoming frame carries it
 	// here (stored rows are filtered in SQL).
 	occurredAtMS int64
+	// class is the kind of media the echo's attachment is (mediaClass);
+	// empty when unknown, and for a text echo.
+	class string
 }
 
 // stampFitsSeen reports whether a message's phone stamp is close enough to
@@ -228,7 +258,8 @@ type finalizedSend struct {
 // go out one at a time and their echoes arrive in that order, so the k-th
 // paired send takes the k-th paired echo: pairs never cross. Among such
 // alignments it picks the one with the least total cost: a pair costs
-// echoPairCost, and leaving an intent or an echo unpaired (a send whose echo
+// echoPairCost, a pair it refuses (media of another kind, or too far apart) is
+// never made, and leaving an intent or an echo unpaired (a send whose echo
 // has not arrived, a text typed on the phone) costs echoUnpairedCost. Closest-first pairing is not enough: two identical
 // texts a second apart can each lie nearer the other's echo. It is pure and
 // deterministic, so the live path and the repair share the rule.
@@ -286,8 +317,13 @@ func pairEchoes(intents []echoIntent, echoes []echoCandidate) []echoPair {
 // echoPairCost is the cost of pairing a send with an echo:
 // ((lag - typical) / spread)^2 / 2, scaled by 1000, where lag is how long
 // after the send went out the echo was first seen. It reports false for a lag
-// beyond echoMaxLagMS either way.
+// beyond echoMaxLagMS either way, and for a media send and an echo whose
+// attachments are of different known kinds (mediaClass), however well their
+// timing fits.
 func echoPairCost(intent echoIntent, echo echoCandidate) (int64, bool) {
+	if intent.class != "" && echo.class != "" && intent.class != echo.class {
+		return 0, false
+	}
 	lag := echo.seenAtMS - intent.sentAtMS
 	if lag < -echoMaxLagMS || lag > echoMaxLagMS {
 		return 0, false
@@ -310,8 +346,14 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incoming *echoCandidate,
 	finalized *finalizedSend,
 ) (int, bool, error) {
+	// The last column is the type of the media a media send sent, for its
+	// class; a text group's sends and captions have none.
 	intentQuery := `
-		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state
+		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state,
+			COALESCE((
+				SELECT oa.mime FROM outbox_attachments AS oa
+				WHERE oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+			), '')
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ?
@@ -324,7 +366,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 			SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms,
 				CASE WHEN o.kind = 'media' THEN m.message_id ELSE '' END,
 				CASE WHEN o.kind = 'media' THEN m.body ELSE '' END,
-				o.state
+				o.state, ''
 			FROM outbox AS o
 			JOIN messages AS m ON m.message_id = o.local_message_id
 			WHERE o.account_id = ?
@@ -340,10 +382,12 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	var intents []echoIntent
 	for rows.Next() {
 		var intent echoIntent
-		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state); err != nil {
+		var mime string
+		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state, &mime); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan unbound intent: %w", err)
 		}
+		intent.class = mediaClass(mime)
 		if intent.captionOf != "" && captionText(intent.caption) != group.body {
 			continue
 		}
@@ -381,8 +425,15 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	if !group.media {
 		echoArgs = append(echoArgs, group.body)
 	}
+	// The last column is the type of the echo's attachment, for its class; a
+	// text echo has none.
 	rows, err = tx.QueryContext(ctx, `
-		SELECT e.remote_message_id, e.created_at_ms
+		SELECT e.remote_message_id, e.created_at_ms,
+			COALESCE((
+				SELECT a.mime FROM message_attachments AS a
+				WHERE a.message_id = e.message_id
+				ORDER BY a.ordinal LIMIT 1
+			), '')
 		FROM messages AS e
 		WHERE e.account_id = ?
 		  AND e.conversation_id = ?
@@ -409,10 +460,12 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incomingIsRow := false
 	for rows.Next() {
 		var echo echoCandidate
-		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS); err != nil {
+		var mime string
+		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan echo row: %w", err)
 		}
+		echo.class = mediaClass(mime)
 		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {
 			incomingIsRow = true
 		}
@@ -808,6 +861,7 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		remoteMessageID: req.RemoteMessageID,
 		seenAtMS:        req.SeenAtMS,
 		occurredAtMS:    req.OccurredAtMS,
+		class:           mediaClass(req.MIME),
 	}, nil)
 	if err != nil {
 		return "", fmt.Errorf("reconcile uncorrelated echo: %w", err)

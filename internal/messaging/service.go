@@ -974,10 +974,10 @@ func (s *MessageService) ObserveTransportEcho(
 
 // ObserveUncorrelatedEcho pairs an echo that names no transport request with
 // the send it echoes (same conversation, received right after the send went
-// out, and the same body, or for an image an attachment and no text; see
-// sqlite.pairEchoes) and reconciles it like ObserveTransportEcho. An echo of
-// a message sent from the phone itself matches nothing and is a successful
-// NotFound.
+// out, and the same body, or for an image an attachment of the same kind and
+// no text; see sqlite.pairEchoes) and reconciles it like
+// ObserveTransportEcho. An echo of a message sent from the phone itself
+// matches nothing and is a successful NotFound.
 func (s *MessageService) ObserveUncorrelatedEcho(
 	ctx context.Context,
 	echo UncorrelatedEcho,
@@ -991,6 +991,7 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		RemoteMessageID:      echo.RemoteMessageID,
 		Body:                 echo.Body,
 		Media:                echo.Media,
+		MIME:                 echo.MIME,
 		SeenAtMS:             echo.SeenAt.UnixMilli(),
 		OccurredAtMS:         echo.OccurredAt.UnixMilli(),
 	})
