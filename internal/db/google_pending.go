@@ -39,7 +39,7 @@ func (s *Store) StageGoogleText(tmpID, thread, body, replyTo string) error {
 	defer tx.Rollback()
 	now := time.Now()
 	if _, err := tx.Exec(`DELETE FROM google_pending_texts WHERE started_at < ?
-		AND (acknowledged = 0 OR canonical_id != '')`, now.Add(-googlePendingRecoveryWindow).UnixMilli()); err != nil {
+		AND (acknowledged = 0 OR canonical_id != '')`, now.Add(-googlePendingCleanupAge).UnixMilli()); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM google_pending_inferred_echoes WHERE NOT EXISTS (
@@ -299,8 +299,8 @@ func (s *Store) ClearGoogleHistoryGap(messageID string) error {
 }
 
 const (
-	googleAckPendingStatus      = "GOOGLE_ACK_PENDING"
-	googlePendingRecoveryWindow = 24 * time.Hour
+	googleAckPendingStatus  = "GOOGLE_ACK_PENDING"
+	googlePendingCleanupAge = 24 * time.Hour
 )
 
 // LatestWebMessages reads the history page and acknowledged overlay in one
@@ -312,9 +312,9 @@ func (s *Store) LatestWebMessages(thread string, limit int) ([]*Message, error) 
 			WHERE conversation_id = ? ORDER BY timestamp_ms DESC, message_id DESC LIMIT ?)
 		UNION ALL
 		SELECT tmp_id, conversation_id, '', '', body, started_at, ?, 1, 0,
-			'', '', '', '', reply_to_id, 'sms', '', '', 0, ''
-		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = '' AND started_at >= ?
-		ORDER BY timestamp_ms DESC, message_id DESC`, thread, limit, googleAckPendingStatus, thread, time.Now().Add(-googlePendingRecoveryWindow).UnixMilli())
+			'', '', '', '', reply_to_id, 'sms', '', '', 0, '', 0
+		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = ''
+		ORDER BY timestamp_ms DESC, message_id DESC`, thread, limit, googleAckPendingStatus, thread)
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +329,8 @@ func (s *Store) LatestWebMessages(thread string, limit int) ([]*Message, error) 
 // GooglePendingTexts is a presentation-only overlay, never FTS/history.
 func (s *Store) GooglePendingTexts(thread string) ([]*Message, error) {
 	rows, err := s.db.Query(`SELECT tmp_id, body, reply_to_id, started_at
-		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = '' AND started_at >= ?
-		ORDER BY started_at DESC, tmp_id DESC`, thread, time.Now().Add(-googlePendingRecoveryWindow).UnixMilli())
+		FROM google_pending_texts WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = ''
+		ORDER BY started_at DESC, tmp_id DESC`, thread)
 	if err != nil {
 		return nil, err
 	}
@@ -346,13 +346,12 @@ func (s *Store) GooglePendingTexts(thread string) ([]*Message, error) {
 	return result, rows.Err()
 }
 
-// DueGooglePendingThreads bounds recovery to recent unresolved attempts.
+// DueGooglePendingThreads bounds each pass, not the age of an unresolved receipt.
 func (s *Store) DueGooglePendingThreads(now time.Time, limit int) ([]string, error) {
-	cutoff := now.Add(-googlePendingRecoveryWindow).UnixMilli()
 	rows, err := s.db.Query(`SELECT conversation_id FROM google_pending_texts
-		WHERE acknowledged = 1 AND canonical_id = '' AND started_at >= ? AND next_pull <= ?
+		WHERE acknowledged = 1 AND canonical_id = '' AND next_pull <= ?
 		GROUP BY conversation_id ORDER BY MIN(next_pull), conversation_id LIMIT ?`,
-		cutoff, now.UnixMilli(), limit)
+		now.UnixMilli(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +368,7 @@ func (s *Store) DueGooglePendingThreads(now time.Time, limit int) ([]string, err
 }
 
 func (s *Store) DeferGooglePendingPull(thread string, now, next time.Time) error {
-	_, err := s.db.Exec(`UPDATE google_pending_texts SET next_pull = ? WHERE conversation_id = ?
-		AND acknowledged = 1 AND canonical_id = '' AND next_pull <= ?`, next.UnixMilli(), thread, now.UnixMilli())
+	_, err := s.db.Exec(`UPDATE google_pending_texts SET next_pull = CASE WHEN started_at < ? THEN MAX(?, ?) ELSE ? END WHERE conversation_id = ?
+		AND acknowledged = 1 AND canonical_id = '' AND next_pull <= ?`, now.Add(-googlePendingCleanupAge).UnixMilli(), next.UnixMilli(), now.Add(time.Hour).UnixMilli(), next.UnixMilli(), thread, now.UnixMilli())
 	return err
 }

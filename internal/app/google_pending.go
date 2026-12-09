@@ -61,16 +61,17 @@ func (a *App) RecoverGooglePendingTexts() {
 				didFetch = false
 				break
 			}
+			pageStart := len(messages)
 			for _, msg := range result.GetMessages() {
 				if msg.GetConversationID() == thread {
 					messages = append(messages, msg)
 				}
 			}
-			if len(local) != 0 && reconcileBatchReachedLocalBoundary(result.GetMessages(), local[0].TimestampMS, local[0].MessageID) {
-				coveredLocalBoundary = true
-			}
 			cursor = result.GetCursor()
-			if cursor == nil || len(result.GetMessages()) == 0 {
+			pageMessages := messages[pageStart:]
+			if cursor == nil || len(result.GetMessages()) == 0 ||
+				(len(local) != 0 && len(pageMessages) != 0 &&
+					reconcileBatchReachedLocalBoundary(pageMessages, local[0].TimestampMS, local[0].MessageID)) {
 				coveredLocalBoundary = true
 				break
 			}
@@ -100,16 +101,22 @@ func (a *App) RecoverGooglePendingTexts() {
 			}
 		}
 		changed := false
+		writeFailed := false
 		for _, msg := range oldestFirst(messages) {
 			if !pull.stillCurrent() {
 				return
 			}
 			dbMsg := legacyGoogleMessage(msg)
 			if coveredLocalBoundary {
+				// Commit oldest to newest. Never checkpoint rows above a failed write.
 				if err := offerPendingGoogleHistory(pull, thread, snapshot, msg); err != nil {
-					continue
+					writeFailed = true
+					break
 				}
-				a.storeMessage(msg)
+				if err := a.storeMessage(msg); err != nil {
+					writeFailed = true
+					break
+				}
 				if !pull.stillCurrent() {
 					return
 				}
@@ -126,6 +133,8 @@ func (a *App) RecoverGooglePendingTexts() {
 				})
 				if err != nil {
 					a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not reconcile pending Google text")
+					writeFailed = true
+					break
 				}
 				changed = changed || matched
 			}
@@ -138,6 +147,10 @@ func (a *App) RecoverGooglePendingTexts() {
 		// due threads go first on the next ready generation or tick.
 		if !didFetch {
 			return
+		}
+		if writeFailed {
+			a.deferPendingGoogleThread(thread, now, time.Minute)
+			continue
 		}
 		a.deferPendingGoogleThread(thread, now, 5*time.Minute)
 	}

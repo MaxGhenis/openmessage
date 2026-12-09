@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/freshness"
@@ -34,6 +35,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/readsource"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -53,12 +55,19 @@ var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Cli
 //go:embed static/*
 var staticFS embed.FS
 
+// A daemon restart invalidates the previous process-local snapshot counter.
+var threadSnapshotEpoch = rand.Text()
+
 // maxUploadBytes bounds /api/send-media and /api/schedule-media request bodies.
 // 128MB sits above every platform's attachment cap (Signal ~100MB, WhatsApp
 // ~64MB, MMS ~1MB) while keeping a runaway POST from exhausting memory. It is a
 // var (not a const) only so tests can shrink it; it is never mutated in
 // production.
 var maxUploadBytes int64 = messaging.DefaultMaxMediaBytes
+
+// maxEditRequestBytes bounds an /api/edit JSON body cleanly below any
+// reasonable text message limit while preventing unbounded memory allocation.
+const maxEditRequestBytes = 1 << 20
 
 // maxTranscriptRequestBytes bounds an /api/transcript body. JSON escaping can
 // spend 6 bytes on one byte of text (Go's encoder writes "<" as \u003c), so
@@ -151,8 +160,10 @@ type APIOptions struct {
 	FetchLinkPreview                    LinkPreviewFetcher
 	FetchLinkPreviewImage               LinkPreviewImageFetcher
 	SendWhatsAppText                    func(conversationID, body, replyToID string) (*db.Message, error)
+	EditWhatsAppMessage                 func(conversationID, messageID, body string) (*db.Message, error)
 	SendWhatsAppReaction                func(conversationID, messageID, emoji, action string) error
 	SendSignalText                      func(conversationID, body, replyToID string) (*db.Message, error)
+	EditSignalMessage                   func(conversationID, messageID, body string) (*db.Message, error)
 	SendSignalMedia                     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
 	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
@@ -451,11 +462,31 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		whatsAppGIFReady, whatsAppAnimatedWebPReady := opts.whatsAppMediaReady()
 		canSendWhatsAppMedia := opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil || (opts.V2 != nil && opts.V2Primary)
+		v2SupportsEdit := func(platform bridge.Platform) bool {
+			if opts.V2 == nil || !opts.V2Primary || opts.V2.V2Store == nil || opts.V2.Registry == nil {
+				return false
+			}
+			accounts, err := opts.V2.V2Store.ListAccounts()
+			if err != nil {
+				return false
+			}
+			for _, acct := range accounts {
+				if !acct.Enabled || acct.Mode != sqlite.AccountModeLive {
+					continue
+				}
+				snap, ok := opts.V2.Registry.Snapshot(acct.AccountID)
+				if ok && snap.Platform == platform && opts.V2.Registry.Capabilities(acct.AccountID).EditMessage {
+					return true
+				}
+			}
+			return false
+		}
 		payload["capabilities"] = map[string]any{
 			"google": map[string]bool{
-				"status":    opts.GoogleStatus != nil,
-				"reconnect": opts.ReconnectGoogle != nil,
-				"unpair":    opts.Unpair != nil,
+				"status":       opts.GoogleStatus != nil,
+				"reconnect":    opts.ReconnectGoogle != nil,
+				"unpair":       opts.Unpair != nil,
+				"edit_message": false,
 			},
 			"whatsapp": map[string]bool{
 				"status":         opts.WhatsAppStatus != nil,
@@ -464,6 +495,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"qr":             opts.WhatsAppQRCode != nil,
 				"avatar":         opts.WhatsAppAvatar != nil,
 				"send_text":      opts.SendWhatsAppText != nil,
+				"edit_message":   (!opts.V2Primary && opts.EditWhatsAppMessage != nil) || v2SupportsEdit(bridge.PlatformWhatsApp),
 				"send_media":     opts.SendWhatsAppMedia != nil || opts.SendWhatsAppMediaContext != nil,
 				"send_gif":       canSendWhatsAppMedia && whatsAppGIFReady(),
 				"animated_webp":  canSendWhatsAppMedia && whatsAppAnimatedWebPReady(),
@@ -477,6 +509,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"unpair":         opts.UnpairSignal != nil,
 				"qr":             opts.SignalQRCode != nil,
 				"send_text":      opts.SendSignalText != nil,
+				"edit_message":   (!opts.V2Primary && opts.EditSignalMessage != nil) || v2SupportsEdit(bridge.PlatformSignal),
 				"send_media":     opts.SendSignalMedia != nil,
 				"send_reaction":  opts.SendSignalReaction != nil,
 				"download_media": opts.DownloadSignalMedia != nil,
@@ -1180,11 +1213,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		case !opts.V2Primary && legacyReads && beforeMS == 0 && afterMS == 0 && r.URL.Query().Get("include_pending") == "1":
 			latestWebMu.Lock()
 			msgs, err = legacy.LatestWebMessages(convID, limit)
-			latestWebVersion = max(latestWebVersion+1, time.Now().UnixMicro())
+			latestWebVersion++
 			version := latestWebVersion
 			latestWebMu.Unlock()
 			if err == nil {
 				w.Header().Set("X-OpenMessage-Thread-Snapshot", strconv.FormatInt(version, 10))
+				w.Header().Set("X-OpenMessage-Thread-Epoch", threadSnapshotEpoch)
 			}
 		case afterMS > 0:
 			msgs, err = reads.GetMessagesByConversationAfter(convID, afterMS, afterID, limit)
@@ -2397,6 +2431,97 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, map[string]any{
 			"success": resp.GetSuccess(),
 		})
+	})
+
+	mux.HandleFunc("/api/edit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxEditRequestBytes)
+		var req editRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				httpError(w, fmt.Sprintf("edit request too large (limit %d bytes)", maxEditRequestBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+			httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
+		req.MessageID = strings.TrimSpace(req.MessageID)
+		req.Body = strings.TrimSpace(req.Body)
+		if req.MessageID == "" || req.Body == "" {
+			httpError(w, "message_id and body are required", http.StatusBadRequest)
+			return
+		}
+		if opts.V2Primary {
+			if convID, ok := v1.edit(w, r, req); ok && convID != "" {
+				publishMessages(convID)
+				publishConversations()
+			}
+			return
+		}
+		isWA := isWhatsAppConversation(req.ConversationID) || strings.HasPrefix(req.MessageID, "whatsapp:")
+		isSig := isSignalConversation(req.ConversationID) || strings.HasPrefix(req.MessageID, "signal:")
+		if !isWA && !isSig && store != nil {
+			if target, err := store.GetMessageByID(req.MessageID); err == nil && target != nil {
+				switch target.SourcePlatform {
+				case "whatsapp":
+					isWA = true
+				case "signal":
+					isSig = true
+				}
+				if req.ConversationID == "" {
+					req.ConversationID = target.ConversationID
+				}
+			}
+		}
+		writeLegacyEditError := func(err error) {
+			switch {
+			case errors.Is(err, whatsapplive.ErrEditTargetNotFound), errors.Is(err, signallive.ErrEditTargetNotFound):
+				httpError(w, err.Error(), http.StatusNotFound)
+			case errors.Is(err, whatsapplive.ErrEditNotEditable), errors.Is(err, signallive.ErrEditNotEditable),
+				errors.Is(err, whatsapplive.ErrEditWindowExpired), errors.Is(err, signallive.ErrEditWindowExpired),
+				errors.Is(err, signallive.ErrReplyTargetNotFound):
+				httpError(w, err.Error(), http.StatusBadRequest)
+			default:
+				httpError(w, "edit message: "+err.Error(), http.StatusBadGateway)
+			}
+		}
+		dispatchLegacyEdit := func(unavailableMsg string, fn func(string, string, string) (*db.Message, error)) {
+			if fn == nil {
+				httpError(w, unavailableMsg, http.StatusNotImplemented)
+				return
+			}
+			updated, err := fn(req.ConversationID, req.MessageID, req.Body)
+			if err != nil {
+				writeLegacyEditError(err)
+				return
+			}
+			convID := req.ConversationID
+			if updated != nil && updated.ConversationID != "" {
+				convID = updated.ConversationID
+			}
+			if convID != "" {
+				publishMessages(convID)
+			}
+			publishConversations()
+			writeJSON(w, map[string]any{
+				"success": true,
+				"message": updated,
+			})
+		}
+		if isWA {
+			dispatchLegacyEdit("whatsapp message editing is not available", opts.EditWhatsAppMessage)
+			return
+		}
+		if isSig {
+			dispatchLegacyEdit("signal message editing is not available", opts.EditSignalMessage)
+			return
+		}
+		httpError(w, "editing messages is not supported on this platform", http.StatusNotImplemented)
 	})
 
 	mux.HandleFunc("/api/transcript", func(w http.ResponseWriter, r *http.Request) {

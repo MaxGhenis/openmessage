@@ -111,6 +111,18 @@ func (a *App) SendSignalReaction(conversationID, messageID, emoji, action string
 	return err
 }
 
+func (a *App) EditSignalMessage(conversationID, messageID, body string) (*db.Message, error) {
+	bridge, err := a.ensureSignal()
+	if err != nil {
+		return nil, fmt.Errorf("init Signal bridge: %w", err)
+	}
+	message, err := bridge.EditMessage(conversationID, messageID, body)
+	if err != nil {
+		a.reportSignalLifecycleError(err)
+	}
+	return message, err
+}
+
 func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 	bridge, err := a.ensureSignal()
 	if err != nil {

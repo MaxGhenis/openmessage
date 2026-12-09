@@ -1,8 +1,11 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -12,9 +15,16 @@ import (
 )
 
 type Store struct {
-	db         *sql.DB
-	ftsEnabled bool
-	path       string
+	db               *sql.DB
+	ftsEnabled       bool
+	filePath         string
+	maintDSN         string
+	beforeVacuumHook func(context.Context, *sql.Conn) error
+	afterVacuumHook  func(context.Context, *sql.Conn) error
+	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
+	// begun. Tests cancel the pass's context here.
+	afterReclaimBeginHook func(context.Context) error
+	path                  string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger
@@ -69,6 +79,7 @@ type Message struct {
 	Transcript      string `json:"transcript,omitempty"`
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
+	Edited          bool   `json:"edited,omitempty"`
 
 	// AcknowledgedPending is a web-only status, not canonical history.
 	AcknowledgedPending bool `json:"acknowledged_pending,omitempty"`
@@ -83,6 +94,10 @@ type Message struct {
 	// that showed a failed load can fetch again when it changes. Set by v2
 	// reads only; not a legacy-store column.
 	MediaVersion string `json:"media_version,omitempty"`
+
+	// SentAtMS records the transport dispatch timestamp for scheduled v2 sends
+	// when later than TimestampMS. Set by v2 reads only; not a legacy-store column.
+	SentAtMS int64 `json:"sent_at_ms,omitempty"`
 }
 
 type Contact struct {
@@ -128,13 +143,19 @@ type Draft struct {
 	CreatedAt      int64
 }
 
+const defaultBusyTimeoutMS = 5000
+
 func New(dsn string) (*Store, error) {
-	db, err := sql.Open("sqlite", withImmediateWriteTransactions(dsn))
+	db, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	// modernc.org/sqlite requires single connection to avoid "malformed" errors
 	db.SetMaxOpenConns(1)
+	if err := createWithIncrementalAutoVacuum(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set WAL mode: %w", err)
@@ -147,7 +168,7 @@ func New(dsn string) (*Store, error) {
 	// open the same DB concurrently. Without a busy timeout, a second writer
 	// gets an immediate SQLITE_BUSY and the write is lost; wait-and-retry
 	// instead so concurrent writes serialize rather than drop.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("set busy timeout: %w", err)
 	}
@@ -158,16 +179,67 @@ func New(dsn string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("set synchronous mode: %w", err)
 	}
-	openedPath := mainDatabaseFile(db)
+	openedFile := mainDatabaseFile(db)
+	openedPath := openedFile
 	if openedPath == "" {
 		openedPath = dsn
 	}
-	s := &Store{db: db, path: openedPath}
+	s := &Store{
+		db:       db,
+		path:     openedPath,
+		filePath: openedFile,
+		maintDSN: sqliteMaintenanceDSNFromPath(openedFile),
+	}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	return s, nil
+}
+
+// OpenMaintenance opens an existing legacy store for read-write maintenance
+// (such as openmessage compact) without running migrations, deduplication, or
+// schema changes. The path is URI-encoded with mode=rw so characters such as
+// '?' or '#' in directory names are treated literally and a missing file is
+// never created.
+func OpenMaintenance(path string) (*Store, error) {
+	dsn := sqliteMaintenanceDSN(path)
+	database, err := sql.Open("sqlite", withJournalSizeLimit(withImmediateWriteTransactions(dsn)))
+	if err != nil {
+		return nil, fmt.Errorf("open db for maintenance: %w", err)
+	}
+	database.SetMaxOpenConns(1)
+	if _, err := database.Exec("PRAGMA foreign_keys=ON"); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("enable foreign keys: %w", err)
+	}
+	if _, err := database.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", defaultBusyTimeoutMS)); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("set busy timeout: %w", err)
+	}
+	if _, err := database.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("set synchronous mode: %w", err)
+	}
+	openedFile := mainDatabaseFile(database)
+	if openedFile == "" {
+		openedFile = path
+	}
+	return &Store{
+		db:       database,
+		path:     openedFile,
+		filePath: openedFile,
+		maintDSN: sqliteMaintenanceDSNFromPath(openedFile),
+	}, nil
+}
+
+// FilePath returns the store's resolved filesystem path, or empty for
+// in-memory/temporary stores.
+func (s *Store) FilePath() string {
+	if s == nil {
+		return ""
+	}
+	return s.filePath
 }
 
 func mainDatabaseFile(database *sql.DB) string {
@@ -189,6 +261,20 @@ func mainDatabaseFile(database *sql.DB) string {
 	return ""
 }
 
+func sqliteMaintenanceDSN(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=rw"}).String()
+}
+
+func sqliteMaintenanceDSNFromPath(path string) string {
+	if path == "" || path == ":memory:" {
+		return ""
+	}
+	return sqliteMaintenanceDSN(path)
+}
+
 // withImmediateWriteTransactions makes modernc.org/sqlite start each writable
 // database/sql transaction with BEGIN IMMEDIATE, so the transaction takes the
 // write lock, waiting under busy_timeout, before its first statement. A
@@ -200,14 +286,89 @@ func mainDatabaseFile(database *sql.DB) string {
 // the driver reads options only after a file name, so "?_txlock=immediate"
 // would name a file.
 func withImmediateWriteTransactions(dsn string) string {
-	if dsn == "" || strings.Contains(dsn, "_txlock=") {
+	if dsn == "" || hasQueryParam(dsn, "_txlock") {
 		return dsn
 	}
+	return withDSNOption(dsn, "_txlock=immediate")
+}
+
+// JournalSizeLimitBytes caps the WAL file that a checkpoint leaves behind.
+// After a checkpoint SQLite writes its WAL from the start again but never
+// shrinks the file, so without a limit the file keeps the largest size it
+// ever reached for as long as any process keeps the store open
+// (messages.db-wal stood at 1 GB on 2026-11-03). Once a checkpoint has copied
+// every frame back and no reader still needs them, the next write starts the
+// WAL over, and with this limit set its commit truncates the file to the
+// limit (or to that one transaction, if larger).
+const JournalSizeLimitBytes = 64 << 20
+
+// withJournalSizeLimit sets journal_size_limit through the DSN. The pragma
+// holds per connection, and the driver applies DSN pragmas to every
+// connection the pool opens, including one that replaces a dropped
+// connection; a PRAGMA run once after sql.Open reaches only the first. An
+// empty DSN stays empty, as in withImmediateWriteTransactions.
+func withJournalSizeLimit(dsn string) string {
+	if dsn == "" || hasJournalSizeLimitPragma(dsn) {
+		return dsn
+	}
+	return withDSNOption(dsn, fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimitBytes))
+}
+
+func hasQueryParam(dsn, key string) bool {
+	idx := strings.IndexByte(dsn, '?')
+	if idx < 0 {
+		return false
+	}
+	q, err := url.ParseQuery(dsn[idx+1:])
+	if err != nil {
+		return false
+	}
+	_, ok := q[key]
+	return ok
+}
+
+func hasJournalSizeLimitPragma(dsn string) bool {
+	idx := strings.IndexByte(dsn, '?')
+	if idx < 0 {
+		return false
+	}
+	q, err := url.ParseQuery(dsn[idx+1:])
+	if err != nil {
+		return false
+	}
+	for _, pragma := range q["_pragma"] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pragma)), "journal_size_limit") {
+			return true
+		}
+	}
+	return false
+}
+
+func withDSNOption(dsn, option string) string {
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return dsn + sep + "_txlock=immediate"
+	return dsn + sep + option
+}
+
+// createWithIncrementalAutoVacuum gives a store that has no pages yet
+// incremental auto-vacuum, so ReclaimFreePages can return the pages that
+// deleted rows free without rewriting the file. SQLite fixes the mode when
+// it writes the file's first page, and the switch to WAL writes it, so this
+// must run first. An existing store keeps its mode until Compact rewrites it.
+func createWithIncrementalAutoVacuum(db *sql.DB) error {
+	var pages int64
+	if err := db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
+		return fmt.Errorf("read page count: %w", err)
+	}
+	if pages > 0 {
+		return nil
+	}
+	if _, err := db.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+		return fmt.Errorf("set incremental auto-vacuum: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -409,7 +570,8 @@ func (s *Store) migrate() error {
 		mime_type TEXT NOT NULL DEFAULT '',
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
-		reply_to_id TEXT NOT NULL DEFAULT ''
+		reply_to_id TEXT NOT NULL DEFAULT '',
+		edited INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conversation_id, timestamp_ms);
@@ -471,6 +633,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcript TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",

@@ -180,3 +180,104 @@ type pendingSnapshotClient struct{ *mockGMClient }
 func (c *pendingSnapshotClient) getHistoryConversation(id string) (*gmproto.Conversation, error) {
 	return makeConv(id, "Test thread"), nil
 }
+
+// A second page that would fail must not be requested when page one already
+// overlaps local history. The tagged echo can be safely placed in both stores.
+func TestGooglePendingRecoveryStopsAtFirstPageBoundary(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread"
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: thread, Body: "boundary", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("101", thread, "queued", now)
+	echo.TmpID = "tmp_thread"
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSecondPageErrorClient{pendingSnapshotClient: pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {{echo, makeMsg("100", thread, "boundary", now-5000)}, {makeMsg("99", thread, "older", now-6000)}}},
+	}}}
+	history := &hcdIngress{}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: history}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if client.extraCalls != 0 {
+		t.Fatalf("requested pages below the known local boundary: %v", client.extraCalls)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("echo on first page left behind: %+v, %v", rows, err)
+	}
+	if _, offers := history.snapshot(); len(offers) != 2 || offers[1].MessageID != "101" {
+		t.Fatalf("expected echo offered with its first page: %+v", offers)
+	}
+}
+
+type pendingSecondPageErrorClient struct {
+	pendingSnapshotClient
+	extraCalls int
+}
+
+func (c *pendingSecondPageErrorClient) FetchMessages(thread string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+	if cursor != nil {
+		c.extraCalls++
+		return nil, errors.New("fixture: page two unavailable")
+	}
+	return c.pendingSnapshotClient.FetchMessages(thread, count, cursor)
+}
+
+func TestGooglePendingRecoveryDoesNotWriteAboveFailedV2Offer(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread"
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: thread, Body: "boundary", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("103", thread, "queued", now+2)
+	echo.TmpID = "tmp_thread"
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {{
+			echo, makeMsg("102", thread, "missing", now+1),
+			makeMsg("101", thread, "below gap", now), makeMsg("100", thread, "boundary", now-5000),
+		}}},
+	}}
+	history := &hcdIngress{script: func(call int) error {
+		if call == 3 {
+			return errors.New("fixture: v2 write failed")
+		}
+		return nil
+	}}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: history}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if _, offers := history.snapshot(); len(offers) != 3 || offers[2].MessageID != "102" {
+		t.Fatalf("offered rows above the interrupted write: %+v", offers)
+	}
+	if rows, err := s.GoogleHistoryBoundary(thread); err != nil || len(rows) != 1 || rows[0].MessageID != "101" {
+		t.Fatalf("advanced legacy history past the gap: %+v, %v", rows, err)
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 1 {
+		t.Fatalf("lost the unrecovered receipt: %+v, %v", rows, err)
+	}
+	if err := s.DeferGooglePendingPull(thread, time.Now().Add(2*time.Minute), time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	a.RecoverGooglePendingTexts()
+	for _, id := range []string{"102", "103"} {
+		if row, err := s.GetMessageByID(id); err != nil || row == nil {
+			t.Fatalf("did not recover %s after writes resumed: %+v, %v", id, row, err)
+		}
+	}
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("retry left an already recovered receipt: %+v, %v", rows, err)
+	}
+}

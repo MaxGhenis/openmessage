@@ -1081,16 +1081,18 @@ func legacyGoogleMessage(msg *gmproto.Message) *db.Message {
 	return dbMsg
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func (a *App) storeMessage(msg *gmproto.Message) error {
 	dbMsg := legacyGoogleMessage(msg)
 
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.
 	if db.IsEmptyStubMessage(dbMsg) {
-		return
+		return nil
 	}
 
 	if err := a.Store.StoreGoogleEcho(dbMsg, msg.GetTmpID()); err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
+		return err
 	}
+	return nil
 }

@@ -198,38 +198,54 @@ func TestGoogleTaggedEchoCorrectsInferredPair(t *testing.T) {
 	}
 }
 
-func TestSlowPhoneUntaggedEchoDoesNotLeavePermanentOverlay(t *testing.T) {
-	s, err := New(":memory:")
+func TestOldGooglePendingReceiptSurvivesUntilEcho(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old-thread.sqlite")
+	s, err := New(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	const tmp = "tmp_slow_phone"
-	if err := s.StageGoogleText(tmp, "thread", "slow phone", ""); err != nil {
+	const tmp, thread = "tmp_old", "older-thread"
+	if err := s.StageGoogleText(tmp, thread, "acknowledged while online", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AcknowledgeGoogleText(tmp, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	echo := &Message{MessageID: "123", ConversationID: "thread", Body: "slow phone", IsFromMe: true, TimestampMS: now.Add(-45 * time.Second).UnixMilli()}
-	if err := s.StoreGoogleEcho(echo, ""); err != nil {
+	started := now.Add(-72 * time.Hour)
+	if _, err := s.db.Exec(`UPDATE google_pending_texts SET started_at = ?, next_pull = ? WHERE tmp_id = ?`, started.UnixMilli(), started.UnixMilli(), tmp); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.LatestWebMessages("thread", 10); err != nil || len(rows) != 2 {
-		t.Fatalf("initial rows = %+v, %v; do not guess an old untagged echo", rows, err)
-	}
-	if _, err := s.db.Exec(`UPDATE google_pending_texts SET started_at = ? WHERE tmp_id = ?`, now.Add(-25*time.Hour).UnixMilli(), tmp); err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.LatestWebMessages("thread", 10); err != nil || len(rows) != 1 || rows[0].MessageID != echo.MessageID {
-		t.Fatalf("expired receipt obscured canonical history: %+v, %v", rows, err)
+	s, err = New(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 0 {
-		t.Fatalf("expired overlay = %+v, %v", rows, err)
+	defer s.Close()
+	if rows, err := s.LatestWebMessages(thread, 10); err != nil || len(rows) != 1 || rows[0].MessageID != tmp || !rows[0].AcknowledgedPending {
+		t.Fatalf("lost outstanding receipt after days offline: %+v, %v", rows, err)
 	}
-	if due, err := s.DueGooglePendingThreads(now, 10); err != nil || len(due) != 0 {
-		t.Fatalf("expired recovery = %+v, %v", due, err)
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 1 || rows[0].MessageID != tmp {
+		t.Fatalf("lost outstanding compatibility overlay: %+v, %v", rows, err)
+	}
+	if due, err := s.DueGooglePendingThreads(now, 10); err != nil || len(due) != 1 || due[0] != thread {
+		t.Fatalf("older thread not scheduled to recover: %+v, %v", due, err)
+	}
+	if err := s.DeferGooglePendingPull(thread, now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(59*time.Minute), 10); err != nil || len(due) != 0 {
+		t.Fatalf("old unresolved receipt should use the slow retry cadence: %+v, %v", due, err)
+	}
+	echo := &Message{MessageID: "123", ConversationID: thread, Body: "acknowledged while online", IsFromMe: true, TimestampMS: started.Add(time.Second).UnixMilli()}
+	matched, err := s.RecoverGoogleEcho(echo, "", nil)
+	if err != nil || !matched {
+		t.Fatalf("old receipt did not settle on canonical echo: matched=%v, %v", matched, err)
+	}
+	if rows, err := s.LatestWebMessages(thread, 10); err != nil || len(rows) != 1 || rows[0].MessageID != echo.MessageID || rows[0].AcknowledgedPending {
+		t.Fatalf("expected one canonical row after recovery: %+v, %v", rows, err)
 	}
 }
 

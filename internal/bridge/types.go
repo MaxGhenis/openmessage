@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -197,6 +198,7 @@ const (
 	CapabilityReactions         Capability = "reactions"
 	CapabilityReadReceipts      Capability = "read_receipts"
 	CapabilityMediaDownload     Capability = "media_download"
+	CapabilityEditMessage       Capability = "edit_message"
 )
 
 type CapabilitySet struct {
@@ -208,4 +210,37 @@ type CapabilitySet struct {
 	PairQR            bool `json:"pair_qr"`
 	PairPhone         bool `json:"pair_phone"`
 	MediaDownload     bool `json:"media_download"`
+	EditMessage       bool `json:"edit_message"`
+}
+
+const (
+	WhatsAppEditWindow = 15 * time.Minute
+	SignalEditWindow   = 24 * time.Hour
+)
+
+// IsFailedSendStatus reports whether a message send status represents a
+// terminal failure or cancellation.
+func IsFailedSendStatus(status string) bool {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(s, "FAIL") || strings.Contains(s, "ERROR") ||
+		strings.Contains(s, "CANCEL")
+}
+
+// IsSendingSendStatus reports whether a message send status indicates an
+// in-flight or queued delivery.
+func IsSendingSendStatus(status string) bool {
+	if IsFailedSendStatus(status) {
+		return false
+	}
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return strings.Contains(s, "SENDING") || strings.Contains(s, "PENDING") ||
+		strings.Contains(s, "QUEUED") || strings.Contains(s, "YET_TO_SEND") ||
+		strings.Contains(s, "RESENDING") || strings.Contains(s, "VALIDATING") ||
+		strings.Contains(s, "SEND_AFTER_PROCESSING") || strings.Contains(s, "NOT_DELIVERED")
+}
+
+// IsNonEditableSendStatus reports whether a message send status indicates a
+// failed or still-in-flight delivery that must not be edited.
+func IsNonEditableSendStatus(status string) bool {
+	return IsFailedSendStatus(status) || IsSendingSendStatus(status)
 }
