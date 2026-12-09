@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,6 +133,26 @@ func TestWorkerSyncLifecycleAndDrain(t *testing.T) {
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- harness.worker.Run(runCtx) }()
+
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	var stopOnce sync.Once
+	stopWorker := func() {
+		stopOnce.Do(func() {
+			cancelRun()
+			closeRelease()
+			select {
+			case err := <-runDone:
+				if err != nil {
+					t.Errorf("Worker.Run(): %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("Worker.Run() did not stop")
+			}
+		})
+	}
+	t.Cleanup(stopWorker)
+
 	for !harness.worker.Running() {
 		select {
 		case err := <-runDone:
@@ -159,14 +180,17 @@ func TestWorkerSyncLifecycleAndDrain(t *testing.T) {
 	// If Run stops mid-drain while a Sync marker is queued, Sync returns an error.
 	blockDecode.Store(true)
 	i01MustAppend(t, harness.sink, i01IngressRecord("sync:midstop", []byte("midstop")))
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("decoder did not block")
+	}
 	syncErr := make(chan error, 1)
 	go func() { syncErr <- harness.worker.Sync(context.Background()) }()
 	for len(harness.worker.work) == 0 && harness.worker.Running() {
 		runtime.Gosched()
 	}
-	cancelRun()
-	close(release)
+	stopWorker()
 	select {
 	case err := <-syncErr:
 		if err == nil {
@@ -175,17 +199,21 @@ func TestWorkerSyncLifecycleAndDrain(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Sync() blocked after Run cancellation")
 	}
-	select {
-	case err := <-runDone:
-		if err != nil {
-			t.Fatalf("Worker.Run() = %v, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Worker.Run() did not stop")
-	}
 
 	// After Run exits, Sync fails immediately again.
 	if err := harness.worker.Sync(context.Background()); err == nil {
 		t.Fatal("Sync() after Run stopped = nil, want not-running error")
+	}
+
+	// If both req.done and stop are ready concurrently, awaitSync must still
+	// return the completed drain outcome instead of "worker stopped".
+	closedStop := make(chan struct{})
+	close(closedStop)
+	for i := 0; i < 100; i++ {
+		req := &syncRequest{done: make(chan error, 1)}
+		req.done <- nil
+		if err := awaitSync(context.Background(), closedStop, req); err != nil {
+			t.Fatalf("awaitSync(closedStop, nil outcome) iteration %d = %v, want nil", i, err)
+		}
 	}
 }

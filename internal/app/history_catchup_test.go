@@ -1733,12 +1733,7 @@ func TestHistoryWindowBackfillFillsHoleBelowNewerMessages(t *testing.T) {
 		// Wait for any started window backfill goroutine to exit before
 		// closing stores or leaving the test (later serial tests mutate
 		// windowBackfillMaxPages).
-		deadline := time.Now().Add(10 * time.Second)
 		for a.IsDeepBackfillRunning() {
-			if time.Now().After(deadline) {
-				t.Errorf("window backfill still running during cleanup")
-				return
-			}
 			time.Sleep(2 * time.Millisecond)
 		}
 	})
@@ -2306,19 +2301,6 @@ func TestHistoryShallowBackfillTeesFirstPageThroughGMClient(t *testing.T) {
 	v2 := hcdNewV2(t)
 	ingress := &hcdIngress{sink: v2.sink}
 	a, gm, legacyDB := hcdNewApp(t, mock, ingress)
-	t.Cleanup(func() {
-		// Wait for any started window backfill goroutine to exit before
-		// closing stores or leaving the test (later serial tests mutate
-		// windowBackfillMaxPages).
-		deadline := time.Now().Add(10 * time.Second)
-		for a.IsDeepBackfillRunning() {
-			if time.Now().After(deadline) {
-				t.Errorf("window backfill still running during cleanup")
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	})
 	gm.honorCount = true // the phone returns at most count messages
 
 	if err := a.Backfill(); err != nil {

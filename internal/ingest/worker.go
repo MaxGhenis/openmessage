@@ -241,7 +241,6 @@ func (w *Worker) Run(ctx context.Context) error {
 					err = ctx.Err()
 				}
 				item.sync.done <- err
-				close(item.sync.done)
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -289,17 +288,32 @@ func (w *Worker) Sync(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	return awaitSync(ctx, stop, req)
+}
+
+func awaitSync(ctx context.Context, stop <-chan struct{}, req *syncRequest) error {
 	select {
 	case err := <-req.done:
-		if err != nil {
-			return fmt.Errorf("sync ingest worker: %w", err)
-		}
-		return nil
+		return syncOutcome(err)
 	case <-stop:
+		// If Run wrote req.done just before exiting, prefer its drain outcome
+		// over reporting a spurious stop error.
+		select {
+		case err := <-req.done:
+			return syncOutcome(err)
+		default:
+		}
 		return fmt.Errorf("sync ingest worker: worker stopped")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func syncOutcome(err error) error {
+	if err != nil {
+		return fmt.Errorf("sync ingest worker: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) enqueue(item workItem) {
