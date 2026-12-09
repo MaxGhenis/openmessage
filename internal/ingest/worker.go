@@ -1130,15 +1130,28 @@ func (w *Worker) refreshConversation(
 	skipHistoryParticipants := existed &&
 		isHistorySnapshot &&
 		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	// A snapshot that completes the roster clears roster_incomplete in the
+	// roster write below (ReplaceCompleteConversationParticipants), not in
+	// this row write: a failure in between would otherwise leave the old
+	// partial roster stored as complete, for a complete subset snapshot on
+	// another wire to claim. The roster write follows whenever the snapshot
+	// replaces it (len(participants) >= len(prepared)).
+	rosterComplete := false
 	if !skipHistoryParticipants {
+		rosterReplaced := !event.KeepParticipantsIfEmpty || len(prepared) > 0
 		if conversation.Kind == sqlite.ConversationKindGroup {
 			if peerUnaddressable {
 				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, true)
-			} else if !event.KeepParticipantsIfEmpty || len(prepared) > 0 {
-				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+			} else if rosterReplaced {
+				rosterComplete = true
 			}
 		} else if !peerUnaddressable {
-			conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+			if rosterReplaced {
+				rosterComplete = true
+			} else {
+				// No roster write follows to clear it with.
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+			}
 		}
 	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
@@ -1204,8 +1217,15 @@ func (w *Worker) refreshConversation(
 			}
 		}
 		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
-			if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
+			replace := w.store.ReplaceConversationParticipants
+			if rosterComplete {
+				replace = w.store.ReplaceCompleteConversationParticipants
+			}
+			if err := replace(conversation.ConversationID, participants); err != nil {
 				return sqlite.Conversation{}, err
+			}
+			if rosterComplete {
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
 			}
 		}
 	}

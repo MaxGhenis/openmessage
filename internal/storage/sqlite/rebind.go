@@ -39,6 +39,10 @@ func SetConversationRosterIncomplete(metadataJSON string, incomplete bool) strin
 	if raw := strings.TrimSpace(metadataJSON); raw != "" && raw != "{}" {
 		_ = json.Unmarshal([]byte(raw), &meta)
 	}
+	if meta == nil {
+		// JSON null (json_valid accepts it) unmarshals to a nil map.
+		meta = map[string]any{}
+	}
 	if incomplete {
 		meta[ConversationMetadataRosterIncompleteKey] = true
 	} else {

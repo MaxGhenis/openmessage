@@ -1042,6 +1042,25 @@ func (s *Store) ReplaceConversationParticipants(
 	conversationID string,
 	participants []ConversationParticipant,
 ) error {
+	return s.replaceConversationParticipants(conversationID, participants, false)
+}
+
+// ReplaceCompleteConversationParticipants is ReplaceConversationParticipants
+// for a roster known to be complete: the same transaction removes the
+// conversation's roster_incomplete marker, so the marker never comes off while
+// the partial roster it describes is still stored.
+func (s *Store) ReplaceCompleteConversationParticipants(
+	conversationID string,
+	participants []ConversationParticipant,
+) error {
+	return s.replaceConversationParticipants(conversationID, participants, true)
+}
+
+func (s *Store) replaceConversationParticipants(
+	conversationID string,
+	participants []ConversationParticipant,
+	rosterComplete bool,
+) error {
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1049,12 +1068,12 @@ func (s *Store) ReplaceConversationParticipants(
 	}
 	defer tx.Rollback()
 
-	var conversationAccountID string
+	var conversationAccountID, metadataJSON string
 	if err := tx.QueryRowContext(
 		ctx,
-		`SELECT account_id FROM conversations WHERE conversation_id = ?`,
+		`SELECT account_id, metadata_json FROM conversations WHERE conversation_id = ?`,
 		conversationID,
-	).Scan(&conversationAccountID); errors.Is(err, sql.ErrNoRows) {
+	).Scan(&conversationAccountID, &metadataJSON); errors.Is(err, sql.ErrNoRows) {
 		return notFound("conversation", conversationID)
 	} else if err != nil {
 		return fmt.Errorf("replace participants for conversation %q: read account: %w", conversationID, err)
@@ -1152,6 +1171,19 @@ func (s *Store) ReplaceConversationParticipants(
 				i,
 				err,
 			)
+		}
+	}
+
+	if rosterComplete {
+		if cleared := SetConversationRosterIncomplete(metadataJSON, false); cleared != metadataJSON {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE conversations SET metadata_json = ? WHERE conversation_id = ?`,
+				cleared,
+				conversationID,
+			); err != nil {
+				return fmt.Errorf("replace participants for conversation %q: clear roster_incomplete: %w", conversationID, err)
+			}
 		}
 	}
 

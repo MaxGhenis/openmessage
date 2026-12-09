@@ -609,6 +609,97 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 			t.Fatalf("peers = %v, want Karl, Ada and Shoshana unchanged (Bea not added)", got)
 		}
 	})
+
+	t.Run("a complete snapshot that fails before its roster keeps the marker", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-sup", "Karl, Shoshana & Lee", true, hwtKarl, hwtShoshana),
+			lrNumberless(lrLee, false, "7"),
+		))
+		h.pump(t)
+		superset := h.conversation(t, "lr-sup")
+		if !sqlite.ConversationRosterIncomplete(superset.MetadataJSON) {
+			t.Fatalf("fixture: metadata = %q, want roster_incomplete", superset.MetadataJSON)
+		}
+
+		// The complete snapshot fails after its row write and before its
+		// roster write. The stored roster is still the partial {Karl,
+		// Shoshana}, so the row must still say so.
+		fired := failOnce(h, "conversation-upserted", errors.New("injected failure before the roster write"))
+		complete := hwtConversation("lr-sup", "Karl, Shoshana & Ada", true, hwtKarl, hwtShoshana, hwtAda)
+		h.liveConversation(t, complete)
+		h.pump(t)
+		if *fired != 1 {
+			t.Fatalf("fault fired %d times, want 1", *fired)
+		}
+		if counts := h.counts(); counts.Quarantined != 1 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want the failed frame quarantined and 0 rebinds", counts)
+		}
+		failed := h.conversation(t, "lr-sup")
+		if failed.ConversationID != superset.ConversationID {
+			t.Fatalf("lr-sup = %s, want %s", failed.ConversationID, superset.ConversationID)
+		}
+		if got := h.peers(t, failed.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("peers after the failed roster write = %v, want the old {Karl, Shoshana}", got)
+		}
+		if !sqlite.ConversationRosterIncomplete(failed.MetadataJSON) {
+			t.Fatalf("metadata after the failed roster write = %q, want roster_incomplete kept with the old partial roster", failed.MetadataJSON)
+		}
+
+		// A complete {Karl, Shoshana} snapshot on another unbound wire must
+		// still get its own thread, not the partial row.
+		h.liveConversation(t, hwtConversation("lr-sub", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 1 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want no new quarantine and 0 rebinds", counts)
+		}
+		if got := h.conversation(t, "lr-sub").ConversationID; got == superset.ConversationID {
+			t.Fatalf("complete subset snapshot claimed the partial row %s", superset.ConversationID)
+		}
+		if got := h.conversation(t, "lr-sup").ConversationID; got != superset.ConversationID {
+			t.Fatalf("lr-sup binding displaced: got %s, want %s", got, superset.ConversationID)
+		}
+
+		// The next complete snapshot writes the roster and clears the marker.
+		h.liveConversation(t, complete)
+		h.pump(t)
+		completed := h.conversation(t, "lr-sup")
+		if completed.ConversationID != superset.ConversationID {
+			t.Fatalf("lr-sup = %s, want %s", completed.ConversationID, superset.ConversationID)
+		}
+		if sqlite.ConversationRosterIncomplete(completed.MetadataJSON) {
+			t.Fatalf("metadata after the complete roster = %q, want roster_incomplete cleared", completed.MetadataJSON)
+		}
+		if got := h.peers(t, completed.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda, hwtShoshana}) {
+			t.Fatalf("peers after the complete roster = %v, want Karl, Ada and Shoshana", got)
+		}
+	})
+
+	t.Run("a stored JSON null metadata takes the marker instead of quarantining", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, hwtConversation("lr-null", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		group := h.conversation(t, "lr-null")
+		// The column's json_valid check accepts null, though no writer
+		// emits it today.
+		h.exec(t, `UPDATE conversations SET metadata_json = 'null' WHERE conversation_id = ?`, group.ConversationID)
+
+		h.liveConversation(t, lrWith(
+			hwtConversation("lr-null", "Karl, Shoshana & Lee", true, hwtKarl, hwtShoshana),
+			lrNumberless(lrLee, false, "7"),
+		))
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined", counts)
+		}
+		after := h.conversation(t, "lr-null")
+		if after.Title != "Karl, Shoshana & Lee" || !sqlite.ConversationRosterIncomplete(after.MetadataJSON) {
+			t.Fatalf("thread = %q %q, want the snapshot's title with roster_incomplete", after.Title, after.MetadataJSON)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("peers = %v, want Karl and Shoshana", got)
+		}
+	})
 }
 
 // #176's rebinding (googleConversationEventTarget) must judge the same
