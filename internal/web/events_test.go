@@ -107,6 +107,45 @@ func TestEventSubscriberCollapseTrimsOldestReadReceiptFailed(t *testing.T) {
 	}
 }
 
+func TestEventSubscriberEnqueueRefreshPreservesNewestReadReceiptFailedOnCollapse(t *testing.T) {
+	sub := newEventSubscriber()
+	// Fill queue below overflow threshold with 120 failures.
+	for i := 0; i < 120; i++ {
+		sub.enqueue(StreamEvent{
+			Type:           EventTypeReadReceiptFailed,
+			ConversationID: fmt.Sprintf("conv-%03d", i),
+			Timestamp:      1,
+		})
+	}
+	// Refresh conv-000 so it becomes newest before overflow collapse.
+	sub.enqueue(StreamEvent{
+		Type:           EventTypeReadReceiptFailed,
+		ConversationID: "conv-000",
+		Timestamp:      2,
+	})
+	// Push beyond subscriberMaxPending to trigger collapseLocked.
+	for i := 120; i < subscriberMaxPending+10; i++ {
+		sub.enqueue(StreamEvent{
+			Type:           EventTypeReadReceiptFailed,
+			ConversationID: fmt.Sprintf("conv-%03d", i),
+			Timestamp:      3,
+		})
+	}
+
+	refreshedKey := streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "conv-000"})
+	got, ok := sub.pending[refreshedKey]
+	if !ok {
+		t.Fatalf("collapse dropped refreshed read_receipt_failed %q", refreshedKey)
+	}
+	if got.Timestamp != 2 {
+		t.Fatalf("refreshed event Timestamp = %d, want 2", got.Timestamp)
+	}
+	oldestKey := streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "conv-001"})
+	if _, ok := sub.pending[oldestKey]; ok {
+		t.Fatalf("collapse kept unrefreshed oldest %q instead of trimming it", oldestKey)
+	}
+}
+
 func TestEventBrokerRejectsNewestSubscriberAtLimit(t *testing.T) {
 	b := NewEventBroker()
 	ids := make([]int, 0, maxEventSubscribers)

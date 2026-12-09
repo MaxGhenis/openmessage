@@ -43,8 +43,28 @@ func IsPartialReadReceiptUnsupported(err error) bool {
 
 type PartialReadReceiptSendError struct {
 	Cause          error
+	DispatchedIDs  []string
+	UncertainIDs   []string
 	UnsupportedIDs []string
 	NotDispatched  bool
+}
+
+// DispatchedReadTargetIDs returns the remote target IDs whose recipient batch
+// was already sent before the failure.
+func (e *PartialReadReceiptSendError) DispatchedReadTargetIDs() []string {
+	if e == nil || len(e.DispatchedIDs) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.DispatchedIDs...)
+}
+
+// UncertainReadTargetIDs returns any remote target IDs from the failing batch
+// whose dispatch certainty is unknown.
+func (e *PartialReadReceiptSendError) UncertainReadTargetIDs() []string {
+	if e == nil || len(e.UncertainIDs) == 0 {
+		return nil
+	}
+	return append([]string(nil), e.UncertainIDs...)
 }
 
 // UnsupportedReadTargetIDs returns any remote target IDs known to be
@@ -191,12 +211,14 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 	}
 
 	dispatched := 0
+	var dispatchedIDs []string
 	var firstPermanentErr error
 	for i, batch := range batches {
 		if err := ctx.Err(); err != nil {
 			if dispatched > 0 {
 				return &PartialReadReceiptSendError{
 					Cause:          commandError("send Signal read receipt", err, nil),
+					DispatchedIDs:  append([]string(nil), dispatchedIDs...),
 					UnsupportedIDs: append([]string(nil), unsupportedIDs...),
 				}
 			}
@@ -228,8 +250,14 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 				continue
 			}
 			if dispatched > 0 || len(unsupportedIDs) > 0 {
+				var uncertainIDs []string
+				if !IsRateLimitError(cmd) && !IsSendAccountInvalidError(cmd) && !IsSendNotDispatchedError(cmd) && !IsPermanentRecipientError(cmd) {
+					uncertainIDs = append([]string(nil), batch.remoteIDs...)
+				}
 				return &PartialReadReceiptSendError{
 					Cause:          cmd,
+					DispatchedIDs:  append([]string(nil), dispatchedIDs...),
+					UncertainIDs:   uncertainIDs,
 					UnsupportedIDs: append([]string(nil), unsupportedIDs...),
 					NotDispatched:  dispatched == 0,
 				}
@@ -237,6 +265,7 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 			return cmd
 		}
 		dispatched++
+		dispatchedIDs = append(dispatchedIDs, batch.remoteIDs...)
 	}
 	if dispatched == 0 && firstPermanentErr != nil {
 		return firstPermanentErr

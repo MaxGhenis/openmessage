@@ -554,7 +554,7 @@ func mergeUnreadBatches(prev, next *db.UnreadReceiptBatch) *db.UnreadReceiptBatc
 	if next.FirstTargetRowID > 0 && (merged.FirstTargetRowID == 0 || next.FirstTargetRowID < merged.FirstTargetRowID) {
 		merged.FirstTargetRowID = next.FirstTargetRowID
 	}
-	if next.BackdatedFloorRowID > merged.BackdatedFloorRowID {
+	if next.MaxTS >= merged.MaxTS && next.BackdatedFloorRowID > merged.BackdatedFloorRowID {
 		merged.BackdatedFloorRowID = next.BackdatedFloorRowID
 	}
 	if next.SnapshotMaxRowID > merged.SnapshotMaxRowID {

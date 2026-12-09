@@ -1097,11 +1097,14 @@ func (a *App) storeCatchUpMessages(
 	if localLatestTS == 0 {
 		if lastInIdx > lastOutIdx && lastInIdx >= 0 {
 			markLive[lastInIdx] = true
+		} else if lastInIdx >= 0 {
+			markLive[lastInIdx] = true
 		}
 	} else {
 		seenExisting := false
 		markedAny := false
 		lastUnstoredInIdx := -1
+		lastUnstoredPreOutIdx := -1
 		for i, msg := range ordered {
 			if isStub[i] {
 				continue
@@ -1123,7 +1126,18 @@ func (a *App) storeCatchUpMessages(
 			if exists {
 				seenExisting = true
 			}
-			if client.MessageIsFromMe(msg) || i <= lastOutIdx {
+			if client.MessageIsFromMe(msg) {
+				continue
+			}
+			if i <= lastOutIdx {
+				if !exists {
+					if seenExisting {
+						markLive[i] = true
+						markedAny = true
+					} else {
+						lastUnstoredPreOutIdx = i
+					}
+				}
 				continue
 			}
 			if aboveBoundary || (!exists && seenExisting) {
@@ -1133,8 +1147,12 @@ func (a *App) storeCatchUpMessages(
 				lastUnstoredInIdx = i
 			}
 		}
-		if !markedAny && lastUnstoredInIdx > lastOutIdx {
-			markLive[lastUnstoredInIdx] = true
+		if !markedAny {
+			if lastUnstoredInIdx > lastOutIdx {
+				markLive[lastUnstoredInIdx] = true
+			} else if lastUnstoredPreOutIdx >= 0 {
+				markLive[lastUnstoredPreOutIdx] = true
+			}
 		}
 	}
 

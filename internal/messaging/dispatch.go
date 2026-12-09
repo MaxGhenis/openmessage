@@ -1195,6 +1195,42 @@ type unsupportedReadTargetsError interface {
 	UnsupportedReadTargetIDs() []string
 }
 
+type dispatchedReadTargetsError interface {
+	DispatchedReadTargetIDs() []string
+}
+
+type uncertainReadTargetsError interface {
+	UncertainReadTargetIDs() []string
+}
+
+func readTargetIDSet(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			set[trimmed] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func anyReadTargetInSet(calledItems []sqlite.OutboxItem, targets []bridge.MessageRef, set map[string]struct{}) bool {
+	if len(set) == 0 {
+		return false
+	}
+	for i := range calledItems {
+		if _, ok := set[strings.TrimSpace(targets[i].RemoteID)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *MessageService) settlePartialUnsupportedReadBatch(
 	ctx context.Context,
 	calledItems []sqlite.OutboxItem,
@@ -1205,31 +1241,23 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 	if !classified {
 		return false, nil
 	}
-	var partial unsupportedReadTargetsError
-	if !errors.As(sendErr, &partial) {
-		return false, nil
+	var unsupportedSet, dispatchedSet, uncertainSet map[string]struct{}
+	var unsupportedPartial unsupportedReadTargetsError
+	if errors.As(sendErr, &unsupportedPartial) {
+		unsupportedSet = readTargetIDSet(unsupportedPartial.UnsupportedReadTargetIDs())
 	}
-	unsupportedIDs := partial.UnsupportedReadTargetIDs()
-	if len(unsupportedIDs) == 0 {
-		return false, nil
+	var dispatchedPartial dispatchedReadTargetsError
+	if errors.As(sendErr, &dispatchedPartial) {
+		dispatchedSet = readTargetIDSet(dispatchedPartial.DispatchedReadTargetIDs())
 	}
-	unsupportedSet := make(map[string]struct{}, len(unsupportedIDs))
-	for _, id := range unsupportedIDs {
-		if trimmed := strings.TrimSpace(id); trimmed != "" {
-			unsupportedSet[trimmed] = struct{}{}
-		}
+	var uncertainPartial uncertainReadTargetsError
+	if errors.As(sendErr, &uncertainPartial) {
+		uncertainSet = readTargetIDSet(uncertainPartial.UncertainReadTargetIDs())
 	}
-	if len(unsupportedSet) == 0 {
-		return false, nil
-	}
-	matchedAny := false
-	for i := range calledItems {
-		if _, isUnsupported := unsupportedSet[strings.TrimSpace(targets[i].RemoteID)]; isUnsupported {
-			matchedAny = true
-			break
-		}
-	}
-	if !matchedAny {
+
+	matchedUnsupported := anyReadTargetInSet(calledItems, targets, unsupportedSet)
+	matchedDispatched := anyReadTargetInSet(calledItems, targets, dispatchedSet)
+	if !matchedUnsupported && !matchedDispatched {
 		return false, nil
 	}
 
@@ -1244,6 +1272,8 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 		Dispatch:    bridge.DispatchNotCalled,
 		Cause:       opErr.Cause,
 	}
+	notDispatchedErr := opErr
+	notDispatchedErr.Dispatch = bridge.DispatchNotCalled
 	var errs []error
 	for i, item := range calledItems {
 		remoteID := strings.TrimSpace(targets[i].RemoteID)
@@ -1253,8 +1283,24 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 			}
 			continue
 		}
+		if _, isDispatched := dispatchedSet[remoteID]; isDispatched {
+			if e := s.outbox.ConfirmWithoutResult(ctx, item.OutboxID, *item.LeaseToken); e != nil {
+				errs = append(errs, fmt.Errorf(
+					"dispatch outbox item %q: confirm read without result: %w",
+					item.OutboxID,
+					e,
+				))
+			}
+			continue
+		}
 		if opErr.Class != bridge.FailureUnsupported {
-			if e := s.recordSendError(ctx, item, sendErr, readOperation); e != nil {
+			itemErr := sendErr
+			if matchedDispatched {
+				if _, isUncertain := uncertainSet[remoteID]; !isUncertain {
+					itemErr = notDispatchedErr
+				}
+			}
+			if e := s.recordSendError(ctx, item, itemErr, readOperation); e != nil {
 				errs = append(errs, e)
 			}
 			continue

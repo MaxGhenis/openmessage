@@ -1018,3 +1018,105 @@ func TestRound3PauseFailClosedAndMixedSignalPartialSettlement(t *testing.T) {
 		})
 	}
 }
+
+type partialMixedBatchErr struct {
+	cause       error
+	dispatched  []string
+	uncertain   []string
+	unsupported []string
+}
+
+func (e *partialMixedBatchErr) Error() string                      { return e.cause.Error() }
+func (e *partialMixedBatchErr) Unwrap() error                      { return e.cause }
+func (e *partialMixedBatchErr) DispatchedReadTargetIDs() []string  { return e.dispatched }
+func (e *partialMixedBatchErr) UncertainReadTargetIDs() []string   { return e.uncertain }
+func (e *partialMixedBatchErr) UnsupportedReadTargetIDs() []string { return e.unsupported }
+
+func TestMixedSignalPartialReadConfirmsReachedAndLeavesUntriedNotDispatched(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		errClass  bridge.FailureClass
+		uncertain []string
+		wantB     OutboxState
+	}{
+		{
+			name:      "rate_limit_after_reached_marks_failing_and_untried_not_dispatched",
+			errClass:  bridge.FailureRateLimited,
+			uncertain: nil,
+			wantB:     OutboxNotDispatched,
+		},
+		{
+			name:      "uncertain_failure_after_reached_keeps_failing_uncertain_and_untried_not_dispatched",
+			errClass:  bridge.FailureTransient,
+			uncertain: []string{"remote-r7-b"},
+			wantB:     OutboxUncertain,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newManualClock(messagingTestTime)
+			st := openMessagingTestStore(t, c.Now())
+			seedDispatchDevice(t, st, "device-r7", c.Now())
+			id := "identity-r7"
+			seedDispatchIdentity(t, st, id, "+15553334444", c.Now())
+
+			mA := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+				MessageID: "m-r7-a", ConversationID: "conversation-1", AccountID: "account-1",
+				RemoteMessageID: "remote-r7-a", SenderIdentityID: &id,
+				Direction: sqlite.MessageDirectionIncoming, Body: "a", State: sqlite.MessageStateActive,
+				OccurredAtMS: c.Now().Add(-3 * time.Minute).UnixMilli(),
+			})
+			mB := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+				MessageID: "m-r7-b", ConversationID: "conversation-1", AccountID: "account-1",
+				RemoteMessageID: "remote-r7-b", SenderIdentityID: &id,
+				Direction: sqlite.MessageDirectionIncoming, Body: "b", State: sqlite.MessageStateActive,
+				OccurredAtMS: c.Now().Add(-2 * time.Minute).UnixMilli(),
+			})
+			mC := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+				MessageID: "m-r7-c", ConversationID: "conversation-1", AccountID: "account-1",
+				RemoteMessageID: "remote-r7-c", SenderIdentityID: &id,
+				Direction: sqlite.MessageDirectionIncoming, Body: "c", State: sqlite.MessageStateActive,
+				OccurredAtMS: c.Now().Add(-1 * time.Minute).UnixMilli(),
+			})
+
+			mixSender := &scriptedReadReceiptSender{steps: []readReceiptStep{{
+				err: bridge.OpError{
+					Class:       tc.errClass,
+					Operation:   "mark_read",
+					RetryAt:     c.Now().Add(time.Minute),
+					Fingerprint: "signal_mark_read_partial",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause: &partialMixedBatchErr{
+						cause:      errors.New("partial send failed"),
+						dispatched: []string{"remote-r7-a"},
+						uncertain:  tc.uncertain,
+					},
+				},
+			}}}
+			reg := newScriptedRegistry("r7-mix", &scriptedTextSender{})
+			reg.setReadReceiptSender(mixSender)
+			reg.setAvailable(true)
+			svc := newMessagingTestService(t, st, reg, c)
+			subs, err := svc.MarkReadBatch(context.Background(), MarkReadBatchCommand{
+				CommonCommand:    testCommonCommand("r7-" + tc.name),
+				DeviceID:         "device-r7",
+				TargetMessageIDs: []string{mA.MessageID, mB.MessageID, mC.MessageID},
+				ReadAt:           c.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.DispatchDue(context.Background(), 10); err != nil {
+				t.Fatal(err)
+			}
+			if got := mustDelivery(t, svc, subs[0].OutboxID).State; got != OutboxConfirmed {
+				t.Fatalf("reached item state = %s, want %s", got, OutboxConfirmed)
+			}
+			if got := mustDelivery(t, svc, subs[1].OutboxID).State; got != tc.wantB {
+				t.Fatalf("failing item state = %s, want %s", got, tc.wantB)
+			}
+			if got := mustDelivery(t, svc, subs[2].OutboxID).State; got != OutboxNotDispatched {
+				t.Fatalf("untried item state = %s, want %s", got, OutboxNotDispatched)
+			}
+		})
+	}
+}

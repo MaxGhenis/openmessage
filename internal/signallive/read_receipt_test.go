@@ -397,6 +397,44 @@ func TestSendReadReceiptGroupContinuesPastPermanentRecipientError(t *testing.T) 
 		if !slices.Equal(partial.UnsupportedReadTargetIDs(), []string{idB}) || !IsRateLimitError(err) {
 			t.Fatalf("UnsupportedReadTargetIDs=%v, IsRateLimitError=%v; want [%s], true", partial.UnsupportedReadTargetIDs(), IsRateLimitError(err), idB)
 		}
+		if !slices.Equal(partial.DispatchedReadTargetIDs(), []string{idA}) {
+			t.Fatalf("DispatchedReadTargetIDs=%v, want [%s]", partial.DispatchedReadTargetIDs(), idA)
+		}
+		if len(partial.UncertainReadTargetIDs()) != 0 {
+			t.Fatalf("UncertainReadTargetIDs=%v, want empty on 429 rate limit", partial.UncertainReadTargetIDs())
+		}
+	})
+
+	t.Run("mixed dispatched + uncertain command error separates dispatched, uncertain, and untried", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		const peerC = "+15551110003"
+		idC := v2keys.SignalIncomingSourceID(groupConv, peerC, 1700000000300)
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+			recip, _ := params["recipient"].(string)
+			switch recip {
+			case peerA:
+				return nil, nil
+			case peerB:
+				return nil, newDaemonRPCError("connection reset by peer", nil)
+			default:
+				return nil, nil
+			}
+		})
+		err := bridge.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+			{RemoteID: idC, AuthorID: peerC, SentAt: time.UnixMilli(1700000000300)},
+		})
+		var partial *PartialReadReceiptSendError
+		if !errors.As(err, &partial) || partial.NotDispatched || !IsPartialReadReceiptSendError(err) {
+			t.Fatalf("err = %#v, want PartialReadReceiptSendError with NotDispatched=false", err)
+		}
+		if !slices.Equal(partial.DispatchedReadTargetIDs(), []string{idA}) {
+			t.Fatalf("DispatchedReadTargetIDs=%v, want [%s]", partial.DispatchedReadTargetIDs(), idA)
+		}
+		if !slices.Equal(partial.UncertainReadTargetIDs(), []string{idB}) {
+			t.Fatalf("UncertainReadTargetIDs=%v, want [%s]", partial.UncertainReadTargetIDs(), idB)
+		}
 	})
 }
 

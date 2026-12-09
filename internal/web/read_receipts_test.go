@@ -2082,7 +2082,7 @@ func TestRound5WebReadReceiptFixes(t *testing.T) {
 	if cloned.TargetRowIDs["whatsapp:r5-target"] != 2048 {
 		t.Fatalf("cloneUnreadBatch() aliased TargetRowIDs: got %d, want 2048", cloned.TargetRowIDs["whatsapp:r5-target"])
 	}
-	mergedLargerFloor := mergeUnreadBatches(
+	mergedSmallerTS := mergeUnreadBatches(
 		&db.UnreadReceiptBatch{
 			Conversation:        &db.Conversation{ConversationID: orig.Conversation.ConversationID, SourcePlatform: "whatsapp"},
 			Targets:             orig.Targets,
@@ -2098,6 +2098,31 @@ func TestRound5WebReadReceiptFixes(t *testing.T) {
 			Targets:             orig.Targets,
 			TargetRowIDs:        map[string]int64{"whatsapp:r5-target-2": 3000},
 			MaxTS:               19_000,
+			LatestCanonicalID:   "whatsapp:r5-target-2",
+			LastTargetRowID:     3000,
+			BackdatedFloorRowID: 4096,
+			SnapshotMaxRowID:    4096,
+		},
+	)
+	if mergedSmallerTS.BackdatedFloorRowID != 2048 {
+		t.Fatalf("mergeUnreadBatches(smaller MaxTS).BackdatedFloorRowID = %d, want 2048", mergedSmallerTS.BackdatedFloorRowID)
+	}
+	mergedLargerFloor := mergeUnreadBatches(
+		&db.UnreadReceiptBatch{
+			Conversation:        &db.Conversation{ConversationID: orig.Conversation.ConversationID, SourcePlatform: "whatsapp"},
+			Targets:             orig.Targets,
+			TargetRowIDs:        map[string]int64{"whatsapp:r5-target": 2048},
+			MaxTS:               20_000,
+			LatestCanonicalID:   "whatsapp:r5-target",
+			LastTargetRowID:     2048,
+			BackdatedFloorRowID: 2048,
+			SnapshotMaxRowID:    2048,
+		},
+		&db.UnreadReceiptBatch{
+			Conversation:        &db.Conversation{ConversationID: orig.Conversation.ConversationID, SourcePlatform: "whatsapp"},
+			Targets:             orig.Targets,
+			TargetRowIDs:        map[string]int64{"whatsapp:r5-target-2": 3000},
+			MaxTS:               20_000,
 			LatestCanonicalID:   "whatsapp:r5-target-2",
 			LastTargetRowID:     3000,
 			BackdatedFloorRowID: 4096,
@@ -2268,5 +2293,119 @@ func TestRound5WebReadReceiptFixes(t *testing.T) {
 	waSentMu.Unlock()
 	if !slices.Equal(gotIDs, []string{"r5-1"}) {
 		t.Fatalf("WhatsApp read receipts dispatched after settings(false) = %v, want only [r5-1]", gotIDs)
+	}
+}
+
+func TestMergeUnreadBatchesKeepsOlderMaxTSFloorWhenNewerBatchHasSmallerMaxTS(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "merge-floor.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const convID = "signal:+15557770001"
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, SourcePlatform: "signal", UnreadCount: 1, LastMessageTS: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Cursor at TS=1000.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:m-anchor", SourceID: "1000", ConversationID: convID,
+		SenderNumber: "+15557770001", TimestampMS: 1000, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertReadReceiptCursor(db.ReadReceiptCursor{
+		ConversationID: convID, LastMessageTS: 1000, LastMessageID: "signal:m-anchor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 55 unread rows up to TS=2000, then late X at TS=1500 and Y at TS=900.
+	for i := 0; i < 55; i++ {
+		ts := int64(1100 + i)
+		if i >= 50 {
+			ts = int64(1600 + (i-50)*100)
+		}
+		id := fmt.Sprintf("signal:m-%02d", i)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: id, SourceID: fmt.Sprintf("src-%02d", i), ConversationID: convID,
+			SenderNumber: "+15557770001", TimestampMS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	prevBatch, err := store.SelectUnreadReceiptBatch(convID, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevBatch.MaxTS != 2000 || prevBatch.HasMore {
+		t.Fatalf("unexpected prevBatch: MaxTS=%d HasMore=%v, want MaxTS=2000 HasMore=false", prevBatch.MaxTS, prevBatch.HasMore)
+	}
+
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:m-X", SourceID: "src-X", ConversationID: convID,
+		SenderNumber: "+15557770001", TimestampMS: 1500, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:m-Y", SourceID: "src-Y", ConversationID: convID,
+		SenderNumber: "+15557770001", TimestampMS: 900, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nextBatch, err := store.SelectUnreadReceiptBatch(convID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nextBatch.HasMore || nextBatch.MaxTS >= prevBatch.MaxTS {
+		t.Fatalf("unexpected nextBatch: HasMore=%v MaxTS=%d (want HasMore=true, MaxTS < %d)", nextBatch.HasMore, nextBatch.MaxTS, prevBatch.MaxTS)
+	}
+	if nextBatch.BackdatedFloorRowID <= prevBatch.BackdatedFloorRowID {
+		t.Fatalf("expected nextBatch.BackdatedFloorRowID (%d) > prev (%d)", nextBatch.BackdatedFloorRowID, prevBatch.BackdatedFloorRowID)
+	}
+
+	merged := mergeUnreadBatches(prevBatch, nextBatch)
+	if merged.MaxTS != prevBatch.MaxTS {
+		t.Fatalf("merged.MaxTS = %d, want %d", merged.MaxTS, prevBatch.MaxTS)
+	}
+	if merged.BackdatedFloorRowID != prevBatch.BackdatedFloorRowID {
+		t.Fatalf("merged.BackdatedFloorRowID = %d, want %d (must not take newer floor from smaller MaxTS)", merged.BackdatedFloorRowID, prevBatch.BackdatedFloorRowID)
+	}
+
+	d := &readReceiptDispatcher{store: store}
+	if !d.advanceCursor(convID, merged, false) {
+		t.Fatal("advanceCursor(merged, false) returned false")
+	}
+
+	afterBatch, err := store.SelectUnreadReceiptBatch(convID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundX := false
+	for _, msg := range afterBatch.Targets {
+		if msg != nil && msg.MessageID == "signal:m-X" {
+			foundX = true
+			break
+		}
+	}
+	if !foundX {
+		t.Fatalf("delayed message signal:m-X was skipped after merged commit; got %d targets", len(afterBatch.Targets))
+	}
+
+	// When nextBatch has equal or larger MaxTS, taking the larger BackdatedFloorRowID is preserved.
+	wantEqualFloor := prevBatch.BackdatedFloorRowID + 10
+	equalTS := &db.UnreadReceiptBatch{MaxTS: 2000, BackdatedFloorRowID: wantEqualFloor}
+	if got := mergeUnreadBatches(prevBatch, equalTS); got.BackdatedFloorRowID != wantEqualFloor {
+		t.Fatalf("equal MaxTS floor = %d, want %d", got.BackdatedFloorRowID, wantEqualFloor)
+	}
+	wantHigherFloor := prevBatch.BackdatedFloorRowID + 20
+	higherTS := &db.UnreadReceiptBatch{MaxTS: 2100, BackdatedFloorRowID: wantHigherFloor}
+	if got := mergeUnreadBatches(prevBatch, higherTS); got.BackdatedFloorRowID != wantHigherFloor {
+		t.Fatalf("higher MaxTS floor = %d, want %d", got.BackdatedFloorRowID, wantHigherFloor)
 	}
 }

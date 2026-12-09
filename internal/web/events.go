@@ -75,6 +75,14 @@ func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	s.mu.Lock()
 	if _, exists := s.pending[key]; !exists {
 		s.order = append(s.order, key)
+	} else if evt.Type == EventTypeReadReceiptFailed {
+		for i, k := range s.order {
+			if k == key {
+				s.order = append(s.order[:i], s.order[i+1:]...)
+				break
+			}
+		}
+		s.order = append(s.order, key)
 	}
 	s.pending[key] = evt
 	if len(s.order) > subscriberMaxPending {

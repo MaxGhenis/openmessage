@@ -2349,4 +2349,49 @@ func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("delayed incoming arrival with newer local outgoing reply is marked live", func(t *testing.T) {
+		convLocalOut := makeConv("c-bd-out-local", "BackdatedAfterOutLocal")
+		convLocalOut.Unread = true
+		convColdOut := makeConv("c-bd-out-cold", "BackdatedAfterOutCold")
+		convColdOut.Unread = true
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convLocalOut, convColdOut}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-bd-out-local": {{
+					makeOutgoingMsg("bd-out-1000", "c-bd-out-local", "my reply at 1000", 1000),
+					makeMsg("bd-in-900", "c-bd-out-local", "delayed incoming at 900", 900),
+				}},
+				"c-bd-out-cold": {{
+					makeOutgoingMsg("bd-cold-out-1000", "c-bd-out-cold", "my reply at 1000", 1000),
+					makeMsg("bd-cold-in-900", "c-bd-out-cold", "delayed incoming at 900", 900),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		_ = a.Store.UpsertConversation(&db.Conversation{ConversationID: "c-bd-out-local", SourcePlatform: "sms"})
+		if err := a.Store.UpsertMessage(&db.Message{
+			MessageID: "bd-out-1000", ConversationID: "c-bd-out-local", IsFromMe: true,
+			Body: "my reply at 1000", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := a.Backfill(); err != nil {
+			t.Fatalf("Backfill(): %v", err)
+		}
+
+		for _, id := range []string{"bd-in-900", "bd-cold-in-900"} {
+			got, err := a.Store.GetMessageByID(id)
+			if err != nil {
+				t.Fatalf("GetMessageByID(%q): %v", id, err)
+			}
+			if got.FromHistorySync {
+				t.Fatalf("message %q FromHistorySync = true, want false so MarkRead can acknowledge it", id)
+			}
+		}
+	})
 }
