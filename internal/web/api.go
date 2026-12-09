@@ -524,6 +524,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		return payload
 	}
 	typingCoord := newTypingDispatchCoordinator()
+	var typingSettingsMu sync.Mutex
 	diagnosticsPayload := func() map[string]any {
 		now := time.Now()
 		var mem runtime.MemStats
@@ -3342,41 +3343,77 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				return
 			}
 			if req.SendTypingIndicators != nil {
-				if err := store.SetSendTypingIndicatorsEnabled(*req.SendTypingIndicators); err != nil {
+				typingSettingsMu.Lock()
+				err := store.SetSendTypingIndicatorsEnabled(*req.SendTypingIndicators)
+				if err != nil {
+					typingSettingsMu.Unlock()
 					httpError(w, "save settings: "+err.Error(), 500)
 					return
 				}
 				if !*req.SendTypingIndicators {
-					clearTargets := typingCoord.CancelAll(r.Context())
-					for _, targetReq := range clearTargets {
-						stillEnabled, checkErr := store.SendTypingIndicatorsEnabled()
-						if checkErr != nil || stillEnabled {
-							break
+					optOutCtx, optOutCancel := context.WithTimeout(r.Context(), typingOptOutTotalTimeout)
+					clearTargets := typingCoord.CancelAll(optOutCtx)
+					if len(clearTargets) > 0 {
+						type clearAttempt struct {
+							target app.TypingTargetRequest
+							err    error
 						}
-						targetReq.Typing = false
-						clearCtx, clearCancel := context.WithTimeout(r.Context(), typingClearStopTimeout)
-						var clearErr error
-						switch {
-						case opts.ClearTypingTarget != nil:
-							clearErr = opts.ClearTypingTarget(clearCtx, targetReq)
-						case opts.SendTypingTarget != nil:
-							clearErr = opts.SendTypingTarget(clearCtx, targetReq)
-						case opts.SendTyping != nil:
-							clearErr = opts.SendTyping(clearCtx, targetReq.Platform, targetReq.RemoteID, false)
+						results := make([]clearAttempt, len(clearTargets))
+						var clearWG sync.WaitGroup
+						for i, targetReq := range clearTargets {
+							i := i
+							targetReq.Typing = false
+							clearWG.Add(1)
+							go func() {
+								defer clearWG.Done()
+								var clearErr error
+								switch {
+								case opts.ClearTypingTarget != nil:
+									clearErr = opts.ClearTypingTarget(optOutCtx, targetReq)
+								case opts.SendTypingTarget != nil:
+									clearErr = opts.SendTypingTarget(optOutCtx, targetReq)
+								case opts.SendTyping != nil:
+									clearErr = opts.SendTyping(optOutCtx, targetReq.Platform, targetReq.RemoteID, false)
+								}
+								results[i] = clearAttempt{target: targetReq, err: clearErr}
+							}()
 						}
-						clearCancel()
-						if clearErr != nil {
-							if _, skipped := typingSkipReasonFromError(clearErr); !skipped {
-								logger.Debug().
-									Err(clearErr).
-									Str("conversation_id", targetReq.ConversationID).
-									Str("target_id", targetReq.RemoteID).
-									Str("platform", targetReq.Platform).
-									Msg("Best-effort opt-out typing clear failed")
+						clearsDone := make(chan struct{})
+						go func() {
+							clearWG.Wait()
+							close(clearsDone)
+						}()
+						select {
+						case <-clearsDone:
+							for _, res := range results {
+								if res.err == nil {
+									continue
+								}
+								if reason, skipped := typingSkipReasonFromError(res.err); skipped {
+									logger.Debug().
+										Str("reason", reason).
+										Str("conversation_id", res.target.ConversationID).
+										Str("target_id", res.target.RemoteID).
+										Str("platform", res.target.Platform).
+										Msg("Opt-out typing clear skipped")
+								} else {
+									logger.Debug().
+										Err(res.err).
+										Str("conversation_id", res.target.ConversationID).
+										Str("target_id", res.target.RemoteID).
+										Str("platform", res.target.Platform).
+										Msg("Best-effort opt-out typing clear failed")
+								}
 							}
+						case <-optOutCtx.Done():
+							logger.Debug().
+								Int("target_count", len(clearTargets)).
+								Msg("Opt-out typing clears hit overall settings deadline")
 						}
 					}
+					optOutCancel()
 				}
+				typingSettingsMu.Unlock()
 			}
 			enabled, err := store.SendTypingIndicatorsEnabled()
 			if err != nil {

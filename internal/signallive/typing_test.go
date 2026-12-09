@@ -187,3 +187,47 @@ func TestSendTypingYieldsImmediatelyWhenBusyOrDrainingOrPrioritized(t *testing.T
 		t.Fatalf("runSignalCLI called %d times when skipped/busy, want 0", runCalls)
 	}
 }
+
+func TestClearTypingWaitsBrieflyForGateAndYieldsToPriority(t *testing.T) {
+	origRun := runSignalCLI
+	t.Cleanup(func() { runSignalCLI = origRun })
+
+	var calls [][]string
+	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return nil, nil
+	}
+
+	bridge := &Bridge{
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+		connected: true,
+		account:   "+15550001111",
+	}
+
+	// Regular SendTyping drops immediately while gate is held, whereas ClearTyping
+	// waits briefly for the gate to release and succeeds.
+	bridge.commandMu.Lock()
+	var skipper interface{ TypingSkipReason() string }
+	if err := bridge.SendTyping(context.Background(), "signal:+15551234567", false); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		bridge.commandMu.Unlock()
+		t.Fatalf("SendTyping while held = %v, want busy", err)
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		bridge.commandMu.Unlock()
+	}()
+	if err := bridge.ClearTyping(context.Background(), "signal:+15551234567"); err != nil {
+		t.Fatalf("ClearTyping after brief gate wait = %v, want nil", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("calls = %#v, want 1 clear call", calls)
+	}
+
+	// ClearTyping still yields immediately when a priority waiter arrives.
+	bridge.commandMu.priorityWaiters.Store(1)
+	defer bridge.commandMu.priorityWaiters.Store(0)
+	if err := bridge.ClearTyping(context.Background(), "signal:+15551234567"); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("ClearTyping with priorityWaiters = %v, want busy", err)
+	}
+}
