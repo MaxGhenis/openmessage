@@ -970,6 +970,10 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	if err := os.RemoveAll(b.configDir); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove Signal config dir: %w", err)
 	}
+	b.walMu.Lock()
+	b.walMemory = nil
+	b.walRetained.Store(false)
+	b.walMu.Unlock()
 	b.mu.Lock()
 	b.connected = false
 	b.connecting = false
@@ -2230,9 +2234,22 @@ func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
 }
 
+var walFileWrite = func(file *os.File, payload []byte) (int, error) {
+	return file.Write(payload)
+}
+
 func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {
 	if len(records) == 0 {
 		return nil
+	}
+	var payload bytes.Buffer
+	for _, record := range records {
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		payload.Write(encoded)
+		payload.WriteByte('\n')
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -2242,16 +2259,26 @@ func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryR
 		return err
 	}
 	defer file.Close()
-	for _, record := range records {
-		encoded, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		if _, err := file.Write(append(encoded, '\n')); err != nil {
-			return err
+	var origSize int64
+	hasOrigSize := false
+	if info, statErr := file.Stat(); statErr == nil {
+		origSize = info.Size()
+		hasOrigSize = true
+	}
+	rollback := func() {
+		if hasOrigSize {
+			_ = file.Truncate(origSize)
 		}
 	}
-	return file.Sync()
+	if _, err := walFileWrite(file, payload.Bytes()); err != nil {
+		rollback()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		rollback()
+		return err
+	}
+	return nil
 }
 
 // appendReceiveWALNotifications writes every notification in batch to the WAL

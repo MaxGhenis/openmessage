@@ -421,18 +421,15 @@ func (d *processDaemon) closeTransportAndWaitReader(ctx context.Context) error {
 		// for escalation if the child ignores EOF. Run asynchronously with a brief
 		// wait so a synchronous fallback pipe blocked inside WriteFile on a full
 		// buffer cannot deadlock Stop before signal escalation kills the child.
-		var shutdownDone chan struct{}
+		var shutdownDone <-chan struct{}
 		if d.jsonRPCConn != nil {
-			shutdownDone = make(chan struct{})
-			go func() {
-				d.jsonRPCConn.beginWriteShutdown(d.stdio)
-				close(shutdownDone)
-			}()
+			shutdownDone = d.jsonRPCConn.startWriteShutdown(d.stdio)
 		} else if d.stdio != nil {
-			shutdownDone = make(chan struct{})
+			done := make(chan struct{})
+			shutdownDone = done
 			go func() {
 				_ = d.stdio.CloseWrite()
-				close(shutdownDone)
+				close(done)
 			}()
 		}
 		if shutdownDone != nil {
@@ -504,12 +501,27 @@ func (d *processDaemon) closeTransportAndWaitReader(ctx context.Context) error {
 			}
 		}
 
-		if d.waitDone != nil && shutdownDone != nil {
-			<-shutdownDone
-		}
-
 		if d.procTree != nil {
 			d.procTree.ensureCleaned(time.Now().Add(daemonPipeDrainGrace))
+		}
+
+		if d.waitDone != nil && shutdownDone != nil {
+			drainWait := daemonPipeDrainGrace
+			if deadline, ok := ctx.Deadline(); ok {
+				if rem := time.Until(deadline); rem <= 0 {
+					drainWait = 0
+				} else if rem < drainWait {
+					drainWait = rem
+				}
+			}
+			if drainWait > 0 {
+				closeDrainTimer := time.NewTimer(drainWait)
+				select {
+				case <-shutdownDone:
+					closeDrainTimer.Stop()
+				case <-closeDrainTimer.C:
+				}
+			}
 		}
 
 		// Reaping waitDone must never hang if a grandchild process inherited and
@@ -762,6 +774,7 @@ func (b *Bridge) runDaemonReceiveLoop(
 		return failFn()
 	}
 
+	subActive := true
 	lastSubscribeAt := time.Now()
 	b.markReceiveConnected(probedAccount, requestSync, run)
 
@@ -818,11 +831,11 @@ func (b *Bridge) runDaemonReceiveLoop(
 		// Prioritize cancellation over buffered notifications so shutdown enters
 		// shutdownAndDrain deterministically even when notifications is ready.
 		if ctx.Err() != nil {
-			return shutdownAndDrain(canceledExit, true)
+			return shutdownAndDrain(canceledExit, subActive)
 		}
 		select {
 		case <-ctx.Done():
-			return shutdownAndDrain(canceledExit, true)
+			return shutdownAndDrain(canceledExit, subActive)
 
 		case notif, ok := <-notifications:
 			if !ok {
@@ -940,11 +953,13 @@ func (b *Bridge) runDaemonReceiveLoop(
 			if hbErr == nil && matchProbedAccount(parseSignalAccounts(res), probedAccount) == "" {
 				hbErr = fmt.Errorf("Signal account %s is no longer active in daemon", probedAccount)
 			}
-			if hbErr == nil && canUnsubscribe && daemonSubscriptionRenewEvery > 0 && time.Since(lastSubscribeAt) >= daemonSubscriptionRenewEvery {
-				nextSubID, renewed, channelClosed, renewErr := b.renewDaemonSubscription(ctx, daemon, subID, probedAccount, notifications, syncWALRetryTimer)
+			if hbErr == nil && canUnsubscribe && daemonSubscriptionRenewEvery > 0 && (!subActive || time.Since(lastSubscribeAt) >= daemonSubscriptionRenewEvery) {
+				nextSubID, nextSubActive, renewed, channelClosed, renewErr := b.renewDaemonSubscription(ctx, daemon, subID, subActive, probedAccount, notifications, syncWALRetryTimer)
 				if ctx.Err() != nil {
 					continue
 				}
+				subActive = nextSubActive
+				subscribed = nextSubActive
 				if channelClosed {
 					waitErr, stderr := daemon.WaitError(), daemon.StderrText()
 					return b.failReceiveLoopTransient(
@@ -1038,30 +1053,51 @@ func (b *Bridge) probeDaemonWithRetry(
 	}
 }
 
+func isDaemonTimeoutError(err error) bool {
+	return err != nil && !isDaemonPreWriteError(err) && !errors.Is(err, net.ErrClosed) &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
+}
+
+func isUnknownSubscriptionError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unknown subscription id")
+}
+
 func (b *Bridge) renewDaemonSubscription(
 	ctx context.Context,
 	daemon SignalDaemon,
 	subID int,
+	subActive bool,
 	probedAccount string,
 	notifications <-chan daemonReceiveNotification,
 	syncWALRetryTimer func(bool),
-) (int, bool, bool, error) {
-	unsubCtx, unsubCancel := context.WithTimeout(ctx, daemonHeartbeatTimeout)
-	_, unsubErr := daemon.Call(unsubCtx, "unsubscribeReceive", map[string]any{
-		"subscription": subID,
-		"account":      probedAccount,
-	})
-	unsubCancel()
-	if ctx.Err() != nil {
-		return subID, false, false, ctx.Err()
-	}
-	if unsubErr != nil {
-		if !isDaemonPreWriteError(unsubErr) &&
-			(errors.Is(unsubErr, context.DeadlineExceeded) || errors.Is(unsubErr, os.ErrDeadlineExceeded)) {
-			b.logger.Warn().Err(unsubErr).Int("subscription", subID).Msg("Signal daemon subscription renewal timed out on unsubscribeReceive; keeping current subscription and retrying later")
-			return subID, false, false, nil
+) (int, bool, bool, bool, error) {
+	if subActive {
+		unsubCtx, unsubCancel := context.WithTimeout(ctx, daemonHeartbeatTimeout)
+		_, unsubErr := daemon.Call(unsubCtx, "unsubscribeReceive", map[string]any{
+			"subscription": subID,
+			"account":      probedAccount,
+		})
+		unsubCancel()
+		if ctx.Err() != nil {
+			return subID, subActive, false, false, ctx.Err()
 		}
-		return subID, false, false, unsubErr
+		if unsubErr != nil {
+			switch {
+			case isDaemonTimeoutError(unsubErr):
+				// signal-cli removes subID immediately upon receiving unsubscribeReceive
+				// before waiting for an in-hand handler to finish, so treat subID as
+				// ended rather than retrying unsubscribeReceive(subID).
+				b.logger.Warn().Err(unsubErr).Int("subscription", subID).Msg("Signal daemon subscription renewal timed out on unsubscribeReceive; treating old subscription as ended and re-subscribing")
+				subActive = false
+			case isUnknownSubscriptionError(unsubErr):
+				b.logger.Debug().Err(unsubErr).Int("subscription", subID).Msg("Signal daemon subscription already inactive on unsubscribeReceive; re-subscribing")
+				subActive = false
+			default:
+				return subID, subActive, false, false, unsubErr
+			}
+		} else {
+			subActive = false
+		}
 	}
 
 	flushErrCh := make(chan error, 1)
@@ -1083,7 +1119,7 @@ func (b *Bridge) renewDaemonSubscription(
 					_ = b.handleDaemonReceiveBatch(probedAccount, drained)
 					syncWALRetryTimer(false)
 				}
-				return subID, false, true, nil
+				return subID, false, false, true, nil
 			}
 			drained = append(drained, notif)
 			if len(drained) >= 32 {
@@ -1094,7 +1130,7 @@ func (b *Bridge) renewDaemonSubscription(
 		case flushErr := <-flushErrCh:
 			flushing = false
 			if flushErr != nil && ctx.Err() == nil {
-				if errors.Is(flushErr, context.DeadlineExceeded) || errors.Is(flushErr, os.ErrDeadlineExceeded) {
+				if isDaemonTimeoutError(flushErr) {
 					b.logger.Warn().Err(flushErr).Int("subscription", subID).Msg("Timed out flushing queued notifications during Signal subscription renewal; continuing to re-subscribe")
 				} else {
 					renewErr = flushErr
@@ -1108,25 +1144,29 @@ func (b *Bridge) renewDaemonSubscription(
 	}
 	if renewErr != nil || ctx.Err() != nil {
 		if ctx.Err() != nil {
-			return subID, false, false, ctx.Err()
+			return subID, false, false, false, ctx.Err()
 		}
-		return subID, false, false, renewErr
+		return subID, false, false, false, renewErr
 	}
 
 	subRenewCtx, subRenewCancel := context.WithTimeout(ctx, daemonSubscribeTimeout)
 	newRes, newSubErr := daemon.Call(subRenewCtx, "subscribeReceive", map[string]any{"account": probedAccount})
 	subRenewCancel()
 	if ctx.Err() != nil {
-		return subID, false, false, ctx.Err()
+		return subID, false, false, false, ctx.Err()
+	}
+	if isDaemonTimeoutError(newSubErr) {
+		b.logger.Warn().Err(newSubErr).Msg("Signal daemon subscribeReceive timed out during renewal; keeping daemon alive and retrying on next heartbeat")
+		return subID, false, false, false, nil
 	}
 	var nextSubID int
 	if newSubErr == nil {
 		newSubErr = json.Unmarshal(newRes, &nextSubID)
 	}
 	if newSubErr != nil {
-		return subID, false, false, newSubErr
+		return subID, false, false, false, newSubErr
 	}
-	return nextSubID, true, false, nil
+	return nextSubID, true, true, false, nil
 }
 
 func (b *Bridge) refreshStartupMetadata(ctx context.Context, account string) error {
@@ -1350,20 +1390,24 @@ type jsonRPCConn struct {
 	forwardDone  chan struct{}
 	closedCh     chan struct{}
 	closeOnce    sync.Once
+
+	writeShutdownOnce sync.Once
+	writeShutdownDone chan struct{}
 }
 
 func newJSONRPCConn(conn rpcTransport, configDir string, tracker *daemonStderrTracker) *jsonRPCConn {
 	c := &jsonRPCConn{
-		conn:         conn,
-		configDir:    configDir,
-		tracker:      tracker,
-		writeSem:     make(chan struct{}, 1),
-		pending:      make(map[string]chan rpcCallResult),
-		queueWake:    make(chan struct{}, 1),
-		receiveCh:    make(chan daemonReceiveNotification, 64),
-		readerDoneCh: make(chan struct{}),
-		forwardDone:  make(chan struct{}),
-		closedCh:     make(chan struct{}),
+		conn:              conn,
+		configDir:         configDir,
+		tracker:           tracker,
+		writeSem:          make(chan struct{}, 1),
+		pending:           make(map[string]chan rpcCallResult),
+		queueWake:         make(chan struct{}, 1),
+		receiveCh:         make(chan daemonReceiveNotification, 64),
+		readerDoneCh:      make(chan struct{}),
+		forwardDone:       make(chan struct{}),
+		closedCh:          make(chan struct{}),
+		writeShutdownDone: make(chan struct{}),
 	}
 	go c.readLoop()
 	go c.forwardLoop()
@@ -1441,15 +1485,31 @@ func (c *jsonRPCConn) beginWriteShutdown(stdio *stdioTransport) {
 	}
 }
 
+func (c *jsonRPCConn) startWriteShutdown(stdio *stdioTransport) <-chan struct{} {
+	c.writeClosed.Store(true)
+	c.writeShutdownOnce.Do(func() {
+		done := c.writeShutdownDone
+		if done == nil {
+			done = make(chan struct{})
+			c.writeShutdownDone = done
+		}
+		go func() {
+			c.beginWriteShutdown(stdio)
+			close(done)
+		}()
+	})
+	return c.writeShutdownDone
+}
+
 func (c *jsonRPCConn) abortWriteStream() {
-	c.beginWriteShutdown(nil)
+	c.startWriteShutdown(nil)
 }
 
 // waitReaderAndClose stops accepting writes and waits for readLoop to hit EOF
 // so in-flight RPC responses and buffered notifications flush completely
 // before any forced read close (reserved only if ctx expires).
 func (c *jsonRPCConn) waitReaderAndClose(ctx context.Context, stdio *stdioTransport) {
-	c.beginWriteShutdown(stdio)
+	c.startWriteShutdown(stdio)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1458,8 +1518,10 @@ func (c *jsonRPCConn) waitReaderAndClose(ctx context.Context, stdio *stdioTransp
 	case <-ctx.Done():
 		if stdio != nil {
 			_ = stdio.CloseRead()
+		} else if cr, ok := c.conn.(interface{ CloseRead() error }); ok {
+			_ = cr.CloseRead()
 		} else if c.conn != nil {
-			_ = c.conn.Close()
+			go func() { _ = c.conn.Close() }()
 		}
 		<-c.readerDoneCh
 	}
@@ -1481,8 +1543,21 @@ func (c *jsonRPCConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.writeClosed.Store(true)
 		close(c.closedCh)
+		if cr, ok := c.conn.(interface{ CloseRead() error }); ok {
+			err = cr.CloseRead()
+		}
 		if c.conn != nil {
-			err = c.conn.Close()
+			closeErrCh := make(chan error, 1)
+			go func() {
+				closeErrCh <- c.conn.Close()
+			}()
+			closeTimer := time.NewTimer(daemonPipeDrainGrace)
+			select {
+			case closeErr := <-closeErrCh:
+				closeTimer.Stop()
+				err = errors.Join(err, closeErr)
+			case <-closeTimer.C:
+			}
 		}
 		c.failPending(net.ErrClosed)
 		c.wakeForwarder()
@@ -1665,7 +1740,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 				c.writeClosed.Store(true)
 				releaseSem()
 				skipAbort = true
-				go c.abortWriteStream()
+				c.abortWriteStream()
 				abortWait := time.NewTimer(daemonPipeAbortWait)
 				select {
 				case res := <-writeCh:

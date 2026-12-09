@@ -309,6 +309,8 @@ type fakeSignalDaemon struct {
 	calls        []string
 	callParams   []map[string]any
 	subscribeErr error
+	nextSubID    int
+	activeSubs   map[int]struct{}
 	onCall       func(method string, params map[string]any) (json.RawMessage, error, bool)
 	flushFn      func(context.Context) error
 
@@ -324,7 +326,27 @@ func newFakeSignalDaemon(account string) *fakeSignalDaemon {
 	return &fakeSignalDaemon{
 		accounts:    accounts,
 		attachments: map[string][]byte{},
+		activeSubs:  map[int]struct{}{},
 		notifCh:     make(chan daemonReceiveNotification, 128),
+	}
+}
+
+func parseFakeSubscriptionID(raw any) int {
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	case string:
+		n, _ := strconv.Atoi(v)
+		return n
+	default:
+		return 0
 	}
 }
 
@@ -355,8 +377,19 @@ func (d *fakeSignalDaemon) Call(_ context.Context, method string, params any) (j
 		if subscribeErr != nil {
 			return nil, subscribeErr
 		}
-		return json.RawMessage("1"), nil
+		if d.activeSubs == nil {
+			d.activeSubs = map[int]struct{}{}
+		}
+		d.nextSubID++
+		id := d.nextSubID
+		d.activeSubs[id] = struct{}{}
+		return json.RawMessage(strconv.Itoa(id)), nil
 	case "unsubscribeReceive":
+		id := parseFakeSubscriptionID(p["subscription"])
+		if _, ok := d.activeSubs[id]; !ok {
+			return nil, &jsonRPCError{Code: -1, Message: "Unknown subscription id"}
+		}
+		delete(d.activeSubs, id)
 		d.unsubscribed = true
 		return json.RawMessage("{}"), nil
 	case "listContacts":
@@ -3153,7 +3186,10 @@ func (t *mockNoDeadlineWriteTransport) Read(p []byte) (int, error)       { retur
 func (t *mockNoDeadlineWriteTransport) Write(p []byte) (int, error)      { return t.writeFn(p) }
 func (t *mockNoDeadlineWriteTransport) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
 func (t *mockNoDeadlineWriteTransport) CloseWrite() error                { return t.closeFn() }
-func (t *mockNoDeadlineWriteTransport) Close() error                     { return errors.Join(t.CloseWrite(), t.r.Close()) }
+func (t *mockNoDeadlineWriteTransport) CloseRead() error                 { return t.r.Close() }
+func (t *mockNoDeadlineWriteTransport) Close() error {
+	return errors.Join(t.CloseWrite(), t.CloseRead())
+}
 
 func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 	t.Run("P1-1 renewal unsubscribeReceive timeout keeps subscription and retries later", func(t *testing.T) {
@@ -3174,22 +3210,25 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 		var subCount atomic.Int32
 		renewedCh := make(chan struct{})
 		var renewedOnce sync.Once
-		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+		daemon.onCall = func(method string, params map[string]any) (json.RawMessage, error, bool) {
 			switch method {
 			case "unsubscribeReceive":
 				if unsubCount.Add(1) == 1 {
-					// Simulate an in-hand message arriving while unsubscribeReceive times out.
+					// Upstream signal-cli removes subID from active subscriptions immediately
+					// when receiving unsubscribeReceive, before waiting for the handler.
+					id := parseFakeSubscriptionID(params["subscription"])
+					daemon.mu.Lock()
+					delete(daemon.activeSubs, id)
+					daemon.mu.Unlock()
 					daemon.notifCh <- daemonReceiveNotification{
 						Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000200001,"dataMessage":{"timestamp":1700000200001,"message":"mid-renewal-msg"}}}`),
 					}
 					return nil, context.DeadlineExceeded, true
 				}
 			case "subscribeReceive":
-				n := subCount.Add(1)
-				if n >= 2 {
+				if n := subCount.Add(1); n >= 2 {
 					renewedOnce.Do(func() { close(renewedCh) })
 				}
-				return json.RawMessage(strconv.Itoa(int(n))), nil, true
 			}
 			return nil, nil, false
 		}
@@ -3230,6 +3269,9 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 			t.Fatalf("timed out waiting for deferred renewal retry to succeed: calls=%v unsub=%d sub=%d", calls, unsubCount.Load(), subCount.Load())
 		}
 
+		if got := unsubCount.Load(); got != 1 {
+			t.Fatalf("unsubscribeReceive count before Stop = %d, want 1 (must not re-unsubscribe removed ID)", got)
+		}
 		daemon.mu.Lock()
 		closedMidRun := daemon.closed
 		daemon.mu.Unlock()
@@ -3255,11 +3297,9 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 		var renewedOnce sync.Once
 		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
 			if method == "subscribeReceive" {
-				n := subCount.Add(1)
-				if n >= 2 {
+				if n := subCount.Add(1); n >= 2 {
 					renewedOnce.Do(func() { close(renewedCh) })
 				}
-				return json.RawMessage(strconv.Itoa(int(n))), nil, true
 			}
 			return nil, nil, false
 		}
@@ -3657,6 +3697,219 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		if !platformIsProcessAlive(cmd.Process.Pid) {
 			t.Fatal("killDaemonProcessGroupPID fell back to bare PID")
+		}
+	})
+}
+
+func TestPR328Round4ReviewFixesCoverage(t *testing.T) {
+	t.Run("P1 renewal recovers when unsubscribeReceive and subscribeReceive time out without Unknown subscription id", func(t *testing.T) {
+		origRenew := daemonSubscriptionRenewEvery
+		daemonSubscriptionRenewEvery = 25 * time.Millisecond
+		t.Cleanup(func() { daemonSubscriptionRenewEvery = origRenew })
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+
+		var unsubCalls atomic.Int32
+		var subCalls atomic.Int32
+		recoveredCh := make(chan struct{})
+		var recoveredOnce sync.Once
+		daemon.onCall = func(method string, params map[string]any) (json.RawMessage, error, bool) {
+			switch method {
+			case "unsubscribeReceive":
+				if unsubCalls.Add(1) == 1 {
+					id := parseFakeSubscriptionID(params["subscription"])
+					daemon.mu.Lock()
+					delete(daemon.activeSubs, id)
+					daemon.mu.Unlock()
+					return nil, context.DeadlineExceeded, true
+				}
+			case "subscribeReceive":
+				n := subCalls.Add(1)
+				if n == 2 {
+					// First re-subscribe after timed-out unsubscribe also times out while slow download finishes.
+					return nil, context.DeadlineExceeded, true
+				}
+				if n >= 3 {
+					recoveredOnce.Do(func() { close(recoveredCh) })
+				}
+			}
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-recoveredCh:
+		case exit := <-run.Done():
+			t.Fatalf("poller exited before delayed subscribeReceive recovered: exit=%+v unsub=%d sub=%d", exit, unsubCalls.Load(), subCalls.Load())
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for delayed subscribeReceive recovery: unsub=%d sub=%d", unsubCalls.Load(), subCalls.Load())
+		}
+
+		// Second renewal happens after recoveredCh closes: unsubscribeReceive should run again cleanly for subID=2.
+		if got := unsubCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 unsubscribeReceive call while subActive stayed false, got %d", got)
+		}
+		daemon.mu.Lock()
+		closedMidRun := daemon.closed
+		daemon.mu.Unlock()
+		if closedMidRun {
+			t.Fatal("daemon was torn down during renewal timeout recovery")
+		}
+		if err := run.Stop(context.Background()); err != nil {
+			t.Fatalf("run.Stop(): %v", err)
+		}
+	})
+
+	t.Run("P1 unknown subscription id error on unsubscribeReceive recovers by re-subscribing", func(t *testing.T) {
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		// Sub ID 99 is missing from daemon.activeSubs, so fakeSignalDaemon returns Unknown subscription id.
+		nextID, nextActive, renewed, closed, err := bridge.renewDaemonSubscription(
+			context.Background(),
+			daemon,
+			99,
+			true,
+			"+15551230000",
+			daemon.ReceiveNotifications(),
+			func(bool) {},
+		)
+		if err != nil || closed || !renewed || !nextActive || nextID != 1 {
+			t.Fatalf("renewDaemonSubscription(unknown sub) = (id=%d active=%v renewed=%v closed=%v err=%v), want (1, true, true, false, nil)", nextID, nextActive, renewed, closed, err)
+		}
+	})
+
+	t.Run("P3-1 UnpairContext clears walMemory so Close does not recreate config dir", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		bridge := &Bridge{
+			account:      "+15551230000",
+			configDir:    cfgDir,
+			logger:       zerolog.Nop(),
+			groupNames:   map[string]string{},
+			contactByACI: map[string]string{},
+		}
+		recLine := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000300001,"dataMessage":{"timestamp":1700000300001,"message":"pre-unpair"}}}`
+		bridge.walMu.Lock()
+		bridge.retainMemoryWALNotificationsLocked("+15551230000", []daemonReceiveNotification{{Line: []byte(recLine)}})
+		bridge.walRetained.Store(true)
+		bridge.walMu.Unlock()
+
+		if err := bridge.UnpairContext(context.Background()); err != nil {
+			t.Fatalf("UnpairContext(): %v", err)
+		}
+		bridge.walMu.Lock()
+		memLen := len(bridge.walMemory)
+		bridge.walMu.Unlock()
+		if memLen != 0 || bridge.walRetained.Load() {
+			t.Fatalf("after UnpairContext walMemory=%d walRetained=%v, want 0 / false", memLen, bridge.walRetained.Load())
+		}
+		if err := bridge.Close(); err != nil {
+			t.Fatalf("Close() after UnpairContext: %v", err)
+		}
+		if _, err := os.Stat(cfgDir); !os.IsNotExist(err) {
+			t.Fatalf("Close recreated unpaired configDir %s (stat err=%v)", cfgDir, err)
+		}
+	})
+
+	t.Run("P3-2 failed partial WAL write truncates file back to prior size", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		line1 := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000301001,"dataMessage":{"timestamp":1700000301001,"message":"first-ok"}}}`
+		line2 := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000301002,"dataMessage":{"timestamp":1700000301002,"message":"short-write-fail"}}}`
+		line3 := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000301003,"dataMessage":{"timestamp":1700000301003,"message":"close-flush-ok"}}}`
+
+		if wrote, err := appendReceiveWALNotifications(bridge.receiveWALPath(), "+15551230000", []daemonReceiveNotification{{Line: []byte(line1)}}); !wrote || err != nil {
+			t.Fatal(err)
+		}
+		origBytes, err := os.ReadFile(bridge.receiveWALPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		origWrite := walFileWrite
+		walFileWrite = func(file *os.File, payload []byte) (int, error) {
+			n, _ := file.Write(payload[:min(9, len(payload))])
+			return n, errors.New("simulated ENOSPC")
+		}
+		err = bridge.handleDaemonReceiveBatch("+15551230000", []daemonReceiveNotification{{Line: []byte(line2)}})
+		walFileWrite = origWrite
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		afterFailBytes, err := os.ReadFile(bridge.receiveWALPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(afterFailBytes, origBytes) {
+			t.Fatalf("partial WAL write left torn bytes:\ngot:  %q\nwant: %q", afterFailBytes, origBytes)
+		}
+
+		// Now simulate Close flushing another memory record onto the repaired WAL.
+		bridge.walMu.Lock()
+		bridge.retainMemoryWALNotificationsLocked("+15551230000", []daemonReceiveNotification{{Line: []byte(line3)}})
+		bridge.walMu.Unlock()
+		if err := bridge.Close(); err != nil {
+			t.Fatalf("Close() after disk space returns: %v", err)
+		}
+
+		replayBridge := &Bridge{account: "+15551230000", configDir: bridge.configDir, store: store, logger: zerolog.Nop()}
+		var replayed []string
+		unreg := replayBridge.ObserveIngressLine(func(line IngressLine) {
+			replayed = append(replayed, string(line.Line))
+		})
+		defer unreg()
+		replayBridge.drainReceiveWAL("+15551230000")
+		if len(replayed) != 2 || !strings.Contains(replayed[0], "first-ok") || !strings.Contains(replayed[1], "close-flush-ok") {
+			t.Fatalf("replayed WAL = %v, want [first-ok close-flush-ok]", replayed)
+		}
+	})
+
+	t.Run("P3-3 closeTransportAndWaitReader bounds blocked CloseWrite wait", func(t *testing.T) {
+		origDrainGrace, origStdinGrace, origStopGrace, origFlush := daemonPipeDrainGrace, daemonStdinCloseGrace, daemonStopGrace, daemonFlushTimeout
+		daemonPipeDrainGrace = 20 * time.Millisecond
+		daemonStdinCloseGrace = 10 * time.Millisecond
+		daemonStopGrace = 30 * time.Millisecond
+		daemonFlushTimeout = 25 * time.Millisecond
+		t.Cleanup(func() {
+			daemonPipeDrainGrace = origDrainGrace
+			daemonStdinCloseGrace = origStdinGrace
+			daemonStopGrace = origStopGrace
+			daemonFlushTimeout = origFlush
+		})
+
+		r, w := io.Pipe()
+		unblock := make(chan struct{})
+		waitDone := make(chan struct{})
+		close(waitDone) // child process already exited while descendant kept CloseWrite blocked
+
+		tr := &mockNoDeadlineWriteTransport{
+			r:       r,
+			writeFn: func([]byte) (int, error) { <-unblock; return 0, io.ErrClosedPipe },
+			closeFn: func() error { <-unblock; return nil },
+		}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		pd := &processDaemon{jsonRPCConn: rpc, waitDone: waitDone}
+		t.Cleanup(func() {
+			_ = r.Close()
+			_ = w.Close()
+			_ = rpc.Close()
+		})
+		t.Cleanup(func() { close(unblock) })
+
+		start := time.Now()
+		_ = pd.closeTransportAndWaitReader(context.Background())
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Fatalf("closeTransportAndWaitReader blocked %v on stalled CloseWrite, want bounded", elapsed)
 		}
 	})
 }
