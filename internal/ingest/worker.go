@@ -1017,32 +1017,38 @@ func (w *Worker) refreshConversation(
 	}
 	existed := err == nil
 	if existed && event.Kind == string(sqlite.ConversationKindGroup) && peerUnaddressable {
-		// An incomplete group snapshot whose addressable peers have zero
-		// overlap with the bound thread's stored peers cannot confirm whether
-		// this wire still belongs to the stored thread or was reused after a
-		// phone restore. Keep the bound thread's metadata and roster intact
-		// until a complete or overlapping snapshot confirms it, so unconfirmed
-		// peers never pollute send-target checks or later rebind decisions.
+		// An incomplete group snapshot cannot confirm whether this wire still
+		// belongs to the bound thread or was reused after a phone restore
+		// unless one of its addressable peers is a stored peer. With zero
+		// overlap, or with no addressable peer at all, keep the bound thread's
+		// kind, metadata and roster intact until a complete or overlapping
+		// snapshot confirms it, so unconfirmed peers never pollute send-target
+		// checks or later rebind decisions. Applying a snapshot that names no
+		// addressable peer would turn a bound 1:1 into a group still holding
+		// its old peer; CheckSendTarget then sees matching kinds and no keyable
+		// remote peer, and lets a send through to whoever holds the wire now.
 		storedPeers, peerErr := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
 		if peerErr != nil {
 			return sqlite.Conversation{}, peerErr
 		}
 		if len(storedPeers) > 0 {
-			hasEventPeer := false
+			// Judge the deduplicated entries, whose IsSelf folds every copy:
+			// an unflagged copy of an entry the snapshot also flags as the
+			// account is the account, not a shared member. createOnly keeps a
+			// held snapshot from rewriting stored identities.
+			peerEvent := event
+			peerEvent.Participants = make([]bridge.Participant, 0, len(prepared))
 			for _, item := range prepared {
 				if item.participant.Active && !item.participant.Identity.IsSelf {
-					hasEventPeer = true
-					break
+					peerEvent.Participants = append(peerEvent.Participants, item.participant)
 				}
 			}
-			if hasEventPeer {
-				resolvedPeers, resolveErr := w.resolveEventPeers(accountID, platform, event, false)
-				if resolveErr != nil {
-					return sqlite.Conversation{}, resolveErr
-				}
-				if len(resolvedPeers) == 0 || !rostersConsistent(false, resolvedPeers, storedPeers) {
-					return conversation, nil
-				}
+			resolvedPeers, resolveErr := w.resolveEventPeers(accountID, platform, peerEvent, true)
+			if resolveErr != nil {
+				return sqlite.Conversation{}, resolveErr
+			}
+			if len(resolvedPeers) == 0 || !rostersConsistent(false, resolvedPeers, storedPeers) {
+				return conversation, nil
 			}
 		}
 	}

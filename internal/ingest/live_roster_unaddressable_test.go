@@ -99,6 +99,39 @@ func lrIdentityID(number string) string {
 	return v2keys.DeriveID("identity", i01AccountID, key.Kind+"\x1f"+key.Canonical)
 }
 
+// lrSendRef is the ref the dispatcher would pass for a send to remoteID,
+// built from what ingest stored (messaging.conversationRef): the thread's
+// kind, its active peers and the account's own identities.
+func lrSendRef(t *testing.T, h *hwtHarness, remoteID string) bridge.ConversationRef {
+	t.Helper()
+	conversation := h.conversation(t, remoteID)
+	peers, err := h.store.ListConversationPeerIdentities(i01AccountID, conversation.ConversationID)
+	if err != nil {
+		t.Fatalf("ListConversationPeerIdentities(%q): %v", conversation.ConversationID, err)
+	}
+	self, err := h.store.ListSelfIdentities(i01AccountID)
+	if err != nil {
+		t.Fatalf("ListSelfIdentities: %v", err)
+	}
+	refs := func(identities []sqlite.Identity) []bridge.IdentityRef {
+		out := make([]bridge.IdentityRef, 0, len(identities))
+		for _, identity := range identities {
+			out = append(out, bridge.IdentityRef{
+				Kind:      string(identity.Kind),
+				Canonical: identity.CanonicalValue,
+				IsSelf:    identity.IsSelf,
+			})
+		}
+		return out
+	}
+	return bridge.ConversationRef{
+		RemoteID: conversation.RemoteConversationID,
+		Kind:     string(conversation.Kind),
+		Peers:    refs(peers),
+		Self:     refs(self),
+	}
+}
+
 // The reviewer's scenario. Karl's message is the first v2 sees of the group,
 // so v2 stores a direct thread with Karl as its peer. The group's live
 // snapshot lists a member with no number. It must correct that thread to
@@ -462,6 +495,118 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		stillExisting := h.conversation(t, "lr-existing")
 		if stillExisting.ConversationID != existing.ConversationID {
 			t.Fatalf("existing binding displaced: got %s, want %s", stillExisting.ConversationID, existing.ConversationID)
+		}
+	})
+
+	t.Run("incomplete snapshot naming no addressable peer cannot change a thread's kind", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, hwtConversation("lr-k", "Ada", false, hwtAda))
+		h.pump(t)
+		thread := h.conversation(t, "lr-k")
+
+		// A phone restore reuses lr-k for a group whose other members all
+		// arrive without a number: nothing in the snapshot confirms the
+		// binding, so the 1:1 must stay a 1:1 and the send check must refuse.
+		incomplete := &gmproto.Conversation{
+			ConversationID: "lr-k",
+			Name:           "Strangers",
+			IsGroupChat:    true,
+			Participants: []*gmproto.Participant{
+				hwtParticipant(hwtSelf),
+				lrNumberless("X", false, "5"),
+				lrNumberless("Y", false, "6"),
+			},
+		}
+		h.liveConversation(t, incomplete)
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		after := h.conversation(t, "lr-k")
+		if after.ConversationID != thread.ConversationID || after.Kind != "direct" || after.Title != thread.Title {
+			t.Fatalf("thread = %s %s %q, want %s direct %q unchanged",
+				after.ConversationID, after.Kind, after.Title, thread.ConversationID, thread.Title)
+		}
+		if sqlite.ConversationRosterIncomplete(after.MetadataJSON) {
+			t.Fatalf("metadata = %q, want no roster_incomplete marker on the held thread", after.MetadataJSON)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtAda}) {
+			t.Fatalf("peers = %v, want only Ada", got)
+		}
+		if check := CheckGoogleSendTarget(i01AccountID, lrSendRef(t, h, "lr-k"), incomplete); !check.Contradicts {
+			t.Fatalf("CheckGoogleSendTarget = %+v, want Contradicts=true so the send does not reach the reused wire", check)
+		}
+	})
+
+	t.Run("incomplete group snapshot naming no addressable peer leaves a bound group untouched", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		h.liveConversation(t, hwtConversation("lr-kg", "Karl & Shoshana", true, hwtKarl, hwtShoshana))
+		h.pump(t)
+		before := h.conversation(t, "lr-kg")
+
+		h.liveConversation(t, &gmproto.Conversation{
+			ConversationID: "lr-kg",
+			Name:           "Strangers",
+			IsGroupChat:    true,
+			Participants: []*gmproto.Participant{
+				hwtParticipant(hwtSelf),
+				lrNumberless("X", false, "5"),
+				lrNumberless("Y", false, "6"),
+			},
+		})
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		after := h.conversation(t, "lr-kg")
+		if after.ConversationID != before.ConversationID || after.Kind != "group" || after.Title != before.Title ||
+			after.MetadataJSON != before.MetadataJSON {
+			t.Fatalf("thread = %s %s %q %s, want %s group %q %s unchanged",
+				after.ConversationID, after.Kind, after.Title, after.MetadataJSON,
+				before.ConversationID, before.Title, before.MetadataJSON)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
+			t.Fatalf("peers = %v, want Karl and Shoshana", got)
+		}
+	})
+
+	t.Run("an entry flagged as the account elsewhere in the snapshot cannot prove overlap", func(t *testing.T) {
+		h := newHWTHarness(t, false)
+		// Ada's number is stored as an ordinary member (is_self=0) of the
+		// old group; no frame has flagged it as the account yet.
+		h.liveConversation(t, hwtConversation("lr-dup", "Old", true, hwtKarl, hwtShoshana, hwtAda))
+		h.pump(t)
+		old := h.conversation(t, "lr-dup")
+		if got := h.peers(t, old.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda, hwtShoshana}) {
+			t.Fatalf("fixture: peers = %v, want Karl, Ada and Shoshana", got)
+		}
+
+		// The reused wire's incomplete snapshot lists Ada's number twice,
+		// once flagged as the account. The fold makes that entry the account,
+		// so its unflagged copy must not count as a shared member: the only
+		// other addressable member, Bea, shares nothing with the old group.
+		h.liveConversation(t, &gmproto.Conversation{
+			ConversationID: "lr-dup",
+			Name:           "New",
+			IsGroupChat:    true,
+			Participants: []*gmproto.Participant{
+				hwtParticipant(hwtSelf),
+				{FullName: "Ada", IsMe: true, ID: &gmproto.SmallInfo{Number: hwtAda}},
+				{FullName: "Ada", ID: &gmproto.SmallInfo{Number: hwtAda}},
+				hwtParticipant(hwtBea),
+				lrNumberless(lrLee, false, "7"),
+			},
+		})
+		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
+		after := h.conversation(t, "lr-dup")
+		if after.ConversationID != old.ConversationID || after.Title != "Old" {
+			t.Fatalf("thread = %s %q, want %s \"Old\" held", after.ConversationID, after.Title, old.ConversationID)
+		}
+		if got := h.peers(t, after.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtAda, hwtShoshana}) {
+			t.Fatalf("peers = %v, want Karl, Ada and Shoshana unchanged (Bea not added)", got)
 		}
 	})
 }
