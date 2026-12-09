@@ -389,6 +389,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 	t.Run("queries KWallet D-Bus networkWallet when kwalletrc omits Default Wallet", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("HOME", t.TempDir())
 		want := strings.Repeat("6d", 32)
 		secret := []byte("dbus-kwallet-secret")
 		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
@@ -432,6 +433,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 	t.Run("falls through D-Bus clients when qdbus6 fails and prioritizes kwalletd5 for kwallet5 backend", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Setenv("HOME", t.TempDir())
 		want := strings.Repeat("8e", 32)
 		secret := []byte("kde5-dbus-secret")
 		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
@@ -539,6 +541,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 		}
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("HOME", t.TempDir())
 
 		want := strings.Repeat("7c", 32)
 		secret := []byte("custom-kwallet-secret")
@@ -1281,6 +1284,54 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	}
 	if len(selectedPaths) != 1 || !strings.HasPrefix(selectedPaths[0], stableDir) {
 		t.Fatalf("expected address-less manual import to pick Stable dir %q first, got %v", stableDir, selectedPaths)
+	}
+
+	// Address-less manual import must return the Stable error instead of falling through to Signal Beta.
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		if strings.HasPrefix(args[0], stableDir) {
+			return nil, errors.New("stable export failed")
+		}
+		t.Fatalf("unexpected fallback to non-Stable path %q during address-less import", args[0])
+		return nil, errors.New("unexpected")
+	}
+	if _, err := (&SignalDesktop{MyName: "Me", SinceMS: -1}).ImportFromDB(store); err == nil || !strings.Contains(err.Error(), "stable export failed") {
+		t.Fatalf("expected Stable export error without Beta fallback, got %v", err)
+	}
+
+	// Manual import (Incremental=false, SinceMS=0) scans full history (sinceArg="0") even after received
+	// Signal messages exist, while Incremental=true applies the 5-minute lookback cutoff.
+	latestTS := int64(1_700_000_500_000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15552223333", Name: "Manual Stable", SourcePlatform: "signal",
+		LastMessageTS: latestTS, Participants: "[]",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:live-latest", ConversationID: "signal:+15552223333",
+		SenderName: "Manual Stable", SenderNumber: "+15552223333", Body: "live rx",
+		TimestampMS: latestTS, Status: "received", SourcePlatform: "signal", SourceID: "live-latest",
+	}); err != nil {
+		t.Fatalf("UpsertMessage: %v", err)
+	}
+
+	var seenSinceArgs []string
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		seenSinceArgs = append(seenSinceArgs, args[3])
+		return json.Marshal(signalDesktopExport{SelfNumber: "+15550001111"})
+	}
+	if _, err := (&SignalDesktop{SupportDir: stableDir, MyName: "Me"}).ImportFromDB(store); err != nil {
+		t.Fatalf("manual default full ImportFromDB: %v", err)
+	}
+	if _, err := (&SignalDesktop{MyName: "Me"}).ImportFromDB(store); err != nil {
+		t.Fatalf("address-less manual default full ImportFromDB: %v", err)
+	}
+	if _, err := (&SignalDesktop{MyName: "Me", MyAddress: "+15550001111", Incremental: true}).ImportFromDB(store); err != nil {
+		t.Fatalf("incremental polling ImportFromDB: %v", err)
+	}
+	wantLookback := "1700000200000"
+	if !slices.Equal(seenSinceArgs, []string{"0", "0", wantLookback}) {
+		t.Fatalf("seen since args = %v, want [0 0 %s]", seenSinceArgs, wantLookback)
 	}
 }
 
