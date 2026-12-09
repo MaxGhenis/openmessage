@@ -310,6 +310,7 @@ type fakeSignalDaemon struct {
 	callParams   []map[string]any
 	subscribeErr error
 	onCall       func(method string, params map[string]any) (json.RawMessage, error, bool)
+	flushFn      func(context.Context) error
 
 	notifCh   chan daemonReceiveNotification
 	closeOnce sync.Once
@@ -388,9 +389,14 @@ func (d *fakeSignalDaemon) Call(_ context.Context, method string, params any) (j
 }
 
 func (d *fakeSignalDaemon) ReceiveNotifications() <-chan daemonReceiveNotification { return d.notifCh }
-func (d *fakeSignalDaemon) FlushNotifications(context.Context) error               { return nil }
-func (d *fakeSignalDaemon) StderrText() string                                     { d.mu.Lock(); defer d.mu.Unlock(); return d.stderr }
-func (d *fakeSignalDaemon) WaitError() error                                       { d.mu.Lock(); defer d.mu.Unlock(); return d.waitErr }
+func (d *fakeSignalDaemon) FlushNotifications(ctx context.Context) error {
+	if d.flushFn != nil {
+		return d.flushFn(ctx)
+	}
+	return nil
+}
+func (d *fakeSignalDaemon) StderrText() string { d.mu.Lock(); defer d.mu.Unlock(); return d.stderr }
+func (d *fakeSignalDaemon) WaitError() error   { d.mu.Lock(); defer d.mu.Unlock(); return d.waitErr }
 func (d *fakeSignalDaemon) ConsumePoisonCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -3133,6 +3139,524 @@ func TestPR328Round2ReviewFixesCoverage(t *testing.T) {
 		wg.Wait()
 		if maxSeen.Load() > maxConcurrentSignalAttachmentDownloads {
 			t.Fatalf("max concurrent getAttachment calls = %d, want <= %d", maxSeen.Load(), maxConcurrentSignalAttachmentDownloads)
+		}
+	})
+}
+
+type mockNoDeadlineWriteTransport struct {
+	r       *io.PipeReader
+	writeFn func([]byte) (int, error)
+	closeFn func() error
+}
+
+func (t *mockNoDeadlineWriteTransport) Read(p []byte) (int, error)       { return t.r.Read(p) }
+func (t *mockNoDeadlineWriteTransport) Write(p []byte) (int, error)      { return t.writeFn(p) }
+func (t *mockNoDeadlineWriteTransport) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
+func (t *mockNoDeadlineWriteTransport) CloseWrite() error                { return t.closeFn() }
+func (t *mockNoDeadlineWriteTransport) Close() error                     { return errors.Join(t.CloseWrite(), t.r.Close()) }
+
+func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
+	t.Run("P1-1 renewal unsubscribeReceive timeout keeps subscription and retries later", func(t *testing.T) {
+		origRenew := daemonSubscriptionRenewEvery
+		daemonSubscriptionRenewEvery = 25 * time.Millisecond
+		t.Cleanup(func() { daemonSubscriptionRenewEvery = origRenew })
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+
+		var unsubCount atomic.Int32
+		var subCount atomic.Int32
+		renewedCh := make(chan struct{})
+		var renewedOnce sync.Once
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			switch method {
+			case "unsubscribeReceive":
+				if unsubCount.Add(1) == 1 {
+					// Simulate an in-hand message arriving while unsubscribeReceive times out.
+					daemon.notifCh <- daemonReceiveNotification{
+						Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000200001,"dataMessage":{"timestamp":1700000200001,"message":"mid-renewal-msg"}}}`),
+					}
+					return nil, context.DeadlineExceeded, true
+				}
+			case "subscribeReceive":
+				n := subCount.Add(1)
+				if n >= 2 {
+					renewedOnce.Do(func() { close(renewedCh) })
+				}
+				return json.RawMessage(strconv.Itoa(int(n))), nil, true
+			}
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		gotMsgCh := make(chan string, 1)
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if strings.Contains(string(line.Line), "mid-renewal-msg") {
+				select {
+				case gotMsgCh <- string(line.Line):
+				default:
+				}
+			}
+		})
+		defer unreg()
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-gotMsgCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for mid-renewal message")
+		}
+		select {
+		case <-renewedCh:
+		case exit := <-run.Done():
+			daemon.mu.Lock()
+			calls := slices.Clone(daemon.calls)
+			daemon.mu.Unlock()
+			t.Fatalf("poller exited before deferred renewal retry: exit=%+v calls=%v unsub=%d sub=%d", exit, calls, unsubCount.Load(), subCount.Load())
+		case <-time.After(3 * time.Second):
+			daemon.mu.Lock()
+			calls := slices.Clone(daemon.calls)
+			daemon.mu.Unlock()
+			t.Fatalf("timed out waiting for deferred renewal retry to succeed: calls=%v unsub=%d sub=%d", calls, unsubCount.Load(), subCount.Load())
+		}
+
+		daemon.mu.Lock()
+		closedMidRun := daemon.closed
+		daemon.mu.Unlock()
+		if closedMidRun {
+			t.Fatal("daemon was torn down on unsubscribeReceive renewal timeout")
+		}
+		if err := run.Stop(context.Background()); err != nil {
+			t.Fatalf("run.Stop(): %v", err)
+		}
+	})
+
+	t.Run("P1-2 renewal FlushNotifications timeout still re-subscribes without killing daemon", func(t *testing.T) {
+		origRenew := daemonSubscriptionRenewEvery
+		daemonSubscriptionRenewEvery = 25 * time.Millisecond
+		t.Cleanup(func() { daemonSubscriptionRenewEvery = origRenew })
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), logger: zerolog.Nop()}
+		daemon := newFakeSignalDaemon("+15551230000")
+		daemon.flushFn = func(context.Context) error { return context.DeadlineExceeded }
+
+		var subCount atomic.Int32
+		renewedCh := make(chan struct{})
+		var renewedOnce sync.Once
+		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			if method == "subscribeReceive" {
+				n := subCount.Add(1)
+				if n >= 2 {
+					renewedOnce.Do(func() { close(renewedCh) })
+				}
+				return json.RawMessage(strconv.Itoa(int(n))), nil, true
+			}
+			return nil, nil, false
+		}
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) { return daemon, nil })
+
+		run, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-renewedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for subscribeReceive after FlushNotifications timeout")
+		}
+		daemon.mu.Lock()
+		closedMidRun := daemon.closed
+		daemon.mu.Unlock()
+		if closedMidRun {
+			t.Fatal("daemon was torn down on FlushNotifications renewal timeout")
+		}
+		if err := run.Stop(context.Background()); err != nil {
+			t.Fatalf("run.Stop(): %v", err)
+		}
+	})
+
+	t.Run("P2-1 and P3-1 writeRequest ErrNoDeadline preserves partial bytes and avoids writeSem stall", func(t *testing.T) {
+		origAbortWait := daemonPipeAbortWait
+		daemonPipeAbortWait = 20 * time.Millisecond
+		t.Cleanup(func() { daemonPipeAbortWait = origAbortWait })
+
+		// Case A: partial write before CloseWrite unblocks must not return pre-write error.
+		r1, w1 := io.Pipe()
+		t.Cleanup(func() { _ = r1.Close(); _ = w1.Close() })
+		closedCh1 := make(chan struct{})
+		var closeOnce1 sync.Once
+		trPartial := &mockNoDeadlineWriteTransport{
+			r: r1,
+			writeFn: func(p []byte) (int, error) {
+				<-closedCh1
+				return 4, io.ErrClosedPipe
+			},
+			closeFn: func() error {
+				closeOnce1.Do(func() { close(closedCh1) })
+				return nil
+			},
+		}
+		rpc1 := newJSONRPCConn(trPartial, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc1.Close() })
+
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel1()
+		_, err1 := rpc1.Call(ctx1, "send", nil)
+		if err1 == nil || isDaemonPreWriteError(err1) {
+			t.Fatalf("partial write err = %v, must not be classified as pre-write", err1)
+		}
+
+		// Case A2: full write completing just before cancel/abort must not return pre-write error.
+		rFull, wFull := io.Pipe()
+		t.Cleanup(func() { _ = rFull.Close(); _ = wFull.Close() })
+		closedFull := make(chan struct{})
+		var closeOnceFull sync.Once
+		trFull := &mockNoDeadlineWriteTransport{
+			r: rFull,
+			writeFn: func(p []byte) (int, error) {
+				<-closedFull
+				return len(p), nil
+			},
+			closeFn: func() error {
+				closeOnceFull.Do(func() { close(closedFull) })
+				return nil
+			},
+		}
+		rpcFull := newJSONRPCConn(trFull, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpcFull.Close() })
+		ctxFull, cancelFull := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelFull()
+		_, errFull := rpcFull.Call(ctxFull, "send", nil)
+		if errFull == nil || isDaemonPreWriteError(errFull) {
+			t.Fatalf("full write racing cancel err = %v, must not be classified as pre-write", errFull)
+		}
+
+		// Case B: blocked CloseWrite on full synchronous pipe must not stall writeRequest or writeSem.
+		r2, w2 := io.Pipe()
+		unblock := make(chan struct{})
+		trStalled := &mockNoDeadlineWriteTransport{
+			r: r2,
+			writeFn: func(p []byte) (int, error) {
+				<-unblock
+				return 0, io.ErrClosedPipe
+			},
+			closeFn: func() error {
+				<-unblock
+				return nil
+			},
+		}
+		rpc2 := newJSONRPCConn(trStalled, t.TempDir(), nil)
+		t.Cleanup(func() {
+			_ = r2.Close()
+			_ = w2.Close()
+			_ = rpc2.Close()
+		})
+		t.Cleanup(func() { close(unblock) })
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel2()
+		start := time.Now()
+		_, err2 := rpc2.Call(ctx2, "send", nil)
+		if err2 == nil || isDaemonPreWriteError(err2) {
+			t.Fatalf("stalled pipe write err = %v, want non-pre-write error", err2)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled CloseWrite took %v, want bounded exit", elapsed)
+		}
+		select {
+		case rpc2.writeSem <- struct{}{}:
+			<-rpc2.writeSem
+		default:
+			t.Fatal("writeSem remained locked while CloseWrite was blocked")
+		}
+	})
+
+	t.Run("P2-2 refreshStartupMetadata allows reconnect with warm caches when metadata RPC fails", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{
+			account:      "+15551230000",
+			configDir:    t.TempDir(),
+			store:        store,
+			logger:       zerolog.Nop(),
+			groupNames:   map[string]string{},
+			contactByACI: map[string]string{},
+		}
+
+		d1 := newFakeSignalDaemon("+15551230000")
+		d1.contacts = []map[string]any{{"uuid": "aci-warm", "number": "+15557654321"}}
+		d1.groups = []map[string]any{{"id": "grp-warm", "name": "Warm Group"}}
+
+		d2 := newFakeSignalDaemon("+15551230000")
+		var d2SubCalls atomic.Int32
+		subReady := make(chan struct{})
+		var subOnce sync.Once
+		d2.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
+			switch method {
+			case "listContacts", "listGroups":
+				return nil, errors.New("temporary metadata RPC failure"), true
+			case "subscribeReceive":
+				d2SubCalls.Add(1)
+				subOnce.Do(func() { close(subReady) })
+			}
+			return nil, nil, false
+		}
+
+		var gen atomic.Int32
+		installDaemonTestStubs(t, bridge, func(context.Context, string, zerolog.Logger) (SignalDaemon, error) {
+			if gen.Add(1) == 1 {
+				return d1, nil
+			}
+			return d2, nil
+		})
+
+		// First generation warms contactsLoaded/groupsLoaded and stops cleanly.
+		run1, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			bridge.mu.RLock()
+			warm := bridge.contactsLoaded && bridge.groupsLoaded
+			bridge.mu.RUnlock()
+			if warm {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := run1.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Second generation fails listContacts/listGroups yet proceeds to subscribeReceive with warm caches.
+		resolvedCh := make(chan string, 1)
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			select {
+			case resolvedCh <- line.ResolvedSource:
+			default:
+			}
+		})
+		defer unreg()
+
+		run2, err := bridge.StartPoller(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-subReady:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for subscribeReceive on warm-cache reconnect")
+		}
+		d2.notifCh <- daemonReceiveNotification{
+			Line: []byte(`{"account":"+15551230000","envelope":{"sourceUuid":"aci-warm","timestamp":1700000201001,"dataMessage":{"timestamp":1700000201001,"message":"warm-cache-msg"}}}`),
+		}
+		select {
+		case got := <-resolvedCh:
+			if got != "+15557654321" {
+				t.Fatalf("warm-cache ResolvedSource = %q, want +15557654321", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ingress line after warm-cache reconnect")
+		}
+		if err := run2.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("P2-3 failed WAL rewrite does not duplicate disk WAL records in walMemory", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		bridge := &Bridge{account: "+15551230000", configDir: t.TempDir(), store: store, logger: zerolog.Nop()}
+		diskLine := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000202001,"dataMessage":{"timestamp":1700000202001,"message":"disk-record"}}}`
+		memLine := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000202002,"dataMessage":{"timestamp":1700000202002,"message":"mem-record"}}}`
+		if wrote, err := appendReceiveWALNotifications(bridge.receiveWALPath(), "+15551230000", []daemonReceiveNotification{
+			{Line: []byte(diskLine)},
+		}); !wrote || err != nil {
+			t.Fatal(err)
+		}
+		bridge.walMu.Lock()
+		bridge.retainMemoryWALNotificationsLocked("+15551230000", []daemonReceiveNotification{{Line: []byte(memLine)}})
+		bridge.walMu.Unlock()
+
+		// Placing a directory at walPath+".tmp" makes rewriteReceiveWALRecordsLocked fail.
+		tmpBlocker := bridge.receiveWALPath() + ".tmp"
+		if err := os.MkdirAll(tmpBlocker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		reject := true
+		var seen []string
+		unreg := bridge.ObserveIngressLine(func(line IngressLine) {
+			if reject {
+				bridge.ReportIngressError(errors.New("busy"))
+				return
+			}
+			seen = append(seen, string(line.Line))
+		})
+		defer unreg()
+
+		for attempt := 0; attempt < 3; attempt++ {
+			bridge.drainReceiveWAL("+15551230000")
+			bridge.walMu.Lock()
+			memLen := len(bridge.walMemory)
+			bridge.walMu.Unlock()
+			if memLen != 1 {
+				t.Fatalf("attempt %d: len(walMemory) = %d, want 1 (must not duplicate disk WAL entry)", attempt, memLen)
+			}
+		}
+
+		_ = os.Remove(tmpBlocker)
+		reject = false
+		bridge.drainReceiveWAL("+15551230000")
+		if len(seen) != 2 || !strings.Contains(seen[0], "disk-record") || !strings.Contains(seen[1], "mem-record") {
+			t.Fatalf("final replayed lines = %v, want exact 1 disk + 1 mem", seen)
+		}
+	})
+
+	t.Run("P2-4 Bridge.Close flushes walMemory to disk and logs loss if unflushable", func(t *testing.T) {
+		cfgOK := t.TempDir()
+		bOK := &Bridge{account: "+15551230000", configDir: cfgOK, logger: zerolog.Nop()}
+		recLine := `{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000203001,"dataMessage":{"timestamp":1700000203001,"message":"flush-on-close"}}}`
+		bOK.walMu.Lock()
+		bOK.retainMemoryWALNotificationsLocked("+15551230000", []daemonReceiveNotification{{Line: []byte(recLine)}})
+		bOK.walMu.Unlock()
+
+		if err := bOK.Close(); err != nil {
+			t.Fatalf("Close(writable) = %v, want nil", err)
+		}
+		bOK.walMu.Lock()
+		memAfter := len(bOK.walMemory)
+		bOK.walMu.Unlock()
+		if memAfter != 0 {
+			t.Fatalf("walMemory after Close = %d, want 0", memAfter)
+		}
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		bReload := &Bridge{account: "+15551230000", configDir: cfgOK, store: store, logger: zerolog.Nop()}
+		var replayed []string
+		unreg := bReload.ObserveIngressLine(func(line IngressLine) { replayed = append(replayed, string(line.Line)) })
+		defer unreg()
+		bReload.drainReceiveWAL("+15551230000")
+		if len(replayed) != 1 || !strings.Contains(replayed[0], "flush-on-close") {
+			t.Fatalf("replayed after Close = %v, want [flush-on-close]", replayed)
+		}
+
+		cfgFail := t.TempDir()
+		var logBuf bytes.Buffer
+		bFail := &Bridge{account: "+15551230000", configDir: cfgFail, logger: zerolog.New(&logBuf)}
+		if err := os.MkdirAll(bFail.receiveWALPath(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bFail.walMu.Lock()
+		bFail.retainMemoryWALNotificationsLocked("+15551230000", []daemonReceiveNotification{{Line: []byte(recLine)}})
+		bFail.walMu.Unlock()
+		if err := bFail.Close(); err == nil {
+			t.Fatal("Close(unwritable WAL) = nil, want flush error")
+		}
+		if !strings.Contains(logBuf.String(), "Failed to flush in-memory Signal WAL records") {
+			t.Fatalf("Close log = %q, expected loss warning/error", logBuf.String())
+		}
+	})
+
+	t.Run("P3-3 undeclared-Size non-empty partial file triggers stderr wait", func(t *testing.T) {
+		cfg := t.TempDir()
+		attDir := filepath.Join(cfg, "attachments")
+		if err := os.MkdirAll(attDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(attDir, "partial-nosize.bin"), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rpc := &jsonRPCConn{configDir: cfg}
+		missing := rpc.missingOrIncompleteAttachments([]signalAttachment{{ID: "partial-nosize.bin"}})
+		if !slices.Equal(missing, []string{"partial-nosize.bin"}) {
+			t.Fatalf("missingOrIncompleteAttachments(nil size) = %v, want [partial-nosize.bin]", missing)
+		}
+		exactSize := int64(len("partial"))
+		complete := rpc.missingOrIncompleteAttachments([]signalAttachment{{ID: "partial-nosize.bin", Size: &exactSize}})
+		if len(complete) != 0 {
+			t.Fatalf("missingOrIncompleteAttachments(exact size) = %v, want empty", complete)
+		}
+	})
+
+	t.Run("P3-4 classifySignalSendResult rejects result-only all-NETWORK_FAILURE response", func(t *testing.T) {
+		out := []byte(`{"timestamp":1700000204001,"results":[{"recipientAddress":{"number":"+15557654321"},"type":"NETWORK_FAILURE"}]}`)
+		ts, err := classifySignalSendResult("send Signal message", "parse Signal send", out, nil, false)
+		if err == nil || ts != 0 {
+			t.Fatalf("classifySignalSendResult = (%d, %v), want error", ts, err)
+		}
+		if IsSendNotDispatchedError(err) {
+			t.Fatalf("NETWORK_FAILURE must stay ambiguous, got IsSendNotDispatchedError=true: %v", err)
+		}
+	})
+
+	t.Run("P3-5 daemonStderrTracker excludes JSON lines from StderrText", func(t *testing.T) {
+		tracker := newDaemonStderrTracker()
+		tracker.ingestLine("WARN  AttachmentHelper - Failed to download attachment (att-json), ignoring")
+		tracker.ingestLine("java.io.IOException: failed")
+		tracker.ingestLine(`{"envelope":{"source":"+15551112222","dataMessage":{"message":"secret"}}}`)
+		tracker.ingestLine("ERROR visible failure")
+
+		text := tracker.stderrText()
+		if strings.Contains(text, "secret") || strings.Contains(text, `"envelope"`) {
+			t.Fatalf("stderrText leaked JSON line: %q", text)
+		}
+		if !strings.Contains(text, "ERROR visible failure") {
+			t.Fatalf("stderrText missing real error line: %q", text)
+		}
+		_, env, parseErr := ParseReceiveEnvelope("+15551230000", []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000205001,"dataMessage":{"attachments":[{"id":"att-json.bin"}]}}}`))
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		errs := tracker.takeRecordedForEnvelope(&env)
+		if got := errs["att-json.bin"]; got == "" {
+			t.Fatalf("expected JSON line to still finalize attachment failure, got %#v", errs)
+		}
+	})
+
+	t.Run("P3-6 killDaemonProcessGroupPID skips bare PID when process group absent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX process-group semantics only")
+		}
+		cmd := exec.Command("sleep", "5")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		})
+		// Child shares test process group so -cmd.Process.Pid does not exist (ESRCH);
+		// killDaemonProcessGroupPID must not fall back to bare pid.
+		killDaemonProcessGroupPID(cmd.Process.Pid, true)
+		time.Sleep(30 * time.Millisecond)
+		if !platformIsProcessAlive(cmd.Process.Pid) {
+			t.Fatal("killDaemonProcessGroupPID fell back to bare PID")
 		}
 	})
 }

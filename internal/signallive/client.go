@@ -467,12 +467,14 @@ type Bridge struct {
 	// still surfaces needs_reauth. Reset by a successful probe or an unpair.
 	probeEmptyStreak int
 
-	pairCancel    context.CancelFunc
-	receiveCancel context.CancelFunc
-	receiveToken  uint64
-	groupNames    map[string]string
-	contactByACI  map[string]string
-	historySync   struct {
+	pairCancel     context.CancelFunc
+	receiveCancel  context.CancelFunc
+	receiveToken   uint64
+	groupNames     map[string]string
+	contactByACI   map[string]string
+	groupsLoaded   bool
+	contactsLoaded bool
+	historySync    struct {
 		startedAt             int64
 		lastImportAt          int64
 		importedConversations int
@@ -981,6 +983,8 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.walRetained.Store(false)
 	clear(b.groupNames)
 	clear(b.contactByACI)
+	b.groupsLoaded = false
+	b.contactsLoaded = false
 	b.historySync = struct {
 		startedAt             int64
 		lastImportAt          int64
@@ -1260,7 +1264,7 @@ func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr 
 			return 0, commandNotDispatchedError(sendOp, resultErr, output)
 		}
 		var partial *signalSendRecipientResultsError
-		if !errors.As(resultErr, &partial) || timestampMS <= 0 {
+		if !errors.As(resultErr, &partial) || partial.allRecipientsFailed || timestampMS <= 0 {
 			return 0, commandError(parseOp, resultErr, output)
 		}
 		// Mixed per-recipient results with >=1 SUCCESS: signal-cli exits 0
@@ -1645,6 +1649,25 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 func (b *Bridge) Close() error {
 	b.cancelBackgroundWork(false)
 	b.wg.Wait()
+
+	b.walMu.Lock()
+	defer b.walMu.Unlock()
+	if len(b.walMemory) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(b.configDir) == "" {
+		err := fmt.Errorf("flush %d in-memory Signal WAL record(s) on close: empty config dir", len(b.walMemory))
+		b.logger.Error().Int("lost_records", len(b.walMemory)).Msg("Closing Signal bridge with unpersisted in-memory WAL records; incoming messages lost")
+		return err
+	}
+	path := b.receiveWALPath()
+	if err := appendReceiveWALRecordsLocked(path, b.walMemory); err != nil {
+		b.logger.Error().Err(err).Int("lost_records", len(b.walMemory)).Msg("Failed to flush in-memory Signal WAL records on close; incoming messages lost")
+		return fmt.Errorf("flush %d in-memory Signal WAL record(s) on close: %w", len(b.walMemory), err)
+	}
+	b.logger.Info().Int("flushed_records", len(b.walMemory)).Msg("Flushed in-memory Signal WAL records to disk on close")
+	b.walMemory = nil
+	b.walRetained.Store(true)
 	return nil
 }
 
@@ -2133,6 +2156,30 @@ func (b *Bridge) receiveWALPath() string {
 	return filepath.Join(b.configDir, "signal-receive-wal.ndjson")
 }
 
+func appendReceiveWALRecordsLocked(path string, records []signalReceiveRecoveryRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	for _, record := range records {
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		if _, err := file.Write(append(encoded, '\n')); err != nil {
+			return err
+		}
+	}
+	return file.Sync()
+}
+
 // appendReceiveWALNotifications writes every notification in batch to the WAL
 // and calls Sync before acknowledging/processing, preserving both raw payload
 // lines and receive-time attachment failure causes across crashes.
@@ -2140,43 +2187,26 @@ func appendReceiveWALNotificationsLocked(path, account string, batch []daemonRec
 	if len(batch) == 0 {
 		return false, nil
 	}
-	var nonEmpty []daemonReceiveNotification
-	for _, item := range batch {
-		if len(bytes.TrimSpace(item.Line)) > 0 {
-			nonEmpty = append(nonEmpty, item)
-		}
-	}
-	if len(nonEmpty) == 0 {
-		return false, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return true, err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return true, err
-	}
-	defer file.Close()
 	nowMS := now().UnixMilli()
 	account = normalizeSignalAddress(account)
-	for _, item := range nonEmpty {
+	records := make([]signalReceiveRecoveryRecord, 0, len(batch))
+	for _, item := range batch {
 		line := bytes.TrimSpace(item.Line)
-		record := signalReceiveRecoveryRecord{
+		if len(line) == 0 {
+			continue
+		}
+		records = append(records, signalReceiveRecoveryRecord{
 			TimestampMS:      nowMS,
 			Account:          account,
 			Reason:           "wal",
 			AttachmentErrors: item.AttachmentErrors,
 			Raw:              string(line),
-		}
-		encoded, err := json.Marshal(record)
-		if err != nil {
-			return true, err
-		}
-		if _, err := file.Write(append(encoded, '\n')); err != nil {
-			return true, err
-		}
+		})
 	}
-	return true, file.Sync()
+	if len(records) == 0 {
+		return false, nil
+	}
+	return true, appendReceiveWALRecordsLocked(path, records)
 }
 
 func appendReceiveWALNotifications(path, account string, batch []daemonReceiveNotification) (bool, error) {
@@ -2257,8 +2287,12 @@ func (b *Bridge) retainMemoryWALNotificationsLocked(account string, batch []daem
 }
 
 func (b *Bridge) drainReceiveWALLocked(account string) {
+	type walEntry struct {
+		record     signalReceiveRecoveryRecord
+		fromMemory bool
+	}
 	path := b.receiveWALPath()
-	var records []signalReceiveRecoveryRecord
+	var entries []walEntry
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -2280,25 +2314,29 @@ func (b *Bridge) drainReceiveWALLocked(account string) {
 			if err := json.Unmarshal(line, &record); err != nil {
 				continue
 			}
-			records = append(records, record)
+			entries = append(entries, walEntry{record: record})
 		}
 	}
 	if len(b.walMemory) > 0 {
-		records = append(records, b.walMemory...)
+		for _, record := range b.walMemory {
+			entries = append(entries, walEntry{record: record, fromMemory: true})
+		}
 		b.walMemory = nil
 	}
-	if len(records) == 0 {
+	if len(entries) == 0 {
 		b.walRetained.Store(false)
 		return
 	}
-	rawLines := make([]string, 0, len(records))
-	for _, record := range records {
-		rawLines = append(rawLines, record.Raw)
+	rawLines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		rawLines = append(rawLines, entry.record.Raw)
 	}
 	batchFailures := parseAttachmentDownloadFailures([]byte(strings.Join(rawLines, "\n")))
 	retained := make([]signalReceiveRecoveryRecord, 0)
+	retainedMem := make([]signalReceiveRecoveryRecord, 0)
 	replayed := 0
-	for _, record := range records {
+	for _, entry := range entries {
+		record := entry.record
 		rejectBefore := b.ingressRejected.Load()
 		replayAccount := firstNonEmpty(strings.TrimSpace(record.Account), normalizeSignalAddress(account))
 		failures := batchFailures
@@ -2319,13 +2357,16 @@ func (b *Bridge) drainReceiveWALLocked(account string) {
 				}
 			}
 			retained = append(retained, record)
+			if entry.fromMemory {
+				retainedMem = append(retainedMem, record)
+			}
 		}
 		replayed++
 	}
 	if len(retained) > 0 {
 		if err := rewriteReceiveWALRecordsLocked(path, retained); err != nil {
-			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records — keeping in memory")
-			b.walMemory = retained
+			b.logger.Warn().Err(err).Msg("Failed to checkpoint retained Signal WAL records — keeping memory-only records")
+			b.walMemory = retainedMem
 		}
 		b.walRetained.Store(true)
 	} else {
@@ -3458,14 +3499,18 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 		return cmdErr
 	}
 	groups := parseSignalGroups(output)
-	if len(groups) == 0 {
-		return nil
-	}
 	b.mu.Lock()
+	if b.groupNames == nil {
+		b.groupNames = map[string]string{}
+	}
 	for id, name := range groups {
 		b.groupNames[id] = name
 	}
+	b.groupsLoaded = true
 	b.mu.Unlock()
+	if len(groups) == 0 {
+		return nil
+	}
 
 	count, err := b.store.ConversationCount("signal")
 	if err != nil || count == 0 {
@@ -3560,6 +3605,9 @@ func (b *Bridge) refreshContactsContext(ctx context.Context, account string) err
 		return cmdErr
 	}
 	b.applyContactsOutput(output)
+	b.mu.Lock()
+	b.contactsLoaded = true
+	b.mu.Unlock()
 	return nil
 }
 
@@ -3569,6 +3617,9 @@ func (b *Bridge) applyContactsOutput(output []byte) {
 		return
 	}
 	b.mu.Lock()
+	if b.contactByACI == nil {
+		b.contactByACI = map[string]string{}
+	}
 	for aci, number := range contacts {
 		b.contactByACI[aci] = number
 	}

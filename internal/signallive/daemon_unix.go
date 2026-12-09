@@ -55,13 +55,14 @@ func newDaemonProcessTree() *daemonProcessTree {
 	return &daemonProcessTree{}
 }
 
-func (t *daemonProcessTree) attach(cmd *exec.Cmd) {
+func (t *daemonProcessTree) attach(cmd *exec.Cmd) error {
 	if t == nil || cmd == nil || cmd.Process == nil {
-		return
+		return nil
 	}
 	t.mu.Lock()
 	t.pid = cmd.Process.Pid
 	t.mu.Unlock()
+	return nil
 }
 
 func (t *daemonProcessTree) ensureCleaned(deadline time.Time) {
@@ -182,6 +183,14 @@ func signalDaemonKill(cmd *exec.Cmd, tree *daemonProcessTree) error {
 	return err
 }
 
+func isProcessGroupLeader(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	pgid, err := syscall.Getpgid(pid)
+	return err == nil && pgid == pid
+}
+
 func killDaemonProcessGroupPID(pid int, force bool) {
 	if pid <= 0 {
 		return
@@ -190,8 +199,27 @@ func killDaemonProcessGroupPID(pid int, force bool) {
 	if force {
 		sig = syscall.SIGKILL
 	}
+	_ = syscall.Kill(-pid, sig)
+}
+
+func killOrphanDaemonPID(pid int, groupLeader, force bool) {
+	if pid <= 0 {
+		return
+	}
+	if groupLeader {
+		killDaemonProcessGroupPID(pid, force)
+		return
+	}
+	sig := syscall.SIGTERM
+	if force {
+		sig = syscall.SIGKILL
+	}
 	if err := syscall.Kill(-pid, sig); errors.Is(err, syscall.ESRCH) {
-		_ = syscall.Kill(pid, sig)
+		// Only fall back to bare PID when the orphan was verified to live outside
+		// its own process group; never bare-kill after a leader's group empties.
+		if pgid, pgErr := syscall.Getpgid(pid); pgErr == nil && pgid != pid {
+			_ = syscall.Kill(pid, sig)
+		}
 	}
 }
 

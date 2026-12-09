@@ -133,13 +133,16 @@ func newDaemonProcessTree() *daemonProcessTree {
 	return &daemonProcessTree{}
 }
 
-func (t *daemonProcessTree) attach(cmd *exec.Cmd) {
+func (t *daemonProcessTree) attach(cmd *exec.Cmd) error {
 	if t == nil || cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
-		return
+		return nil
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil || job == 0 {
-		return
+		if err == nil {
+			err = errors.New("CreateJobObject returned null handle")
+		}
+		return fmt.Errorf("create Windows Job Object: %w", err)
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -150,22 +153,23 @@ func (t *daemonProcessTree) attach(cmd *exec.Cmd) {
 		uint32(unsafe.Sizeof(info)),
 	); err != nil {
 		_ = windows.CloseHandle(job)
-		return
+		return fmt.Errorf("configure Windows Job Object: %w", err)
 	}
 	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return
+		return fmt.Errorf("open Windows signal-cli process for Job Object: %w", err)
 	}
 	assignErr := windows.AssignProcessToJobObject(job, proc)
 	_ = windows.CloseHandle(proc)
 	if assignErr != nil {
 		_ = windows.CloseHandle(job)
-		return
+		return fmt.Errorf("assign Windows signal-cli process to Job Object: %w", assignErr)
 	}
 	t.mu.Lock()
 	t.job = job
 	t.mu.Unlock()
+	return nil
 }
 
 func (t *daemonProcessTree) terminate() {
@@ -263,6 +267,12 @@ func signalDaemonKill(cmd *exec.Cmd, tree *daemonProcessTree) error {
 	return err
 }
 
+func isProcessGroupLeader(int) bool { return false }
+
+func isProcessGroupAlive(int) bool { return false }
+
 func killDaemonProcessGroupPID(int, bool) {}
+
+func killOrphanDaemonPID(int, bool, bool) {}
 
 func readProcessCommandLine(context.Context, int) string { return "" }

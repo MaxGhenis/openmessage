@@ -2608,7 +2608,8 @@ communicating via newline-delimited JSON-RPC 2.0 over private
 then calls `subscribeReceive` (scoped to `account`, with periodic safe renewal)
 and processes `receive` notifications in batches alongside concurrent `send`,
 `sendReaction`, `getAttachment` (with offline local-disk cache reads), and
-`sendSyncRequest` RPCs:
+`sendSyncRequest` RPCs (so a custom `signal-cli` wrapper supporting only old
+one-shot CLI commands no longer works):
 
 - signal-cli **caches and acks** each envelope before handling it, downloads
   its attachments **while handling it**, and emits the JSON-RPC notification
