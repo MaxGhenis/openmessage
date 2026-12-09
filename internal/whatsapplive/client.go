@@ -197,10 +197,14 @@ var downloadMediaWithPath = func(cli *whatsmeow.Client, ctx context.Context, dir
 	return cli.DownloadMediaWithPath(ctx, directPath, encFileHash, fileHash, mediaKey, mediaType, mmsType, allowNoHash)
 }
 
+// boundedMediaWriteFile wraps *os.File without embedding it so io.Copy cannot
+// bypass Write bounds via promoted (*os.File).ReadFrom or SyscallConn.
 type boundedMediaWriteFile struct {
-	*os.File
+	file     *os.File
 	maxBytes int64
 }
+
+var _ whatsmeow.File = (*boundedMediaWriteFile)(nil)
 
 func (w *boundedMediaWriteFile) checkBounds(end int64) error {
 	if w.maxBytes > 0 && end > w.maxBytes {
@@ -209,21 +213,68 @@ func (w *boundedMediaWriteFile) checkBounds(end int64) error {
 	return nil
 }
 
+func (w *boundedMediaWriteFile) Read(p []byte) (int, error) {
+	return w.file.Read(p)
+}
+
+func (w *boundedMediaWriteFile) ReadAt(p []byte, off int64) (int, error) {
+	return w.file.ReadAt(p, off)
+}
+
+func (w *boundedMediaWriteFile) Seek(offset int64, whence int) (int64, error) {
+	return w.file.Seek(offset, whence)
+}
+
+func (w *boundedMediaWriteFile) Stat() (os.FileInfo, error) {
+	return w.file.Stat()
+}
+
+func (w *boundedMediaWriteFile) Truncate(size int64) error {
+	if err := w.checkBounds(size); err != nil {
+		return err
+	}
+	return w.file.Truncate(size)
+}
+
 func (w *boundedMediaWriteFile) Write(p []byte) (int, error) {
-	pos, err := w.File.Seek(0, io.SeekCurrent)
+	pos, err := w.file.Seek(0, io.SeekCurrent)
 	if err == nil {
 		if bErr := w.checkBounds(pos + int64(len(p))); bErr != nil {
 			return 0, bErr
 		}
 	}
-	return w.File.Write(p)
+	return w.file.Write(p)
 }
 
 func (w *boundedMediaWriteFile) WriteAt(p []byte, off int64) (int, error) {
 	if bErr := w.checkBounds(off + int64(len(p))); bErr != nil {
 		return 0, bErr
 	}
-	return w.File.WriteAt(p, off)
+	return w.file.WriteAt(p, off)
+}
+
+func (w *boundedMediaWriteFile) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		nr, rErr := r.Read(buf)
+		if nr > 0 {
+			nw, wErr := w.Write(buf[:nr])
+			total += int64(nw)
+			if wErr != nil {
+				return total, wErr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return total, nil
+			}
+			return total, rErr
+		}
+	}
 }
 
 var downloadMediaToFileWithPath = func(cli *whatsmeow.Client, ctx context.Context, directPath string, encFileHash, fileHash, mediaKey []byte, mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool, maxBytes int64) ([]byte, error) {
@@ -236,7 +287,7 @@ var downloadMediaToFileWithPath = func(cli *whatsmeow.Client, ctx context.Contex
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}()
-	bw := &boundedMediaWriteFile{File: tmp, maxBytes: maxBytes}
+	bw := &boundedMediaWriteFile{file: tmp, maxBytes: maxBytes}
 	if err := cli.DownloadMediaWithPathToFile(ctx, directPath, encFileHash, fileHash, mediaKey, mediaType, mmsType, allowNoHash, bw); err != nil {
 		return nil, err
 	}

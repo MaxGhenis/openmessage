@@ -767,3 +767,132 @@ func TestVideoFFmpegCapTransientFailureNotCached(t *testing.T) {
 		t.Fatal("expected second call after recovery to report true (not cached as false)")
 	}
 }
+
+func TestProbeUsesHigherOfAvgAndRFrameRateAndFFmpegOnlyStrictLevel41(t *testing.T) {
+	// 1. VFR 1080p clip averaging 30fps with 60fps peak must surface 60fps so
+	// NeedsTranscode and buildFFmpegCompatArgs enforce Level 4.1 fps=30.
+	binDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(binDir, "ffmpeg")
+	fakeFFprobe := filepath.Join(binDir, "ffprobe")
+	if err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nif [ \"$1\" = \"-v\" ] && [ \"$2\" = \"error\" ] && [ \"$3\" = \"-encoders\" ]; then\n  echo \" V..... libx264\"\n  exit 0\nfi\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeFFprobe, []byte("#!/bin/sh\necho '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\",\"profile\":\"High\",\"level\":41,\"pix_fmt\":\"yuv420p\",\"width\":1920,\"height\":1080,\"avg_frame_rate\":\"30/1\",\"r_frame_rate\":\"60/1\",\"bit_rate\":\"4000000\"}],\"format\":{\"format_name\":\"mov,mp4,m4a,3gp,3g2,mj2\",\"tags\":{\"major_brand\":\"isom\"}}}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mp4File := filepath.Join(t.TempDir(), "vfr.mp4")
+	if err := os.WriteFile(mp4File, []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := probeVideoFile(context.Background(), fakeFFprobe, fakeFFmpeg, "mov,mp4,m4a,3gp,3g2,mj2", mp4File)
+	if err != nil {
+		t.Fatalf("probeVideoFile: %v", err)
+	}
+	if info.VideoFPS != 60 {
+		t.Fatalf("VideoFPS = %v, want 60 (max of avg_frame_rate=30 and r_frame_rate=60)", info.VideoFPS)
+	}
+	need, copyV, _, err := NeedsTranscode(VideoCompatH264, info, "video/mp4")
+	if err != nil || !need || copyV {
+		t.Fatalf("NeedsTranscode(VFR 1080p60) = (%v, %v, %v), want re-encode", need, copyV, err)
+	}
+	args := buildFFmpegCompatArgs("mov,mp4,m4a,3gp,3g2,mj2", mp4File, mp4File+".out.mp4", info, false, false, 10<<20)
+	if !strings.Contains(strings.Join(args, " "), "fps=30") {
+		t.Fatalf("expected fps=30 filter for 1080p VFR clip, args=%v", args)
+	}
+
+	// 2. Host with ffmpeg but no ffprobe: parseFFmpegInspectOutput uses max(fps, tbr),
+	// and strict compat=h264 assumes Level 4.1 on re-encoded output rather than failing 422.
+	parsed, err := parseFFmpegInspectOutput("Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'in.mp4':\n  Metadata:\n    major_brand     : isom\n  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 30 fps, 60 tbr, 4000 kb/s\n")
+	if err != nil || parsed.VideoFPS != 60 {
+		t.Fatalf("parseFFmpegInspectOutput VFR = (%+v, %v), want VideoFPS=60", parsed, err)
+	}
+
+	ffmpegOnlyBin := t.TempDir()
+	ffmpegOnlyPath := filepath.Join(ffmpegOnlyBin, "ffmpeg")
+	srcPayload := []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00")
+	ffmpegOnlyScript := `#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+if [ "$1" = "-hide_banner" ]; then
+  echo "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip':" >&2
+  echo "  Metadata:" >&2
+  echo "    major_brand     : isom" >&2
+  echo "  Stream #0:0: Video: h264 (High), yuv420p, 1280x720, 24 fps, 24 tbr, 800 kb/s" >&2
+  exit 1
+fi
+out=""
+for arg in "$@"; do out="$arg"; done
+printf '\000\000\000\030ftypisom\000\000\002\000isom\000\000\000\000' > "$out"
+exit 0
+`
+	if err := os.WriteFile(ffmpegOnlyPath, []byte(ffmpegOnlyScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegOnlyPath)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", filepath.Join(ffmpegOnlyBin, "missing-ffprobe"))
+	c := NewVideoCompatCache(filepath.Join(t.TempDir(), "ffmpeg-only"))
+	res, err := c.ResolveBytes(context.Background(), srcPayload, HashBytesSHA256(srcPayload), "video/quicktime", VideoCompatH264)
+	if err != nil || res.Passthrough || res.File == nil {
+		t.Fatalf("ffmpeg-only strict ResolveBytes = (%+v, %v), want cached transcoded file", res, err)
+	}
+	_ = res.File.Close()
+}
+
+func TestVideoCompatIncrementalStreamReserveAndCorruptEviction(t *testing.T) {
+	// 1. StoreLegacyRawStream reserves incrementally rather than claiming all MaxCacheBytes upfront.
+	dir := filepath.Join(t.TempDir(), "stream")
+	c := NewVideoCompatCache(dir)
+	c.maxBytes = 1024 * 1024 // 1 MiB
+	if _, err := c.ensureDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedBytes := bytes.Repeat([]byte("P"), 200*1024)
+	pinnedETag := HashBytesSHA256(pinnedBytes)
+	pinnedVK := VariantCacheKey(HashBytesSHA256([]byte("p")), VideoCompatH264, "video/mp4")
+	pinnedBase, _ := publishedMP4FileName(pinnedVK, pinnedETag)
+	if err := os.WriteFile(filepath.Join(dir, pinnedBase), pinnedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinnedRes, ok := c.OpenCached(HashBytesSHA256([]byte("p")), VideoCompatH264, "video/mp4")
+	if !ok || pinnedRes.File == nil {
+		t.Fatal("expected initial OpenCached hit")
+	}
+
+	idleBytes := bytes.Repeat([]byte("I"), 100*1024)
+	idleHash := HashBytesSHA256(idleBytes)
+	idleVK := VariantCacheKey(idleHash, VideoCompatH264, "video/mp4")
+	idleBase, _ := publishedMP4FileName(idleVK, HashBytesSHA256(idleBytes))
+	if err := os.WriteFile(filepath.Join(dir, idleBase), idleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream 128 KiB: succeeds while 200 KiB is pinned AND leaves 100 KiB idle file intact.
+	streamPrefix := bytes.Repeat([]byte("S"), 32*1024)
+	streamRest := bytes.Repeat([]byte("R"), 96*1024)
+	if _, sz, err := c.StoreLegacyRawStream(context.Background(), streamPrefix, bytes.NewReader(streamRest)); err != nil || sz != 128*1024 {
+		t.Fatalf("StoreLegacyRawStream = (%d, %v), want 128 KiB success", sz, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, idleBase)); err != nil {
+		t.Fatalf("expected idle cached file to survive bounded incremental stream, stat err=%v", err)
+	}
+	_ = pinnedRes.File.Close()
+
+	// 2. Corrupt cached MP4 is deleted on warm discovery so subsequent rebuild replaces it cleanly.
+	corruptVK := VariantCacheKey(HashBytesSHA256([]byte("corrupt-src")), VideoCompatH264, "video/mp4")
+	goodPayload := []byte("valid-h264-output")
+	goodETag := HashBytesSHA256(goodPayload)
+	corruptBase, _ := publishedMP4FileName(corruptVK, goodETag)
+	if err := os.WriteFile(filepath.Join(dir, corruptBase), []byte("corrupted-bytes!!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	freshCache := NewVideoCompatCache(dir)
+	if res, hit := freshCache.OpenCached(HashBytesSHA256([]byte("corrupt-src")), VideoCompatH264, "video/mp4"); hit || res.File != nil {
+		t.Fatalf("expected corrupt MP4 miss, got hit=%v", hit)
+	}
+	if _, err := os.Stat(filepath.Join(dir, corruptBase)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected corrupt cached MP4 deleted during discovery, stat err=%v", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2837,4 +2838,28 @@ func uint64Ptr(value uint64) *uint64 {
 
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+func TestBoundedMediaWriteFileEnforcesCapAcrossCopyWriteAtAndTruncate(t *testing.T) {
+	f, err := os.CreateTemp("", "wa-bounded-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := f.Name()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	bw := &boundedMediaWriteFile{file: f, maxBytes: 10}
+	// io.Copy routes through ReadFrom -> Write and must stop at maxBytes with media.ErrTooLarge.
+	if _, err := io.Copy(bw, bytes.NewReader(bytes.Repeat([]byte("x"), 25))); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("io.Copy oversized error = %v, want media.ErrTooLarge", err)
+	}
+	if _, err := bw.WriteAt([]byte("123456"), 8); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("WriteAt oversized error = %v, want media.ErrTooLarge", err)
+	}
+	if err := bw.Truncate(11); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("Truncate oversized error = %v, want media.ErrTooLarge", err)
+	}
 }

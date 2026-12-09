@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -470,6 +471,63 @@ func TestWebCompatWhatsAppSignalContextCapsAndStoreLegacyStreamRange(t *testing.
 		t.Fatalf("LookupLegacyRef(oversize stream) = (%+v, %v)", pinned, ok)
 	}
 	_ = pinned.File.Close()
+}
+
+func TestWebCompatAutoOversizeLegacyAndSeekableRangeFallback(t *testing.T) {
+	// 1. WhatsApp & Signal in compat=auto exceeding 128 MiB cap serve the original
+	// payload cleanly with Range support rather than HTTP 500.
+	rawClip := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("Z"), 64)...)
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "compat-oversize"),
+		DownloadWhatsAppMediaContext: func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+			if maxBytes > 0 {
+				return nil, "", media.ErrTooLarge
+			}
+			return rawClip, "video/mp4", nil
+		},
+		DownloadSignalMediaContext: func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+			if maxBytes > 0 {
+				return nil, "", media.ErrTooLarge
+			}
+			return rawClip, "video/mp4", nil
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c2", Name: "AutoOversize", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*db.Message{
+		{MessageID: "m-wa-auto", ConversationID: "c2", MediaID: "wa:auto", SourcePlatform: "whatsapp", MimeType: "video/mp4", TimestampMS: 1},
+		{MessageID: "m-sig-auto", ConversationID: "c2", MediaID: "signalatt:auto", SourcePlatform: "signal", MimeType: "video/mp4", TimestampMS: 2},
+	} {
+		if err := ts.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, id := range []string{"m-wa-auto", "m-sig-auto"} {
+		resp := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/"+id+"?compat=auto", nil, nil)
+		if resp.Code != http.StatusOK || !bytes.Equal(resp.Body.Bytes(), rawClip) {
+			t.Fatalf("%s compat=auto = status %d len %d, want 200 len %d (body=%s)", id, resp.Code, resp.Body.Len(), len(rawClip), resp.Body.String())
+		}
+		rng := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/"+id+"?compat=auto", nil, http.Header{"Range": []string{"bytes=4-7"}})
+		if rng.Code != http.StatusPartialContent || rng.Header().Get("Accept-Ranges") != "bytes" || !bytes.Equal(rng.Body.Bytes(), rawClip[4:8]) {
+			t.Fatalf("%s compat=auto range = status %d accept=%q body=%q", id, rng.Code, rng.Header().Get("Accept-Ranges"), rng.Body.Bytes())
+		}
+	}
+
+	// 2. serveSeekableOversizeStream serves prefix+remainder with Accept-Ranges: bytes and 206.
+	prefix := rawClip[:20]
+	rest := rawClip[20:]
+	req, err := http.NewRequest(http.MethodGet, "/api/media/m-gm-big?compat=auto", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=16-23")
+	rec := httptest.NewRecorder()
+	serveSeekableOversizeStream(rec, req, prefix, bytes.NewReader(rest), "video/mp4")
+	if rec.Code != http.StatusPartialContent || rec.Header().Get("Accept-Ranges") != "bytes" || !bytes.Equal(rec.Body.Bytes(), rawClip[16:24]) {
+		t.Fatalf("serveSeekableOversizeStream = status %d accept=%q body=%q", rec.Code, rec.Header().Get("Accept-Ranges"), rec.Body.Bytes())
+	}
 }
 
 var _ = media.VideoCompatAuto
