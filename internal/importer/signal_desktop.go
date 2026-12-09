@@ -423,52 +423,33 @@ func (s *SignalDesktop) exportDesktopArchive(supportDir, dbPath string, sinceMS 
 	}
 	defer cleanup()
 
-	dbFile, _, err := openRegularFile(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("open Signal Desktop database %s: %w", dbPath, err)
-	}
-	_ = dbFile.Close()
-
 	ctx, cancel := context.WithTimeout(context.Background(), signalDesktopHelperTimeout)
 	defer cancel()
 
-	sinceArg := strconv.FormatInt(sinceMS, 10)
-	output, directErr := runSignalDesktopHelper(
+	// @signalapp/sqlcipher's native databaseOpen hardcodes SQLITE_OPEN_READWRITE|CREATE
+	// and ignores read-only flags/URIs, so closing the live archive can checkpoint
+	// and delete source -wal/-shm files. Always export from an isolated snapshot copy.
+	snapDBPath, cleanupDB, err := snapshotSQLiteFiles(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupDB()
+
+	output, err := runSignalDesktopHelper(
 		ctx,
 		helperPath,
 		nodePath,
 		sqlKey,
-		dbPath,
+		snapDBPath,
 		"--key-stdin",
 		addonPath,
-		sinceArg,
+		strconv.FormatInt(sinceMS, 10),
 	)
-	if directErr != nil {
+	if err != nil {
 		// Never put stdout in the error: it is the export, every message
 		// body in it, and import_messages hands errors to the model
 		// verbatim, without the untrusted-content preamble.
-		if ctx.Err() != nil || !shouldFallbackToSignalSnapshot(directErr) {
-			return nil, fmt.Errorf("export Signal Desktop archive: %w%s", directErr, signalDesktopHelperStderr(directErr))
-		}
-		snapDBPath, cleanupDB, snapErr := snapshotSQLiteFiles(ctx, dbPath)
-		if snapErr != nil {
-			return nil, fmt.Errorf("export Signal Desktop archive: %w%s (snapshot fallback failed: %v)", directErr, signalDesktopHelperStderr(directErr), snapErr)
-		}
-		defer cleanupDB()
-
-		output, err = runSignalDesktopHelper(
-			ctx,
-			helperPath,
-			nodePath,
-			sqlKey,
-			snapDBPath,
-			"--key-stdin",
-			addonPath,
-			sinceArg,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("export Signal Desktop archive: %w%s", err, signalDesktopHelperStderr(err))
-		}
+		return nil, fmt.Errorf("export Signal Desktop archive: %w%s", err, signalDesktopHelperStderr(err))
 	}
 
 	var exported signalDesktopExport
@@ -501,32 +482,6 @@ func signalDesktopHelperStderr(err error) string {
 		stderr = stderr[:cut] + "…"
 	}
 	return ": " + stderr
-}
-
-func shouldFallbackToSignalSnapshot(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(strings.TrimSpace(err.Error() + " " + signalDesktopHelperStderr(err)))
-	for _, needle := range []string{
-		"database is locked",
-		"database table is locked",
-		"sqlite_busy",
-		"sqlite_locked",
-		"sqlite_protocol",
-		"sqlite_readonly",
-		"sqlite_ioerr",
-		"sqlite_cantopen",
-		"locking protocol",
-		"disk i/o error",
-		"readonly database",
-		"unable to open database",
-	} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, byServiceID, byE164 map[string]signalDesktopIdentity) (string, *db.Conversation, bool) {
