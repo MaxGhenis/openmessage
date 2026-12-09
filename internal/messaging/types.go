@@ -130,7 +130,12 @@ type UncorrelatedEcho struct {
 	RemoteConversationID string
 	RemoteMessageID      string
 	Body                 string
-	SeenAt               time.Time
+	// Media is whether the frame carries an attachment, and MIME is that
+	// attachment's type (empty when it names none): a send is never paired
+	// with an echo whose attachment is of another kind.
+	Media  bool
+	MIME   string
+	SeenAt time.Time
 	// OccurredAt is the phone's stamp on the message.
 	OccurredAt time.Time
 }
