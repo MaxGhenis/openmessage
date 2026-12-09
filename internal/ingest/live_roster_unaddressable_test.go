@@ -395,26 +395,23 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		oldGroup := h.conversation(t, "lr-reused")
 
 		// Phone restore reuses wire lr-reused for {Ada, Bea}, first arriving with Bea numberless.
-		h.liveConversation(t, lrWith(
+		incomplete := lrWith(
 			hwtConversation("lr-reused", "Ada & Bea", true, hwtAda),
 			lrNumberless("Bea", false, "8"),
-		))
+		)
+		h.liveConversation(t, incomplete)
 		h.pump(t)
+		if counts := h.counts(); counts.Quarantined != 0 || counts.RemoteRebinds != 0 {
+			t.Fatalf("counters = %+v, want 0 quarantined and 0 rebinds", counts)
+		}
 		// Must not add Ada into {Karl, Shoshana}'s roster.
 		if got := h.peers(t, oldGroup.ConversationID); !reflect.DeepEqual(got, []string{hwtKarl, hwtShoshana}) {
 			t.Fatalf("old group peers after disjoint incomplete snapshot = %v, want {Karl, Shoshana} untouched", got)
 		}
-		// Send-target check against the real remote {Ada, Bea} must contradict and block sends.
-		ref := bridge.ConversationRef{
-			RemoteID: "lr-reused",
-			Kind:     string(sqlite.ConversationKindGroup),
-			Peers: []bridge.IdentityRef{
-				{Kind: "e164", Canonical: hwtKarl},
-				{Kind: "e164", Canonical: hwtShoshana},
-			},
-		}
-		check := CheckGoogleSendTarget(i01AccountID, ref, hwtConversation("lr-reused", "Ada & Bea", true, hwtAda, hwtBea))
-		if !check.Contradicts {
+		// The send ref comes from what ingest stored after the incomplete
+		// snapshot, and the phone's lookup at send time returns that same
+		// incomplete snapshot: the check must contradict and block the send.
+		if check := CheckGoogleSendTarget(i01AccountID, lrSendRef(t, h, "lr-reused"), incomplete); !check.Contradicts {
 			t.Fatalf("CheckGoogleSendTarget = %+v, want Contradicts=true to prevent wrong-group send", check)
 		}
 
@@ -430,6 +427,12 @@ func TestLiveSnapshotWithUnaddressableEntriesKeepsTheMembersTheyMayBe(t *testing
 		}
 		if got := h.peers(t, newGroup.ConversationID); !reflect.DeepEqual(got, []string{hwtBea, hwtAda}) {
 			t.Fatalf("new group peers = %v, want {Bea, Ada}", got)
+		}
+		if _, err := h.messages.GetMessageByRemote(context.Background(), i01AccountID, oldGroup.ConversationID, "m-old-1"); err != nil {
+			t.Fatalf("m-old-1 not in the displaced old group %s: %v", oldGroup.ConversationID, err)
+		}
+		if _, err := h.messages.GetMessageByRemote(context.Background(), i01AccountID, newGroup.ConversationID, "m-old-1"); !errors.Is(err, sqlite.ErrNotFound) {
+			t.Fatalf("GetMessageByRemote(new group, m-old-1) error = %v, want ErrNotFound", err)
 		}
 	})
 
