@@ -1,14 +1,17 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -18,51 +21,193 @@ const (
 	serverTypingRefreshInterval = 2500 * time.Millisecond
 	maxConcurrentTypingDispatch = 16
 	typingCancelHandoffWait     = 150 * time.Millisecond
+	typingDrainWait             = 2 * time.Second
+	typingClearStopTimeout      = 750 * time.Millisecond
+	typingTargetRetention       = 60 * time.Second
 )
+
+type inFlightTypingLease struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	typing bool
+}
 
 type typingTargetState struct {
 	active           bool
 	activeTyping     bool
+	activeCanceled   bool
 	cancelActive     context.CancelFunc
 	done             chan struct{}
+	waiters          int
+	latestSeq        uint64
 	lastDelivered    bool
 	lastTyping       bool
 	lastDispatchedAt time.Time
+	lastActivityAt   time.Time
+	lastReq          app.TypingTargetRequest
 }
 
 type typingDispatchCoordinator struct {
 	mu        sync.Mutex
 	nextID    uint64
+	nextSeq   uint64
 	epoch     uint64
-	inFlight  map[uint64]context.CancelFunc
+	inFlight  map[uint64]inFlightTypingLease
 	perTarget map[string]*typingTargetState
 	sem       chan struct{}
 }
 
 func newTypingDispatchCoordinator() *typingDispatchCoordinator {
 	return &typingDispatchCoordinator{
-		inFlight:  make(map[uint64]context.CancelFunc),
+		inFlight:  make(map[uint64]inFlightTypingLease),
 		perTarget: make(map[string]*typingTargetState),
 		sem:       make(chan struct{}, maxConcurrentTypingDispatch),
 	}
 }
 
-func (c *typingDispatchCoordinator) CancelAll() {
+func shouldRetainTargetState(entry *typingTargetState, now time.Time) bool {
+	if entry == nil {
+		return false
+	}
+	if entry.active || entry.waiters > 0 {
+		return true
+	}
+	if entry.lastDelivered && entry.lastTyping && !entry.lastDispatchedAt.IsZero() && now.Sub(entry.lastDispatchedAt) < typingTargetRetention {
+		return true
+	}
+	return false
+}
+
+func (c *typingDispatchCoordinator) pruneTargetIfIdleLocked(targetKey string, entry *typingTargetState, now time.Time) {
+	if entry != nil && c.perTarget[targetKey] == entry && !shouldRetainTargetState(entry, now) {
+		delete(c.perTarget, targetKey)
+	}
+}
+
+func (c *typingDispatchCoordinator) pruneStaleTargetsLocked(now time.Time) {
+	if len(c.perTarget) <= 64 {
+		return
+	}
+	for key, entry := range c.perTarget {
+		if !shouldRetainTargetState(entry, now) {
+			delete(c.perTarget, key)
+		}
+	}
+}
+
+// CancelAll bumps the dispatch epoch, cancels active start dispatches, drains
+// in-flight leases before returning, and returns targets that may still have an
+// active typing indicator so the caller can send server-side clearing stops.
+func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingTargetRequest {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	c.mu.Lock()
 	c.epoch++
-	for id, cancel := range c.inFlight {
-		cancel()
-		delete(c.inFlight, id)
+	activeStartReqs := make(map[string]app.TypingTargetRequest)
+	startDones := make([]chan struct{}, 0, len(c.inFlight))
+	seenDones := make(map[chan struct{}]struct{}, len(c.inFlight))
+	type stopWaiter struct {
+		done   chan struct{}
+		cancel context.CancelFunc
 	}
-	for _, entry := range c.perTarget {
-		if entry.cancelActive != nil {
-			entry.cancelActive()
+	var stopWaiters []stopWaiter
+
+	for key, entry := range c.perTarget {
+		if !entry.active || entry.done == nil {
+			continue
+		}
+		entry.activeCanceled = true
+		if entry.activeTyping {
+			if strings.TrimSpace(entry.lastReq.RemoteID) != "" {
+				activeStartReqs[key] = entry.lastReq
+			}
+			if entry.cancelActive != nil {
+				entry.cancelActive()
+			}
+			startDones = append(startDones, entry.done)
+			seenDones[entry.done] = struct{}{}
+		} else {
+			stopWaiters = append(stopWaiters, stopWaiter{
+				done:   entry.done,
+				cancel: entry.cancelActive,
+			})
+			seenDones[entry.done] = struct{}{}
+		}
+	}
+	for _, lf := range c.inFlight {
+		if _, seen := seenDones[lf.done]; seen {
+			continue
+		}
+		if lf.typing {
+			lf.cancel()
+			if lf.done != nil {
+				startDones = append(startDones, lf.done)
+			}
+		} else if lf.done != nil {
+			stopWaiters = append(stopWaiters, stopWaiter{
+				done:   lf.done,
+				cancel: lf.cancel,
+			})
+		}
+	}
+	c.mu.Unlock()
+
+	drainCtx, drainCancel := context.WithTimeout(ctx, typingDrainWait)
+	defer drainCancel()
+
+	for _, done := range startDones {
+		select {
+		case <-done:
+		case <-drainCtx.Done():
+		}
+	}
+	for _, sw := range stopWaiters {
+		timer := time.NewTimer(typingCancelHandoffWait)
+		select {
+		case <-sw.done:
+			timer.Stop()
+		case <-timer.C:
+			if sw.cancel != nil {
+				sw.cancel()
+			}
+			select {
+			case <-sw.done:
+			case <-drainCtx.Done():
+			}
+		case <-drainCtx.Done():
+			timer.Stop()
+			if sw.cancel != nil {
+				sw.cancel()
+			}
+		}
+	}
+
+	c.mu.Lock()
+	clearTargets := make([]app.TypingTargetRequest, 0, len(activeStartReqs))
+	addedKeys := make(map[string]struct{}, len(activeStartReqs))
+	for key, req := range activeStartReqs {
+		req.Typing = false
+		clearTargets = append(clearTargets, req)
+		addedKeys[key] = struct{}{}
+	}
+	for key, entry := range c.perTarget {
+		if _, already := addedKeys[key]; !already && entry.lastDelivered && entry.lastTyping && strings.TrimSpace(entry.lastReq.RemoteID) != "" {
+			req := entry.lastReq
+			req.Typing = false
+			clearTargets = append(clearTargets, req)
 		}
 		entry.lastDelivered = false
 		entry.lastTyping = false
 		entry.lastDispatchedAt = time.Time{}
+		entry.lastReq = app.TypingTargetRequest{}
+		if !entry.active && entry.waiters == 0 {
+			delete(c.perTarget, key)
+		}
 	}
 	c.mu.Unlock()
+	return clearTargets
 }
 
 type typingDispatchLease struct {
@@ -81,43 +226,78 @@ func (c *typingDispatchCoordinator) currentEpoch() uint64 {
 func (c *typingDispatchCoordinator) acquire(
 	parent context.Context,
 	targetKey string,
-	typing bool,
+	req app.TypingTargetRequest,
 	expectedEpoch uint64,
 ) (lease typingDispatchLease, skipReason string) {
+	typing := req.Typing
+	c.mu.Lock()
+	if c.epoch != expectedEpoch {
+		c.mu.Unlock()
+		return typingDispatchLease{}, "disabled"
+	}
+	now := time.Now()
+	entry := c.perTarget[targetKey]
+	if entry == nil {
+		entry = &typingTargetState{}
+		c.perTarget[targetKey] = entry
+	}
+	c.nextSeq++
+	mySeq := c.nextSeq
+	entry.latestSeq = mySeq
+	entry.lastActivityAt = now
+
 	for {
-		c.mu.Lock()
+		now = time.Now()
 		if c.epoch != expectedEpoch {
+			c.pruneTargetIfIdleLocked(targetKey, entry, now)
 			c.mu.Unlock()
 			return typingDispatchLease{}, "disabled"
 		}
-		entry := c.perTarget[targetKey]
-		if entry != nil && entry.active {
-			if typing == entry.activeTyping {
+		if mySeq < entry.latestSeq {
+			c.pruneTargetIfIdleLocked(targetKey, entry, now)
+			c.mu.Unlock()
+			return typingDispatchLease{}, "superseded"
+		}
+		if entry.active {
+			if !entry.activeCanceled && typing == entry.activeTyping {
 				c.mu.Unlock()
 				return typingDispatchLease{}, "coalesced"
 			}
-			// A newer stop supersedes an in-flight start for the same conversation.
-			if entry.cancelActive != nil {
-				entry.cancelActive()
+			// Cancel an active lease only once when superseded by an opposite state;
+			// waiters for a newer state sleep together and resolve strictly by latestSeq.
+			if typing != entry.activeTyping && !entry.activeCanceled {
+				entry.activeCanceled = true
+				if entry.cancelActive != nil {
+					entry.cancelActive()
+				}
 			}
 			waitDone := entry.done
+			entry.waiters++
 			c.mu.Unlock()
 
 			timer := time.NewTimer(typingCancelHandoffWait)
+			var waitReason string
 			select {
 			case <-waitDone:
 				timer.Stop()
 			case <-parent.Done():
 				timer.Stop()
-				return typingDispatchLease{}, "cancelled"
+				waitReason = "cancelled"
 			case <-timer.C:
-				return typingDispatchLease{}, "busy"
+				waitReason = "busy"
+			}
+
+			c.mu.Lock()
+			entry.waiters--
+			if waitReason != "" {
+				c.pruneTargetIfIdleLocked(targetKey, entry, time.Now())
+				c.mu.Unlock()
+				return typingDispatchLease{}, waitReason
 			}
 			continue
 		}
 
-		now := time.Now()
-		if typing && entry != nil && entry.lastDelivered && entry.lastTyping && now.Sub(entry.lastDispatchedAt) < serverTypingRefreshInterval {
+		if typing && entry.lastDelivered && entry.lastTyping && now.Sub(entry.lastDispatchedAt) < serverTypingRefreshInterval {
 			c.mu.Unlock()
 			return typingDispatchLease{}, "rate_limited"
 		}
@@ -125,23 +305,28 @@ func (c *typingDispatchCoordinator) acquire(
 		select {
 		case c.sem <- struct{}{}:
 		default:
+			c.pruneTargetIfIdleLocked(targetKey, entry, now)
 			c.mu.Unlock()
 			return typingDispatchLease{}, "busy"
 		}
 
-		if entry == nil {
-			entry = &typingTargetState{}
-			c.perTarget[targetKey] = entry
-		}
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		c.nextID++
 		id := c.nextID
 		done := make(chan struct{})
 		entry.active = true
 		entry.activeTyping = typing
+		entry.activeCanceled = false
 		entry.cancelActive = cancel
 		entry.done = done
-		c.inFlight[id] = cancel
+		entry.lastReq = req
+		entry.lastActivityAt = now
+		c.inFlight[id] = inFlightTypingLease{
+			cancel: cancel,
+			done:   done,
+			typing: typing,
+		}
+		c.pruneStaleTargetsLocked(now)
 		c.mu.Unlock()
 
 		var once sync.Once
@@ -153,19 +338,27 @@ func (c *typingDispatchCoordinator) acquire(
 					cancel()
 					c.mu.Lock()
 					delete(c.inFlight, id)
+					doneNow := time.Now()
 					if entry.done == done {
 						entry.active = false
+						entry.activeCanceled = false
 						entry.cancelActive = nil
 						entry.done = nil
-						if delivered && c.epoch == expectedEpoch {
+						entry.lastActivityAt = doneNow
+						if delivered && (c.epoch == expectedEpoch || !typing) {
 							entry.lastDelivered = true
 							entry.lastTyping = typing
-							entry.lastDispatchedAt = time.Now()
+							entry.lastDispatchedAt = doneNow
+							entry.lastReq = req
 						}
 					}
-					close(done)
-					c.mu.Unlock()
+					// Free the semaphore slot before waking waiters on done so a
+					// woken waiter can immediately claim capacity cleanly.
 					<-c.sem
+					close(done)
+					c.pruneTargetIfIdleLocked(targetKey, entry, doneNow)
+					c.pruneStaleTargetsLocked(doneNow)
+					c.mu.Unlock()
 				})
 			},
 		}, ""
@@ -174,13 +367,24 @@ func (c *typingDispatchCoordinator) acquire(
 
 func decodeBoundedControlJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxControlJSONBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			httpError(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return false
 		}
 		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		httpError(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		httpError(w, "invalid JSON: unexpected trailing data", http.StatusBadRequest)
 		return false
 	}
 	return true

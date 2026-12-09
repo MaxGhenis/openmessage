@@ -16,7 +16,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
 
-const googleTypingMetaTTL = 5 * time.Minute
+const googleTypingMetaTTL = 30 * time.Second
 
 // TypingSkipError reports that an outbound typing dispatch was intentionally
 // skipped without hitting a transport error (e.g., unsupported, disabled,
@@ -67,23 +67,15 @@ type googleTypingCache struct {
 }
 
 var (
-	getGoogleConversationForTyping = func(ctx context.Context, a *App, conversationID string) (*gmproto.Conversation, error) {
-		if a == nil || !a.Connected.Load() {
-			return nil, &TypingSkipError{Reason: "not_connected"}
-		}
-		cli := a.GetClient()
-		if cli == nil || cli.GM == nil {
+	getGoogleConversationForTyping = func(ctx context.Context, a *App, cli *client.Client, conversationID string) (*gmproto.Conversation, error) {
+		if a == nil || !a.Connected.Load() || cli == nil || cli.GM == nil {
 			return nil, &TypingSkipError{Reason: "not_connected"}
 		}
 		return cli.GM.GetConversation(ctx, conversationID)
 	}
 
-	sendGoogleTyping = func(ctx context.Context, a *App, conversationID string, sim *gmproto.SIMPayload) error {
-		if a == nil || !a.Connected.Load() {
-			return &TypingSkipError{Reason: "not_connected"}
-		}
-		cli := a.GetClient()
-		if cli == nil || cli.GM == nil {
+	sendGoogleTyping = func(ctx context.Context, a *App, cli *client.Client, conversationID string, sim *gmproto.SIMPayload) error {
+		if a == nil || !a.Connected.Load() || cli == nil || cli.GM == nil {
 			return &TypingSkipError{Reason: "not_connected"}
 		}
 		return cli.GM.SetTyping(ctx, conversationID, sim)
@@ -129,13 +121,24 @@ func (a *App) emitLegacyTypingChange(conversationID, senderName, senderNumber st
 	a.emitTypingState(conversationID, senderName, senderNumber, typing, "")
 }
 
-func (a *App) bumpGoogleTypingGeneration() uint64 {
+func (a *App) bumpGoogleTypingGenerationLocked() uint64 {
 	if a == nil {
 		return 0
 	}
 	next := a.googleClientVersion.Add(1)
 	a.invalidateGoogleTypingMeta()
 	return next
+}
+
+func (a *App) googleTypingClientSnapshot() (*client.Client, uint64) {
+	if a == nil {
+		return nil, 0
+	}
+	a.clientMu.RLock()
+	cli := a.Client
+	ver := a.googleClientVersion.Load()
+	a.clientMu.RUnlock()
+	return cli, ver
 }
 
 func (a *App) invalidateGoogleTypingMeta() {
@@ -162,7 +165,8 @@ func (a *App) SetGoogleConversationMeta(conversationID string, isRCS bool, sim *
 	if a == nil {
 		return
 	}
-	a.setGoogleConversationMeta(conversationID, "", a.googleClientVersion.Load(), isRCS, sim, false)
+	_, clientVer := a.googleTypingClientSnapshot()
+	a.setGoogleConversationMeta(conversationID, "", clientVer, isRCS, sim, false)
 }
 
 func (a *App) setGoogleConversationMeta(
@@ -263,6 +267,18 @@ func (a *App) SendTypingPlatform(ctx context.Context, platform, conversationID s
 // SendTypingTarget transmits an outbound typing notification while verifying
 // opt-out state, current Google client generation, and bound remote roster.
 func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) error {
+	return a.sendTypingTarget(ctx, req, false)
+}
+
+// ClearTypingTarget transmits an explicit typing=false clearing stop even
+// right after the opt-out setting has been disabled so in-progress indicators
+// do not remain lit on peers.
+func (a *App) ClearTypingTarget(ctx context.Context, req TypingTargetRequest) error {
+	req.Typing = false
+	return a.sendTypingTarget(ctx, req, true)
+}
+
+func (a *App) sendTypingTarget(ctx context.Context, req TypingTargetRequest, allowStopWhenDisabled bool) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
 	}
@@ -279,7 +295,7 @@ func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !a.typingIndicatorsAllowed() {
+	if (!allowStopWhenDisabled || req.Typing) && !a.typingIndicatorsAllowed() {
 		return &TypingSkipError{Reason: "disabled"}
 	}
 
@@ -297,11 +313,16 @@ func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) err
 			// relies on server-side expiry or message delivery to clear state.
 			return &TypingSkipError{Reason: "unsupported"}
 		}
-		clientVer := a.googleClientVersion.Load()
+		cli, clientVer := a.googleTypingClientSnapshot()
 		requireRosterCheck := strings.TrimSpace(req.Conversation.Kind) != "" && len(req.Conversation.Peers) > 0
-		isRCS, sim, ok := a.cachedGoogleTypingMeta(id, req.AccountID, clientVer, requireRosterCheck)
+		var isRCS bool
+		var sim *gmproto.SIMPayload
+		var ok bool
+		if !requireRosterCheck {
+			isRCS, sim, ok = a.cachedGoogleTypingMeta(id, req.AccountID, clientVer, false)
+		}
 		if !ok {
-			gmConv, err := getGoogleConversationForTyping(ctx, a, id)
+			gmConv, err := getGoogleConversationForTyping(ctx, a, cli, id)
 			if err != nil {
 				return err
 			}
@@ -311,7 +332,8 @@ func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) err
 			if !a.typingIndicatorsAllowed() {
 				return &TypingSkipError{Reason: "disabled"}
 			}
-			if a.googleClientVersion.Load() != clientVer {
+			latestCli, currentVer := a.googleTypingClientSnapshot()
+			if currentVer != clientVer || latestCli != cli {
 				return &TypingSkipError{Reason: "not_connected"}
 			}
 			if requireRosterCheck {
@@ -326,7 +348,9 @@ func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) err
 			}
 			isRCS = client.IsRCSConversation(gmConv)
 			_, sim = client.ExtractSIMAndParticipant(gmConv)
-			a.setGoogleConversationMeta(id, req.AccountID, clientVer, isRCS, sim, requireRosterCheck)
+			if !requireRosterCheck {
+				a.setGoogleConversationMeta(id, req.AccountID, clientVer, isRCS, sim, false)
+			}
 		}
 		if !isRCS {
 			return &TypingSkipError{Reason: "unsupported"}
@@ -337,10 +361,11 @@ func (a *App) SendTypingTarget(ctx context.Context, req TypingTargetRequest) err
 		if !a.typingIndicatorsAllowed() {
 			return &TypingSkipError{Reason: "disabled"}
 		}
-		if a.googleClientVersion.Load() != clientVer {
+		sendCli, currentVer := a.googleTypingClientSnapshot()
+		if currentVer != clientVer || sendCli != cli {
 			return &TypingSkipError{Reason: "not_connected"}
 		}
-		return sendGoogleTyping(ctx, a, id, sim)
+		return sendGoogleTyping(ctx, a, sendCli, id, sim)
 	default:
 		return fmt.Errorf("unsupported typing platform %q", req.Platform)
 	}

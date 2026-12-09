@@ -162,6 +162,7 @@ type APIOptions struct {
 	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendTyping                          func(ctx context.Context, platform, conversationID string, typing bool) error
 	SendTypingTarget                    func(ctx context.Context, req app.TypingTargetRequest) error
+	ClearTypingTarget                   func(ctx context.Context, req app.TypingTargetRequest) error
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -3346,7 +3347,35 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					return
 				}
 				if !*req.SendTypingIndicators {
-					typingCoord.CancelAll()
+					clearTargets := typingCoord.CancelAll(r.Context())
+					for _, targetReq := range clearTargets {
+						stillEnabled, checkErr := store.SendTypingIndicatorsEnabled()
+						if checkErr != nil || stillEnabled {
+							break
+						}
+						targetReq.Typing = false
+						clearCtx, clearCancel := context.WithTimeout(r.Context(), typingClearStopTimeout)
+						var clearErr error
+						switch {
+						case opts.ClearTypingTarget != nil:
+							clearErr = opts.ClearTypingTarget(clearCtx, targetReq)
+						case opts.SendTypingTarget != nil:
+							clearErr = opts.SendTypingTarget(clearCtx, targetReq)
+						case opts.SendTyping != nil:
+							clearErr = opts.SendTyping(clearCtx, targetReq.Platform, targetReq.RemoteID, false)
+						}
+						clearCancel()
+						if clearErr != nil {
+							if _, skipped := typingSkipReasonFromError(clearErr); !skipped {
+								logger.Debug().
+									Err(clearErr).
+									Str("conversation_id", targetReq.ConversationID).
+									Str("target_id", targetReq.RemoteID).
+									Str("platform", targetReq.Platform).
+									Msg("Best-effort opt-out typing clear failed")
+							}
+						}
+					}
 				}
 			}
 			enabled, err := store.SendTypingIndicatorsEnabled()
@@ -3479,31 +3508,54 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		lease, acquireSkip := typingCoord.acquire(r.Context(), targetKey, req.Typing, epoch)
-		if acquireSkip != "" {
-			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": acquireSkip})
-			return
-		}
+		var lease typingDispatchLease
+		var leaseAcquired bool
 		delivered := false
 		defer func() {
-			lease.finish(delivered)
+			if leaseAcquired {
+				lease.finish(delivered)
+			}
 		}()
 
-		// Re-check opt-out fence and conversation eligibility after acquiring the
-		// per-target slot so concurrent settings opt-out or archive/displacement wins.
-		enabled, err = store.SendTypingIndicatorsEnabled()
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
-			return
-		}
-		if !enabled || typingCoord.currentEpoch() != lease.epoch {
-			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
-			return
-		}
-		dispatchReq, _, skipReason = resolveEligibleTarget()
-		if skipReason != "" {
-			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": skipReason})
-			return
+		const maxTypingTargetReacquires = 2
+		for attempt := 0; attempt <= maxTypingTargetReacquires; attempt++ {
+			var acquireSkip string
+			lease, acquireSkip = typingCoord.acquire(r.Context(), targetKey, dispatchReq, epoch)
+			if acquireSkip != "" {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": acquireSkip})
+				return
+			}
+			leaseAcquired = true
+
+			// Re-check opt-out fence and conversation eligibility after acquiring the
+			// per-target slot so concurrent settings opt-out or archive/displacement wins.
+			enabled, err = store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
+				return
+			}
+			if !enabled || typingCoord.currentEpoch() != lease.epoch {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+				return
+			}
+			recheckedReq, newTargetKey, recheckSkip := resolveEligibleTarget()
+			if recheckSkip != "" {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": recheckSkip})
+				return
+			}
+			dispatchReq = recheckedReq
+			if newTargetKey == targetKey {
+				break
+			}
+			// A v2 rebind changed the target key while waiting for the lease; release the
+			// stale lease without marking delivered and re-acquire under the new key.
+			lease.finish(false)
+			leaseAcquired = false
+			targetKey = newTargetKey
+			if attempt == maxTypingTargetReacquires {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "superseded"})
+				return
+			}
 		}
 
 		var sendErr error

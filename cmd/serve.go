@@ -836,6 +836,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
 				SendTyping:                          a.SendTypingPlatform,
 				SendTypingTarget:                    a.SendTypingTarget,
+				ClearTypingTarget:                   a.ClearTypingTarget,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,

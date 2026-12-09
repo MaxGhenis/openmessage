@@ -614,8 +614,8 @@ func (a *App) GetClient() *client.Client {
 func (a *App) setClient(cli *client.Client) {
 	a.clientMu.Lock()
 	a.Client = cli
+	a.bumpGoogleTypingGenerationLocked()
 	a.clientMu.Unlock()
-	a.bumpGoogleTypingGeneration()
 }
 
 func (a *App) LoadAndConnect() error {

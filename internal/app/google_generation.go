@@ -33,7 +33,8 @@ func (a *App) BeginGoogleGeneration(cli *client.Client) *GoogleGeneration {
 // so no catch-up can capture the new client without it. Catch-ups that fetch
 // with this client hand what they fetch to history.
 func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history GoogleHistoryIngress) *GoogleGeneration {
-	clientVer := a.bumpGoogleTypingGeneration()
+	a.clientMu.Lock()
+	clientVer := a.bumpGoogleTypingGenerationLocked()
 	generation := &GoogleGeneration{app: a, Client: cli, clientVersion: clientVer, history: history}
 	generation.Handler = &client.EventHandler{
 		Store:       a.Store,
@@ -69,7 +70,6 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnSessionInvalid:        generation.SessionInvalid,
 	}
 
-	a.clientMu.Lock()
 	a.Client = cli
 	a.EventHandler = generation.Handler
 	a.googleGeneration = generation
@@ -154,9 +154,9 @@ func (g *GoogleGeneration) SessionInvalid() {
 	if a.googleGeneration == g && a.Client == g.Client {
 		a.Client = nil
 		a.EventHandler = nil
+		a.bumpGoogleTypingGenerationLocked()
 	}
 	a.clientMu.Unlock()
-	a.bumpGoogleTypingGeneration()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
@@ -192,12 +192,10 @@ func (g *GoogleGeneration) Release() {
 			a.EventHandler = nil
 		}
 		a.googleGeneration = nil
+		a.bumpGoogleTypingGenerationLocked()
 		released = true
 	}
 	a.clientMu.Unlock()
-	if released {
-		a.bumpGoogleTypingGeneration()
-	}
 	if released && a.Connected.Swap(false) {
 		a.emitStatusChange(false)
 	}
