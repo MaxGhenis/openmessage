@@ -9745,10 +9745,11 @@ test('centers thread search results without false older-page fetch or async layo
     expect(settledAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
 
     // Clicking a subsequent search result while already in centered mode also lands centered without older fetches.
+    // Pick 070 (before=60 -> starts at 010) so 001..009 are NOT yet in the DOM before scrolling up.
     injectMediaAndPreviewAboveTarget = false;
-    await page.locator('#thread-search-input').fill('Paged message 020');
+    await page.locator('#thread-search-input').fill('Paged message 070');
     const secondResult = page.locator('#thread-search-results .thread-search-result').first();
-    await expect(secondResult).toContainText('Paged message 020');
+    await expect(secondResult).toContainText('Paged message 070');
     const secondID = await secondResult.getAttribute('data-message-id');
     expect(secondID).toBeTruthy();
 
@@ -9759,8 +9760,9 @@ test('centers thread search results without false older-page fetch or async layo
     const secondAlignment = await measureMessageViewportAlignment(page, secondID);
     expect(secondAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
     expect(secondAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await expect(page.locator('#messages-area')).not.toContainText('Paged message 001');
 
-    // Manually scrolling to the top after centering still pages in older messages.
+    // Manually scrolling to the top after centering still pages in older messages and reveals Paged message 001.
     await page.locator('#messages-area').evaluate((el) => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
@@ -9774,11 +9776,52 @@ test('centers thread search results without false older-page fetch or async layo
   }
 });
 
-test('scrollToMessage centers messages near the top and across render windows without false older fetch', async ({ page }) => {
+test('handles near-top centered async layout shift without older fetch and yields to keyboard and wheel scrolling', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const delayedPreviewURL = 'https://example.com/near-top-delayed-preview';
+  const secondPreviewURL = 'https://example.com/near-top-second-preview';
+  const previewThumbPNG = solidPngBuffer(64, 48, 48, 160, 110);
   let olderRequests = 0;
+  let releaseDelayedPreview;
+  const delayedPreviewGate = new Promise(resolve => {
+    releaseDelayedPreview = resolve;
+  });
+  let releaseSecondPreview;
+  const secondPreviewGate = new Promise(resolve => {
+    releaseSecondPreview = resolve;
+  });
 
   try {
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const response = await route.fetch();
+          const msgs = await response.json();
+          const targetIdx = Array.isArray(msgs)
+            ? msgs.findIndex(m => String(m.Body || '').includes('Paged message 075'))
+            : -1;
+          if (targetIdx >= 2) {
+            // Trim to 2 messages before the hit so centered scrollTop lands 0 < scrollTop < 120.
+            const sliced = msgs.slice(targetIdx - 2);
+            sliced[0] = {
+              ...sliced[0],
+              Body: `Check ${delayedPreviewURL}`,
+            };
+            sliced[1] = {
+              ...sliced[1],
+              Body: `Check ${secondPreviewURL}`,
+            };
+            await route.fulfill({ response, json: sliced });
+            return;
+          }
+          await route.fulfill({ response, json: msgs });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
     await interceptConversationMessages(
       page,
       pagedConversationID,
@@ -9793,24 +9836,262 @@ test('scrollToMessage centers messages near the top and across render windows wi
       { passThroughBefore: false },
     );
 
+    await page.route('**/api/link-preview?*', async route => {
+      try {
+        const reqURL = new URL(route.request().url());
+        const targetPreview = reqURL.searchParams.get('url');
+        if (targetPreview === delayedPreviewURL || targetPreview === secondPreviewURL) {
+          await (targetPreview === delayedPreviewURL ? delayedPreviewGate : secondPreviewGate);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              url: targetPreview,
+              domain: 'example.com',
+              site_name: 'Example',
+              title: targetPreview === delayedPreviewURL ? 'Near-Top Delayed Card' : 'Near-Top Second Card',
+              image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fnear-top.png',
+            }),
+          });
+          return;
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
+    await page.route('**/api/link-preview-image?*', async route => {
+      try {
+        await route.fulfill({ status: 200, contentType: 'image/png', body: previewThumbPNG });
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
-    // Target the 2nd rendered message so centered scrollTop lands < 120 while hasOlderMessages is true.
-    const nearTopID = await page.locator('#messages-area .msg[data-msg-id]').nth(1).getAttribute('data-msg-id');
-    expect(nearTopID).toBeTruthy();
+    await page.locator('#thread-search-input').fill('Paged message 075');
+    const resultBtn = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(resultBtn).toContainText('Paged message 075');
+    const targetID = await resultBtn.getAttribute('data-message-id');
+    await resultBtn.click();
 
-    await page.evaluate((id) => window.scrollToMessage(id), nearTopID);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${targetID}"]`)).toBeVisible();
+    const initialAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(initialAlignment.scrollTop).toBeGreaterThan(0);
+    expect(initialAlignment.scrollTop).toBeLessThan(120);
+    expect(olderRequests).toBe(0);
+
+    // Release 1st delayed link preview above the near-top target while 0 < scrollTop < 120.
+    releaseDelayedPreview();
+    const previewCard = page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Near-Top Delayed Card' });
+    await expect(previewCard).toBeVisible();
     await expect
-      .poll(async () => measureMessageViewportAlignment(page, nearTopID), { timeout: 5000 })
-      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+      .poll(async () => previewCard.locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
     await page.waitForTimeout(200);
     expect(olderRequests).toBe(0);
-    const nearTopAlignment = await measureMessageViewportAlignment(page, nearTopID);
-    expect(nearTopAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    const settledAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(settledAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(settledAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Focus returned to document.body after clicking search result; PageUp keydown on body must clear the settle anchor
+    // so a subsequent async layout shift does not yank scrollTop back to the search hit.
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await page.keyboard.press('PageUp');
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 180;
+    });
+    releaseSecondPreview();
+    await expect(page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Near-Top Second Card' })).toBeVisible();
+    await page.waitForTimeout(150);
+    const scrollAfterShift = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    expect(scrollAfterShift).toBe(180);
+
+    // Real wheel scroll up past < 120 triggers older pagination cleanly.
+    const areaBox = await page.locator('#messages-area').boundingBox();
+    await page.mouse.move(areaBox.x + areaBox.width / 2, areaBox.y + areaBox.height / 2);
+    await page.mouse.wheel(0, -600);
+    await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(1);
+  } finally {
+    releaseDelayedPreview();
+    releaseSecondPreview();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, guards failed search, and restores latest on send', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  await openConversation(page, 'Paged Thread');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+  const searchInput = page.locator('#thread-search-input');
+  await searchInput.fill('Paged message');
+  // Immediately press Enter before 180ms debounce without waiting for dropdown.
+  await searchInput.press('Enter');
+  await expect(page.locator('#thread-search-results')).toBeHidden();
+  await expect(page.locator('#messages-area')).toContainText('Paged message 150');
+
+  // Wait for debounced dropdown, click the 2nd result (088), then press Enter -> must advance to 3rd (087), not reset to 1st (089).
+  await searchInput.fill('Paged message 08');
+  const secondMatchBtn = page.locator('#thread-search-results .thread-search-result').nth(1);
+  await expect(secondMatchBtn).toContainText('Paged message 088');
+  await secondMatchBtn.click();
+  await expect(page.locator('#thread-search-results')).toBeHidden();
+  const match088 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 088' }).first();
+  await expect(match088).toBeVisible();
+  const id088 = await match088.getAttribute('data-msg-id');
+
+  await searchInput.focus();
+  await searchInput.press('Enter');
+  const match087 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 087' }).first();
+  await expect(match087).toBeVisible();
+  const id087 = await match087.getAttribute('data-msg-id');
+  expect((await measureMessageViewportAlignment(page, id087)).centerOffsetPx).toBeLessThanOrEqual(24);
+
+  // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089.
+  await searchInput.press('Shift+Enter');
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${id088}"]`)).toBeVisible();
+
+  // Edit query and immediately press Enter during debounce; must flush updated query instead of acting on stale results.
+  await searchInput.fill('Paged message 089');
+  await searchInput.press('Enter');
+  await expect(page.locator('#thread-search-results')).toBeHidden();
+  const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
+  await expect(match089).toBeVisible();
+  const id089 = await match089.getAttribute('data-msg-id');
+  expect((await measureMessageViewportAlignment(page, id089)).centerOffsetPx).toBeLessThanOrEqual(24);
+
+  // Failed search must not fall back to previous query's cached results on Enter.
+  await page.route(
+    url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/search`
+      && url.searchParams.get('q') === 'failquery',
+    route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom' }) }),
+  );
+  await searchInput.fill('failquery');
+  await searchInput.press('Enter');
+  await expect(page.locator('#thread-search-results')).toContainText('Search failed');
+  await expect(page.locator(`#messages-area .msg[data-msg-id="${id089}"]`)).toBeVisible();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // Clear button restores the latest messages and near-bottom scroll.
+  await page.locator('#thread-search-clear').click();
+  await expect(searchInput).toHaveValue('');
+  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first()).toBeVisible();
+  await expectThreadNearBottom(page);
+
+  // Jump to an older match, react while centered (reaction pill refreshes in place), then send offline->online.
+  await searchInput.fill('Paged message 040');
+  await searchInput.press('Enter');
+  const match040 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first();
+  await expect(match040).toBeVisible();
+  await match040.hover();
+  await match040.locator('.action-react').click();
+  await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
+  await expect(match040.locator('.reaction-pill')).toContainText('👍');
+  await expect(searchInput).toHaveValue('Paged message 040');
+
+  // Offline send while centered stays queued and restores latest on reconnect rather than vanishing.
+  const offlineCenteredReply = `Offline centered send ${Date.now()}`;
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    window.dispatchEvent(new Event('offline'));
+  });
+  await page.locator('#compose-input').fill(offlineCenteredReply);
+  await page.locator('#compose-input').press('Enter');
+  await expect(page.locator('#thread-feedback')).toContainText(/queued/i);
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect(searchInput).toHaveValue('');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: offlineCenteredReply }).last()).toBeVisible();
+  await expectThreadNearBottom(page);
+
+  // Online send while centered immediately exits centered search and displays sent message at latest bottom.
+  await searchInput.fill('Paged message 040');
+  await searchInput.press('Enter');
+  await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+
+  const centeredReply = `Centered send ${Date.now()}`;
+  await page.locator('#compose-input').fill(centeredReply);
+  await page.locator('#compose-input').press('Enter');
+  await expect(searchInput).toHaveValue('');
+  await expect(page.locator('#messages-area .msg.sent').filter({ hasText: centeredReply }).last()).toBeVisible();
+  await expectThreadNearBottom(page);
+});
+
+test('scrollToMessage centers reply clicks, near-bottom polls, render-window edges, and cross-window targets without false older fetch', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let olderRequests = 0;
+  let nearTopTargetID = '';
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+          const response = await route.fetch();
+          await route.fulfill({ response, json: await response.json() });
+          return { handled: true };
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        // Patch the newest message to reply to the 2nd oldest message and be tall enough (~340px below nth(98) center)
+        // that centering the 2nd newest message sits 0 < distanceFromBottom < 72px.
+        if (msgs.length >= 99) {
+          nearTopTargetID = String(msgs[msgs.length - 2].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            ReplyToID: nearTopTargetID,
+            Body: Array.from({ length: 6 }, (_, idx) => `Tall trailing line ${idx + 1}`).join('\n'),
+          };
+        }
+        return { response, payload, messages: msgs };
+      },
+      { passThroughBefore: false },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    expect(nearTopTargetID).toBeTruthy();
+
+    // Real user click on .msg-reply-preview (pointerdown + click) targeting scrollTop < 120 while hasOlderMessages is true.
+    const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+    await expect(replyPreview).toBeVisible();
+    await replyPreview.click();
+    await expect
+      .poll(async () => measureMessageViewportAlignment(page, nearTopTargetID), { timeout: 5000 })
+      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    await page.waitForTimeout(250);
+    expect(olderRequests).toBe(0);
+    const nearTopAlignment = await measureMessageViewportAlignment(page, nearTopTargetID);
     expect(nearTopAlignment.scrollTop).toBeLessThan(120);
 
-    // Load older messages (> THREAD_RENDER_WINDOW_SIZE = 140) and jump to a message outside the shifted render window.
+    // Jumping near bottom (0 < distanceFromBottom < 72px) must not let a poll override centering to the very bottom.
+    const nearBottomID = await page.locator('#messages-area .msg[data-msg-id]').nth(98).getAttribute('data-msg-id');
+    await page.evaluate((id) => window.scrollToMessage(id), nearBottomID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, nearBottomID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+    const beforePoll = await measureMessageViewportAlignment(page, nearBottomID);
+    const beforeDistanceFromBottom = beforePoll.scrollHeight - beforePoll.scrollTop - beforePoll.clientHeight;
+    expect(beforeDistanceFromBottom).toBeGreaterThan(2);
+    expect(beforeDistanceFromBottom).toBeLessThan(72);
+
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await page.waitForTimeout(250);
+    const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
+
+    // Load older messages (> THREAD_RENDER_WINDOW_SIZE = 140) and shift window to [0, 140).
     await page.locator('#messages-area').evaluate((el) => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
@@ -9821,8 +10102,6 @@ test('scrollToMessage centers messages near the top and across render windows wi
         return stats.loadedMessages > stats.windowSize;
       }))
       .toBe(true);
-
-    // Ensure render window is at the older slice [0, 140) so the newest message is outside the DOM window.
     await page.locator('#messages-area').evaluate((el) => {
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
@@ -9834,17 +10113,33 @@ test('scrollToMessage centers messages near the top and across render windows wi
       }))
       .toBe(true);
 
-    const newestMsgID = await page.evaluate(async (convoID) => {
-      const resp = await fetch(`/api/conversations/${encodeURIComponent(convoID)}/messages?limit=1`);
+    const allIDs = await page.evaluate(async (convoID) => {
+      const resp = await fetch(`/api/conversations/${encodeURIComponent(convoID)}/messages?limit=200`);
       const list = await resp.json();
-      return String(list[0].MessageID || '');
+      return list.reverse().map(m => String(m.MessageID || ''));
     }, pagedConversationID);
-    expect(newestMsgID).toBeTruthy();
-    await expect(page.locator(`#messages-area .msg[data-msg-id="${newestMsgID}"]`)).toHaveCount(0);
+    const stats = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    const interiorOutsideID = allIDs[Math.min(allIDs.length - 3, stats.windowEnd + 2)];
+    expect(interiorOutsideID).toBeTruthy();
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${interiorOutsideID}"]`)).toHaveCount(0);
 
-    await page.evaluate((id) => window.scrollToMessage(id), newestMsgID);
-    const newestAlignment = await measureMessageViewportAlignment(page, newestMsgID);
-    expect(newestAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    // Jump to an interior message outside [0, 140): must recenter render window and center message without older fetch.
+    const olderBeforeJump = olderRequests;
+    await page.evaluate((id) => window.scrollToMessage(id), interiorOutsideID);
+    const interiorAlignment = await measureMessageViewportAlignment(page, interiorOutsideID);
+    expect(interiorAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(interiorAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    expect(olderRequests).toBe(olderBeforeJump);
+
+    // Now windowStart > 0: jump to a message right at the window's top edge (statsAfter.windowStart + 1) and verify it recenters instead of pinning to edge.
+    const statsAfter = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    expect(statsAfter.windowStart).toBeGreaterThan(0);
+    const edgeID = allIDs[statsAfter.windowStart + 1];
+    await page.evaluate((id) => window.scrollToMessage(id), edgeID);
+    const edgeAlignment = await measureMessageViewportAlignment(page, edgeID);
+    expect(edgeAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(edgeAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    expect(olderRequests).toBe(olderBeforeJump);
   } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }

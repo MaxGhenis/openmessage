@@ -6862,8 +6862,13 @@ body::after {
   let contextMenuState = null;
   let threadSearchTimer = 0;
   let threadSearchRequestID = 0;
+  let threadSearchInFlight = null;
   let threadSearchMode = 'latest';
   let threadSearchAnchorMessageID = '';
+  let lastThreadSearchQuery = '';
+  let threadSearchResultsCache = [];
+  let threadSearchMatchIndex = -1;
+  let centeredSendRestoreConvoID = '';
   const QUICK_EMOJIS = ['😂', '❤️', '👍', '👎', '😮', '😢', '😡', '🙏', '🔥', '🎉', '👀', '💯'];
 
   // Full emoji dataset by category
@@ -10841,7 +10846,11 @@ body::after {
       showThreadFeedback(`Forwarded to ${targetName}.`);
       try {
         if (activeConvoId === targetID) {
-          await loadMessages(targetID, {poll: true, forceBottom: true});
+          if (threadSearchMode === 'centered') {
+            await clearThreadSearch({ restoreLatest: true });
+          } else {
+            await loadMessages(targetID, {poll: true, forceBottom: true});
+          }
         }
         await loadConversations();
       } catch (refreshErr) {
@@ -11477,26 +11486,46 @@ body::after {
     return mergeMessages(base, queued.concat(settling));
   }
 
-  function syncQueuedSendsForActiveConversation({stickToBottom = null} = {}) {
+  function renderQueuedThreadUpdate({ stickToBottom = null } = {}) {
     if (!activeConvoId) return;
-    const shouldStick = stickToBottom === null ? isThreadNearBottom() : !!stickToBottom;
-    loadedMessages = mergeQueuedSends(loadedMessages, activeConvoId);
+    const jumpAnchored = hasActiveThreadJumpAnchor();
+    const allowBottom = threadSearchMode !== 'centered' && !jumpAnchored;
+    const shouldStick = stickToBottom === null
+      ? (allowBottom && isThreadNearBottom())
+      : (!!stickToBottom && allowBottom);
+    const previousScrollTop = $messagesArea ? $messagesArea.scrollTop : 0;
+    const previousScrollHeight = $messagesArea ? $messagesArea.scrollHeight : 0;
+    const preserveAnchor = (!shouldStick && !jumpAnchored) ? captureThreadViewportAnchor() : null;
     updateLoadedMessageBounds();
     lastThreadSignature = null;
-    renderLoadedMessages({stickToBottom: shouldStick});
+    renderLoadedMessages({
+      previousScrollTop,
+      previousScrollHeight,
+      stickToBottom: shouldStick,
+      preserveAnchor,
+    });
+    if (jumpAnchored) {
+      recenterThreadJumpAnchor();
+    }
+  }
+
+  function syncQueuedSendsForActiveConversation({stickToBottom = null} = {}) {
+    if (!activeConvoId || threadSearchMode === 'centered') return;
+    loadedMessages = mergeQueuedSends(loadedMessages, activeConvoId);
+    renderQueuedThreadUpdate({ stickToBottom });
   }
 
   function findQueuedSend(id) {
     return pendingSendQueue.find(item => item.id === id) || null;
   }
 
-  function updateQueuedSend(id, patch) {
+  function updateQueuedSend(id, patch, { stickToBottom = null } = {}) {
     const item = findQueuedSend(id);
     if (!item) return null;
     Object.assign(item, patch);
     saveQueuedSends();
     if (activeConvoId === item.conversation_id) {
-      syncQueuedSendsForActiveConversation({stickToBottom: true});
+      syncQueuedSendsForActiveConversation({ stickToBottom });
     }
     return item;
   }
@@ -11533,11 +11562,9 @@ body::after {
     settlingQueuedSends.delete(id);
     const threadToken = activeThreadToken;
     await deletePendingSendFile(id);
-    if (item && threadToken === activeThreadToken && activeConvoId === item.conversation_id) {
+    if (item && threadToken === activeThreadToken && activeConvoId === item.conversation_id && threadSearchMode !== 'centered') {
       loadedMessages = loadedMessages.filter(message => String(message.MessageID || '') !== id);
-      updateLoadedMessageBounds();
-      lastThreadSignature = null;
-      renderLoadedMessages({stickToBottom: true});
+      renderQueuedThreadUpdate({ stickToBottom: threadShouldFollowBottom });
     }
   }
 
@@ -11553,7 +11580,16 @@ body::after {
       await storePendingSendFile(normalized.id, file);
     }
     if (activeConvoId === normalized.conversation_id) {
-      syncQueuedSendsForActiveConversation({stickToBottom: true});
+      if (threadSearchMode === 'centered') {
+        if (!browserIsOffline()) {
+          centeredSendRestoreConvoID = '';
+          await clearThreadSearch({ restoreLatest: true });
+        } else {
+          centeredSendRestoreConvoID = normalized.conversation_id;
+        }
+      } else {
+        syncQueuedSendsForActiveConversation({stickToBottom: true});
+      }
     }
     scheduleQueuedSendFlush(0);
     return normalized;
@@ -11593,7 +11629,7 @@ body::after {
     if (!changed) return false;
     saveQueuedSends();
     if (activeConversationChanged) {
-      syncQueuedSendsForActiveConversation({stickToBottom: true});
+      syncQueuedSendsForActiveConversation();
     }
     scheduleQueuedSendFlush(0);
     return true;
@@ -11732,6 +11768,7 @@ body::after {
     pendingSendFlushInProgress = true;
     let sentAny = false;
     const settledIDs = [];
+    const sentConvoIDs = new Set();
     const attemptedIDs = new Set();
     try {
       while (true) {
@@ -11743,6 +11780,7 @@ body::after {
           const acceptedMessageID = await sendQueuedItem(item);
           await removeQueuedSend(item.id, { preserveVisible: true, acceptedMessageID });
           settledIDs.push(item.id);
+          sentConvoIDs.add(item.conversation_id);
           sentAny = true;
         } catch (err) {
           const attempts = Number(item.attempts || 0) + 1;
@@ -11773,7 +11811,10 @@ body::after {
     }
     if (sentAny) {
       try {
-        if (activeConvoId && threadSearchMode !== 'centered') {
+        if (activeConvoId && threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId && sentConvoIDs.has(activeConvoId)) {
+          centeredSendRestoreConvoID = '';
+          await clearThreadSearch({ restoreLatest: true });
+        } else if (activeConvoId && threadSearchMode !== 'centered') {
           await loadMessages(activeConvoId, {poll: true, forceBottom: true});
         }
         await loadConversations();
@@ -11878,7 +11919,12 @@ body::after {
       loadConversations();
     }
     if (activeConvoId) {
-      loadMessages(activeConvoId, {poll: true});
+      if (threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId) {
+        centeredSendRestoreConvoID = '';
+        clearThreadSearch({ restoreLatest: true }).catch(err => console.error('Failed to restore latest messages after online:', err));
+      } else {
+        loadMessages(activeConvoId, {poll: true});
+      }
     }
   }
 
@@ -12434,8 +12480,13 @@ body::after {
   }
 
   function clearThreadProgrammaticScroll() {
-    if (threadProgrammaticScroll && threadProgrammaticScroll.timer) {
-      clearTimeout(threadProgrammaticScroll.timer);
+    if (threadProgrammaticScroll) {
+      if (threadProgrammaticScroll.timer) {
+        clearTimeout(threadProgrammaticScroll.timer);
+      }
+      if (threadProgrammaticScroll.frame) {
+        cancelAnimationFrame(threadProgrammaticScroll.frame);
+      }
     }
     threadProgrammaticScroll = null;
   }
@@ -12445,6 +12496,9 @@ body::after {
       clearTimeout(threadJumpAnchor.timer);
     }
     threadJumpAnchor = null;
+    if ($messagesArea) {
+      $messagesArea.style.overflowAnchor = '';
+    }
   }
 
   function hasActiveThreadJumpAnchor() {
@@ -12460,7 +12514,8 @@ body::after {
     return true;
   }
 
-  function isProgrammaticThreadScrollActive() {
+  function isProgrammaticThreadScrollActive(event = null) {
+    if (event && event.isTrusted === false) return false;
     if (!threadProgrammaticScroll) return false;
     if (performance.now() >= threadProgrammaticScroll.expiresAt) {
       clearThreadProgrammaticScroll();
@@ -12493,6 +12548,7 @@ body::after {
       targetScrollTop,
       expiresAt: performance.now() + 120,
       timer,
+      frame: 0,
     };
     requestAnimationFrame(() => {
       setTimeout(release, 0);
@@ -12512,17 +12568,39 @@ body::after {
   function armProgrammaticSmoothScroll(targetScrollTop) {
     clearThreadProgrammaticScroll();
     const token = {};
+    const initialTop = $messagesArea ? $messagesArea.scrollTop : 0;
+    let lastObservedTop = initialTop;
+    let moved = false;
+    let unchangedFrames = 0;
+    const startedAt = performance.now();
     const timer = setTimeout(() => {
       if (threadProgrammaticScroll && threadProgrammaticScroll.token === token) {
         finishProgrammaticSmoothScroll();
       }
     }, 2000);
+    const watchFrame = () => {
+      if (!threadProgrammaticScroll || threadProgrammaticScroll.token !== token || !$messagesArea) return;
+      const curTop = $messagesArea.scrollTop;
+      if (Math.abs(curTop - initialTop) > 1) moved = true;
+      if (Math.abs(curTop - lastObservedTop) <= 0.5) {
+        unchangedFrames += 1;
+      } else {
+        unchangedFrames = 0;
+        lastObservedTop = curTop;
+      }
+      if ((moved && unchangedFrames >= 3) || (!moved && unchangedFrames >= 6 && performance.now() - startedAt >= 60)) {
+        finishProgrammaticSmoothScroll();
+        return;
+      }
+      threadProgrammaticScroll.frame = requestAnimationFrame(watchFrame);
+    };
     threadProgrammaticScroll = {
       token,
       mode: 'smooth',
       targetScrollTop,
-      expiresAt: performance.now() + 2000,
+      expiresAt: startedAt + 2000,
       timer,
+      frame: requestAnimationFrame(watchFrame),
     };
   }
 
@@ -12536,9 +12614,14 @@ body::after {
         clearThreadJumpAnchor();
       }
     }, THREAD_JUMP_SETTLE_MS);
+    if ($messagesArea) {
+      // Disable native browser scroll anchoring while JS manages centered jump stabilization.
+      $messagesArea.style.overflowAnchor = 'none';
+    }
     threadJumpAnchor = {
       messageID: id,
       threadToken: token,
+      expectedScrollTop: $messagesArea ? $messagesArea.scrollTop : 0,
       expiresAt: performance.now() + THREAD_JUMP_SETTLE_MS,
       timer,
     };
@@ -12584,6 +12667,7 @@ body::after {
       armProgrammaticInstantScroll(targetScrollTop);
       $messagesArea.scrollTop = targetScrollTop;
     }
+    threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
     return true;
   }
 
@@ -12601,10 +12685,11 @@ body::after {
     if (targetScrollTop === null) {
       if (behavior === 'smooth') {
         armProgrammaticSmoothScroll(NaN);
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } else {
+        el.scrollIntoView({ behavior: 'auto', block: 'center' });
         armProgrammaticInstantScroll($messagesArea.scrollTop);
       }
-      el.scrollIntoView({ behavior: behavior === 'smooth' ? 'smooth' : 'auto', block: 'center' });
       if (settle) {
         armThreadJumpAnchor(id);
         requestAnimationFrame(() => recenterThreadJumpAnchor());
@@ -12625,6 +12710,9 @@ body::after {
     }
     armProgrammaticInstantScroll(targetScrollTop);
     $messagesArea.scrollTop = targetScrollTop;
+    if (threadJumpAnchor) {
+      threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
+    }
     if (settle) {
       requestAnimationFrame(() => recenterThreadJumpAnchor());
     }
@@ -12639,14 +12727,20 @@ body::after {
     scheduleThreadBottomScroll();
   }
 
+  function beginForcedBottomFollow() {
+    clearThreadProgrammaticScroll();
+    clearThreadJumpAnchor();
+    holdThreadBottomFollow();
+  }
+
   function scrollThreadToBottom(forceFollow = false) {
+    if (!forceFollow && (threadSearchMode === 'centered' || hasActiveThreadJumpAnchor())) return;
     if (forceFollow) {
-      clearThreadProgrammaticScroll();
-      clearThreadJumpAnchor();
+      beginForcedBottomFollow();
+    } else {
       holdThreadBottomFollow();
     }
     if (!$messagesArea) return;
-    holdThreadBottomFollow();
     const lastNode = $messagesArea.lastElementChild;
     if (lastNode && typeof lastNode.scrollIntoView === 'function') {
       lastNode.scrollIntoView({block: 'end'});
@@ -12657,9 +12751,7 @@ body::after {
   function scheduleThreadBottomScroll(forceFollow = false) {
     if (!forceFollow && (threadSearchMode === 'centered' || hasActiveThreadJumpAnchor())) return;
     if (forceFollow) {
-      clearThreadProgrammaticScroll();
-      clearThreadJumpAnchor();
-      holdThreadBottomFollow();
+      beginForcedBottomFollow();
     }
     if (!threadShouldFollowBottom || !$messagesArea) return;
     if (pendingBottomScrollFrame) {
@@ -12668,10 +12760,10 @@ body::after {
     pendingBottomScrollFrame = requestAnimationFrame(() => {
       pendingBottomScrollFrame = 0;
       if (!threadShouldFollowBottom || !$messagesArea) return;
-      scrollThreadToBottom(forceFollow);
+      scrollThreadToBottom(false);
       requestAnimationFrame(() => {
         if (!threadShouldFollowBottom || !$messagesArea) return;
-        scrollThreadToBottom();
+        scrollThreadToBottom(false);
       });
     });
   }
@@ -12731,6 +12823,23 @@ body::after {
 
   function moveThreadRenderWindowToBottom() {
     threadRenderWindowStart = maxThreadRenderWindowStart();
+  }
+
+  function ensureThreadRenderWindowCentersIndex(idx) {
+    if (idx < 0 || loadedMessages.length <= THREAD_RENDER_WINDOW_SIZE) return false;
+    const windowStart = threadRenderWindowStart;
+    const windowEnd = lastRenderedWindowEnd || Math.min(loadedMessages.length, windowStart + THREAD_RENDER_WINDOW_SIZE);
+    const edgeMargin = 20;
+    const outsideWindow = idx < windowStart || idx >= windowEnd;
+    const needsEarlier = idx - windowStart < edgeMargin && windowStart > 0;
+    const needsLater = windowEnd - 1 - idx < edgeMargin && windowEnd < loadedMessages.length;
+    if (!outsideWindow && !needsEarlier && !needsLater) return false;
+    const nextStart = clampThreadRenderWindowStart(
+      idx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2)
+    );
+    if (nextStart === threadRenderWindowStart && !outsideWindow) return false;
+    threadRenderWindowStart = nextStart;
+    return true;
   }
 
   function captureThreadViewportAnchor(excludeIDs = null) {
@@ -14134,7 +14243,7 @@ body::after {
     const previousScrollHeight = $messagesArea.scrollHeight;
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
-    const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
+    const wasNearBottom = !older && threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor() && (threadShouldFollowBottom || isThreadNearBottom());
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14387,13 +14496,17 @@ body::after {
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      const jumpAnchoredAfterLoad = !older && !shouldStickToBottom && hasActiveThreadJumpAnchor();
       renderLoadedMessages({
         older,
-        previousScrollTop,
+        previousScrollTop: (!older && $messagesArea) ? $messagesArea.scrollTop : previousScrollTop,
         previousScrollHeight,
         stickToBottom: shouldStickToBottom,
         preserveAnchor: previousAnchor,
       });
+      if (jumpAnchoredAfterLoad) {
+        recenterThreadJumpAnchor();
+      }
       scheduleThreadDateDividerRefresh();
     } catch (err) {
       console.error('Failed to load messages:', err);
@@ -14434,10 +14547,15 @@ body::after {
 
   function clearThreadSearchUI() {
     clearTimeout(threadSearchTimer);
+    threadSearchTimer = 0;
     threadSearchRequestID++;
+    threadSearchInFlight = null;
     threadSearchMode = 'latest';
     threadSearchAnchorMessageID = '';
-    clearThreadProgrammaticScroll();
+    centeredSendRestoreConvoID = '';
+    lastThreadSearchQuery = '';
+    threadSearchResultsCache = [];
+    threadSearchMatchIndex = -1;
     clearThreadJumpAnchor();
     if ($threadSearchInput) $threadSearchInput.value = '';
     if ($threadSearchClear) $threadSearchClear.hidden = true;
@@ -14474,15 +14592,18 @@ body::after {
       clearThreadSearchResults();
       return;
     }
-    if (!results.length) {
+    lastThreadSearchQuery = query;
+    threadSearchResultsCache = Array.isArray(results) ? results.slice() : [];
+    threadSearchMatchIndex = -1;
+    if (!threadSearchResultsCache.length) {
       $threadSearchResults.innerHTML = '<div class="thread-search-empty">No matches in this thread</div>';
       $threadSearchResults.hidden = false;
       return;
     }
-    $threadSearchResults.innerHTML = results.map((message, index) => {
+    $threadSearchResults.innerHTML = threadSearchResultsCache.map((message, index) => {
       const sender = message.IsFromMe ? 'You' : (message.SenderName || activeConversation?.Name || 'Unknown');
       return `
-        <button type="button" class="thread-search-result" data-message-id="${escapeHtml(message.MessageID || '')}" ${index === 0 ? 'data-first="1"' : ''}>
+        <button type="button" class="thread-search-result" data-message-id="${escapeHtml(message.MessageID || '')}" data-result-index="${index}" ${index === 0 ? 'data-first="1"' : ''}>
           <div class="thread-search-result-meta">
             <span>${escapeHtml(sender)}</span>
             <span>${escapeHtml(formatTime(message.TimestampMS || 0))}</span>
@@ -14495,7 +14616,11 @@ body::after {
     $threadSearchResults.querySelectorAll('.thread-search-result').forEach(btn => {
       btn.addEventListener('click', async () => {
         const messageID = btn.dataset.messageId || '';
+        const idx = Number(btn.dataset.resultIndex);
         if (!messageID) return;
+        if (Number.isFinite(idx) && idx >= 0) {
+          threadSearchMatchIndex = idx;
+        }
         clearThreadSearchResults();
         await centerThreadOnMessage(messageID);
       });
@@ -14503,6 +14628,8 @@ body::after {
   }
 
   async function runThreadSearch() {
+    clearTimeout(threadSearchTimer);
+    threadSearchTimer = 0;
     if (!$threadSearchInput || !activeConvoId) return;
     const query = $threadSearchInput.value.trim();
     if ($threadSearchClear) $threadSearchClear.hidden = !query;
@@ -14510,17 +14637,44 @@ body::after {
       await clearThreadSearch({ restoreLatest: true });
       return;
     }
-    const requestID = ++threadSearchRequestID;
-    try {
-      const results = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/search?q=${encodeURIComponent(query)}&limit=30`);
-      if (requestID !== threadSearchRequestID || !activeConvoId) return;
-      renderThreadSearchResults(Array.isArray(results) ? results : [], query);
-    } catch (err) {
-      if (requestID !== threadSearchRequestID) return;
-      $threadSearchResults.innerHTML = '<div class="thread-search-empty">Search failed</div>';
-      $threadSearchResults.hidden = false;
-      console.error('Thread search failed:', err);
+    const startConvoId = activeConvoId;
+    const startThreadToken = activeThreadToken;
+    if (
+      threadSearchInFlight
+      && threadSearchInFlight.convoId === startConvoId
+      && threadSearchInFlight.threadToken === startThreadToken
+      && threadSearchInFlight.query === query
+    ) {
+      return threadSearchInFlight.promise;
     }
+    const requestID = ++threadSearchRequestID;
+    const promise = (async () => {
+      try {
+        const results = await fetchJSON(`/api/conversations/${encodeURIComponent(startConvoId)}/search?q=${encodeURIComponent(query)}&limit=30`);
+        if (requestID !== threadSearchRequestID || activeConvoId !== startConvoId) return;
+        renderThreadSearchResults(Array.isArray(results) ? results : [], query);
+      } catch (err) {
+        if (requestID !== threadSearchRequestID) return;
+        lastThreadSearchQuery = '';
+        threadSearchResultsCache = [];
+        threadSearchMatchIndex = -1;
+        $threadSearchResults.innerHTML = '<div class="thread-search-empty">Search failed</div>';
+        $threadSearchResults.hidden = false;
+        console.error('Thread search failed:', err);
+      } finally {
+        if (threadSearchInFlight && threadSearchInFlight.requestID === requestID) {
+          threadSearchInFlight = null;
+        }
+      }
+    })();
+    threadSearchInFlight = {
+      requestID,
+      convoId: startConvoId,
+      threadToken: startThreadToken,
+      query,
+      promise,
+    };
+    return promise;
   }
 
   function scheduleThreadSearch() {
@@ -14532,6 +14686,49 @@ body::after {
     const id = String(messageID || '');
     if (!id || !$messagesArea) return null;
     return Array.from($messagesArea.querySelectorAll('[data-msg-id]')).find(el => el.dataset.msgId === id) || null;
+  }
+
+  async function refreshActiveThreadAfterMutation(convoId, { draftOnly = false } = {}) {
+    if (!convoId) return;
+    if (threadSearchMode !== 'centered' || convoId !== activeConvoId) {
+      await loadMessages(convoId, { poll: true });
+      return;
+    }
+    const threadToken = activeThreadToken;
+    const anchorMsgID = threadSearchAnchorMessageID;
+    if (!draftOnly && anchorMsgID) {
+      try {
+        const params = new URLSearchParams({
+          message_id: anchorMsgID,
+          before: '60',
+          after: '60',
+        });
+        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages-around?${params.toString()}`);
+        if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
+        if (Array.isArray(msgs) && msgs.length) {
+          loadedMessages = mergeMessages(loadedMessages, msgs);
+          updateLoadedMessageBounds();
+          rememberKnownMessages(loadedMessages);
+        }
+      } catch (err) {
+        console.warn('Failed to refresh centered messages after mutation:', err);
+      }
+    }
+    const drafts = await fetchDrafts(convoId, threadToken);
+    if (threadToken !== activeThreadToken || activeConvoId !== convoId || threadSearchMode !== 'centered') return;
+    loadedDrafts = drafts;
+    syncDraftEditCache(loadedDrafts);
+    const jumpAnchored = hasActiveThreadJumpAnchor();
+    const previousAnchor = jumpAnchored ? null : captureThreadViewportAnchor();
+    renderLoadedMessages({
+      previousScrollTop: $messagesArea ? $messagesArea.scrollTop : 0,
+      previousScrollHeight: $messagesArea ? $messagesArea.scrollHeight : 0,
+      stickToBottom: false,
+      preserveAnchor: previousAnchor,
+    });
+    if (jumpAnchored) {
+      recenterThreadJumpAnchor();
+    }
   }
 
   async function centerThreadOnMessage(messageID) {
@@ -14561,17 +14758,26 @@ body::after {
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      if (!loadedMessages.length) {
+        renderThreadPlaceholder('That search result is no longer available.');
+        return;
+      }
       const anchorIdx = loadedMessages.findIndex(m => messageIDString(m) === targetID);
-      if (anchorIdx >= 0 && loadedMessages.length > THREAD_RENDER_WINDOW_SIZE) {
-        threadRenderWindowStart = clampThreadRenderWindowStart(
-          anchorIdx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2)
-        );
+      if (anchorIdx >= 0) {
+        ensureThreadRenderWindowCentersIndex(anchorIdx);
       }
       threadShouldFollowBottom = false;
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
-      showThreadFeedback('Showing thread search result.');
-      jumpToRenderedMessage(targetID, { behavior: 'auto', settle: true });
+      const targetEl = messageElementByID(targetID);
+      if (targetEl) {
+        showThreadFeedback('Showing thread search result.');
+        jumpToRenderedMessage(targetID, { behavior: 'auto', settle: true });
+      } else if (anchorIdx >= 0) {
+        showThreadFeedback('Showing messages around that event.');
+      } else {
+        showThreadFeedback('That search result is no longer available.');
+      }
     } catch (err) {
       if (threadToken !== activeThreadToken) return;
       console.error('Failed to center thread search result:', err);
@@ -14583,13 +14789,28 @@ body::after {
     }
   }
 
-  $messagesArea.addEventListener('scroll', () => {
-    const programmaticActive = isProgrammaticThreadScrollActive();
+  $messagesArea.addEventListener('scroll', (event) => {
+    const programmaticActive = isProgrammaticThreadScrollActive(event);
     if (!programmaticActive && hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
     if (!activeConvoId || loadingOlderMessages) return;
     if (programmaticActive) {
+      return;
+    }
+    if (
+      (!event || event.isTrusted !== false)
+      && hasActiveThreadJumpAnchor()
+      && !hasThreadUserScrollIntent()
+      && (
+        Math.abs($messagesArea.scrollTop - threadJumpAnchor.expectedScrollTop) <= 2
+        || (
+          $messagesArea.scrollTop < threadJumpAnchor.expectedScrollTop
+          && $messagesArea.scrollTop >= Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight) - 2
+        )
+      )
+    ) {
+      recenterThreadJumpAnchor();
       return;
     }
     if ($messagesArea.scrollTop < 120) {
@@ -14630,16 +14851,6 @@ body::after {
     clearThreadJumpAnchor();
   });
 
-  $messagesArea.addEventListener('keydown', (event) => {
-    const tag = (event.target && event.target.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || (event.target && event.target.isContentEditable)) return;
-    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
-      armThreadUserScrollIntent();
-      clearThreadProgrammaticScroll();
-      clearThreadJumpAnchor();
-    }
-  });
-
   ['pointerup', 'pointercancel', 'pointerleave'].forEach((eventName) => {
     window.addEventListener(eventName, () => {
       threadPointerScrollActive = false;
@@ -14647,19 +14858,19 @@ body::after {
   });
 
   $messagesArea.addEventListener('load', (event) => {
-    if (event.target instanceof HTMLImageElement) {
+    if (event.target instanceof HTMLImageElement && !(event.target.closest && event.target.closest('.msg-media'))) {
       handleThreadLayoutShift();
     }
   }, true);
 
   $messagesArea.addEventListener('loadedmetadata', (event) => {
-    if (event.target instanceof HTMLVideoElement) {
+    if (event.target instanceof HTMLVideoElement && !(event.target.closest && event.target.closest('.msg-media'))) {
       handleThreadLayoutShift();
     }
   }, true);
 
   $messagesArea.addEventListener('loadeddata', (event) => {
-    if (event.target instanceof HTMLVideoElement) {
+    if (event.target instanceof HTMLVideoElement && !(event.target.closest && event.target.closest('.msg-media'))) {
       handleThreadLayoutShift();
     }
   }, true);
@@ -14683,7 +14894,7 @@ body::after {
       await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
       draftEdits.delete(String(draftId));
       banner.remove();
-      await loadMessages(activeConvoId, {poll: true});
+      await refreshActiveThreadAfterMutation(activeConvoId, { draftOnly: true });
     } catch (e) {
       btn.disabled = false;
       showThreadFeedback(e.message || 'Failed to send draft', 'send');
@@ -14697,7 +14908,7 @@ body::after {
       const resp = await fetch(`/api/drafts/${encodeURIComponent(draftId)}`, {method: 'DELETE'});
       if (!resp.ok) throw new Error(await responseError(resp));
       draftEdits.delete(String(draftId));
-      await loadMessages(activeConvoId, {poll: true});
+      await refreshActiveThreadAfterMutation(activeConvoId, { draftOnly: true });
     } catch (e) {
       showThreadFeedback(e.message || 'Failed to discard draft');
       console.error('Failed to discard draft:', e);
@@ -16753,11 +16964,41 @@ body::after {
     $threadSearchInput.addEventListener('input', scheduleThreadSearch);
     $threadSearchInput.addEventListener('keydown', async (event) => {
       if (event.key === 'Enter') {
-        const first = $threadSearchResults && $threadSearchResults.querySelector('.thread-search-result');
-        if (first) {
-          event.preventDefault();
-          await centerThreadOnMessage(first.dataset.messageId || '');
+        event.preventDefault();
+        const query = $threadSearchInput.value.trim();
+        const startConvoId = activeConvoId;
+        const startThreadToken = activeThreadToken;
+        if (!query || !startConvoId) return;
+        const matchesInFlight = threadSearchInFlight
+          && threadSearchInFlight.convoId === startConvoId
+          && threadSearchInFlight.threadToken === startThreadToken
+          && threadSearchInFlight.query === query;
+        if (threadSearchTimer || query !== lastThreadSearchQuery || matchesInFlight) {
+          clearTimeout(threadSearchTimer);
+          threadSearchTimer = 0;
+          await runThreadSearch();
+          if (
+            activeConvoId !== startConvoId
+            || activeThreadToken !== startThreadToken
+            || lastThreadSearchQuery !== query
+            || $threadSearchInput.value.trim() !== query
+          ) {
+            return;
+          }
         }
+        if (!threadSearchResultsCache.length) return;
+        const count = threadSearchResultsCache.length;
+        if (threadSearchMatchIndex < 0) {
+          threadSearchMatchIndex = event.shiftKey ? count - 1 : 0;
+        } else {
+          const step = event.shiftKey ? -1 : 1;
+          threadSearchMatchIndex = (threadSearchMatchIndex + step + count) % count;
+        }
+        const targetMsg = threadSearchResultsCache[threadSearchMatchIndex];
+        const messageID = String((targetMsg && targetMsg.MessageID) || '');
+        if (!messageID) return;
+        clearThreadSearchResults();
+        await centerThreadOnMessage(messageID);
       }
     });
   }
@@ -18407,7 +18648,7 @@ body::after {
         scheduleOutboxRefresh(0);
       }
       // Reload to see updated reactions
-      if (conversationId) await loadMessages(conversationId, {poll: true});
+      if (conversationId) await refreshActiveThreadAfterMutation(conversationId);
     } catch (err) {
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
@@ -18724,18 +18965,18 @@ body::after {
   window.scrollToMessage = function(msgId) {
     const targetID = String(msgId || '');
     if (!targetID) return;
+    const idx = loadedMessages.findIndex(m => messageIDString(m) === targetID);
+    if (idx >= 0 && String(loadedMessages[idx]?.Status || '').startsWith('TOMBSTONE_')) {
+      return;
+    }
     let el = messageElementByID(targetID);
     let windowShifted = false;
-    if (!el) {
-      const idx = loadedMessages.findIndex(m => messageIDString(m) === targetID);
-      if (idx < 0) return;
-      if (loadedMessages.length > THREAD_RENDER_WINDOW_SIZE) {
-        threadRenderWindowStart = clampThreadRenderWindowStart(
-          idx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2)
-        );
-      }
+    if (idx >= 0 && ensureThreadRenderWindowCentersIndex(idx)) {
       threadShouldFollowBottom = false;
-      renderLoadedMessages({ stickToBottom: false });
+      renderLoadedMessages({
+        previousScrollTop: $messagesArea ? $messagesArea.scrollTop : 0,
+        stickToBottom: false,
+      });
       el = messageElementByID(targetID);
       windowShifted = true;
     }
@@ -18880,15 +19121,6 @@ body::after {
     $chatHeader.style.display = 'none';
     $messagesArea.style.display = 'none';
     $composeBar.style.display = 'none';
-    if (pendingBottomScrollFrame) {
-      cancelAnimationFrame(pendingBottomScrollFrame);
-      pendingBottomScrollFrame = 0;
-    }
-    clearThreadProgrammaticScroll();
-    clearThreadJumpAnchor();
-    if (threadContentResizeObserver) {
-      threadContentResizeObserver.disconnect();
-    }
     cleanupPDFPreviewURLs($messagesArea);
     $messagesArea.innerHTML = '';
     clearThreadFeedback();
@@ -19033,6 +19265,32 @@ body::after {
 
     // ── The remaining shortcuts should NOT fire when typing in inputs ──
     if (isInput) return;
+
+    // ── Thread scroll keys (even when focus returned to document.body) ──
+    const hasOpenThreadModal = Boolean(
+      ($newMsgOverlay && $newMsgOverlay.classList.contains('show'))
+      || ($waOverlay && $waOverlay.classList.contains('show'))
+      || ($contactsOverlay && $contactsOverlay.classList.contains('show'))
+      || ($forwardOverlay && !$forwardOverlay.hidden)
+      || ($outboxTray && !$outboxTray.hidden)
+      || document.querySelector('.msg-image-fullscreen')
+      || ($composeGifPanel && $composeGifPanel.classList.contains('show'))
+    );
+    if (
+      !mod
+      && !e.altKey
+      && tag !== 'select'
+      && activeConvoId
+      && $messagesArea
+      && $messagesArea.style.display !== 'none'
+      && !hasOpenThreadModal
+      && ['PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)
+      && (e.key !== ' ' || !(e.target && e.target.closest && e.target.closest('button, a, [role="button"]')))
+    ) {
+      armThreadUserScrollIntent();
+      clearThreadProgrammaticScroll();
+      clearThreadJumpAnchor();
+    }
 
     // ── Up/Down arrows: Navigate conversations in sidebar ──
     if (e.key === 'ArrowDown') {
@@ -19425,7 +19683,12 @@ body::after {
     });
     hydrateNativeAvatars();
     if (activeConvoId) {
-      loadMessages(activeConvoId, {poll: true});
+      if (threadSearchMode === 'centered' && centeredSendRestoreConvoID === activeConvoId) {
+        centeredSendRestoreConvoID = '';
+        clearThreadSearch({ restoreLatest: true }).catch(err => console.error('Failed to restore latest messages after online:', err));
+      } else {
+        loadMessages(activeConvoId, {poll: true});
+      }
     }
     scheduleOutboxRefresh(0);
     scheduleQueuedSendFlush(0);
