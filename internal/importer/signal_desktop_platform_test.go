@@ -32,6 +32,12 @@ func setTestTempRoot(t *testing.T, dir string) {
 	t.Setenv("TEMP", dir)
 }
 
+func setTestHomeDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
 func encryptSignalTestKey(t *testing.T, prefix, want string, secret []byte, iterations int) string {
 	t.Helper()
 	key := pbkdf2.Key(secret, []byte("saltysalt"), iterations, 16, sha1.New)
@@ -389,7 +395,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 	t.Run("queries KWallet D-Bus networkWallet when kwalletrc omits Default Wallet", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-		t.Setenv("HOME", t.TempDir())
+		setTestHomeDir(t, t.TempDir())
 		want := strings.Repeat("6d", 32)
 		secret := []byte("dbus-kwallet-secret")
 		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
@@ -433,7 +439,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 	t.Run("falls through D-Bus clients when qdbus6 fails and prioritizes kwalletd5 for kwallet5 backend", func(t *testing.T) {
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-		t.Setenv("HOME", t.TempDir())
+		setTestHomeDir(t, t.TempDir())
 		want := strings.Repeat("8e", 32)
 		secret := []byte("kde5-dbus-secret")
 		encHex := encryptSignalTestKey(t, "v11", want, secret, 1)
@@ -541,7 +547,7 @@ func TestSignalDesktopSQLKeyPlainAndEncrypted(t *testing.T) {
 		}
 		t.Setenv("OPENMESSAGE_KWALLET", "")
 		t.Setenv("XDG_CONFIG_HOME", cfgHome)
-		t.Setenv("HOME", t.TempDir())
+		setTestHomeDir(t, t.TempDir())
 
 		want := strings.Repeat("7c", 32)
 		secret := []byte("custom-kwallet-secret")
@@ -1055,7 +1061,7 @@ func TestVerifySignalDesktopIdentity(t *testing.T) {
 	})
 }
 
-func TestExportDesktopArchiveDirectReadAndSnapshotFallback(t *testing.T) {
+func TestExportDesktopArchiveAlwaysUsesSnapshot(t *testing.T) {
 	origRunHelper := runSignalDesktopHelper
 	origNodePath := signalDesktopNodePathFn
 	origAddonPath := signalDesktopAddonPathFn
@@ -1079,53 +1085,50 @@ func TestExportDesktopArchiveDirectReadAndSnapshotFallback(t *testing.T) {
 	if err := os.WriteFile(dbPath, []byte("sqlite-bytes"), 0o600); err != nil {
 		t.Fatalf("write db: %v", err)
 	}
+	if err := os.WriteFile(dbPath+"-wal", []byte("wal-bytes"), 0o600); err != nil {
+		t.Fatalf("write wal: %v", err)
+	}
+	if err := os.WriteFile(dbPath+"-shm", []byte("shm-bytes"), 0o600); err != nil {
+		t.Fatalf("write shm: %v", err)
+	}
 	okJSON, _ := json.Marshal(signalDesktopExport{SelfNumber: "+15550001111"})
 	s := &SignalDesktop{MyAddress: "+15550001111"}
 
-	t.Run("reads live db directly without copying", func(t *testing.T) {
-		var seenPaths []string
-		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
-			seenPaths = append(seenPaths, args[0])
-			return okJSON, nil
+	var seenPaths []string
+	var snapDir string
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+		seenPaths = append(seenPaths, args[0])
+		snapDir = filepath.Dir(args[0])
+		if _, err := os.Stat(args[0] + "-wal"); err != nil {
+			t.Fatalf("expected snapshot -wal alongside snap db: %v", err)
 		}
-		if _, err := s.exportDesktopArchive(dir, dbPath, 0); err != nil {
-			t.Fatalf("exportDesktopArchive: %v", err)
+		if _, err := os.Stat(args[0] + "-shm"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected snapshot to omit -shm, stat err=%v", err)
 		}
-		if len(seenPaths) != 1 || seenPaths[0] != dbPath {
-			t.Fatalf("expected single direct read of %q, got %v", dbPath, seenPaths)
+		return okJSON, nil
+	}
+	if _, err := s.exportDesktopArchive(dir, dbPath, 0); err != nil {
+		t.Fatalf("exportDesktopArchive: %v", err)
+	}
+	if len(seenPaths) != 1 || seenPaths[0] == dbPath || snapDir == dir {
+		t.Fatalf("expected single snapshot read distinct from live %q, got %v", dbPath, seenPaths)
+	}
+	if _, err := os.Stat(snapDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected snapshot temp dir %q to be cleaned up, err=%v", snapDir, err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if _, err := os.Stat(dbPath + suffix); err != nil {
+			t.Fatalf("expected live source file %s to remain untouched: %v", dbPath+suffix, err)
 		}
-	})
+	}
 
-	t.Run("falls back to snapshot on SQLITE_BUSY error", func(t *testing.T) {
-		var seenPaths []string
-		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
-			seenPaths = append(seenPaths, args[0])
-			if len(seenPaths) == 1 {
-				return nil, &exec.ExitError{Stderr: []byte("SqliteError: database is locked")}
-			}
-			return okJSON, nil
-		}
-		if _, err := s.exportDesktopArchive(dir, dbPath, 0); err != nil {
-			t.Fatalf("exportDesktopArchive fallback: %v", err)
-		}
-		if len(seenPaths) != 2 || seenPaths[0] != dbPath || seenPaths[1] == dbPath {
-			t.Fatalf("expected direct path then snapshot path, got %v", seenPaths)
-		}
-	})
-
-	t.Run("does not snapshot on non-lock errors", func(t *testing.T) {
-		var calls int
-		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
-			calls++
-			return nil, &exec.ExitError{Stderr: []byte("SqliteError: file is not a database")}
-		}
-		if _, err := s.exportDesktopArchive(dir, dbPath, 0); err == nil {
-			t.Fatal("expected non-lock error to fail")
-		}
-		if calls != 1 {
-			t.Fatalf("expected 1 call without snapshot fallback on wrong key, got %d", calls)
-		}
-	})
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+		return []byte("SENSITIVE_STDOUT_BODY"), &exec.ExitError{Stderr: []byte("SqliteError: file is not a database")}
+	}
+	_, err := s.exportDesktopArchive(dir, dbPath, 0)
+	if err == nil || strings.Contains(err.Error(), "SENSITIVE_STDOUT_BODY") || !strings.Contains(err.Error(), "file is not a database") {
+		t.Fatalf("expected helper stderr without stdout leak, got %v", err)
+	}
 }
 
 func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
@@ -1134,7 +1137,7 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	}
 
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("OPENMESSAGES_SIGNAL_DESKTOP_DIR", "")
 
@@ -1146,18 +1149,27 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 		betaDir = filepath.Join(home, ".config", "Signal Beta")
 		stableDir = filepath.Join(home, ".config", "Signal")
 	}
-	for _, dir := range []string{betaDir, stableDir} {
-		if err := os.MkdirAll(filepath.Join(dir, "sql"), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "sql", "db.sqlite"), []byte("db"), 0o600); err != nil {
-			t.Fatalf("write db %s: %v", dir, err)
-		}
+	betaDB := filepath.Join(betaDir, "sql", "db.sqlite")
+	stableDB := filepath.Join(stableDir, "sql", "db.sqlite")
+	betaCfg := filepath.Join(betaDir, "config.json")
+	stableCfg := filepath.Join(stableDir, "config.json")
+
+	if err := os.MkdirAll(filepath.Dir(betaDB), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", betaDir, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(stableDB), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", stableDir, err)
+	}
+	if err := os.WriteFile(betaDB, []byte("db-beta"), 0o600); err != nil {
+		t.Fatalf("write db %s: %v", betaDB, err)
+	}
+	if err := os.WriteFile(stableDB, []byte("db-stable"), 0o600); err != nil {
+		t.Fatalf("write db %s: %v", stableDB, err)
 	}
 	older := time.Now().Add(-2 * time.Hour)
 	newer := time.Now().Add(-5 * time.Minute)
-	_ = os.Chtimes(filepath.Join(stableDir, "sql", "db.sqlite"), older, older)
-	_ = os.Chtimes(filepath.Join(betaDir, "sql", "db.sqlite"), newer, newer)
+	_ = os.Chtimes(stableDB, older, older)
+	_ = os.Chtimes(betaDB, newer, newer)
 
 	origRunHelper := runSignalDesktopHelper
 	origNodePath := signalDesktopNodePathFn
@@ -1172,21 +1184,39 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 		writeSignalDesktopHelperFn = origWriteHelper
 	})
 
+	defaultSQLKeyFn := func(cfgPath string) (string, error) {
+		switch filepath.Clean(cfgPath) {
+		case betaCfg:
+			return "beta-key", nil
+		case stableCfg:
+			return "stable-key", nil
+		default:
+			return "", errors.New("unexpected config path: " + cfgPath)
+		}
+	}
+
 	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
 	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
-	signalDesktopSQLKeyFn = func(string) (string, error) { return "deadbeef", nil }
+	signalDesktopSQLKeyFn = defaultSQLKeyFn
 	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
 
-	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
+	runSignalDesktopHelper = func(_ context.Context, _, _, sqlKey string, args ...string) ([]byte, error) {
+		if args[0] == betaDB || args[0] == stableDB {
+			t.Fatalf("expected helper to receive snapshot path, got live %q", args[0])
+		}
+		rawDB, err := os.ReadFile(args[0])
+		if err != nil {
+			t.Fatalf("read snapshot %q: %v", args[0], err)
+		}
 		switch {
-		case strings.HasPrefix(args[0], betaDir):
+		case sqlKey == "beta-key" && string(rawDB) == "db-beta":
 			return json.Marshal(signalDesktopExport{
 				SelfNumber: "+15559990000",
 				Conversations: []signalDesktopConversationRow{{
 					ID: "c-beta", Type: "private", ProfileFullName: "Wrong Account", E164: "+15558881111", ActiveAt: 1000,
 				}},
 			})
-		case strings.HasPrefix(args[0], stableDir):
+		case sqlKey == "stable-key" && string(rawDB) == "db-stable":
 			return json.Marshal(signalDesktopExport{
 				SelfNumber: "+15550001111",
 				Conversations: []signalDesktopConversationRow{{
@@ -1197,7 +1227,7 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 				}},
 			})
 		default:
-			return nil, errors.New("unexpected db path")
+			return nil, errors.New("unexpected snapshot content/key")
 		}
 	}
 
@@ -1234,10 +1264,10 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 
 	// If newer profile fails export (e.g. missing Beta Keychain secret/config), continue to older matching profile.
 	signalDesktopSQLKeyFn = func(cfgPath string) (string, error) {
-		if strings.HasPrefix(cfgPath, betaDir) {
+		if filepath.Clean(cfgPath) == betaCfg {
 			return "", errors.New("missing Beta keychain entry")
 		}
-		return "deadbeef", nil
+		return defaultSQLKeyFn(cfgPath)
 	}
 	resFallback, err := imp.ImportFromDB(store)
 	if err != nil {
@@ -1248,9 +1278,10 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	}
 
 	// Newer unverified profile (missing number_id and unresolvable uuid_id) must be rejected fail-closed.
-	signalDesktopSQLKeyFn = func(string) (string, error) { return "deadbeef", nil }
-	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
-		if strings.HasPrefix(args[0], betaDir) {
+	signalDesktopSQLKeyFn = defaultSQLKeyFn
+	runSignalDesktopHelper = func(_ context.Context, _, _, sqlKey string, args ...string) ([]byte, error) {
+		rawDB, _ := os.ReadFile(args[0])
+		if sqlKey == "beta-key" && string(rawDB) == "db-beta" {
 			return json.Marshal(signalDesktopExport{
 				SelfServiceID: "unresolvable-beta-aci.1",
 				Conversations: []signalDesktopConversationRow{{
@@ -1268,9 +1299,18 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	}
 
 	// Address-less manual import (MyAddress == "") keeps Stable default even when Beta is newer.
-	var selectedPaths []string
-	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
-		selectedPaths = append(selectedPaths, args[0])
+	var selectedKeys []string
+	var selectedContents []string
+	runSignalDesktopHelper = func(_ context.Context, _, _, sqlKey string, args ...string) ([]byte, error) {
+		if args[0] == betaDB || args[0] == stableDB {
+			t.Fatalf("expected snapshot path, got live %q", args[0])
+		}
+		rawDB, err := os.ReadFile(args[0])
+		if err != nil {
+			t.Fatalf("read snapshot %q: %v", args[0], err)
+		}
+		selectedKeys = append(selectedKeys, sqlKey)
+		selectedContents = append(selectedContents, string(rawDB))
 		return json.Marshal(signalDesktopExport{
 			SelfNumber: "+15550001111",
 			Conversations: []signalDesktopConversationRow{{
@@ -1282,20 +1322,31 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 	if _, err := manualImp.ImportFromDB(store); err != nil {
 		t.Fatalf("address-less ImportFromDB with both Signal and Signal Beta failed: %v", err)
 	}
-	if len(selectedPaths) != 1 || !strings.HasPrefix(selectedPaths[0], stableDir) {
-		t.Fatalf("expected address-less manual import to pick Stable dir %q first, got %v", stableDir, selectedPaths)
+	if !slices.Equal(selectedKeys, []string{"stable-key"}) || !slices.Equal(selectedContents, []string{"db-stable"}) {
+		t.Fatalf("expected address-less manual import to read only Stable snapshot, keys=%v contents=%v", selectedKeys, selectedContents)
 	}
 
 	// Address-less manual import must return the Stable error instead of falling through to Signal Beta.
-	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, args ...string) ([]byte, error) {
-		if strings.HasPrefix(args[0], stableDir) {
+	var stableCalls, betaCalls int
+	runSignalDesktopHelper = func(_ context.Context, _, _, sqlKey string, args ...string) ([]byte, error) {
+		rawDB, _ := os.ReadFile(args[0])
+		switch {
+		case sqlKey == "stable-key" && string(rawDB) == "db-stable":
+			stableCalls++
 			return nil, errors.New("stable export failed")
+		case sqlKey == "beta-key" && string(rawDB) == "db-beta":
+			betaCalls++
+			t.Fatalf("unexpected fallback to Beta snapshot during address-less import")
+		default:
+			t.Fatalf("unexpected key=%q content=%q", sqlKey, string(rawDB))
 		}
-		t.Fatalf("unexpected fallback to non-Stable path %q during address-less import", args[0])
 		return nil, errors.New("unexpected")
 	}
 	if _, err := (&SignalDesktop{MyName: "Me", SinceMS: -1}).ImportFromDB(store); err == nil || !strings.Contains(err.Error(), "stable export failed") {
 		t.Fatalf("expected Stable export error without Beta fallback, got %v", err)
+	}
+	if stableCalls != 1 || betaCalls != 0 {
+		t.Fatalf("expected stableCalls=1 betaCalls=0, got stable=%d beta=%d", stableCalls, betaCalls)
 	}
 
 	// Manual import (Incremental=false, SinceMS=0) scans full history (sinceArg="0") even after received
