@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -205,13 +204,13 @@ func googleMediaInfo(media *gmproto.MediaContent) []*gmproto.MessageInfo {
 //     records it as status "unknown", which is a terminal status.
 func TestGoogleEmptyStubPolicyLegacyV2Parity(t *testing.T) {
 	t.Parallel()
+	const parityShards = 4
 	statuses := googleStubStatuses()
 	shapes := googleStubShapes()
-	workers := min(max(1, runtime.GOMAXPROCS(0)), len(statuses))
-	for worker := 0; worker < workers; worker++ {
+	for worker := 0; worker < parityShards; worker++ {
 		worker := worker
-		start := worker * len(statuses) / workers
-		end := (worker + 1) * len(statuses) / workers
+		start := worker * len(statuses) / parityShards
+		end := (worker + 1) * len(statuses) / parityShards
 		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
 			t.Parallel()
 			parity := newGoogleStubParity(t)
@@ -310,16 +309,15 @@ func (s googleStubSample) message() *gmproto.Message {
 // policy applied to the legacy status string directly.
 func TestGoogleEmptyStubPolicyLegacyV2ParityProperty(t *testing.T) {
 	t.Parallel()
-	const totalSamples = 2000
-	workers := max(1, runtime.GOMAXPROCS(0))
-	for worker := 0; worker < workers; worker++ {
+	const (
+		totalSamples = 2000
+		parityShards = 4
+	)
+	for worker := 0; worker < parityShards; worker++ {
 		worker := worker
-		count := totalSamples / workers
-		if worker < totalSamples%workers {
+		count := totalSamples / parityShards
+		if worker < totalSamples%parityShards {
 			count++
-		}
-		if count == 0 {
-			continue
 		}
 		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
 			t.Parallel()

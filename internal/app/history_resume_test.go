@@ -1,13 +1,11 @@
 package app
 
 import (
-	"database/sql"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -187,16 +185,15 @@ func (reconcileCase) Generate(r *rand.Rand, _ int) reflect.Value {
 // then relies on reversing the page order before the stable sort.
 func TestHistoryReconcilePropertyStopLeavesNoHole(t *testing.T) {
 	t.Parallel()
-	const totalCases = 200
-	workers := max(1, runtime.GOMAXPROCS(0))
-	for worker := 0; worker < workers; worker++ {
+	const (
+		totalCases      = 200
+		reconcileShards = 4
+	)
+	for worker := 0; worker < reconcileShards; worker++ {
 		worker := worker
-		count := totalCases / workers
-		if worker < totalCases%workers {
+		count := totalCases / reconcileShards
+		if worker < totalCases%reconcileShards {
 			count++
-		}
-		if count == 0 {
-			continue
 		}
 		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
 			t.Parallel()
@@ -208,19 +205,14 @@ func TestHistoryReconcilePropertyStopLeavesNoHole(t *testing.T) {
 			if err != nil {
 				t.Fatalf("db.New(%s): %v", dbPath, err)
 			}
-			rawDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
-			if err != nil {
-				_ = store.Close()
-				t.Fatalf("sql.Open(%s): %v", dbPath, err)
-			}
-			t.Cleanup(func() {
-				_ = rawDB.Close()
-				_ = store.Close()
-			})
+			t.Cleanup(func() { _ = store.Close() })
 
 			property := func(c reconcileCase) bool {
-				if _, err := rawDB.Exec(`DELETE FROM conversations; DELETE FROM messages;`); err != nil {
-					t.Fatalf("reset tables: %v", err)
+				// Clear through Store.DeleteConversation rather than raw SQL so
+				// messages_fts_v2 stays clean across cases instead of tripping
+				// dirty triggers and skipping FTS writes from case 2 onward.
+				if err := store.DeleteConversation("c1"); err != nil {
+					t.Fatalf("DeleteConversation(c1): %v", err)
 				}
 				total := c.Newer + 1
 				all := make([]*gmproto.Message, 0, total) // newest first
@@ -470,6 +462,12 @@ func (g *endlessGM) FetchMessages(_ string, _ int64, _ *gmproto.Cursor) (*gmprot
 // reports it, rather than paging forever.
 func TestHistoryWindowBackfillStopsAtThePageLimit(t *testing.T) {
 	saved := windowBackfillMaxPages
+	if saved != 400 {
+		t.Fatalf("windowBackfillMaxPages = %d, want 400", saved)
+	}
+	// Lower windowBackfillMaxPages from 400 to 8 to keep -race runs fast;
+	// this exercises the cutoff against the var rather than proving paging
+	// runs all 400 production pages.
 	windowBackfillMaxPages = 8
 	t.Cleanup(func() { windowBackfillMaxPages = saved })
 

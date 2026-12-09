@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,5 +105,87 @@ func assertWorkerChangeOpen(t *testing.T, changes <-chan struct{}, description s
 	case <-changes:
 		t.Fatalf("Changes() channel closed after %s", description)
 	default:
+	}
+}
+
+func TestWorkerSyncLifecycleAndDrain(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var blockDecode atomic.Bool
+	decoder := i01DecoderFunc(func(
+		_ context.Context,
+		record bridge.RawIngressRecord,
+	) ([]bridge.Event, error) {
+		if blockDecode.Load() {
+			close(started)
+			<-release
+		}
+		return i01OutgoingMessageEvents("sync-"+record.DedupeKey, "body-"+record.DedupeKey, ""), nil
+	})
+	harness := i01NewHarness(t, decoder, nil)
+
+	// Before Run starts, Sync fails immediately even without a deadline.
+	if err := harness.worker.Sync(context.Background()); err == nil {
+		t.Fatal("Sync() before Run = nil, want not-running error")
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- harness.worker.Run(runCtx) }()
+	for !harness.worker.Running() {
+		select {
+		case err := <-runDone:
+			t.Fatalf("Worker.Run() exited before starting: %v", err)
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	// Normal drain and deduplicated replay complete before Sync returns nil.
+	rec := i01IngressRecord("sync:first", []byte("first"))
+	i01MustAppend(t, harness.sink, rec)
+	i01MustAppend(t, harness.sink, rec) // replay
+	syncCtx, cancelSync := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSync()
+	if err := harness.worker.Sync(syncCtx); err != nil {
+		t.Fatalf("Sync() after append+replay: %v", err)
+	}
+	i01AssertNoPending(t, harness.messages)
+	msg, err := i01GetMessage(harness.messages, "sync-sync:first")
+	if err != nil || msg.Body != "body-sync:first" {
+		t.Fatalf("GetMessageByRemote() = (%+v, %v), want projected message", msg, err)
+	}
+
+	// If Run stops mid-drain while a Sync marker is queued, Sync returns an error.
+	blockDecode.Store(true)
+	i01MustAppend(t, harness.sink, i01IngressRecord("sync:midstop", []byte("midstop")))
+	<-started
+	syncErr := make(chan error, 1)
+	go func() { syncErr <- harness.worker.Sync(context.Background()) }()
+	for len(harness.worker.work) == 0 && harness.worker.Running() {
+		runtime.Gosched()
+	}
+	cancelRun()
+	close(release)
+	select {
+	case err := <-syncErr:
+		if err == nil {
+			t.Fatal("Sync() after Run cancellation = nil, want error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Sync() blocked after Run cancellation")
+	}
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Worker.Run() = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Worker.Run() did not stop")
+	}
+
+	// After Run exits, Sync fails immediately again.
+	if err := harness.worker.Sync(context.Background()); err == nil {
+		t.Fatal("Sync() after Run stopped = nil, want not-running error")
 	}
 }

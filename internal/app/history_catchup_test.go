@@ -50,6 +50,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -253,6 +254,16 @@ func hcdNewV2(t *testing.T) *hcdV2 {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- worker.Run(ctx) }()
+	for !worker.Running() {
+		select {
+		case runErr := <-done:
+			_ = inspect.Close()
+			_ = store.Close()
+			t.Fatalf("Worker.Run() exited before start: %v", runErr)
+		default:
+			runtime.Gosched()
+		}
+	}
 
 	v := &hcdV2{
 		path:     path,
@@ -1718,6 +1729,19 @@ func TestHistoryWindowBackfillFillsHoleBelowNewerMessages(t *testing.T) {
 	v2 := hcdNewV2(t)
 	ingress := &hcdIngress{sink: v2.sink}
 	a, gm, legacyDB := hcdNewApp(t, mock, ingress)
+	t.Cleanup(func() {
+		// Wait for any started window backfill goroutine to exit before
+		// closing stores or leaving the test (later serial tests mutate
+		// windowBackfillMaxPages).
+		deadline := time.Now().Add(10 * time.Second)
+		for a.IsDeepBackfillRunning() {
+			if time.Now().After(deadline) {
+				t.Errorf("window backfill still running during cleanup")
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
 
 	// Seed both stores with what the live channel delivered.
 	ctx := context.Background()
@@ -2282,6 +2306,19 @@ func TestHistoryShallowBackfillTeesFirstPageThroughGMClient(t *testing.T) {
 	v2 := hcdNewV2(t)
 	ingress := &hcdIngress{sink: v2.sink}
 	a, gm, legacyDB := hcdNewApp(t, mock, ingress)
+	t.Cleanup(func() {
+		// Wait for any started window backfill goroutine to exit before
+		// closing stores or leaving the test (later serial tests mutate
+		// windowBackfillMaxPages).
+		deadline := time.Now().Add(10 * time.Second)
+		for a.IsDeepBackfillRunning() {
+			if time.Now().After(deadline) {
+				t.Errorf("window backfill still running during cleanup")
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	})
 	gm.honorCount = true // the phone returns at most count messages
 
 	if err := a.Backfill(); err != nil {
