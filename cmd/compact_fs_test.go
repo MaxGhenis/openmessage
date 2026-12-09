@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"golang.org/x/sys/unix"
 )
 
 func dirEntries(t *testing.T, dir string) []string {
@@ -96,6 +98,8 @@ func sameAsLiveWriter(stats *compactFiles, live liveWriter) bool {
 	return stats != nil && stats.Pages == live.pages && stats.FreePages == live.freePages
 }
 
+const liveWriterTimeout = time.Minute
+
 const liveWriterHelperEnv = "OPENMESSAGE_COMPACT_LIVE_WRITER"
 
 // TestLiveWriterHelperProcess is not a test on its own: startLiveWriterProcess
@@ -134,25 +138,50 @@ func startLiveWriterProcess(t *testing.T, path string) liveWriter {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// A wedged child is killed after liveWriterTimeout rather than hanging
+	// the test binary.
 	wait := sync.OnceValue(func() error {
 		stdin.Close()
-		_, _ = io.Copy(io.Discard, stdout)
-		return cmd.Wait()
+		done := make(chan error, 1)
+		go func() {
+			_, _ = io.Copy(io.Discard, stdout)
+			done <- cmd.Wait()
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(liveWriterTimeout):
+			_ = cmd.Process.Kill()
+			return fmt.Errorf("did not exit within %v and was killed: %v", liveWriterTimeout, <-done)
+		}
 	})
 	t.Cleanup(func() {
 		if err := wait(); err != nil {
 			t.Errorf("live writer process: %v\n%s", err, stderr.String())
 		}
 	})
-	lines := bufio.NewScanner(stdout)
-	for lines.Scan() {
-		var live liveWriter
-		if _, err := fmt.Sscanf(lines.Text(), "ready %d %d", &live.pages, &live.freePages); err == nil {
+	ready := make(chan liveWriter, 1)
+	go func() {
+		defer close(ready)
+		lines := bufio.NewScanner(stdout)
+		for lines.Scan() {
+			var live liveWriter
+			if _, err := fmt.Sscanf(lines.Text(), "ready %d %d", &live.pages, &live.freePages); err == nil {
+				ready <- live
+				return
+			}
+		}
+	}()
+	select {
+	case live, ok := <-ready:
+		if ok {
 			return live
 		}
+	case <-time.After(liveWriterTimeout):
+		_ = cmd.Process.Kill()
 	}
 	waitErr := wait()
-	t.Fatalf("live writer process never became ready: %v, %v\n%s", lines.Err(), waitErr, stderr.String())
+	t.Fatalf("live writer process never became ready: %v\n%s", waitErr, stderr.String())
 	return liveWriter{}
 }
 
@@ -270,6 +299,168 @@ func TestCompactDryRunReadsALeftoverWALAndSHMWithoutChangingThem(t *testing.T) {
 		if fileSHA256(t, path+suffix) != sum {
 			t.Errorf("dry run changed %s", path+suffix)
 		}
+	}
+}
+
+// copyWALStore copies a store whose newest rows are only in its WAL into a
+// new data directory, taking the main file and the sidecars named by
+// suffixes, as a crash or a copy can leave them. It returns the directory and
+// the copied store's path.
+func copyWALStore(t *testing.T, suffixes ...string) (string, string) {
+	t.Helper()
+	sourceDir, _ := buildBloatedLegacyStore(t)
+	source := filepath.Join(sourceDir, legacyDatabaseName)
+	mainOnly := legacyStoreStats(t, source)
+	writer, live := openLiveWriter(t, source)
+	requireWALOnlyWrites(t, mainOnly, live)
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	for _, suffix := range append([]string{""}, suffixes...) {
+		contents, err := os.ReadFile(source + suffix)
+		if err != nil {
+			t.Fatalf("read %s: %v", source+suffix, err)
+		}
+		if err := os.WriteFile(path+suffix, contents, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path+suffix, err)
+		}
+	}
+	writer.Close()
+	return dataDir, path
+}
+
+// SQLite takes a 0- or 1-byte main file for empty and deletes the WAL beside
+// it, even on a read-only connection, so compact refuses a main file shorter
+// than one page before SQLite opens it and leaves the WAL, which may be all
+// that is left of the store.
+func TestCompactRefusesATruncatedMainFileAndKeepsItsWAL(t *testing.T) {
+	for _, size := range []int64{0, 1, minSQLiteFileBytes - 1} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			dataDir, path := copyWALStore(t, "-wal", "-shm")
+			if err := os.Truncate(path, size); err != nil {
+				t.Fatalf("truncate the main file: %v", err)
+			}
+			sums := map[string]string{}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				sums[suffix] = fileSHA256(t, path+suffix)
+			}
+			for _, apply := range []bool{false, true} {
+				_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir, apply: apply}, testCompactDependencies(t))
+				if got := ExitCode(err); got != preflightExitCode || !errors.Is(err, errTruncatedStore) {
+					t.Fatalf("compact (apply %v) = exit %d (%v), want %d for a truncated main file", apply, got, err, preflightExitCode)
+				}
+				for suffix, sum := range sums {
+					if _, err := os.Stat(path + suffix); err != nil {
+						t.Fatalf("compact (apply %v) removed %s: %v", apply, path+suffix, err)
+					}
+					if fileSHA256(t, path+suffix) != sum {
+						t.Errorf("compact (apply %v) changed %s", apply, path+suffix)
+					}
+				}
+			}
+		})
+	}
+}
+
+// SQLite opens the -wal and -shm by name and blocks opening a FIFO, so
+// compact refuses a sidecar that is not a regular file before SQLite sees it.
+func TestCompactRefusesASidecarThatIsNotARegularFile(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T) (string, string){
+		"a FIFO at -wal": func(t *testing.T) (string, string) {
+			dataDir, _ := buildBloatedLegacyStore(t)
+			path := filepath.Join(dataDir, legacyDatabaseName)
+			if err := unix.Mkfifo(path+"-wal", 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			return dataDir, path
+		},
+		"a FIFO at -shm": func(t *testing.T) (string, string) {
+			dataDir, path := copyWALStore(t, "-wal")
+			if err := unix.Mkfifo(path+"-shm", 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			return dataDir, path
+		},
+		"a symlink at -shm": func(t *testing.T) (string, string) {
+			dataDir, path := copyWALStore(t, "-wal")
+			target := filepath.Join(t.TempDir(), "shm")
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatalf("write symlink target: %v", err)
+			}
+			if err := os.Symlink(target, path+"-shm"); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			return dataDir, path
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dataDir, path := setup(t)
+			entries := dirEntries(t, dataDir)
+			deps := testCompactDependencies(t)
+			done := make(chan error, 1)
+			go func() {
+				_, err := executeCompact(context.Background(), compactOptions{dataDir: dataDir}, deps)
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(30 * time.Second):
+				// SQLite blocks opening a FIFO while it holds its process-wide
+				// mutex. Open the FIFO for writing to release that open, so the
+				// failure doesn't hang every later test in the package.
+				for _, suffix := range []string{"-wal", "-shm"} {
+					if info, err := os.Lstat(path + suffix); err == nil && info.Mode()&os.ModeNamedPipe != 0 {
+						if f, err := os.OpenFile(path+suffix, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+							f.Close()
+						}
+					}
+				}
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+				}
+				t.Fatal("dry run hung opening the store")
+			}
+			if got := ExitCode(err); got != preflightExitCode || err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+				t.Fatalf("dry run = exit %d (%v), want %d refusing a sidecar that is not a regular file", got, err, preflightExitCode)
+			}
+			if got := dirEntries(t, dataDir); !slices.Equal(got, entries) {
+				t.Errorf("dry run changed the data directory: %v -> %v", entries, got)
+			}
+		})
+	}
+}
+
+// A header read while a checkpoint grows the main file can count more pages
+// than the size taken just before it. That is a change to retry, not a
+// corrupt header; only a header that stays wrong is an error.
+func TestReadStableHeaderFilesRetriesAHeaderThatOutgrewTheFile(t *testing.T) {
+	dataDir, _ := buildBloatedLegacyStore(t)
+	path := filepath.Join(dataDir, legacyDatabaseName)
+	full, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+	pageSize := int(binary.BigEndian.Uint16(full[16:18]))
+	if pageSize == 1 {
+		pageSize = 65536
+	}
+	if err := os.WriteFile(path, full[:len(full)-pageSize], 0o600); err != nil {
+		t.Fatalf("cut the last page: %v", err)
+	}
+	if _, _, err := readStableHeaderFiles(path, nil); err == nil {
+		t.Fatal("readStableHeaderFiles() on a file shorter than its header = no error, want one")
+	}
+	restore := func() {
+		if err := os.WriteFile(path, full, 0o600); err != nil {
+			t.Fatalf("restore the last page: %v", err)
+		}
+	}
+	if _, stable, err := readStableHeaderFiles(path, restore); err != nil || stable {
+		t.Fatalf("readStableHeaderFiles() while the file grows = stable %v, err %v; want unstable, no error", stable, err)
+	}
+	if _, stable, err := readStableHeaderFiles(path, nil); err != nil || !stable {
+		t.Fatalf("readStableHeaderFiles() once the file is whole = stable %v, err %v; want stable", stable, err)
 	}
 }
 

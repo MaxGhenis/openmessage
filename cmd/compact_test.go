@@ -295,8 +295,10 @@ func TestCompactApplyBacksUpThenRewritesKeepingEveryRow(t *testing.T) {
 		// Query the search index directly with MATCH before reopening through
 		// db.New, proving the preserved index works without relying on the LIKE
 		// fallback or a startup rebuild. The index finds messages by rowid and
-		// the store holds gaps where messages were deleted, so this also checks
-		// that VACUUM kept every message's rowid.
+		// the store holds gaps where messages were deleted, so a VACUUM that
+		// renumbered the rows would point the kept term at the wrong message.
+		// That catches wholesale renumbering, not every rowid. The deleted term
+		// checks that a deleted message stays out of the index.
 		assertReadOnlyFTSMatch(t, ctx, file, name, "note00010", []string{kept[1]})
 		assertReadOnlyFTSMatch(t, ctx, file, name, "note00011", nil)
 	}

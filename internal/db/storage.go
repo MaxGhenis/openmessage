@@ -337,8 +337,9 @@ func checkpoint(ctx context.Context, conn *sql.Conn, mode string) (Checkpoint, e
 // canceled mid-transaction, so it never returns holding the write lock. The
 // connection has closed by then too, because modernc.org/sqlite implements
 // driver.SessionResetter and driver.Validator: database/sql then keeps the
-// connection after a canceled transaction's rollback, and conn.Close closes
-// it, instead of discarding it on a goroutine of its own.
+// connection after a canceled transaction's rollback, conn.Close returns it
+// to the maintenance pool, and that pool's deferred Close closes it, instead
+// of database/sql discarding it on a goroutine of its own.
 func (s *Store) ReclaimFreePages(ctx context.Context, maxPages int64) (int64, error) {
 	// incremental_vacuum with a count of zero or less empties the whole
 	// freelist in one statement.

@@ -3238,7 +3238,17 @@ gets only the WAL cap.
 
 `openmessage compact` reports the store's main file, free pages, WAL and
 auto-vacuum mode, and what `--apply` would need. It only reads, so it can run
-beside the app:
+beside the app. With no write-ahead log it reads the counts from the database
+header. Beside a WAL it reads through SQLite with the `-shm` opened
+read-only, so the app's latest commits count, and it never writes to the
+store, the `-wal` or the `-shm`. (If the app quits at that moment, SQLite can
+leave an empty `-wal`, as quitting can.) It stops (exit 3) when a `-wal` has
+no `-shm`, as after an unclean shutdown or a copy, or when
+`messages.db-journal` holds an interrupted write: open and quit the app once,
+then run it again. It also stops when `messages.db` holds less than one
+SQLite page (512 bytes), as after an interrupted copy, because SQLite deletes
+a `-wal` beside a main file it takes for empty: keep the `-wal` and restore
+the store from a backup.
 
 ```
 OPENMESSAGES_DATA_DIR="$HOME/Library/Application Support/OpenMessage" openmessage compact
@@ -3254,7 +3264,13 @@ order, it:
 2. backs the store up with `VACUUM INTO`, which reads it without writing, to
    `--backup-dir` (default `<data-dir>/compact-backups/<UTC stamp>/`;
    `messages.db` 0600 in a 0700 directory), and runs `quick_check` on the
-   backup;
+   backup. It walks to that directory from `/` without following symlinks.
+   It refuses the destination (exit 3) if any directory on the way belongs
+   to someone other than you or root, or is group- or world-writable without
+   the sticky bit, as a umask of 002 leaves `~/.local`; pass a private
+   `--backup-dir` then. It holds the new directory and file open, and stops
+   (exit 5) if the path no longer leads to them before or after a SQLite
+   step;
 3. digests every ordinary table of the backup and of the store, the search
    index's included: each table's row count and a sum of one SHA-256 per
    row, which ignores row order and rowids. If any table differs, another
@@ -3263,16 +3279,20 @@ order, it:
 4. opens the store with `db.OpenMaintenance` (URI-encoded `mode=rw`, skipping
    migrations and deduplication so no rows are altered) and verifies its
    digest still matches the backup;
-5. runs `PRAGMA auto_vacuum=INCREMENTAL; VACUUM` and a TRUNCATE checkpoint,
-   which shrinks the main file to its live pages and empties the WAL;
+5. runs `VACUUM` into incremental auto-vacuum, then a TRUNCATE checkpoint,
+   which shrinks the main file to its live pages and empties the WAL. A store
+   without auto-vacuum changes mode within that `VACUUM`; a FULL store
+   changes right after it commits. Either way a failed rewrite leaves the
+   mode as it was;
 6. digests the rewritten store once more against the verified backup, stops
    (exit 5) if any table changed, and runs `quick_check`.
 
 It prints paths, sizes and counts, never message content. Exit codes: 2 the
 app runs or another process holds the lock, 3 a preflight check failed (no
-store, too little disk, the backup directory exists), 4 the backup failed, 5
-a check failed, 6 the rewrite failed. A second run finds nothing to do and
-takes no backup.
+store, a truncated main file, an unreadable WAL or journal, too little disk,
+the backup directory exists or sits under a directory another user could
+change), 4 the backup failed, 5 a check failed, 6 the rewrite failed. A second
+run finds nothing to do and takes no backup.
 
 On a clone of the live store (2026-11-03: a 1.75 GiB file, 1.57 GiB of it
 free, 15 tables, 291,138 rows), `--apply` took 43 s, 9.7 s of it the rewrite.

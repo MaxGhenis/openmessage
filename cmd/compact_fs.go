@@ -305,18 +305,21 @@ func readStableHeaderFiles(path string, afterRead func()) (files compactFiles, s
 	if err != nil {
 		return compactFiles{}, false, err
 	}
+	// A header that fails to read or parse may only mean a checkpoint grew
+	// the file after the size above was taken, so the error waits until the
+	// checks below have ruled out a change.
 	var header [100]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil {
-		return compactFiles{}, false, fmt.Errorf("read database header: %w", err)
-	}
-	stats, err := sqliteHeaderStats(header[:], before.Size())
-	if err != nil {
-		return compactFiles{}, false, err
+	var stats db.StorageStats
+	_, headerErr := io.ReadFull(f, header[:])
+	if headerErr != nil {
+		headerErr = fmt.Errorf("read database header: %w", headerErr)
+	} else {
+		stats, headerErr = sqliteHeaderStats(header[:], before.Size())
 	}
 	if afterRead != nil {
 		afterRead()
 	}
-	if walBytes, err := fileSizeOrZero(path + "-wal"); err != nil || walBytes != 0 {
+	if _, walBytes, err := sidecarFile(path + "-wal"); err != nil || walBytes != 0 {
 		return compactFiles{}, false, err
 	}
 	if hot, err := hotRollbackJournal(path); err != nil || hot {
@@ -328,6 +331,9 @@ func readStableHeaderFiles(path string, afterRead func()) (files compactFiles, s
 	}
 	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return compactFiles{}, false, nil
+	}
+	if headerErr != nil {
+		return compactFiles{}, false, headerErr
 	}
 	return compactFiles{
 		FileBytes:  before.Size(),
@@ -369,6 +375,23 @@ func hotRollbackJournal(path string) (bool, error) {
 		return false, err
 	}
 	return first[0] != 0, nil
+}
+
+// sidecarFile reports whether a -wal or -shm file exists and its size. It
+// refuses anything but a regular file, because SQLite opens the sidecars by
+// name, and its open of a FIFO blocks until a writer appears.
+func sidecarFile(path string) (exists bool, size int64, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, 0, fmt.Errorf("%s is not a regular file", path)
+	}
+	return true, info.Size(), nil
 }
 
 func pathExists(path string) (bool, error) {

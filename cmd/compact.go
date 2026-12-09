@@ -441,6 +441,13 @@ const (
 	compactReadRetryDelay = 100 * time.Millisecond
 )
 
+// minSQLiteFileBytes is SQLite's smallest page. A WAL-mode store always holds
+// at least its first page in the main file, because the switch to WAL mode
+// writes page 1 there.
+const minSQLiteFileBytes = 512
+
+var errTruncatedStore = errors.New("the store's main file holds less than one SQLite page, as after an interrupted copy; compact stops before SQLite opens it, because SQLite deletes a write-ahead log beside a main file it takes for empty, even when it only reads, so keep the -wal and restore the store from a backup")
+
 var errWALWithoutSHM = errors.New("the store has a write-ahead log but no shared-memory index (-shm), as after an unclean shutdown or a copy; a dry run cannot read it without creating that file, so open and quit OpenMessage once, or run compact --apply")
 
 // readCompactFiles reads the store's page counts and file sizes. It never
@@ -451,14 +458,22 @@ var errWALWithoutSHM = errors.New("the store has a write-ahead log but no shared
 //     file, and the counts come from its header (readStableHeaderFiles).
 //   - With both -wal and -shm, SQLite reads through them with readonly_shm=1,
 //     which takes its usual locks and sees committed WAL frames but opens the
-//     -shm read-only, so it never creates or changes it.
+//     -shm read-only, so it never creates it or writes to it.
 //   - A -wal without its -shm cannot be read without creating the -shm. Only
 //     --apply, which holds the instance lock and has ruled out a running
 //     backend, passes mayCreateSHM and lets SQLite create it.
 //
-// One case remains, an app closing the store just as the read opens it: if
-// SQLite finds the -wal gone by the time it has its lock, it creates an empty
-// -wal, which it treats the same as no WAL.
+// Before SQLite sees the store, it refuses a main file shorter than one page
+// (SQLite takes a 0- or 1-byte file for empty and deletes the -wal beside it)
+// and a -wal or -shm that is not a regular file: SQLite opens them by name and
+// blocks opening a FIFO.
+//
+// SQLite can still touch the sidecars' metadata: an app closing the store just
+// as the read opens it can leave SQLite to create an empty -wal, which it
+// treats the same as no WAL; its Unix VFS gives an empty -wal or -shm the
+// store's permissions and, run as root, gives the -wal and -shm the store's
+// owner and group; and on a filesystem where it falls back to dot-file
+// locking, it briefly creates a .lock directory.
 func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (compactFiles, error) {
 	if hot, err := hotRollbackJournal(path); err != nil {
 		return compactFiles{}, err
@@ -473,11 +488,12 @@ func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (comp
 			case <-time.After(compactReadRetryDelay):
 			}
 		}
-		walExists, err := pathExists(path + "-wal")
-		if err != nil {
+		if main, err := os.Stat(path); err != nil {
 			return compactFiles{}, err
+		} else if main.Size() < minSQLiteFileBytes {
+			return compactFiles{}, errTruncatedStore
 		}
-		walBytes, err := fileSizeOrZero(path + "-wal")
+		walExists, walBytes, err := sidecarFile(path + "-wal")
 		if err != nil {
 			return compactFiles{}, err
 		}
@@ -491,7 +507,7 @@ func readCompactFiles(ctx context.Context, path string, mayCreateSHM bool) (comp
 			}
 			continue
 		}
-		shmExists, err := pathExists(path + "-shm")
+		shmExists, _, err := sidecarFile(path + "-shm")
 		if err != nil {
 			return compactFiles{}, err
 		}
