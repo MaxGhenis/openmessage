@@ -3359,23 +3359,44 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 							err    error
 						}
 						results := make([]clearAttempt, len(clearTargets))
-						var clearWG sync.WaitGroup
+						type clearJob struct {
+							idx int
+							req app.TypingTargetRequest
+						}
+						jobs := make(chan clearJob, len(clearTargets))
 						for i, targetReq := range clearTargets {
-							i := i
 							targetReq.Typing = false
+							jobs <- clearJob{idx: i, req: targetReq}
+						}
+						close(jobs)
+
+						workers := len(clearTargets)
+						if workers > maxConcurrentTypingDispatch {
+							workers = maxConcurrentTypingDispatch
+						}
+						var clearWG sync.WaitGroup
+						for wIdx := 0; wIdx < workers; wIdx++ {
 							clearWG.Add(1)
 							go func() {
 								defer clearWG.Done()
-								var clearErr error
-								switch {
-								case opts.ClearTypingTarget != nil:
-									clearErr = opts.ClearTypingTarget(optOutCtx, targetReq)
-								case opts.SendTypingTarget != nil:
-									clearErr = opts.SendTypingTarget(optOutCtx, targetReq)
-								case opts.SendTyping != nil:
-									clearErr = opts.SendTyping(optOutCtx, targetReq.Platform, targetReq.RemoteID, false)
+								for job := range jobs {
+									select {
+									case typingCoord.sem <- struct{}{}:
+									case <-optOutCtx.Done():
+										return
+									}
+									var clearErr error
+									switch {
+									case opts.ClearTypingTarget != nil:
+										clearErr = opts.ClearTypingTarget(optOutCtx, job.req)
+									case opts.SendTypingTarget != nil:
+										clearErr = opts.SendTypingTarget(optOutCtx, job.req)
+									case opts.SendTyping != nil:
+										clearErr = opts.SendTyping(optOutCtx, job.req.Platform, job.req.RemoteID, false)
+									}
+									<-typingCoord.sem
+									results[job.idx] = clearAttempt{target: job.req, err: clearErr}
 								}
-								results[i] = clearAttempt{target: targetReq, err: clearErr}
 							}()
 						}
 						clearsDone := make(chan struct{})
