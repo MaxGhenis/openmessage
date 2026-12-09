@@ -989,6 +989,10 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	if dbConv == nil {
 		return nil
 	}
+	// Backfill replays fetched conversation snapshots rather than live updates;
+	// keep protocol ties non-authoritative so a delayed SMS backfill never
+	// overwrites a newer timestamp-tied live RCS transition.
+	dbConv.NonAuthoritativeProtocol = true
 	if err := a.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		return err
 	}

@@ -882,4 +882,25 @@ func TestNewConversationV2PrimaryPersistsDisplayProtocolAcrossReload(t *testing.
 	if len(searched) != 1 || searched[0].ConversationID != created.ConversationID || searched[0].DisplayProtocol != "RCS" {
 		t.Fatalf("/api/search = %+v, want DisplayProtocol=RCS", searched)
 	}
+
+	// Single-conversation GET fetches active conversation even outside top-200 lists.
+	getResp := ts.do(t, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/conversations/"+created.ConversationID, nil))
+	defer getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(getResp.Body)
+		t.Fatalf("GET /api/conversations/%s status = %d; body=%s", created.ConversationID, getResp.StatusCode, raw)
+	}
+	var fetched db.Conversation
+	if err := json.NewDecoder(getResp.Body).Decode(&fetched); err != nil {
+		t.Fatalf("decode GET /api/conversations/{id}: %v", err)
+	}
+	if fetched.ConversationID != created.ConversationID || fetched.DisplayProtocol != "RCS" {
+		t.Fatalf("GET /api/conversations/{id} = %+v, want DisplayProtocol=RCS", fetched)
+	}
+
+	missingResp := ts.do(t, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/conversations/nonexistent-id", nil))
+	defer missingResp.Body.Close()
+	if missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /api/conversations/nonexistent-id status = %d, want 404", missingResp.StatusCode)
+	}
 }

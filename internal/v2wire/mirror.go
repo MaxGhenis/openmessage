@@ -148,31 +148,25 @@ func mirrorConversation(
 	if conversation.IsGroup {
 		kind = sqlite.ConversationKindGroup
 	}
-	metadataJSON := "{}"
-	if existing, lookupErr := v2.GetConversation(legacyConversationID); lookupErr == nil && strings.TrimSpace(existing.MetadataJSON) != "" {
-		metadataJSON = existing.MetadataJSON
-	}
-	if merged, changed := sqlite.MergeConversationDisplayProtocolMetadata(
-		metadataJSON,
+	if err := v2.UpsertOwnedConversationMergingDisplayProtocol(
+		context.Background(),
+		sqlite.Conversation{
+			ConversationID:       legacyConversationID,
+			AccountID:            accountID,
+			RemoteConversationID: remoteID,
+			Kind:                 kind,
+			Title:                conversation.Name,
+			NotificationMode:     sqlite.NotificationModeAll,
+			IsFavorite:           conversation.IsFavorite,
+			LastMessageAtMS:      max(conversation.LastMessageTS, 0),
+			MetadataJSON:         "{}",
+			CreatedAtMS:          nowMS,
+			UpdatedAtMS:          nowMS,
+		},
 		conversation.DisplayProtocol,
 		conversation.DisplayProtocolTS,
 		true,
-	); changed {
-		metadataJSON = merged
-	}
-	if err := v2.UpsertOwnedConversation(sqlite.Conversation{
-		ConversationID:       legacyConversationID,
-		AccountID:            accountID,
-		RemoteConversationID: remoteID,
-		Kind:                 kind,
-		Title:                conversation.Name,
-		NotificationMode:     sqlite.NotificationModeAll,
-		IsFavorite:           conversation.IsFavorite,
-		LastMessageAtMS:      max(conversation.LastMessageTS, 0),
-		MetadataJSON:         metadataJSON,
-		CreatedAtMS:          nowMS,
-		UpdatedAtMS:          nowMS,
-	}); err != nil {
+	); err != nil {
 		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			if owner, lookupErr := v2.GetConversationByRemote(accountID, remoteID); lookupErr == nil {
 				return mirroredConversation{}, naturalKeyOwnedElsewhere(legacyConversationID, owner.ConversationID, err)

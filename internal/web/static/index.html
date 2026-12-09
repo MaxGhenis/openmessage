@@ -16674,45 +16674,82 @@ body::after {
   // ─── Search ───
   let searchTimeout;
   let searchRequestID = 0;
+  let activeSearchQuery = '';
+  let activeSearchPromise = null;
+  let pendingSearchRefreshQuery = '';
 
   function cancelSidebarSearch() {
     clearTimeout(searchTimeout);
     searchRequestID++;
+    activeSearchQuery = '';
+    activeSearchPromise = null;
+    pendingSearchRefreshQuery = '';
   }
 
-  async function renderSearchResults(query) {
+  async function renderSearchResults(query, { coalesce = false } = {}) {
+    if (coalesce && activeSearchPromise && activeSearchQuery === query) {
+      pendingSearchRefreshQuery = query;
+      return activeSearchPromise;
+    }
     const requestID = ++searchRequestID;
-    const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
-    if (requestID !== searchRequestID || $searchInput.value.trim() !== query) return;
-    const searchConvos = results.map(result => ({
-      ConversationID: result.ConversationID,
-      Name: result.Name || 'Unknown',
-      LastMessageTS: result.LastMessageTS,
-      IsGroup: !!result.IsGroup,
-      Participants: result.Participants || result.participants || '',
-      UnreadCount: result.UnreadCount || 0,
-      SourcePlatform: result.SourcePlatform || result.source_platform || '',
-      source_platform: result.SourcePlatform || result.source_platform,
-      DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
-      DisplayProtocolTS: result.DisplayProtocolTS || result.display_protocol_ts || 0,
-      IsFavorite: !!(result.IsFavorite || result.is_favorite),
-      is_favorite: !!(result.IsFavorite || result.is_favorite),
-      UnifiedID: result.UnifiedID || result.unified_id || '',
-      UnifiedName: result.UnifiedName || result.unified_name || '',
-      _searchPreview: result.preview || '',
-    }));
-    if (activeConversation) {
-      const refreshedSearchActive = searchConvos.find(c => c.ConversationID === activeConversation.ConversationID);
-      if (refreshedSearchActive) {
-        activeConversation = Object.assign({}, activeConversation, refreshedSearchActive, {
-          DisplayProtocol: refreshedSearchActive.DisplayProtocol || activeConversation.DisplayProtocol || '',
-        });
-        if (activeConvoId === activeConversation.ConversationID) {
-          refreshConversationChrome();
+    const run = (async () => {
+      const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
+      if (requestID !== searchRequestID || $searchInput.value.trim() !== query) return false;
+      const searchConvos = results.map(result => ({
+        ConversationID: result.ConversationID,
+        Name: result.Name || 'Unknown',
+        LastMessageTS: result.LastMessageTS,
+        IsGroup: !!result.IsGroup,
+        Participants: result.Participants || result.participants || '',
+        UnreadCount: result.UnreadCount || 0,
+        SourcePlatform: result.SourcePlatform || result.source_platform || '',
+        source_platform: result.SourcePlatform || result.source_platform,
+        DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
+        DisplayProtocolTS: result.DisplayProtocolTS || result.display_protocol_ts || 0,
+        IsFavorite: !!(result.IsFavorite || result.is_favorite),
+        is_favorite: !!(result.IsFavorite || result.is_favorite),
+        UnifiedID: result.UnifiedID || result.unified_id || '',
+        UnifiedName: result.UnifiedName || result.unified_name || '',
+        _searchPreview: result.preview || '',
+      }));
+      let matchedActive = false;
+      if (activeConversation) {
+        const refreshedSearchActive = searchConvos.find(c => c.ConversationID === activeConversation.ConversationID);
+        if (refreshedSearchActive) {
+          activeConversation = Object.assign({}, activeConversation, refreshedSearchActive, {
+            DisplayProtocol: refreshedSearchActive.DisplayProtocol || activeConversation.DisplayProtocol || '',
+          });
+          matchedActive = true;
+          if (activeConvoId === activeConversation.ConversationID) {
+            refreshConversationChrome();
+          }
         }
       }
+      renderConversations(searchConvos, true);
+      return matchedActive;
+    })();
+    activeSearchQuery = query;
+    activeSearchPromise = run;
+    try {
+      return await run;
+    } finally {
+      const followUpQuery = (
+        activeSearchPromise === run &&
+        pendingSearchRefreshQuery === query &&
+        $searchInput.value.trim() === query &&
+        requestID === searchRequestID
+      ) ? query : '';
+      if (activeSearchPromise === run) {
+        activeSearchPromise = null;
+        activeSearchQuery = '';
+      }
+      if (pendingSearchRefreshQuery === query) {
+        pendingSearchRefreshQuery = '';
+      }
+      if (followUpQuery) {
+        renderSearchResults(followUpQuery).catch(err => console.error('Search refresh failed:', err));
+      }
     }
-    renderConversations(searchConvos, true);
   }
 
   async function renderConversationListPreservingSearch() {
@@ -18040,11 +18077,27 @@ body::after {
   }
 
   // ─── Load Conversations ───
+  async function refreshActiveConversationById(conversationId, fetchGeneration) {
+    if (!conversationId) return;
+    try {
+      const refreshed = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+        timeoutMs: REFRESH_FETCH_TIMEOUT_MS,
+      });
+      if (fetchGeneration !== conversationsCommittedGeneration) return;
+      if (!refreshed || activeConvoId !== conversationId) return;
+      activeConversation = refreshed;
+      refreshConversationChrome();
+    } catch (err) {
+      console.error('Failed to refresh active conversation:', err);
+    }
+  }
+
   async function loadConversations() {
     const fetchGeneration = ++conversationsFetchGeneration;
     const startedNeedSeq = conversationsRefreshNeedSeq;
+    let convos;
     try {
-      const convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (fetchGeneration <= conversationsCommittedGeneration) {
         return;
       }
@@ -18062,49 +18115,6 @@ body::after {
           }
         }
       }
-      let activeUpdated = false;
-      if (activeConversation) {
-        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-        if (refreshedActive) {
-          activeConversation = refreshedActive;
-          activeUpdated = true;
-        }
-      }
-      conversationsRefreshPendingAfterSearch = false;
-      const searchQuery = $searchInput.value.trim();
-      if (searchQuery) {
-        allConversations = convos;
-        renderTabs();
-        renderFavoritesRail(allConversations);
-        if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
-          refreshConversationChrome();
-        }
-        await renderSearchResults(searchQuery);
-        return;
-      }
-      renderConversations(convos);
-      if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
-        refreshConversationChrome();
-      }
-      const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
-      if (requestedConversationID && requestedConversationID !== activeConvoId) {
-        const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
-        if (requestedConvo) {
-          pendingDeepLinkConversationID = '';
-          await revealAndSelectConversation(requestedConvo);
-          return;
-        }
-        pendingDeepLinkConversationID = requestedConversationID;
-      }
-      // Auto-select the most recent conversation when none is specified —
-      // but not in the narrow single-pane layout, where the right landing
-      // surface is the list itself, not a thread with the list hidden
-      // behind it.
-      const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
-      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
-        const first = document.querySelector('.convo-item');
-        if (first) first.click();
-      }
     } catch (err) {
       console.error('Failed to load conversations:', err);
       if (fetchGeneration === conversationsFetchGeneration) {
@@ -18115,6 +18125,62 @@ body::after {
         conversationsRetryUntil = Date.now() + retryDelay;
         scheduleConversationsRefresh(retryDelay, { isRetry: true });
       }
+      return;
+    }
+
+    let activeUpdated = false;
+    if (activeConversation) {
+      const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+      if (refreshedActive) {
+        activeConversation = refreshedActive;
+        activeUpdated = true;
+      }
+    }
+    conversationsRefreshPendingAfterSearch = false;
+    const searchQuery = $searchInput.value.trim();
+    if (searchQuery) {
+      allConversations = convos;
+      renderTabs();
+      renderFavoritesRail(allConversations);
+      if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+        refreshConversationChrome();
+      }
+      try {
+        if (await renderSearchResults(searchQuery, { coalesce: true })) {
+          activeUpdated = true;
+        }
+      } catch (err) {
+        console.error('Search refresh failed:', err);
+      }
+      if (!activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+        await refreshActiveConversationById(activeConversation.ConversationID, fetchGeneration);
+      }
+      return;
+    }
+    renderConversations(convos);
+    if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+      refreshConversationChrome();
+    } else if (!activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+      await refreshActiveConversationById(activeConversation.ConversationID, fetchGeneration);
+    }
+    const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
+    if (requestedConversationID && requestedConversationID !== activeConvoId) {
+      const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
+      if (requestedConvo) {
+        pendingDeepLinkConversationID = '';
+        await revealAndSelectConversation(requestedConvo);
+        return;
+      }
+      pendingDeepLinkConversationID = requestedConversationID;
+    }
+    // Auto-select the most recent conversation when none is specified —
+    // but not in the narrow single-pane layout, where the right landing
+    // surface is the list itself, not a thread with the list hidden
+    // behind it.
+    const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
+    if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
+      const first = document.querySelector('.convo-item');
+      if (first) first.click();
     }
   }
 

@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -149,5 +150,76 @@ func TestUpdateConversationDisplayProtocol(t *testing.T) {
 	changed, err = store.UpdateConversationDisplayProtocol(ctx, "conv-200", "Text", 4000, true)
 	if err != nil || changed {
 		t.Fatalf("stale downgrade got (%v, %v), want (false, nil)", changed, err)
+	}
+}
+
+func TestUpsertConversationMergingDisplayProtocolAtomic(t *testing.T) {
+	store := openRepositoryTestStore(t)
+	ctx := context.Background()
+
+	if err := store.UpsertAccount(Account{
+		AccountID:   "acct-gm",
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: repositoryTestTimeMS,
+		UpdatedAtMS: repositoryTestTimeMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseConv := Conversation{
+		ConversationID:       "conv-atomic",
+		AccountID:            "acct-gm",
+		RemoteConversationID: "200",
+		Kind:                 ConversationKindDirect,
+		Title:                "Oliver",
+		NotificationMode:     NotificationModeAll,
+		LastMessageAtMS:      100,
+		MetadataJSON:         `{"custom":"keep"}`,
+		CreatedAtMS:          repositoryTestTimeMS,
+		UpdatedAtMS:          repositoryTestTimeMS,
+	}
+	if err := store.UpsertConversationMergingDisplayProtocol(ctx, baseConv, "Text", 100, true); err != nil {
+		t.Fatalf("initial UpsertConversationMergingDisplayProtocol: %v", err)
+	}
+
+	// Simulate concurrent upgrade to RCS@200 committed before a stale mirror/refresh Text@100 upsert.
+	if changed, err := store.UpdateConversationDisplayProtocol(ctx, "conv-atomic", "RCS", 200, true); err != nil || !changed {
+		t.Fatalf("UpdateConversationDisplayProtocol(RCS@200) = (%v, %v)", changed, err)
+	}
+
+	staleUpsert := baseConv
+	staleUpsert.Title = "Oliver Updated"
+	staleUpsert.MetadataJSON = `{"wa_subject_provenance":"explicit"}`
+	if err := store.UpsertConversationMergingDisplayProtocol(ctx, staleUpsert, "Text", 100, true); err != nil {
+		t.Fatalf("stale UpsertConversationMergingDisplayProtocol: %v", err)
+	}
+
+	got, err := store.GetConversation("conv-atomic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Oliver Updated" {
+		t.Fatalf("Title = %q, want Oliver Updated", got.Title)
+	}
+	if proto, ts := ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 200 {
+		t.Fatalf("concurrent RCS@200 was overwritten by stale Text@100: (%q, %d)", proto, ts)
+	}
+	var rawMeta map[string]any
+	if err := json.Unmarshal([]byte(got.MetadataJSON), &rawMeta); err != nil {
+		t.Fatal(err)
+	}
+	if rawMeta["custom"] != "keep" || rawMeta["wa_subject_provenance"] != "explicit" {
+		t.Fatalf("lost non-protocol metadata keys: %v", rawMeta)
+	}
+
+	// UpsertOwnedConversationMergingDisplayProtocol must enforce natural-key ownership.
+	conflictConv := staleUpsert
+	conflictConv.ConversationID = "other-id"
+	if err := store.UpsertOwnedConversationMergingDisplayProtocol(ctx, conflictConv, "RCS", 300, true); !errors.Is(err, ErrConversationIdentityConflict) {
+		t.Fatalf("owned upsert with mismatched ConversationID err = %v, want ErrConversationIdentityConflict", err)
 	}
 }

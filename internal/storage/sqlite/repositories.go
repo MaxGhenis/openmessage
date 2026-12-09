@@ -779,7 +779,7 @@ const upsertConversationSQL = `
 // account and remote conversation ID. A natural-key conflict retains the
 // existing conversation ID and creation timestamp.
 func (s *Store) UpsertConversation(conversation Conversation) error {
-	if _, err := s.execConversationUpsert(upsertConversationSQL, conversation); err != nil {
+	if _, err := execConversationUpsertOn(context.Background(), s.db, upsertConversationSQL, conversation); err != nil {
 		return err
 	}
 	return nil
@@ -793,7 +793,17 @@ func (s *Store) UpsertConversation(conversation Conversation) error {
 // that row's title, kind, archive state, notification mode, favorite flag,
 // and recency in place.
 func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
-	affected, err := s.execConversationUpsert(
+	return upsertOwnedConversationOn(context.Background(), s.db, conversation)
+}
+
+func upsertOwnedConversationOn(
+	ctx context.Context,
+	execer inboxProcessExecer,
+	conversation Conversation,
+) error {
+	affected, err := execConversationUpsertOn(
+		ctx,
+		execer,
 		upsertConversationSQL+"WHERE conversations.conversation_id = excluded.conversation_id",
 		conversation,
 	)
@@ -813,8 +823,13 @@ func (s *Store) UpsertOwnedConversation(conversation Conversation) error {
 	return nil
 }
 
-func (s *Store) execConversationUpsert(statement string, conversation Conversation) (int64, error) {
-	result, err := s.db.ExecContext(context.Background(), statement,
+func execConversationUpsertOn(
+	ctx context.Context,
+	execer inboxProcessExecer,
+	statement string,
+	conversation Conversation,
+) (int64, error) {
+	result, err := execer.ExecContext(ctx, statement,
 		conversation.ConversationID,
 		conversation.AccountID,
 		conversation.RemoteConversationID,

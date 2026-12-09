@@ -217,4 +217,192 @@ func TestGoogleWorkerUpdatesDisplayProtocolOnStubWithoutCreatingEmptyMessage(t *
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(afterNewerHist.MetadataJSON); proto != "Text" || ts != 6000 {
 		t.Fatalf("newer history protocol = (%q, %d), want (Text, 6000)", proto, ts)
 	}
+	if gotHistConvs := counters.Snapshot(accountID).HistoryConversations; gotHistConvs != 0 {
+		t.Fatalf("history_conversations = %d after existing/protocol updates, want 0", gotHistConvs)
+	}
+
+	// 5. History RCS tie at equal timestamp (6000) does NOT overwrite Text@6000
+	//    because history snapshots are non-authoritative on timestamp ties.
+	tieHistRec, err := GoogleHistoryConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 6000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+12267890525"},
+			FormattedNumber: "+1 226-789-0525",
+		}},
+	}, time.UnixMilli(6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tieHistRec.DedupeKey = "hist-tie"
+	if err := sink.AppendHistoryIngress(ctx, tieHistRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+	afterTieHist, _ := store.GetConversation(convID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(afterTieHist.MetadataJSON); proto != "Text" || ts != 6000 {
+		t.Fatalf("non-authoritative history tie overwrote Text@6000: (%q, %d)", proto, ts)
+	}
+
+	// 6. Phone swap / contradicted conversation ID "200" in history (Bob's
+	//    ConversationB64 + OUTGOING_DISPLAYED protocol event) must NOT relabel
+	//    Oliver's thread; it skips both snapshot and protocol event.
+	contradictedHistRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Bob",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 7000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Bob",
+			ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+			FormattedNumber: "+1 555-555-0112",
+		}},
+	}, &gmproto.Message{
+		MessageID:      "hist-bob-1",
+		ConversationID: "200",
+		Timestamp:      7000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true,
+		},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "bob history msg"},
+			},
+		}},
+	}, time.UnixMilli(7000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contradictedHistRec.DedupeKey = "hist-contradict"
+	if err := sink.AppendHistoryIngress(ctx, contradictedHistRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+	afterContradictHist, _ := store.GetConversation(convID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(afterContradictHist.MetadataJSON); proto != "Text" || ts != 6000 {
+		t.Fatalf("contradicted history relabeled old Oliver thread: (%q, %d)", proto, ts)
+	}
+
+	// 7. First live message on an unseen thread "300" (Type=4 RCS, no prior
+	//    snapshot) mints the thread AND persists DisplayProtocol=RCS.
+	unseenRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "live-unseen-300-1",
+			ConversationID: "300",
+			Timestamp:      7500 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Alice Unseen",
+				ID:              &gmproto.SmallInfo{Number: "+15555550113"},
+				FormattedNumber: "+1 555-555-0113",
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello first rcs"},
+				},
+			}},
+		},
+	}, time.UnixMilli(7500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, unseenRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+	unseenConv, err := store.GetConversationByRemote(accountID, "300")
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(300): %v", err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(unseenConv.MetadataJSON); proto != "RCS" || ts != 7500 {
+		t.Fatalf("first live message unseen thread protocol = (%q, %d), want (RCS, 7500)", proto, ts)
+	}
+
+	// 8. Live message frame under reused ID "200" from Bob routes to a displaced/
+	//    re-minted thread for Bob and updates Bob's thread to RCS@8000 while leaving
+	//    Oliver's displaced thread untouched at Text@6000.
+	bobLiveRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "live-bob-200-1",
+			ConversationID: "200",
+			Timestamp:      8000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Bob",
+				ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+				FormattedNumber: "+1 555-555-0112",
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "bob live on reused 200"},
+				},
+			}},
+		},
+	}, time.UnixMilli(8000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, bobLiveRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliverStillText, err := store.GetConversation(convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliverStillText.MetadataJSON); proto != "Text" || ts != 6000 {
+		t.Fatalf("live phone-swap relabeled old Oliver thread: (%q, %d), want (Text, 6000)", proto, ts)
+	}
+	bobConv, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(bob 200): %v", err)
+	}
+	if bobConv.ConversationID == convID {
+		t.Fatal("expected reused ID 200 to route to Bob's separate conversation")
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobConv.MetadataJSON); proto != "RCS" || ts != 8000 {
+		t.Fatalf("Bob routed thread protocol = (%q, %d), want (RCS, 8000)", proto, ts)
+	}
+
+	// 9. Contentless incoming stub under reused ID "200" (now bound to Bob) sent
+	//    by Alice ("+15555550113" from thread "300") must NOT relabel Bob's thread;
+	//    instead it updates Alice's thread safely via ProtocolSender fallback.
+	stubSwapRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "stub-alice-on-200",
+			ConversationID: "200",
+			Timestamp:      8500 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Alice Unseen",
+				ID:              &gmproto.SmallInfo{Number: "+15555550113"},
+				FormattedNumber: "+1 555-555-0113",
+			},
+		},
+	}, time.UnixMilli(8500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, stubSwapRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	bobAfterStub, _ := store.GetConversation(bobConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobAfterStub.MetadataJSON); proto != "RCS" || ts != 8000 {
+		t.Fatalf("contradicting stub mutated Bob thread ts: (%q, %d), want (RCS, 8000)", proto, ts)
+	}
+	aliceAfterStub, _ := store.GetConversation(unseenConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfterStub.MetadataJSON); proto != "RCS" || ts != 8500 {
+		t.Fatalf("stub fallback failed to update Alice thread to 8500: (%q, %d)", proto, ts)
+	}
 }

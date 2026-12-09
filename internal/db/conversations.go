@@ -537,6 +537,20 @@ func upsertConversationExec(exec sqlExecutor, c *Conversation, snapshotMode bool
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
 
+	args := []any{
+		c.ConversationID,
+		c.Name,
+		c.IsGroup,
+		c.Participants,
+		c.LastMessageTS,
+		c.UnreadCount,
+		c.SourcePlatform,
+		c.DisplayProtocol,
+		c.DisplayProtocolTS,
+		c.IsFavorite,
+		notificationMode,
+	}
+
 	conflictSet := `
 				last_message_ts=excluded.last_message_ts,
 				unread_count=excluded.unread_count,
@@ -544,6 +558,10 @@ func upsertConversationExec(exec sqlExecutor, c *Conversation, snapshotMode bool
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				display_protocol_ts=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol_ts ELSE conversations.display_protocol_ts END,`
 	if snapshotMode {
+		nonAuthoritative := 0
+		if c.NonAuthoritativeProtocol {
+			nonAuthoritative = 1
+		}
 		conflictSet = `
 				last_message_ts=MAX(conversations.last_message_ts, excluded.last_message_ts),
 				unread_count=CASE
@@ -556,17 +574,24 @@ func upsertConversationExec(exec sqlExecutor, c *Conversation, snapshotMode bool
 				source_platform=excluded.source_platform,
 				display_protocol=CASE
 					WHEN excluded.display_protocol != ''
-						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
+						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND (conversations.display_protocol_ts < excluded.display_protocol_ts OR (? = 0 AND conversations.display_protocol_ts = excluded.display_protocol_ts))))
 					THEN excluded.display_protocol
 					ELSE conversations.display_protocol
 				END,
 				display_protocol_ts=CASE
 					WHEN excluded.display_protocol != ''
-						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND conversations.display_protocol_ts <= excluded.display_protocol_ts))
+						AND (IFNULL(conversations.display_protocol, '') = '' OR (excluded.display_protocol_ts >= 0 AND (conversations.display_protocol_ts < excluded.display_protocol_ts OR (? = 0 AND conversations.display_protocol_ts = excluded.display_protocol_ts))))
 					THEN excluded.display_protocol_ts
 					ELSE conversations.display_protocol_ts
 				END,`
+		args = append(args, nonAuthoritative, nonAuthoritative)
 	}
+
+	args = append(
+		args,
+		maybeNotificationModeArg(hasNotificationMode, notificationMode),
+		maybeNotificationModeArg(hasNotificationMode, notificationMode),
+	)
 
 	_, err := exec.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, display_protocol_ts, is_favorite, notification_mode)
@@ -577,7 +602,7 @@ func upsertConversationExec(exec sqlExecutor, c *Conversation, snapshotMode bool
 				participants=excluded.participants,`+conflictSet+`
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.DisplayProtocolTS, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+		`, args...)
 	return err
 }
 

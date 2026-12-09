@@ -2271,3 +2271,46 @@ func TestBackfillInfersRCSFromEmptyStubAndOutgoingDisplayedWithoutInsertingStub(
 		t.Fatalf("conv-sms-indisp display_protocol = %q, want Text", convInDisp.DisplayProtocol)
 	}
 }
+
+func TestBackfillReplayDoesNotDowngradeLiveProtocolOnTimestampTie(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Live snapshot sets RCS@5000 before a delayed SMS backfill snapshot at the
+	// same LastMessageTimestamp arrives.
+	if err := store.ApplyConversationSnapshot(&db.Conversation{
+		ConversationID:    "conv-tie",
+		Name:              "Oliver",
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 5000,
+		LastMessageTS:     5000,
+	}); err != nil {
+		t.Fatalf("live ApplyConversationSnapshot: %v", err)
+	}
+
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-tie",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("backfill storeConversation: %v", err)
+	}
+
+	got, err := store.GetConversation("conv-tie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 5000 {
+		t.Fatalf("backfill tie overwrote live RCS: %+v", got)
+	}
+}

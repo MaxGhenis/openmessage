@@ -1040,6 +1040,28 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 	mux.HandleFunc("/api/conversations/", func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/conversations/")
+		if r.Method == http.MethodGet && path != "" && !strings.HasSuffix(path, "/") {
+			lastSlash := strings.LastIndex(path, "/")
+			lastSegment := path
+			if lastSlash >= 0 {
+				lastSegment = path[lastSlash+1:]
+			}
+			switch lastSegment {
+			case "notification-mode", "favorite", "tab", "search", "messages-around", "messages":
+			default:
+				convo, err := reads.GetConversation(path)
+				if err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						httpError(w, "conversation not found", 404)
+						return
+					}
+					httpError(w, "get conversation: "+err.Error(), 500)
+					return
+				}
+				writeJSON(w, convo)
+				return
+			}
+		}
 		parts := strings.Split(path, "/")
 		if len(parts) < 2 {
 			httpError(w, "not found", 404)

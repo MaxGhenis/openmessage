@@ -171,6 +171,135 @@ func applyConversationDisplayProtocolTx(
 	return true, nil
 }
 
+// UpsertConversationMergingDisplayProtocol atomically upserts conversation inside
+// a BEGIN IMMEDIATE transaction while monotonically merging display protocol
+// metadata against the currently committed row's metadata_json. Non-protocol
+// metadata keys supplied on conversation (such as WhatsApp subject provenance)
+// overlay any stored non-protocol keys cleanly.
+func (s *Store) UpsertConversationMergingDisplayProtocol(
+	ctx context.Context,
+	conversation Conversation,
+	protocol string,
+	timestampMS int64,
+	allowEqual bool,
+) error {
+	return s.upsertConversationMergingDisplayProtocol(ctx, false, conversation, protocol, timestampMS, allowEqual)
+}
+
+// UpsertOwnedConversationMergingDisplayProtocol performs the same transactional
+// metadata merge as UpsertConversationMergingDisplayProtocol while enforcing
+// UpsertOwnedConversation's natural-key ownership guard inside the transaction.
+func (s *Store) UpsertOwnedConversationMergingDisplayProtocol(
+	ctx context.Context,
+	conversation Conversation,
+	protocol string,
+	timestampMS int64,
+	allowEqual bool,
+) error {
+	return s.upsertConversationMergingDisplayProtocol(ctx, true, conversation, protocol, timestampMS, allowEqual)
+}
+
+func (s *Store) upsertConversationMergingDisplayProtocol(
+	ctx context.Context,
+	owned bool,
+	conversation Conversation,
+	protocol string,
+	timestampMS int64,
+	allowEqual bool,
+) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin conversation upsert %q: %w", conversation.ConversationID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existingMeta := "{}"
+	existing, err := getConversationByRemoteTx(ctx, tx, conversation.AccountID, conversation.RemoteConversationID)
+	if err == nil {
+		if owned && existing.ConversationID != conversation.ConversationID {
+			return fmt.Errorf(
+				"upsert conversation %q: natural key (%q, %q): %w: %w",
+				conversation.ConversationID,
+				conversation.AccountID,
+				conversation.RemoteConversationID,
+				ErrConstraintViolation,
+				ErrConversationIdentityConflict,
+			)
+		}
+		if strings.TrimSpace(existing.MetadataJSON) != "" {
+			existingMeta = existing.MetadataJSON
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+
+	conversation.MetadataJSON = mergeMetadataForUpsert(
+		existingMeta,
+		conversation.MetadataJSON,
+		protocol,
+		timestampMS,
+		allowEqual,
+	)
+
+	if owned {
+		if err := upsertOwnedConversationOn(ctx, tx, conversation); err != nil {
+			return err
+		}
+	} else {
+		if _, err := execConversationUpsertOn(ctx, tx, upsertConversationSQL, conversation); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit conversation upsert %q: %w", conversation.ConversationID, err)
+	}
+	return nil
+}
+
+func mergeMetadataForUpsert(
+	existingJSON string,
+	incomingJSON string,
+	protocol string,
+	timestampMS int64,
+	allowEqual bool,
+) string {
+	merged := decodeMetadataMap(existingJSON)
+	if incoming := decodeMetadataMap(incomingJSON); len(incoming) > 0 {
+		if merged == nil {
+			merged = make(map[string]any, len(incoming))
+		}
+		for k, v := range incoming {
+			if k == displayProtocolMetaKey || k == displayProtocolTSMetaKey {
+				continue
+			}
+			merged[k] = v
+		}
+	}
+
+	baseJSON := "{}"
+	if len(merged) > 0 {
+		if encoded, err := json.Marshal(merged); err == nil {
+			baseJSON = string(encoded)
+		}
+	}
+	if nextMeta, changed := MergeConversationDisplayProtocolMetadata(
+		baseJSON,
+		protocol,
+		timestampMS,
+		allowEqual,
+	); changed {
+		return nextMeta
+	}
+	return baseJSON
+}
+
 func decodeMetadataMap(raw string) map[string]any {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "{}" {

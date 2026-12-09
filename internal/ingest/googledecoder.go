@@ -340,7 +340,7 @@ func (d *GoogleDecoder) Decode(
 		}
 		// The conversation leads even when the message itself is an empty stub:
 		// the snapshot is still the phone's view of a thread v2 may lack.
-		result := append([]bridge.Event{googleConversationEvent(&conversation)}, events...)
+		result := append([]bridge.Event{googleConversationEventWithAuthority(&conversation, !history)}, events...)
 		if protocolEvent != nil {
 			result = append(result, *protocolEvent)
 		}
@@ -350,7 +350,7 @@ func (d *GoogleDecoder) Decode(
 		if err := proto.Unmarshal(envelope.ProtoB64, &conversation); err != nil {
 			return nil, fmt.Errorf("decode Google conversation protobuf: %w", err)
 		}
-		return []bridge.Event{googleConversationEvent(&conversation)}, nil
+		return []bridge.Event{googleConversationEventWithAuthority(&conversation, !history)}, nil
 	default:
 		return nil, fmt.Errorf("decode Google ingress envelope: kind %q is unsupported", envelope.Kind)
 	}
@@ -451,6 +451,10 @@ func (d *GoogleDecoder) decodeMessage(
 }
 
 func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
+	return googleConversationEventWithAuthority(conversation, true)
+}
+
+func googleConversationEventWithAuthority(conversation *gmproto.Conversation, authoritative bool) bridge.Event {
 	kind := "direct"
 	if conversation.GetIsGroupChat() {
 		kind = "group"
@@ -495,7 +499,7 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 			Participants:                 participants,
 			DisplayProtocol:              displayProtocol,
 			DisplayProtocolTS:            displayProtocolTS,
-			DisplayProtocolAuthoritative: displayProtocol != "",
+			DisplayProtocolAuthoritative: displayProtocol != "" && authoritative,
 		},
 	}
 }
@@ -516,6 +520,16 @@ func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
 	if ts < 0 {
 		ts = 0
 	}
+	var protocolSender *bridge.IdentityRef
+	if !client.MessageIsFromMe(message) {
+		senderName, senderNumber := client.ExtractSenderInfo(message)
+		if strings.TrimSpace(senderNumber) != "" {
+			protocolSender = &bridge.IdentityRef{
+				Raw:  senderNumber,
+				Name: senderName,
+			}
+		}
+	}
 	return &bridge.Event{
 		Kind: bridge.EventConversation,
 		Conversation: &bridge.ConversationEvent{
@@ -526,6 +540,7 @@ func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
 			DisplayProtocol:              proto,
 			DisplayProtocolTS:            ts,
 			DisplayProtocolAuthoritative: false,
+			ProtocolSender:               protocolSender,
 		},
 	}
 }
