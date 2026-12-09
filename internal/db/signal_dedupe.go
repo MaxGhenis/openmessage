@@ -1,8 +1,41 @@
 package db
 
+import (
+	"crypto/sha1"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// ErrSignalEditTargetNotFound indicates that an incoming or synced Signal edit
+// did not match any stored message at the target timestamp.
+var ErrSignalEditTargetNotFound = errors.New("signal edit target not found")
+
+const signalVerifiedRankFilter = `
+		source_platform = 'signal'
+		AND timestamp_ms > 0
+		AND source_id NOT LIKE 'received:%'
+		AND message_id NOT LIKE 'signal:received:%'
+		AND NOT (
+			message_id LIKE 'signal:local:%'
+			AND source_id LIKE 'local:%'
+			AND NOT EXISTS (
+				SELECT 1 FROM signal_sync_state sss
+				WHERE sss.message_id = messages.message_id AND sss.sent_at_verified = 1
+			)
+		)`
+
 // signalDuplicateRanks ranks the Signal rows that share a conversation, sender
 // and timestamp, best first: edited rows first, then most reactions, then
-// longest body, then lowest message_id.
+// longest body, then lowest message_id. Before v0.2.9 the Signal message_id
+// hash included the body, so one message could be stored twice; (conversation,
+// sender, timestamp) is its true identity. Rows carrying only a receive-time
+// marker ("received:") or unverified pre-upgrade "signal:local:" Desktop rows do
+// not have a verified sent timestamp and must never participate in sent-time dedupe.
 const signalDuplicateRanks = `
 	SELECT
 		message_id,
@@ -11,7 +44,7 @@ const signalDuplicateRanks = `
 			ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
 		) AS rn
 	FROM messages
-	WHERE source_platform = 'signal' AND timestamp_ms > 0`
+	WHERE ` + signalVerifiedRankFilter
 
 // dedupeSignalMessages keeps the best-ranked row of each group of Signal rows
 // that share a conversation, sender and timestamp, and deletes the rest with
@@ -19,14 +52,13 @@ const signalDuplicateRanks = `
 // it only reads: the Signal Desktop importer skips any message this would
 // delete (see SignalDuplicateWouldBeDropped).
 func (s *Store) dedupeSignalMessages() error {
-	const duplicates = `message_id IN (SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1)`
 	// Reads idx_messages_signal_identity in group order; ranking the rows, as
 	// the delete below does, would sort every Signal message on every open.
 	var found bool
 	if err := s.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal' AND timestamp_ms > 0
+			WHERE ` + signalVerifiedRankFilter + `
 			GROUP BY conversation_id, sender_number, timestamp_ms
 			HAVING count(*) > 1
 		)`).Scan(&found); err != nil {
@@ -40,8 +72,46 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := s.deleteMessages(tx, duplicates); err != nil {
+
+	// Resolve duplicate IDs once before deleting: deleteMessages deletes
+	// signal_sync_state before messages, which would otherwise drop verified
+	// signal:local: rows from signalVerifiedRankFilter before the messages delete runs.
+	rows, err := tx.Query(`SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1`)
+	if err != nil {
 		return err
+	}
+	var duplicateIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if id != "" {
+			duplicateIDs = append(duplicateIDs, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	const batchSize = 500
+	for start := 0; start < len(duplicateIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(duplicateIDs) {
+			end = len(duplicateIDs)
+		}
+		chunk := duplicateIDs[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		if _, err := s.deleteMessages(tx, "message_id IN ("+placeholders+")", args...); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -59,18 +129,39 @@ func (s *Store) dedupeSignalMessages() error {
 // periodic full rescan from inserting rows that the next store open deletes
 // again.
 func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
-	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 {
+	return signalDuplicateWouldBeDroppedQuery(s.db, m, false)
+}
+
+func signalDuplicateWouldBeDroppedQuery(q messageQueryRower, m *Message, assumeSentAtVerified bool) (bool, error) {
+	if m.SourcePlatform != "signal" || m.TimestampMS <= 0 ||
+		strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") ||
+		strings.HasPrefix(strings.TrimSpace(m.MessageID), "signal:received:") {
 		return false, nil
+	}
+	if !assumeSentAtVerified &&
+		strings.HasPrefix(strings.TrimSpace(m.MessageID), "signal:local:") &&
+		strings.HasPrefix(strings.TrimSpace(m.SourceID), "local:") {
+		var verified bool
+		if err := q.QueryRow(`
+			SELECT EXISTS (
+				SELECT 1 FROM signal_sync_state
+				WHERE message_id = ? AND sent_at_verified = 1
+			)`, m.MessageID).Scan(&verified); err != nil {
+			return false, err
+		}
+		if !verified {
+			return false, nil
+		}
 	}
 	editedInt := 0
 	if m.Edited {
 		editedInt = 1
 	}
 	var dropped bool
-	err := s.db.QueryRow(`
+	err := q.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM messages
-			WHERE source_platform = 'signal'
+			WHERE `+signalVerifiedRankFilter+`
 				AND conversation_id = ? AND sender_number = ? AND timestamp_ms = ?
 				AND message_id != ?
 				AND ((edited != 0) > ?
@@ -87,4 +178,1542 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 		m.Body, m.Body, m.MessageID,
 	).Scan(&dropped)
 	return dropped, err
+}
+
+func parseSignalTimestampMessageID(messageID string) (int64, bool) {
+	if !strings.HasPrefix(messageID, "signal:") {
+		return 0, false
+	}
+	raw := strings.TrimPrefix(messageID, "signal:")
+	ts, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
+}
+
+func signalLocalOutgoingMessageID(conversationID string, timestampMS int64) string {
+	sum := sha1.Sum([]byte(strings.Join([]string{
+		strings.TrimSpace(conversationID),
+		"me",
+		strconv.FormatInt(timestampMS, 10),
+	}, "\x1f")))
+	return "signal:local:" + hex.EncodeToString(sum[:])
+}
+
+func signalVerifiedOutgoingMessageID(conversationID string, timestampMS int64) string {
+	sum := sha1.Sum([]byte(strings.Join([]string{
+		"sent",
+		strings.TrimSpace(conversationID),
+		"me",
+		strconv.FormatInt(timestampMS, 10),
+	}, "\x1f")))
+	return "signal:sent:" + hex.EncodeToString(sum[:])
+}
+
+func signalRowIsCompatibleOutgoingCandidate(cand *Message, conversationID string) bool {
+	return cand != nil &&
+		cand.ConversationID == conversationID &&
+		cand.IsFromMe &&
+		cand.SourcePlatform == "signal" &&
+		!strings.HasPrefix(strings.TrimSpace(cand.SourceID), "received:") &&
+		!strings.HasPrefix(strings.TrimSpace(cand.MessageID), "signal:received:")
+}
+
+func resolveMultiRecipientSignalTargetIDTx(tx *sql.Tx, conversationID string, timestampMS int64) (string, error) {
+	verifiedID := signalVerifiedOutgoingMessageID(conversationID, timestampMS)
+	if verifiedCand, err := getMessageByIDQuery(tx, verifiedID); err != nil {
+		return "", err
+	} else if signalRowIsCompatibleOutgoingCandidate(verifiedCand, conversationID) {
+		return verifiedID, nil
+	}
+	scopedID := signalLocalOutgoingMessageID(conversationID, timestampMS)
+	scopedCand, err := getMessageByIDQuery(tx, scopedID)
+	if err != nil {
+		return "", err
+	}
+	if scopedCand == nil {
+		return scopedID, nil
+	}
+	if !signalRowIsCompatibleOutgoingCandidate(scopedCand, conversationID) {
+		return verifiedID, nil
+	}
+	scopedState, err := getSignalSyncStateTx(tx, scopedID)
+	if err != nil {
+		return "", err
+	}
+	if signalLocalRowUnverifiedForFold(scopedCand, scopedState) {
+		return verifiedID, nil
+	}
+	return scopedID, nil
+}
+
+func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingState *SignalSyncState) {
+	if dst == nil || existing == nil {
+		return
+	}
+	hasEdits := existingState != nil && (existingState.EditCount > 0 || existingState.LiveEditedAtMS > 0)
+	if existing.Edited || hasEdits {
+		dst.Edited = true
+	}
+	if strings.TrimSpace(existing.Body) != "" && (strings.TrimSpace(dst.Body) == "" || hasEdits) {
+		dst.Body = existing.Body
+	}
+	if strings.TrimSpace(dst.ReplyToID) == "" {
+		dst.ReplyToID = existing.ReplyToID
+	}
+	if strings.TrimSpace(dst.MediaID) == "" && strings.TrimSpace(existing.MediaID) != "" {
+		dst.MediaID = existing.MediaID
+		dst.MimeType = existing.MimeType
+		dst.DecryptionKey = existing.DecryptionKey
+	}
+	if strings.TrimSpace(dst.Reactions) == "" {
+		dst.Reactions = existing.Reactions
+	}
+	if existing.MentionsMe {
+		dst.MentionsMe = true
+	}
+}
+
+// SignalReactionState records provenance for one actor's reaction on a Signal
+// message so Desktop re-imports merge updates without clobbering live reactions
+// or resurrecting live removals.
+type SignalReactionState struct {
+	Source      string `json:"source"` // "live" or "desktop"
+	Emoji       string `json:"emoji"`  // "" marks a live removal tombstone
+	UpdatedAtMS int64  `json:"updated_at_ms,omitempty"`
+}
+
+// SignalSyncState holds per-message Signal edit, identity, placeholder, and
+// reaction provenance stored alongside messages in signal_sync_state.
+type SignalSyncState struct {
+	MessageID            string
+	LiveEditedAtMS       int64
+	EditCount            int
+	SentAtVerified       bool
+	BodySynthesized      bool
+	BodySynthesizedKnown bool
+	Reactions            map[string]SignalReactionState
+}
+
+// NormalizeSignalReactionActorKey canonicalizes a reaction actor address so
+// live and Signal Desktop reaction state map to the same map key.
+func NormalizeSignalReactionActorKey(actor string) string {
+	return strings.ToLower(strings.TrimSpace(actor))
+}
+
+func signalSyncStateIsZero(st *SignalSyncState) bool {
+	if st == nil {
+		return true
+	}
+	return st.LiveEditedAtMS == 0 &&
+		st.EditCount == 0 &&
+		!st.SentAtVerified &&
+		!st.BodySynthesizedKnown &&
+		len(st.Reactions) == 0
+}
+
+func cloneSignalSyncState(st *SignalSyncState, messageID string) *SignalSyncState {
+	out := &SignalSyncState{
+		MessageID: messageID,
+		Reactions: map[string]SignalReactionState{},
+	}
+	if st == nil {
+		return out
+	}
+	out.LiveEditedAtMS = st.LiveEditedAtMS
+	out.EditCount = st.EditCount
+	out.SentAtVerified = st.SentAtVerified
+	out.BodySynthesized = st.BodySynthesized
+	out.BodySynthesizedKnown = st.BodySynthesizedKnown
+	for k, v := range st.Reactions {
+		out.Reactions[k] = v
+	}
+	return out
+}
+
+func mergeSignalSyncStates(base, extra *SignalSyncState, targetID string) *SignalSyncState {
+	out := cloneSignalSyncState(base, targetID)
+	if extra == nil {
+		return out
+	}
+	extraWinsEdit := extra.LiveEditedAtMS > out.LiveEditedAtMS ||
+		(extra.LiveEditedAtMS == out.LiveEditedAtMS && extra.EditCount > out.EditCount)
+	if extra.LiveEditedAtMS > out.LiveEditedAtMS {
+		out.LiveEditedAtMS = extra.LiveEditedAtMS
+	}
+	if extra.EditCount > out.EditCount {
+		out.EditCount = extra.EditCount
+	}
+	if extra.SentAtVerified {
+		out.SentAtVerified = true
+	}
+	if !out.BodySynthesizedKnown && extra.BodySynthesizedKnown {
+		out.BodySynthesized = extra.BodySynthesized
+		out.BodySynthesizedKnown = true
+	} else if extraWinsEdit {
+		out.BodySynthesized = extra.BodySynthesized
+		out.BodySynthesizedKnown = extra.BodySynthesizedKnown
+	}
+	for actorKey, extraMeta := range extra.Reactions {
+		curMeta, ok := out.Reactions[actorKey]
+		if !ok {
+			out.Reactions[actorKey] = extraMeta
+			continue
+		}
+		if extraMeta.UpdatedAtMS > curMeta.UpdatedAtMS ||
+			(extraMeta.UpdatedAtMS == curMeta.UpdatedAtMS && extraMeta.Source == "live" && curMeta.Source != "live") {
+			out.Reactions[actorKey] = extraMeta
+		}
+	}
+	return out
+}
+
+func signalSyncStateEqual(a, b *SignalSyncState) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	ca := cloneSignalSyncState(a, "")
+	cb := cloneSignalSyncState(b, "")
+	if ca.LiveEditedAtMS != cb.LiveEditedAtMS ||
+		ca.EditCount != cb.EditCount ||
+		ca.SentAtVerified != cb.SentAtVerified ||
+		ca.BodySynthesized != cb.BodySynthesized ||
+		ca.BodySynthesizedKnown != cb.BodySynthesizedKnown ||
+		len(ca.Reactions) != len(cb.Reactions) {
+		return false
+	}
+	for k, va := range ca.Reactions {
+		if vb, ok := cb.Reactions[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func getSignalSyncStateTx(q messageQueryRower, messageID string) (*SignalSyncState, error) {
+	st := &SignalSyncState{
+		MessageID: messageID,
+		Reactions: map[string]SignalReactionState{},
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return st, nil
+	}
+	var raw string
+	var sentAtVerified, bodySynthesized, bodySynthesizedKnown int
+	err := q.QueryRow(`
+		SELECT live_edited_at_ms, edit_count, reaction_state, sent_at_verified, body_synthesized, body_synthesized_known
+		FROM signal_sync_state
+		WHERE message_id = ?
+	`, messageID).Scan(&st.LiveEditedAtMS, &st.EditCount, &raw, &sentAtVerified, &bodySynthesized, &bodySynthesizedKnown)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return st, nil
+		}
+		return nil, err
+	}
+	st.SentAtVerified = sentAtVerified != 0
+	st.BodySynthesized = bodySynthesized != 0
+	st.BodySynthesizedKnown = bodySynthesizedKnown != 0
+	if trimmed := strings.TrimSpace(raw); trimmed != "" && trimmed != "null" {
+		if err := json.Unmarshal([]byte(trimmed), &st.Reactions); err != nil {
+			st.Reactions = map[string]SignalReactionState{}
+		}
+	}
+	if st.Reactions == nil {
+		st.Reactions = map[string]SignalReactionState{}
+	}
+	return st, nil
+}
+
+func signalSyncBoolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func upsertSignalSyncStateTx(q messageExecer, st *SignalSyncState) error {
+	if st == nil || strings.TrimSpace(st.MessageID) == "" {
+		return nil
+	}
+	if signalSyncStateIsZero(st) {
+		_, err := q.Exec(`DELETE FROM signal_sync_state WHERE message_id = ?`, st.MessageID)
+		return err
+	}
+	reactions := st.Reactions
+	if reactions == nil {
+		reactions = map[string]SignalReactionState{}
+	}
+	raw, err := json.Marshal(reactions)
+	if err != nil {
+		return err
+	}
+	_, err = q.Exec(`
+		INSERT INTO signal_sync_state (
+			message_id, live_edited_at_ms, edit_count, reaction_state,
+			sent_at_verified, body_synthesized, body_synthesized_known
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			live_edited_at_ms = excluded.live_edited_at_ms,
+			edit_count = excluded.edit_count,
+			reaction_state = excluded.reaction_state,
+			sent_at_verified = excluded.sent_at_verified,
+			body_synthesized = excluded.body_synthesized,
+			body_synthesized_known = excluded.body_synthesized_known
+	`, st.MessageID, st.LiveEditedAtMS, st.EditCount, string(raw),
+		signalSyncBoolInt(st.SentAtVerified), signalSyncBoolInt(st.BodySynthesized), signalSyncBoolInt(st.BodySynthesizedKnown))
+	return err
+}
+
+func retargetSignalMessageReferencesTx(tx *sql.Tx, fromID, toID string) error {
+	fromID = strings.TrimSpace(fromID)
+	toID = strings.TrimSpace(toID)
+	if fromID == "" || toID == "" || fromID == toID {
+		return nil
+	}
+	for _, stmt := range []string{
+		`UPDATE messages SET reply_to_id = ? WHERE reply_to_id = ?`,
+		`UPDATE scheduled_messages SET reply_to_id = ? WHERE reply_to_id = ?`,
+		`UPDATE scheduled_messages SET sent_message_id = ? WHERE sent_message_id = ?`,
+		`UPDATE outgoing_send_keys SET message_id = ? WHERE message_id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, toID, fromID); err != nil {
+			return err
+		}
+	}
+	fromState, err := getSignalSyncStateTx(tx, fromID)
+	if err != nil {
+		return err
+	}
+	if !signalSyncStateIsZero(fromState) {
+		toState, err := getSignalSyncStateTx(tx, toID)
+		if err != nil {
+			return err
+		}
+		merged := mergeSignalSyncStates(toState, fromState, toID)
+		if err := upsertSignalSyncStateTx(tx, merged); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM signal_sync_state WHERE message_id = ?`, fromID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func signalLocalRowUnverifiedForFold(local *Message, localState *SignalSyncState) bool {
+	if local == nil {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(local.SourceID), "local:") {
+		return localState == nil || !localState.SentAtVerified
+	}
+	return false
+}
+
+func (s *Store) foldLocalSignalIntoCanonicalTx(tx *sql.Tx, canonical *Message, sentTS int64, canonState *SignalSyncState) error {
+	for _, aliasID := range []string{
+		signalLocalOutgoingMessageID(canonical.ConversationID, sentTS),
+		signalVerifiedOutgoingMessageID(canonical.ConversationID, sentTS),
+	} {
+		if aliasID == "" || aliasID == canonical.MessageID {
+			continue
+		}
+		existingLocal, err := getMessageByIDQuery(tx, aliasID)
+		if err != nil {
+			return err
+		}
+		if existingLocal == nil || !signalRowIsCompatibleOutgoingCandidate(existingLocal, canonical.ConversationID) {
+			continue
+		}
+		localState, err := getSignalSyncStateTx(tx, aliasID)
+		if err != nil {
+			return err
+		}
+		if signalLocalRowUnverifiedForFold(existingLocal, localState) {
+			continue
+		}
+		if strings.TrimSpace(canonical.SenderName) == "" {
+			canonical.SenderName = existingLocal.SenderName
+		}
+		if strings.TrimSpace(canonical.SenderNumber) == "" {
+			canonical.SenderNumber = existingLocal.SenderNumber
+		}
+		if canonState == nil {
+			canonState, err = getSignalSyncStateTx(tx, canonical.MessageID)
+			if err != nil {
+				return err
+			}
+		}
+		origCanonSynthesized := canonState.BodySynthesized
+		origCanonKnown := canonState.BodySynthesizedKnown
+		canonEdited := canonState.EditCount > 0 || canonState.LiveEditedAtMS > 0
+		localHasEdits := localState.EditCount > 0 || localState.LiveEditedAtMS > 0
+		localBeatsCanonEdit := localHasEdits && (!canonEdited ||
+			localState.LiveEditedAtMS > canonState.LiveEditedAtMS ||
+			(localState.LiveEditedAtMS == canonState.LiveEditedAtMS && localState.EditCount > canonState.EditCount))
+		canonPlaceholderKnown := canonState.BodySynthesizedKnown && canonState.BodySynthesized
+		localExplicitNonPlaceholder := localState.BodySynthesizedKnown && !localState.BodySynthesized
+		canonBodyReplaced := false
+		if existingLocal.Edited || localHasEdits {
+			canonical.Edited = true
+		}
+		if strings.TrimSpace(existingLocal.Body) != "" &&
+			(strings.TrimSpace(canonical.Body) == "" || localBeatsCanonEdit || (canonPlaceholderKnown && localExplicitNonPlaceholder)) {
+			canonical.Body = existingLocal.Body
+			canonBodyReplaced = true
+			if localState.BodySynthesizedKnown {
+				canonState.BodySynthesized = localState.BodySynthesized
+				canonState.BodySynthesizedKnown = true
+				if err := upsertSignalSyncStateTx(tx, canonState); err != nil {
+					return err
+				}
+			}
+		}
+		if canonical.TimestampMS != sentTS && existingLocal.TimestampMS == sentTS {
+			canonical.TimestampMS = sentTS
+		}
+		if existingLocal.MentionsMe {
+			canonical.MentionsMe = true
+		}
+		if strings.TrimSpace(canonical.MediaID) == "" {
+			canonical.MediaID = existingLocal.MediaID
+			canonical.MimeType = existingLocal.MimeType
+			canonical.DecryptionKey = existingLocal.DecryptionKey
+		}
+		if strings.TrimSpace(canonical.Reactions) == "" {
+			canonical.Reactions = existingLocal.Reactions
+		}
+		if strings.TrimSpace(canonical.ReplyToID) == "" {
+			canonical.ReplyToID = existingLocal.ReplyToID
+		}
+		if err := retargetSignalMessageReferencesTx(tx, aliasID, canonical.MessageID); err != nil {
+			return err
+		}
+		if !canonBodyReplaced && strings.TrimSpace(canonical.Body) != "" {
+			mergedCanonState, err := getSignalSyncStateTx(tx, canonical.MessageID)
+			if err != nil {
+				return err
+			}
+			if mergedCanonState.BodySynthesized != origCanonSynthesized || mergedCanonState.BodySynthesizedKnown != origCanonKnown {
+				mergedCanonState.BodySynthesized = origCanonSynthesized
+				mergedCanonState.BodySynthesizedKnown = origCanonKnown
+				if err := upsertSignalSyncStateTx(tx, mergedCanonState); err != nil {
+					return err
+				}
+			}
+			canonState = mergedCanonState
+		} else {
+			canonState, err = getSignalSyncStateTx(tx, canonical.MessageID)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := s.deleteMessages(tx, "message_id = ?", aliasID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SignalEditParams describes an edit event to resolve and persist atomically
+// inside a SQLite write transaction.
+type SignalEditParams struct {
+	ConversationID  string
+	TargetTimestamp int64
+	TargetAuthor    string
+	Body            string
+	BodySynthesized bool
+	MentionsMe      bool
+	ReplyToID       string
+	MediaID         string
+	MimeType        string
+	EditedAtMS      int64
+	WindowMS        int64
+	AddressesMatch  func(a, b string) bool
+}
+
+func signalEditTargetRank(m *Message) int {
+	if m == nil {
+		return 4
+	}
+	if strings.HasPrefix(strings.TrimSpace(m.SourceID), "received:") || strings.HasPrefix(m.MessageID, "signal:received:") {
+		return 3
+	}
+	if _, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+		return 0
+	}
+	if strings.HasPrefix(m.MessageID, "signal:local:") {
+		return 1
+	}
+	return 2
+}
+
+func pickSignalEditTarget(messages []*Message, targetAuthor string, targetTimestamp int64, addressesMatch func(a, b string) bool) *Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	var best *Message
+	bestDelta := int64(-1)
+	bestAuthorMatch := false
+	bestRank := 5
+	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
+		authorMatch := targetAuthor != "" && addressesMatch != nil && addressesMatch(msg.SenderNumber, targetAuthor)
+		if targetAuthor != "" && !authorMatch {
+			continue
+		}
+		delta := msg.TimestampMS - targetTimestamp
+		if delta < 0 {
+			delta = -delta
+		}
+		rank := signalEditTargetRank(msg)
+		if best == nil ||
+			delta < bestDelta ||
+			(delta == bestDelta && !bestAuthorMatch && authorMatch) ||
+			(delta == bestDelta && bestAuthorMatch == authorMatch && rank < bestRank) {
+			best = msg
+			bestDelta = delta
+			bestAuthorMatch = authorMatch
+			bestRank = rank
+		}
+	}
+	if best != nil || targetAuthor != "" {
+		return best
+	}
+	for _, msg := range messages {
+		if msg != nil && (best == nil || signalEditTargetRank(msg) < bestRank) {
+			best = msg
+			bestRank = signalEditTargetRank(msg)
+		}
+	}
+	return best
+}
+
+func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp int64, targetAuthor string, windowMS int64, addressesMatch func(a, b string) bool) (*Message, error) {
+	if strings.TrimSpace(conversationID) == "" || targetTimestamp == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ? AND timestamp_ms = ?
+		ORDER BY message_id ASC
+		LIMIT 10
+	`, conversationID, targetTimestamp)
+	if err != nil {
+		return nil, err
+	}
+	messages, scanErr := scanMessages(rows)
+	rows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if target := pickSignalEditTarget(messages, targetAuthor, targetTimestamp, addressesMatch); target != nil {
+		return target, nil
+	}
+	if windowMS <= 0 {
+		return nil, nil
+	}
+	rows, err = tx.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ? AND timestamp_ms >= ? AND timestamp_ms <= ?
+		ORDER BY timestamp_ms DESC, message_id DESC
+		LIMIT 50
+	`, conversationID, targetTimestamp-windowMS, targetTimestamp+windowMS)
+	if err != nil {
+		return nil, err
+	}
+	messages, scanErr = scanMessages(rows)
+	rows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	return pickSignalEditTarget(messages, targetAuthor, targetTimestamp, addressesMatch), nil
+}
+
+// ApplySignalEdit resolves the target row, updates its body/metadata, and
+// bumps signal_sync_state edit provenance inside one SQLite write transaction.
+func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	target, err := findSignalEditTargetTx(tx, p.ConversationID, p.TargetTimestamp, p.TargetAuthor, p.WindowMS, p.AddressesMatch)
+	if err != nil {
+		return nil, err
+	}
+	if target == nil {
+		return nil, ErrSignalEditTargetNotFound
+	}
+
+	updated := *target
+	updated.Body = p.Body
+	updated.Edited = true
+	updated.MentionsMe = p.MentionsMe
+	if strings.TrimSpace(p.ReplyToID) != "" {
+		updated.ReplyToID = strings.TrimSpace(p.ReplyToID)
+	}
+	if strings.TrimSpace(p.MediaID) != "" {
+		updated.MimeType = strings.TrimSpace(p.MimeType)
+		updated.MediaID = strings.TrimSpace(p.MediaID)
+	}
+	if err := s.upsertMessageAndIndexTx(tx, &updated); err != nil {
+		return nil, err
+	}
+	st, err := getSignalSyncStateTx(tx, updated.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	st.EditCount++
+	if p.EditedAtMS > st.LiveEditedAtMS {
+		st.LiveEditedAtMS = p.EditedAtMS
+	}
+	st.BodySynthesized = p.BodySynthesized
+	st.BodySynthesizedKnown = true
+	if _, ok := parseSignalTimestampMessageID(updated.MessageID); ok {
+		st.SentAtVerified = true
+	}
+	if err := upsertSignalSyncStateTx(tx, st); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// SetSignalBodySynthesized persists whether messageID's current body was
+// synthesized as a fallback media/unsupported placeholder or written by a user.
+func (s *Store) SetSignalBodySynthesized(messageID string, synthesized bool) error {
+	if strings.TrimSpace(messageID) == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	st, err := getSignalSyncStateTx(tx, messageID)
+	if err != nil {
+		return err
+	}
+	st.BodySynthesized = synthesized
+	st.BodySynthesizedKnown = true
+	if err := upsertSignalSyncStateTx(tx, st); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpsertSignalIncomingMessage atomically removes any superseded missing-edit
+// placeholder, upserts an incoming Signal message, and records body provenance.
+func (s *Store) UpsertSignalIncomingMessage(m *Message, bodySynthesized bool, deletePlaceholderID string) error {
+	if m == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	keepPlaceholderBodyMeta := false
+	if deletePlaceholderID != "" && deletePlaceholderID != m.MessageID {
+		if pst, err := getSignalSyncStateTx(tx, deletePlaceholderID); err == nil && (pst.EditCount > 0 || pst.LiveEditedAtMS > 0 || pst.BodySynthesizedKnown) {
+			keepPlaceholderBodyMeta = true
+		}
+		if err := retargetSignalMessageReferencesTx(tx, deletePlaceholderID, m.MessageID); err != nil {
+			return err
+		}
+		if _, err := s.deleteMessages(tx, "message_id = ?", deletePlaceholderID); err != nil {
+			return err
+		}
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	st, err := getSignalSyncStateTx(tx, m.MessageID)
+	if err != nil {
+		return err
+	}
+	if !keepPlaceholderBodyMeta || !st.BodySynthesizedKnown {
+		st.BodySynthesized = bodySynthesized
+		st.BodySynthesizedKnown = true
+	}
+	if err := upsertSignalSyncStateTx(tx, st); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateSignalEditedMessage persists an edited Signal message atomically with
+// its incremented edit provenance so lagging Desktop imports cannot revert an
+// edit cycle (e.g. A -> B -> A).
+func (s *Store) UpdateSignalEditedMessage(m *Message, editedAtMS int64) error {
+	return s.UpdateSignalEditedMessageWithSynthesized(m, editedAtMS, false, false)
+}
+
+// UpdateSignalEditedMessageWithSynthesized persists an edited or missing-edit
+// materialized Signal message atomically alongside body provenance.
+func (s *Store) UpdateSignalEditedMessageWithSynthesized(m *Message, editedAtMS int64, bodySynthesized, bodySynthesizedKnown bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	st, err := getSignalSyncStateTx(tx, m.MessageID)
+	if err != nil {
+		return err
+	}
+	st.EditCount++
+	if editedAtMS > st.LiveEditedAtMS {
+		st.LiveEditedAtMS = editedAtMS
+	}
+	if bodySynthesizedKnown {
+		st.BodySynthesized = bodySynthesized
+		st.BodySynthesizedKnown = true
+	}
+	if _, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+		st.SentAtVerified = true
+	}
+	if err := upsertSignalSyncStateTx(tx, st); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateSignalMessageReactions updates stored reactions for messageID and
+// records the acting user's live reaction state (or empty removal tombstone)
+// inside the same SQLite write transaction.
+func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, storedEmoji string, updatedAtMS int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+		return err
+	}
+	if actorKey := NormalizeSignalReactionActorKey(actorID); actorKey != "" {
+		st, err := getSignalSyncStateTx(tx, messageID)
+		if err != nil {
+			return err
+		}
+		st.Reactions[actorKey] = SignalReactionState{
+			Source:      "live",
+			Emoji:       strings.TrimSpace(storedEmoji),
+			UpdatedAtMS: updatedAtMS,
+		}
+		if err := upsertSignalSyncStateTx(tx, st); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReconcileSignalDesktopMessage atomically checks for existing local/canonical
+// matches inside a write transaction, runs prepare when an existing row is
+// found, and inserts, updates, retargets references, or drops msg accordingly.
+func (s *Store) ReconcileSignalDesktopMessage(
+	msg *Message,
+	hasSentAt bool,
+	initialState *SignalSyncState,
+	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
+) (imported bool, updated bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+
+	existing, err := getMessageByIDQuery(tx, msg.MessageID)
+	if err != nil {
+		return false, false, err
+	}
+	var canonical *Message
+	if hasSentAt && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.TimestampMS > 0 {
+		for _, candID := range []string{
+			fmt.Sprintf("signal:%d", msg.TimestampMS),
+			signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS),
+		} {
+			cand, err := getMessageByIDQuery(tx, candID)
+			if err != nil {
+				return false, false, err
+			}
+			if cand != nil && cand.ConversationID == msg.ConversationID && cand.IsFromMe && cand.SourcePlatform == "signal" {
+				canonical = cand
+				break
+			}
+		}
+	}
+
+	if hasSentAt && existing != nil && strings.HasPrefix(strings.TrimSpace(existing.SourceID), "local:") {
+		existingState, err := getSignalSyncStateTx(tx, existing.MessageID)
+		if err != nil {
+			return false, false, err
+		}
+		if !existingState.SentAtVerified {
+			if canonical != nil {
+				// Never fold or delete an unverified legacy signal:local row when
+				// a canonical sent row already exists; it may be a receive-time collision.
+				existing = nil
+			} else if strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
+				// Preserve the incompatible unverified legacy row at signal:local and
+				// promote this verified Desktop message onto a distinct verified ID.
+				verifiedID := signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS)
+				msg.MessageID = verifiedID
+				msg.SourceID = strings.TrimPrefix(verifiedID, "signal:")
+				existing = nil
+			}
+		}
+	}
+
+	var legacyLocalDeleteID string
+	if existing == nil && canonical == nil && !hasSentAt && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.TimestampMS > 0 {
+		legacyID := signalLocalOutgoingMessageID(msg.ConversationID, msg.TimestampMS)
+		if legacyID != msg.MessageID {
+			legacyCand, err := getMessageByIDQuery(tx, legacyID)
+			if err != nil {
+				return false, false, err
+			}
+			if legacyCand != nil && legacyCand.ConversationID == msg.ConversationID && legacyCand.IsFromMe && legacyCand.SourcePlatform == "signal" &&
+				strings.HasPrefix(strings.TrimSpace(legacyCand.SourceID), "local:") {
+				legacyState, err := getSignalSyncStateTx(tx, legacyID)
+				if err != nil {
+					return false, false, err
+				}
+				if !legacyState.SentAtVerified && strings.TrimSpace(legacyCand.Body) == strings.TrimSpace(msg.Body) {
+					existing = legacyCand
+					legacyLocalDeleteID = legacyID
+				}
+			}
+		}
+	}
+
+	if existing == nil && canonical == nil {
+		dropped, err := signalDuplicateWouldBeDroppedQuery(tx, msg, hasSentAt)
+		if err != nil {
+			return false, false, err
+		}
+		if dropped {
+			return false, false, nil
+		}
+		if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+			return false, false, err
+		}
+		if initialState != nil || hasSentAt {
+			st := cloneSignalSyncState(initialState, msg.MessageID)
+			if hasSentAt {
+				st.SentAtVerified = true
+			}
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return false, false, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return false, false, err
+		}
+		return true, false, nil
+	}
+
+	var existingState, canonicalState, state *SignalSyncState
+	if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
+		canonicalState, err = getSignalSyncStateTx(tx, canonical.MessageID)
+		if err != nil {
+			return false, false, err
+		}
+		existingState, err = getSignalSyncStateTx(tx, existing.MessageID)
+		if err != nil {
+			return false, false, err
+		}
+		existingBeatsCanonical := (existingState.LiveEditedAtMS > canonicalState.LiveEditedAtMS) ||
+			(existingState.LiveEditedAtMS == canonicalState.LiveEditedAtMS && existingState.EditCount > canonicalState.EditCount)
+		state = mergeSignalSyncStates(canonicalState, existingState, canonical.MessageID)
+		if existingBeatsCanonical && strings.TrimSpace(existing.Body) != "" {
+			canonCopy := *canonical
+			canonCopy.Body = existing.Body
+			canonical = &canonCopy
+			canonicalState = existingState
+		} else {
+			state.BodySynthesized = canonicalState.BodySynthesized
+			state.BodySynthesizedKnown = canonicalState.BodySynthesizedKnown
+		}
+	} else if canonical != nil {
+		canonicalState, err = getSignalSyncStateTx(tx, canonical.MessageID)
+		if err != nil {
+			return false, false, err
+		}
+		state = cloneSignalSyncState(canonicalState, canonical.MessageID)
+	} else {
+		existingState, err = getSignalSyncStateTx(tx, existing.MessageID)
+		if err != nil {
+			return false, false, err
+		}
+		state = cloneSignalSyncState(existingState, existing.MessageID)
+	}
+
+	hasMessage := func(id string) bool {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return false
+		}
+		var exists bool
+		_ = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = ?)`, id).Scan(&exists)
+		return exists
+	}
+
+	targetReceivedID := msg.MessageID
+	targetReceivedSourceID := msg.SourceID
+	persist, deleteID, nextState := prepare(existing, canonical, existingState, canonicalState, cloneSignalSyncState(state, state.MessageID), hasMessage)
+	if legacyLocalDeleteID != "" {
+		msg.MessageID = targetReceivedID
+		msg.SourceID = targetReceivedSourceID
+		deleteID = legacyLocalDeleteID
+		persist = true
+		if nextState == nil {
+			nextState = cloneSignalSyncState(state, targetReceivedID)
+		}
+		nextState.SentAtVerified = false
+	}
+	if hasSentAt {
+		if nextState == nil {
+			nextState = cloneSignalSyncState(state, msg.MessageID)
+		}
+		nextState.SentAtVerified = true
+	}
+	if !persist {
+		if nextState != nil && !signalSyncStateEqual(state, nextState) {
+			st := cloneSignalSyncState(nextState, state.MessageID)
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return false, false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, false, err
+			}
+		}
+		return false, false, nil
+	}
+	if deleteID != "" {
+		if err := retargetSignalMessageReferencesTx(tx, deleteID, msg.MessageID); err != nil {
+			return false, false, err
+		}
+		if _, err := s.deleteMessages(tx, "message_id = ?", deleteID); err != nil {
+			return false, false, err
+		}
+	}
+	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+		return false, false, err
+	}
+	if msg.Reactions == "" {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = '' WHERE message_id = ?`, msg.MessageID); err != nil {
+			return false, false, err
+		}
+	}
+	if nextState != nil {
+		st := cloneSignalSyncState(nextState, msg.MessageID)
+		if err := upsertSignalSyncStateTx(tx, st); err != nil {
+			return false, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return false, true, nil
+}
+
+// SignalSentSyncParams supplies everything needed to atomically resolve,
+// fold, retarget references, and persist a Signal sent-message sync transcript
+// alongside its conversation inside one write transaction.
+type SignalSentSyncParams struct {
+	ConversationID     string
+	TimestampMS        int64
+	SentTimestampMS    int64
+	SenderName         string
+	SenderNumber       string
+	Body               string
+	BodyIsPlaceholder  bool
+	ReplyToID          string
+	BodyLocalID        string
+	MediaID            string
+	MimeType           string
+	AttachmentReadable bool
+	IsReadableMedia    func(mediaID string) bool
+	IsPlaceholderBody  func(body, mediaID, mimeType string) bool
+	MissingEditAccount string
+	AddressesMatch     func(a, b string) bool
+	BuildConversation  func(existing *Conversation, messageTimestamp int64) *Conversation
+}
+
+// SignalSentSyncResult reports the resolved row and any superseded bridge
+// attachment ref that can safely be cleaned up after commit.
+type SignalSentSyncResult struct {
+	Message           *Message
+	IsNewConversation bool
+	IsNewMessage      bool
+	CleanupMediaID    string
+}
+
+func (s *Store) RecordSignalSentSyncMessage(p SignalSentSyncParams) (*SignalSentSyncResult, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	placeholder, err := findSignalMissingEditAliasTx(tx, p.ConversationID, p.TimestampMS, p.MissingEditAccount, p.AddressesMatch)
+	if err != nil {
+		return nil, err
+	}
+	effectiveBody := p.Body
+	bodyIsPlaceholder := p.BodyIsPlaceholder
+	if placeholder != nil {
+		if trimmed := strings.TrimSpace(placeholder.Body); trimmed != "" {
+			effectiveBody = trimmed
+			bodyIsPlaceholder = false
+		}
+	}
+
+	canonicalID := ""
+	if p.SentTimestampMS > 0 {
+		canonicalID = "signal:" + strconv.FormatInt(p.SentTimestampMS, 10)
+	}
+	scopedLocalID := ""
+	if p.TimestampMS > 0 {
+		scopedLocalID = signalLocalOutgoingMessageID(p.ConversationID, p.TimestampMS)
+	}
+	verifiedScopedID := ""
+	if p.SentTimestampMS > 0 {
+		verifiedScopedID = signalVerifiedOutgoingMessageID(p.ConversationID, p.SentTimestampMS)
+	} else if p.TimestampMS > 0 {
+		verifiedScopedID = signalVerifiedOutgoingMessageID(p.ConversationID, p.TimestampMS)
+	}
+
+	findCompatibleByID := func(id string) (*Message, *SignalSyncState, bool, error) {
+		if strings.TrimSpace(id) == "" {
+			return nil, nil, false, nil
+		}
+		cand, err := getMessageByIDQuery(tx, id)
+		if err != nil || cand == nil {
+			return nil, nil, false, err
+		}
+		if !signalRowIsCompatibleOutgoingCandidate(cand, p.ConversationID) {
+			return cand, nil, true, nil
+		}
+		candState, err := getSignalSyncStateTx(tx, cand.MessageID)
+		if err != nil {
+			return cand, nil, true, err
+		}
+		if signalLocalRowUnverifiedForFold(cand, candState) {
+			return cand, candState, true, nil
+		}
+		return cand, candState, false, nil
+	}
+
+	findExactLocalCandidate := func(ids ...string) (*Message, error) {
+		for _, id := range ids {
+			cand, _, incompatible, err := findCompatibleByID(id)
+			if err != nil {
+				return nil, err
+			}
+			if cand != nil && !incompatible {
+				return cand, nil
+			}
+		}
+		return nil, nil
+	}
+
+	findFallbackLocalCandidate := func() (*Message, error) {
+		trimmedBody := strings.TrimSpace(effectiveBody)
+		if trimmedBody == "" {
+			return nil, nil
+		}
+		rows, err := tx.Query(`
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE conversation_id = ?
+			ORDER BY timestamp_ms DESC, message_id DESC
+			LIMIT 25
+		`, p.ConversationID)
+		if err != nil {
+			return nil, err
+		}
+		msgs, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		for _, msg := range msgs {
+			if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
+				continue
+			}
+			if !strings.HasPrefix(msg.MessageID, "signal:local:") || strings.TrimSpace(msg.SourceID) != "" {
+				continue
+			}
+			if strings.TrimSpace(msg.Body) != trimmedBody {
+				continue
+			}
+			drift := msg.TimestampMS - p.TimestampMS
+			if drift < 0 {
+				drift = -drift
+			}
+			if drift <= 15000 {
+				return msg, nil
+			}
+		}
+		return nil, nil
+	}
+
+	var existing *Message
+	var targetID string
+	var foldDeleteID string
+	foldReplacedBody := false
+
+	foldCandidateMetadata := func(dst, localCand *Message) error {
+		canonState, err := getSignalSyncStateTx(tx, dst.MessageID)
+		if err != nil {
+			return err
+		}
+		localState, err := getSignalSyncStateTx(tx, localCand.MessageID)
+		if err != nil {
+			return err
+		}
+		canonEdited := canonState.EditCount > 0 || canonState.LiveEditedAtMS > 0
+		localBeatsCanon := (localState.EditCount > 0 || localState.LiveEditedAtMS > 0) &&
+			(!canonEdited || localState.LiveEditedAtMS > canonState.LiveEditedAtMS ||
+				(localState.LiveEditedAtMS == canonState.LiveEditedAtMS && localState.EditCount > canonState.EditCount))
+		if localCand.Edited || localState.EditCount > 0 || localState.LiveEditedAtMS > 0 {
+			dst.Edited = true
+		}
+		if strings.TrimSpace(localCand.Body) != "" && (strings.TrimSpace(dst.Body) == "" || localBeatsCanon) {
+			dst.Body = localCand.Body
+			foldReplacedBody = true
+		}
+		if strings.TrimSpace(dst.ReplyToID) == "" {
+			dst.ReplyToID = localCand.ReplyToID
+		}
+		if strings.TrimSpace(dst.MediaID) == "" && strings.TrimSpace(localCand.MediaID) != "" {
+			dst.MediaID = localCand.MediaID
+			dst.MimeType = localCand.MimeType
+			dst.DecryptionKey = localCand.DecryptionKey
+		}
+		if strings.TrimSpace(dst.Reactions) == "" {
+			dst.Reactions = localCand.Reactions
+		}
+		if localCand.MentionsMe {
+			dst.MentionsMe = true
+		}
+		return nil
+	}
+
+	if p.SentTimestampMS > 0 {
+		canonCand, err := getMessageByIDQuery(tx, canonicalID)
+		if err != nil {
+			return nil, err
+		}
+		canonOwnedElsewhere := canonCand != nil && canonCand.ConversationID != "" && canonCand.ConversationID != p.ConversationID
+		if !canonOwnedElsewhere {
+			targetID = canonicalID
+			if canonCand != nil && canonCand.ConversationID == p.ConversationID && canonCand.IsFromMe && canonCand.SourcePlatform == "signal" {
+				existing = canonCand
+			}
+			var localCand *Message
+			if existing != nil {
+				// Canonical row already exists: fold only an exact scoped/body
+				// local alias for this timestamp, never the 15s same-body fallback.
+				localCand, err = findExactLocalCandidate(scopedLocalID, p.BodyLocalID, verifiedScopedID)
+			} else {
+				localCand, err = findExactLocalCandidate(scopedLocalID, p.BodyLocalID, verifiedScopedID)
+				if err == nil && localCand == nil {
+					localCand, err = findFallbackLocalCandidate()
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			if existing == nil && localCand != nil {
+				existing = localCand
+				targetID = localCand.MessageID
+			} else if existing != nil && localCand != nil && localCand.MessageID != existing.MessageID {
+				foldDeleteID = localCand.MessageID
+				if err := foldCandidateMetadata(existing, localCand); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			// Multi-recipient send from a linked device shares one sent.Timestamp
+			// across conversations; scope additional conversations cleanly without
+			// overwriting an incompatible scoped row or sweeping unrelated sends.
+			verifiedCand, _, verifiedIncompatible, err := findCompatibleByID(verifiedScopedID)
+			if err != nil {
+				return nil, err
+			}
+			if verifiedCand != nil && !verifiedIncompatible {
+				existing = verifiedCand
+				targetID = verifiedScopedID
+				bodyCand, err := findExactLocalCandidate(p.BodyLocalID)
+				if err != nil {
+					return nil, err
+				}
+				if bodyCand != nil && bodyCand.MessageID != targetID {
+					foldDeleteID = bodyCand.MessageID
+					if err := foldCandidateMetadata(existing, bodyCand); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				scopedCand, _, scopedIncompatible, err := findCompatibleByID(scopedLocalID)
+				if err != nil {
+					return nil, err
+				}
+				if scopedCand != nil && scopedIncompatible {
+					targetID = verifiedScopedID
+					if targetID == "" {
+						targetID = p.BodyLocalID
+					}
+					bodyCand, err := findExactLocalCandidate(p.BodyLocalID)
+					if err != nil {
+						return nil, err
+					}
+					if bodyCand != nil {
+						existing = bodyCand
+						if targetID != "" && bodyCand.MessageID != targetID {
+							foldDeleteID = bodyCand.MessageID
+						} else if targetID == "" {
+							targetID = bodyCand.MessageID
+						}
+					}
+				} else if scopedCand != nil {
+					existing = scopedCand
+					targetID = scopedLocalID
+					bodyCand, err := findExactLocalCandidate(p.BodyLocalID)
+					if err != nil {
+						return nil, err
+					}
+					if bodyCand != nil && bodyCand.MessageID != targetID {
+						foldDeleteID = bodyCand.MessageID
+						if err := foldCandidateMetadata(existing, bodyCand); err != nil {
+							return nil, err
+						}
+					}
+				} else {
+					targetID = scopedLocalID
+					if targetID == "" {
+						targetID = p.BodyLocalID
+					}
+					localCand, err := findExactLocalCandidate(p.BodyLocalID)
+					if err == nil && localCand == nil {
+						localCand, err = findFallbackLocalCandidate()
+					}
+					if err != nil {
+						return nil, err
+					}
+					if localCand != nil {
+						existing = localCand
+						if targetID == "" {
+							targetID = localCand.MessageID
+						} else if localCand.MessageID != targetID {
+							foldDeleteID = localCand.MessageID
+						}
+					}
+				}
+			}
+		}
+	} else {
+		if p.TimestampMS > 0 {
+			if cand, err := getMessageByIDQuery(tx, fmt.Sprintf("signal:%d", p.TimestampMS)); err != nil {
+				return nil, err
+			} else if cand != nil && cand.ConversationID == p.ConversationID && cand.IsFromMe && cand.SourcePlatform == "signal" {
+				existing = cand
+			}
+		}
+		if existing == nil {
+			localCand, err := findExactLocalCandidate(scopedLocalID, p.BodyLocalID, verifiedScopedID)
+			if err == nil && localCand == nil {
+				localCand, err = findFallbackLocalCandidate()
+			}
+			if err != nil {
+				return nil, err
+			}
+			existing = localCand
+		}
+		if existing != nil {
+			targetID = existing.MessageID
+		} else {
+			targetID = p.BodyLocalID
+		}
+	}
+
+	messageTimestamp := p.TimestampMS
+	if targetID == canonicalID && p.SentTimestampMS > 0 {
+		messageTimestamp = p.SentTimestampMS
+	} else if existing != nil && existing.TimestampMS > 0 {
+		messageTimestamp = existing.TimestampMS
+	}
+
+	replyToID := p.ReplyToID
+	if replyToID == "" && existing != nil {
+		replyToID = existing.ReplyToID
+	}
+
+	var existingState *SignalSyncState
+	if existing != nil {
+		existingState, err = getSignalSyncStateTx(tx, existing.MessageID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if foldDeleteID != "" && foldDeleteID != targetID {
+		foldState, err := getSignalSyncStateTx(tx, foldDeleteID)
+		if err != nil {
+			return nil, err
+		}
+		var origSynthesized, origKnown bool
+		if existingState != nil {
+			origSynthesized = existingState.BodySynthesized
+			origKnown = existingState.BodySynthesizedKnown
+		}
+		existingState = mergeSignalSyncStates(existingState, foldState, targetID)
+		if !foldReplacedBody {
+			existingState.BodySynthesized = origSynthesized
+			existingState.BodySynthesizedKnown = origKnown
+		}
+	}
+	var placeholderState *SignalSyncState
+	if placeholder != nil {
+		placeholderState, err = getSignalSyncStateTx(tx, placeholder.MessageID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	finalBody := effectiveBody
+	finalBodySynthesized := bodyIsPlaceholder
+	finalBodySynthesizedKnown := true
+	if existing != nil && strings.TrimSpace(existing.Body) != "" {
+		existingPlaceholder := strings.TrimSpace(existing.Body) == repairedSignalBlankMessageBody
+		if existingState != nil && existingState.BodySynthesizedKnown {
+			existingPlaceholder = existingState.BodySynthesized
+		}
+		if bodyIsPlaceholder || !existingPlaceholder {
+			finalBody = existing.Body
+			finalBodySynthesized = existingPlaceholder
+			if existingState != nil && existingState.BodySynthesizedKnown {
+				finalBodySynthesizedKnown = true
+			} else if p.IsPlaceholderBody == nil || !p.IsPlaceholderBody(existing.Body, existing.MediaID, existing.MimeType) {
+				finalBodySynthesizedKnown = true
+			} else if !bodyIsPlaceholder && strings.TrimSpace(existing.Body) == strings.TrimSpace(effectiveBody) {
+				finalBodySynthesized = false
+				finalBodySynthesizedKnown = true
+			} else {
+				finalBodySynthesizedKnown = false
+			}
+		}
+	}
+
+	sourceID := strings.TrimPrefix(targetID, "signal:")
+	if targetID == canonicalID && p.SentTimestampMS > 0 {
+		sourceID = strconv.FormatInt(p.SentTimestampMS, 10)
+	} else if existing != nil && strings.TrimSpace(existing.SourceID) != "" {
+		sourceID = existing.SourceID
+	}
+
+	msg := &Message{
+		MessageID:      targetID,
+		ConversationID: p.ConversationID,
+		SenderName:     p.SenderName,
+		SenderNumber:   p.SenderNumber,
+		Body:           finalBody,
+		TimestampMS:    messageTimestamp,
+		Status:         "sent",
+		IsFromMe:       true,
+		ReplyToID:      replyToID,
+		SourcePlatform: "signal",
+		SourceID:       sourceID,
+	}
+	if existing != nil {
+		if strings.TrimSpace(existing.SenderName) != "" {
+			msg.SenderName = existing.SenderName
+		}
+		if strings.TrimSpace(existing.SenderNumber) != "" {
+			msg.SenderNumber = existing.SenderNumber
+		}
+		if existing.Edited {
+			msg.Edited = true
+		}
+		if existing.MentionsMe {
+			msg.MentionsMe = true
+		}
+		if strings.TrimSpace(existing.Reactions) != "" {
+			msg.Reactions = existing.Reactions
+		}
+	}
+
+	var cleanupMediaID string
+	if strings.TrimSpace(p.MediaID) != "" {
+		existingV2Blob := existing != nil && strings.HasPrefix(strings.TrimSpace(existing.MediaID), "v2blob:")
+		existingReadable := existing != nil && p.IsReadableMedia != nil && p.IsReadableMedia(existing.MediaID)
+		if existingV2Blob || (existingReadable && !p.AttachmentReadable) {
+			msg.MediaID = existing.MediaID
+			msg.MimeType = existing.MimeType
+			msg.DecryptionKey = existing.DecryptionKey
+		} else {
+			msg.MediaID = p.MediaID
+			msg.MimeType = p.MimeType
+			if existing != nil && strings.TrimSpace(existing.MediaID) != "" && existing.MediaID != p.MediaID && p.AttachmentReadable {
+				cleanupMediaID = existing.MediaID
+			}
+		}
+	} else if existing != nil && strings.TrimSpace(existing.MediaID) != "" {
+		msg.MediaID = existing.MediaID
+		msg.MimeType = existing.MimeType
+		msg.DecryptionKey = existing.DecryptionKey
+	}
+
+	var placeholderDeleteID string
+	if placeholder != nil {
+		if placeholder.Edited || (placeholderState != nil && (placeholderState.EditCount > 0 || placeholderState.LiveEditedAtMS > 0)) {
+			msg.Edited = true
+		}
+		if tb := strings.TrimSpace(placeholder.Body); tb != "" {
+			msg.Body = tb
+			if placeholderState != nil && placeholderState.BodySynthesizedKnown {
+				finalBodySynthesized = placeholderState.BodySynthesized
+			} else {
+				finalBodySynthesized = false
+			}
+			finalBodySynthesizedKnown = true
+		}
+		if tr := strings.TrimSpace(placeholder.ReplyToID); tr != "" {
+			msg.ReplyToID = tr
+		}
+		if placeholder.MentionsMe {
+			msg.MentionsMe = true
+		}
+		if strings.TrimSpace(msg.MediaID) == "" {
+			msg.MediaID = strings.TrimSpace(placeholder.MediaID)
+		}
+		if strings.TrimSpace(msg.MimeType) == "" {
+			msg.MimeType = strings.TrimSpace(placeholder.MimeType)
+		}
+		if strings.TrimSpace(msg.DecryptionKey) == "" {
+			msg.DecryptionKey = strings.TrimSpace(placeholder.DecryptionKey)
+		}
+		if strings.TrimSpace(msg.Reactions) == "" {
+			msg.Reactions = strings.TrimSpace(placeholder.Reactions)
+		}
+		if placeholder.MessageID != msg.MessageID && placeholder.MessageID != foldDeleteID {
+			placeholderDeleteID = placeholder.MessageID
+		}
+	}
+
+	existingConvo, err := getConversationQuery(tx, p.ConversationID)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if err == sql.ErrNoRows {
+		existingConvo = nil
+	}
+	if p.BuildConversation != nil {
+		convo := p.BuildConversation(existingConvo, messageTimestamp)
+		if convo != nil {
+			if err := upsertConversationExec(tx, convo); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	for _, delID := range []string{foldDeleteID, placeholderDeleteID} {
+		if delID == "" || delID == msg.MessageID {
+			continue
+		}
+		if err := retargetSignalMessageReferencesTx(tx, delID, msg.MessageID); err != nil {
+			return nil, err
+		}
+		if _, err := s.deleteMessages(tx, "message_id = ?", delID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, msg); err != nil {
+		return nil, err
+	}
+	nextState, err := getSignalSyncStateTx(tx, msg.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	nextState = mergeSignalSyncStates(nextState, existingState, msg.MessageID)
+	if placeholderState != nil {
+		nextState = mergeSignalSyncStates(nextState, placeholderState, msg.MessageID)
+	}
+	if p.SentTimestampMS > 0 {
+		nextState.SentAtVerified = true
+	}
+	nextState.BodySynthesized = finalBodySynthesized
+	nextState.BodySynthesizedKnown = finalBodySynthesizedKnown
+	if err := upsertSignalSyncStateTx(tx, nextState); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SignalSentSyncResult{
+		Message:           msg,
+		IsNewConversation: existingConvo == nil,
+		IsNewMessage:      existing == nil,
+		CleanupMediaID:    cleanupMediaID,
+	}, nil
+}
+
+func findSignalMissingEditAliasTx(
+	tx *sql.Tx,
+	conversationID string,
+	timestampMS int64,
+	senderNumber string,
+	addressesMatch func(a, b string) bool,
+) (*Message, error) {
+	if strings.TrimSpace(conversationID) == "" || timestampMS == 0 {
+		return nil, nil
+	}
+	rows, err := tx.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ? AND timestamp_ms = ?
+		ORDER BY message_id ASC
+		LIMIT 10
+	`, conversationID, timestampMS)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := scanMessages(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	var alias *Message
+	for _, message := range messages {
+		if message == nil || !strings.HasPrefix(strings.TrimSpace(message.SourceID), "missing-edit:") || !message.IsFromMe {
+			continue
+		}
+		if senderNumber != "" && addressesMatch != nil && !addressesMatch(message.SenderNumber, senderNumber) {
+			continue
+		}
+		if alias != nil {
+			return nil, nil
+		}
+		alias = message
+	}
+	return alias, nil
 }

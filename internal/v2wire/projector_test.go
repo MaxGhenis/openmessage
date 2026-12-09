@@ -75,9 +75,13 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				},
 			)
 
+			wantTimestamp := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTimestamp = 1700000000123
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "projected body", TimestampMS: confirmedAtMS,
+				Body: "projected body", TimestampMS: wantTimestamp,
 				Status: test.status, IsFromMe: true, ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
 			}
@@ -190,9 +194,13 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetMessageByID(): %v", err)
 			}
+			wantTimestamp := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTimestamp = 1700000000456
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "media caption", TimestampMS: confirmedAtMS,
+				Body: "media caption", TimestampMS: wantTimestamp,
 				Status: test.status, IsFromMe: true,
 				MediaID: "v2blob:" + blobHash, MimeType: "image/jpeg", ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,

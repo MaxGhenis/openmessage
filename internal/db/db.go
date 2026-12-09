@@ -796,6 +796,18 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_sync_state (
+		message_id TEXT PRIMARY KEY,
+		live_edited_at_ms INTEGER NOT NULL DEFAULT 0,
+		edit_count INTEGER NOT NULL DEFAULT 0,
+		reaction_state TEXT NOT NULL DEFAULT '{}',
+		sent_at_verified INTEGER NOT NULL DEFAULT 0,
+		body_synthesized INTEGER NOT NULL DEFAULT 0,
+		body_synthesized_known INTEGER NOT NULL DEFAULT 0
+	)`)
+	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN sent_at_verified INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized_known INTEGER NOT NULL DEFAULT 0`)
 
 	if err := s.enableFTS(); err != nil {
 		return err

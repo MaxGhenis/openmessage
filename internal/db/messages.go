@@ -213,7 +213,11 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			mentions_me=excluded.mentions_me,
 			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
 			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
-			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
+			decryption_key=CASE
+				WHEN excluded.media_id LIKE 'signallocal:%' AND excluded.media_id != messages.media_id THEN excluded.decryption_key
+				WHEN excluded.decryption_key != '' THEN excluded.decryption_key
+				ELSE messages.decryption_key
+			END,
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
@@ -410,10 +414,70 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
+	canonicalSignalSentTS := int64(0)
+	var canonicalExistingState *SignalSyncState
+	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe {
+		if ts, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+			m.TimestampMS = ts
+			if existing, err := getMessageByIDQuery(tx, m.MessageID); err != nil {
+				return "", err
+			} else if existing != nil && existing.ConversationID != "" && existing.ConversationID != m.ConversationID {
+				scopedID, err := resolveMultiRecipientSignalTargetIDTx(tx, m.ConversationID, ts)
+				if err != nil {
+					return "", err
+				}
+				m.MessageID = scopedID
+				m.SourceID = strings.TrimPrefix(scopedID, "signal:")
+				canonicalSignalSentTS = ts
+				if existingScoped, err := getMessageByIDQuery(tx, scopedID); err != nil {
+					return "", err
+				} else if existingScoped != nil {
+					canonicalExistingState, err = getSignalSyncStateTx(tx, scopedID)
+					if err != nil {
+						return "", err
+					}
+					preserveSignalCanonicalFieldsFromExisting(m, existingScoped, canonicalExistingState)
+				}
+			} else {
+				canonicalSignalSentTS = ts
+				if existing != nil {
+					canonicalExistingState, err = getSignalSyncStateTx(tx, m.MessageID)
+					if err != nil {
+						return "", err
+					}
+					preserveSignalCanonicalFieldsFromExisting(m, existing, canonicalExistingState)
+				}
+				if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts, canonicalExistingState); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	if canonicalSignalSentTS > 0 {
+		st, err := getSignalSyncStateTx(tx, m.MessageID)
+		if err != nil {
+			return "", err
+		}
+		needSave := !st.SentAtVerified
+		st.SentAtVerified = true
+		if !st.BodySynthesizedKnown && strings.TrimSpace(m.MediaID) == "" && strings.TrimSpace(m.MimeType) == "" && strings.TrimSpace(m.Body) != "" {
+			st.BodySynthesized = false
+			st.BodySynthesizedKnown = true
+			needSave = true
+		}
+		if needSave {
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return "", err
+			}
+		}
+	}
+	if _, err := tx.Exec(
+		`UPDATE conversations SET last_message_ts = CASE WHEN ? > last_message_ts THEN ? ELSE last_message_ts END WHERE conversation_id = ?`,
+		m.TimestampMS, m.TimestampMS, m.ConversationID,
+	); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {
@@ -606,7 +670,19 @@ func ParseDayBound(s string, endOfDay bool) (int64, error) {
 }
 
 func (s *Store) GetMessageByID(messageID string) (*Message, error) {
-	row := s.db.QueryRow(`
+	return getMessageByIDQuery(s.db, messageID)
+}
+
+type messageQueryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+type messageExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func getMessageByIDQuery(q messageQueryRower, messageID string) (*Message, error) {
+	row := q.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
@@ -1276,6 +1352,9 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 			}
 		}
 		scrubLegacyFTSByWhereTx(tx, where, args...)
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_sync_state WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
 	if err != nil {

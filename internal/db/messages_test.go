@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -1612,6 +1614,978 @@ func TestGetMessagesAroundMessage(t *testing.T) {
 	}
 }
 
+func TestRecordOutgoingMessageRetargetsReferencesAndNormalizesCanonicalTimestamp(t *testing.T) {
+	store := newTestStore(t)
+
+	const conv1 = "signal:+15551111111"
+	const conv2 = "signal:+15552222222"
+	const canonicalTS = int64(1700000050123)
+	localID := signalLocalOutgoingMessageID(conv1, canonicalTS)
+
+	for _, c := range []string{conv1, conv2} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: c, Name: c, LastMessageTS: canonicalTS, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", c, err)
+		}
+	}
+
+	if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+		MessageID: localID, ConversationID: conv1, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "hello target", TimestampMS: canonicalTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+	}, true, &SignalSyncState{SentAtVerified: true, BodySynthesizedKnown: true},
+		func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		},
+	); err != nil {
+		t.Fatalf("seed local message: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "signal:reply-child", ConversationID: conv1, SenderName: "Peer",
+		Body: "replying to local", TimestampMS: canonicalTS + 100, ReplyToID: localID,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("seed reply child: %v", err)
+	}
+	if err := store.CreateScheduledMessage(&ScheduledMessage{
+		ID: "sched-reply", ConversationID: conv1, Body: "scheduled quote",
+		ReplyToID: localID, SendAt: canonicalTS + 5000, Status: ScheduleStatusPending,
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage(reply): %v", err)
+	}
+	if err := store.CreateScheduledMessage(&ScheduledMessage{
+		ID: "sched-sent", ConversationID: conv1, Body: "hello target",
+		SendAt: canonicalTS, Status: ScheduleStatusPending,
+	}); err != nil {
+		t.Fatalf("CreateScheduledMessage(sent): %v", err)
+	}
+	if err := store.MarkScheduledMessageSent("sched-sent", localID); err != nil {
+		t.Fatalf("MarkScheduledMessageSent: %v", err)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO outgoing_send_keys (idempotency_key, message_id) VALUES (?, ?)`,
+		"idem-1", localID,
+	); err != nil {
+		t.Fatalf("seed outgoing_send_keys: %v", err)
+	}
+
+	// Store canonical message with a skewed projector TimestampMS; RecordOutgoingMessage
+	// must normalize TimestampMS to canonicalTS, fold localID, and retarget all references.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      fmt.Sprintf("signal:%d", canonicalTS),
+		ConversationID: conv1,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "hello target",
+		TimestampMS:    canonicalTS + 9999,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", canonicalTS),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(conv1): %v", err)
+	}
+
+	canonicalID := fmt.Sprintf("signal:%d", canonicalTS)
+	if old, err := store.GetMessageByID(localID); err != nil || old != nil {
+		t.Fatalf("stale localID still exists = %+v, %v", old, err)
+	}
+	canonicalMsg, err := store.GetMessageByID(canonicalID)
+	if err != nil || canonicalMsg == nil {
+		t.Fatalf("GetMessageByID(canonical) = %+v, %v", canonicalMsg, err)
+	}
+	if canonicalMsg.TimestampMS != canonicalTS {
+		t.Fatalf("TimestampMS = %d, want canonical %d", canonicalMsg.TimestampMS, canonicalTS)
+	}
+
+	replyChild, _ := store.GetMessageByID("signal:reply-child")
+	if replyChild.ReplyToID != canonicalID {
+		t.Fatalf("reply_to_id = %q, want retargeted %q", replyChild.ReplyToID, canonicalID)
+	}
+	schedReply, _ := store.GetScheduledMessage("sched-reply")
+	if schedReply.ReplyToID != canonicalID {
+		t.Fatalf("scheduled reply_to_id = %q, want retargeted %q", schedReply.ReplyToID, canonicalID)
+	}
+	schedSent, _ := store.GetScheduledMessage("sched-sent")
+	if schedSent.SentMessageID != canonicalID {
+		t.Fatalf("scheduled sent_message_id = %q, want retargeted %q", schedSent.SentMessageID, canonicalID)
+	}
+	var keyMsgID string
+	if err := store.db.QueryRow(`SELECT message_id FROM outgoing_send_keys WHERE idempotency_key = 'idem-1'`).Scan(&keyMsgID); err != nil {
+		t.Fatalf("query outgoing_send_keys: %v", err)
+	}
+	if keyMsgID != canonicalID {
+		t.Fatalf("outgoing_send_keys message_id = %q, want retargeted %q", keyMsgID, canonicalID)
+	}
+
+	// Second conversation trying the same signal:<ts> must be scoped rather than overwriting conv1.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      canonicalID,
+		ConversationID: conv2,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "second recipient",
+		TimestampMS:    canonicalTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", canonicalTS),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(conv2): %v", err)
+	}
+	conv1After, _ := store.GetMessageByID(canonicalID)
+	if conv1After.ConversationID != conv1 || conv1After.Body != "hello target" {
+		t.Fatalf("conv1 canonical row clobbered = %+v", conv1After)
+	}
+	conv2Msgs, _ := store.GetMessagesByConversation(conv2, 10)
+	if len(conv2Msgs) != 1 || conv2Msgs[0].Body != "second recipient" {
+		t.Fatalf("conv2 messages = %+v, want scoped second recipient row", conv2Msgs)
+	}
+}
+
+func TestRecordSignalSentSyncCanonicalDoesNotSweepDistinctSameBodySend(t *testing.T) {
+	store := newTestStore(t)
+
+	const conv1 = "signal:+15551111111"
+	const conv2 = "signal:+15552222222"
+	const canonicalTS = int64(1700000105000)
+	const distinctTS = canonicalTS - 2000
+
+	for _, conv := range []string{conv1, conv2} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: conv, LastMessageTS: canonicalTS, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", conv, err)
+		}
+	}
+
+	// Single-recipient: canonical signal:<T2> AND a distinct provisional row
+	// (empty SourceID, identical body "ok", within 15s) both exist.
+	const distinctID = "signal:local:distinct-send-1"
+	for _, msg := range []*Message{
+		{
+			MessageID: fmt.Sprintf("signal:%d", canonicalTS), ConversationID: conv1,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: canonicalTS,
+			Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", canonicalTS),
+		},
+		{
+			MessageID: distinctID, ConversationID: conv1,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: distinctTS,
+			Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "",
+		},
+		{
+			MessageID: "signal:reply-to-distinct", ConversationID: conv1,
+			SenderName: "Peer", SenderNumber: "+15551111111", Body: "reply", TimestampMS: canonicalTS + 100,
+			ReplyToID: distinctID, Status: "received", SourcePlatform: "signal",
+		},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatalf("seed %s: %v", msg.MessageID, err)
+		}
+	}
+
+	if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+		ConversationID:  conv1,
+		TimestampMS:     canonicalTS,
+		SentTimestampMS: canonicalTS,
+		SenderName:      "Me",
+		SenderNumber:    "+15550001111",
+		Body:            "ok",
+		BodyLocalID:     "signal:local:unrelated-body-local",
+	}); err != nil {
+		t.Fatalf("RecordSignalSentSyncMessage(conv1): %v", err)
+	}
+	if distinctAfter, _ := store.GetMessageByID(distinctID); distinctAfter == nil {
+		t.Fatal("exact canonical sent-sync swept distinct 2s-earlier same-body provisional row")
+	}
+	if replyAfter, _ := store.GetMessageByID("signal:reply-to-distinct"); replyAfter == nil || replyAfter.ReplyToID != distinctID {
+		t.Fatalf("reply_to_id after canonical sent-sync = %+v, want preserved %q", replyAfter, distinctID)
+	}
+
+	// Multi-recipient: scoped ID in conv2 already exists alongside a separate
+	// provisional "ok" row within 15s.
+	scopedID := signalLocalOutgoingMessageID(conv2, canonicalTS)
+	const conv2DistinctID = "signal:local:distinct-send-2"
+	if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+		MessageID: scopedID, ConversationID: conv2,
+		SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: canonicalTS,
+		Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: strings.TrimPrefix(scopedID, "signal:"),
+	}, true, &SignalSyncState{SentAtVerified: true, BodySynthesizedKnown: true},
+		func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		},
+	); err != nil {
+		t.Fatalf("seed %s: %v", scopedID, err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: conv2DistinctID, ConversationID: conv2,
+		SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: distinctTS,
+		Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "",
+	}); err != nil {
+		t.Fatalf("seed %s: %v", conv2DistinctID, err)
+	}
+	if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+		ConversationID:  conv2,
+		TimestampMS:     canonicalTS,
+		SentTimestampMS: canonicalTS,
+		SenderName:      "Me",
+		SenderNumber:    "+15550001111",
+		Body:            "ok",
+		BodyLocalID:     "signal:local:unrelated-body-local-2",
+	}); err != nil {
+		t.Fatalf("RecordSignalSentSyncMessage(conv2): %v", err)
+	}
+	if distinctAfter, _ := store.GetMessageByID(conv2DistinctID); distinctAfter == nil {
+		t.Fatal("scoped multi-recipient sent-sync swept distinct 2s-earlier same-body provisional row")
+	}
+}
+
+func TestFoldLocalSignalIntoCanonicalPreservesEditedBodyAndConversationLastTS(t *testing.T) {
+	store := newTestStore(t)
+
+	const conv1 = "signal:+15553330001"
+	const conv2 = "signal:+15553330002"
+	const ts1 = int64(1700000110000)
+	const ts2 = int64(1700000120000)
+	const newerActivityTS = ts2 + 50000
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: conv1, Name: conv1, LastMessageTS: ts1, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(conv1): %v", err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: conv2, Name: conv2, LastMessageTS: newerActivityTS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(conv2): %v", err)
+	}
+
+	// Case 1: Desktop imported + edited signal:local:<ts1> (EditCount=1, Body="edited B")
+	// before delayed v2 projection calls RecordOutgoingMessage with "original A".
+	localID := signalLocalOutgoingMessageID(conv1, ts1)
+	if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+		MessageID: localID, ConversationID: conv1, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "edited B", TimestampMS: ts1, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+	}, true, &SignalSyncState{
+		EditCount:            1,
+		SentAtVerified:       true,
+		BodySynthesizedKnown: true,
+	}, func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+		return true, "", state
+	}); err != nil {
+		t.Fatalf("seed edited local row: %v", err)
+	}
+
+	canonicalID := fmt.Sprintf("signal:%d", ts1)
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID: canonicalID, ConversationID: conv1, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "original A", TimestampMS: ts1, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts1),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(delayed fold): %v", err)
+	}
+	got, err := store.GetMessageByID(canonicalID)
+	if err != nil || got == nil || got.Body != "edited B" {
+		t.Fatalf("canonical after delayed fold = %+v, %v; want edited B preserved", got, err)
+	}
+
+	// Case 2: Existing canonical already has a live edit ("live edited C") and conv2 already
+	// has newer LastMessageTS; delayed RecordOutgoingMessage must keep the edit and never move LastMessageTS backward.
+	canonical2ID := fmt.Sprintf("signal:%d", ts2)
+	if err := store.UpsertMessage(&Message{
+		MessageID: canonical2ID, ConversationID: conv2, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "original A", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+	}); err != nil {
+		t.Fatalf("seed conv2 msg: %v", err)
+	}
+	if err := store.UpdateSignalEditedMessage(&Message{
+		MessageID: canonical2ID, ConversationID: conv2, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "live edited C", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+	}, ts2+2000); err != nil {
+		t.Fatalf("UpdateSignalEditedMessage: %v", err)
+	}
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID: canonical2ID, ConversationID: conv2, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "original A", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(delayed over edited canonical): %v", err)
+	}
+	got2, _ := store.GetMessageByID(canonical2ID)
+	if got2.Body != "live edited C" {
+		t.Fatalf("canonical2 Body = %q, want live edited C", got2.Body)
+	}
+	convo2After, _ := store.GetConversation(conv2)
+	if convo2After.LastMessageTS != newerActivityTS {
+		t.Fatalf("conv2 LastMessageTS = %d, want preserved newer %d (must not move backward)", convo2After.LastMessageTS, newerActivityTS)
+	}
+}
+
+func TestPreUpgradeSentAtZeroLocalRowSurvivesStartupDedupeAndCanonicalFold(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+
+	const conv = "signal:+15554440001"
+	const sharedTS = int64(1700000130000)
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: conv, Name: "Peer", LastMessageTS: sharedTS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	// Simulate a pre-upgrade SentAt=0 Desktop outgoing row stored directly as signal:local:<sha1>
+	// with SourceID "local:..." and NO signal_sync_state row (sent_at_verified=0), carrying longer
+	// body and reactions so naive startup dedupe would have deleted the canonical message.
+	legacyLocalID := signalLocalOutgoingMessageID(conv, sharedTS)
+	if err := store.UpsertMessage(&Message{
+		MessageID:      legacyLocalID,
+		ConversationID: conv,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "pre-upgrade received-only outgoing message with much longer body",
+		TimestampMS:    sharedTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		Reactions:      `[{"emoji":"👍","count":1}]`,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(legacyLocalID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed legacy unverified local row: %v", err)
+	}
+
+	canonicalID := fmt.Sprintf("signal:%d", sharedTS)
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      canonicalID,
+		ConversationID: conv,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "short",
+		TimestampMS:    sharedTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       fmt.Sprintf("%d", sharedTS),
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(canonical): %v", err)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	reopened, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("reopen New(): %v", err)
+	}
+	defer reopened.Close()
+
+	rows, err := reopened.GetMessagesByConversation(conv, 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows after canonical send + startup dedupe = %d (%+v), want both canonical and unverified pre-upgrade rows kept", len(rows), rows)
+	}
+}
+
+func TestApplySignalEditAtomicDuringConcurrentFold(t *testing.T) {
+	store := newTestStore(t)
+
+	const conv = "signal:+15555550001"
+	const targetTS = int64(1700000140000)
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: conv, Name: "Peer", LastMessageTS: targetTS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	localID := signalLocalOutgoingMessageID(conv, targetTS)
+	if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+		MessageID:      localID,
+		ConversationID: conv,
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "initial body",
+		TimestampMS:    targetTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(localID, "signal:"),
+	}, true, &SignalSyncState{SentAtVerified: true, BodySynthesizedKnown: true},
+		func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		},
+	); err != nil {
+		t.Fatalf("seed local row: %v", err)
+	}
+
+	canonicalID := fmt.Sprintf("signal:%d", targetTS)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var foldErr, editErr error
+	go func() {
+		defer wg.Done()
+		<-start
+		foldErr = store.RecordOutgoingMessage(&Message{
+			MessageID:      canonicalID,
+			ConversationID: conv,
+			SenderName:     "Me",
+			SenderNumber:   "+15550001111",
+			Body:           "initial body",
+			TimestampMS:    targetTS,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       fmt.Sprintf("%d", targetTS),
+		}, "")
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, editErr = store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: targetTS,
+			TargetAuthor:    "+15550001111",
+			Body:            "edited concurrently",
+			EditedAtMS:      targetTS + 1000,
+			WindowMS:        5000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+	}()
+	close(start)
+	wg.Wait()
+
+	if foldErr != nil || editErr != nil {
+		t.Fatalf("concurrent fold/edit errors: fold=%v edit=%v", foldErr, editErr)
+	}
+	rows, err := store.GetMessagesByConversation(conv, 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	if len(rows) != 1 || rows[0].MessageID != canonicalID || rows[0].Body != "edited concurrently" {
+		t.Fatalf("rows after concurrent fold + edit = %+v, want single canonical row with edited body", rows)
+	}
+}
+
+func TestSignalRound4Regressions(t *testing.T) {
+	t.Run("unverified signal:local row with matching body and edit metadata never folds or deletes", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15556660001"
+		const ts = int64(1700000310000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// Legacy receive-time-keyed signal:local row with matching body "ok" and live edit
+		// metadata, but SentAtVerified = false.
+		localID := signalLocalOutgoingMessageID(conv, ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: localID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "initial", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+		}); err != nil {
+			t.Fatalf("UpsertMessage(local): %v", err)
+		}
+		if _, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID: conv, TargetTimestamp: ts, TargetAuthor: "+15550001111",
+			Body: "ok", EditedAtMS: ts + 500, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(local): %v", err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:reply-unverified", ConversationID: conv, SenderName: "Peer",
+			Body: "reply", TimestampMS: ts + 100, ReplyToID: localID, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(reply): %v", err)
+		}
+
+		canonicalID := fmt.Sprintf("signal:%d", ts)
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonicalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "ok", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage: %v", err)
+		}
+		if gotLocal, _ := store.GetMessageByID(localID); gotLocal == nil || gotLocal.Body != "ok" {
+			t.Fatalf("unverified edited same-body local row lost/modified: %+v", gotLocal)
+		}
+		if gotReply, _ := store.GetMessageByID("signal:reply-unverified"); gotReply == nil || gotReply.ReplyToID != localID {
+			t.Fatalf("reply to unverified local row retargeted: %+v", gotReply)
+		}
+
+		// Sent sync replay against an unverified body-hashed local: row must also leave it intact.
+		const ts2 = int64(1700000315000)
+		const bodyLocalID = "signal:local:legacy-body-hashed-ok"
+		if err := store.UpsertMessage(&Message{
+			MessageID: bodyLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "ok", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(bodyLocalID, "signal:"),
+		}); err != nil {
+			t.Fatalf("UpsertMessage(bodyLocal): %v", err)
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: ts2, SentTimestampMS: ts2,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok",
+			BodyLocalID: bodyLocalID,
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage: %v", err)
+		}
+		if gotBodyLocal, _ := store.GetMessageByID(bodyLocalID); gotBodyLocal == nil {
+			t.Fatal("unverified BodyLocalID with SourceID local: was folded/deleted by sent sync")
+		}
+	})
+
+	t.Run("pre-upgrade literal [Photo] protected on sent replay while known placeholder upgrades", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15556660002"
+		const literalTS = int64(1700000320000)
+		const placeholderTS = int64(1700000325000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: placeholderTS, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		literalID := fmt.Sprintf("signal:%d", literalTS)
+		placeholderID := fmt.Sprintf("signal:%d", placeholderTS)
+		for _, m := range []*Message{
+			{
+				MessageID: literalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: literalTS, Status: "sent", IsFromMe: true,
+				MediaID: "signalatt:att-literal", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", literalTS),
+			},
+			{
+				MessageID: placeholderID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: placeholderTS, Status: "sent", IsFromMe: true,
+				MediaID: "signalatt:att-synth", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", placeholderTS),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+		// Mark only placeholderID as explicitly synthesized; literalID retains unknown pre-upgrade provenance.
+		if err := store.SetSignalBodySynthesized(placeholderID, true); err != nil {
+			t.Fatalf("SetSignalBodySynthesized: %v", err)
+		}
+
+		isPlaceholder := func(body, mediaID, mimeType string) bool {
+			return strings.TrimSpace(body) == "[Photo]" && (mediaID != "" || mimeType != "")
+		}
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: literalTS, SentTimestampMS: literalTS,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "newer text",
+			MediaID: "signalatt:att-literal", MimeType: "image/jpeg",
+			IsPlaceholderBody: isPlaceholder,
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(literal): %v", err)
+		}
+		gotLiteral, _ := store.GetMessageByID(literalID)
+		if gotLiteral == nil || gotLiteral.Body != "[Photo]" {
+			t.Fatalf("pre-upgrade [Photo] overwritten = %+v, want [Photo] preserved", gotLiteral)
+		}
+
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: placeholderTS, SentTimestampMS: placeholderTS,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "real caption",
+			MediaID: "signalatt:att-synth", MimeType: "image/jpeg",
+			IsPlaceholderBody: isPlaceholder,
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(synth): %v", err)
+		}
+		gotSynth, _ := store.GetMessageByID(placeholderID)
+		if gotSynth == nil || gotSynth.Body != "real caption" {
+			t.Fatalf("known synthesized [Photo] = %+v, want upgraded real caption", gotSynth)
+		}
+	})
+
+	t.Run("multi-recipient replay with occupied unverified scopedLocalID preserves it and distinct empty-SourceID send", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv1 = "signal:+15556660011"
+		const conv2 = "signal:+15556660012"
+		const sentTS = int64(1700000330000)
+		for _, c := range []string{conv1, conv2} {
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID: c, Name: c, LastMessageTS: sentTS, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatalf("UpsertConversation(%s): %v", c, err)
+			}
+		}
+
+		if err := store.UpsertMessage(&Message{
+			MessageID: fmt.Sprintf("signal:%d", sentTS), ConversationID: conv1,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: sentTS,
+			Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", sentTS),
+		}); err != nil {
+			t.Fatalf("seed conv1 canonical: %v", err)
+		}
+
+		occupiedScopedID := signalLocalOutgoingMessageID(conv2, sentTS)
+		const distinctID = "signal:local:distinct-multi-send"
+		for _, m := range []*Message{
+			{
+				MessageID: occupiedScopedID, ConversationID: conv2,
+				SenderName: "Me", SenderNumber: "+15550001111", Body: "unverified received-only",
+				TimestampMS: sentTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(occupiedScopedID, "signal:"),
+			},
+			{
+				MessageID: distinctID, ConversationID: conv2,
+				SenderName: "Me", SenderNumber: "+15550001111", Body: "ok",
+				TimestampMS: sentTS - 2000, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: "",
+			},
+			{
+				MessageID: "signal:reply-distinct-multi", ConversationID: conv2,
+				SenderName: "Peer", Body: "reply", TimestampMS: sentTS + 100,
+				ReplyToID: distinctID, SourcePlatform: "signal",
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		res1, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv2, TimestampMS: sentTS, SentTimestampMS: sentTS,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok",
+			BodyLocalID: "signal:local:body-hashed-unused",
+		})
+		if err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(conv2 first): %v", err)
+		}
+		wantVerifiedID := signalVerifiedOutgoingMessageID(conv2, sentTS)
+		if res1.Message == nil || res1.Message.MessageID != wantVerifiedID {
+			t.Fatalf("multi-recipient MessageID = %+v, want %q", res1.Message, wantVerifiedID)
+		}
+		if gotOccupied, _ := store.GetMessageByID(occupiedScopedID); gotOccupied == nil || gotOccupied.Body != "unverified received-only" {
+			t.Fatalf("occupied unverified scopedLocalID overwritten = %+v", gotOccupied)
+		}
+		if gotDistinct, _ := store.GetMessageByID(distinctID); gotDistinct == nil {
+			t.Fatal("distinct empty-SourceID send deleted when scopedLocalID was occupied")
+		}
+		if gotReply, _ := store.GetMessageByID("signal:reply-distinct-multi"); gotReply == nil || gotReply.ReplyToID != distinctID {
+			t.Fatalf("reply to distinct send retargeted = %+v", gotReply)
+		}
+
+		// Replay via RecordOutgoingMessage for conv2 must update wantVerifiedID idempotently.
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: fmt.Sprintf("signal:%d", sentTS), ConversationID: conv2,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "ok", TimestampMS: sentTS,
+			Status: "delivered", IsFromMe: true, SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", sentTS),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(conv2): %v", err)
+		}
+		rows, _ := store.GetMessagesByConversation(conv2, 20)
+		if len(rows) != 4 {
+			t.Fatalf("conv2 rows after multi-recipient replay = %d (%+v), want 4 (occupied, distinct, reply, verifiedSent)", len(rows), rows)
+		}
+		if gotVerified, _ := store.GetMessageByID(wantVerifiedID); gotVerified == nil || gotVerified.Status != "delivered" {
+			t.Fatalf("verified multi-recipient row after RecordOutgoingMessage = %+v", gotVerified)
+		}
+	})
+
+	t.Run("verified captionless Desktop [Photo] folds immediately on delayed v2 projection", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15556660003"
+		const sentTS = int64(1700000340000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: sentTS, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		localID := signalLocalOutgoingMessageID(conv, sentTS)
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: localID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: sentTS, Status: "sent", IsFromMe: true,
+			MediaID: "signallocal:/tmp/desktop-photo.jpg", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+		}, true, &SignalSyncState{
+			SentAtVerified:       true,
+			BodySynthesized:      true,
+			BodySynthesizedKnown: true,
+		}, func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		}); err != nil {
+			t.Fatalf("seed verified captionless Desktop row: %v", err)
+		}
+
+		// Delayed v2wire projection projects empty caption "" with v2blob media ref.
+		canonicalID := fmt.Sprintf("signal:%d", sentTS)
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonicalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "", TimestampMS: sentTS, Status: "sent", IsFromMe: true,
+			MediaID: "v2blob:blobhash123", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", sentTS),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(v2 captionless): %v", err)
+		}
+
+		rows, _ := store.GetMessagesByConversation(conv, 10)
+		if len(rows) != 1 || rows[0].MessageID != canonicalID || rows[0].Body != "[Photo]" || rows[0].MediaID != "v2blob:blobhash123" {
+			t.Fatalf("rows after verified captionless fold = %+v, want single canonical row preserving [Photo] and v2blob", rows)
+		}
+	})
+
+	t.Run("deleteMessages cleans up signal_sync_state rows", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv1 = "signal:+15556660021"
+		const conv2 = "signal:+15556660022"
+		for _, c := range []string{conv1, conv2} {
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID: c, Name: c, LastMessageTS: 1700000350000, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatalf("UpsertConversation(%s): %v", c, err)
+			}
+		}
+		for _, id := range []string{"signal:1700000350001", "signal:1700000350002"} {
+			conv := conv1
+			if strings.HasSuffix(id, "2") {
+				conv = conv2
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID: id, ConversationID: conv, SenderName: "Me",
+				Body: "hi", TimestampMS: 1700000350001, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+			}); err != nil {
+				t.Fatalf("UpsertMessage(%s): %v", id, err)
+			}
+			if err := store.SetSignalBodySynthesized(id, false); err != nil {
+				t.Fatalf("SetSignalBodySynthesized(%s): %v", id, err)
+			}
+		}
+
+		if err := store.DeleteMessageByID("signal:1700000350001"); err != nil {
+			t.Fatalf("DeleteMessageByID: %v", err)
+		}
+		var count int
+		if err := store.db.QueryRow(`SELECT count(*) FROM signal_sync_state`).Scan(&count); err != nil {
+			t.Fatalf("count signal_sync_state after DeleteMessageByID: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("signal_sync_state count after DeleteMessageByID = %d, want 1", count)
+		}
+
+		if err := store.DeleteConversation(conv2); err != nil {
+			t.Fatalf("DeleteConversation: %v", err)
+		}
+		if err := store.db.QueryRow(`SELECT count(*) FROM signal_sync_state`).Scan(&count); err != nil {
+			t.Fatalf("count signal_sync_state after DeleteConversation: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("signal_sync_state count after DeleteConversation = %d, want 0", count)
+		}
+	})
+}
+
+func TestSignalRound5Regressions(t *testing.T) {
+	t.Run("startup dedupe deletes verified signal:local duplicate from messages, search, and sync state", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+
+		const conv = "signal:+15557770001"
+		const ts = int64(1700000400000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		localID := signalLocalOutgoingMessageID(conv, ts)
+		for _, m := range []*Message{
+			{
+				MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "longer verified canonical duplicate", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+			},
+			{
+				MessageID: localID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "unique_local_duplicate_token", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("UpsertMessage(%s): %v", m.MessageID, err)
+			}
+		}
+		if _, err := store.db.Exec(
+			`INSERT INTO signal_sync_state (message_id, sent_at_verified) VALUES (?, 1)`,
+			localID,
+		); err != nil {
+			t.Fatalf("seed verified sync state: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		reopened, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("reopen New(): %v", err)
+		}
+		defer reopened.Close()
+
+		rows, err := reopened.GetMessagesByConversation(conv, 10)
+		if err != nil || len(rows) != 1 || rows[0].MessageID != canonID {
+			t.Fatalf("rows after startup dedupe = %+v, %v; want single canonical %q", rows, err, canonID)
+		}
+		var stateCount int
+		if err := reopened.db.QueryRow(`SELECT count(*) FROM signal_sync_state WHERE message_id = ?`, localID).Scan(&stateCount); err != nil {
+			t.Fatalf("count signal_sync_state: %v", err)
+		}
+		if stateCount != 0 {
+			t.Fatalf("stale signal_sync_state survived startup dedupe: %d", stateCount)
+		}
+		if searchHits, err := reopened.SearchMessages("unique_local_duplicate_token", "", 10); err != nil || len(searchHits) != 0 {
+			t.Fatalf("deleted duplicate still searchable: %+v, %v", searchHits, err)
+		}
+	})
+
+	t.Run("delayed projection folds verified signal:sent row without duplicating", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15557770002"
+		const ts = int64(1700000410000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// Legacy unverified row occupies signal:local:, so verified Desktop import promotes onto signal:sent:.
+		legacyID := signalLocalOutgoingMessageID(conv, ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: legacyID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "legacy received-only", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(legacyID, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed legacy row: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: legacyID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			MediaID: "signallocal:/tmp/promoted.jpg", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(legacyID, "signal:"),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, BodySynthesized: true, BodySynthesizedKnown: true,
+		}, func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		}); err != nil {
+			t.Fatalf("ReconcileSignalDesktopMessage(promoted): %v", err)
+		}
+		verifiedID := signalVerifiedOutgoingMessageID(conv, ts)
+		if gotPromoted, _ := store.GetMessageByID(verifiedID); gotPromoted == nil {
+			t.Fatalf("expected promoted row at %q", verifiedID)
+		}
+
+		// Delayed v2wire projection now lands at signal:<ts> with empty caption.
+		canonicalID := fmt.Sprintf("signal:%d", ts)
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonicalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			MediaID: "v2blob:hash-promoted", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage: %v", err)
+		}
+
+		if gone, _ := store.GetMessageByID(verifiedID); gone != nil {
+			t.Fatalf("signal:sent row duplicated canonical after delayed projection: %+v", gone)
+		}
+		gotLegacy, _ := store.GetMessageByID(legacyID)
+		if gotLegacy == nil || gotLegacy.Body != "legacy received-only" {
+			t.Fatalf("legacy unverified row damaged: %+v", gotLegacy)
+		}
+		gotCanon, _ := store.GetMessageByID(canonicalID)
+		if gotCanon == nil || gotCanon.Body != "[Photo]" || gotCanon.MediaID != "v2blob:hash-promoted" {
+			t.Fatalf("canonical after signal:sent fold = %+v, want [Photo] + v2blob", gotCanon)
+		}
+	})
+
+	t.Run("folding synthesized alias does not taint unknown-provenance canonical [Photo]", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15557770003"
+		const ts = int64(1700000420000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			MediaID: "signalatt:keep-unknown", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed canonical: %v", err)
+		}
+		aliasID := signalLocalOutgoingMessageID(conv, ts)
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: aliasID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			MediaID: "signallocal:/tmp/alias.jpg", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(aliasID, "signal:"),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, BodySynthesized: true, BodySynthesizedKnown: true,
+		}, func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		}); err != nil {
+			t.Fatalf("seed verified alias: %v", err)
+		}
+
+		isPlaceholder := func(body, mediaID, mimeType string) bool {
+			return strings.TrimSpace(body) == "[Photo]" && (mediaID != "" || mimeType != "")
+		}
+		// Replay 1 folds aliasID (BodySynthesized=true) into canonID (unknown provenance).
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: ts, SentTimestampMS: ts,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "[Photo]",
+			BodyIsPlaceholder: true, MediaID: "signalatt:keep-unknown", MimeType: "image/jpeg",
+			IsPlaceholderBody: isPlaceholder,
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(fold): %v", err)
+		}
+		// Replay 2 with a non-placeholder caption must still respect canonID's unknown provenance.
+		if _, err := store.RecordSignalSentSyncMessage(SignalSentSyncParams{
+			ConversationID: conv, TimestampMS: ts, SentTimestampMS: ts,
+			SenderName: "Me", SenderNumber: "+15550001111", Body: "should not overwrite",
+			MediaID: "signalatt:keep-unknown", MimeType: "image/jpeg",
+			IsPlaceholderBody: isPlaceholder,
+		}); err != nil {
+			t.Fatalf("RecordSignalSentSyncMessage(second): %v", err)
+		}
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "[Photo]" {
+			t.Fatalf("unknown-provenance [Photo] tainted after alias fold = %+v, want [Photo] preserved", got)
+		}
+	})
+}
+
 func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	store := newTestStore(t)
 
@@ -1731,9 +2705,9 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 		t.Fatalf("EditMessage(signal): %v", err)
 	}
 	desktopDup := &Message{
-		MessageID: "signal:local:zzzdifferenthash", ConversationID: "signal:+15551234567",
+		MessageID: "signal:zzzdifferenthash", ConversationID: "signal:+15551234567",
 		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
-		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "local:zzzdifferenthash",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "zzzdifferenthash",
 	}
 	dropped, err := store.SignalDuplicateWouldBeDropped(desktopDup)
 	if err != nil {
