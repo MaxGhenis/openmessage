@@ -873,6 +873,9 @@ type googleEchoTextSender struct {
 	uncertain bool
 	// captions lists the caption of each image sent.
 	captions []string
+	// mediaErr, when set, is what an image send returns once its image is
+	// out, as the Google adapter does when the caption that follows fails.
+	mediaErr error
 }
 
 func (s *googleEchoTextSender) SendText(
@@ -895,7 +898,7 @@ func (s *googleEchoTextSender) SendText(
 }
 
 // SendMedia accepts an image send, reading its bytes, and records its
-// caption.
+// caption. It then returns mediaErr, if set.
 func (s *googleEchoTextSender) SendMedia(
 	_ context.Context,
 	request bridge.MediaRequest,
@@ -904,6 +907,9 @@ func (s *googleEchoTextSender) SendMedia(
 		return bridge.SendResult{}, err
 	}
 	s.captions = append(s.captions, request.Caption)
+	if s.mediaErr != nil {
+		return bridge.SendResult{}, s.mediaErr
+	}
 	return bridge.SendResult{
 		RemoteMessageID: request.RequestID,
 		AcceptedAt:      s.clock.Now(),

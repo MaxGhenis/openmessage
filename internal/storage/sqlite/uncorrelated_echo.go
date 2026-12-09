@@ -95,7 +95,10 @@ type UncorrelatedEchoRequest struct {
 // binds, the send records it as its caption's echo (caption_remote_id), so it
 // is never paired again (see splitCaptionTx). All six media sends on the live
 // store (none with a caption) had one such echo, first seen 0.27-0.59 s after
-// the send went out.
+// the send went out. An image's echo shows only that the image went out, so a
+// send left uncertain with a caption to send (the caption was refused, or its
+// call timed out) takes the image's remote ID from it but stays uncertain,
+// until its caption's own echo settles it (awaitsCaption).
 
 // captionText is the text a media send's caption goes out as on Google, and
 // so the body of its echo; empty when no caption goes out.
@@ -164,8 +167,22 @@ type echoIntent struct {
 	// captionOf is the local message of a media send whose caption this
 	// intent stands for, or empty for a send paired by its request ID.
 	captionOf string
-	// caption is that message's caption as stored.
+	// caption is a media send's caption as stored (its message's body), for
+	// the send's image as for its caption; empty for a text send.
 	caption string
+	// state is the send's outbox state (see sendWentOutPredicate).
+	state OutboxState
+}
+
+// awaitsCaption reports whether a media send's image echo must leave the
+// send as it is: the send is uncertain, and a caption was to follow the
+// image (captionText). The image's echo shows the image went out, not the
+// caption, which may have been refused; so the echo binds the send
+// (bindUncertainMediaTx) and the caption's own echo settles it
+// (splitCaptionTx). A send whose caption echo came first no longer shows its
+// caption, so its image's echo confirms it, as for any image.
+func (i echoIntent) awaitsCaption() bool {
+	return i.captionOf == "" && i.state == OutboxUncertain && captionText(i.caption) != ""
 }
 
 type echoCandidate struct {
@@ -273,7 +290,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incoming *echoCandidate,
 ) (int, bool, error) {
 	intentQuery := `
-		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', ''
+		SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms, '', m.body, o.state
 		FROM outbox AS o
 		JOIN messages AS m ON m.message_id = o.local_message_id
 		WHERE o.account_id = ?
@@ -285,7 +302,8 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		intentQuery = `
 			SELECT o.outbox_id, o.transport_request_id, o.updated_at_ms,
 				CASE WHEN o.kind = 'media' THEN m.message_id ELSE '' END,
-				CASE WHEN o.kind = 'media' THEN m.body ELSE '' END
+				CASE WHEN o.kind = 'media' THEN m.body ELSE '' END,
+				o.state
 			FROM outbox AS o
 			JOIN messages AS m ON m.message_id = o.local_message_id
 			WHERE o.account_id = ?
@@ -301,7 +319,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	var intents []echoIntent
 	for rows.Next() {
 		var intent echoIntent
-		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption); err != nil {
+		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan unbound intent: %w", err)
 		}
@@ -422,9 +440,10 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 
 // applyEchoPairTx acts on one pair and reports whether it changed durable
 // state. A send is reconciled to its echo, which merges any echo row into the
-// send's local row (repointLocalMessage). A caption is split from its media
-// send's local row (splitCaptionTx); the echo keeps its own row, or projects
-// as one.
+// send's local row (repointLocalMessage); an uncertain media send still
+// awaiting its caption's echo is only bound to its image's
+// (bindUncertainMediaTx). A caption is split from its media send's local row
+// (splitCaptionTx); the echo keeps its own row, or projects as one.
 func (r *OutboxRepository) applyEchoPairTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -433,6 +452,9 @@ func (r *OutboxRepository) applyEchoPairTx(
 	pair echoPair,
 ) (bool, error) {
 	if pair.intent.captionOf == "" {
+		if pair.intent.awaitsCaption() {
+			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
+		}
 		outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 			AccountID:          accountID,
 			TransportRequestID: pair.intent.transportRequestID,
@@ -458,6 +480,53 @@ func (r *OutboxRepository) applyEchoPairTx(
 	)
 }
 
+// bindUncertainMediaTx binds the uncertain media send transportRequestID to
+// its image's echo, remoteID, as reconcileConfirmTx would, but leaves it
+// uncertain with its error: the send records the image's remote ID, and its
+// local row takes it, merging any echo row (repointLocalMessage). Bound, the
+// send is never paired with another image echo, and an idempotent replay of
+// it still matches its row (isRequestBoundOrConfirmedRemoteID). Its caption's
+// echo settles it (splitCaptionTx); until then the user can send it again.
+// It reports false, changing nothing, when the send is no longer an unbound
+// uncertain media send.
+func (r *OutboxRepository) bindUncertainMediaTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	transportRequestID string,
+	remoteID string,
+) (bool, error) {
+	nowMS, err := r.nowMS("bind uncertain media send")
+	if err != nil {
+		return false, err
+	}
+	var outboxID string
+	var localMessageID sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		UPDATE outbox
+		SET result_remote_id = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE account_id = ?
+		  AND transport_request_id = ?
+		  AND kind = 'media'
+		  AND state = 'uncertain'
+		  AND (result_remote_id IS NULL OR result_remote_id = transport_request_id)
+		RETURNING outbox_id, local_message_id
+	`, remoteID, nowMS, accountID, transportRequestID).Scan(&outboxID, &localMessageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("bind uncertain media send %q to its image's echo %q: %w", transportRequestID, remoteID, err)
+	}
+	if localMessageID.Valid {
+		if err := r.repointLocalMessage(ctx, tx, accountID, localMessageID.String, transportRequestID, remoteID); err != nil {
+			return false, fmt.Errorf("bind uncertain media send %q: outbox item %q: %w", transportRequestID, outboxID, err)
+		}
+	}
+	return true, nil
+}
+
 // splitCaptionTx moves the caption of media send outboxID out of its sent
 // message messageID, now that the caption's echo, echoRemoteID, is in: the
 // message keeps the image, and the echo's own row shows the caption. A
@@ -465,10 +534,11 @@ func (r *OutboxRepository) applyEchoPairTx(
 // quote with the caption and not with the image. It is the only way either
 // leaves the message: the image's own frames keep them (keepSentCaption).
 // The send then claims the echo as its caption's (caption_remote_id), so no
-// later frame pairs it again. It reports false, changing nothing, when the
-// message no longer shows caption. It leaves the send's updated_at_ms alone:
-// for an unbound send that is when it went out, which its image's echo still
-// pairs against.
+// later frame pairs it again. An uncertain send its image's echo already
+// bound (bindUncertainMediaTx) is then confirmed: both of its messages are
+// in. It reports false, changing nothing, when the message no longer shows
+// caption. Otherwise it leaves the send's updated_at_ms alone: for an unbound
+// send that is when it went out, which its image's echo still pairs against.
 func (r *OutboxRepository) splitCaptionTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -510,13 +580,32 @@ func (r *OutboxRepository) splitCaptionTx(
 	if affected != 1 {
 		return false, fmt.Errorf("claim caption echo %q for outbox item %q: its caption already has an echo", echoRemoteID, outboxID)
 	}
+	// Only a bound send settles: an unbound one's image may not have gone
+	// out, and its image's echo, when it comes, confirms it (reconcileConfirmTx).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'confirmed',
+			error_class = NULL,
+			error_code = NULL,
+			error_detail = NULL,
+			next_attempt_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND kind = 'media'
+		  AND state = 'uncertain'
+		  AND result_remote_id IS NOT NULL
+		  AND result_remote_id <> transport_request_id
+	`, nowMS, outboxID); err != nil {
+		return false, fmt.Errorf("settle outbox item %q on its caption's echo %q: %w", outboxID, echoRemoteID, err)
+	}
 	return true, nil
 }
 
 // ReconcileCaptionEcho applies the echo of a media send's caption that names
 // the send's transport request (see bridge.CaptionParentRequestID; req holds
-// the parent's ID): the caption moves out of the sent message, as when its
-// echo is paired by content (splitCaptionTx). The tag is exact, so neither
+// the parent's ID): the caption moves out of the sent message, and an
+// uncertain send its image's echo bound is confirmed, as when its echo is
+// paired by content (splitCaptionTx). The tag is exact, so neither
 // the echo's text nor its timing is checked. It returns Reconciled when the
 // caption moved, Noop when its echo is already claimed or the send has not
 // gone out yet (a status re-delivery or the startup repair finishes it), and

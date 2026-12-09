@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -23,6 +24,7 @@ import (
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 )
@@ -556,6 +558,152 @@ func TestGoogleTaggedCaptionEchoSplitsTheCaption(t *testing.T) {
 				t.Fatalf("caption echo = %q, want 97001", got)
 			}
 		})
+	}
+}
+
+// sendImageLeftUncertain queues an image with caption and dispatches it at
+// +1 s, the sender failing it with captionErr once the image is out, and
+// checks the send is left uncertain.
+func (h *googleEchoHarness) sendImageLeftUncertain(t *testing.T, key, caption string, captionErr error) messaging.Submission {
+	t.Helper()
+	h.sender.mediaErr = captionErr
+	send := h.enqueueImage(t, key, caption)
+	h.clock.Set(googleEchoNow.Add(time.Second))
+	if processed, err := h.service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+	}
+	if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "send_media" || delivery.RemoteMessageID != "" {
+		t.Fatalf("delivery after the caption failed = %+v, want uncertain (send_media) with no remote ID", delivery)
+	}
+	return send
+}
+
+// Sol r1 P2-4: the Google adapter sends a captioned image as two messages, so
+// the image's echo shows only that the image went out. When the phone takes
+// the image and refuses the caption (google.Adapter.SendMedia's
+// google_caption_send_rejected), the send is left uncertain, and its image's
+// echo must bind it without settling it: it takes the image's remote ID, the
+// refused caption stays on the sent image, and the user can send it again.
+// Before, the image's echo confirmed the send, which then read as delivered
+// and could not be sent again. Live, and through a pre-fix build's echo rows
+// and the startup repair.
+func TestGoogleImageEchoLeavesRefusedCaptionUncertain(t *testing.T) {
+	refused := bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Operation:   "send_media",
+		Fingerprint: "google_caption_send_rejected",
+		Cause:       errors.New("Google media caption send returned FAILED"),
+	}
+	for _, viaRepair := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viaRepair=%v", viaRepair), func(t *testing.T) {
+			var h *googleEchoHarness
+			if viaRepair {
+				h = newGoogleEchoHarnessWithObserver(t, nil, preFixObserver)
+			} else {
+				h = newGoogleEchoHarness(t, nil)
+			}
+			send := h.sendImageLeftUncertain(t, "refused", "look at this", refused)
+			h.imageEcho(t, "95001", complete, googleEchoNow.Add(1400*time.Millisecond))
+			h.imageEcho(t, "95001", delivered, googleEchoNow.Add(5*time.Second))
+			if viaRepair {
+				if got := h.countV2Messages(t); got != 2 {
+					t.Fatalf("messages before repair = %d (%v), want the send beside its image's echo", got, h.remoteIDs(t))
+				}
+				report, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background())
+				if err != nil || report.Merged != 1 || report.Failed != 0 {
+					t.Fatalf("repair = %+v, %v; want the image paired", report, err)
+				}
+			}
+
+			if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.ErrorCode != "send_media" || delivery.RemoteMessageID != "95001" {
+				t.Fatalf("delivery = %+v, want still uncertain (send_media), bound to its image's echo 95001", delivery)
+			}
+			if got := h.remoteIDs(t)[send.LocalMessageID]; got != "95001" {
+				t.Fatalf("sent image holds %q, want its echo 95001 (rows %v)", got, h.remoteIDs(t))
+			}
+			if got := h.countV2Messages(t); got != 1 {
+				t.Fatalf("messages = %d (%v), want the sent image alone", got, h.remoteIDs(t))
+			}
+			assertShowsSentImage(t, h, send.LocalMessageID, "look at this")
+			if viaRepair {
+				if again, err := h.service.RepairUncorrelatedEchoDuplicates(context.Background()); err != nil || again.Merged != 0 || again.Failed != 0 {
+					t.Fatalf("second repair = %+v, %v; want nothing paired", again, err)
+				}
+			}
+			if _, err := h.service.SendAgain(context.Background(), send.OutboxID, "google-echo-image-refused-again"); err != nil {
+				t.Fatalf("SendAgain() after the image's echo: %v", err)
+			}
+		})
+	}
+}
+
+// Sol r1 P2-4: a caption whose call timed out may still have gone out. Its
+// echo then settles the send its image's echo bound but left uncertain: both
+// of its messages are in. A caption echo that comes first takes the caption
+// off the sent image and settles nothing (the image may not be out), so the
+// image's echo that follows confirms the send as for any image. A caption
+// echo tagged with the image's request ID (bridge.CaptionRequestIDSuffix)
+// settles it the same way; a tagged image echo confirms the send on its own
+// (ReconcileConfirm), so the image's echo here is untagged.
+func TestGoogleCaptionEchoSettlesUncertainImageSend(t *testing.T) {
+	timedOut := bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Operation:   "send_media",
+		Fingerprint: "google_caption_send_failed",
+		Dispatch:    bridge.DispatchUncertain,
+		Cause:       errors.New("send Google media caption: context deadline exceeded"),
+	}
+	for _, tagged := range []bool{false, true} {
+		for _, captionFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("tagged=%v/captionFirst=%v", tagged, captionFirst), func(t *testing.T) {
+				h := newGoogleEchoHarness(t, nil)
+				send := h.sendImageLeftUncertain(t, "timed-out", "look at this", timedOut)
+				requestID := h.transportRequestID(t, send.OutboxID)
+				image := func(at time.Duration) { h.imageEcho(t, "96001", complete, googleEchoNow.Add(at)) }
+				caption := func(at time.Duration) {
+					if !tagged {
+						h.echo(t, "96002", "look at this", complete, googleEchoNow.Add(at))
+						return
+					}
+					h.clock.Set(googleEchoNow.Add(at))
+					h.appendMessage(t, googleEchoMessage("96002", requestID+":caption", "look at this", true, googleEchoNow.Add(at+phoneClockOffset)))
+					h.waitDrained(t)
+				}
+				if captionFirst {
+					caption(1400 * time.Millisecond)
+					assertShowsSentImage(t, h, send.LocalMessageID, "")
+					if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.RemoteMessageID != "" {
+						t.Fatalf("delivery after the caption's echo alone = %+v, want still uncertain and unbound", delivery)
+					}
+					image(1500 * time.Millisecond)
+				} else {
+					image(1400 * time.Millisecond)
+					if delivery := h.delivery(t, send.OutboxID); delivery.State != messaging.OutboxUncertain || delivery.RemoteMessageID != "96001" {
+						t.Fatalf("delivery after the image's echo = %+v, want uncertain at 96001 until its caption's echo", delivery)
+					}
+					assertShowsSentImage(t, h, send.LocalMessageID, "look at this")
+					caption(1500 * time.Millisecond)
+				}
+
+				h.assertBound(t, send, "96001")
+				if delivery := h.delivery(t, send.OutboxID); delivery.ErrorClass != "" || delivery.ErrorCode != "" {
+					t.Fatalf("settled delivery = %+v, want its error cleared", delivery)
+				}
+				assertShowsSentImage(t, h, send.LocalMessageID, "")
+				if got := h.shown(t, h.messageWithRemoteID(t, "96002")); got.body != "look at this" || len(got.attachments) != 0 {
+					t.Fatalf("caption message shows %q %v, want the caption alone", got.body, got.attachments)
+				}
+				if got := h.countV2Messages(t); got != 2 {
+					t.Fatalf("messages = %d (%v), want the image and its caption", got, h.remoteIDs(t))
+				}
+				if got := h.captionEcho(t, send.OutboxID); got != "96002" {
+					t.Fatalf("caption echo = %q, want 96002", got)
+				}
+				if snapshot := h.counters.Snapshot(googleEchoAccountID); snapshot.EchoNotFound != 0 || snapshot.EchoErrors != 0 {
+					t.Fatalf("counters = %+v, want both echoes matched to the send", snapshot)
+				}
+			})
+		}
 	}
 }
 
