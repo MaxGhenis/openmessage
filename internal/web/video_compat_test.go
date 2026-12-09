@@ -525,7 +525,7 @@ func TestWebCompatAutoOversizeLegacyAndSeekableRangeFallback(t *testing.T) {
 	}
 	req.Header.Set("Range", "bytes=16-23")
 	rec := httptest.NewRecorder()
-	serveSeekableOversizeStream(rec, req, prefix, bytes.NewReader(rest), "video/mp4")
+	serveSeekableOversizeStream(rec, req, prefix, bytes.NewReader(rest), "video/mp4", nil)
 	if rec.Code != http.StatusPartialContent || rec.Header().Get("Accept-Ranges") != "bytes" || !bytes.Equal(rec.Body.Bytes(), rawClip[16:24]) {
 		t.Fatalf("serveSeekableOversizeStream = status %d accept=%q body=%q", rec.Code, rec.Header().Get("Accept-Ranges"), rec.Body.Bytes())
 	}
@@ -557,12 +557,80 @@ func (b *blockingResponseWriter) Write(p []byte) (int, error) {
 	return b.body.Write(p)
 }
 
-func TestWebCompatOversizeAndUncappedHoldFetchPermitAcrossTransfer(t *testing.T) {
+type blockingReadCloser struct {
+	data    []byte
+	offset  int
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+	closed  atomic.Bool
+}
+
+func (r *blockingReadCloser) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *blockingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+type deadlineTestResponseWriter struct {
+	header      http.Header
+	code        int
+	mu          sync.Mutex
+	deadline    time.Time
+	clearedZero bool
+	writeCalls  int
+	body        bytes.Buffer
+}
+
+func (d *deadlineTestResponseWriter) Header() http.Header {
+	if d.header == nil {
+		d.header = make(http.Header)
+	}
+	return d.header
+}
+
+func (d *deadlineTestResponseWriter) WriteHeader(statusCode int) {
+	d.code = statusCode
+}
+
+func (d *deadlineTestResponseWriter) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deadline = t
+	if t.IsZero() {
+		d.clearedZero = true
+	}
+	return nil
+}
+
+func (d *deadlineTestResponseWriter) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	dl := d.deadline
+	d.writeCalls++
+	d.mu.Unlock()
+	if !dl.IsZero() {
+		if wait := time.Until(dl); wait > 0 {
+			time.Sleep(wait + 5*time.Millisecond)
+		}
+		return 0, os.ErrDeadlineExceeded
+	}
+	return d.body.Write(p)
+}
+
+func TestWebCompatOversizeAndUncappedReleaseFetchPermitBeforeResponseWrite(t *testing.T) {
 	cache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "permits"))
 	rawClip := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("P"), 64)...)
 
-	// 1. Hold 3 of 4 legacy fetch permits manually, then run serveLegacyOriginalUncapped
-	// blocked mid-Write; the 4th permit must stay held until Write unblocks and returns.
 	var heldReleases [3]func()
 	for i := range heldReleases {
 		rel, err := cache.AcquireLegacyFetch(context.Background())
@@ -579,8 +647,18 @@ func TestWebCompatOversizeAndUncappedHoldFetchPermitAcrossTransfer(t *testing.T)
 		}
 	}()
 
+	// 1. serveLegacyOriginalUncapped holds fetch permit during fetchFn, then releases it
+	// before writing the response (serving cached .orig from disk).
+	fetchStarted := make(chan struct{})
+	releaseFetchFn := make(chan struct{})
 	writeStarted := make(chan struct{})
 	releaseWrite := make(chan struct{})
+	var closeFetchOnce, closeWriteOnce sync.Once
+	t.Cleanup(func() {
+		closeFetchOnce.Do(func() { close(releaseFetchFn) })
+		closeWriteOnce.Do(func() { close(releaseWrite) })
+	})
+
 	doneUncapped := make(chan struct{})
 	go func() {
 		defer close(doneUncapped)
@@ -588,54 +666,152 @@ func TestWebCompatOversizeAndUncappedHoldFetchPermitAcrossTransfer(t *testing.T)
 		bw := &blockingResponseWriter{started: writeStarted, release: releaseWrite}
 		serveLegacyOriginalUncapped(bw, req, cache, &db.Message{MessageID: "m-slow-uncapped", MimeType: "video/mp4"},
 			func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
+				close(fetchStarted)
+				<-releaseFetchFn
 				return legacyMediaFetchResult{data: rawClip, mimeType: "video/mp4"}, nil
 			}, "ref-slow-uncapped", media.VideoCompatAuto, nil)
 	}()
 
-	<-writeStarted
+	<-fetchStarted
 	busyCtx, cancelBusy := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	_, acqErr := cache.AcquireLegacyFetch(busyCtx)
 	cancelBusy()
 	if acqErr == nil {
-		t.Fatal("expected 5th AcquireLegacyFetch to block while serveLegacyOriginalUncapped write is active")
+		closeFetchOnce.Do(func() { close(releaseFetchFn) })
+		closeWriteOnce.Do(func() { close(releaseWrite) })
+		<-doneUncapped
+		t.Fatal("expected 5th AcquireLegacyFetch to block while serveLegacyOriginalUncapped fetch is active")
 	}
-	close(releaseWrite)
+	closeFetchOnce.Do(func() { close(releaseFetchFn) })
+
+	<-writeStarted
+	rel4DuringWrite, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		closeWriteOnce.Do(func() { close(releaseWrite) })
+		<-doneUncapped
+		t.Fatalf("expected fetch permit released before response write on serveLegacyOriginalUncapped: %v", err)
+	}
+	rel4DuringWrite()
+	closeWriteOnce.Do(func() { close(releaseWrite) })
 	<-doneUncapped
 
-	rel4, err := cache.AcquireLegacyFetch(context.Background())
-	if err != nil {
-		t.Fatalf("expected 4th permit released after serveLegacyOriginalUncapped returned: %v", err)
-	}
-	rel4()
-
-	// 2. streamOversizeFn in errLegacyAutoOversizePassthrough holds the 4th fetch permit.
-	streamStarted := make(chan struct{})
-	releaseStream := make(chan struct{})
+	// 2. streamOversizeFn -> serveSeekableOversizeStream holds fetch permit while spooling
+	// upstream stream to temp file, closes stream, and releases permit before ServeContent writes.
+	spoolStarted := make(chan struct{})
+	releaseSpool := make(chan struct{})
+	streamWriteStarted := make(chan struct{})
+	releaseStreamWrite := make(chan struct{})
+	var closeSpoolOnce, closeStreamWriteOnce sync.Once
+	t.Cleanup(func() {
+		closeSpoolOnce.Do(func() { close(releaseSpool) })
+		closeStreamWriteOnce.Do(func() { close(releaseStreamWrite) })
+	})
+	rc := &blockingReadCloser{data: rawClip, started: spoolStarted, release: releaseSpool}
 	doneOversize := make(chan struct{})
 	go func() {
 		defer close(doneOversize)
 		req, _ := http.NewRequest(http.MethodGet, "/api/media/m-gm-stream?compat=auto", nil)
-		rec := httptest.NewRecorder()
-		serveLegacyMediaWithCompat(rec, req, cache, &db.Message{MessageID: "m-gm-stream", MimeType: "video/mp4"},
+		bw := &blockingResponseWriter{started: streamWriteStarted, release: releaseStreamWrite}
+		serveLegacyMediaWithCompat(bw, req, cache, &db.Message{MessageID: "m-gm-stream", MimeType: "video/mp4"},
 			func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
 				return legacyMediaFetchResult{}, media.ErrTooLarge
 			},
-			func(w http.ResponseWriter, r *http.Request) {
-				close(streamStarted)
-				<-releaseStream
-				w.WriteHeader(http.StatusOK)
+			func(w http.ResponseWriter, r *http.Request, onSpoolDone func()) {
+				serveSeekableOversizeStream(w, r, nil, rc, "video/mp4", onSpoolDone)
 			})
 	}()
 
-	<-streamStarted
+	<-spoolStarted
 	busyCtx2, cancelBusy2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	_, acqErr2 := cache.AcquireLegacyFetch(busyCtx2)
 	cancelBusy2()
 	if acqErr2 == nil {
-		t.Fatal("expected 5th AcquireLegacyFetch to block while streamOversizeFn spool runs")
+		closeSpoolOnce.Do(func() { close(releaseSpool) })
+		closeStreamWriteOnce.Do(func() { close(releaseStreamWrite) })
+		<-doneOversize
+		t.Fatal("expected 5th AcquireLegacyFetch to block while serveSeekableOversizeStream spool runs")
 	}
-	close(releaseStream)
+	closeSpoolOnce.Do(func() { close(releaseSpool) })
+
+	<-streamWriteStarted
+	if !rc.closed.Load() {
+		closeStreamWriteOnce.Do(func() { close(releaseStreamWrite) })
+		<-doneOversize
+		t.Fatal("expected upstream oversize stream closed once spooling finished")
+	}
+	rel4DuringStreamWrite, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		closeStreamWriteOnce.Do(func() { close(releaseStreamWrite) })
+		<-doneOversize
+		t.Fatalf("expected fetch permit released before response write on serveSeekableOversizeStream: %v", err)
+	}
+	rel4DuringStreamWrite()
+	closeStreamWriteOnce.Do(func() { close(releaseStreamWrite) })
 	<-doneOversize
+
+	// 3. Uncached in-memory buffered responses use the separate AcquireBufferedResponse cap,
+	// leaving fetch permits completely free while still bounding slow buffered writers.
+	var heldResp [3]func()
+	for i := range heldResp {
+		rel, err := cache.AcquireBufferedResponse(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireBufferedResponse(%d): %v", i, err)
+		}
+		heldResp[i] = rel
+	}
+	defer func() {
+		for _, rel := range heldResp {
+			if rel != nil {
+				rel()
+			}
+		}
+	}()
+
+	bufWriteStarted := make(chan struct{})
+	releaseBufWrite := make(chan struct{})
+	var closeBufOnce sync.Once
+	t.Cleanup(func() { closeBufOnce.Do(func() { close(releaseBufWrite) }) })
+	doneBuf := make(chan struct{})
+	go func() {
+		defer close(doneBuf)
+		req, _ := http.NewRequest(http.MethodGet, "/api/media/m-buf-uncached?compat=auto", nil)
+		bw := &blockingResponseWriter{started: bufWriteStarted, release: releaseBufWrite}
+		serveLegacyOriginalUncapped(bw, req, cache, &db.Message{MessageID: "m-buf-uncached", MimeType: "application/octet-stream"},
+			func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
+				return legacyMediaFetchResult{data: []byte("non-video-uncached-payload"), mimeType: "application/octet-stream"}, nil
+			}, "ref-buf-uncached", media.VideoCompatAuto, nil)
+	}()
+
+	<-bufWriteStarted
+	relFetch, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		closeBufOnce.Do(func() { close(releaseBufWrite) })
+		<-doneBuf
+		t.Fatalf("expected fetch permit free during slow buffered response: %v", err)
+	}
+	relFetch()
+
+	busyRespCtx, cancelBusyResp := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, respAcqErr := cache.AcquireBufferedResponse(busyRespCtx)
+	cancelBusyResp()
+	if respAcqErr == nil {
+		closeBufOnce.Do(func() { close(releaseBufWrite) })
+		<-doneBuf
+		t.Fatal("expected 5th AcquireBufferedResponse to block while buffered write is active")
+	}
+	closeBufOnce.Do(func() { close(releaseBufWrite) })
+	<-doneBuf
+
+	// 4. writeCompatBufferedMediaResponse enforces idle write deadline and clears it on exit.
+	prevTimeout := mediaWriteIdleTimeout
+	mediaWriteIdleTimeout = 25 * time.Millisecond
+	defer func() { mediaWriteIdleTimeout = prevTimeout }()
+	dw := &deadlineTestResponseWriter{}
+	reqDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-deadline?compat=auto", nil)
+	writeCompatBufferedMediaResponse(dw, reqDL, cache, bytes.Repeat([]byte("D"), 128), "", "application/octet-stream")
+	if dw.writeCalls == 0 || !dw.clearedZero {
+		t.Fatalf("expected write deadline applied and cleared, writeCalls=%d clearedZero=%v", dw.writeCalls, dw.clearedZero)
+	}
 }
 
 var _ = media.VideoCompatAuto

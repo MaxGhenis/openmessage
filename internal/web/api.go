@@ -2407,14 +2407,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			_ = rc.Close()
 			return legacyMediaFetchResult{data: data, mimeType: msg.MimeType}, nil
-		}, func(w http.ResponseWriter, r *http.Request) {
+		}, func(w http.ResponseWriter, r *http.Request, onSpoolDone func()) {
 			rc, status, msgErr := openGMStream(r.Context())
 			if status != 0 {
+				if onSpoolDone != nil {
+					onSpoolDone()
+				}
 				httpError(w, msgErr, status)
 				return
 			}
 			defer rc.Close()
-			serveSeekableOversizeStream(w, r, nil, rc, msg.MimeType)
+			serveSeekableOversizeStream(w, r, nil, rc, msg.MimeType, onSpoolDone)
 		})
 	})
 
