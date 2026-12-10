@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -33,26 +34,27 @@ type legacyConversation struct {
 }
 
 type legacyMessage struct {
-	ID              string
-	ConversationID  string
-	SenderName      string
-	SenderNumber    string
-	Body            string
-	TimestampMS     int64
-	Status          string
-	IsFromMe        bool
-	MentionsMe      bool
-	MediaID         string
-	MIME            string
-	DecryptionKey   string
-	Reactions       string
-	ReplyToID       string
-	Platform        string
-	SourceID        string
-	Transcript      string
-	TranscribedAtMS int64
-	TranscriptModel string
-	Edited          bool
+	ID                string
+	ConversationID    string
+	SenderName        string
+	SenderNumber      string
+	Body              string
+	TimestampMS       int64
+	Status            string
+	IsFromMe          bool
+	MentionsMe        bool
+	MediaID           string
+	MIME              string
+	DecryptionKey     string
+	Reactions         string
+	ReplyToID         string
+	Platform          string
+	SourceID          string
+	Transcript        string
+	TranscribedAtMS   int64
+	TranscriptModel   string
+	Edited            bool
+	SyncedTimestampMS int64
 }
 
 type legacyContact struct {
@@ -200,6 +202,9 @@ func loadLegacySource(
 		return legacyDataset{}, SourceReport{}, fmt.Errorf("%w: %v", ErrSource, err)
 	}
 	if err := validateLegacyRelationships(&dataset); err != nil {
+		return legacyDataset{}, SourceReport{}, fmt.Errorf("%w: %v", ErrSource, err)
+	}
+	if err := attachSignalSyncedTimestamps(ctx, database, dataset.messages); err != nil {
 		return legacyDataset{}, SourceReport{}, fmt.Errorf("%w: %v", ErrSource, err)
 	}
 
@@ -407,6 +412,85 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	dataset.dropped.ContactMetaCRM = dataset.tableCounts["contact_meta"]
 	dataset.dropped.OutgoingSendKeys = dataset.tableCounts["outgoing_send_keys"]
 	dataset.dropped.Tabs = dataset.tableCounts["tabs"]
+	return nil
+}
+
+func attachSignalSyncedTimestamps(ctx context.Context, database *sql.DB, messages []legacyMessage) error {
+	var hasTable int
+	if err := database.QueryRowContext(
+		ctx,
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signal_synced_messages')`,
+	).Scan(&hasTable); err != nil {
+		return fmt.Errorf("check signal_synced_messages table: %w", err)
+	}
+	if hasTable == 0 || len(messages) == 0 {
+		return nil
+	}
+
+	rows, err := database.QueryContext(ctx, `
+		SELECT COALESCE(conversation_id, ''), COALESCE(message_id, ''), MIN(COALESCE(timestamp_ms, 0))
+		FROM signal_synced_messages
+		WHERE COALESCE(conversation_id, '') != ''
+			AND COALESCE(message_id, '') != ''
+			AND COALESCE(timestamp_ms, 0) > 0
+		GROUP BY conversation_id, message_id
+	`)
+	if err != nil {
+		return fmt.Errorf("read signal_synced_messages: %w", err)
+	}
+	syncedByMessage := make(map[string]int64)
+	for rows.Next() {
+		var convID, msgID string
+		var ts int64
+		if err := rows.Scan(&convID, &msgID, &ts); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan signal_synced_messages: %w", err)
+		}
+		if convID != "" && msgID != "" && ts > 0 {
+			syncedByMessage[convID+"\x1f"+msgID] = ts
+		}
+	}
+	if err := closeRows(rows); err != nil {
+		return fmt.Errorf("read signal_synced_messages: %w", err)
+	}
+	if len(syncedByMessage) == 0 {
+		return nil
+	}
+
+	// Track existing non-local remote IDs per conversation so synced timestamps
+	// never collide with another legacy message that already owns that ID.
+	claimed := make(map[string]string, len(messages))
+	for _, msg := range messages {
+		if normalizeLegacyPlatform(msg.Platform) != "signal" || msg.TimestampMS <= 0 {
+			continue
+		}
+		baseRemote := msg.SourceID
+		if baseRemote == "" {
+			baseRemote = strings.TrimPrefix(msg.ID, "signal:")
+		}
+		if baseRemote != "" {
+			claimed[msg.ConversationID+"\x1f"+baseRemote] = msg.ID
+		}
+	}
+	for i := range messages {
+		msg := &messages[i]
+		if normalizeLegacyPlatform(msg.Platform) != "signal" || msg.TimestampMS <= 0 {
+			continue
+		}
+		if msg.SourceID != "" && !strings.HasPrefix(msg.SourceID, "local:") && !strings.HasPrefix(msg.SourceID, "synced:") {
+			continue
+		}
+		ts := syncedByMessage[msg.ConversationID+"\x1f"+msg.ID]
+		if ts <= 0 {
+			continue
+		}
+		remoteKey := msg.ConversationID + "\x1f" + strconv.FormatInt(ts, 10)
+		if owner, exists := claimed[remoteKey]; exists && owner != msg.ID {
+			continue
+		}
+		claimed[remoteKey] = msg.ID
+		msg.SyncedTimestampMS = ts
+	}
 	return nil
 }
 

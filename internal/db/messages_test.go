@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestStore creates an in-memory Store for testing.
@@ -1751,5 +1752,591 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	kept, err := store.GetMessageByID("signal:1700000100000")
 	if err != nil || kept == nil || !kept.Edited || kept.Body != "ok" {
 		t.Fatalf("canonical edited row after dedupe = %+v, err=%v; want ok/edited=true", kept, err)
+	}
+}
+
+func TestRecordOutgoingMessageUnarchivesOnlyArchiveTab(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("VIP")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	for _, tc := range []struct {
+		id      string
+		tab     string
+		wantTab string
+	}{
+		{id: "conv-arch", tab: TabArchive, wantTab: TabInbox},
+		{id: "conv-custom", tab: customTab.TabID, wantTab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: tc.id,
+			Name:           tc.id,
+			LastMessageTS:  100,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", tc.id, err)
+		}
+		if err := store.SetConversationTab(tc.id, tc.tab); err != nil {
+			t.Fatalf("SetConversationTab(%s): %v", tc.id, err)
+		}
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID:      "out-" + tc.id,
+			ConversationID: tc.id,
+			Body:           "hi",
+			IsFromMe:       true,
+			TimestampMS:    500,
+			Status:         "OUTGOING_SENDING",
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(%s): %v", tc.id, err)
+		}
+		got, err := store.GetConversation(tc.id)
+		if err != nil {
+			t.Fatalf("GetConversation(%s): %v", tc.id, err)
+		}
+		if got.Tab != tc.wantTab {
+			t.Fatalf("%s tab = %q, want %q", tc.id, got.Tab, tc.wantTab)
+		}
+	}
+}
+
+func TestRecordProjectedOutgoingMessageReplayDoesNotReUnarchive(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c-v2",
+		Name:           "V2 Thread",
+		LastMessageTS:  100,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("seed conv: %v", err)
+	}
+	msg := &Message{
+		MessageID:      "tmp_req_1",
+		ConversationID: "c-v2",
+		Body:           "hello",
+		IsFromMe:       true,
+		TimestampMS:    500,
+		Status:         "OUTGOING_SENDING",
+	}
+	if err := store.RecordProjectedOutgoingMessage(msg, "outbox-1", true); err != nil {
+		t.Fatalf("first projection: %v", err)
+	}
+	if got, _ := store.GetConversation("c-v2"); got.Tab != TabInbox || got.KeepArchived {
+		t.Fatalf("after first projection = %+v, want TabInbox keep=false", got)
+	}
+
+	// Simulate echo deleting tmp_req_1 and user archiving the thread.
+	if err := store.DeleteMessageByID("tmp_req_1"); err != nil {
+		t.Fatalf("DeleteMessageByID: %v", err)
+	}
+	if err := store.SetConversationTab("c-v2", TabArchive); err != nil {
+		t.Fatalf("SetConversationTab: %v", err)
+	}
+
+	// Replaying the same outbox_id on restart must not unarchive again.
+	if err := store.RecordProjectedOutgoingMessage(msg, "outbox-1", true); err != nil {
+		t.Fatalf("replay projection: %v", err)
+	}
+	if got, _ := store.GetConversation("c-v2"); got.Tab != TabArchive {
+		t.Fatalf("after replay tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// A Signal synced message in chat A sharing signal:<T> must not block
+	// unarchiving archived chat B when chat B sends through v2 at that ms.
+	for _, c := range []*Conversation{
+		{ConversationID: "signal:chat-a", Name: "Chat A", SourcePlatform: "signal", LastMessageTS: 1000, Tab: TabInbox},
+		{ConversationID: "signal:chat-b", Name: "Chat B", SourcePlatform: "signal", LastMessageTS: 1000, Tab: TabArchive},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:2000",
+		ConversationID: "signal:chat-a",
+		Body:           "synced in A",
+		IsFromMe:       true,
+		TimestampMS:    2000,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "2000",
+	}); err != nil {
+		t.Fatalf("seed chat A message: %v", err)
+	}
+	if err := store.RecordProjectedOutgoingMessageAt(&Message{
+		MessageID:      "signal:2000",
+		ConversationID: "signal:chat-b",
+		Body:           "sent in B",
+		IsFromMe:       true,
+		TimestampMS:    2000,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "2000",
+	}, "outbox-chat-b", 2000, true); err != nil {
+		t.Fatalf("RecordProjectedOutgoingMessageAt(chat B): %v", err)
+	}
+	if got, _ := store.GetConversation("signal:chat-b"); got.Tab != TabInbox {
+		t.Fatalf("chat B tab = %q, want %q despite signal:2000 existing in chat A", got.Tab, TabInbox)
+	}
+}
+
+func TestStoreMessageAndMaybeUnarchive(t *testing.T) {
+	store := newTestStore(t)
+
+	for _, c := range []*Conversation{
+		{ConversationID: "c-normal", Name: "Normal", LastMessageTS: 100, Tab: TabArchive},
+		{ConversationID: "c-norecency", Name: "NoRecency", LastMessageTS: 100, Tab: TabArchive},
+		{ConversationID: "c-keep", Name: "Keep", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+
+	// 1) IsFromMe=false ignores ignoreExistingID even if a message with that ID exists.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "shared-ignore-id",
+		ConversationID: "c-normal",
+		Body:           "other message",
+		TimestampMS:    100,
+		Status:         "INCOMING_COMPLETE",
+	}); err != nil {
+		t.Fatalf("seed shared-ignore-id: %v", err)
+	}
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-1",
+		ConversationID: "c-normal",
+		Body:           "real incoming",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+		IsFromMe:       false,
+	}, true, true, "shared-ignore-id")
+	if err != nil || !unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(incoming) = (%v, %v), want (true, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-normal"); got.Tab != TabInbox || got.LastMessageTS != 200 {
+		t.Fatalf("c-normal = %+v, want TabInbox LastMessageTS=200", got)
+	}
+
+	// 2) Second delivery of content-bearing message does not re-unarchive after user archives.
+	if err := store.SetConversationTab("c-normal", TabArchive); err != nil {
+		t.Fatalf("re-archive: %v", err)
+	}
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-1",
+		ConversationID: "c-normal",
+		Body:           "real incoming",
+		TimestampMS:    250,
+		Status:         "INCOMING_DELIVERED",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(dup) = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-normal"); got.Tab != TabArchive {
+		t.Fatalf("c-normal after dup = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 3) advanceRecency=false unarchives without changing LastMessageTS.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-2",
+		ConversationID: "c-norecency",
+		Body:           "hello",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, false, "")
+	if err != nil || !unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(noRecency) = (%v, %v), want (true, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-norecency"); got.Tab != TabInbox || got.LastMessageTS != 100 {
+		t.Fatalf("c-norecency = %+v, want TabInbox LastMessageTS=100", got)
+	}
+
+	// 4) keep_archived=1 stays archived while storing the message and bumping recency.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "in-keep",
+		ConversationID: "c-keep",
+		Body:           "spam ping",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(keep) = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-keep"); got.Tab != TabArchive || got.LastMessageTS != 200 {
+		t.Fatalf("c-keep = %+v, want TabArchive LastMessageTS=200", got)
+	}
+}
+
+func TestKeepArchivedVsRestrictedFolderOnOutgoingMessages(t *testing.T) {
+	store := newTestStore(t)
+	customTab, err := store.CreateTab("Work")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	for _, c := range []*Conversation{
+		{ConversationID: "c-keep-user", Name: "KeepArchived", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "c-spam", Name: "Spam", LastMessageTS: 100, Tab: TabArchive, KeepArchived: true, RestrictedFolder: true},
+		{ConversationID: "c-custom", Name: "Custom", LastMessageTS: 100, Tab: customTab.TabID, KeepArchived: true},
+		{ConversationID: "c-proj-lookback", Name: "Lookback", LastMessageTS: 100, Tab: TabArchive},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+
+	// Explicit outgoing send unarchives non-restricted KEEP_ARCHIVED.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "out-keep-user",
+		ConversationID: "c-keep-user",
+		Body:           "reply",
+		IsFromMe:       true,
+		TimestampMS:    200,
+		Status:         "OUTGOING_SENDING",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(keep-user): %v", err)
+	}
+	if got, _ := store.GetConversation("c-keep-user"); got.Tab != TabInbox || got.KeepArchived {
+		t.Fatalf("c-keep-user = %+v, want TabInbox keep_archived=false", got)
+	}
+
+	// Explicit outgoing send NEVER unarchives a RestrictedFolder (Spam/Blocked/Trash/Deleted).
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "out-spam",
+		ConversationID: "c-spam",
+		Body:           "reply",
+		IsFromMe:       true,
+		TimestampMS:    200,
+		Status:         "OUTGOING_SENDING",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(spam): %v", err)
+	}
+	if got, _ := store.GetConversation("c-spam"); got.Tab != TabArchive || !got.KeepArchived || !got.RestrictedFolder {
+		t.Fatalf("c-spam = %+v, want TabArchive keep=true restricted=true", got)
+	}
+
+	// Custom tab keeps custom tab AND preserves keep_archived on outgoing send.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "out-custom",
+		ConversationID: "c-custom",
+		Body:           "reply",
+		IsFromMe:       true,
+		TimestampMS:    200,
+		Status:         "OUTGOING_SENDING",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(custom): %v", err)
+	}
+	if got, _ := store.GetConversation("c-custom"); got.Tab != customTab.TabID || !got.KeepArchived {
+		t.Fatalf("c-custom = %+v, want custom tab with keep_archived preserved", got)
+	}
+
+	// RecordProjectedOutgoingMessage with allowUnarchive=false (startup lookback) keeps archived.
+	if err := store.RecordProjectedOutgoingMessage(&Message{
+		MessageID:      "out-lookback",
+		ConversationID: "c-proj-lookback",
+		Body:           "old send",
+		IsFromMe:       true,
+		TimestampMS:    200,
+		Status:         "OUTGOING_SENDING",
+	}, "outbox-lookback-1", false); err != nil {
+		t.Fatalf("RecordProjectedOutgoingMessage(lookback): %v", err)
+	}
+	if got, _ := store.GetConversation("c-proj-lookback"); got.Tab != TabArchive {
+		t.Fatalf("c-proj-lookback = %+v, want TabArchive", got)
+	}
+}
+
+func TestQualifyingContentPlaceholderTapbackAndWhatsAppAliasGuards(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c-mms",
+		Name:           "MMS",
+		LastMessageTS:  100,
+		Tab:            TabArchive,
+	}); err != nil {
+		t.Fatalf("seed c-mms: %v", err)
+	}
+
+	// Frame 1: Google pending MMS placeholder ("Image from phone") stays archived and does not advance qualifying_activity_ts.
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:        "mms-1",
+		ConversationID:   "c-mms",
+		Body:             "Image from phone",
+		TimestampMS:      200,
+		Status:           "INCOMING_COMPLETE",
+		MediaPlaceholder: true,
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("Frame 1 placeholder = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-mms"); got.Tab != TabArchive || got.QualifyingActivityTS != 0 {
+		t.Fatalf("after Frame 1 c-mms = %+v, want TabArchive QualifyingActivityTS=0", got)
+	}
+
+	// Frame 2: hydrated MediaID unarchives cleanly.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "mms-1",
+		ConversationID: "c-mms",
+		Body:           "Image from phone",
+		MediaID:        "media-part-1",
+		MimeType:       "image/jpeg",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || !unarchived {
+		t.Fatalf("Frame 2 hydration = (%v, %v), want (true, nil)", unarchived, err)
+	}
+
+	// User re-archives after hydration; unresolved tapback fallback text does not unarchive.
+	if err := store.SetConversationTab("c-mms", TabArchive); err != nil {
+		t.Fatalf("re-archive: %v", err)
+	}
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "tap-unresolved",
+		ConversationID: "c-mms",
+		Body:           `Loved "something else"`,
+		TimestampMS:    300,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("unresolved tapback = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("c-mms"); got.Tab != TabArchive || got.QualifyingActivityTS != 200 {
+		t.Fatalf("after unresolved tapback c-mms = %+v, want TabArchive QualifyingActivityTS=200", got)
+	}
+
+	// InTx rolls back all writes when error occurs.
+	if err := store.InTx(func(tx *StoreTx) error {
+		if _, err := tx.StoreMessageAndMaybeUnarchive(&Message{
+			MessageID:      "tx-rollback-msg",
+			ConversationID: "c-mms",
+			Body:           "should rollback",
+			TimestampMS:    400,
+			Status:         "INCOMING_COMPLETE",
+		}, true, true, ""); err != nil {
+			return err
+		}
+		return errors.New("boom")
+	}); err == nil {
+		t.Fatal("expected InTx error")
+	}
+	if got, _ := store.GetMessageByID("tx-rollback-msg"); got != nil {
+		t.Fatalf("expected tx-rollback-msg rolled back, got %+v", got)
+	}
+	if got, _ := store.GetConversation("c-mms"); got.Tab != TabArchive {
+		t.Fatalf("after rollback c-mms tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// Hardened WhatsApp placeholder alias matching: non-placeholder caption or mismatched sender must not match.
+	for _, m := range []*Message{
+		{
+			MessageID:      "wa-text",
+			ConversationID: "wa-conv",
+			Body:           "Same text",
+			TimestampMS:    500,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-text",
+		},
+		{
+			MessageID:        "wa-placeholder-alice",
+			ConversationID:   "wa-conv",
+			Body:             "[Photo]",
+			TimestampMS:      500,
+			SenderNumber:     "15551112222@s.whatsapp.net",
+			SourcePlatform:   "whatsapp",
+			SourceID:         "src-placeholder",
+			MediaPlaceholder: true,
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if err := store.InTx(func(tx *StoreTx) error {
+		if got, err := tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-conv",
+			Body:           "Same text",
+			TimestampMS:    500,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-photo-caption",
+			MediaID:        "wa-media-1",
+		}); err != nil || got != nil {
+			t.Fatalf("caption text matched alias: got=%+v err=%v", got, err)
+		}
+		if got, err := tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-conv",
+			Body:           "[Photo]",
+			TimestampMS:    500,
+			SenderNumber:   "+15559990000", // wrong sender
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-photo-other",
+			MediaID:        "wa-media-2",
+		}); err != nil || got != nil {
+			t.Fatalf("wrong sender matched alias: got=%+v err=%v", got, err)
+		}
+		got, err := tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-conv",
+			Body:           "[Photo]",
+			TimestampMS:    500,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-photo-alice",
+			MediaID:        "wa-media-3",
+		})
+		if err != nil || got == nil || got.MessageID != "wa-placeholder-alice" {
+			t.Fatalf("matching sender placeholder = (%+v, %v), want wa-placeholder-alice", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("InTx placeholder check: %v", err)
+	}
+
+	// Plain literal "[Photo]" text message is excluded from placeholder alias lookup.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "wa-literal-photo",
+		ConversationID: "wa-conv-literal",
+		Body:           "[Photo]",
+		TimestampMS:    500,
+		SenderNumber:   "+15551112222",
+		SourcePlatform: "whatsapp",
+		SourceID:       "src-literal-photo",
+		LiteralText:    true,
+	}); err != nil {
+		t.Fatalf("seed literal [Photo] text: %v", err)
+	}
+	if got, err := store.FindUnresolvedWhatsAppPlaceholderAlias("wa-conv-literal", 500, "[Photo]", "src-real-photo"); err != nil || got != nil {
+		t.Fatalf("literal text [Photo] matched placeholder alias: got=%+v err=%v", got, err)
+	}
+
+	// Pre-upgrade unmarked "[Photo]" texts from two different senders at the same
+	// timestamp must keep both rather than deleting one sender's real text.
+	for _, m := range []*Message{
+		{
+			MessageID:      "wa-pre-a",
+			ConversationID: "wa-conv-multi-unmarked",
+			Body:           "[Photo]",
+			TimestampMS:    700,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-pre-a",
+		},
+		{
+			MessageID:      "wa-pre-b",
+			ConversationID: "wa-conv-multi-unmarked",
+			Body:           "[Photo]",
+			TimestampMS:    700,
+			SenderNumber:   "+15559990000",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-pre-b",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if err := store.InTx(func(tx *StoreTx) error {
+		got, err := tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-conv-multi-unmarked",
+			Body:           "[Photo]",
+			TimestampMS:    700,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-real-a",
+			MediaID:        "wa-media-a",
+		})
+		if err != nil || got != nil {
+			t.Fatalf("ambiguous multi-sender unmarked [Photo] matched alias: got=%+v err=%v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("InTx multi-sender unmarked check: %v", err)
+	}
+
+	// Native WhatsApp/Signal messages with literal tapback phrasing unarchive and are not treated as SMS tapbacks.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "wa-tapback-literal",
+		Name:           "WA",
+		LastMessageTS:  100,
+		SourcePlatform: "whatsapp",
+		Tab:            TabArchive,
+	}); err != nil {
+		t.Fatalf("seed wa-tapback-literal: %v", err)
+	}
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "wa-lit-tap",
+		ConversationID: "wa-tapback-literal",
+		Body:           `Loved "seed"`,
+		TimestampMS:    200,
+		Status:         "delivered",
+		SourcePlatform: "whatsapp",
+		SourceID:       "wa-lit-tap",
+	}, true, true, "")
+	if err != nil || !unarchived {
+		t.Fatalf("native WhatsApp literal tapback text = (%v, %v), want (true, nil)", unarchived, err)
+	}
+
+	// Completed Google SMS text literally saying "Image from phone" / "tap to download" unarchives cleanly.
+	for _, tc := range []struct {
+		id   string
+		body string
+	}{
+		{"c-google-literal-1", "Image from phone"},
+		{"c-google-literal-2", "tap to download"},
+	} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: tc.id,
+			Name:           tc.id,
+			LastMessageTS:  100,
+			SourcePlatform: "sms",
+			Tab:            TabArchive,
+		}); err != nil {
+			t.Fatalf("seed %s: %v", tc.id, err)
+		}
+		unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+			MessageID:      tc.id + "-msg",
+			ConversationID: tc.id,
+			Body:           tc.body,
+			TimestampMS:    200,
+			Status:         "INCOMING_COMPLETE",
+			SourcePlatform: "sms",
+		}, true, true, "")
+		if err != nil || !unarchived {
+			t.Fatalf("completed Google text %q = (%v, %v), want (true, nil)", tc.body, unarchived, err)
+		}
+	}
+
+	// Archiving after v2 send confirmation (ArchivedWallTS >= confirmedAtMS) suppresses async projection unarchive.
+	now := time.UnixMilli(1_900_000_000_000)
+	store.SetNow(func() time.Time { return now })
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c-v2-wall",
+		Name:           "WallCheck",
+		LastMessageTS:  500,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("seed c-v2-wall: %v", err)
+	}
+	confirmedAt := now.UnixMilli()
+	now = now.Add(5 * time.Millisecond)
+	if err := store.SetConversationTab("c-v2-wall", TabArchive); err != nil {
+		t.Fatalf("archive c-v2-wall after confirm: %v", err)
+	}
+	if err := store.RecordProjectedOutgoingMessageAt(&Message{
+		MessageID:      "v2-after-confirm-archive",
+		ConversationID: "c-v2-wall",
+		Body:           "sent earlier",
+		IsFromMe:       true,
+		TimestampMS:    confirmedAt,
+		Status:         "OUTGOING_SENDING",
+	}, "outbox-wall-1", confirmedAt, true); err != nil {
+		t.Fatalf("RecordProjectedOutgoingMessageAt: %v", err)
+	}
+	if got, _ := store.GetConversation("c-v2-wall"); got.Tab != TabArchive {
+		t.Fatalf("archived after confirm reopened by projector: tab=%q, want %q", got.Tab, TabArchive)
 	}
 }

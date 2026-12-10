@@ -204,3 +204,80 @@ func TestSignalCaptureReplayDedupeSurvivesContactResolutionDrift(t *testing.T) {
 		t.Fatalf("capture drift counters = %+v, want one append and one dedupe", snapshot)
 	}
 }
+
+func TestSignalSyncedSentMessageDoesNotCollideAcrossConversationsAtSameMS(t *testing.T) {
+	const (
+		account = "+15551230000"
+		conv1   = "signal:+15550000001"
+		conv2   = "signal:+15550000002"
+		sameMS  = int64(1_700_000_005_000)
+		sameID  = "signal:1700000005000"
+	)
+	store, err := db.New(filepath.Join(t.TempDir(), "legacy.sqlite3"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Store.Close(): %v", err)
+		}
+	})
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conv1,
+		Name:           "Peer One",
+		LastMessageTS:  sameMS,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(conv1): %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      sameID,
+		ConversationID: conv1,
+		SenderName:     "Me",
+		SenderNumber:   account,
+		Body:           "first thread message",
+		TimestampMS:    sameMS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000005000",
+	}); err != nil {
+		t.Fatalf("seed conv1 message: %v", err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conv2,
+		Name:           "Peer Two",
+		LastMessageTS:  1000,
+		Tab:            db.TabArchive,
+		ArchivedTS:     1000,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(conv2): %v", err)
+	}
+
+	line := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000005000,"syncMessage":{"sentMessage":{"timestamp":1700000005000,"destinationNumber":"+15550000002","message":"second thread send"}}}}`)
+	_, processed, err := signallive.CaptureAndProcessReceiveLineForTest(store, t.TempDir(), nil, account, line)
+	if err != nil || !processed {
+		t.Fatalf("CaptureAndProcessReceiveLineForTest = (%v, %v), want processed without error", processed, err)
+	}
+
+	conv1Msg, err := store.GetMessageByID(sameID)
+	if err != nil || conv1Msg == nil {
+		t.Fatalf("GetMessageByID(conv1): %+v, %v", conv1Msg, err)
+	}
+	if conv1Msg.ConversationID != conv1 || conv1Msg.Body != "first thread message" {
+		t.Fatalf("conv1 message mutated to %+v", conv1Msg)
+	}
+	conv2Msgs, err := store.GetMessagesByConversation(conv2, 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation(conv2): %v", err)
+	}
+	if len(conv2Msgs) != 1 || conv2Msgs[0].Body != "second thread send" {
+		t.Fatalf("conv2 messages = %+v, want 1 newly synced message", conv2Msgs)
+	}
+	conv2Row, err := store.GetConversation(conv2)
+	if err != nil || conv2Row == nil || conv2Row.Tab != db.TabInbox {
+		t.Fatalf("conv2 = %+v, %v; want unarchived to TabInbox", conv2Row, err)
+	}
+}

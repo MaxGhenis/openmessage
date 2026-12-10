@@ -2,6 +2,7 @@ package v2wire
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -529,6 +530,56 @@ func (e *projectorTestEvents) PublishConversations() { e.conversations++ }
 
 var _ messaging.Clock = messaging.SystemClock{}
 
+func TestProjectorStartupReplayDoesNotReUnarchive(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-arch", "sms", false)
+	if err := legacy.SetConversationTab("google-arch", db.TabArchive); err != nil {
+		t.Fatalf("SetConversationTab: %v", err)
+	}
+	if _, _, err := MirrorConversation(legacy, v2, "google-arch"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_000_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	confirmedAtMS := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-replay", AccountID: googleAccountID,
+			ConversationID: "google-arch", Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-replay", RequestID: "tmp_req_replay",
+			RemoteID: "tmp_req_replay", Body: "hello from v2",
+		},
+	)
+
+	events := &projectorTestEvents{}
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: events, Logger: zerolog.Nop()}
+	cursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("initial projectConfirmedSince(): %v", err)
+	}
+	if got, _ := legacy.GetConversation("google-arch"); got.Tab != db.TabInbox {
+		t.Fatalf("after initial projection tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// Echo cleans up tmp_ placeholder and user archives the thread before daemon restart.
+	if err := legacy.DeleteMessageByID("tmp_req_replay"); err != nil {
+		t.Fatalf("DeleteMessageByID: %v", err)
+	}
+	if err := legacy.SetConversationTab("google-arch", db.TabArchive); err != nil {
+		t.Fatalf("re-archive: %v", err)
+	}
+
+	// Simulated daemon restart replays the 24h outbox window with a fresh cursor.
+	restartCursor := newProjectorCursor(confirmedAtMS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartCursor); err != nil {
+		t.Fatalf("restart projectConfirmedSince(): %v", err)
+	}
+	if got, _ := legacy.GetConversation("google-arch"); got.Tab != db.TabArchive {
+		t.Fatalf("after 24h replay tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+}
+
 func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
 	legacy := openLegacyTestStore(t)
 	v2 := openV2TestStore(t)
@@ -577,6 +628,375 @@ func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
 	}
 	if len(msgs) != 1 || msgs[0].MessageID != "canon-replay-1" {
 		t.Fatalf("messages after 24h replay = %+v, want only canon-replay-1", msgs)
+	}
+}
+
+func TestProjectorRunSuppressesStartupLookbackUnarchiveAndUnarchivesLive(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	seedLegacyConversation(t, legacy, "google-upgrade", "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, "google-upgrade"); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_000_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+
+	// Pre-existing confirmed outbox row created before v2wire unarchive tracking
+	// (empty v2_projected_outbox, tmp_ already deleted, archived_ts at 100).
+	preExistingAt := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-pre-upgrade",
+			AccountID:      googleAccountID,
+			ConversationID: "google-upgrade",
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade",
+			RequestID:      "req-pre-upgrade",
+			RemoteID:       "remote-pre-upgrade",
+			Body:           "pre-upgrade outgoing",
+		},
+	)
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "google-upgrade",
+		Name:           "Archived",
+		LastMessageTS:  preExistingAt,
+		Tab:            db.TabArchive,
+	}); err != nil {
+		t.Fatalf("seed archive ts: %v", err)
+	}
+	if err := legacy.SetConversationTab("google-upgrade", db.TabArchive); err != nil {
+		t.Fatalf("SetConversationTab: %v", err)
+	}
+
+	service := newSubmitTestService(t, v2, submitTestRegistry{}, nil)
+	projector := Projector{
+		V2Store: v2,
+		Outbox:  outbox,
+		Legacy:  legacy,
+		Events:  &projectorTestEvents{},
+		Service: service,
+		Logger:  zerolog.Nop(),
+		Now:     clock.Now,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- projector.Run(ctx)
+	}()
+
+	// Wait until pass 1 projects pre-existing row without unarchiving.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-pre-upgrade"))
+		if err == nil && msg != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if msg, err := legacy.GetMessageByID(db.GoogleV2PlaceholderID("req-pre-upgrade")); err != nil || msg == nil {
+		t.Fatalf("expected startup lookback message projected, got %+v (err=%v)", msg, err)
+	}
+	if got, _ := legacy.GetConversation("google-upgrade"); got.Tab != db.TabArchive {
+		t.Fatalf("startup lookback unarchived upgraded thread: tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Confirm a new live outbox row AFTER startup -> must unarchive on next wake (5s fallback ticker).
+	clock.now = clock.now.Add(2 * time.Second)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-live-after-start",
+			AccountID:      googleAccountID,
+			ConversationID: "google-upgrade",
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-live-after-start",
+			RequestID:      "req-live-after-start",
+			RemoteID:       "remote-live-after-start",
+			Body:           "fresh reply",
+		},
+	)
+
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := legacy.GetConversation("google-upgrade")
+		if err == nil && got != nil && got.Tab == db.TabInbox {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got, _ := legacy.GetConversation("google-upgrade"); got.Tab != db.TabInbox {
+		t.Fatalf("live post-startup confirmation tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("projector.Run() = %v, want nil or context.Canceled", err)
+	}
+
+	// Verify startupLookbackIDs protects a pre-existing row that transiently fails pass 1 and retries on pass 2.
+	retryConv := "google-retry-lookback"
+	retryLegacyPath := t.TempDir() + "/retry-legacy.db"
+	retryLegacy, err := db.New(retryLegacyPath)
+	if err != nil {
+		t.Fatalf("db.New(retryLegacy): %v", err)
+	}
+	seedLegacyConversation(t, retryLegacy, retryConv, "sms", false)
+	if err := retryLegacy.SetConversationTab(retryConv, db.TabArchive); err != nil {
+		t.Fatalf("SetConversationTab(retry): %v", err)
+	}
+	if _, _, err := MirrorConversation(retryLegacy, v2, retryConv); err != nil {
+		t.Fatalf("MirrorConversation(retry): %v", err)
+	}
+	badAt := clock.now.Add(5 * time.Second)
+	clock.now = badAt
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-bad-startup",
+			AccountID:      googleAccountID,
+			ConversationID: retryConv,
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-bad-startup",
+			RequestID:      "req-bad-startup",
+			RemoteID:       "remote-bad-startup",
+			Body:           "startup retry",
+		},
+	)
+	retryLegacy.Close()
+	projector.Legacy = retryLegacy
+	retryCursor := newProjectorCursor(badAt.Add(-time.Minute).UnixMilli())
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &retryCursor, true); err == nil {
+		t.Fatal("expected pass 1 failure against closed legacy store")
+	}
+	if _, ok := retryCursor.startupLookbackIDs["outbox-bad-startup"]; !ok {
+		t.Fatal("expected outbox-bad-startup tracked in startupLookbackIDs after failed pass 1")
+	}
+	retryLegacy, err = db.New(retryLegacyPath)
+	if err != nil {
+		t.Fatalf("reopen retryLegacy: %v", err)
+	}
+	defer retryLegacy.Close()
+	projector.Legacy = retryLegacy
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &retryCursor, false); err != nil {
+		t.Fatalf("pass 2 retry failed: %v", err)
+	}
+	if got, _ := retryLegacy.GetConversation(retryConv); got.Tab != db.TabArchive {
+		t.Fatalf("retried startup row unarchived thread: tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+}
+
+func TestProjectorStartupScanErrorAndEnrichmentCutoffAndAsyncArchiveGuard(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_000_000)}
+	legacy.SetNow(clock.Now)
+	outbox := newProjectorTestOutbox(t, v2, clock)
+
+	// Thread archived before restart has a pre-startup Google send whose UpdatedAtMS
+	// later shifts after startup during echo enrichment (ReconcileOutcomeEnriched).
+	convEnrich := "google-enrich-startup"
+	seedLegacyConversation(t, legacy, convEnrich, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convEnrich); err != nil {
+		t.Fatalf("MirrorConversation(enrich): %v", err)
+	}
+	confirmedPre := enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-enrich-pre",
+			AccountID:      googleAccountID,
+			ConversationID: convEnrich,
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-enrich-pre",
+			RequestID:      "req-enrich-pre",
+			RemoteID:       "req-enrich-pre",
+			Body:           "pre-startup enriched",
+		},
+	)
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: convEnrich,
+		Name:           convEnrich,
+		LastMessageTS:  confirmedPre,
+		Tab:            db.TabArchive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.SetConversationTab(convEnrich, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an initial outbox query error (broken outbox repo) while startup begins at confirmedPre+1000.
+	clock.now = clock.now.Add(1 * time.Second)
+	startupCutoff := clock.now
+	brokenV2 := openV2TestStore(t)
+	brokenOutbox := newProjectorTestOutbox(t, brokenV2, clock)
+	brokenV2.Close()
+
+	projector := Projector{
+		V2Store: v2, Outbox: brokenOutbox, Legacy: legacy,
+		Events: &projectorTestEvents{}, Logger: zerolog.Nop(), Now: clock.Now,
+	}
+	cursor := newStartupProjectorCursor(startupCutoff.Add(-time.Minute).UnixMilli(), startupCutoff.UnixMilli())
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, cursor.startupScanPending); err == nil {
+		t.Fatal("expected initial scan error with closed v2 store")
+	}
+	if !cursor.startupScanPending {
+		t.Fatal("expected startupScanPending to remain true after ListConfirmedSince failure")
+	}
+
+	// Echo enrichment happens AFTER startup and shifts outbox.updated_at_ms past startupCutoff.
+	clock.now = clock.now.Add(2 * time.Second)
+	outcome, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID:          googleAccountID,
+		TransportRequestID: "req-enrich-pre",
+		ResultRemoteID:     "perm-enrich-pre",
+	})
+	if err != nil || outcome != sqlite.ReconcileOutcomeEnriched {
+		t.Fatalf("ReconcileConfirm(enrich) = (%q, %v), want enriched", outcome, err)
+	}
+
+	// Repair outbox handle and retry: immutable confirmed_at_ms <= startupCutoff still suppresses unarchive.
+	projector.Outbox = outbox
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, cursor.startupScanPending); err != nil {
+		t.Fatalf("retry projectConfirmedSinceWithMode(): %v", err)
+	}
+	if cursor.startupScanPending {
+		t.Fatal("expected startupScanPending cleared after successful scan")
+	}
+	if got, _ := legacy.GetConversation(convEnrich); got.Tab != db.TabArchive {
+		t.Fatalf("enriched pre-startup send unarchived archived thread: tab=%q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Async v2 send confirmed live AFTER startup, user archives BEFORE projector runs -> must stay archived.
+	convAsync := "google-async-archive"
+	seedLegacyConversation(t, legacy, convAsync, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convAsync); err != nil {
+		t.Fatalf("MirrorConversation(async): %v", err)
+	}
+	clock.now = clock.now.Add(2 * time.Second)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-async-live",
+			AccountID:      googleAccountID,
+			ConversationID: convAsync,
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-async-live",
+			RequestID:      "req-async-live",
+			RemoteID:       "req-async-live",
+			Body:           "confirmed before user archived",
+		},
+	)
+	clock.now = clock.now.Add(5 * time.Millisecond)
+	if err := legacy.SetConversationTab(convAsync, db.TabArchive); err != nil {
+		t.Fatalf("archive before projection: %v", err)
+	}
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, cursor.startupScanPending); err != nil {
+		t.Fatalf("project async confirmed row: %v", err)
+	}
+	if got, _ := legacy.GetConversation(convAsync); got.Tab != db.TabArchive {
+		t.Fatalf("async projector reopened thread archived after confirmation: tab=%q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Pre-#343 row with NULL confirmed_at_ms must be treated as a startup row even when
+	// echo enrichment advances updated_at_ms past startupCutoff.
+	convNullConf := "google-null-confirmed"
+	seedLegacyConversation(t, legacy, convNullConf, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convNullConf); err != nil {
+		t.Fatalf("MirrorConversation(null-conf): %v", err)
+	}
+	if err := legacy.SetConversationTab(convNullConf, db.TabArchive); err != nil {
+		t.Fatalf("archive null-conf: %v", err)
+	}
+	clock.now = clock.now.Add(1 * time.Second)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID:       "outbox-null-conf",
+			AccountID:      googleAccountID,
+			ConversationID: convNullConf,
+			Kind:           sqlite.OutboxKindText,
+			LocalMessageID: "local-null-conf",
+			RequestID:      "req-null-conf",
+			RemoteID:       "perm-null-conf",
+			Body:           "pre-343 null confirmed_at_ms",
+		},
+	)
+	rawV2, err := sql.Open("sqlite", v2.Path())
+	if err != nil {
+		t.Fatalf("sql.Open(v2): %v", err)
+	}
+	defer rawV2.Close()
+	if _, err := rawV2.Exec(`UPDATE outbox SET confirmed_at_ms = NULL WHERE outbox_id = ?`, "outbox-null-conf"); err != nil {
+		t.Fatalf("clear confirmed_at_ms: %v", err)
+	}
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, false); err != nil {
+		t.Fatalf("project null confirmed_at_ms row: %v", err)
+	}
+	if got, _ := legacy.GetConversation(convNullConf); got.Tab != db.TabArchive {
+		t.Fatalf("NULL confirmed_at_ms row reopened archived thread: tab=%q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Uncertain Google send reconciled via phone echo with clock ahead must still
+	// compare ArchivedWallTS against the host-clock send time (CreatedAtMS).
+	convAhead := "google-phone-clock-ahead"
+	seedLegacyConversation(t, legacy, convAhead, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convAhead); err != nil {
+		t.Fatalf("MirrorConversation(ahead): %v", err)
+	}
+	clock.now = clock.now.Add(2 * time.Second)
+	createdAt := clock.now
+	if _, _, err := outbox.EnqueueOutgoingMessage(context.Background(), sqlite.NewOutboxItem{
+		OutboxID:           "outbox-ahead",
+		AccountID:          googleAccountID,
+		ConversationID:     convAhead,
+		Kind:               sqlite.OutboxKindText,
+		IdempotencyKey:     "outbox-ahead",
+		PayloadHash:        "hash-outbox-ahead",
+		Operation:          "send_text",
+		LocalMessageID:     "local-ahead",
+		TransportRequestID: "req-ahead",
+		ScheduledFor:       createdAt,
+	}, sqlite.Message{
+		MessageID:       "local-ahead",
+		ConversationID:  convAhead,
+		AccountID:       googleAccountID,
+		RemoteMessageID: "req-ahead",
+		Direction:       sqlite.MessageDirectionOutgoing,
+		Body:            "sent before archive",
+		State:           sqlite.MessageStateActive,
+		OccurredAtMS:    createdAt.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("enqueue outbox-ahead: %v", err)
+	}
+	leases, err := outbox.LeaseDue(context.Background(), sqlite.LeaseRequest{
+		Owner: "projector-test", Now: createdAt, Duration: time.Minute, Limit: 1,
+	})
+	if err != nil || len(leases) != 1 || leases[0].OutboxID != "outbox-ahead" || leases[0].LeaseToken == nil {
+		t.Fatalf("LeaseDue(outbox-ahead) = %+v, %v", leases, err)
+	}
+	if err := outbox.MarkTransportCalled(context.Background(), sqlite.Attempt{
+		OutboxID: "outbox-ahead", LeaseToken: *leases[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("MarkTransportCalled(outbox-ahead): %v", err)
+	}
+	if err := outbox.MarkUncertain(context.Background(), "outbox-ahead", *leases[0].LeaseToken, "transient", "timeout", "echo pending"); err != nil {
+		t.Fatalf("MarkUncertain(outbox-ahead): %v", err)
+	}
+	clock.now = createdAt.Add(5 * time.Millisecond)
+	if err := legacy.SetConversationTab(convAhead, db.TabArchive); err != nil {
+		t.Fatalf("archive convAhead after send: %v", err)
+	}
+	clock.now = createdAt.Add(10 * time.Millisecond)
+	if _, err := outbox.ReconcileConfirm(context.Background(), sqlite.ReconcileRequest{
+		AccountID:          googleAccountID,
+		TransportRequestID: "req-ahead",
+		ResultRemoteID:     "perm-ahead",
+		ConfirmedAtMS:      createdAt.Add(5 * time.Second).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("ReconcileConfirm(outbox-ahead): %v", err)
+	}
+	if err := projector.projectConfirmedSinceWithMode(context.Background(), &cursor, false); err != nil {
+		t.Fatalf("project phone-ahead row: %v", err)
+	}
+	if got, _ := legacy.GetConversation(convAhead); got.Tab != db.TabArchive {
+		t.Fatalf("phone-ahead echo reopened thread archived after send: tab=%q, want %q", got.Tab, db.TabArchive)
 	}
 }
 
