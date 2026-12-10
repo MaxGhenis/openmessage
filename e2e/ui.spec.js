@@ -1,3 +1,4 @@
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const { test, expect } = require('@playwright/test');
 
@@ -6198,6 +6199,1314 @@ test('resets header avatar backoff when switching contacts and applies valid pol
 
   releaseSlowPoll();
   await expect(page.locator('#messages-area .msg').filter({ hasText: recoveredBody })).toBeVisible();
+});
+
+function makeSolidPNG(width, height) {
+  const row = Buffer.alloc(1 + width * 3);
+  row[0] = 0; // filter None
+  for (let x = 0; x < width; x++) {
+    row[1 + x * 3] = 28;
+    row[2 + x * 3] = 84;
+    row[3 + x * 3] = 160;
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  const idat = zlib.deflateSync(raw);
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 4, 'ascii');
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', idat),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const sampleWebM320x240 = Buffer.from(
+  'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAMYEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggMC7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDBEiYhAgEAAAAAAABZUrmvJrgEAAAAAAABA14EBc8WIVJ4jmn3FExicgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QCYloA4JGwggFAuoHwmoECVbCEVbmBARJUw2dAf3Nzn2PAgGfImUWjh0VOQ09ERVJEh4xMYXZmNjIuMy4xMDBzc9pjwItjxYhUniOafcUTGGfIpUWjh0VOQ09ERVJEh5hMYXZjNjIuMTEuMTAwIGxpYnZweC12cDlnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjUyMDAwMDAwMAAfQ7Z1QVPngQCjrYEAAICCSYNCABPwDvYAOCQcGZQAAHBhBiFXtAAAE7/P8AAhZFAX3+4m/N8MEKOXgQAoAIYAQJIcAF/gAAQmrAAAXpHF4ACjloEAUACGAECSHABdwAADIAAAXpHF4ACjloEAeACGAECSHABf4AADIAAAXpHF4ACjloEAoACGAECSHABf4AADIAAAXpHF4ACjloEAyACGAECSHABfgAADIAAAXpHF4ACjloEA8ACGAECSHABeoAADIAAAXpHF4ACjloEBGACGAECSHABdwAADIAAAXpHF4ACjloEBQACGAECSHABdAAADIAAAXpHF4ACjloEBaACGAECSHABcIAADIAAAXpHF4ACjloEBkACGAMCSnABYQAADIAAAXpHF4ACjloEBuACGAECSHABbYAADIAAAXpHF4ACjloEB4ACGAECSHABagAADIAAAXpHF4AAcU7trkbuPs4EAt4r3gQHxggGp8IED',
+  'base64',
+);
+
+test('clicking images and videos toggles fullscreen preview size while preserving video controls and poll stability', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await openConversation(page, 'Taylor Price');
+
+  // 1. Image: click to enlarge, click again to shrink, keyboard Enter/Escape, action button isolation, and patchable update preservation.
+  await page.locator('#file-input').setInputFiles({
+    name: 'click-resize-photo.png',
+    mimeType: 'image/png',
+    buffer: makeSolidPNG(1600, 1200),
+  });
+  await page.locator('#send-btn').click();
+
+  const imgMsg = page.locator('#messages-area .msg').last();
+  const inlineImg = imgMsg.locator('.msg-media img');
+  await expect(inlineImg).toBeVisible();
+  await expect(imgMsg.locator('.msg-media-loading')).toHaveCount(0);
+  await expect.poll(() => inlineImg.evaluate(el => el.naturalWidth)).toBe(1600);
+
+  const inlineImgBox = await inlineImg.boundingBox();
+  expect(inlineImgBox.width).toBeLessThanOrEqual(320);
+  expect(inlineImgBox.height).toBeLessThanOrEqual(300);
+
+  // Clicking hover action button does not open fullscreen.
+  await imgMsg.hover();
+  await imgMsg.locator('.action-react').click();
+  await expect(page.locator('.msg-image-fullscreen')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Single inline click opens fullscreen exactly once (no duplicate listener binding).
+  await page.evaluate(() => {
+    window.__fsOpenCount = 0;
+    window.__origShowFullscreen = window.showFullscreen;
+    window.showFullscreen = (...args) => {
+      window.__fsOpenCount += 1;
+      return window.__origShowFullscreen(...args);
+    };
+  });
+  await inlineImg.click();
+  expect(await page.evaluate(() => {
+    const count = window.__fsOpenCount;
+    window.showFullscreen = window.__origShowFullscreen;
+    return count;
+  })).toBe(1);
+  const overlay = page.locator('.msg-image-fullscreen');
+  await expect(overlay).toBeVisible();
+  const fsImg = overlay.locator('img');
+  await expect(fsImg).toBeVisible();
+  const fsImgBox = await fsImg.boundingBox();
+  expect(fsImgBox.width).toBeGreaterThan(inlineImgBox.width * 1.5);
+  expect(fsImgBox.height).toBeGreaterThan(inlineImgBox.height * 1.5);
+  expect(fsImgBox.width).toBeLessThanOrEqual(1280 * 0.9 + 1);
+  expect(fsImgBox.height).toBeLessThanOrEqual(720 * 0.9 + 1);
+
+  // Clicking the enlarged image at 100% shrinks it back down.
+  await expect(overlay.locator('.fullscreen-zoom-reset')).toHaveText('100%');
+  await expect(overlay.locator('.fullscreen-zoom-out')).toBeDisabled();
+  await fsImg.click();
+  await expect(overlay).toHaveCount(0);
+
+  // Image zoom in/out/reset controls, wheel zoom, drag-pan, click-to-reset, and keyboard +/-/0 + arrow guards.
+  await inlineImg.click();
+  await expect(overlay).toBeVisible();
+  const zoomInBtn = overlay.locator('.fullscreen-zoom-in');
+  const zoomOutBtn = overlay.locator('.fullscreen-zoom-out');
+  const zoomResetBtn = overlay.locator('.fullscreen-zoom-reset');
+
+  await zoomInBtn.click();
+  await expect(zoomResetBtn).toHaveText('150%');
+  await expect(zoomResetBtn).toHaveAttribute('title', /Source 1600×1200/);
+  await expect(zoomOutBtn).toBeEnabled();
+  await expect.poll(async () => (await fsImg.boundingBox()).width).toBeCloseTo(fsImgBox.width * 1.5, 0);
+
+  await zoomInBtn.click();
+  await expect(zoomResetBtn).toHaveText('200%');
+  await expect.poll(async () => (await fsImg.boundingBox()).width).toBeCloseTo(fsImgBox.width * 2, 0);
+  // Zoom uses layout dimensions directly rather than CSS transform: scale() so high-res pixels stay sharp.
+  const zoomedLayout = await fsImg.evaluate(el => ({
+    offsetWidth: el.offsetWidth,
+    offsetHeight: el.offsetHeight,
+    naturalWidth: el.naturalWidth,
+    naturalHeight: el.naturalHeight,
+    transform: getComputedStyle(el).transform,
+  }));
+  expect(zoomedLayout.naturalWidth).toBe(1600);
+  expect(zoomedLayout.naturalHeight).toBe(1200);
+  expect(zoomedLayout.offsetWidth).toBe(Math.round(fsImgBox.width * 2));
+  expect(zoomedLayout.offsetHeight).toBe(Math.round(fsImgBox.height * 2));
+  expect(zoomedLayout.transform).toBe('none');
+
+  // Dragging pans the zoomed image without resetting zoom or closing the lightbox.
+  const prePanBox = await fsImg.boundingBox();
+  await page.mouse.move(640, 360);
+  await page.mouse.down();
+  await page.mouse.move(740, 420, { steps: 5 });
+  await page.mouse.up();
+  await expect(overlay).toBeVisible();
+  await expect(zoomResetBtn).toHaveText('200%');
+  const postPanBox = await fsImg.boundingBox();
+  expect(postPanBox.x).toBeGreaterThan(prePanBox.x + 40);
+  expect(postPanBox.y).toBeGreaterThan(prePanBox.y + 30);
+  const pannedMatrix = await fsImg.evaluate(el => getComputedStyle(el).transform);
+  expect(pannedMatrix).toMatch(/^matrix\(1, 0, 0, 1, /);
+
+  // Clicking the zoomed image resets to 100% rather than closing; clicking again at 100% closes.
+  await page.mouse.click(640, 360);
+  await expect(overlay).toBeVisible();
+  await expect(zoomResetBtn).toHaveText('100%');
+  await fsImg.click();
+  await expect(overlay).toHaveCount(0);
+
+  // Wheel zoom and keyboard +, -, 0, and Arrow keys work without switching conversations behind the lightbox.
+  await inlineImg.focus();
+  await inlineImg.press('Enter');
+  await expect(overlay).toBeVisible();
+  const threadScrollBeforeWheel = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+  await page.mouse.move(640, 360);
+  await page.mouse.wheel(0, -120);
+  await expect.poll(async () => Number.parseInt(await zoomResetBtn.textContent(), 10)).toBeGreaterThan(100);
+  expect(await page.locator('#messages-area').evaluate(el => el.scrollTop)).toBe(threadScrollBeforeWheel);
+
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#chat-header-name')).toHaveText('Taylor Price');
+  await page.keyboard.press('0');
+  await expect(zoomResetBtn).toHaveText('100%');
+  await page.keyboard.press('=');
+  await expect(zoomResetBtn).toHaveText('150%');
+  await page.keyboard.press('-');
+  await expect(zoomResetBtn).toHaveText('100%');
+
+  await page.setViewportSize({ width: 640, height: 480 });
+  await expect.poll(async () => {
+    const box = await fsImg.boundingBox();
+    return box && box.width <= 640 * 0.9 + 1 && box.height <= 480 * 0.9 + 1;
+  }).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+  await expect(inlineImg).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  // 2. Regular video: bottom controls stay inline, video body opens enlarged overlay, overlay controls stay open, overlay video body closes.
+  await page.locator('#file-input').setInputFiles({
+    name: 'click-resize-clip.webm',
+    mimeType: 'video/webm',
+    buffer: sampleWebM320x240,
+  });
+  await page.locator('#send-btn').click();
+
+  const videoMsg = page.locator('#messages-area .msg').last();
+  const inlineVideo = videoMsg.locator('.msg-media video');
+  await expect(inlineVideo).toBeVisible();
+  await expect(videoMsg.locator('.msg-media-loading')).toHaveCount(0);
+  await expect.poll(() => inlineVideo.evaluate(el => ({ readyState: el.readyState, width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ readyState: expect.any(Number), width: 320, height: 240 });
+
+  const inlineVideoBox = await inlineVideo.boundingBox();
+  expect(inlineVideoBox.width).toBeLessThanOrEqual(320);
+  expect(inlineVideoBox.height).toBeGreaterThanOrEqual(200);
+
+  // Clicking the bottom controls strip plays inline without opening fullscreen.
+  await inlineVideo.click({
+    position: { x: 24, y: Math.round(inlineVideoBox.height - 14) },
+  });
+  await expect(overlay).toHaveCount(0);
+  await expect.poll(() => inlineVideo.evaluate(el => !el.paused || el.ended || el.currentTime > 0)).toBe(true);
+  await inlineVideo.evaluate(el => { if (!el.paused) el.pause(); });
+
+  // Dragging from the bottom controls strip upward above the controls bar must NOT open fullscreen.
+  await page.mouse.move(inlineVideoBox.x + 60, inlineVideoBox.y + inlineVideoBox.height - 14);
+  await page.mouse.down();
+  await page.mouse.move(inlineVideoBox.x + 60, inlineVideoBox.y + 40, { steps: 4 });
+  await page.mouse.up();
+  await expect(overlay).toHaveCount(0);
+
+  // Clicking the video surface opens enlarged fullscreen and keeps inline video paused.
+  await inlineVideo.click({
+    position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await expect(overlay.locator('.fullscreen-zoom-controls')).toHaveCount(0);
+  const fsVideo = overlay.locator('video');
+  await expect(fsVideo).toBeVisible();
+  await expect.poll(() => fsVideo.evaluate(el => ({ w: el.videoWidth, h: el.videoHeight }))).toEqual({ w: 320, h: 240 });
+  const fsVideoBox = await fsVideo.boundingBox();
+  expect(fsVideoBox.width).toBeGreaterThan(inlineVideoBox.width * 1.5);
+  expect(fsVideoBox.height).toBeGreaterThan(inlineVideoBox.height * 1.5);
+  expect(await inlineVideo.evaluate(el => el.paused)).toBe(true);
+
+  // Clicking the bottom controls bar inside fullscreen keeps the overlay open.
+  await fsVideo.click({
+    position: { x: 28, y: Math.round(fsVideoBox.height - 16) },
+  });
+  await expect(overlay).toBeVisible();
+
+  // Clicking the enlarged video surface closes the overlay back down.
+  await fsVideo.click({
+    position: { x: Math.round(fsVideoBox.width / 2), y: Math.round(fsVideoBox.height / 2) },
+  });
+  await expect(overlay).toHaveCount(0);
+
+  // Native Space and Tab->Enter on inline regular video controls stay inline (never hijack to fullscreen);
+  // context-menu "View fullscreen" still opens the lightbox cleanly.
+  await inlineVideo.focus();
+  await inlineVideo.press('Space');
+  await expect(overlay).toHaveCount(0);
+  await expect.poll(() => inlineVideo.evaluate(el => !el.paused || el.ended || el.currentTime > 0)).toBe(true);
+  await inlineVideo.evaluate(el => { if (!el.paused) el.pause(); el.currentTime = 0; });
+
+  await inlineVideo.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(overlay).toHaveCount(0);
+  await expect.poll(() => inlineVideo.evaluate(el => !el.paused || el.ended || el.currentTime > 0)).toBe(true);
+  await inlineVideo.evaluate(el => { if (!el.paused) el.pause(); });
+
+  await videoMsg.click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await page.locator('#context-menu .context-menu-item[data-action="view-fullscreen"]').click();
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // 3. GIF video (.msg-gif-video) + poll/SSE patch stability.
+  const uploadedVideoMsgID = await videoMsg.getAttribute('data-msg-id');
+  let injectReaction = false;
+  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    const convoID = messages[0]?.ConversationID || 'conv1';
+    messages.push({
+      MessageID: 'e2e-gif-click-resize',
+      ConversationID: convoID,
+      Body: '[GIF]',
+      IsFromMe: false,
+      TimestampMS: Date.now() + 10,
+      Status: 'RECEIVED',
+      MediaID: 'e2e-gif-click-resize',
+      MimeType: 'video/webm; gif=1',
+      Reactions: injectReaction ? JSON.stringify([{ emoji: '👍', count: 1 }]) : '',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-gif-click-resize(\?|$)/, async route => {
+    const request = route.request();
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  });
+
+  await openConversation(page, 'Marcus Johnson');
+  const gifMsg = page.locator('#messages-area .msg[data-msg-id="e2e-gif-click-resize"]');
+  const inlineGif = gifMsg.locator('video.msg-gif-video');
+  await expect(inlineGif).toBeVisible();
+  await expect.poll(() => inlineGif.evaluate(el => el.videoWidth)).toBe(320);
+
+  // Patch the message via poll (reactions change -> updateThreadMessageNode) and verify DOM node is preserved.
+  await inlineGif.evaluate(el => { window.__stableGifNode = el; });
+  injectReaction = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(gifMsg.locator('.reaction-pill')).toContainText('👍');
+  expect(await inlineGif.evaluate(el => el === window.__stableGifNode && el.isConnected)).toBe(true);
+
+  const inlineGifBox = await inlineGif.boundingBox();
+  await inlineGif.click();
+  await expect(overlay).toBeVisible();
+  const fsGif = overlay.locator('video');
+  await expect(fsGif).toBeVisible();
+  expect(await fsGif.evaluate(el => ({ loop: el.loop, muted: el.muted }))).toEqual({ loop: true, muted: true });
+  await expect.poll(() => fsGif.evaluate(el => el.videoWidth)).toBe(320);
+  const fsGifBox = await fsGif.boundingBox();
+  expect(fsGifBox.width).toBeGreaterThan(inlineGifBox.width * 1.5);
+
+  // Clicking the enlarged GIF video shrinks it back down.
+  await fsGif.click();
+  await expect(overlay).toHaveCount(0);
+  expect(uploadedVideoMsgID).toBeTruthy();
+});
+
+test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape over outbox, and handles scrub drags', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'modal-photo.png',
+    mimeType: 'image/png',
+    buffer: makeSolidPNG(1600, 1200),
+  });
+  await page.locator('#send-btn').click();
+  const inlineImg = page.locator('#messages-area .msg .msg-media img').last();
+  await expect(inlineImg).toBeVisible();
+  await expect.poll(() => inlineImg.evaluate(el => el.naturalWidth)).toBe(1600);
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'modal-clip.webm',
+    mimeType: 'video/webm',
+    buffer: sampleWebM320x240,
+  });
+  await page.locator('#send-btn').click();
+  const inlineVideo = page.locator('#messages-area .msg .msg-media video').last();
+  await expect(inlineVideo).toBeVisible();
+  await expect.poll(() => inlineVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+  // Leave a draft in #compose-input and keep focus there before opening fullscreen.
+  const composeInput = page.locator('#compose-input');
+  await composeInput.fill('Unsent draft text');
+  await composeInput.focus();
+
+  // Open via programmatic/context-style call while #compose-input holds focus,
+  // ensuring keystrokes never send the draft or reach #search-input.
+  const imgSrc = await inlineImg.evaluate(el => el.currentSrc || el.src);
+  await page.evaluate((src) => window.showFullscreen(src, 'image'), imgSrc);
+
+  const overlay = page.locator('.msg-image-fullscreen');
+  const zoomOutBtn = overlay.locator('.fullscreen-zoom-out');
+  const zoomResetBtn = overlay.locator('.fullscreen-zoom-reset');
+  const zoomInBtn = overlay.locator('.fullscreen-zoom-in');
+  const fsDownloadBtn = overlay.locator('.fullscreen-download');
+  const closeBtn = overlay.locator('.fullscreen-close');
+  await expect(overlay).toBeVisible();
+  expect(await overlay.evaluate(el => document.activeElement === el)).toBe(true);
+
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('+');
+  await expect(zoomResetBtn).toHaveText('150%');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ControlOrMeta+k');
+  await expect(overlay).toBeVisible();
+  await expect(composeInput).toHaveValue('Unsent draft text');
+  expect(await page.evaluate(() => document.activeElement?.id !== 'search-input')).toBe(true);
+
+  // Closing restores focus back to #compose-input when it wasn't the inline trigger.
+  await closeBtn.click();
+  await expect(overlay).toHaveCount(0);
+  await expect(composeInput).toBeFocused();
+  await composeInput.fill('');
+
+  // Mouse click on inline image moves focus off the inline trigger into the modal and traps Tab.
+  await inlineImg.click();
+  await expect(overlay).toBeVisible();
+  expect(await overlay.evaluate(el => el.contains(document.activeElement))).toBe(true);
+
+  await page.keyboard.press('Space');
+  await expect(overlay).toBeVisible();
+
+  await page.keyboard.press('Tab');
+  await expect(closeBtn).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(fsDownloadBtn).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(zoomInBtn).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(zoomResetBtn).toHaveText('150%');
+
+  // Cycling Shift+Tab wraps inside the modal from first focusable to last focusable.
+  await closeBtn.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(zoomInBtn).toBeFocused();
+
+  // Disabling zoomOutBtn at 100% keeps focus inside the modal (never document.body).
+  await zoomOutBtn.focus();
+  await page.keyboard.press('Enter');
+  await expect(zoomResetBtn).toHaveText('100%');
+  expect(await overlay.evaluate(el => el.contains(document.activeElement))).toBe(true);
+
+  // Small trackpad wheel deltas smoothly zoom beyond 100% instead of rounding back down.
+  await page.mouse.move(640, 360);
+  await page.mouse.wheel(0, -1);
+  await page.mouse.wheel(0, -1);
+  await page.mouse.wheel(0, -1);
+  await expect.poll(async () => Number.parseInt(await zoomResetBtn.textContent(), 10)).toBeGreaterThan(100);
+
+  // Panning then immediately clicking the close button closes without getting swallowed by click suppression.
+  await page.mouse.move(640, 360);
+  await page.mouse.down();
+  await page.mouse.move(700, 390, { steps: 4 });
+  await page.mouse.up();
+  await closeBtn.click();
+  await expect(overlay).toHaveCount(0);
+
+  // Escape prioritizes fullscreen lightbox over an open Outbox tray behind it.
+  for (let i = 0; i < 12; i++) {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
+  }
+  try {
+    await reactToLastReceivedMessage(page);
+    await page.locator('#outbox-toggle-btn').click();
+    await expect(page.locator('#outbox-tray')).toBeVisible();
+
+    await inlineImg.click();
+    await expect(overlay).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect(page.locator('#outbox-tray')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#outbox-tray')).toBeHidden();
+
+    await page.locator('#outbox-toggle-btn').click();
+    const row = page.locator('#outbox-tray .outbox-row').first();
+    if (await row.count()) {
+      await row.locator('.outbox-row-action').click();
+    }
+    await page.keyboard.press('Escape');
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+
+  // Higher-z #auth-overlay traps Tab past Authorize (never entering covered viewer), blocks shortcuts/Escape
+  // for fullscreen beneath it, while higher-z #forward-overlay above #auth-overlay still closes on Escape.
+  await inlineImg.click();
+  await expect(overlay).toBeVisible();
+  await expect(zoomResetBtn).toHaveText('100%');
+  await page.evaluate(() => {
+    const auth = document.getElementById('auth-overlay');
+    const tokenInput = auth?.querySelector('input[name="token"]');
+    auth?.classList.add('show');
+    if (tokenInput) {
+      tokenInput.value = 'test-tok';
+      tokenInput.focus();
+    }
+  });
+  try {
+    const authOverlayLoc = page.locator('#auth-overlay');
+    const tokenInput = authOverlayLoc.locator('input[name="token"]');
+    const authSubmit = authOverlayLoc.locator('button[type="submit"]');
+    await page.keyboard.press('Tab');
+    await expect(authSubmit).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(tokenInput).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
+    expect(await overlay.evaluate(el => el.contains(document.activeElement))).toBe(false);
+    await page.keyboard.press('+');
+    await expect(zoomResetBtn).toHaveText('100%');
+    await page.keyboard.press('Escape');
+    await expect(overlay).toBeVisible();
+
+    await page.evaluate(() => {
+      document.querySelector('#messages-area .msg .action-forward')?.click();
+    });
+    await expect(page.locator('#forward-overlay')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#forward-overlay')).toBeHidden();
+    await expect(overlay).toBeVisible();
+  } finally {
+    await page.evaluate(() => {
+      const auth = document.getElementById('auth-overlay');
+      const tokenInput = auth?.querySelector('input[name="token"]');
+      if (tokenInput) tokenInput.value = '';
+      auth?.classList.remove('show');
+    });
+  }
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Video lightbox: opens near the inline 0.25s playhead, Space/Enter on video shadow controls
+  // toggle playback while keeping lightbox open, Tab/Shift+Tab wraps cleanly in both directions,
+  // dragging along the bottom scrub bar seeks playback and releasing onto the backdrop keeps the
+  // lightbox open, scrubbing back to 0:00 syncs on close, and direct backdrop click closes it.
+  const videoDuration = await inlineVideo.evaluate(el => el.duration);
+  expect(videoDuration).toBeGreaterThan(0.3);
+  await inlineVideo.evaluate(el => { el.currentTime = 0.25; });
+  await expect.poll(() => inlineVideo.evaluate(el => el.currentTime)).toBeGreaterThan(0.15);
+  expect(await inlineVideo.evaluate(el => el.currentTime < el.duration)).toBe(true);
+  const inlineVideoBox = await inlineVideo.boundingBox();
+  await inlineVideo.click({
+    position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('Space');
+  expect(await inlineVideo.evaluate(el => el.paused)).toBe(true);
+
+  const fsVideo = overlay.locator('video');
+  await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1 && el.dataset.resumeApplied === '1')).toBe(true);
+  const openedTime = await fsVideo.evaluate(el => el.currentTime);
+  expect(openedTime).toBeGreaterThanOrEqual(0.2);
+
+  await fsVideo.evaluate(el => { el.pause(); el.currentTime = 0.1; });
+  await fsVideo.focus();
+  await page.keyboard.press('Space');
+  await expect(overlay).toBeVisible();
+  await expect.poll(() => fsVideo.evaluate(el => !el.paused || el.currentTime > 0.1)).toBe(true);
+  await fsVideo.evaluate(el => { el.pause(); el.currentTime = 0.05; });
+  await fsVideo.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(overlay).toBeVisible();
+  await expect.poll(() => fsVideo.evaluate(el => !el.paused || el.currentTime > 0.05)).toBe(true);
+
+  await closeBtn.focus();
+  await page.keyboard.press('Tab');
+  await expect(fsDownloadBtn).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(fsVideo).toBeFocused();
+  await fsVideo.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(fsDownloadBtn).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(closeBtn).toBeFocused();
+
+  await fsVideo.evaluate(el => { el.pause(); el.currentTime = 0; });
+  const fsVideoBox = await fsVideo.boundingBox();
+  const dragOutY = Math.min(716, Math.round(fsVideoBox.y + fsVideoBox.height + 24));
+  // Dragging across the bottom timeline bar seeks playhead and releasing off onto the backdrop keeps fullscreen open.
+  await page.mouse.move(fsVideoBox.x + 80, fsVideoBox.y + fsVideoBox.height - 14);
+  await page.mouse.down();
+  await page.mouse.move(fsVideoBox.x + Math.round(fsVideoBox.width * 0.75), fsVideoBox.y + fsVideoBox.height - 14, { steps: 5 });
+  await page.mouse.move(fsVideoBox.x + Math.round(fsVideoBox.width * 0.75), dragOutY, { steps: 5 });
+  await page.mouse.up();
+  await expect(overlay).toBeVisible();
+  expect(await fsVideo.evaluate(el => el.currentTime)).toBeGreaterThan(0.1);
+  // Dragging from the upper controls strip onto the backdrop also keeps fullscreen open.
+  await page.mouse.move(fsVideoBox.x + 120, fsVideoBox.y + fsVideoBox.height - 32);
+  await page.mouse.down();
+  await page.mouse.move(fsVideoBox.x + 120, dragOutY, { steps: 5 });
+  await page.mouse.up();
+  await expect(overlay).toBeVisible();
+
+  // Non-primary (middle/right) release on fullscreen video must not leave a stale drag guard blocking backdrop close.
+  await fsVideo.evaluate(el => { el.pause(); el.currentTime = 0; });
+  await fsVideo.click({
+    button: 'middle',
+    position: { x: Math.round(fsVideoBox.width / 2), y: Math.round(fsVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await fsVideo.click({
+    button: 'right',
+    position: { x: Math.round(fsVideoBox.width / 2), y: Math.round(fsVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await page.mouse.click(20, 20);
+  await expect(overlay).toHaveCount(0);
+  expect(await inlineVideo.evaluate(el => el.currentTime)).toBe(0);
+
+  // Synthetic Space keyup activation on inline video controls must not hijack to fullscreen even after >400ms long-press.
+  await inlineVideo.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+  });
+  await page.waitForTimeout(450);
+  await inlineVideo.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 0, clientY: 0, detail: 0 }));
+  });
+  await expect(overlay).toHaveCount(0);
+
+  // Mouse chord release (pointerdown primary -> non-primary pointerup with buttons: 0) must still clean up
+  // window pointer listeners so subsequent movement does not poison the next real picture click as a drag.
+  await inlineVideo.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      button: 0,
+      buttons: 1,
+      pointerId: 1,
+      clientX: cx,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      button: 1,
+      buttons: 0,
+      pointerId: 1,
+      clientX: cx,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointermove', {
+      button: 0,
+      buttons: 0,
+      pointerId: 1,
+      clientX: cx + 48,
+      clientY: cy,
+      bubbles: true,
+    }));
+    el.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      button: 0,
+      clientX: cx,
+      clientY: cy,
+      detail: 1,
+    }));
+  });
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Chord drag release (moved > 6px before non-primary pointerup with buttons: 0 on the same mouse pointerId)
+  // must swallow the drag click cleanly and still allow a subsequent real click after the drag cooldown expires.
+  await inlineVideo.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      button: 0,
+      buttons: 1,
+      pointerId: 2,
+      clientX: cx,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointermove', {
+      button: 0,
+      buttons: 1,
+      pointerId: 2,
+      clientX: cx + 48,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      button: 1,
+      buttons: 0,
+      pointerId: 2,
+      clientX: cx + 48,
+      clientY: cy,
+      bubbles: true,
+    }));
+    el.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      button: 0,
+      clientX: cx + 48,
+      clientY: cy,
+      detail: 1,
+    }));
+  });
+  await expect(overlay).toHaveCount(0);
+  await page.waitForTimeout(450);
+  await inlineVideo.click({
+    position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Hybrid device pointer isolation: an unrelated touch pointerup (different pointerId, buttons: 0) while a mouse
+  // press is held on inline video must NOT end activePress or detach window listeners before the mouse drag finishes.
+  await inlineVideo.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    el.dispatchEvent(new PointerEvent('pointerdown', {
+      button: 0,
+      buttons: 1,
+      pointerId: 2,
+      pointerType: 'mouse',
+      clientX: cx,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      button: 0,
+      buttons: 0,
+      pointerId: 9,
+      pointerType: 'touch',
+      clientX: 10,
+      clientY: 10,
+      bubbles: true,
+    }));
+  });
+  await page.waitForTimeout(450);
+  await inlineVideo.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    window.dispatchEvent(new PointerEvent('pointermove', {
+      button: 0,
+      buttons: 1,
+      pointerId: 2,
+      pointerType: 'mouse',
+      clientX: cx + 48,
+      clientY: cy,
+      bubbles: true,
+    }));
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      button: 0,
+      buttons: 0,
+      pointerId: 2,
+      pointerType: 'mouse',
+      clientX: cx + 48,
+      clientY: cy,
+      bubbles: true,
+    }));
+    el.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      button: 0,
+      clientX: cx + 48,
+      clientY: cy,
+      detail: 1,
+    }));
+  });
+  await expect(overlay).toHaveCount(0);
+  await page.waitForTimeout(450);
+  await inlineVideo.click({
+    position: { x: Math.round(inlineVideoBox.width / 2), y: Math.round(inlineVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+
+  // Right-clicking a message opens #context-menu, and left-clicking inline media closes #context-menu
+  // cleanly while leaving fullscreen keyboard shortcuts (+) active immediately.
+  await page.locator('#messages-area .msg').last().click({ button: 'right' });
+  await expect(page.locator('#context-menu')).toBeVisible();
+  await inlineImg.click();
+  await expect(page.locator('#context-menu')).toBeHidden();
+  await expect(overlay).toBeVisible();
+  await page.keyboard.press('+');
+  await expect(zoomResetBtn).toHaveText('150%');
+  await overlay.locator('.fullscreen-close').click();
+  await expect(overlay).toHaveCount(0);
+
+  // Opening Contacts overlay closes any active fullscreen lightbox, #auth-overlay protects Contacts from Escape underneath it, and Escape closes Contacts without deselecting chat.
+  await inlineImg.click();
+  await expect(overlay).toBeVisible();
+  await page.evaluate(() => document.getElementById('contacts-btn')?.click());
+  await expect(overlay).toHaveCount(0);
+  await expect(page.locator('#contacts-overlay')).toHaveClass(/show/);
+  await page.evaluate(() => document.getElementById('auth-overlay')?.classList.add('show'));
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#contacts-overlay')).toHaveClass(/show/);
+  await page.evaluate(() => document.getElementById('auth-overlay')?.classList.remove('show'));
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#contacts-overlay')).not.toHaveClass(/show/);
+  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+
+  // Failed image load inside fullscreen displays the unavailable placeholder cleanly and hides broken zoom controls.
+  await page.evaluate(() => window.showFullscreen('/api/media/nonexistent-click-resize-test', 'image'));
+  await expect(overlay).toBeVisible();
+  await expect(overlay.locator('.msg-media-loading.is-error')).toContainText('Image unavailable');
+  await expect(overlay.locator('.fullscreen-zoom-controls')).toBeHidden();
+  await overlay.locator('.fullscreen-close').click();
+  await expect(overlay).toHaveCount(0);
+
+  // 503 retry recovery inside fullscreen keeps the broken image & zoom controls hidden across resize until loaded.
+  let fsRetryGets = 0;
+  await page.route(/\/api\/media\/e2e-fs-retry-img(\?|$)/, async route => {
+    if (route.request().method() === 'HEAD') {
+      await route.fulfill({ status: 503, headers: { 'Retry-After': '1' } });
+      return;
+    }
+    fsRetryGets++;
+    if (fsRetryGets === 1) {
+      await route.fulfill({ status: 503, headers: { 'Retry-After': '1' } });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: 'image/png', body: makeSolidPNG(1200, 900) });
+  });
+  await page.evaluate(() => window.showFullscreen('/api/media/e2e-fs-retry-img', 'image'));
+  await expect(overlay).toBeVisible();
+  await expect(overlay.locator('.msg-media-loading')).toBeVisible();
+  await expect(overlay.locator('img')).toBeHidden();
+  await page.setViewportSize({ width: 960, height: 640 });
+  await expect(overlay.locator('img')).toBeHidden();
+  await expect(overlay.locator('.fullscreen-zoom-controls')).toBeHidden();
+  await expect(overlay.locator('img')).toBeVisible({ timeout: 10_000 });
+  await expect(overlay.locator('.msg-media-loading')).toHaveCount(0);
+  await expect(overlay.locator('.fullscreen-zoom-controls')).toBeVisible();
+  await expect(overlay.locator('.fullscreen-zoom-in')).toBeEnabled();
+  await overlay.locator('.fullscreen-close').click();
+  await expect(overlay).toHaveCount(0);
+  await page.unroute(/\/api\/media\/e2e-fs-retry-img(\?|$)/);
+
+  // Group message DOM replacement while fullscreen is open recovers image keyboard focus
+  // AND activates offscreen (>400px) deferred replacement video to sync playhead on close;
+  // confirming a queued tmp_ attachment while open also transfers trigger tracking to the server ID.
+  const weekendConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Weekend Plans')?.ConversationID || '';
+  });
+  expect(weekendConvoID).toBeTruthy();
+  let includeNoahFollowUp = false;
+  let includeMiaFollowUp = false;
+  let includeGroupOffscreenSpacers = false;
+  const baseGroupTS = Date.now() + 10;
+  const swapPng = makeSolidPNG(400, 300);
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(weekendConvoID)}/messages`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    messages.push({
+      MessageID: 'e2e-group-video-swap',
+      ConversationID: weekendConvoID,
+      Body: '',
+      IsFromMe: false,
+      SenderName: 'Mia Torres',
+      SenderNumber: '+12025550112',
+      TimestampMS: baseGroupTS,
+      Status: 'RECEIVED',
+      MediaID: 'e2e-group-video-swap',
+      MimeType: 'video/webm',
+    });
+    if (includeMiaFollowUp) {
+      messages.push({
+        MessageID: 'e2e-group-mia-followup',
+        ConversationID: weekendConvoID,
+        Body: 'Follow-up from Mia',
+        IsFromMe: false,
+        SenderName: 'Mia Torres',
+        SenderNumber: '+12025550112',
+        TimestampMS: baseGroupTS + 200,
+        Status: 'RECEIVED',
+      });
+    }
+    messages.push({
+      MessageID: 'e2e-group-img-swap',
+      ConversationID: weekendConvoID,
+      Body: '',
+      IsFromMe: false,
+      SenderName: 'Noah Patel',
+      SenderNumber: '+12025550113',
+      TimestampMS: baseGroupTS + 500,
+      Status: 'RECEIVED',
+      MediaID: 'e2e-group-img-swap',
+      MimeType: 'image/png',
+    });
+    if (includeNoahFollowUp) {
+      messages.push({
+        MessageID: 'e2e-group-followup',
+        ConversationID: weekendConvoID,
+        Body: 'Follow-up from Noah',
+        IsFromMe: false,
+        SenderName: 'Noah Patel',
+        SenderNumber: '+12025550113',
+        TimestampMS: baseGroupTS + 1000,
+        Status: 'RECEIVED',
+      });
+    }
+    if (includeGroupOffscreenSpacers) {
+      for (let i = 0; i < 18; i++) {
+        messages.push({
+          MessageID: `e2e-group-spacer-${i}`,
+          ConversationID: weekendConvoID,
+          Body: `Spacer message ${i}\nLine 2\nLine 3`,
+          IsFromMe: false,
+          SenderName: 'Noah Patel',
+          SenderNumber: '+12025550113',
+          TimestampMS: baseGroupTS + 2000 + i * 100,
+          Status: 'RECEIVED',
+        });
+      }
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-group-img-swap(\?|$)/, async route => {
+    await route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
+      body: swapPng,
+    });
+  });
+  await page.route(/\/api\/media\/e2e-group-video-swap(\?|$)/, async route => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  });
+
+  await openConversation(page, 'Weekend Plans');
+  // (a) Group image DOM replacement preserves keyboard focus recovery.
+  const initialGroupImg = page.locator('#messages-area .msg[data-msg-id="e2e-group-img-swap"] .msg-media img');
+  await expect(initialGroupImg).toBeVisible();
+  await expect.poll(() => initialGroupImg.evaluate(el => el.naturalWidth)).toBe(400);
+  await initialGroupImg.evaluate(el => {
+    window.__preSwapGroupImg = el;
+  });
+  await initialGroupImg.focus();
+  await initialGroupImg.press('Enter');
+  await expect(overlay).toBeVisible();
+
+  includeNoahFollowUp = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-followup"]')).toBeVisible();
+  expect(await page.evaluate(() => !window.__preSwapGroupImg.isConnected)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-img-swap"] .msg-media img')).toBeFocused();
+
+  // (b) Replaced group video pushed >400px offscreen still activates deferred load and syncs playhead on close.
+  const initialGroupVideo = page.locator('#messages-area .msg[data-msg-id="e2e-group-video-swap"] .msg-media video');
+  await expect(initialGroupVideo).toBeVisible();
+  await initialGroupVideo.scrollIntoViewIfNeeded();
+  await expect.poll(() => initialGroupVideo.evaluate(el => el.videoWidth)).toBe(320);
+  await initialGroupVideo.evaluate(el => {
+    window.__preSwapGroupVideo = el;
+  });
+  const groupVideoBox = await initialGroupVideo.boundingBox();
+  await initialGroupVideo.click({
+    position: { x: Math.round(groupVideoBox.width / 2), y: Math.round(groupVideoBox.height / 2) },
+  });
+  await expect(overlay).toBeVisible();
+
+  const fsGroupVideo = overlay.locator('video');
+  await expect.poll(() => fsGroupVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+  await fsGroupVideo.evaluate(el => {
+    el.pause();
+    el.currentTime = 0.25;
+  });
+
+  includeMiaFollowUp = true;
+  includeGroupOffscreenSpacers = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-mia-followup"]')).toBeVisible();
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-group-spacer-17"]')).toBeVisible();
+  expect(await page.evaluate(() => !window.__preSwapGroupVideo.isConnected)).toBe(true);
+  const swappedGroupVideo = page.locator('#messages-area .msg[data-msg-id="e2e-group-video-swap"] .msg-media video');
+  // Confirm row was pushed >400px above the viewport so IntersectionObserver did not preload it.
+  expect(await swappedGroupVideo.evaluate(el => ({
+    srcAttr: el.getAttribute('src'),
+    topOffset: el.closest('.msg').getBoundingClientRect().bottom - document.getElementById('messages-area').getBoundingClientRect().top,
+  }))).toEqual({ srcAttr: null, topOffset: expect.any(Number) });
+  expect(await swappedGroupVideo.evaluate(el => el.closest('.msg').getBoundingClientRect().bottom - document.getElementById('messages-area').getBoundingClientRect().top)).toBeLessThan(-400);
+
+  await page.keyboard.press('Escape');
+  await expect(overlay).toHaveCount(0);
+  await expect.poll(() => swappedGroupVideo.evaluate(el => !!el.getAttribute('src') && el.currentTime > 0.15)).toBe(true);
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // (c) Queued offline media send confirmed while viewer is open transfers tmp_ ID to confirmed server ID.
+  await openConversation(page, 'Sarah Chen');
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  try {
+    await page.locator('#file-input').setInputFiles({
+      name: 'queued-confirm-img.png',
+      mimeType: 'image/png',
+      buffer: swapPng,
+    });
+    await page.locator('#send-btn').click();
+    const tmpImgMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpImg = tmpImgMsg.locator('.msg-media img[src^="blob:"]');
+    await expect(tmpImg).toBeVisible();
+    const tmpMsgID = await tmpImgMsg.getAttribute('data-msg-id');
+    expect(tmpMsgID).toMatch(/^tmp_/);
+    await tmpImg.evaluate(el => { window.__preConfirmTmpImg = el; });
+
+    await tmpImg.focus();
+    await tmpImg.press('Enter');
+    await expect(overlay).toBeVisible();
+
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${tmpMsgID}"]`)).toHaveCount(0, { timeout: 10_000 });
+    expect(await page.evaluate(() => !window.__preConfirmTmpImg.isConnected)).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    const confirmedImg = page.locator('#messages-area .msg .msg-media img').last();
+    await expect(confirmedImg).toBeFocused();
+  } finally {
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  }
+
+  // (d) Legacy Google queued media send (no message_id returned by /api/send-media, replaced by echo) transfers tmp_
+  // trigger ID via Pass 2 even when queued offline >120s before server acceptance and when a concurrent photo from
+  // another device arrives with a timestamp near the stale enqueue time before the real echo appears.
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+  const backdatedEnqueueTS = Date.now() - 180_000;
+  const otherDevicePhotoTS = backdatedEnqueueTS + 10_000;
+  let legacyMediaSent = false;
+  let legacySentTS = Date.now();
+  let echoPhase = 0;
+  let slowSendMode = false;
+  let slowSendEchoReady = false;
+  let slowSendTS = 0;
+  let releaseSlowSend = null;
+
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    if (slowSendMode) {
+      slowSendTS = Date.now();
+      await new Promise(resolve => { releaseSlowSend = resolve; });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'SENT', success: true }),
+      });
+      return;
+    }
+    legacyMediaSent = true;
+    legacySentTS = Date.now();
+    echoPhase = 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before') || !legacyMediaSent) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    messages.push({
+      MessageID: 'e2e-other-device-photo',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: otherDevicePhotoTS,
+      Status: 'SENT',
+      MediaID: 'e2e-other-device-photo',
+      MimeType: 'image/png',
+    });
+    if (echoPhase === 1) {
+      echoPhase = 2;
+    } else {
+      messages.push({
+        MessageID: 'e2e-legacy-google-echo',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: legacySentTS + 200,
+        Status: 'SENT',
+        MediaID: 'e2e-legacy-google-echo',
+        MimeType: 'image/png',
+      });
+    }
+    if (slowSendEchoReady) {
+      messages.push({
+        MessageID: 'e2e-slow-send-echo',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: slowSendTS - 1000,
+        Status: 'SENT',
+        MediaID: 'e2e-slow-send-echo',
+        MimeType: 'image/png',
+      });
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-other-device-photo(\?|$)/, async route => {
+    await route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
+      body: swapPng,
+    });
+  });
+  await page.route(/\/api\/media\/e2e-legacy-google-echo(\?|$)/, async route => {
+    await route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
+      body: swapPng,
+    });
+  });
+  await page.route(/\/api\/media\/e2e-slow-send-echo(\?|$)/, async route => {
+    await route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'image/png', 'Content-Length': String(swapPng.length) },
+      body: swapPng,
+    });
+  });
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('#file-input').setInputFiles({
+      name: 'legacy-google-echo.png',
+      mimeType: 'image/png',
+      buffer: swapPng,
+    });
+    await page.locator('#send-btn').click();
+    const initialTmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    await expect(initialTmpMsg.locator('.msg-media img[src^="blob:"]')).toBeVisible();
+    const legacyTmpID = await initialTmpMsg.getAttribute('data-msg-id');
+    expect(legacyTmpID).toMatch(/^tmp_/);
+
+    // Backdate the queued item >120s and reload while offline so only acceptance time can match the real echo.
+    await page.evaluate(({ tmpID, backdatedTS }) => {
+      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
+      const queue = raw ? JSON.parse(raw) : [];
+      const updated = queue.map(item => (item.id === tmpID ? { ...item, timestamp_ms: backdatedTS } : item));
+      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
+    }, { tmpID: legacyTmpID, backdatedTS: backdatedEnqueueTS });
+
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    expect(legacyMediaSent).toBe(false);
+
+    const legacyTmpMsg = page.locator(`#messages-area .msg[data-msg-id="${legacyTmpID}"]`);
+    const legacyTmpImg = legacyTmpMsg.locator('.msg-media img');
+    await expect(legacyTmpMsg).toBeAttached();
+    await legacyTmpMsg.scrollIntoViewIfNeeded();
+    await expect(legacyTmpImg).toBeVisible();
+
+    await legacyTmpImg.focus();
+    await legacyTmpImg.press('Enter');
+    await expect(overlay).toBeVisible();
+
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+
+    // First post-acceptance poll delivers only the concurrently arrived photo from another device near enqueue time;
+    // Pass 2 must ignore it rather than falsely transferring or caching its ID.
+    const otherPhotoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-other-device-photo"]');
+    const otherPhotoImg = otherPhotoMsg.locator('.msg-media img');
+    await expect(otherPhotoImg).toBeAttached({ timeout: 10_000 });
+    await otherPhotoMsg.scrollIntoViewIfNeeded();
+    await expect(otherPhotoImg).toBeVisible({ timeout: 10_000 });
+    await expect(legacyTmpMsg).toHaveCount(0);
+    await expect(overlay).toBeVisible();
+
+    // Next poll delivers the actual legacy Google echo at acceptance time; Pass 2 must rebind trigger focus to it.
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const echoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-legacy-google-echo"]');
+    const echoImg = echoMsg.locator('.msg-media img');
+    await expect(echoImg).toBeAttached({ timeout: 10_000 });
+    await echoMsg.scrollIntoViewIfNeeded();
+    await expect(echoImg).toBeVisible({ timeout: 10_000 });
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect(echoImg).toBeFocused();
+    await expect(otherPhotoImg).not.toBeFocused();
+
+    // (e) Slow /api/send-media upload where server echo renders during status === 'sending' (before HTTP response):
+    // Pass 2 caches the in-flight echo via dispatch-start timestamp and rebinds Escape focus once tmp_ settles.
+    slowSendMode = true;
+    await page.locator('#file-input').setInputFiles({
+      name: 'legacy-google-slow.png',
+      mimeType: 'image/png',
+      buffer: swapPng,
+    });
+    await page.locator('#send-btn').click();
+    const slowTmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const slowTmpImg = slowTmpMsg.locator('.msg-media img[src^="blob:"]');
+    await expect(slowTmpMsg).toBeAttached();
+    await slowTmpMsg.scrollIntoViewIfNeeded();
+    await expect(slowTmpImg).toBeVisible();
+    await expect.poll(() => slowSendTS).toBeGreaterThan(0);
+
+    await slowTmpImg.focus();
+    await slowTmpImg.press('Enter');
+    await expect(overlay).toBeVisible();
+
+    slowSendEchoReady = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const slowEchoMsg = page.locator('#messages-area .msg[data-msg-id="e2e-slow-send-echo"]');
+    const slowEchoImg = slowEchoMsg.locator('.msg-media img');
+    await expect(slowEchoImg).toBeAttached({ timeout: 10_000 });
+    await slowEchoMsg.scrollIntoViewIfNeeded();
+    await expect(slowEchoImg).toBeVisible({ timeout: 10_000 });
+    await expect(slowTmpMsg).toHaveCount(1);
+
+    releaseSlowSend();
+    await expect(slowTmpMsg).toHaveCount(0, { timeout: 10_000 });
+    await expect(overlay).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect(slowEchoImg).toBeFocused();
+  } finally {
+    if (releaseSlowSend) releaseSlowSend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
 });
 
 test('compose bar adapts dynamically across wide, split-pane, and narrow viewports', async ({ page }) => {
