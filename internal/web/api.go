@@ -2347,6 +2347,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		req.MessageID = strings.TrimSpace(req.MessageID)
 		req.Emoji = strings.TrimSpace(req.Emoji)
 		req.ConversationID = strings.TrimSpace(req.ConversationID)
+		req.Action = strings.TrimSpace(req.Action)
 		if req.MessageID == "" || req.Emoji == "" {
 			httpError(w, "message_id and emoji are required", 400)
 			return
@@ -2408,6 +2409,20 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before reaction", 499)
 			return
 		}
+		var preSendReactions string
+		var preSendLookupFailed bool
+		convID := req.ConversationID
+		if store != nil {
+			if msg, err := store.GetMessageByID(req.MessageID); err != nil {
+				preSendLookupFailed = true
+				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to read pre-send message reactions")
+			} else if msg != nil {
+				preSendReactions = msg.Reactions
+				if convID == "" {
+					convID = msg.ConversationID
+				}
+			}
+		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
 		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
 		defer cancelSend()
@@ -2417,8 +2432,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
 			return
 		}
-		if resp.GetSuccess() && store != nil {
-			convID := req.ConversationID
+		if resp.GetSuccess() && store != nil && !preSendLookupFailed {
 			if convID == "" {
 				if msg, err := store.GetMessageByID(req.MessageID); err == nil && msg != nil {
 					convID = msg.ConversationID
@@ -2426,10 +2440,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 			actorID, aliases := googleReactionActorAndAliases(conv, store, convID)
 			storeEmoji := req.Emoji
-			if strings.EqualFold(strings.TrimSpace(req.Action), "remove") {
+			if strings.EqualFold(req.Action, "remove") {
 				storeEmoji = ""
 			}
-			changed, err := store.ApplyMessageReaction(req.MessageID, actorID, storeEmoji, aliases...)
+			changed, err := store.ApplyMessageReactionIfUnchanged(req.MessageID, preSendReactions, actorID, storeEmoji, aliases...)
 			if err != nil {
 				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to store Google reaction update")
 			} else if changed && convID != "" {

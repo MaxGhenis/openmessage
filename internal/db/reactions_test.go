@@ -87,4 +87,18 @@ func TestApplyMessageReactionMissingAndNoOp(t *testing.T) {
 	if changed, err := store.ApplyMessageReaction("msg-1", "actor-2", ""); err != nil || changed {
 		t.Fatalf("ApplyMessageReaction(remove missing actor) = (%v, %v), want (false, nil)", changed, err)
 	}
+
+	// ApplyMessageReactionIfUnchanged skips when expectedReactions is stale and applies when current.
+	stale := ""
+	if changed, err := store.ApplyMessageReactionIfUnchanged("msg-1", stale, "actor-1", "❤️"); err != nil || changed {
+		t.Fatalf("ApplyMessageReactionIfUnchanged(stale) = (%v, %v), want (false, nil)", changed, err)
+	}
+	current := `[{"emoji":"👍","count":1,"actors":["actor-1"]}]`
+	if changed, err := store.ApplyMessageReactionIfUnchanged("msg-1", current, "actor-1", "❤️"); err != nil || !changed {
+		t.Fatalf("ApplyMessageReactionIfUnchanged(current) = (%v, %v), want (true, nil)", changed, err)
+	}
+	msg, err := store.GetMessageByID("msg-1")
+	if err != nil || msg == nil || msg.Reactions != `[{"emoji":"❤️","count":1,"actors":["actor-1"]}]` {
+		t.Fatalf("after ApplyMessageReactionIfUnchanged = (%+v, %v), want ❤️", msg, err)
+	}
 }

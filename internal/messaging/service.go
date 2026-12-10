@@ -49,6 +49,7 @@ type PendingDelivery struct {
 	AccountID       string
 	ConversationID  string
 	Kind            sqlite.OutboxKind
+	IdempotencyKey  string
 	State           OutboxState
 	ScheduledFor    time.Time
 	NextAttemptAt   time.Time
@@ -644,6 +645,7 @@ func (s *MessageService) ListPending(
 			AccountID:       row.AccountID,
 			ConversationID:  row.ConversationID,
 			Kind:            row.Kind,
+			IdempotencyKey:  row.IdempotencyKey,
 			State:           row.State,
 			ScheduledFor:    time.UnixMilli(row.ScheduledForMS),
 			AttemptCount:    row.AttemptCount,

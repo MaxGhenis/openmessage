@@ -245,7 +245,7 @@ func TestV1OutboxListPendingIncludesReactionTargetMessageID(t *testing.T) {
 		t.Fatalf("GET /api/v1/outbox = %d (%s), want 200", recorder.Code, recorder.Body.String())
 	}
 	pending := decodeA3JSON[[]v1PendingResponse](t, recorder.Body.Bytes())
-	if len(pending) != 1 || pending[0].TargetMessageID != textSubmission.LocalMessageID || pending[0].Summary != "👍" {
-		t.Fatalf("GET /api/v1/outbox = %+v, want single reaction targeting %q", pending, textSubmission.LocalMessageID)
+	if len(pending) != 1 || pending[0].TargetMessageID != textSubmission.LocalMessageID || pending[0].Summary != "👍" || pending[0].IdempotencyKey != "k-react-pending" {
+		t.Fatalf("GET /api/v1/outbox = %+v, want single reaction targeting %q with idempotency_key k-react-pending", pending, textSubmission.LocalMessageID)
 	}
 }

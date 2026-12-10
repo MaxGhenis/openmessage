@@ -12313,6 +12313,7 @@ body::after {
   let lastLatestThreadMessages = [];
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
+  let lastThreadScrollTop = 0;
   let pendingBottomScrollFrame = 0;
   let threadContentResizeObserver = null;
   let threadViewportResizeObserver = null;
@@ -12384,6 +12385,7 @@ body::after {
     loadingOlderMessages = false;
     lastThreadSignature = '';
     threadShouldFollowBottom = true;
+    lastThreadScrollTop = 0;
     threadIgnoreScrollSyncUntil = 0;
     threadScrollIntentUntil = 0;
     threadPointerScrollActive = false;
@@ -12451,6 +12453,7 @@ body::after {
       lastNode.scrollIntoView({block: 'end'});
     }
     $messagesArea.scrollTop = $messagesArea.scrollHeight;
+    lastThreadScrollTop = $messagesArea.scrollTop;
   }
 
   function scheduleThreadBottomScroll(forceFollow = false) {
@@ -13807,6 +13810,7 @@ body::after {
       $messagesArea.scrollTop = previousScrollTop;
       syncThreadBottomFollowState();
     }
+    lastThreadScrollTop = $messagesArea.scrollTop;
   }
 
   function olderMessagesURL(convoId, beforeTS, beforeID) {
@@ -14037,6 +14041,7 @@ body::after {
     );
 
     const draftsOutcome = { failed: false };
+    let freshMessagesForReactionReconcile = [];
     try {
       if (reset) {
         const latestRequestSeq = ++threadTimelineSeq;
@@ -14065,6 +14070,7 @@ body::after {
           threadMessagesInvalidated = false;
         }
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
+        freshMessagesForReactionReconcile = msgs;
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -14146,6 +14152,7 @@ body::after {
         if (lastLatestThreadMessages.length) {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
+        freshMessagesForReactionReconcile = survivingOlderMsgs;
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
@@ -14236,6 +14243,7 @@ body::after {
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
+        freshMessagesForReactionReconcile = displayLatestMsgs;
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
@@ -14247,10 +14255,16 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
+      const stillNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
-        || (!older && wasNearBottom);
+        || (!older && wasNearBottom && stillNearBottom);
+      const effectivePreviousScrollTop = (!older && !shouldStickToBottom) ? $messagesArea.scrollTop : previousScrollTop;
+      const effectivePreviousScrollHeight = (!older && !shouldStickToBottom) ? $messagesArea.scrollHeight : previousScrollHeight;
+      const effectiveAnchor = shouldStickToBottom
+        ? null
+        : (previousAnchor || (!older ? captureThreadViewportAnchor() : null));
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
@@ -14272,13 +14286,13 @@ body::after {
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
-      reconcilePendingReactionsWithLoadedMessages(convoId, loadedMessages);
+      reconcilePendingReactionsWithLoadedMessages(convoId, freshMessagesForReactionReconcile);
       renderLoadedMessages({
         older,
-        previousScrollTop,
-        previousScrollHeight,
+        previousScrollTop: effectivePreviousScrollTop,
+        previousScrollHeight: effectivePreviousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: shouldStickToBottom ? null : previousAnchor,
+        preserveAnchor: effectiveAnchor,
       });
       scheduleThreadDateDividerRefresh();
       return true;
@@ -14475,9 +14489,12 @@ body::after {
   }
 
   $messagesArea.addEventListener('scroll', () => {
-    if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
+    const currentScrollTop = $messagesArea.scrollTop;
+    const scrolledUpAway = currentScrollTop < lastThreadScrollTop - 24 && !isThreadNearBottom();
+    if (scrolledUpAway || (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync())) {
       syncThreadBottomFollowState();
     }
+    lastThreadScrollTop = currentScrollTop;
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -18266,19 +18283,57 @@ body::after {
     return false;
   }
 
+  function clearUnresolvedReactionKey(entry) {
+    if (entry && entry.intent && entry.key && unresolvedReactionKeys.get(entry.intent) === entry.key) {
+      unresolvedReactionKeys.delete(entry.intent);
+    }
+  }
+
   function deletePendingReactionEntry(msgId, entry, { clearIntentKey = false } = {}) {
     pendingReactions.delete(msgId);
-    if (clearIntentKey && entry && entry.intent) {
-      unresolvedReactionKeys.delete(entry.intent);
+    if (clearIntentKey) {
+      clearUnresolvedReactionKey(entry);
     }
   }
 
   function sweepExpiredConfirmedPendingReactions(now = Date.now()) {
     for (const [msgId, entry] of pendingReactions.entries()) {
-      if (entry.status === 'confirmed' && entry.confirmedAt && now - entry.confirmedAt > CONFIRMED_REACTION_GRACE_MS) {
+      if (
+        entry.status === 'confirmed'
+        && entry.confirmedFetchSeen
+        && entry.confirmedAt
+        && now - entry.confirmedAt > CONFIRMED_REACTION_GRACE_MS
+      ) {
         deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
       }
     }
+  }
+
+  function restorePreviousPendingOnFailure(activeKey, failedEntry, { clearIntentKey = false } = {}) {
+    const current = pendingReactions.get(activeKey);
+    if (!current || current.opToken !== failedEntry.opToken) return;
+    if (clearIntentKey) {
+      clearUnresolvedReactionKey(current);
+    }
+    const prev = failedEntry.previousPending;
+    if (prev && prev.status && prev.status !== 'failed') {
+      const prevExpired = prev.status === 'confirmed'
+        && prev.confirmedFetchSeen
+        && prev.confirmedAt
+        && Date.now() - prev.confirmedAt > CONFIRMED_REACTION_GRACE_MS;
+      if (!prevExpired) {
+        pendingReactions.set(activeKey, prev);
+        rerenderActiveThreadIfMatch(failedEntry.conversationId);
+        if (prev.status === 'queued') {
+          scheduleOutboxRefresh(0);
+        } else if (prev.status === 'confirmed' && failedEntry.conversationId) {
+          refreshActiveThreadAfterReaction(failedEntry.conversationId);
+        }
+        return;
+      }
+    }
+    pendingReactions.delete(activeKey);
+    rerenderActiveThreadIfMatch(failedEntry.conversationId);
   }
 
   function pendingReactionForMessage(message) {
@@ -18312,6 +18367,7 @@ body::after {
       const threadToken = activeThreadToken;
       const anchorID = threadSearchAnchorMessageID;
       const centeredGen = ++centeredSearchFetchGeneration;
+      const wasCommitted = activeThreadHasCommitted;
       try {
         const params = new URLSearchParams({
           message_id: anchorID,
@@ -18327,13 +18383,56 @@ body::after {
         ) {
           return false;
         }
-        loadedMessages = Array.isArray(msgs) ? msgs : [];
+        const incoming = Array.isArray(msgs) ? msgs : [];
+        if (!wasCommitted) {
+          const drafts = await fetchDrafts(conversationId, threadToken);
+          if (
+            threadToken !== activeThreadToken
+            || activeConvoId !== conversationId
+            || threadSearchMode !== 'centered'
+            || centeredGen !== centeredSearchFetchGeneration
+          ) {
+            return false;
+          }
+          loadedDrafts = drafts;
+          syncDraftEditCache(loadedDrafts);
+          hasOlderMessages = incoming.length > 0;
+        }
+        loadedMessages = wasCommitted ? mergeMessages(loadedMessages, incoming) : incoming;
+        activeThreadHasCommitted = true;
+        if (!wasCommitted && $messagesArea) {
+          $messagesArea.removeAttribute('aria-busy');
+        }
         updateLoadedMessageBounds();
         rememberKnownMessages(loadedMessages);
-        reconcilePendingReactionsWithLoadedMessages(conversationId, loadedMessages);
-        rerenderActiveThreadIfMatch(conversationId);
+        reconcilePendingReactionsWithLoadedMessages(conversationId, incoming);
+        if (!wasCommitted) {
+          renderLoadedMessages({ stickToBottom: false });
+          scheduleThreadDateDividerRefresh();
+          requestAnimationFrame(() => {
+            const el = messageElementByID(anchorID);
+            if (el) {
+              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              el.style.outline = '2px solid var(--accent)';
+              setTimeout(() => { el.style.outline = ''; }, 1500);
+            }
+          });
+          showThreadFeedback('Showing thread search result.');
+        } else {
+          rerenderActiveThreadIfMatch(conversationId);
+        }
         return true;
       } catch (err) {
+        if (
+          threadToken === activeThreadToken
+          && activeConvoId === conversationId
+          && threadSearchMode === 'centered'
+          && centeredGen === centeredSearchFetchGeneration
+          && !activeThreadHasCommitted
+        ) {
+          if ($messagesArea) $messagesArea.removeAttribute('aria-busy');
+          renderThreadPlaceholder("Couldn't load that search result.", 'is-error');
+        }
         console.error('Failed to refresh centered messages after reaction:', err);
         return false;
       }
@@ -18341,13 +18440,13 @@ body::after {
     return !!(await loadMessages(conversationId, { poll: true }));
   }
 
-  function reconcilePendingReactionsWithLoadedMessages(convoId, messages) {
+  function reconcilePendingReactionsWithLoadedMessages(convoId, freshMessages) {
     if (!pendingReactions.size) return;
     const now = Date.now();
     sweepExpiredConfirmedPendingReactions(now);
-    if (!pendingReactions.size || !Array.isArray(messages)) return;
+    if (!pendingReactions.size || !Array.isArray(freshMessages)) return;
     const byId = new Map();
-    messages.forEach(m => {
+    freshMessages.forEach(m => {
       const id = messageIDString(m);
       if (id) byId.set(id, m);
     });
@@ -18358,6 +18457,7 @@ body::after {
       const reactions = parseStoredReactionsJSON(msg.Reactions);
       const reflected = reactionReflectedInServer(reactions, entry.emoji, entry.baseUntrackedCount, activeConversation);
       if (entry.status === 'confirmed') {
+        entry.confirmedFetchSeen = true;
         if (reflected) {
           deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
         }
@@ -18371,12 +18471,15 @@ body::after {
     if (deliveryState === 'confirmed' || deliveryState === 'store_failed') {
       entry.status = 'confirmed';
       entry.confirmedAt = Date.now();
-      if (entry.intent) unresolvedReactionKeys.delete(entry.intent);
+      entry.confirmedFetchSeen = false;
+      entry.previousPending = null;
+      clearUnresolvedReactionKey(entry);
       return {
         changedActive: entry.conversationId === activeConvoId,
         reloadConvoId: entry.conversationId === activeConvoId ? entry.conversationId : '',
       };
     }
+    entry.status = 'failed';
     deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
     return {
       changedActive: entry.conversationId === activeConvoId,
@@ -18415,18 +18518,21 @@ body::after {
         if (requestID && entry.queuedAfterOutboxSeq && requestID <= entry.queuedAfterOutboxSeq) {
           continue;
         }
-        const matchedRow = list.find(r =>
-          r
-          && OUTBOX_REACTION_STATES.has(String(r.state || '').trim().toLowerCase())
-          && String(r.kind || '').trim().toLowerCase() === 'reaction'
-          && r.conversation_id === entry.conversationId
-          && String(r.summary || '').trim() === entry.emoji
-          && (!r.target_message_id || r.target_message_id === msgId)
-        );
+        const matchedRow = entry.key
+          ? list.find(r =>
+            r
+            && OUTBOX_REACTION_STATES.has(String(r.state || '').trim().toLowerCase())
+            && String(r.kind || '').trim().toLowerCase() === 'reaction'
+            && r.conversation_id === entry.conversationId
+            && String(r.idempotency_key || '').trim() === entry.key
+          )
+          : null;
         if (matchedRow) {
-          if (matchedRow.target_message_id === msgId && matchedRow.outbox_id) {
+          if (matchedRow.outbox_id) {
             entry.outboxId = matchedRow.outbox_id;
           }
+          entry.previousPending = null;
+          clearUnresolvedReactionKey(entry);
         } else if (!entry.reconcilingUntracked) {
           untrackedQueued.push({ msgId, entry });
         }
@@ -18459,6 +18565,7 @@ body::after {
           if (!current || current.opToken !== entry.opToken) return;
           current.checkingOutboxId = '';
           if (err && Number(err.status) === 404 && current.status === 'queued') {
+            current.status = 'failed';
             deletePendingReactionEntry(msgId, current);
             rerenderActiveThreadIfMatch(current.conversationId);
           }
@@ -18475,8 +18582,7 @@ body::after {
         if (current && current.opToken === entry.opToken) {
           current.reconcilingUntracked = false;
           if (refreshed && current.status === 'queued' && !current.outboxId) {
-            deletePendingReactionEntry(msgId, current);
-            rerenderActiveThreadIfMatch(current.conversationId);
+            restorePreviousPendingOnFailure(msgId, current);
           }
         }
       })();
@@ -18490,7 +18596,9 @@ body::after {
     const msgKey = String(messageId || '').trim();
     const trimmedEmoji = String(emoji || '').trim();
     if (!msgKey || !trimmedEmoji) return;
+    sweepExpiredConfirmedPendingReactions();
     const initialMsgKey = resolvePendingReactionMessageKey(msgKey);
+    const previousPending = pendingReactions.get(initialMsgKey) || null;
     const opToken = ++nextPendingReactionOpToken;
     const intent = JSON.stringify([conversationId, initialMsgKey, trimmedEmoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
@@ -18499,9 +18607,19 @@ body::after {
       ? loadedMessages.find(m => messageIDString(m) === initialMsgKey)
       : null;
     const existingReactions = parseStoredReactionsJSON(targetMsg && targetMsg.Reactions);
-    const hadOwnEmojiBefore = reactionsHaveOwnEmoji(existingReactions, trimmedEmoji, activeConversation);
+    const hasPendingOutboxSameEmoji = Array.isArray(outboxRows) && outboxRows.some(r =>
+      r
+      && OUTBOX_REACTION_STATES.has(String(r.state || '').trim().toLowerCase())
+      && String(r.kind || '').trim().toLowerCase() === 'reaction'
+      && r.conversation_id === conversationId
+      && String(r.summary || '').trim() === trimmedEmoji
+      && (!r.target_message_id || r.target_message_id === initialMsgKey)
+    );
+    const hadOwnEmojiBefore = reactionsHaveOwnEmoji(existingReactions, trimmedEmoji, activeConversation)
+      || !!(previousPending && previousPending.emoji === trimmedEmoji)
+      || hasPendingOutboxSameEmoji;
     const baseUntrackedCount = untrackedReactionCountForEmoji(existingReactions, trimmedEmoji);
-    pendingReactions.set(initialMsgKey, {
+    const entry = {
       opToken,
       key,
       intent,
@@ -18512,10 +18630,13 @@ body::after {
       hadOwnEmojiBefore,
       baseUntrackedCount,
       confirmedAt: 0,
+      confirmedFetchSeen: false,
       checkingOutboxId: '',
       reconcilingUntracked: false,
       queuedAfterOutboxSeq: 0,
-    });
+      previousPending,
+    };
+    pendingReactions.set(initialMsgKey, entry);
     rerenderActiveThreadIfMatch(conversationId);
     let response;
     try {
@@ -18534,15 +18655,16 @@ body::after {
       // The request may have reached the app and been stored: don't call it
       // unsent. The key stays, so another tap replays this reaction.
       const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
-      const current = pendingReactions.get(activeKey);
-      if (current && current.opToken === opToken) {
-        if (state.v2Primary === true) {
-          current.status = 'queued';
-          current.queuedAfterOutboxSeq = outboxRequestID;
-        } else {
-          deletePendingReactionEntry(activeKey, current);
+      if (state.v2Primary === true) {
+        entry.status = 'queued';
+        entry.queuedAfterOutboxSeq = outboxRequestID;
+        const current = pendingReactions.get(activeKey);
+        if (current && current.opToken === opToken) {
+          rerenderActiveThreadIfMatch(conversationId);
         }
-        rerenderActiveThreadIfMatch(conversationId);
+      } else {
+        entry.status = 'failed';
+        restorePreviousPendingOnFailure(activeKey, entry);
       }
       showThreadFeedback("Couldn't confirm the reaction reached the app. Check the outbox; tapping it again won't send it twice.", 'send');
       scheduleOutboxRefresh(0);
@@ -18551,7 +18673,9 @@ body::after {
     }
     // The app answered, so this intent is settled one way or another: a later
     // tap is a new reaction.
-    unresolvedReactionKeys.delete(intent);
+    if (unresolvedReactionKeys.get(intent) === key) {
+      unresolvedReactionKeys.delete(intent);
+    }
     try {
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
@@ -18559,16 +18683,19 @@ body::after {
         throw new Error((result && result.error) || 'Failed to send reaction');
       }
       const isQueued = response.status === 202 || !!(result && result.queued);
+      if (isQueued) {
+        entry.status = 'queued';
+        entry.outboxId = (result && result.outbox_id) || '';
+        if (entry.outboxId) entry.previousPending = null;
+      } else {
+        entry.status = 'confirmed';
+        entry.confirmedAt = Date.now();
+        entry.confirmedFetchSeen = false;
+        entry.previousPending = null;
+      }
       const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
       const current = pendingReactions.get(activeKey);
       if (current && current.opToken === opToken) {
-        if (isQueued) {
-          current.status = 'queued';
-          current.outboxId = (result && result.outbox_id) || '';
-        } else {
-          current.status = 'confirmed';
-          current.confirmedAt = Date.now();
-        }
         rerenderActiveThreadIfMatch(conversationId);
       }
       if (isQueued) {
@@ -18578,12 +18705,9 @@ body::after {
       // Reload to sync with server state
       if (conversationId) await refreshActiveThreadAfterReaction(conversationId);
     } catch (err) {
+      entry.status = 'failed';
       const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
-      const current = pendingReactions.get(activeKey);
-      if (current && current.opToken === opToken) {
-        deletePendingReactionEntry(activeKey, current);
-        rerenderActiveThreadIfMatch(conversationId);
-      }
+      restorePreviousPendingOnFailure(activeKey, entry);
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
     }
@@ -19638,6 +19762,14 @@ body::after {
       },
       outboxRowView(row, now) {
         return outboxRowView(row, now);
+      },
+      hasPendingReaction(messageID) {
+        return pendingReactions.has(resolvePendingReactionMessageKey(messageID));
+      },
+      sweepExpiredConfirmedPendingReactions(now = Date.now()) {
+        sweepExpiredConfirmedPendingReactions(now);
+        rerenderActiveThreadIfMatch(activeConvoId);
+        return pendingReactions.size;
       },
     };
   }

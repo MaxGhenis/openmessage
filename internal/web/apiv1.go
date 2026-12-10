@@ -80,6 +80,7 @@ type v1PendingResponse struct {
 	AccountID       string                `json:"account_id"`
 	ConversationID  string                `json:"conversation_id"`
 	Kind            sqlite.OutboxKind     `json:"kind"`
+	IdempotencyKey  string                `json:"idempotency_key,omitempty"`
 	State           messaging.OutboxState `json:"state"`
 	ScheduledForMS  int64                 `json:"scheduled_for_ms"`
 	NextAttemptMS   *int64                `json:"next_attempt_at_ms,omitempty"`
@@ -990,6 +991,7 @@ func pendingResponse(delivery messaging.PendingDelivery) v1PendingResponse {
 		AccountID:       delivery.AccountID,
 		ConversationID:  delivery.ConversationID,
 		Kind:            delivery.Kind,
+		IdempotencyKey:  delivery.IdempotencyKey,
 		State:           delivery.State,
 		ScheduledForMS:  delivery.ScheduledFor.UnixMilli(),
 		AttemptCount:    delivery.AttemptCount,
