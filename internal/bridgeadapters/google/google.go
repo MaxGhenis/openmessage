@@ -23,6 +23,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/googlecookies"
 	"github.com/maxghenis/openmessage/internal/ingest"
 )
 
@@ -42,10 +43,11 @@ type clientFactory func() (*client.Client, transportClient, error)
 // Adapter owns Google connection generations while leaving the legacy
 // transport operations installed on App.
 type Adapter struct {
-	accountID string
-	host      *app.App
-	canRepair func() bool
-	newClient clientFactory
+	accountID      string
+	host           *app.App
+	canRepair      func() bool
+	newClient      clientFactory
+	refreshProfile string
 
 	mu       sync.Mutex
 	current  *run
@@ -115,6 +117,12 @@ func New(accountID string, host *app.App, canRepair func() bool) *Adapter {
 	a := &Adapter{accountID: accountID, host: host, canRepair: canRepair}
 	a.newClient = a.loadClient
 	return a
+}
+
+// SetCookieRefreshProfile enables proactive refresh for account-paired
+// generations. Set it before starting the supervisor.
+func (a *Adapter) SetCookieRefreshProfile(profile string) {
+	a.refreshProfile = profile
 }
 
 func (a *Adapter) AccountID() string { return a.accountID }
@@ -546,6 +554,24 @@ func (r *run) Stop(ctx context.Context) error {
 }
 
 func (r *run) coordinate(ctx context.Context) {
+	var stopWatching func()
+	if profile := r.adapter.refreshProfile; profile != "" && r.generation.Client.GM.AuthData.IsGoogleAccount() {
+		watchCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-r.ready:
+			}
+			googlecookies.WatchProfileChanges(watchCtx, profile, r.adapter.host.Logger, r.generation.Client.ApplyBrowserCookies)
+		}()
+		stopWatching = func() {
+			cancel()
+			<-done
+		}
+	}
 	var terminal error
 	select {
 	case terminal = <-r.finish:
@@ -554,6 +580,9 @@ func (r *run) coordinate(ctx context.Context) {
 	}
 
 	r.closeAdmission()
+	if stopWatching != nil {
+		stopWatching()
+	}
 	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()

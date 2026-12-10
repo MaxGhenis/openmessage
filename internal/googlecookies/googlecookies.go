@@ -428,8 +428,7 @@ func snapshotCookieDB(ctx context.Context, profile string) (string, func(), erro
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
-		beforeDB := rootFileFingerprint(root, rel)
-		beforeWAL := rootFileFingerprint(root, rel+"-wal")
+		before := stampCookieDB(root, rel)
 
 		tmpDir, err := os.MkdirTemp("", "om-cookie-refresh-")
 		if err != nil {
@@ -448,9 +447,7 @@ func snapshotCookieDB(ctx context.Context, profile string) (string, func(), erro
 			}
 		}
 
-		afterDB := rootFileFingerprint(root, rel)
-		afterWAL := rootFileFingerprint(root, rel+"-wal")
-		if beforeDB == afterDB && beforeWAL == afterWAL {
+		if before == stampCookieDB(root, rel) {
 			return dst, func() { _ = os.RemoveAll(tmpDir) }, nil
 		}
 		_ = os.RemoveAll(tmpDir)

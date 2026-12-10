@@ -1,0 +1,97 @@
+package googlecookies
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestProfileCookieWatcherAppliesOnlyBrowserChanges(t *testing.T) {
+	var watcher profileCookieWatcher
+	ctx := context.Background()
+	now := time.Now()
+	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
+	current := map[string]string{"SID": "browser-1", "SAPISID": "unchanged"}
+	applied := map[string]string{}
+	loads := 0
+	load := func(context.Context) (map[string]string, error) {
+		loads++
+		return maps.Clone(current), nil
+	}
+	apply := func(changed map[string]string) { maps.Copy(applied, changed) }
+	check := func(at time.Time, stamp cookieDBStamp) {
+		t.Helper()
+		if err := watcher.check(ctx, at, stamp, load, apply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(now, stamp)
+	check(now, stamp)
+	if loads != 1 || len(applied) != 0 {
+		t.Fatal("initial or unchanged profile rewrote the live cookie jar")
+	}
+
+	stamp.db.modTime++
+	check(now, stamp)
+	if len(applied) != 0 {
+		t.Fatal("unrelated database write rewrote the live cookie jar")
+	}
+	current["SID"] = "browser-2"
+	delete(current, "SAPISID")
+	stamp.wal = fileStamp{exists: true, modTime: 1}
+	check(now, stamp)
+	if !maps.Equal(applied, map[string]string{"SID": "browser-2"}) {
+		t.Fatal("only the changed browser cookie should be applied")
+	}
+}
+
+func TestProfileCookieWatcherRetriesUnreadableUpdate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	stamp := cookieDBStamp{db: fileStamp{exists: true, size: 1}}
+	watcher := profileCookieWatcher{previous: map[string]string{"SID": "old"}}
+	loadErr := errors.New("profile temporarily unreadable")
+	loads := 0
+	load := func(context.Context) (map[string]string, error) {
+		loads++
+		if loads == 1 {
+			return nil, loadErr
+		}
+		return map[string]string{"SID": "new"}, nil
+	}
+	applied := 0
+	apply := func(map[string]string) { applied++ }
+	if err := watcher.check(ctx, now, stamp, load, apply); !errors.Is(err, loadErr) {
+		t.Fatalf("check error = %v, want read failure", err)
+	}
+	if err := watcher.check(ctx, now.Add(time.Second), stamp, load, apply); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 1 || applied != 0 {
+		t.Fatal("read failure should back off and leave live cookies unchanged")
+	}
+	if err := watcher.check(ctx, now.Add(profileCookieRetryDelay), stamp, load, apply); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 2 || applied != 1 {
+		t.Fatal("the same browser update should be retried after backoff")
+	}
+}
+
+func TestProfileCookieStampFollowsWriteSidecars(t *testing.T) {
+	profile := t.TempDir()
+	db := filepath.Join(profile, "Cookies")
+	for _, suffix := range []string{"", "-wal", "-journal"} {
+		before := profileCookieStamp(profile)
+		if err := os.WriteFile(db+suffix, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if after := profileCookieStamp(profile); after == before || !after.db.exists {
+			t.Fatalf("cookie stamp did not detect creation of %s", db+suffix)
+		}
+	}
+}
