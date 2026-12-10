@@ -7,8 +7,12 @@ import (
 	"os"
 )
 
-func tempDirAvailableBytes(string) (uint64, bool, error) {
-	return 0, false, nil
+func isOwnedTempDir(os.FileInfo) bool {
+	return true
+}
+
+func platformProcessAlive(int) bool {
+	return false
 }
 
 func openRegularFile(path string) (*os.File, os.FileInfo, error) {
