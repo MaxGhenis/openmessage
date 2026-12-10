@@ -1968,6 +1968,35 @@ test('compose emoji picker fills available width and height without unnecessary 
 
   // Filtered search on narrow pane also avoids unnecessary scrollbars.
   await expectFilteredNoScrollbars();
+  await page.keyboard.press('Escape');
+  await expect(panel).not.toHaveClass(/show/);
+
+  // Message reaction full emoji picker (.emoji-full-panel) also avoids horizontal scrollbars and unnecessary filtered scrollbars.
+  const msg = page.locator('#messages-area .msg').first();
+  await msg.hover();
+  await msg.locator('.action-react').click();
+  await msg.locator('.emoji-picker .emoji-plus').click();
+  const reactionPanel = msg.locator('.emoji-full-panel');
+  await expect(reactionPanel).toHaveClass(/show/);
+  const reactionMetrics = () => reactionPanel.evaluate((el) => {
+    const grid = el.querySelector('.emoji-grid');
+    return {
+      gridClientWidth: grid.clientWidth,
+      gridScrollWidth: grid.scrollWidth,
+      gridClientHeight: grid.clientHeight,
+      gridScrollHeight: grid.scrollHeight,
+    };
+  });
+  const reactionUnfiltered = await reactionMetrics();
+  expect(reactionUnfiltered.gridScrollWidth).toBeLessThanOrEqual(reactionUnfiltered.gridClientWidth);
+  for (const query of ['party', 'heart']) {
+    await reactionPanel.locator('.emoji-search input').fill(query);
+    const reactionFiltered = await reactionMetrics();
+    expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
+    if (query === 'party') {
+      expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
+    }
+  }
 });
 
 test('centers the compose card in the bottom input layer', async ({ page }) => {
