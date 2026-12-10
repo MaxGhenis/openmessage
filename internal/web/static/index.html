@@ -13769,6 +13769,7 @@ body::after {
     ) {
       const triggerTmpID = openFullscreen._triggerMsgID;
       const triggerItem = renderItemsByKey.get(`msg:${triggerTmpID}`);
+      const triggerLoadedMsg = messagesByID.get(triggerTmpID) || null;
       const departingEntry = unhandledDeparting.find(
         entry => entry.childHasMedia && entry.child && entry.child.dataset && entry.child.dataset.renderKey === `msg:${triggerTmpID}`,
       );
@@ -13781,6 +13782,7 @@ body::after {
       if (!wrongConversation) {
         const queuedItem = rawQueuedItem;
         const settlingEntry = rawSettlingEntry;
+        const triggerStillInLoadedMessages = !!(triggerItem || triggerLoadedMsg || queuedItem || settlingEntry);
         const explicitID = acceptedTempMessageIDs.get(triggerTmpID)
           || (settlingEntry && settlingEntry.acceptedMessageID ? String(settlingEntry.acceptedMessageID) : '');
         if (explicitID && explicitID !== triggerTmpID) {
@@ -13808,17 +13810,18 @@ body::after {
             const sendingTmpTS = sendStartedTimestamps.get(triggerTmpID) || 0;
             const acceptedTmpTS = acceptedTempTimestamps.get(triggerTmpID) || (sendingTmpTS ? { minTS: sendingTmpTS, maxTS: Date.now() } : 0);
             const fallbackQueuedItem = queuedItem || (settlingEntry && settlingEntry.item) || null;
+            const triggerMsg = (triggerItem && triggerItem.message) || triggerLoadedMsg;
             const tmpMediaSpec = departingEntry
               ? {
                   mediaKind: mediaKindOf(departingEntry.tmpMime),
                   mediaID: String((departingEntry.rendered && departingEntry.rendered.MediaID) || ''),
                   tmpTS: acceptedTmpTS || departingEntry.tmpTS,
                 }
-              : (triggerItem && triggerItem.message && (triggerItem.message.MediaID || triggerItem.message.MimeType)
+              : (triggerMsg && (triggerMsg.MediaID || triggerMsg.MimeType)
                   ? {
-                      mediaKind: mediaKindOf(triggerItem.message.MimeType),
-                      mediaID: String(triggerItem.message.MediaID || ''),
-                      tmpTS: acceptedTmpTS || Number(triggerItem.message.TimestampMS || 0),
+                      mediaKind: mediaKindOf(triggerMsg.MimeType),
+                      mediaID: String(triggerMsg.MediaID || ''),
+                      tmpTS: acceptedTmpTS || Number(triggerMsg.TimestampMS || 0),
                     }
                   : (pendingSpec
                       ? {
@@ -13837,20 +13840,24 @@ body::after {
                             }
                           : null)));
             if (tmpMediaSpec) {
-              const realMediaItems = renderItems.filter(item =>
+              const loadedMediaItems = [];
+              allMsgs.forEach((message, index) => {
+                if (!message || (message.Status || '').startsWith('TOMBSTONE_') || !message.IsFromMe) return;
+                if (!(message.MediaID || message.MimeType)) return;
+                loadedMediaItems.push({
+                  key: threadMessageRenderKey(message, index),
+                  message,
+                });
+              });
+              const realMediaItems = loadedMediaItems.filter(item =>
                 item.key.startsWith('msg:')
+                && !item.message._pendingSend
                 && !item.key.startsWith('msg:tmp_')
                 && !claimedRealKeys.has(item.key)
-                && item.message
-                && item.message.IsFromMe
-                && (item.message.MediaID || item.message.MimeType)
               );
-              const otherActiveSameKindTempCount = renderItems.filter(item =>
+              const otherActiveSameKindTempCount = loadedMediaItems.filter(item =>
                 item.key.startsWith('msg:tmp_')
                 && item.key !== `msg:${triggerTmpID}`
-                && item.message
-                && item.message.IsFromMe
-                && (item.message.MediaID || item.message.MimeType)
                 && mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind,
               ).length;
               const departingSameKindCount = unhandledDeparting.filter(
@@ -13896,7 +13903,7 @@ body::after {
                 return null;
               };
               const matchedEcho = findUniqueEchoItem();
-              if (tmpIsAccepted && !triggerItem && matchedEcho && matchedEcho.message && matchedEcho.message.MessageID) {
+              if (tmpIsAccepted && !triggerStillInLoadedMessages && matchedEcho && matchedEcho.message && matchedEcho.message.MessageID) {
                 openFullscreen._triggerMsgID = String(matchedEcho.message.MessageID);
                 acceptedTempTimestamps.delete(triggerTmpID);
                 sendStartedTimestamps.delete(triggerTmpID);
