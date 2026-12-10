@@ -855,6 +855,52 @@ func TestMarkReadParentCancelAfterRelayAcceptanceMarksUncertainAndClosesSilence(
 	}
 }
 
+func TestMarkReadPauseCancelDoesNotClosePhoneSilence(t *testing.T) {
+	gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return okOutgoingRPCResponse(req), nil
+	}))
+	gmCli.SetResponseHardTimeout(5 * time.Second)
+	t.Cleanup(gmCli.Disconnect)
+
+	host := newTestApp(t)
+	legacy := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	gen := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(gen.Release)
+	host.Connected.Store(true)
+
+	adapter := New("google-primary", host, func() bool { return true })
+	adapter.lookupTimeoutOverride = 5 * time.Second
+
+	relayAccepted := make(chan struct{})
+	var closeOnce sync.Once
+	baseCtx, cancel := context.WithCancelCause(context.Background())
+	ctx := libgm.WithRelayAcceptedHook(baseCtx, func() {
+		closeOnce.Do(func() { close(relayAccepted) })
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- adapter.MarkRead(ctx, bridge.ReadReceiptRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Messages:     []bridge.MessageRef{{RemoteID: "msg-1"}},
+		})
+	}()
+
+	<-relayAccepted
+	cancel(bridge.ErrReadReceiptPausedCancel)
+
+	err := <-errCh
+	failure, ok := asOpError(err)
+	if !ok {
+		t.Fatalf("MarkRead() err = %v, want bridge.OpError", err)
+	}
+	if failure.Dispatch != bridge.DispatchUncertain {
+		t.Fatalf("MarkRead() Dispatch = %q, want DispatchUncertain", failure.Dispatch)
+	}
+	if held := adapter.holdIfPhoneSilent("send_text"); held != nil {
+		t.Fatalf("phoneSilence gate closed on pause cancel (%+v), want open", *held)
+	}
+}
+
 type slowUploadMediaClient struct {
 	conversation *gmproto.Conversation
 	uploadFn     func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)

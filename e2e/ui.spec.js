@@ -9517,3 +9517,91 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
+
+test('outbound read receipts guard centered search, backdated poll, and reconnect failure retry', async ({ page, request }) => {
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const taylorConversationID = await conversationIDNamed(page, 'Taylor Price');
+  const markReadCalls = [];
+  let failNextMarkRead = false;
+  await page.route('**/api/mark-read', async route => {
+    const req = route.request();
+    const body = req.postDataJSON();
+    const shouldFail = failNextMarkRead;
+    if (shouldFail) {
+      failNextMarkRead = false;
+    }
+    markReadCalls.push({
+      conversation_id: body && body.conversation_id,
+      fail: shouldFail,
+    });
+    if (shouldFail) {
+      await route.fulfill({ status: 500, body: 'transient failure' });
+      return;
+    }
+    await route.continue();
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
+  const sarahCallsBeforeSearch = markReadCalls.filter(c => c.conversation_id === sarahConversationID).length;
+
+  // 1. Centered search mode must suppress auto mark-read on incoming SSE/conversations refresh until returning to latest.
+  await page.locator('#thread-search-input').fill('reservation');
+  await expect(page.locator('#thread-search-results .thread-search-result')).toHaveCount(1);
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/messages-around') && resp.ok()),
+    page.locator('#thread-search-results .thread-search-result').first().click(),
+  ]);
+  await expect(page.locator('#thread-search-clear')).toBeVisible();
+
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', Date.now() + 100);
+  await page.waitForTimeout(350);
+  expect(markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBe(sarahCallsBeforeSearch);
+
+  // Returning to latest view restores 'latest' and marks the deferred unread message read.
+  await page.locator('#thread-search-clear').click();
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBeGreaterThan(sarahCallsBeforeSearch);
+
+  // 2. Poll inserting a backdated incoming message (older timestamp than existing newest) still triggers mark-read.
+  let injectBackdated = true;
+  const countBeforeBackdate = markReadCalls.filter(c => c.conversation_id === sarahConversationID).length;
+  await interceptConversationMessages(page, sarahConversationID, async ({ route }) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const list = Array.isArray(payload) ? payload : (payload.messages || []);
+    const minTS = list.reduce((acc, m) => Math.min(acc, Number(m && m.TimestampMS) || Date.now()), Date.now());
+    const messages = injectBackdated
+      ? [
+          {
+            MessageID: 'e2e-backdated-skew-1',
+            ConversationID: sarahConversationID,
+            SenderName: 'Sarah Chen',
+            SenderNumber: '+14155550105',
+            Body: 'Late synced backdated message',
+            TimestampMS: Math.max(1000, minTS - 5000),
+            IsFromMe: false,
+            SourcePlatform: 'sms',
+          },
+          ...list,
+        ]
+      : list;
+    return { response, payload, messages };
+  });
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', Date.now() + 200);
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-backdated-skew-1"]')).toHaveCount(1);
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBeGreaterThan(countBeforeBackdate);
+
+  // 3. Failed /api/mark-read sets failedMarkReadConvoIds and retries cleanly when reopening Taylor Price.
+  injectBackdated = false;
+  await triggerConversationMessagesSSE(request, 'signal:+14155550115', 'Taylor Price', '+14155550115', Date.now() + 300);
+  await page.waitForTimeout(200);
+  failNextMarkRead = true;
+  await openConversation(page, 'Taylor Price');
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === taylorConversationID && c.fail).length).toBe(1);
+
+  await openConversation(page, 'Sarah Chen');
+  const taylorBeforeReopen = markReadCalls.filter(c => c.conversation_id === taylorConversationID).length;
+  await openConversation(page, 'Taylor Price');
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === taylorConversationID && !c.fail).length).toBeGreaterThan(0);
+  expect(markReadCalls.filter(c => c.conversation_id === taylorConversationID).length).toBeGreaterThan(taylorBeforeReopen);
+});

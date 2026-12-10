@@ -439,18 +439,19 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
 	}
 	msg := &db.Message{
-		MessageID:      messageID,
-		ConversationID: conversationID,
-		SenderName:     senderName,
-		SenderNumber:   senderAddress,
-		Body:           body,
-		TimestampMS:    timestamp,
-		Status:         map[bool]string{true: "sent", false: "received"}[isOutgoing],
-		IsFromMe:       isOutgoing,
-		Reactions:      reactionsJSON,
-		ReplyToID:      replyToID,
-		SourcePlatform: "signal",
-		SourceID:       sourceID,
+		MessageID:       messageID,
+		ConversationID:  conversationID,
+		SenderName:      senderName,
+		SenderNumber:    senderAddress,
+		Body:            body,
+		TimestampMS:     timestamp,
+		Status:          map[bool]string{true: "sent", false: "received"}[isOutgoing],
+		IsFromMe:        isOutgoing,
+		Reactions:       reactionsJSON,
+		ReplyToID:       replyToID,
+		SourcePlatform:  "signal",
+		SourceID:        sourceID,
+		FromHistorySync: true,
 	}
 
 	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {

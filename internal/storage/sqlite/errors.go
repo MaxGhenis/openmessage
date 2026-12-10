@@ -89,4 +89,8 @@ var (
 	// ErrConversationBindingChanged means a conversation's remote binding
 	// changed between dispatch preparation and the transport-call boundary.
 	ErrConversationBindingChanged = errors.New("conversation remote binding changed")
+
+	// ErrReadReceiptsPaused means outbound read receipts were paused before a
+	// queued read-receipt batch could be committed at the expected generation.
+	ErrReadReceiptsPaused = errors.New("outbound read receipts were paused")
 )

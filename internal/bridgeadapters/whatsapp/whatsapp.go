@@ -41,6 +41,7 @@ type Adapter struct {
 	sendEditRequest         func(string, string, string, string, string) (time.Time, error)
 	sendReactionRequest     func(string, string, string, bool, string, string, string) (time.Time, error)
 	markReadRequest         func(string, []string, string, time.Time) error
+	markReadRequestContext  func(context.Context, string, []string, string, time.Time) error
 	sendMediaRequest        func(string, []byte, string, string, string, string, string) (string, time.Time, error)
 	sendMediaRequestContext func(context.Context, string, []byte, string, string, string, string, string) (string, time.Time, error)
 	downloadMediaRef        func(string, whatsapplive.StoredMediaRef, string, string, string) ([]byte, string, error)
@@ -75,6 +76,7 @@ func New(accountID string, host *whatsapplive.Bridge) *Adapter {
 		a.sendEditRequest = host.SendEditRequest
 		a.sendReactionRequest = host.SendReactionRequest
 		a.markReadRequest = host.MarkReadRequest
+		a.markReadRequestContext = host.MarkReadRequestContext
 		a.sendMediaRequest = host.SendMediaRequest
 		a.sendMediaRequestContext = host.SendMediaRequestContext
 		a.downloadMediaRef = host.DownloadMediaRef
@@ -315,7 +317,7 @@ var _ bridge.ReactionSender = (*Adapter)(nil)
 // MarkRead bridges the v2 read-receipt request to the already-owned whatsmeow
 // transport. Readiness is checked without constructing or connecting a client.
 func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
-	if a == nil || a.mediaReady == nil || !a.mediaReady() || a.markReadRequest == nil {
+	if a == nil || a.mediaReady == nil || !a.mediaReady() || (a.markReadRequest == nil && a.markReadRequestContext == nil) {
 		return whatsappReadPreCallFailure(
 			"whatsapp_not_connected",
 			whatsmeow.ErrNotConnected,
@@ -345,18 +347,31 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 	// the retained core refuses to name does not hold up the others: their
 	// receipts are still sent, and the refusal is reported once they are.
 	var refused error
+	var refusedIDs []string
 	for _, batch := range readReceiptBatches(req.Messages) {
 		if err := ctx.Err(); err != nil {
 			return whatsappReadPreCallFailure("whatsapp_mark_read_context_done", err)
 		}
-		err := a.markReadRequest(
-			req.Conversation.RemoteID,
-			batch.messageIDs,
-			batch.authorID,
-			req.ReadAt,
-		)
+		var err error
+		if a.markReadRequestContext != nil {
+			err = a.markReadRequestContext(
+				ctx,
+				req.Conversation.RemoteID,
+				batch.MessageIDs,
+				batch.SenderID,
+				req.ReadAt,
+			)
+		} else {
+			err = a.markReadRequest(
+				req.Conversation.RemoteID,
+				batch.MessageIDs,
+				batch.SenderID,
+				req.ReadAt,
+			)
+		}
 		if errors.Is(err, whatsapplive.ErrReadReceiptSenderUnknown) {
 			refused = err
+			refusedIDs = append(refusedIDs, batch.MessageIDs...)
 			continue
 		}
 		if err != nil {
@@ -379,34 +394,34 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			Operation:   "mark_read",
 			Fingerprint: "whatsapp_read_receipt_sender_invalid",
 			Dispatch:    bridge.DispatchNotCalled,
-			Cause:       refused,
+			Cause:       &partialWhatsAppReadError{cause: refused, remoteIDs: refusedIDs},
 		}
 	}
 	return nil
 }
 
-// readReceiptBatch is the messages of a read-receipt request that one
-// WhatsApp receipt covers: those stored with the same sender.
-type readReceiptBatch struct {
-	authorID   string
-	messageIDs []string
+type partialWhatsAppReadError struct {
+	cause     error
+	remoteIDs []string
+}
+
+func (e *partialWhatsAppReadError) Error() string { return e.cause.Error() }
+func (e *partialWhatsAppReadError) Unwrap() error { return e.cause }
+func (e *partialWhatsAppReadError) UnsupportedReadTargetIDs() []string {
+	return append([]string(nil), e.remoteIDs...)
 }
 
 // readReceiptBatches groups messages by stored sender, in the order each
 // sender first appears, keeping request order within a sender.
-func readReceiptBatches(messages []bridge.MessageRef) []readReceiptBatch {
-	var batches []readReceiptBatch
-	bySender := make(map[string]int, len(messages))
-	for _, message := range messages {
-		i, seen := bySender[message.AuthorID]
-		if !seen {
-			i = len(batches)
-			bySender[message.AuthorID] = i
-			batches = append(batches, readReceiptBatch{authorID: message.AuthorID})
+func readReceiptBatches(messages []bridge.MessageRef) []whatsapplive.ReadReceiptBatch {
+	targets := make([]whatsapplive.ReadReceiptTarget, len(messages))
+	for i, message := range messages {
+		targets[i] = whatsapplive.ReadReceiptTarget{
+			MessageID: message.RemoteID,
+			SenderID:  message.AuthorID,
 		}
-		batches[i].messageIDs = append(batches[i].messageIDs, message.RemoteID)
 	}
-	return batches
+	return whatsapplive.GroupReadReceiptBatches(targets)
 }
 
 func whatsappReadPreCallFailure(fingerprint string, cause error) bridge.OpError {

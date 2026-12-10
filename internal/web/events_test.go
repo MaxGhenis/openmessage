@@ -65,6 +65,20 @@ func TestEventSubscriberCollapsePreservesLatestStatusAndGlobalRefreshes(t *testi
 	}
 }
 
+func TestEventSubscriberCollapsePreservesReadReceiptFailed(t *testing.T) {
+	sub := newEventSubscriber()
+	sub.collapseLocked(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c1"})
+	sub.collapseLocked(StreamEvent{Type: EventTypeMessages, ConversationID: "c1"})
+	sub.collapseLocked(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c2"})
+
+	if _, ok := sub.pending[streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c1"})]; !ok {
+		t.Fatalf("collapse dropped c1 read_receipt_failed: %+v", sub.pending)
+	}
+	if _, ok := sub.pending[streamEventKey(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c2"})]; !ok {
+		t.Fatalf("collapse dropped c2 read_receipt_failed: %+v", sub.pending)
+	}
+}
+
 func TestEventBrokerRejectsNewestSubscriberAtLimit(t *testing.T) {
 	b := NewEventBroker()
 	ids := make([]int, 0, maxEventSubscribers)

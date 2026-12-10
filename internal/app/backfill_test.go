@@ -2102,3 +2102,181 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 		}
 	}
 }
+
+func TestBackfillStoreMessageMarksFromHistorySyncAndPreservesLive(t *testing.T) {
+	a := newTestApp(t, &mockGMClient{})
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-hist",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing live message must retain FromHistorySync=false when re-written by backfill.
+	if err := a.Store.UpsertMessage(&db.Message{
+		MessageID:      "m-live",
+		ConversationID: "c-hist",
+		SenderNumber:   "+15551110001",
+		Body:           "live message",
+		TimestampMS:    1000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.storeMessage(makeMsg("m-live", "c-hist", "live message", 1000))
+	a.storeMessage(makeMsg("m-hist", "c-hist", "backfill message", 2000))
+
+	liveGot, err := a.Store.GetMessageByID("m-live")
+	if err != nil {
+		t.Fatalf("GetMessageByID(m-live): %v", err)
+	}
+	if liveGot.FromHistorySync {
+		t.Fatal("pre-existing live message was overwritten to FromHistorySync=true")
+	}
+
+	histGot, err := a.Store.GetMessageByID("m-hist")
+	if err != nil {
+		t.Fatalf("GetMessageByID(m-hist): %v", err)
+	}
+	if !histGot.FromHistorySync {
+		t.Fatal("newly stored backfill message has FromHistorySync=false, want true")
+	}
+}
+
+func makeOutgoingMsg(id, convID, body string, ts int64) *gmproto.Message {
+	msg := makeMsg(id, convID, body, ts)
+	msg.SenderParticipant = &gmproto.Participant{IsMe: true}
+	return msg
+}
+
+func makeStubMsg(id, convID string, ts int64) *gmproto.Message {
+	msg := makeMsg(id, convID, "", ts)
+	msg.MessageStatus = &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE}
+	return msg
+}
+
+func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
+	t.Run("Backfill preserves offline arrivals on unread conversations only", func(t *testing.T) {
+		convGap := makeConv("c-gap", "Gap")
+		convGap.Unread = true
+		convFresh := makeConv("c-fresh", "Fresh")
+		convFresh.Unread = true
+		convRead := makeConv("c-read", "Read")
+		convRead.Unread = false
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convGap, convFresh, convRead}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				// Returned newest-first like Google Messages API.
+				"c-gap": {{
+					makeMsg("gap-m2", "c-gap", "offline 2", 3000),
+					makeMsg("gap-m1", "c-gap", "offline 1", 2000),
+					makeMsg("gap-m0", "c-gap", "prior boundary", 1000),
+				}},
+				"c-fresh": {{
+					makeStubMsg("fresh-stub", "c-fresh", 4500),
+					makeMsg("fresh-new-2", "c-fresh", "newest live", 4000),
+					makeMsg("fresh-new-1", "c-fresh", "earlier unread", 3000),
+					makeOutgoingMsg("fresh-out", "c-fresh", "my reply", 2000),
+					makeMsg("fresh-old", "c-fresh", "old pre-reply", 1000),
+				}},
+				"c-read": {{
+					makeMsg("read-m1", "c-read", "already read", 5000),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{ConversationID: "c-gap", SourcePlatform: "sms"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Store.UpsertMessage(&db.Message{
+			MessageID: "gap-m0", ConversationID: "c-gap", SenderNumber: "+15550001", Body: "prior boundary",
+			TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := a.Backfill(); err != nil {
+			t.Fatalf("Backfill(): %v", err)
+		}
+
+		wantHistory := map[string]bool{
+			"gap-m0":      true,
+			"gap-m1":      false,
+			"gap-m2":      false,
+			"fresh-old":   true,
+			"fresh-out":   true,
+			"fresh-new-1": true,
+			"fresh-new-2": false,
+			"read-m1":     true,
+		}
+		for id, want := range wantHistory {
+			got, err := a.Store.GetMessageByID(id)
+			if err != nil {
+				t.Fatalf("GetMessageByID(%q): %v", id, err)
+			}
+			if got.FromHistorySync != want {
+				t.Fatalf("message %q FromHistorySync = %v, want %v", id, got.FromHistorySync, want)
+			}
+		}
+	})
+
+	t.Run("reconcileRecentConversationMessages preserves offline arrivals above local boundary", func(t *testing.T) {
+		convUnread := makeConv("c-rec-unread", "RecUnread")
+		convUnread.Unread = true
+		convRead := makeConv("c-rec-read", "RecRead")
+		convRead.Unread = false
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convUnread, convRead}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-rec-unread": {{
+					makeMsg("rec-u2", "c-rec-unread", "offline 2", 3000),
+					makeMsg("rec-u1", "c-rec-unread", "offline 1", 2000),
+					makeMsg("rec-u0", "c-rec-unread", "local tip", 1000),
+				}},
+				"c-rec-read": {{
+					makeMsg("rec-r1", "c-rec-read", "already read", 2000),
+					makeMsg("rec-r0", "c-rec-read", "local tip", 1000),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		for _, pair := range []struct {
+			convID string
+			msgID  string
+		}{
+			{"c-rec-unread", "rec-u0"},
+			{"c-rec-read", "rec-r0"},
+		} {
+			_ = a.Store.UpsertConversation(&db.Conversation{ConversationID: pair.convID, SourcePlatform: "sms"})
+			_ = a.Store.UpsertMessage(&db.Message{
+				MessageID: pair.msgID, ConversationID: pair.convID, SenderNumber: "+15550002", Body: "local tip",
+				TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true,
+			})
+		}
+
+		a.reconcileRecentConversations("reconnect")
+
+		wantHistory := map[string]bool{
+			"rec-u0": true,
+			"rec-u1": false,
+			"rec-u2": false,
+			"rec-r0": true,
+			"rec-r1": true,
+		}
+		for id, want := range wantHistory {
+			got, err := a.Store.GetMessageByID(id)
+			if err != nil {
+				t.Fatalf("GetMessageByID(%q): %v", id, err)
+			}
+			if got.FromHistorySync != want {
+				t.Fatalf("reconciled message %q FromHistorySync = %v, want %v", id, got.FromHistorySync, want)
+			}
+		}
+	})
+}

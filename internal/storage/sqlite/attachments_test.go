@@ -322,8 +322,8 @@ func openAttachmentTestRepository(t *testing.T) (*Store, *AttachmentRepository) 
 		}
 	})
 
-	if len(embeddedMigrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
+	if len(embeddedMigrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 3)

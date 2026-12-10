@@ -528,9 +528,18 @@ func (a *v1API) listPending(w http.ResponseWriter, r *http.Request) {
 	if !a.enabled(w) || !a.serviceAvailable(w) {
 		return
 	}
+	var kinds []sqlite.OutboxKind
+	if r.URL.Query().Get("include_reads") != "1" {
+		kinds = []sqlite.OutboxKind{
+			sqlite.OutboxKindText,
+			sqlite.OutboxKindMedia,
+			sqlite.OutboxKindReaction,
+		}
+	}
 	deliveries, err := a.v2.Service.ListPending(r.Context(), messaging.ListPendingQuery{
 		AccountID:      strings.TrimSpace(r.URL.Query().Get("account_id")),
 		ConversationID: strings.TrimSpace(r.URL.Query().Get("conversation_id")),
+		Kinds:          kinds,
 		Limit:          queryIntClamped(r, "limit", 100, 500),
 	})
 	if err != nil {

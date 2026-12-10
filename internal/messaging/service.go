@@ -39,6 +39,7 @@ const (
 type ListPendingQuery struct {
 	AccountID      string
 	ConversationID string
+	Kinds          []sqlite.OutboxKind
 	Limit          int
 }
 
@@ -88,6 +89,12 @@ type MessageService struct {
 	recoveryFailures       failureRecord[FailedRecovery]
 
 	wake chan struct{}
+
+	readEnabledMu     sync.RWMutex
+	readEnabledFn     func() bool
+	readCallCancelMu  sync.Mutex
+	readCallCancelSeq uint64
+	readCallCancels   map[uint64]context.CancelCauseFunc
 
 	changeMu sync.Mutex
 	changed  chan struct{}
@@ -165,6 +172,87 @@ func (s *MessageService) SetStoredEchoRecheck(enabled bool) {
 		return
 	}
 	s.skipStoredEchoRecheck = !enabled
+}
+
+// SetReadReceiptsEnabledCheck configures a fail-closed check consulted before
+// dispatching outbox read receipts.
+func (s *MessageService) SetReadReceiptsEnabledCheck(check func() bool) {
+	if s == nil {
+		return
+	}
+	s.readEnabledMu.Lock()
+	s.readEnabledFn = check
+	s.readEnabledMu.Unlock()
+}
+
+func (s *MessageService) isReadReceiptsEnabled() bool {
+	if s == nil {
+		return true
+	}
+	s.readEnabledMu.RLock()
+	fn := s.readEnabledFn
+	s.readEnabledMu.RUnlock()
+	if fn == nil {
+		return true
+	}
+	return fn()
+}
+
+func (s *MessageService) registerReadCallCancel(cancel context.CancelCauseFunc) uint64 {
+	s.readCallCancelMu.Lock()
+	defer s.readCallCancelMu.Unlock()
+	s.readCallCancelSeq++
+	id := s.readCallCancelSeq
+	if s.readCallCancels == nil {
+		s.readCallCancels = make(map[uint64]context.CancelCauseFunc)
+	}
+	s.readCallCancels[id] = cancel
+	return id
+}
+
+func (s *MessageService) unregisterReadCallCancel(id uint64) {
+	s.readCallCancelMu.Lock()
+	delete(s.readCallCancels, id)
+	s.readCallCancelMu.Unlock()
+}
+
+func (s *MessageService) cancelActiveReadCalls() {
+	s.readCallCancelMu.Lock()
+	cancels := make([]context.CancelCauseFunc, 0, len(s.readCallCancels))
+	for _, cancel := range s.readCallCancels {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+	}
+	s.readCallCancelMu.Unlock()
+	for _, cancel := range cancels {
+		cancel(bridge.ErrReadReceiptPausedCancel)
+	}
+}
+
+// CancelPendingReadReceipts advances the durable read-receipt pause
+// generation, cancels any queued/un-dispatched read-receipt outbox items, and
+// aborts any currently running read-receipt transport calls.
+func (s *MessageService) CancelPendingReadReceipts(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.cancelActiveReadCalls()
+	if s.outbox == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, n, err := s.outbox.PauseReadReceipts(ctx)
+	s.cancelActiveReadCalls()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		s.signalChange()
+	}
+	return nil
 }
 
 // SendText atomically creates an optimistic outgoing message and its durable
@@ -597,6 +685,173 @@ func (s *MessageService) MarkRead(
 	return submission, nil
 }
 
+// MarkReadBatch atomically records durable outbound read-receipt intents for
+// TargetMessageIDs (in chronological order) and advances the device cursor once
+// to the batch watermark (CursorAt, or the newest target's OccurredAtMS).
+func (s *MessageService) MarkReadBatch(
+	ctx context.Context,
+	cmd MarkReadBatchCommand,
+) ([]Submission, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("mark read batch: context is nil")
+	}
+	if err := validateMarkReadCommand(MarkReadCommand{
+		CommonCommand:     cmd.CommonCommand,
+		DeviceID:          cmd.DeviceID,
+		LastReadMessageID: firstOrEmpty(cmd.TargetMessageIDs),
+		LastReadAt:        cmd.ReadAt,
+	}); err != nil {
+		return nil, err
+	}
+	if !cmd.CursorAt.IsZero() && cmd.CursorAt.UnixMilli() <= 0 {
+		return nil, fmt.Errorf("%w: cursor Unix time is not positive", ErrInvalidCommand)
+	}
+	if !s.bridges.Capabilities(cmd.AccountID).ReadReceipts {
+		return nil, ErrUnsupported
+	}
+
+	conversation, err := s.store.GetConversation(cmd.ConversationID)
+	if err != nil {
+		return nil, fmt.Errorf("mark read batch: read conversation: %w", err)
+	}
+	if conversation.AccountID != cmd.AccountID {
+		return nil, fmt.Errorf(
+			"%w: conversation %q belongs to account %q, not %q",
+			ErrInvalidCommand,
+			cmd.ConversationID,
+			conversation.AccountID,
+			cmd.AccountID,
+		)
+	}
+	device, err := s.store.GetDevice(cmd.DeviceID)
+	if err != nil {
+		return nil, fmt.Errorf("mark read batch: read device: %w", err)
+	}
+	if device.AccountID != cmd.AccountID {
+		return nil, fmt.Errorf(
+			"%w: device %q belongs to account %q, not %q",
+			ErrInvalidCommand,
+			cmd.DeviceID,
+			device.AccountID,
+			cmd.AccountID,
+		)
+	}
+
+	var latestOccurredAtMS int64
+	var lastTargetID string
+	targets := make([]sqlite.Message, 0, len(cmd.TargetMessageIDs))
+	for _, msgID := range cmd.TargetMessageIDs {
+		msgID = strings.TrimSpace(msgID)
+		if msgID == "" {
+			return nil, fmt.Errorf("%w: target message ID is empty", ErrInvalidCommand)
+		}
+		target, err := s.messages.GetMessage(ctx, msgID)
+		if err != nil {
+			return nil, fmt.Errorf("mark read batch: read cursor target %q: %w", msgID, err)
+		}
+		if target.AccountID != cmd.AccountID || target.ConversationID != cmd.ConversationID {
+			return nil, fmt.Errorf(
+				"%w: read cursor target %q is outside conversation %q",
+				ErrInvalidCommand,
+				msgID,
+				cmd.ConversationID,
+			)
+		}
+		targets = append(targets, target)
+		if target.OccurredAtMS >= latestOccurredAtMS {
+			latestOccurredAtMS = target.OccurredAtMS
+			lastTargetID = target.MessageID
+		}
+	}
+
+	now := s.clock.Now()
+	if cmd.ReadAt.IsZero() {
+		cmd.ReadAt = now
+	}
+	cursorAtMS := latestOccurredAtMS
+	if !cmd.CursorAt.IsZero() {
+		cursorAtMS = cmd.CursorAt.UnixMilli()
+	}
+	scheduledFor := cmd.NotBefore
+	if scheduledFor.IsZero() {
+		scheduledFor = now
+	}
+
+	entries := make([]sqlite.ReadReceiptBatchEntry, 0, len(targets))
+	for _, target := range targets {
+		outboxID, _, requestID, err := s.newSubmissionIDs()
+		if err != nil {
+			return nil, err
+		}
+		payloadHash, err := readPayloadHash(cmd.DeviceID, target.MessageID)
+		if err != nil {
+			return nil, fmt.Errorf("mark read batch: hash payload: %w", err)
+		}
+		idempotencyKey := cmd.IdempotencyKey + ":" + target.MessageID
+		entries = append(entries, sqlite.ReadReceiptBatchEntry{
+			Item: sqlite.NewOutboxItem{
+				OutboxID:           outboxID,
+				AccountID:          cmd.AccountID,
+				ConversationID:     cmd.ConversationID,
+				Kind:               sqlite.OutboxKindRead,
+				IdempotencyKey:     idempotencyKey,
+				PayloadHash:        payloadHash,
+				Operation:          readOperation,
+				TransportRequestID: requestID,
+				ScheduledFor:       scheduledFor,
+			},
+			Receipt: sqlite.OutboxReadReceipt{
+				DeviceID:          cmd.DeviceID,
+				LastReadMessageID: target.MessageID,
+				ReadAtMS:          cmd.ReadAt.UnixMilli(),
+			},
+		})
+	}
+
+	rows, dispositions, err := s.outbox.EnqueueReadReceiptsBatchAtGeneration(ctx, entries, sqlite.ReadCursor{
+		AccountID:         cmd.AccountID,
+		DeviceID:          cmd.DeviceID,
+		ConversationID:    cmd.ConversationID,
+		LastReadMessageID: &lastTargetID,
+		LastReadAtMS:      cursorAtMS,
+		LastReadRowID:     cmd.CursorLastReadRowID,
+		UpdatedAtMS:       now.UnixMilli(),
+	}, cmd.ExpectedPauseGeneration)
+	if err != nil {
+		return nil, mapEnqueueError("mark read batch", err)
+	}
+
+	submissions := make([]Submission, len(rows))
+	anyInserted := false
+	for i := range rows {
+		submissions[i] = submissionFromItem(rows[i], dispositions[i])
+		if dispositions[i] == sqlite.EnqueueInserted {
+			anyInserted = true
+		}
+	}
+	if anyInserted {
+		s.signalChange()
+		s.signalWake()
+	}
+	return submissions, nil
+}
+
+// HasReadReceiptForMessage reports whether an outbox_read_receipts entry
+// already exists for deviceID and messageID.
+func (s *MessageService) HasReadReceiptForMessage(ctx context.Context, deviceID, messageID string) (bool, error) {
+	if s == nil || s.outbox == nil {
+		return false, nil
+	}
+	return s.outbox.HasOutboxReadReceiptForMessage(ctx, deviceID, messageID)
+}
+
+func firstOrEmpty(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
 // Get returns the current durable delivery state.
 func (s *MessageService) Get(ctx context.Context, outboxID string) (Delivery, error) {
 	if ctx == nil {
@@ -630,6 +885,7 @@ func (s *MessageService) ListPending(
 	rows, err := s.outbox.ListPending(ctx, sqlite.ListPendingParams{
 		AccountID:      q.AccountID,
 		ConversationID: q.ConversationID,
+		Kinds:          q.Kinds,
 		Limit:          q.Limit,
 	})
 	if err != nil {

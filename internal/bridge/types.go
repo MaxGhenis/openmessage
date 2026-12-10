@@ -73,6 +73,7 @@ type MessageEvent struct {
 	Attachments          []Attachment
 	ReplyToRemoteID      string
 	OccurredAt           time.Time
+	HistorySync          bool
 }
 
 type MessageMutationEvent struct {

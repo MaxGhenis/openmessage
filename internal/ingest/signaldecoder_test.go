@@ -1201,3 +1201,357 @@ func migratedSignalMessageKeys(
 	}
 	return remoteMessageID, messageID
 }
+
+func TestSignalSyncReadMessagesDecodedAndAdvancingGroupAndDirectCursors(t *testing.T) {
+	line := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":        signalSelf,
+			"timestamp":     1700000005000,
+			"typingMessage": map[string]any{"action": "STARTED", "timestamp": 1700000005000},
+			"syncMessage": map[string]any{
+				"readMessages": []map[string]any{
+					{"senderNumber": "+15551112222", "senderUuid": "uuid-peer-1", "timestamp": 1700000001000},
+					{"senderNumber": "+15553334444", "timestamp": 1700000002000},
+				},
+			},
+		},
+	})
+
+	// Envelope carrying typingMessage + syncMessage.readMessages must stay durable.
+	record := mustBuildSignalRecord(t, line)
+	events, err := NewSignalDecoder().Decode(context.Background(), record)
+	if err != nil {
+		t.Fatalf("Decode(readMessages): %v", err)
+	}
+	if len(events) != 2 || events[0].Kind != bridge.EventReceipt || !events[0].Receipt.Actor.IsSelf || events[0].Receipt.Status != "read" {
+		t.Fatalf("events = %+v, want 2 self read ReceiptEvents", events)
+	}
+
+	// End-to-end Worker advance for both a 1:1 thread and a Signal group thread.
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-sig-read.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.UnixMilli(1700000005000)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   signalDecoderAccountID,
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: now.UnixMilli(),
+		UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDevice(sqlite.Device{
+		DeviceID:    v2keys.LocalInstallationDeviceID(signalDecoderAccountID),
+		AccountID:   signalDecoderAccountID,
+		Kind:        sqlite.DeviceKindLocalInstallation,
+		State:       sqlite.DeviceStateActive,
+		IsCurrent:   true,
+		CreatedAtMS: now.UnixMilli(),
+		UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedSignalConversation(t, store, "conv-sig-dm", "signal:+15551112222")
+	seedSignalConversation(t, store, "conv-sig-grp", "signal-group:group-abc")
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "id-grp-sender",
+		AccountID:      signalDecoderAccountID,
+		Kind:           sqlite.IdentityKind("e164"),
+		RawValue:       "+15553334444",
+		CanonicalValue: "+15553334444",
+		MetadataJSON:   "{}",
+		CreatedAtMS:    now.UnixMilli(),
+		UpdatedAtMS:    now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgRepo, err := sqlite.NewMessageRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	dmRemote := v2keys.SignalIncomingSourceID("signal:+15551112222", "+15551112222", 1700000001000)
+	grpRemote := v2keys.SignalIncomingSourceID("signal-group:group-abc", "+15553334444", 1700000002000)
+	senderID := "id-grp-sender"
+	for _, msg := range []sqlite.Message{
+		{MessageID: "msg-sig-dm", ConversationID: "conv-sig-dm", AccountID: signalDecoderAccountID, RemoteMessageID: dmRemote, Direction: sqlite.MessageDirectionIncoming, Body: "dm", State: sqlite.MessageStateActive, OccurredAtMS: 1700000001000},
+		{MessageID: "msg-sig-grp", ConversationID: "conv-sig-grp", AccountID: signalDecoderAccountID, RemoteMessageID: grpRemote, SenderIdentityID: &senderID, Direction: sqlite.MessageDirectionIncoming, Body: "grp", State: sqlite.MessageStateActive, OccurredAtMS: 1700000002000},
+	} {
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reactRepo, err := sqlite.NewReactionRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  msgRepo,
+		Reactions: reactRepo,
+		Logger:    zerolog.Nop(),
+		Now:       func() time.Time { return now },
+		Decoders: []DecoderRegistration{{
+			Codec:    SignalJSONRPCCodec,
+			Platform: bridge.PlatformSignal,
+			Decoder:  NewSignalDecoder(),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const inboxID = "inbox-sig-read-1"
+	if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID:      inboxID,
+		AccountID:    record.AccountID,
+		Generation:   int64(record.Generation),
+		DedupeKey:    record.DedupeKey,
+		Codec:        record.Codec,
+		CodecVersion: int64(record.CodecVersion),
+		Payload:      record.Payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.processRecord(context.Background(), inboxID, record); err != nil {
+		t.Fatalf("processRecord(): %v", err)
+	}
+	devID := v2keys.LocalInstallationDeviceID(signalDecoderAccountID)
+	dmCursor, err := store.GetReadCursor(devID, "conv-sig-dm")
+	if err != nil || dmCursor.LastReadAtMS != 1700000001000 || dmCursor.LastReadMessageID == nil || *dmCursor.LastReadMessageID != "msg-sig-dm" {
+		t.Fatalf("dmCursor = %+v, err=%v; want 1700000001000 / msg-sig-dm", dmCursor, err)
+	}
+	grpCursor, err := store.GetReadCursor(devID, "conv-sig-grp")
+	if err != nil || grpCursor.LastReadAtMS != 1700000002000 || grpCursor.LastReadMessageID == nil || *grpCursor.LastReadMessageID != "msg-sig-grp" {
+		t.Fatalf("grpCursor = %+v, err=%v; want 1700000002000 / msg-sig-grp", grpCursor, err)
+	}
+}
+
+func TestSignalSelfReadOlderBehindEarlierNewerLiveMessageClampsPrefix(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-sig-prefix.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.UnixMilli(1700000005000)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: signalDecoderAccountID, BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDevice(sqlite.Device{
+		DeviceID: v2keys.LocalInstallationDeviceID(signalDecoderAccountID), AccountID: signalDecoderAccountID,
+		Kind: sqlite.DeviceKindLocalInstallation, State: sqlite.DeviceStateActive, IsCurrent: true,
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedSignalConversation(t, store, "conv-sig-skew", "signal:+15551119999")
+	msgRepo, err := sqlite.NewMessageRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Newer timestamp inserted FIRST (lower rowid), older timestamp inserted SECOND (higher rowid).
+	for _, msg := range []sqlite.Message{
+		{
+			MessageID: "msg-newer-first", ConversationID: "conv-sig-skew", AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551119999", "+15551119999", 1700000002000),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "newer first", State: sqlite.MessageStateActive, OccurredAtMS: 1700000002000,
+		},
+		{
+			MessageID: "msg-older-second", ConversationID: "conv-sig-skew", AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551119999", "+15551119999", 1700000001000),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "older second", State: sqlite.MessageStateActive, OccurredAtMS: 1700000001000,
+		},
+	} {
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reactRepo, err := sqlite.NewReactionRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store: store, Messages: msgRepo, Reactions: reactRepo, Logger: zerolog.Nop(),
+		Now:      func() time.Time { return now },
+		Decoders: []DecoderRegistration{{Codec: SignalJSONRPCCodec, Platform: bridge.PlatformSignal, Decoder: NewSignalDecoder()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := mustSignalJSON(t, map[string]any{
+		"account": signalSelf,
+		"envelope": map[string]any{
+			"source":    signalSelf,
+			"timestamp": 1700000005000,
+			"syncMessage": map[string]any{
+				"readMessages": []map[string]any{
+					{"senderNumber": "+15551119999", "timestamp": 1700000001000},
+				},
+			},
+		},
+	})
+	rec := mustBuildSignalRecord(t, line)
+	const inboxID = "inbox-sig-prefix"
+	if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+		InboxID: inboxID, AccountID: rec.AccountID, Generation: int64(rec.Generation),
+		DedupeKey: rec.DedupeKey, Codec: rec.Codec, CodecVersion: int64(rec.CodecVersion), Payload: rec.Payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.processRecord(context.Background(), inboxID, rec); err != nil {
+		t.Fatal(err)
+	}
+	devID := v2keys.LocalInstallationDeviceID(signalDecoderAccountID)
+	cur, err := store.GetReadCursor(devID, "conv-sig-skew")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowIDs, err := msgRepo.GetMessageRowIDs(context.Background(), []string{"msg-newer-first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newerSeq := rowIDs["msg-newer-first"]
+	if newerSeq <= 0 {
+		t.Fatalf("newerSeq = %d, want > 0", newerSeq)
+	}
+	if cur.LastReadAtMS != 1700000001000 || cur.LastReadRowID >= newerSeq || cur.LastReadMessageID == nil || *cur.LastReadMessageID != "msg-older-second" {
+		t.Fatalf("clamped prefix cursor = %+v (newerSeq=%d), want LastReadAtMS=1700000001000, LastReadRowID < %d, LastReadMessageID=msg-older-second", cur, newerSeq, newerSeq)
+	}
+}
+
+func TestSignalSelfReadBackdatedGapAndMultipleClampedIDs(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-sig-r5.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.UnixMilli(1700000006000)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID: signalDecoderAccountID, BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	devID := v2keys.LocalInstallationDeviceID(signalDecoderAccountID)
+	if err := store.UpsertDevice(sqlite.Device{
+		DeviceID: devID, AccountID: signalDecoderAccountID,
+		Kind: sqlite.DeviceKindLocalInstallation, State: sqlite.DeviceStateActive, IsCurrent: true,
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "conv-sig-r5"
+	seedSignalConversation(t, store, convID, "signal:+15551118888")
+	msgRepo, err := sqlite.NewMessageRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []sqlite.Message{
+		{
+			MessageID: "msg-r5-anchor", ConversationID: convID, AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551118888", "+15551118888", 1700000005000),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "anchor", State: sqlite.MessageStateActive, OccurredAtMS: 1700000005000,
+		},
+		{
+			MessageID: "msg-r5-gap", ConversationID: convID, AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551118888", "+15551118888", 1700000003000),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "backdated unread gap", State: sqlite.MessageStateActive, OccurredAtMS: 1700000003000,
+		},
+		{
+			MessageID: "msg-r5-clamp-1", ConversationID: convID, AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551118888", "+15551118888", 1700000002000),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "clamp 1", State: sqlite.MessageStateActive, OccurredAtMS: 1700000002000,
+		},
+		{
+			MessageID: "msg-r5-clamp-2", ConversationID: convID, AccountID: signalDecoderAccountID,
+			RemoteMessageID: v2keys.SignalIncomingSourceID("signal:+15551118888", "+15551118888", 1700000001500),
+			Direction:       sqlite.MessageDirectionIncoming, Body: "clamp 2", State: sqlite.MessageStateActive, OccurredAtMS: 1700000001500,
+		},
+	} {
+		if err := msgRepo.ImportMessage(context.Background(), sqlite.MessageProjection{Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seqs, err := msgRepo.GetMessageRowIDs(context.Background(), []string{"msg-r5-anchor", "msg-r5-gap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorID := "msg-r5-anchor"
+	if err := store.UpsertReadCursor(sqlite.ReadCursor{
+		AccountID: signalDecoderAccountID, DeviceID: devID, ConversationID: convID,
+		LastReadMessageID: &anchorID, LastReadAtMS: 1700000005000, LastReadRowID: seqs["msg-r5-anchor"],
+		UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reactRepo, err := sqlite.NewReactionRepository(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store: store, Messages: msgRepo, Reactions: reactRepo, Logger: zerolog.Nop(),
+		Now:      func() time.Time { return now },
+		Decoders: []DecoderRegistration{{Codec: SignalJSONRPCCodec, Platform: bridge.PlatformSignal, Decoder: NewSignalDecoder()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendSelfRead := func(inboxID string, targetTS int64) {
+		t.Helper()
+		line := mustSignalJSON(t, map[string]any{
+			"account": signalSelf,
+			"envelope": map[string]any{
+				"source":    signalSelf,
+				"timestamp": now.UnixMilli(),
+				"syncMessage": map[string]any{
+					"readMessages": []map[string]any{
+						{"senderNumber": "+15551118888", "timestamp": targetTS},
+					},
+				},
+			},
+		})
+		rec := mustBuildSignalRecord(t, line)
+		if _, err := msgRepo.AppendInbox(context.Background(), sqlite.InboxRecord{
+			InboxID: inboxID, AccountID: rec.AccountID, Generation: int64(rec.Generation),
+			DedupeKey: rec.DedupeKey + "-" + inboxID, Codec: rec.Codec, CodecVersion: int64(rec.CodecVersion), Payload: rec.Payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.processRecord(context.Background(), inboxID, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Self-read 1 (ts=2000 < existing cursor ts=5000) still detects backdated msg-r5-gap (ts=3000 > 2000).
+	sendSelfRead("inbox-r5-1", 1700000002000)
+	cur1, err := store.GetReadCursor(devID, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur1.LastReadAtMS != 1700000005000 || cur1.LastReadRowID >= seqs["msg-r5-gap"] ||
+		!reflect.DeepEqual(cur1.ClampedMessageIDs, []string{"msg-r5-clamp-1"}) {
+		t.Fatalf("after self-read 1 cursor = %+v (gapSeq=%d), want LastReadAtMS=5000, LastReadRowID<%d, ClampedMessageIDs=[msg-r5-clamp-1]", cur1, seqs["msg-r5-gap"], seqs["msg-r5-gap"])
+	}
+
+	// Second clamped self-read preserves both msg-r5-clamp-1 and msg-r5-clamp-2 in ClampedMessageIDs.
+	sendSelfRead("inbox-r5-2", 1700000001500)
+	cur2, err := store.GetReadCursor(devID, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur2.LastReadAtMS != 1700000005000 || cur2.LastReadRowID >= seqs["msg-r5-gap"] ||
+		!reflect.DeepEqual(cur2.ClampedMessageIDs, []string{"msg-r5-clamp-1", "msg-r5-clamp-2"}) {
+		t.Fatalf("after self-read 2 cursor = %+v, want both clamped IDs preserved", cur2)
+	}
+}

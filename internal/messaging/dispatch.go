@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -146,9 +147,22 @@ func (s *MessageService) DispatchDue(ctx context.Context, limit int) (int, error
 
 	leases := batch.Leases
 	processed := 0
+	handled := make([]bool, len(leases))
+	releaseRemaining := func(from int) error {
+		var untouched []sqlite.Lease
+		for i := from; i < len(leases); i++ {
+			if !handled[i] {
+				untouched = append(untouched, leases[i])
+			}
+		}
+		return s.releaseUntouched(ctx, untouched)
+	}
 	for index, lease := range leases {
+		if handled[index] {
+			continue
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return processed, errors.Join(ctxErr, s.releaseUntouched(ctx, leases[index:]), stuck)
+			return processed, errors.Join(ctxErr, releaseRemaining(index), stuck)
 		}
 		if lease.LeaseExpiresAtMS != nil && *lease.LeaseExpiresAtMS <= s.clock.Now().UnixMilli() {
 			mutationCtx, cancel := s.storageMutationContext(ctx)
@@ -160,25 +174,47 @@ func (s *MessageService) DispatchDue(ctx context.Context, limit int) (int, error
 			break
 		}
 		var dispatchErr error
+		count := 1
 		switch lease.Kind {
 		case sqlite.OutboxKindText:
+			handled[index] = true
 			dispatchErr = s.dispatchTextLease(ctx, lease)
 		case sqlite.OutboxKindMedia:
+			handled[index] = true
 			dispatchErr = s.dispatchMediaLease(ctx, lease)
 		case sqlite.OutboxKindReaction:
+			handled[index] = true
 			dispatchErr = s.dispatchReactionLease(ctx, lease)
 		case sqlite.OutboxKindRead:
-			dispatchErr = s.dispatchReadLease(ctx, lease)
+			readLeases := []sqlite.Lease{lease}
+			handled[index] = true
+			nowMS := s.clock.Now().UnixMilli()
+			for j := index + 1; j < len(leases); j++ {
+				if handled[j] || leases[j].Kind != sqlite.OutboxKindRead {
+					continue
+				}
+				if leases[j].AccountID != lease.AccountID || leases[j].ConversationID != lease.ConversationID {
+					continue
+				}
+				if leases[j].LeaseExpiresAtMS != nil && *leases[j].LeaseExpiresAtMS <= nowMS {
+					continue
+				}
+				handled[j] = true
+				readLeases = append(readLeases, leases[j])
+			}
+			count = len(readLeases)
+			dispatchErr = s.dispatchReadBatch(ctx, readLeases)
 		default:
+			handled[index] = true
 			dispatchErr = s.releaseUnavailable(ctx, lease.OutboxItem, fmt.Errorf(
 				"message dispatcher does not handle outbox kind %q",
 				lease.Kind,
 			))
 		}
 		if dispatchErr != nil {
-			return processed, errors.Join(dispatchErr, s.releaseUntouched(ctx, leases[index+1:]), stuck)
+			return processed, errors.Join(dispatchErr, releaseRemaining(index+1), stuck)
 		}
-		processed++
+		processed += count
 	}
 	return processed, stuck
 }
@@ -835,26 +871,52 @@ func (s *MessageService) dispatchReactionLease(ctx context.Context, outboxLease 
 	return nil
 }
 
-func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqlite.Lease) error {
-	item := outboxLease.OutboxItem
-	if item.LeaseToken == nil {
-		return fmt.Errorf("dispatch outbox item %q: storage returned no lease token", item.OutboxID)
+func (s *MessageService) dispatchReadBatch(ctx context.Context, outboxLeases []sqlite.Lease) error {
+	if len(outboxLeases) == 0 {
+		return nil
+	}
+	items := make([]sqlite.OutboxItem, 0, len(outboxLeases))
+	for _, l := range outboxLeases {
+		if l.OutboxItem.LeaseToken == nil {
+			return fmt.Errorf("dispatch outbox item %q: storage returned no lease token", l.OutboxItem.OutboxID)
+		}
+		items = append(items, l.OutboxItem)
+	}
+	primary := items[0]
+	initialPauseGen, initialGenErr := s.outbox.GetReadReceiptPauseGeneration(ctx)
+	if !s.isReadReceiptsEnabled() {
+		return s.cancelLeasedReadItems(ctx, items)
+	}
+	if initialGenErr != nil {
+		var errs []error
+		for _, item := range items {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), "load_read_receipt_pause_gen", initialGenErr, s.clock.Now().Add(s.retryDelay)); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
 	}
 
-	dispatchLease, err := s.bridges.Acquire(ctx, item.AccountID, bridge.CapabilityReadReceipts)
+	dispatchLease, err := s.bridges.Acquire(ctx, primary.AccountID, bridge.CapabilityReadReceipts)
 	if err != nil {
 		if errors.Is(err, bridge.ErrCapabilityUnavailable) &&
-			!s.bridges.Capabilities(item.AccountID).ReadReceipts {
-			return s.rejectPreCall(
-				ctx,
-				item,
-				string(bridge.FailureUnsupported),
-				"read_receipts_unsupported",
-				err,
-			)
+			!s.bridges.Capabilities(primary.AccountID).ReadReceipts {
+			var errs []error
+			for _, item := range items {
+				if e := s.rejectPreCall(ctx, item, string(bridge.FailureUnsupported), "read_receipts_unsupported", err); e != nil {
+					errs = append(errs, e)
+				}
+			}
+			return errors.Join(errs...)
 		}
-		if releaseErr := s.releaseUnavailable(ctx, item, err); releaseErr != nil {
-			return releaseErr
+		var errs []error
+		for _, item := range items {
+			if e := s.releaseUnavailable(ctx, item, err); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		if len(errs) > 0 {
+			return errors.Join(errs...)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -865,7 +927,13 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 		if dispatchLease != nil {
 			dispatchLease.Close()
 		}
-		return s.releaseUnavailable(ctx, item, bridge.ErrCapabilityUnavailable)
+		var errs []error
+		for _, item := range items {
+			if e := s.releaseUnavailable(ctx, item, bridge.ErrCapabilityUnavailable); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
 	}
 	// An abandoned transport call may still be using the lease, so once the
 	// call starts its own goroutine releases it.
@@ -876,103 +944,331 @@ func (s *MessageService) dispatchReadLease(ctx context.Context, outboxLease sqli
 		}
 	}()
 
-	receipt, err := s.outbox.GetOutboxReadReceipt(ctx, item.OutboxID)
+	conversation, err := s.store.GetConversation(primary.ConversationID)
 	if err != nil {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"load_read_receipt",
-			err,
-			s.clock.Now().Add(s.retryDelay),
-		)
+		var errs []error
+		for _, item := range items {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), "load_conversation", err, s.clock.Now().Add(s.retryDelay)); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
 	}
-	// A read receipt is not held for its target's send: it names how far the
-	// conversation is read, not one message that must exist on the platform.
-	target, _, code, err := s.targetRefForLease(ctx, item, receipt.LastReadMessageID)
-	if err != nil {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			code,
-			err,
-			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	conversation, err := s.store.GetConversation(item.ConversationID)
-	if err != nil {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"load_conversation",
-			err,
-			s.clock.Now().Add(s.retryDelay),
-		)
-	}
-	if conversation.AccountID != item.AccountID {
-		return s.markPreCallFailure(
-			ctx,
-			item,
-			string(bridge.FailureTransient),
-			"load_conversation",
-			fmt.Errorf("conversation %q belongs to account %q", item.ConversationID, conversation.AccountID),
-			s.clock.Now().Add(s.retryDelay),
-		)
+	if conversation.AccountID != primary.AccountID {
+		cause := fmt.Errorf("conversation %q belongs to account %q", primary.ConversationID, conversation.AccountID)
+		var errs []error
+		for _, item := range items {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), "load_conversation", cause, s.clock.Now().Add(s.retryDelay)); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
 	}
 	if isDisplacedRemoteConversationID(conversation.RemoteConversationID) {
-		return s.rejectPreCall(
-			ctx,
-			item,
-			string(bridge.FailureRecipientMismatch),
-			"displaced_remote_conversation",
-			fmt.Errorf("conversation %q has displaced remote binding %q", item.ConversationID, conversation.RemoteConversationID),
-		)
+		cause := fmt.Errorf("conversation %q has displaced remote binding %q", primary.ConversationID, conversation.RemoteConversationID)
+		var errs []error
+		for _, item := range items {
+			if e := s.rejectPreCall(ctx, item, string(bridge.FailureRecipientMismatch), "displaced_remote_conversation", cause); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
 	}
 
-	if handled, err := s.markTransportCalledForConversation(
-		ctx,
-		item,
-		uint64(dispatchLease.Generation),
-		conversation.RemoteConversationID,
-	); handled {
-		return err
+	conversationRef, err := s.conversationRef(conversation)
+	if err != nil {
+		cause := err
+		var errs []error
+		for _, item := range items {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), "load_roster", cause, s.clock.Now().Add(s.retryDelay)); e != nil {
+				errs = append(errs, e)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	type preparedRead struct {
+		item   sqlite.OutboxItem
+		target bridge.MessageRef
+		readAt int64
+	}
+	prepared := make([]preparedRead, 0, len(items))
+	var stalePausedItems []sqlite.OutboxItem
+	var preCallErrs []error
+	for _, item := range items {
+		receipt, err := s.outbox.GetOutboxReadReceipt(ctx, item.OutboxID)
+		if err != nil {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), "load_read_receipt", err, s.clock.Now().Add(s.retryDelay)); e != nil {
+				preCallErrs = append(preCallErrs, e)
+			}
+			continue
+		}
+		if initialGenErr == nil && receipt.PauseGeneration != initialPauseGen {
+			stalePausedItems = append(stalePausedItems, item)
+			continue
+		}
+		// A read receipt is not held for its target's send: it names how far the
+		// conversation is read, not one message that must exist on the platform.
+		target, _, code, err := s.targetRefForLease(ctx, item, receipt.LastReadMessageID)
+		if err != nil {
+			if e := s.markPreCallFailure(ctx, item, string(bridge.FailureTransient), code, err, s.clock.Now().Add(s.retryDelay)); e != nil {
+				preCallErrs = append(preCallErrs, e)
+			}
+			continue
+		}
+		prepared = append(prepared, preparedRead{
+			item:   item,
+			target: target,
+			readAt: receipt.ReadAtMS,
+		})
+	}
+	if len(stalePausedItems) > 0 {
+		if err := s.cancelLeasedReadItems(ctx, stalePausedItems); err != nil {
+			preCallErrs = append(preCallErrs, err)
+		}
+	}
+	if len(prepared) == 0 {
+		return errors.Join(preCallErrs...)
+	}
+
+	sort.SliceStable(prepared, func(i, j int) bool {
+		si, sj := prepared[i].target.SentAt.UnixMilli(), prepared[j].target.SentAt.UnixMilli()
+		if si != sj {
+			return si < sj
+		}
+		if prepared[i].readAt != prepared[j].readAt {
+			return prepared[i].readAt < prepared[j].readAt
+		}
+		return prepared[i].item.OutboxID < prepared[j].item.OutboxID
+	})
+
+	latestPauseGen, latestGenErr := s.outbox.GetReadReceiptPauseGeneration(ctx)
+	pauseChanged := initialGenErr == nil && latestGenErr == nil && latestPauseGen != initialPauseGen
+	if !s.isReadReceiptsEnabled() || pauseChanged {
+		preparedItems := make([]sqlite.OutboxItem, len(prepared))
+		for i, entry := range prepared {
+			preparedItems[i] = entry.item
+		}
+		if err := s.cancelLeasedReadItems(ctx, preparedItems); err != nil {
+			preCallErrs = append(preCallErrs, err)
+		}
+		return errors.Join(preCallErrs...)
+	}
+	if latestGenErr != nil {
+		for _, entry := range prepared {
+			if e := s.markPreCallFailure(ctx, entry.item, string(bridge.FailureTransient), "load_read_receipt_pause_gen", latestGenErr, s.clock.Now().Add(s.retryDelay)); e != nil {
+				preCallErrs = append(preCallErrs, e)
+			}
+		}
+		return errors.Join(preCallErrs...)
+	}
+	calledItems := make([]sqlite.OutboxItem, 0, len(prepared))
+	targets := make([]bridge.MessageRef, 0, len(prepared))
+	var maxReadAtMS int64
+	for _, entry := range prepared {
+		if handled, err := s.markTransportCalledForConversation(
+			ctx,
+			entry.item,
+			uint64(dispatchLease.Generation),
+			conversation.RemoteConversationID,
+		); handled {
+			if err != nil {
+				preCallErrs = append(preCallErrs, err)
+			}
+			continue
+		}
+		calledItems = append(calledItems, entry.item)
+		targets = append(targets, entry.target)
+		if entry.readAt > maxReadAtMS {
+			maxReadAtMS = entry.readAt
+		}
+	}
+	if len(calledItems) == 0 {
+		return errors.Join(preCallErrs...)
 	}
 	s.signalChange()
 
 	readRequest := bridge.ReadReceiptRequest{
-		AccountID: item.AccountID,
-		Conversation: bridge.ConversationRef{
-			RemoteID: conversation.RemoteConversationID,
-		},
-		Messages: []bridge.MessageRef{target},
-		ReadAt:   time.UnixMilli(receipt.ReadAtMS),
+		AccountID:    calledItems[0].AccountID,
+		Conversation: conversationRef,
+		Messages:     targets,
+		ReadAt:       time.UnixMilli(maxReadAtMS),
 	}
 	closeLease = false
-	_, sendErr := callTransport(s, ctx, item, readOperation, s.transportTimeout,
+	_, sendErr := callTransport(s, ctx, calledItems[0], readOperation, s.transportTimeout,
 		func(callCtx context.Context) (struct{}, error) {
 			defer dispatchLease.Close()
-			return struct{}{}, dispatchLease.ReadReceipt.MarkRead(callCtx, readRequest)
+			readCtx, cancelRead := context.WithCancelCause(callCtx)
+			cancelID := s.registerReadCallCancel(cancelRead)
+			defer func() {
+				s.unregisterReadCallCancel(cancelID)
+				cancelRead(nil)
+			}()
+			postGen, postGenErr := s.outbox.GetReadReceiptPauseGeneration(readCtx)
+			if !s.isReadReceiptsEnabled() || initialGenErr != nil || postGenErr != nil || postGen != initialPauseGen {
+				cancelRead(bridge.ErrReadReceiptPausedCancel)
+			}
+			return struct{}{}, dispatchLease.ReadReceipt.MarkRead(readCtx, readRequest)
 		})
 	mutationCtx, cancel := s.storageMutationContext(ctx)
 	defer cancel()
 	if sendErr != nil {
-		return s.recordSendError(mutationCtx, item, sendErr, readOperation)
+		postGen, postGenErr := s.outbox.GetReadReceiptPauseGeneration(mutationCtx)
+		if !s.isReadReceiptsEnabled() || (initialGenErr == nil && postGenErr == nil && postGen != initialPauseGen) {
+			for _, item := range calledItems {
+				if e := s.rejectPausedReadItem(mutationCtx, item, sendErr); e != nil {
+					preCallErrs = append(preCallErrs, e)
+				}
+			}
+			return errors.Join(preCallErrs...)
+		}
+		if len(calledItems) > 1 {
+			if isolated, err := s.settlePartialUnsupportedReadBatch(mutationCtx, calledItems, targets, sendErr); isolated {
+				if err != nil {
+					preCallErrs = append(preCallErrs, err)
+				}
+				return errors.Join(preCallErrs...)
+			}
+		}
+		for _, item := range calledItems {
+			if e := s.recordSendError(mutationCtx, item, sendErr, readOperation); e != nil {
+				preCallErrs = append(preCallErrs, e)
+			}
+		}
+		return errors.Join(preCallErrs...)
 	}
-	if err := s.outbox.ConfirmWithoutResult(
-		mutationCtx,
-		item.OutboxID,
-		*item.LeaseToken,
-	); err != nil {
-		return fmt.Errorf(
-			"dispatch outbox item %q: confirm read without result: %w",
+	for _, item := range calledItems {
+		if err := s.outbox.ConfirmWithoutResult(
+			mutationCtx,
 			item.OutboxID,
-			err,
-		)
+			*item.LeaseToken,
+		); err != nil {
+			preCallErrs = append(preCallErrs, fmt.Errorf(
+				"dispatch outbox item %q: confirm read without result: %w",
+				item.OutboxID,
+				err,
+			))
+		}
+	}
+	s.signalChange()
+	return errors.Join(preCallErrs...)
+}
+
+func (s *MessageService) cancelLeasedReadItems(ctx context.Context, items []sqlite.OutboxItem) error {
+	mutationCtx, cancel := s.storageMutationContext(ctx)
+	defer cancel()
+	var errs []error
+	canceledAny := false
+	for _, item := range items {
+		if item.LeaseToken == nil {
+			errs = append(errs, fmt.Errorf("cancel leased read item %q: lease token is missing", item.OutboxID))
+			continue
+		}
+		if err := s.outbox.CancelLeased(mutationCtx, item.OutboxID, *item.LeaseToken); err != nil {
+			errs = append(errs, fmt.Errorf("cancel leased read item %q: %w", item.OutboxID, err))
+			continue
+		}
+		canceledAny = true
+	}
+	if canceledAny {
+		s.signalChange()
+	}
+	return errors.Join(errs...)
+}
+
+func (s *MessageService) rejectPausedReadItem(ctx context.Context, item sqlite.OutboxItem, sendErr error) error {
+	opErr, classified := asOpError(sendErr)
+	if classified && opErr.Dispatch == bridge.DispatchUncertain {
+		return s.markSendUncertain(ctx, item, "paused", "read_receipts_disabled", sendErr)
+	}
+	if item.LeaseToken == nil {
+		return fmt.Errorf("reject paused read item %q: lease token is missing", item.OutboxID)
+	}
+	if err := s.outbox.Reject(ctx, item.OutboxID, *item.LeaseToken, "paused", "read_receipts_disabled", "outbound read receipts disabled"); err != nil {
+		return fmt.Errorf("reject paused read item %q: %w", item.OutboxID, err)
 	}
 	s.signalChange()
 	return nil
+}
+
+type unsupportedReadTargetsError interface {
+	UnsupportedReadTargetIDs() []string
+}
+
+func (s *MessageService) settlePartialUnsupportedReadBatch(
+	ctx context.Context,
+	calledItems []sqlite.OutboxItem,
+	targets []bridge.MessageRef,
+	sendErr error,
+) (bool, error) {
+	opErr, classified := asOpError(sendErr)
+	if !classified {
+		return false, nil
+	}
+	var partial unsupportedReadTargetsError
+	if !errors.As(sendErr, &partial) {
+		return false, nil
+	}
+	unsupportedIDs := partial.UnsupportedReadTargetIDs()
+	if len(unsupportedIDs) == 0 {
+		return false, nil
+	}
+	unsupportedSet := make(map[string]struct{}, len(unsupportedIDs))
+	for _, id := range unsupportedIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			unsupportedSet[trimmed] = struct{}{}
+		}
+	}
+	if len(unsupportedSet) == 0 {
+		return false, nil
+	}
+	matchedAny := false
+	for i := range calledItems {
+		if _, isUnsupported := unsupportedSet[strings.TrimSpace(targets[i].RemoteID)]; isUnsupported {
+			matchedAny = true
+			break
+		}
+	}
+	if !matchedAny {
+		return false, nil
+	}
+
+	fingerprint := opErr.Fingerprint
+	if opErr.Class != bridge.FailureUnsupported || fingerprint == "" {
+		fingerprint = "signal_read_receipt_target_unsupported"
+	}
+	singleUnsupportedErr := bridge.OpError{
+		Class:       bridge.FailureUnsupported,
+		Operation:   opErr.Operation,
+		Fingerprint: fingerprint,
+		Dispatch:    bridge.DispatchNotCalled,
+		Cause:       opErr.Cause,
+	}
+	var errs []error
+	for i, item := range calledItems {
+		remoteID := strings.TrimSpace(targets[i].RemoteID)
+		if _, isUnsupported := unsupportedSet[remoteID]; isUnsupported {
+			if e := s.recordSendError(ctx, item, singleUnsupportedErr, readOperation); e != nil {
+				errs = append(errs, e)
+			}
+			continue
+		}
+		if opErr.Class != bridge.FailureUnsupported {
+			if e := s.recordSendError(ctx, item, sendErr, readOperation); e != nil {
+				errs = append(errs, e)
+			}
+			continue
+		}
+		if e := s.outbox.ConfirmWithoutResult(ctx, item.OutboxID, *item.LeaseToken); e != nil {
+			errs = append(errs, fmt.Errorf(
+				"dispatch outbox item %q: confirm read without result: %w",
+				item.OutboxID,
+				e,
+			))
+		}
+	}
+	s.signalChange()
+	return true, errors.Join(errs...)
 }
 
 // targetRefForLease describes the message a reaction or read receipt names.

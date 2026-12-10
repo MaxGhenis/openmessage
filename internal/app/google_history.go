@@ -135,6 +135,15 @@ func (c *googleCatchUp) storeMessage(
 	conversation *gmproto.Conversation,
 	message *gmproto.Message,
 ) {
+	c.storeMessageWithHistoryFlag(conversationID, conversation, message, true)
+}
+
+func (c *googleCatchUp) storeMessageWithHistoryFlag(
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	fromHistorySync bool,
+) {
 	if c.closed {
 		return
 	}
@@ -144,7 +153,7 @@ func (c *googleCatchUp) storeMessage(
 			return
 		}
 	}
-	c.app.storeMessage(message)
+	c.app.storeMessageWithHistoryFlag(message, fromHistorySync)
 }
 
 func (c *googleCatchUp) record(err error) {

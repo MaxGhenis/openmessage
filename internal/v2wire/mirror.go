@@ -414,6 +414,7 @@ func MirrorReplyTarget(
 			Direction:       direction,
 			Body:            target.Body,
 			State:           sqlite.MessageStateActive,
+			FromHistorySync: true,
 			OccurredAtMS:    target.TimestampMS,
 		},
 	}); err != nil {
@@ -541,8 +542,21 @@ func localDeviceID(accountID string) string {
 // devices_current_local_uq rejects a second current one, so the mirror must
 // not assume localDeviceID.
 func ensureLocalDevice(v2 *sqlite.Store, accountID string, nowMS int64) (string, error) {
-	device, err := v2.EnsureLocalInstallationDevice(context.Background(), sqlite.Device{
-		DeviceID:    localDeviceID(accountID),
+	return resolveOrEnsureLocalDevice(context.Background(), v2, accountID, localDeviceID(accountID), nowMS)
+}
+
+func resolveOrEnsureLocalDevice(
+	ctx context.Context,
+	v2 *sqlite.Store,
+	accountID string,
+	fallbackDeviceID string,
+	nowMS int64,
+) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	device, err := v2.EnsureLocalInstallationDevice(ctx, sqlite.Device{
+		DeviceID:    fallbackDeviceID,
 		AccountID:   accountID,
 		Kind:        sqlite.DeviceKindLocalInstallation,
 		DisplayName: "OpenMessage",

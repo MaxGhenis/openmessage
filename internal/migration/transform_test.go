@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 14 || len(report.Target.MigrationChecksums) != 14 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 14 with 14 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -1158,6 +1158,78 @@ func TestTransformToleratesMalformedSignalMedia(t *testing.T) {
 	// Attachments were dropped (no pending row with a ref), not fabricated.
 	if got := mustQueryInt64(t, target, `SELECT COUNT(*) FROM message_attachments WHERE remote_ref != x''`); got != 0 {
 		t.Fatalf("attachment rows with a ref = %d, want 0 (unresolvable)", got)
+	}
+}
+
+func TestTransformLegacyWithoutFromHistorySyncPreservesUnreadAcrossPlatforms(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	base := int64(1_700_000_000_000)
+	for _, conv := range []*legacydb.Conversation{
+		{
+			ConversationID: "sms-unread", Name: "SMS Peer", SourcePlatform: "sms", UnreadCount: 1,
+			Participants: `[{"name":"SMS Peer","number":"+16505550111"}]`, LastMessageTS: base + 2_000,
+		},
+		{
+			ConversationID: "signal:+16505550222", Name: "Signal Peer", SourcePlatform: "signal", UnreadCount: 2,
+			Participants: `[{"name":"Signal Peer","number":"+16505550222"}]`, LastMessageTS: base + 3_000,
+		},
+		{
+			ConversationID: "whatsapp:16505550333@s.whatsapp.net", Name: "WA Peer", SourcePlatform: "whatsapp", UnreadCount: 1,
+			Participants: `[{"name":"WA Peer","number":"16505550333@s.whatsapp.net"}]`, LastMessageTS: base + 2_000,
+		},
+	} {
+		mustNoError(t, store.UpsertConversation(conv))
+	}
+	for _, msg := range []*legacydb.Message{
+		{MessageID: "sms-read", ConversationID: "sms-unread", SenderNumber: "+16505550111", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "sms"},
+		{MessageID: "sms-unread-1", ConversationID: "sms-unread", SenderNumber: "+16505550111", Body: "new", TimestampMS: base + 2_000, SourcePlatform: "sms"},
+		{MessageID: "signal:1700000001000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "signal"},
+		{MessageID: "signal:1700000002000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "new1", TimestampMS: base + 2_000, SourcePlatform: "signal"},
+		{MessageID: "signal:1700000003000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "new2", TimestampMS: base + 3_000, SourcePlatform: "signal"},
+		{MessageID: "whatsapp:wa-old", SourceID: "wa-old", ConversationID: "whatsapp:16505550333@s.whatsapp.net", SenderNumber: "16505550333@s.whatsapp.net", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "whatsapp"},
+		{MessageID: "whatsapp:wa-new", SourceID: "wa-new", ConversationID: "whatsapp:16505550333@s.whatsapp.net", SenderNumber: "16505550333@s.whatsapp.net", Body: "new", TimestampMS: base + 2_000, SourcePlatform: "whatsapp"},
+	} {
+		mustNoError(t, store.UpsertMessage(msg))
+	}
+	mustNoError(t, store.Close())
+
+	raw, err := sql.Open("sqlite", sourcePath)
+	mustNoError(t, err)
+	_, err = raw.Exec(`ALTER TABLE messages DROP COLUMN from_history_sync`)
+	_ = raw.Close()
+	mustNoError(t, err)
+
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   filepath.Join(root, "store.sqlite3.tmp"),
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	target := openReadOnlyTestDB(t, filepath.Join(root, "store.sqlite3.tmp"))
+	wantHistory := map[string]int64{
+		"sms-read":      1,
+		"sms-unread-1":  0,
+		"1700000001000": 1,
+		"1700000002000": 0,
+		"1700000003000": 0,
+		"wa-old":        1,
+		"wa-new":        0,
+	}
+	for remoteID, want := range wantHistory {
+		var got int64
+		mustNoError(t, target.QueryRow(`SELECT from_history_sync FROM messages WHERE remote_message_id = ?`, remoteID).Scan(&got))
+		if got != want {
+			t.Errorf("remote %s from_history_sync = %d, want %d", remoteID, got, want)
+		}
 	}
 }
 

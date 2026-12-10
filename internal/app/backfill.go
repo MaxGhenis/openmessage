@@ -100,6 +100,14 @@ func (a *App) Backfill() error {
 			continue
 		}
 
+		var (
+			localLatestTS int64
+			localLatestID string
+		)
+		if conv.GetUnread() {
+			localLatestTS, localLatestID = a.localMessageBoundary(conv.GetConversationID())
+		}
+
 		msgResp, err := catchUp.gm.FetchMessages(conv.GetConversationID(), 20, nil)
 		if err != nil {
 			if a.HandleGoogleAuthExpiredError(err) {
@@ -109,9 +117,7 @@ func (a *App) Backfill() error {
 			continue
 		}
 
-		for _, msg := range oldestFirst(msgResp.GetMessages()) {
-			catchUp.storeMessage(conv.GetConversationID(), conv, msg)
-		}
+		a.storeCatchUpMessages(catchUp, conv, msgResp.GetMessages(), localLatestTS, localLatestID)
 	}
 
 	a.Logger.Info().Int("conversations", len(convos)).Msg("Backfill complete")
@@ -820,20 +826,8 @@ func (a *App) reconcileRecentConversations(reason string) {
 
 func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, bool) {
 	convID := conv.GetConversationID()
-	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
-	if err != nil {
-		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
-	}
-
-	var (
-		localLatestTS int64
-		localLatestID string
-		cursor        *gmproto.Cursor
-	)
-	if len(localLatest) > 0 {
-		localLatestTS = localLatest[0].TimestampMS
-		localLatestID = localLatest[0].MessageID
-	}
+	localLatestTS, localLatestID := a.localMessageBoundary(convID)
+	var cursor *gmproto.Cursor
 
 	// Fetch every page down to the newest stored message before storing any,
 	// then store them oldest first. The next reconcile pages down only to the
@@ -882,9 +876,7 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	if len(fetched) == 0 {
 		return false, false
 	}
-	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, conv, msg)
-	}
+	a.storeCatchUpMessages(catchUp, conv, fetched, localLatestTS, localLatestID)
 	return true, false
 }
 
@@ -1045,20 +1037,92 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func (a *App) localMessageBoundary(convID string) (int64, string) {
+	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
+	if err != nil {
+		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
+		return 0, ""
+	}
+	if len(localLatest) == 0 {
+		return 0, ""
+	}
+	return localLatest[0].TimestampMS, localLatest[0].MessageID
+}
+
+// storeCatchUpMessages preserves offline arrivals on unread conversations as
+// non-history-sync rows so opening the thread later still acknowledges them.
+func (a *App) storeCatchUpMessages(
+	catchUp *googleCatchUp,
+	conv *gmproto.Conversation,
+	msgs []*gmproto.Message,
+	localLatestTS int64,
+	localLatestID string,
+) {
+	if len(msgs) == 0 {
+		return
+	}
+	ordered := oldestFirst(msgs)
+	convID := conv.GetConversationID()
+	if conv == nil || !conv.GetUnread() {
+		for _, msg := range ordered {
+			catchUp.storeMessage(convID, conv, msg)
+		}
+		return
+	}
+
+	lastOutIdx := -1
+	lastInIdx := -1
+	localIdx := -1
+	isStub := make([]bool, len(ordered))
+	for i, msg := range ordered {
+		if msg == nil {
+			isStub[i] = true
+			continue
+		}
+		if localLatestID != "" && msg.GetMessageID() == localLatestID {
+			localIdx = i
+		}
+		if client.MessageIsFromMe(msg) {
+			lastOutIdx = i
+			continue
+		}
+		if db.IsEmptyStubMessage(a.buildBackfillDBMessage(msg, false)) {
+			isStub[i] = true
+			continue
+		}
+		lastInIdx = i
+	}
+
+	for i, msg := range ordered {
+		fromHistorySync := true
+		if msg != nil && !client.MessageIsFromMe(msg) && !isStub[i] && i > lastOutIdx {
+			if localLatestTS == 0 {
+				fromHistorySync = i != lastInIdx
+			} else if localIdx >= 0 {
+				fromHistorySync = i <= localIdx
+			} else {
+				fromHistorySync = msg.GetTimestamp()/1000 <= localLatestTS
+			}
+		}
+		catchUp.storeMessageWithHistoryFlag(convID, conv, msg, fromHistorySync)
+	}
+}
+
+func (a *App) buildBackfillDBMessage(msg *gmproto.Message, fromHistorySync bool) *db.Message {
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
 	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    msg.GetTimestamp() / 1000,
-		Status:         client.MessageStatusString(msg),
-		IsFromMe:       client.MessageIsFromMe(msg),
-		SourcePlatform: "sms",
+		MessageID:       msg.GetMessageID(),
+		ConversationID:  msg.GetConversationID(),
+		SenderName:      senderName,
+		SenderNumber:    senderNumber,
+		Body:            body,
+		TimestampMS:     msg.GetTimestamp() / 1000,
+		Status:          client.MessageStatusString(msg),
+		IsFromMe:        client.MessageIsFromMe(msg),
+		SourcePlatform:  "sms",
+		FromHistorySync: fromHistorySync,
 	}
 
 	if media := client.ExtractMediaInfo(msg); media != nil {
@@ -1073,6 +1137,15 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		}
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
+	return dbMsg
+}
+
+func (a *App) storeMessage(msg *gmproto.Message) {
+	a.storeMessageWithHistoryFlag(msg, true)
+}
+
+func (a *App) storeMessageWithHistoryFlag(msg *gmproto.Message, fromHistorySync bool) {
+	dbMsg := a.buildBackfillDBMessage(msg, fromHistorySync)
 
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.

@@ -1,0 +1,425 @@
+package signallive
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
+)
+
+func TestSendReadReceiptRequestDirectAndGroupBatching(t *testing.T) {
+	const (
+		account   = "+15550000001"
+		peerA     = "+15551112222"
+		peerBACI  = "b2b98e48-2222-4000-a000-000000000002"
+		peerBNum  = "+15553334444"
+		groupConv = "signal-group:group-xyz"
+	)
+
+	directA1 := v2keys.SignalIncomingSourceID("signal:"+peerA, peerA, 1700000000100)
+	directA2 := v2keys.SignalIncomingSourceID("signal:"+peerA, peerA, 1700000000200)
+	groupA := v2keys.SignalIncomingSourceID(groupConv, peerA, 1700000000300)
+	groupB := v2keys.SignalIncomingSourceID(groupConv, peerBACI, 1700000000400)
+	received := v2keys.SignalReceivedSourceID("signal:"+peerA, peerA, 1700000000500)
+
+	t.Run("1:1 batches deduplicated timestamps and resolves missing author from conversation", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		type rpcCall struct {
+			method string
+			params map[string]any
+		}
+		var calls []rpcCall
+		installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+			calls = append(calls, rpcCall{method: method, params: maps.Clone(params)})
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest("signal:"+peerA, []ReadReceiptTarget{
+			{RemoteID: "signal:" + directA1, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: directA1, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)}, // duplicate ts
+			{RemoteID: directA2, AuthorID: peerA, SentAt: time.UnixMilli(1700000000200)},
+			{RemoteID: "1700000000250", Outgoing: true, SentAt: time.UnixMilli(1700000000250)}, // outgoing skipped
+		})
+		if err != nil {
+			t.Fatalf("SendReadReceiptRequest() err = %v", err)
+		}
+		want := []rpcCall{
+			{
+				method: "sendReceipt",
+				params: map[string]any{
+					"account":         account,
+					"recipient":       peerA,
+					"targetTimestamp": []int64{1700000000100, 1700000000200},
+					"type":            "read",
+				},
+			},
+		}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %#v, want %#v", calls, want)
+		}
+	})
+
+	t.Run("group sends per-sender receipts in first-seen order and resolves ACIs", func(t *testing.T) {
+		bridge := &Bridge{
+			account:      account,
+			connected:    true,
+			configDir:    t.TempDir(),
+			logger:       zerolog.Nop(),
+			contactByACI: map[string]string{peerBACI: peerBNum},
+		}
+		type rpcCall struct {
+			method string
+			params map[string]any
+		}
+		var calls []rpcCall
+		installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+			calls = append(calls, rpcCall{method: method, params: maps.Clone(params)})
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest(groupConv, []ReadReceiptTarget{
+			{RemoteID: groupA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000300)},
+			{RemoteID: groupB, AuthorID: peerBACI, SentAt: time.UnixMilli(1700000000400)},
+		})
+		if err != nil {
+			t.Fatalf("SendReadReceiptRequest(group) err = %v", err)
+		}
+		want := []rpcCall{
+			{
+				method: "sendReceipt",
+				params: map[string]any{
+					"account":         account,
+					"recipient":       peerA,
+					"targetTimestamp": []int64{1700000000300},
+					"type":            "read",
+				},
+			},
+			{
+				method: "sendReceipt",
+				params: map[string]any{
+					"account":         account,
+					"recipient":       peerBNum,
+					"targetTimestamp": []int64{1700000000400},
+					"type":            "read",
+				},
+			},
+		}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %#v, want %#v", calls, want)
+		}
+	})
+
+	t.Run("received-time import without sent timestamp is rejected before running signal-cli", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		called := false
+		installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+			called = true
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest("signal:"+peerA, []ReadReceiptTarget{
+			{RemoteID: received, AuthorID: peerA, SentAt: time.UnixMilli(1700000000500)},
+		})
+		if !errors.Is(err, ErrReadReceiptTargetUnsupported) {
+			t.Fatalf("err = %v, want ErrReadReceiptTargetUnsupported", err)
+		}
+		if called {
+			t.Fatal("signal-cli was called for unsupported target")
+		}
+	})
+
+	t.Run("outgoing-only request is a clean no-op", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		called := false
+		installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+			called = true
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest("signal:"+peerA, []ReadReceiptTarget{
+			{RemoteID: "1700000000600", Outgoing: true, SentAt: time.UnixMilli(1700000000600)},
+		})
+		if err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if called {
+			t.Fatal("signal-cli was called for outgoing-only target")
+		}
+	})
+
+	t.Run("disconnected bridge refuses without invoking signal-cli", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: false, configDir: t.TempDir(), logger: zerolog.Nop()}
+		called := false
+		installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+			called = true
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest("signal:"+peerA, []ReadReceiptTarget{
+			{RemoteID: directA1, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+		})
+		if err == nil {
+			t.Fatal("expected disconnected error, got nil")
+		}
+		if called {
+			t.Fatal("signal-cli was called while Signal bridge is disconnected")
+		}
+	})
+
+	t.Run("mixed valid and unsupported dispatches valid and returns PartialReadReceiptUnsupportedError", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		calls := 0
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+			calls++
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequest(groupConv, []ReadReceiptTarget{
+			{RemoteID: groupA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000300)},
+			{RemoteID: received, AuthorID: peerA, SentAt: time.UnixMilli(1700000000500)},
+		})
+		if !errors.Is(err, ErrReadReceiptTargetUnsupported) || !IsPartialReadReceiptUnsupported(err) {
+			t.Fatalf("err = %v, want IsPartialReadReceiptUnsupported wrapping ErrReadReceiptTargetUnsupported", err)
+		}
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1 valid batch dispatched", calls)
+		}
+	})
+}
+
+func TestHandleSyncReadMessagesReconcilesUnreadAndCursor(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "signal:+15551112222"
+	srcID := v2keys.SignalIncomingSourceID(convID, "+15551112222", 1700000000100)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID,
+		SourcePlatform: "signal",
+		UnreadCount:    1,
+		LastMessageTS:  1700000000100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:" + srcID,
+		SourceID:       srcID,
+		ConversationID: convID,
+		SenderNumber:   "+15551112222",
+		TimestampMS:    1700000000100,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := false
+	bridge := &Bridge{
+		store:  store,
+		logger: zerolog.Nop(),
+		callbacks: Callbacks{
+			OnConversationsChange: func() { changed = true },
+		},
+	}
+	bridge.handleSyncReadMessages("+15550000001", []signalSyncReadMessage{
+		{SenderNumber: "+15551112222", Timestamp: 1700000000100},
+	})
+	if !changed {
+		t.Fatal("expected OnConversationsChange on sync readMessages")
+	}
+	convo, _ := store.GetConversation(convID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after sync readMessages = %d, want 0", convo.UnreadCount)
+	}
+	cursor, _ := store.GetReadReceiptCursor(convID)
+	if cursor == nil || cursor.LastMessageTS != 1700000000100 {
+		t.Fatalf("cursor after sync readMessages = %+v, want LastMessageTS=1700000000100", cursor)
+	}
+}
+
+func TestSendReadReceiptRequestContextCancellationPreservesDispatchCertainty(t *testing.T) {
+	const (
+		account   = "+15550000001"
+		peerA     = "+15551112222"
+		peerB     = "+15553334444"
+		groupConv = "signal-group:group-ctx"
+	)
+	idA := v2keys.SignalIncomingSourceID(groupConv, peerA, 1700000000100)
+	idB := v2keys.SignalIncomingSourceID(groupConv, peerB, 1700000000200)
+
+	t.Run("canceled before first batch stays not_dispatched", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		called := false
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+			called = true
+			return nil, nil
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err := bridge.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+		})
+		if err == nil || !IsSendNotDispatchedError(err) || called {
+			t.Fatalf("err = %v, called=%v; want IsSendNotDispatchedError with 0 CLI calls", err, called)
+		}
+	})
+
+	t.Run("canceled after first batch stays uncertain CommandError", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+			calls++
+			cancel()
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+		})
+		if err == nil || !IsCommandError(err) || IsSendNotDispatchedError(err) || calls != 1 {
+			t.Fatalf("err = %v, calls=%d; want uncertain CommandError (!IsSendNotDispatchedError) with 1 call", err, calls)
+		}
+	})
+}
+
+func TestSendReadReceiptGroupContinuesPastPermanentRecipientError(t *testing.T) {
+	const (
+		account   = "+15550000001"
+		peerA     = "+15551112222"
+		peerB     = "+15553334444"
+		groupConv = "signal-group:group-unreg"
+	)
+	idA := v2keys.SignalIncomingSourceID(groupConv, peerA, 1700000000100)
+	idB := v2keys.SignalIncomingSourceID(groupConv, peerB, 1700000000200)
+
+	t.Run("continues to remaining group recipients and surfaces partial unsupported", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		var attempted []string
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+			recip, _ := params["recipient"].(string)
+			attempted = append(attempted, recip)
+			if recip == peerA {
+				return nil, newDaemonRPCError("User "+peerA+" is not registered.", nil)
+			}
+			return nil, nil
+		})
+
+		err := bridge.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+		})
+		if !slices.Equal(attempted, []string{peerA, peerB}) {
+			t.Fatalf("attempted recipients = %v, want [%s %s]", attempted, peerA, peerB)
+		}
+		if !IsPartialReadReceiptUnsupported(err) || !errors.Is(err, ErrReadReceiptTargetUnsupported) {
+			t.Fatalf("err = %v, want PartialReadReceiptUnsupportedError", err)
+		}
+		var partial *PartialReadReceiptUnsupportedError
+		if !errors.As(err, &partial) || !slices.Equal(partial.UnsupportedReadTargetIDs(), []string{idA}) {
+			t.Fatalf("UnsupportedReadTargetIDs = %+v, want [%s]", partial, idA)
+		}
+	})
+
+	t.Run("all batches permanently failing returns command error without partial unsupported", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+			recip, _ := params["recipient"].(string)
+			return nil, newDaemonRPCError("User "+recip+" is not registered.", nil)
+		})
+
+		err := bridge.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+		})
+		if err == nil || IsPartialReadReceiptUnsupported(err) || !IsPermanentRecipientError(err) {
+			t.Fatalf("err = %v, want non-partial permanent recipient error", err)
+		}
+	})
+
+	t.Run("permanent failure on batch 0 plus pre-dispatch cancel preserves UnsupportedIDs with NotDispatched=true", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		ctx, cancel := context.WithCancel(context.Background())
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+			cancel()
+			return nil, newDaemonRPCError("User "+peerA+" is not registered.", nil)
+		})
+		err := bridge.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+		})
+		var partial *PartialReadReceiptSendError
+		if !errors.As(err, &partial) || !partial.NotDispatched || IsPartialReadReceiptSendError(err) {
+			t.Fatalf("err = %#v, want PartialReadReceiptSendError with NotDispatched=true", err)
+		}
+		if !slices.Equal(partial.UnsupportedReadTargetIDs(), []string{idA}) || !IsSendNotDispatchedError(err) {
+			t.Fatalf("UnsupportedReadTargetIDs=%v, IsSendNotDispatchedError=%v; want [%s], true", partial.UnsupportedReadTargetIDs(), IsSendNotDispatchedError(err), idA)
+		}
+	})
+
+	t.Run("mixed dispatched + permanent + transient preserves UnsupportedIDs with NotDispatched=false", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		const peerC = "+15551110003"
+		idC := v2keys.SignalIncomingSourceID(groupConv, peerC, 1700000000300)
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, params map[string]any) (json.RawMessage, error) {
+			recip, _ := params["recipient"].(string)
+			switch recip {
+			case peerA:
+				return nil, nil
+			case peerB:
+				return nil, newDaemonRPCError("User "+peerB+" is not registered.", nil)
+			default:
+				return nil, newDaemonRPCError("HTTP 429 Too Many Requests", nil)
+			}
+		})
+		err := bridge.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+			{RemoteID: idC, AuthorID: peerC, SentAt: time.UnixMilli(1700000000300)},
+		})
+		var partial *PartialReadReceiptSendError
+		if !errors.As(err, &partial) || partial.NotDispatched || !IsPartialReadReceiptSendError(err) {
+			t.Fatalf("err = %#v, want PartialReadReceiptSendError with NotDispatched=false", err)
+		}
+		if !slices.Equal(partial.UnsupportedReadTargetIDs(), []string{idB}) || !IsRateLimitError(err) {
+			t.Fatalf("UnsupportedReadTargetIDs=%v, IsRateLimitError=%v; want [%s], true", partial.UnsupportedReadTargetIDs(), IsRateLimitError(err), idB)
+		}
+	})
+}
+
+func TestIsRateLimitErrorAvoidsPhoneNumberFalsePositives(t *testing.T) {
+	for _, fp := range []string{
+		"User +14295550123 is not registered",
+		"Failed with 1700429000123 timestamp",
+		"Error sending to +1 (429) 555-0100",
+		"User 429-555-0100 not registered",
+		"+1-429-555-0100 unavailable",
+	} {
+		if IsRateLimitError(NewCommandError(fp)) {
+			t.Fatalf("IsRateLimitError(%q) = true, want false", fp)
+		}
+	}
+	for _, msg := range []string{
+		"signal-cli HTTP 429 Too Many Requests",
+		"status=429 rate limited",
+		"response code: 429",
+		"HTTP status (429)",
+	} {
+		if !IsRateLimitError(NewCommandError(msg)) {
+			t.Fatalf("IsRateLimitError(%q) = false, want true", msg)
+		}
+	}
+}

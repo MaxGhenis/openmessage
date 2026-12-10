@@ -291,6 +291,10 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Logger:  logger,
 				DataDir: a.DataDir,
 				Google:  googleLifecycle,
+				SendReadReceiptsEnabled: func() bool {
+					enabled, err := a.Store.SendReadReceiptsEnabled()
+					return err == nil && enabled
+				},
 			})
 			if err != nil {
 				return fmt.Errorf("init v2 stack: %w", err)
@@ -803,10 +807,14 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendWhatsAppText:                    a.SendWhatsAppText,
 				EditWhatsAppMessage:                 a.EditWhatsAppMessage,
 				SendWhatsAppReaction:                a.SendWhatsAppReaction,
+				MarkWhatsAppRead:                    a.MarkWhatsAppRead,
+				MarkWhatsAppReadContext:             a.MarkWhatsAppReadContext,
 				SendSignalText:                      a.SendSignalText,
 				EditSignalMessage:                   a.EditSignalMessage,
 				SendSignalMedia:                     a.SendSignalMedia,
 				SendSignalReaction:                  a.SendSignalReaction,
+				MarkSignalRead:                      a.MarkSignalRead,
+				MarkSignalReadContext:               a.MarkSignalReadContext,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,

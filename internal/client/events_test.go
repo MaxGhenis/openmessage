@@ -843,3 +843,82 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
 	}
 }
+
+func TestHandleMessageAndSnapshotPreserveUnreadAndPhoneReadCursor(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-gm",
+		Name:           "Alice",
+		SourcePlatform: "sms",
+		UnreadCount:    0,
+		LastMessageTS:  1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Live incoming WrappedMessage arrives before gmproto.Conversation snapshot.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "gm-live-1",
+			ConversationID: "c-gm",
+			Timestamp:      2000 * 1000,
+			Type:           1,
+			SenderParticipant: &gmproto.Participant{
+				IsMe:     false,
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "Hey there"},
+				},
+			}},
+		},
+	})
+
+	convo, err := store.GetConversation("c-gm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after live WrappedMessage = %d, want 1", convo.UnreadCount)
+	}
+
+	// Delayed Unread=true snapshot at the same timestamp must preserve UnreadCount >= 1.
+	handler.handleConversation(&gmproto.Conversation{
+		ConversationID:       "c-gm",
+		Name:                 "Alice",
+		LastMessageTimestamp: 2000 * 1000,
+		Unread:               true,
+	})
+	convo, _ = store.GetConversation("c-gm")
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after equal-TS Unread=true snapshot = %d, want 1", convo.UnreadCount)
+	}
+
+	// Phone-side read snapshot (Unread=false) clears UnreadCount and advances read_receipt_cursors.
+	handler.handleConversation(&gmproto.Conversation{
+		ConversationID:       "c-gm",
+		Name:                 "Alice",
+		LastMessageTimestamp: 2000 * 1000,
+		Unread:               false,
+	})
+	convo, _ = store.GetConversation("c-gm")
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after phone read snapshot = %d, want 0", convo.UnreadCount)
+	}
+	cursor, err := store.GetReadReceiptCursor("c-gm")
+	if err != nil || cursor == nil || cursor.LastMessageTS != 2000 || cursor.LastMessageID != "gm-live-1" {
+		t.Fatalf("read_receipt_cursor after phone read = %+v, err=%v; want ts=2000 id=gm-live-1", cursor, err)
+	}
+}

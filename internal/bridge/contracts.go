@@ -306,6 +306,11 @@ var ErrMediaGone = errors.New("bridge: the transport no longer has this attachme
 // OpError class: nothing failed, and no lifecycle policy should react.
 var ErrMediaNotReady = errors.New("bridge: the transport has not said where this attachment's bytes are yet")
 
+// ErrReadReceiptPausedCancel is passed as a context cancellation cause when an
+// active read-receipt dispatch call is aborted because outbound read receipts
+// were paused or disabled.
+var ErrReadReceiptPausedCancel = errors.New("bridge: outbound read receipts paused")
+
 type MediaDownloader interface {
 	DownloadMedia(ctx context.Context, accountID string, ref MediaRef) (MediaStream, error)
 }

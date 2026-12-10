@@ -123,6 +123,101 @@ func TestMirrorConversationCreatesPerAccountDevicesAndCursors(t *testing.T) {
 	}
 }
 
+func TestMirrorReadCursorPreservesCanonicalAccountAndConversationMetadata(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convID = "gm-canonical"
+	seedLegacyConversation(t, legacy, convID, "sms", false)
+
+	nowMS := int64(1_900_000_000_000)
+	remoteAccountID := "acct-remote"
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID:       googleAccountID,
+		BridgeKey:       "google_messages",
+		RemoteAccountID: &remoteAccountID,
+		DisplayName:     "Google Messages",
+		Mode:            sqlite.AccountModeLive,
+		Enabled:         true,
+		ConfigJSON:      `{"keep":true}`,
+		CreatedAtMS:     nowMS,
+		UpdatedAtMS:     nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const deviceID = "canonical-device-id"
+	if err := v2.UpsertDevice(sqlite.Device{
+		DeviceID:    deviceID,
+		AccountID:   googleAccountID,
+		Kind:        sqlite.DeviceKindLocalInstallation,
+		DisplayName: "OpenMessage",
+		State:       sqlite.DeviceStateActive,
+		IsCurrent:   true,
+		CreatedAtMS: nowMS,
+		UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	archivedAt := nowMS - 100
+	revision := "rev-7"
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID:       convID,
+		AccountID:            googleAccountID,
+		RemoteConversationID: convID,
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Original Name",
+		NotificationMode:     sqlite.NotificationModeMuted,
+		ArchivedAtMS:         &archivedAt,
+		RemoteRevision:       &revision,
+		MetadataJSON:         `{"custom":1}`,
+		LastMessageAtMS:      nowMS,
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MirrorReadCursor(context.Background(), legacy, v2, convID, nowMS); err != nil {
+		t.Fatalf("MirrorReadCursor(): %v", err)
+	}
+
+	acct, err := v2.GetAccount(googleAccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.BridgeKey != "google_messages" || acct.ConfigJSON != `{"keep":true}` || acct.RemoteAccountID == nil || *acct.RemoteAccountID != remoteAccountID {
+		t.Fatalf("account metadata wiped = %+v", acct)
+	}
+	cursor, err := v2.GetReadCursor(deviceID, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor.LastReadAtMS != nowMS {
+		t.Fatalf("cursor = %+v, want LastReadAtMS=%d", cursor, nowMS)
+	}
+
+	// If a canonical conversation owns the remote key under a separate v2 ID,
+	// MirrorReadCursor must refuse rather than shadow it.
+	const foreignConvID = "gm-canonical-foreign"
+	seedLegacyConversation(t, legacy, foreignConvID, "sms", false)
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID:       "v2-hashed-conv",
+		AccountID:            googleAccountID,
+		RemoteConversationID: foreignConvID,
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Preserved Name",
+		NotificationMode:     sqlite.NotificationModeMuted,
+		MetadataJSON:         `{"custom":1}`,
+		LastMessageAtMS:      nowMS,
+		CreatedAtMS:          nowMS,
+		UpdatedAtMS:          nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := MirrorReadCursor(context.Background(), legacy, v2, foreignConvID, nowMS); !errors.Is(err, sqlite.ErrConversationIdentityConflict) {
+		t.Fatalf("MirrorReadCursor(foreign hashed conv) err = %v, want ErrConversationIdentityConflict", err)
+	}
+}
+
 func TestMirrorReplyTargetDerivesRemoteIDsAndTypedErrors(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -231,6 +326,43 @@ func TestMirrorReplyTargetReturnsExistingNaturalKeyMessageID(t *testing.T) {
 	}
 	if got != existingLocalID {
 		t.Fatalf("MirrorReplyTarget() = %q, want existing %q", got, existingLocalID)
+	}
+}
+
+func TestMirrorReplyTargetSetsFromHistorySync(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convID = "signal:+15551230001"
+	seedLegacyConversation(t, legacy, convID, "signal", false)
+
+	msg := &db.Message{
+		MessageID:      "signal:1700000012345",
+		ConversationID: convID,
+		SenderName:     "Peer",
+		SenderNumber:   "+15551230001",
+		Body:           "historical reply target",
+		TimestampMS:    1_700_000_012_345,
+		SourcePlatform: "signal",
+		SourceID:       "1700000012345",
+	}
+	if err := legacy.UpsertMessage(msg); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+
+	mirroredID, err := MirrorReplyTarget(legacy, v2, msg.MessageID)
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(): %v", err)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	got, err := repo.GetMessage(context.Background(), mirroredID)
+	if err != nil {
+		t.Fatalf("GetMessage(%q): %v", mirroredID, err)
+	}
+	if !got.FromHistorySync {
+		t.Fatalf("mirrored reply target %q FromHistorySync = false, want true", mirroredID)
 	}
 }
 

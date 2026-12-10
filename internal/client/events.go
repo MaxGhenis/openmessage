@@ -199,9 +199,23 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
+	isNewLiveIncoming := false
+	if !evt.IsOld && !dbMsg.IsFromMe && db.MessageHasContent(dbMsg) {
+		existingMsg, _ := h.Store.GetMessageByID(dbMsg.MessageID)
+		if existingMsg == nil {
+			existingConv, _ := h.Store.GetConversation(dbMsg.ConversationID)
+			isNewLiveIncoming = existingConv == nil || dbMsg.TimestampMS >= existingConv.LastMessageTS
+		}
+	}
+
 	if err := StoreAndReconcileGoogleMessage(h.Store, h.Logger, msg.GetTmpID(), dbMsg, true); err != nil {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
+	}
+	if isNewLiveIncoming {
+		if err := h.Store.IncrementConversationUnread(dbMsg.ConversationID); err != nil {
+			h.Logger.Warn().Err(err).Str("conv_id", dbMsg.ConversationID).Msg("Failed to increment unread count for incoming message")
+		}
 	}
 
 	h.Logger.Debug().
@@ -316,9 +330,39 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		UnreadCount:    unread,
 	}
 
+	prevConv, _ := h.Store.GetConversation(dbConv.ConversationID)
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")
 		return false
+	}
+	if !conv.GetUnread() && prevConv != nil && prevConv.UnreadCount > 0 && dbConv.LastMessageTS > 0 {
+		if msgs, msgErr := h.Store.GetMessagesByConversation(dbConv.ConversationID, 50); msgErr == nil {
+			var maxTS int64
+			var latestID string
+			var idsAtTS []string
+			for _, m := range msgs {
+				if m == nil || m.TimestampMS <= 0 || m.TimestampMS > dbConv.LastMessageTS || strings.HasPrefix(m.MessageID, "tmp_") {
+					continue
+				}
+				if m.TimestampMS > maxTS {
+					maxTS = m.TimestampMS
+					latestID = m.MessageID
+					idsAtTS = []string{m.MessageID}
+				} else if m.TimestampMS == maxTS {
+					idsAtTS = append(idsAtTS, m.MessageID)
+				}
+			}
+			if maxTS > 0 {
+				if err := h.Store.UpsertReadReceiptCursor(db.ReadReceiptCursor{
+					ConversationID: dbConv.ConversationID,
+					LastMessageTS:  maxTS,
+					LastMessageID:  latestID,
+					AckedIDsAtTS:   idsAtTS,
+				}); err != nil {
+					h.Logger.Debug().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to advance read-receipt cursor from phone-side read snapshot")
+				}
+			}
+		}
 	}
 	if h.OnGoogleAvatarCandidates != nil && len(avatarCandidates) > 0 {
 		h.OnGoogleAvatarCandidates(avatarCandidates)

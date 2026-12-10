@@ -395,10 +395,10 @@ func TestReadReceiptBatchesProperty(t *testing.T) {
 		}
 		total := 0
 		for i, batch := range batches {
-			if batch.authorID != firstSeen[i] || strings.Join(batch.messageIDs, ",") != strings.Join(wantIDs[batch.authorID], ",") {
+			if batch.SenderID != firstSeen[i] || strings.Join(batch.MessageIDs, ",") != strings.Join(wantIDs[batch.SenderID], ",") {
 				return false
 			}
-			total += len(batch.messageIDs)
+			total += len(batch.MessageIDs)
 		}
 		return total == len(messages)
 	}
@@ -513,5 +513,35 @@ func TestMarkReadFailureDoesNotRetireReceiveGeneration(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+func TestMarkReadUsesContextAwareRequestWhenPresent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	called := false
+	a := &Adapter{
+		accountID:  "whatsapp-primary",
+		mediaReady: func() bool { return true },
+		markReadRequestContext: func(gotCtx context.Context, convID string, ids []string, senderID string, _ time.Time) error {
+			called = true
+			if gotCtx != ctx || convID != "whatsapp:15551110000@s.whatsapp.net" || len(ids) != 1 || senderID != "+15551110000" {
+				t.Fatalf("unexpected context-aware args: (%v, %q, %v, %q)", gotCtx, convID, ids, senderID)
+			}
+			cancel()
+			return gotCtx.Err()
+		},
+		markReadRequest: func(string, []string, string, time.Time) error {
+			t.Fatal("non-context markReadRequest called when markReadRequestContext is wired")
+			return nil
+		},
+	}
+
+	err := a.MarkRead(ctx, bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "whatsapp:15551110000@s.whatsapp.net"},
+		Messages:     []bridge.MessageRef{{RemoteID: "m1", AuthorID: "+15551110000"}},
+		ReadAt:       time.Now(),
+	})
+	if !called || !errors.Is(err, context.Canceled) {
+		t.Fatalf("MarkRead() = (%v, called=%v), want context.Canceled with called=true", err, called)
 	}
 }

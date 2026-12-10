@@ -59,6 +59,10 @@ var (
 
 	// ErrNotImplemented marks API seams reserved for later rebuild items.
 	ErrNotImplemented = errors.New("messaging: not implemented")
+
+	// ErrReadReceiptsPaused means outbound read receipts were paused before a
+	// queued read-receipt batch could be committed at the expected generation.
+	ErrReadReceiptsPaused = sqlite.ErrReadReceiptsPaused
 )
 
 type CommonCommand struct {
@@ -95,6 +99,16 @@ type MarkReadCommand struct {
 	DeviceID          string
 	LastReadMessageID string
 	LastReadAt        time.Time // zero means clock.Now()
+}
+
+type MarkReadBatchCommand struct {
+	CommonCommand
+	DeviceID                string
+	TargetMessageIDs        []string  // ordered oldest-to-newest; non-empty
+	ReadAt                  time.Time // wire receipt timestamp; zero means clock.Now()
+	CursorAt                time.Time // watermark timestamp; zero means newest target OccurredAtMS
+	CursorLastReadRowID     int64     // optional insertion-order rowid watermark >= 0
+	ExpectedPauseGeneration *int64    // optional pause generation guard
 }
 
 type Submission struct {

@@ -303,3 +303,37 @@ func (f *fakeReadSendClient) MarkRead(_ context.Context, conversationID, message
 	f.messageID = messageID
 	return f.err
 }
+
+type cancelOnReadSendClient struct {
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnReadSendClient) MarkRead(ctx context.Context, _, _ string) error {
+	c.cancel()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestMarkReadCallerCancelDoesNotMarkPhoneSilent(t *testing.T) {
+	host := newTestApp(t)
+	legacy := newLegacyClient(t)
+	generation := host.BeginGoogleGeneration(legacy)
+	t.Cleanup(generation.Release)
+	host.Connected.Store(true)
+	host.RecordGooglePhoneResponding(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	installReadSendClient(t, legacy, &cancelOnReadSendClient{cancel: cancel})
+	a := New("google-primary", host, func() bool { return true })
+
+	err := a.MarkRead(ctx, bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "conversation-id"},
+		Messages:     []bridge.MessageRef{{RemoteID: "message-id"}},
+	})
+	if err == nil {
+		t.Fatal("MarkRead(caller canceled) err = nil, want error")
+	}
+	if !host.GooglePhoneResponding() {
+		t.Fatal("caller context cancellation falsely marked phone offline (PhoneResponding=false)")
+	}
+}

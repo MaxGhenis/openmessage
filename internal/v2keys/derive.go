@@ -116,6 +116,40 @@ func SignalReceivedSourceID(conversationID, source string, receivedAt int64) str
 	return "received:" + SignalIncomingSourceID(conversationID, source, receivedAt)
 }
 
+// LocalInstallationDeviceID returns the deterministic local_installation device
+// primary key for accountID used when bootstrapping or migrating an account.
+func LocalInstallationDeviceID(accountID string) string {
+	return DeriveID("device", accountID, accountID+"\x1flocal")
+}
+
+// SourcePlatformForBridgeKey maps a canonical v2 account bridge_key to the
+// legacy DTO source_platform vocabulary ("sms", "whatsapp", "signal", ...).
+func SourcePlatformForBridgeKey(bridgeKey string) string {
+	trimmed := strings.TrimSpace(bridgeKey)
+	switch trimmed {
+	case "google_messages", "google":
+		return "sms"
+	case "whatsmeow":
+		return "whatsapp"
+	case "signal_cli":
+		return "signal"
+	default:
+		return trimmed
+	}
+}
+
+// BridgeKeyForAccountID maps a primary v2 account ID to its canonical bridge key.
+func BridgeKeyForAccountID(accountID string) string {
+	switch strings.TrimSpace(accountID) {
+	case "whatsapp-primary":
+		return "whatsmeow"
+	case "signal-primary":
+		return "signal_cli"
+	default:
+		return "google_messages"
+	}
+}
+
 // SignalLocalAlias returns the migration remote-message key for a fabricated
 // local Signal message.
 func SignalLocalAlias(conversationID string, timestamp int64) string {

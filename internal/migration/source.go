@@ -52,6 +52,7 @@ type legacyMessage struct {
 	Transcript      string
 	TranscribedAtMS int64
 	TranscriptModel string
+	FromHistorySync bool
 	Edited          bool
 }
 
@@ -84,11 +85,12 @@ type legacyScheduledMessage struct {
 }
 
 type legacyDataset struct {
-	conversations []legacyConversation
-	messages      []legacyMessage
-	contacts      []legacyContact
-	unified       []legacyUnifiedContact
-	scheduled     []legacyScheduledMessage
+	conversations      []legacyConversation
+	messages           []legacyMessage
+	hasFromHistorySync bool
+	contacts           []legacyContact
+	unified            []legacyUnifiedContact
+	scheduled          []legacyScheduledMessage
 
 	tableCounts              map[string]int64
 	scheduleByStatus         map[string]int64
@@ -249,6 +251,11 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if err != nil {
 		return fmt.Errorf("inspect messages columns: %w", err)
 	}
+	fromHistoryExpr := "0"
+	if msgCols["from_history_sync"] {
+		dataset.hasFromHistorySync = true
+		fromHistoryExpr = "COALESCE(from_history_sync, 0)"
+	}
 	editedExpr := "0"
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
@@ -267,7 +274,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
-		       `+editedExpr+`
+		       `+fromHistoryExpr+`, `+editedExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -281,7 +288,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel, &row.Edited,
+			&row.TranscriptModel, &row.FromHistorySync, &row.Edited,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)

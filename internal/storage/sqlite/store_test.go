@@ -90,6 +90,7 @@ func TestOpenInitializesBlankDatabase(t *testing.T) {
 		"reaction_snapshot_fences",
 		"reactions",
 		"read_cursors",
+		"read_receipt_state",
 		"schema_migrations",
 		"store_metadata",
 	}

@@ -143,7 +143,7 @@ func BuildSignalIngressWithAttachmentErrors(
 func signalTypingOnly(env *signallive.Envelope) bool {
 	return env != nil && env.TypingMessage != nil && env.DataMessage == nil &&
 		env.EditMessage == nil &&
-		(env.SyncMessage == nil || env.SyncMessage.SentMessage == nil)
+		(env.SyncMessage == nil || (env.SyncMessage.SentMessage == nil && len(env.SyncMessage.ReadMessages) == 0))
 }
 
 func marshalSignalJSONRPCFrame(
@@ -285,6 +285,44 @@ func (d *SignalDecoder) Decode(
 		}
 		if event != nil {
 			events = append(events, *event)
+		}
+	}
+	if env.SyncMessage != nil && len(env.SyncMessage.ReadMessages) > 0 {
+		for _, readMsg := range env.SyncMessage.ReadMessages {
+			if readMsg.Timestamp <= 0 {
+				continue
+			}
+			senderNumber := resolvedSignalAddress("", readMsg.SenderNumber)
+			senderRaw := resolvedSignalAddress("", readMsg.Sender)
+			senderUUID := resolvedSignalAddress("", readMsg.SenderUUID)
+			sender := senderNumber
+			if sender == "" {
+				sender = senderRaw
+			}
+			if sender == "" {
+				sender = senderUUID
+			}
+			if sender == "" || signallive.AddressesMatch(sender, account) {
+				continue
+			}
+			altSender := senderUUID
+			if altSender == sender {
+				altSender = senderRaw
+			}
+			events = append(events, bridge.Event{
+				Kind: bridge.EventReceipt,
+				Receipt: &bridge.ReceiptEvent{
+					RemoteConversationID: signallive.SignalConversationID(sender, ""),
+					RemoteMessageIDs:     []string{strconv.FormatInt(readMsg.Timestamp, 10)},
+					Actor: bridge.IdentityRef{
+						Raw:       sender,
+						Canonical: altSender,
+						IsSelf:    true,
+					},
+					Status:     "read",
+					OccurredAt: time.UnixMilli(readMsg.Timestamp),
+				},
+			})
 		}
 	}
 	return events, nil

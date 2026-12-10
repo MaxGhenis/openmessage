@@ -112,16 +112,17 @@ func (g *GChat) Import(store *db.Store, source io.Reader) (*ImportResult, error)
 		isFromMe := g.MyEmail != "" && strings.EqualFold(m.Creator.Email, g.MyEmail)
 
 		msg := &db.Message{
-			MessageID:      msgID,
-			ConversationID: convID,
-			SenderName:     m.Creator.Name,
-			SenderNumber:   m.Creator.Email,
-			Body:           m.Text,
-			TimestampMS:    ts,
-			Status:         "delivered",
-			IsFromMe:       isFromMe,
-			SourcePlatform: "gchat",
-			SourceID:       sourceID,
+			MessageID:       msgID,
+			ConversationID:  convID,
+			SenderName:      m.Creator.Name,
+			SenderNumber:    m.Creator.Email,
+			Body:            m.Text,
+			TimestampMS:     ts,
+			Status:          "delivered",
+			IsFromMe:        isFromMe,
+			SourcePlatform:  "gchat",
+			SourceID:        sourceID,
+			FromHistorySync: true,
 		}
 
 		if err := store.UpsertMessage(msg); err != nil {

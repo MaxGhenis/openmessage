@@ -101,6 +101,7 @@ type OutboxItem struct {
 type ListPendingParams struct {
 	AccountID      string
 	ConversationID string
+	Kinds          []OutboxKind
 	Limit          int
 }
 
@@ -176,6 +177,7 @@ type OutboxReadReceipt struct {
 	DeviceID          string
 	LastReadMessageID string
 	ReadAtMS          int64
+	PauseGeneration   int64
 	CreatedAtMS       int64
 }
 
@@ -411,6 +413,129 @@ func (r *OutboxRepository) EnqueueReadReceipt(
 	})
 }
 
+// ReadReceiptBatchEntry pairs one outbox read-receipt intent with its carrier row.
+type ReadReceiptBatchEntry struct {
+	Item    NewOutboxItem
+	Receipt OutboxReadReceipt
+}
+
+// EnqueueReadReceiptsBatch atomically inserts zero or more message-less
+// read-receipt intents in one transaction and, when at least one intent was
+// newly inserted, monotonically advances cursor once at commit.
+func (r *OutboxRepository) EnqueueReadReceiptsBatch(
+	ctx context.Context,
+	entries []ReadReceiptBatchEntry,
+	cursor ReadCursor,
+) ([]OutboxItem, []EnqueueDisposition, error) {
+	return r.EnqueueReadReceiptsBatchAtGeneration(ctx, entries, cursor, nil)
+}
+
+// EnqueueReadReceiptsBatchAtGeneration atomically verifies that the current
+// read-receipt pause generation matches expectedPauseGen (when non-nil),
+// inserts zero or more message-less read-receipt intents stamped with that
+// generation, and monotonically advances cursor when any row was inserted.
+func (r *OutboxRepository) EnqueueReadReceiptsBatchAtGeneration(
+	ctx context.Context,
+	entries []ReadReceiptBatchEntry,
+	cursor ReadCursor,
+	expectedPauseGen *int64,
+) ([]OutboxItem, []EnqueueDisposition, error) {
+	if len(entries) == 0 {
+		return nil, nil, fmt.Errorf("enqueue outbox read-receipt batch: entries are empty")
+	}
+	nowMS, err := r.nowMS("enqueue outbox read-receipt batch")
+	if err != nil {
+		return nil, nil, err
+	}
+	scheduledFor := make([]int64, len(entries))
+	for i, entry := range entries {
+		if err := validateNewOutboxItem(entry.Item); err != nil {
+			return nil, nil, fmt.Errorf("enqueue outbox item: %w", err)
+		}
+		receiptCopy := entry.Receipt
+		cursorCopy := cursor
+		if err := validateOutboxAttachmentPair(entry.Item, enqueueCarriers{
+			readReceipt: &receiptCopy,
+			readCursor:  &cursorCopy,
+		}); err != nil {
+			return nil, nil, fmt.Errorf("enqueue outbox item %q: %w", entry.Item.OutboxID, err)
+		}
+		sf, sfErr := scheduledForMilliseconds(entry.Item, nowMS)
+		if sfErr != nil {
+			return nil, nil, fmt.Errorf("enqueue outbox item %q: %w", entry.Item.OutboxID, sfErr)
+		}
+		scheduledFor[i] = sf
+	}
+
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("enqueue outbox read-receipt batch: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	currentPauseGen, err := getReadReceiptPauseGenerationTx(ctx, tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("enqueue outbox read-receipt batch: read pause generation: %w", err)
+	}
+	if expectedPauseGen != nil && currentPauseGen != *expectedPauseGen {
+		return nil, nil, ErrReadReceiptsPaused
+	}
+
+	rows := make([]OutboxItem, len(entries))
+	dispositions := make([]EnqueueDisposition, len(entries))
+	anyInserted := false
+	for i, entry := range entries {
+		receiptCopy := entry.Receipt
+		receiptCopy.PauseGeneration = currentPauseGen
+		row, disp, err := r.enqueueTx(ctx, tx, nowMS, scheduledFor[i], entry.Item, nil, enqueueCarriers{
+			readReceipt: &receiptCopy,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		rows[i] = row
+		dispositions[i] = disp
+		if disp == EnqueueInserted {
+			anyInserted = true
+		}
+	}
+	if anyInserted {
+		if err := r.store.upsertReadCursorTx(ctx, tx, cursor); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("enqueue outbox read-receipt batch: commit: %w", err)
+	}
+	return rows, dispositions, nil
+}
+
+// HasOutboxReadReceiptForMessage reports whether an outbox_read_receipts row
+// already exists referencing messageID for deviceID.
+func (r *OutboxRepository) HasOutboxReadReceiptForMessage(
+	ctx context.Context,
+	deviceID string,
+	messageID string,
+) (bool, error) {
+	if strings.TrimSpace(deviceID) == "" || strings.TrimSpace(messageID) == "" {
+		return false, nil
+	}
+	var exists int
+	err := r.store.db.QueryRowContext(ctx, `
+		SELECT 1
+		FROM outbox_read_receipts
+		WHERE last_read_message_id = ? AND device_id = ?
+		LIMIT 1
+	`, messageID, deviceID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // GetOutboxAttachment returns the ordinal-zero attachment for outboxID. A
 // missing row wraps database/sql.ErrNoRows so callers can use errors.Is.
 func (r *OutboxRepository) GetOutboxAttachment(
@@ -483,7 +608,7 @@ func (r *OutboxRepository) GetOutboxReadReceipt(
 
 	var receipt OutboxReadReceipt
 	if err := r.store.db.QueryRowContext(ctx, `
-		SELECT outbox_id, device_id, last_read_message_id, read_at_ms, created_at_ms
+		SELECT outbox_id, device_id, last_read_message_id, read_at_ms, pause_generation, created_at_ms
 		FROM outbox_read_receipts
 		WHERE outbox_id = ?
 	`, outboxID).Scan(
@@ -491,6 +616,7 @@ func (r *OutboxRepository) GetOutboxReadReceipt(
 		&receipt.DeviceID,
 		&receipt.LastReadMessageID,
 		&receipt.ReadAtMS,
+		&receipt.PauseGeneration,
 		&receipt.CreatedAtMS,
 	); err != nil {
 		return OutboxReadReceipt{}, fmt.Errorf(
@@ -529,6 +655,25 @@ func (r *OutboxRepository) enqueue(
 	}
 	defer tx.Rollback()
 
+	row, disposition, err := r.enqueueTx(ctx, tx, nowMS, scheduledForMS, item, message, carriers)
+	if err != nil {
+		return OutboxItem{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: commit: %w", item.OutboxID, err)
+	}
+	return row, disposition, nil
+}
+
+func (r *OutboxRepository) enqueueTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	nowMS int64,
+	scheduledForMS int64,
+	item NewOutboxItem,
+	message *Message,
+	carriers enqueueCarriers,
+) (OutboxItem, EnqueueDisposition, error) {
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO outbox (
 			outbox_id,
@@ -682,15 +827,22 @@ func (r *OutboxRepository) enqueue(
 		}
 	}
 	if disposition == EnqueueInserted && carriers.readReceipt != nil {
-		if err := r.insertOutboxReadReceipt(ctx, tx, item.OutboxID, *carriers.readReceipt, nowMS); err != nil {
+		receipt := *carriers.readReceipt
+		if receipt.PauseGeneration == 0 {
+			gen, err := getReadReceiptPauseGenerationTx(ctx, tx)
+			if err != nil {
+				return OutboxItem{}, "", fmt.Errorf("enqueue outbox read receipt %q: read pause generation: %w", item.OutboxID, err)
+			}
+			receipt.PauseGeneration = gen
+		}
+		if err := r.insertOutboxReadReceipt(ctx, tx, item.OutboxID, receipt, nowMS); err != nil {
 			return OutboxItem{}, "", err
 		}
-		if err := r.store.upsertReadCursorTx(ctx, tx, *carriers.readCursor); err != nil {
-			return OutboxItem{}, "", err
+		if carriers.readCursor != nil {
+			if err := r.store.upsertReadCursorTx(ctx, tx, *carriers.readCursor); err != nil {
+				return OutboxItem{}, "", err
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return OutboxItem{}, "", fmt.Errorf("enqueue outbox item %q: commit: %w", item.OutboxID, err)
 	}
 	return row, disposition, nil
 }
@@ -820,13 +972,15 @@ func (r *OutboxRepository) insertOutboxReadReceipt(
 			device_id,
 			last_read_message_id,
 			read_at_ms,
+			pause_generation,
 			created_at_ms
-		) VALUES (?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?)
 	`,
 		outboxID,
 		receipt.DeviceID,
 		receipt.LastReadMessageID,
 		receipt.ReadAtMS,
+		receipt.PauseGeneration,
 		nowMS,
 	)
 	if err != nil {
@@ -1241,6 +1395,14 @@ func (r *OutboxRepository) ListPending(
 	if p.ConversationID != "" {
 		query += ` AND o.conversation_id = ?`
 		args = append(args, p.ConversationID)
+	}
+	if len(p.Kinds) > 0 {
+		placeholders := make([]string, len(p.Kinds))
+		for i, k := range p.Kinds {
+			placeholders[i] = "?"
+			args = append(args, k)
+		}
+		query += ` AND o.kind IN (` + strings.Join(placeholders, ",") + `)`
 	}
 	query += `
 		ORDER BY COALESCE(o.next_attempt_at_ms, o.scheduled_for_ms), o.created_at_ms, o.outbox_id
@@ -2068,6 +2230,127 @@ func (r *OutboxRepository) Cancel(ctx context.Context, outboxID string) error {
 		return fmt.Errorf("cancel outbox item %q: %w", outboxID, err)
 	}
 	return r.commitSendStateChange(ctx, tx, "cancel", outboxID, nowMS, result)
+}
+
+// GetReadReceiptPauseGeneration returns the current outbound read-receipt
+// pause generation counter persisted in read_receipt_state.
+func (r *OutboxRepository) GetReadReceiptPauseGeneration(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return getReadReceiptPauseGenerationTx(ctx, r.store.db)
+}
+
+func getReadReceiptPauseGenerationTx(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
+	var gen int64
+	err := q.QueryRowContext(ctx, `SELECT pause_generation FROM read_receipt_state WHERE id = 1`).Scan(&gen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return gen, nil
+}
+
+// PauseReadReceipts atomically advances the durable read-receipt pause
+// generation and cancels all queued/un-dispatched read-receipt outbox rows.
+func (r *OutboxRepository) PauseReadReceipts(ctx context.Context) (int64, int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nowMS, err := r.nowMS("pause read receipts")
+	if err != nil {
+		return 0, 0, err
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO read_receipt_state (id, pause_generation, updated_at_ms)
+		VALUES (1, 1, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			pause_generation = read_receipt_state.pause_generation + 1,
+			updated_at_ms = MAX(read_receipt_state.updated_at_ms, excluded.updated_at_ms)
+	`, nowMS); err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: advance generation: %w", err)
+	}
+	gen, err := getReadReceiptPauseGenerationTx(ctx, tx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: read generation: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'canceled',
+			next_attempt_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE kind = ?
+		  AND state IN ('queued', 'not_dispatched')
+	`, nowMS, string(OutboxKindRead))
+	if err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: cancel pending items: %w", err)
+	}
+	canceled, err := result.RowsAffected()
+	if err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("pause read receipts: commit: %w", err)
+	}
+	return gen, canceled, nil
+}
+
+// CancelPendingByKind transitions all queued or un-dispatched outbox rows of
+// kind to terminal canceled state and returns the number of rows canceled.
+func (r *OutboxRepository) CancelPendingByKind(ctx context.Context, kind OutboxKind) (int64, error) {
+	nowMS, err := r.nowMS("cancel pending outbox items")
+	if err != nil {
+		return 0, err
+	}
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'canceled',
+			next_attempt_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE kind = ?
+		  AND state IN ('queued', 'not_dispatched')
+	`, nowMS, string(kind))
+	if err != nil {
+		return 0, fmt.Errorf("cancel pending outbox items (%s): %w", kind, err)
+	}
+	return result.RowsAffected()
+}
+
+// CancelLeased transitions an actively leased pre-transport outbox item to
+// terminal canceled state before any transport call is recorded.
+func (r *OutboxRepository) CancelLeased(ctx context.Context, outboxID, leaseToken string) error {
+	nowMS, err := r.nowMS("cancel leased outbox item")
+	if err != nil {
+		return err
+	}
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE outbox
+		SET state = 'canceled',
+			next_attempt_at_ms = NULL,
+			lease_owner = NULL,
+			lease_token = NULL,
+			lease_expires_at_ms = NULL,
+			transport_called_at_ms = NULL,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE outbox_id = ?
+		  AND state = 'dispatching'
+		  AND lease_token = ?
+		  AND transport_called_at_ms IS NULL
+	`, nowMS, outboxID, leaseToken)
+	if err != nil {
+		return fmt.Errorf("cancel leased outbox item %q: %w", outboxID, err)
+	}
+	return r.requireLeaseMutation(ctx, "cancel leased", outboxID, result)
 }
 
 // MarkUncertain records an unknown outcome after the transport call boundary.

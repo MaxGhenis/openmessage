@@ -38,6 +38,8 @@ CREATE TABLE messages_rebuilt (
     occurred_at_ms      INTEGER NOT NULL CHECK (occurred_at_ms > 0),
     created_at_ms       INTEGER NOT NULL CHECK (created_at_ms > 0),
     updated_at_ms       INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
+    from_history_sync   INTEGER NOT NULL DEFAULT 0 CHECK (from_history_sync IN (0, 1)),
+    ingest_seq          INTEGER NOT NULL DEFAULT 0 CHECK (ingest_seq >= 0),
     rebuild_marker      TEXT NOT NULL DEFAULT 'rebuilt',
     FOREIGN KEY (account_id, conversation_id)
         REFERENCES conversations(account_id, conversation_id) ON DELETE CASCADE,
@@ -49,12 +51,12 @@ CREATE TABLE messages_rebuilt (
 INSERT INTO messages_rebuilt (
     message_id, conversation_id, account_id, remote_message_id,
     sender_identity_id, direction, body, reply_to_remote_id, state,
-    occurred_at_ms, created_at_ms, updated_at_ms
+    occurred_at_ms, created_at_ms, updated_at_ms, from_history_sync, ingest_seq
 )
 SELECT
     message_id, conversation_id, account_id, remote_message_id,
     sender_identity_id, direction, body, reply_to_remote_id, state,
-    occurred_at_ms, created_at_ms, updated_at_ms
+    occurred_at_ms, created_at_ms, updated_at_ms, from_history_sync, ingest_seq
 FROM messages;
 
 DROP TABLE messages;

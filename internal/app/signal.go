@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/signallive"
@@ -129,4 +132,34 @@ func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init Signal bridge: %w", err)
 	}
 	return bridge.DownloadMedia(msg)
+}
+
+// MarkSignalRead sends outbound Signal read receipts through the active bridge
+// without starting a bridge when Signal is uninitialized.
+func (a *App) MarkSignalRead(conversationID string, targets []signallive.ReadReceiptTarget) error {
+	return a.MarkSignalReadContext(context.Background(), conversationID, targets)
+}
+
+// MarkSignalReadContext sends outbound Signal read receipts while honoring ctx
+// cancellation.
+func (a *App) MarkSignalReadContext(ctx context.Context, conversationID string, targets []signallive.ReadReceiptTarget) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bridge := a.GetSignal()
+	if bridge == nil {
+		return errors.New("signal bridge is not initialized")
+	}
+	status := bridge.Status()
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		return errors.New("signal bridge is not connected")
+	}
+	err := bridge.SendReadReceiptRequestContext(ctx, conversationID, targets)
+	if err != nil {
+		a.reportSignalLifecycleError(err)
+	}
+	return err
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // participantDTO mirrors the legacy participants JSON, including the
@@ -31,19 +32,7 @@ type reactionDTO struct {
 }
 
 func platformForBridgeKey(bridgeKey string) string {
-	bridgeKey = strings.TrimSpace(bridgeKey)
-	switch bridgeKey {
-	case "google_messages":
-		return "sms"
-	case "whatsmeow":
-		return "whatsapp"
-	case "signal_cli":
-		return "signal"
-	case "gchat", "imessage":
-		return bridgeKey
-	default:
-		return bridgeKey
-	}
+	return v2keys.SourcePlatformForBridgeKey(bridgeKey)
 }
 
 func (s *Source) accountIndex() (map[string]sqlite.Account, error) {

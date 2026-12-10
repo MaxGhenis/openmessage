@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -187,5 +188,194 @@ func assertReadCursor(t *testing.T, store *Store, want ReadCursor) {
 		(got.LastReadMessageID == nil) != (want.LastReadMessageID == nil) ||
 		(got.LastReadMessageID != nil && *got.LastReadMessageID != *want.LastReadMessageID) {
 		t.Fatalf("GetReadCursor() = %+v, want %+v", got, want)
+	}
+}
+
+func TestReadCursorLastReadRowIDAndPauseGenerationGuard(t *testing.T) {
+	store, repository := openOutboxTestRepository(t, func() time.Time {
+		return time.UnixMilli(outboxTestTimeMS)
+	})
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+	seedOutboxTestDevice(t, store, "device-a", "account-a")
+	seedOutboxTestMessage(t, store, "msg-200", "account-a", "conversation-a")
+	seedOutboxTestMessage(t, store, "msg-150", "account-a", "conversation-a")
+
+	msg200ID := "msg-200"
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &msg200ID,
+		LastReadAtMS:      200,
+		LastReadRowID:     1,
+		UpdatedAtMS:       1_000,
+	}); err != nil {
+		t.Fatalf("UpsertReadCursor(initial): %v", err)
+	}
+	// Backdated local-only suppression advances LastReadRowID even when LastReadAtMS < existing.
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &msg200ID,
+		LastReadAtMS:      150,
+		LastReadRowID:     2,
+		UpdatedAtMS:       2_000,
+	}); err != nil {
+		t.Fatalf("UpsertReadCursor(backdated rowid): %v", err)
+	}
+	got, err := store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatalf("GetReadCursor(): %v", err)
+	}
+	if got.LastReadAtMS != 200 || got.LastReadRowID != 2 || got.LastReadMessageID == nil || *got.LastReadMessageID != "msg-200" {
+		t.Fatalf("got cursor = %+v, want LastReadAtMS=200 LastReadRowID=2 LastReadMessageID=msg-200", got)
+	}
+
+	// PauseReadReceipts bumps generation and cancels queued read items, then rejects stale generation enqueues.
+	gen0, err := store.GetReadReceiptPauseGeneration(context.Background())
+	if err != nil || gen0 != 0 {
+		t.Fatalf("initial pause generation = %d, %v; want 0, nil", gen0, err)
+	}
+	queued, _, err := repository.EnqueueReadReceiptsBatchAtGeneration(context.Background(), []ReadReceiptBatchEntry{{
+		Item: NewOutboxItem{
+			OutboxID: "ob-read-gen0", AccountID: "account-a", ConversationID: "conversation-a",
+			Kind: OutboxKindRead, IdempotencyKey: "k-gen0", PayloadHash: "h-gen0",
+			Operation: "mark_read", TransportRequestID: "req-gen0",
+		},
+		Receipt: OutboxReadReceipt{DeviceID: "device-a", LastReadMessageID: "msg-200", ReadAtMS: 200},
+	}}, ReadCursor{
+		AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a",
+		LastReadMessageID: &msg200ID, LastReadAtMS: 200, LastReadRowID: 2, UpdatedAtMS: 3_000,
+	}, &gen0)
+	if err != nil || len(queued) != 1 {
+		t.Fatalf("EnqueueReadReceiptsBatchAtGeneration(gen0) = %+v, %v", queued, err)
+	}
+	gen1, canceled, err := repository.PauseReadReceipts(context.Background())
+	if err != nil || gen1 != 1 || canceled != 1 {
+		t.Fatalf("PauseReadReceipts() = (gen=%d, canceled=%d, err=%v), want (1, 1, nil)", gen1, canceled, err)
+	}
+	staleItem, _, err := repository.EnqueueReadReceiptsBatchAtGeneration(context.Background(), []ReadReceiptBatchEntry{{
+		Item: NewOutboxItem{
+			OutboxID: "ob-read-stale", AccountID: "account-a", ConversationID: "conversation-a",
+			Kind: OutboxKindRead, IdempotencyKey: "k-stale", PayloadHash: "h-stale",
+			Operation: "mark_read", TransportRequestID: "req-stale",
+		},
+		Receipt: OutboxReadReceipt{DeviceID: "device-a", LastReadMessageID: "msg-150", ReadAtMS: 250},
+	}}, ReadCursor{
+		AccountID: "account-a", DeviceID: "device-a", ConversationID: "conversation-a",
+		LastReadMessageID: &msg200ID, LastReadAtMS: 250, LastReadRowID: 2, UpdatedAtMS: 4_000,
+	}, &gen0)
+	if !errors.Is(err, ErrReadReceiptsPaused) || len(staleItem) != 0 {
+		t.Fatalf("EnqueueReadReceiptsBatchAtGeneration(stale gen) = (%+v, %v), want ErrReadReceiptsPaused", staleItem, err)
+	}
+	if _, findErr := repository.FindByID(context.Background(), "ob-read-stale"); !errors.Is(findErr, ErrNotFound) {
+		t.Fatalf("stale outbox item should not exist: %v", findErr)
+	}
+}
+
+func TestReadCursorClampedMessageIDsMergeAndPrune(t *testing.T) {
+	store, _ := openOutboxTestRepository(t, func() time.Time {
+		return time.UnixMilli(outboxTestTimeMS)
+	})
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+	seedOutboxTestDevice(t, store, "device-a", "account-a")
+	for _, id := range []string{"m1", "m2", "m3"} {
+		seedOutboxTestMessage(t, store, id, "account-a", "conversation-a")
+	}
+	repo, err := NewMessageRepository(store, func() time.Time { return time.UnixMilli(outboxTestTimeMS) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqs, err := repo.GetMessageRowIDs(context.Background(), []string{"m1", "m2", "m3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(seqs["m1"] < seqs["m2"] && seqs["m2"] < seqs["m3"]) {
+		t.Fatalf("unexpected row seq order: %+v", seqs)
+	}
+
+	m2ID := "m2"
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m2ID,
+		LastReadAtMS:      2000,
+		LastReadRowID:     seqs["m1"] - 1,
+		ClampedMessageIDs: []string{"m2"},
+		UpdatedAtMS:       1_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ClampedMessageIDs) != 1 || got.ClampedMessageIDs[0] != "m2" {
+		t.Fatalf("initial ClampedMessageIDs = %v, want [m2]", got.ClampedMessageIDs)
+	}
+
+	// Out-of-order older timestamp upsert still merges m3 without overwriting m2 anchor.
+	m3ID := "m3"
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m3ID,
+		LastReadAtMS:      1500,
+		LastReadRowID:     seqs["m1"] - 1,
+		ClampedMessageIDs: []string{"m3", "m2"},
+		UpdatedAtMS:       2_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LastReadAtMS != 2000 || got.LastReadMessageID == nil || *got.LastReadMessageID != "m2" ||
+		len(got.ClampedMessageIDs) != 2 || got.ClampedMessageIDs[0] != "m2" || got.ClampedMessageIDs[1] != "m3" {
+		t.Fatalf("merged cursor = %+v, want LastReadAtMS=2000 LastReadMessageID=m2 ClampedMessageIDs=[m2 m3]", got)
+	}
+
+	// Advancing LastReadRowID past m2 prunes m2 while keeping m3.
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m2ID,
+		LastReadAtMS:      2500,
+		LastReadRowID:     seqs["m2"],
+		UpdatedAtMS:       3_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetLatestReadCursorForConversation(context.Background(), "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ClampedMessageIDs) != 1 || got.ClampedMessageIDs[0] != "m3" {
+		t.Fatalf("partially pruned ClampedMessageIDs = %v, want [m3]", got.ClampedMessageIDs)
+	}
+
+	// Advancing past m3 prunes remaining clamped IDs.
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m3ID,
+		LastReadAtMS:      3000,
+		LastReadRowID:     seqs["m3"],
+		UpdatedAtMS:       4_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ClampedMessageIDs) != 0 {
+		t.Fatalf("fully pruned ClampedMessageIDs = %v, want empty", got.ClampedMessageIDs)
 	}
 }
