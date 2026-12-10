@@ -130,6 +130,54 @@ func (h *EventHandler) Handle(rawEvt any) {
 	}
 }
 
+// RecordLiveConversations notifies OnLiveConversation for any live
+// conversation or message event before ingest teeing or legacy storage runs.
+func (h *EventHandler) RecordLiveConversations(rawEvt any) {
+	if h == nil || h.OnLiveConversation == nil {
+		return
+	}
+	switch evt := rawEvt.(type) {
+	case *libgm.WrappedMessage:
+		if evt != nil && evt.Message != nil {
+			if convID := liveMessageConversationID(evt.Message); convID != "" {
+				h.OnLiveConversation(convID)
+			}
+		}
+	case *gmproto.Conversation:
+		if convID := liveConversationID(evt); convID != "" {
+			h.OnLiveConversation(convID)
+		}
+	case *events.ClientReady:
+		if evt != nil {
+			for _, conv := range evt.Conversations {
+				if convID := liveConversationID(conv); convID != "" {
+					h.OnLiveConversation(convID)
+				}
+			}
+		}
+	}
+}
+
+func liveConversationID(conv *gmproto.Conversation) string {
+	if conv == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(conv.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
+}
+
+func liveMessageConversationID(msg *gmproto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(msg.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(msg.GetSomeKindOfGroupID().GetConversationID())
+}
+
 func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	h.Logger.Info().
 		Str("session_id", evt.SessionID).
@@ -138,6 +186,7 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
 	}
+	h.RecordLiveConversations(evt)
 
 	for _, conv := range evt.Conversations {
 		h.storeConversation(conv)
@@ -148,6 +197,7 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 }
 
 func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
+	h.RecordLiveConversations(evt)
 	msg := evt.Message
 	body := ExtractMessageBody(msg)
 	senderName, senderNumber := ExtractSenderInfo(msg)
@@ -260,11 +310,7 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	if h.OnLiveConversation != nil && conv != nil {
-		convID := conv.GetConversationID()
-		if convID == "" {
-			convID = conv.GetSomeKindOfGroupID().GetConversationID()
-		}
-		h.OnLiveConversation(convID)
+		h.OnLiveConversation(liveConversationID(conv))
 	}
 	if !h.storeConversation(conv) {
 		return

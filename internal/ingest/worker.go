@@ -1640,26 +1640,12 @@ func (w *Worker) applyHistoryConversationOutcome(
 		if err != nil {
 			return false, nil, err
 		}
-		contradicts, err := w.historySnapshotContradicts(accountID, platform, event, bound)
-		if err != nil {
-			return false, nil, err
-		}
-		if contradicts {
-			return false, nil, errHistoryContradicted
-		}
-		return false, deferredSnapshotProtocolEvent(event), nil
+		return w.boundHistorySnapshotOutcome(accountID, platform, event, bound)
 	}
 	if !started {
 		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 		if err == nil {
-			contradicts, err := w.historySnapshotContradicts(accountID, platform, event, bound)
-			if err != nil {
-				return false, nil, err
-			}
-			if contradicts {
-				return false, nil, errHistoryContradicted
-			}
-			return false, deferredSnapshotProtocolEvent(event), nil
+			return w.boundHistorySnapshotOutcome(accountID, platform, event, bound)
 		}
 		if !errors.Is(err, sqlite.ErrNotFound) {
 			return false, nil, err
@@ -1840,6 +1826,25 @@ func (w *Worker) updateBoundProtocolSafely(
 	return updated, false, err
 }
 
+func (w *Worker) boundHistorySnapshotOutcome(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	bound sqlite.Conversation,
+) (bool, *bridge.ConversationEvent, error) {
+	contradicts, verifiedPeers, err := w.historySnapshotVerify(accountID, platform, event, bound)
+	if err != nil {
+		return false, nil, err
+	}
+	if contradicts {
+		return false, nil, errHistoryContradicted
+	}
+	if !verifiedPeers {
+		return false, nil, nil
+	}
+	return false, deferredSnapshotProtocolEvent(event), nil
+}
+
 // historySnapshotContradicts reports whether a fetched snapshot names a
 // different thread than the one its remote ID is bound to in v2. That is the
 // signature of a stale binding after a phone swap or restore, which the live
@@ -1854,19 +1859,43 @@ func (w *Worker) historySnapshotContradicts(
 	event bridge.ConversationEvent,
 	bound sqlite.Conversation,
 ) (bool, error) {
+	contradicts, _, err := w.historySnapshotVerify(accountID, platform, event, bound)
+	return contradicts, err
+}
+
+func (w *Worker) historySnapshotVerify(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	bound sqlite.Conversation,
+) (contradicts bool, verifiedPeers bool, err error) {
 	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if len(storedPeers) == 0 {
-		return false, nil
+		for _, participant := range event.Participants {
+			if participant.Identity.IsSelf || identityRaw(participant.Identity) == "" {
+				continue
+			}
+			key, keyErr := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
+			if keyErr != nil {
+				continue
+			}
+			identity, idErr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
+			if idErr == nil && identity.IsSelf {
+				continue
+			}
+			return false, true, nil
+		}
+		return false, false, nil
 	}
 	kind := sqlite.ConversationKindDirect
 	if event.Kind == string(sqlite.ConversationKindGroup) {
 		kind = sqlite.ConversationKindGroup
 	}
 	if kind != bound.Kind {
-		return true, nil
+		return true, false, nil
 	}
 	eventPeers := make([]sqlite.Identity, 0, len(event.Participants))
 	seen := make(map[string]struct{}, len(event.Participants))
@@ -1876,7 +1905,7 @@ func (w *Worker) historySnapshotContradicts(
 		}
 		key, err := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
 		identity, err := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
@@ -1887,7 +1916,7 @@ func (w *Worker) historySnapshotContradicts(
 			}
 			identityID = identity.IdentityID
 		case !errors.Is(err, sqlite.ErrNotFound):
-			return false, err
+			return false, false, err
 		}
 		if _, duplicate := seen[identityID]; duplicate {
 			continue
@@ -1896,9 +1925,9 @@ func (w *Worker) historySnapshotContradicts(
 		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: identityID})
 	}
 	if len(eventPeers) == 0 {
-		return false, nil
+		return false, false, nil
 	}
-	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), nil
+	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), true, nil
 }
 
 // historyMessage places and inserts one fetched message under the history

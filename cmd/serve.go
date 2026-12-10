@@ -319,15 +319,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		// so /api/status and get_status show churn instead of it being silent.
 		a.SetGoogleRepairPaceCounter(repairer.PacedRepairCount)
 		newGoogleSupervisor := func() (*bridge.Supervisor, error) {
-			baseObserver := googleSupervisorObserver(logger, publishOverallStatus)
 			supervisorOptions := []bridge.SupervisorOption{
 				bridge.WithCredentialRepairer(repairer),
-				bridge.WithSnapshotObserver(func(previous, current bridge.Snapshot) {
-					baseObserver(previous, current)
-					if current.Generation > 1 && previous.State != bridge.StateOnline && current.State == bridge.StateOnline {
+				bridge.WithSnapshotObserver(googleSupervisorReconnectObserver(
+					logger,
+					publishOverallStatus,
+					func() {
 						a.StartRecentReconcile("supervisor_reconnected")
-					}
-				}),
+					},
+				)),
 			}
 			if stack != nil {
 				supervisorOptions = append(supervisorOptions, bridge.WithConnectionSink(stack.Sink))

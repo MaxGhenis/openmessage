@@ -630,6 +630,12 @@ func (r *run) handleEvent(evt any) {
 		})
 	}
 
+	// Bump the live conversation sequence before teeing so a concurrent
+	// reconcile cannot mark a stale listing authoritative over a live push that
+	// already reached the v2 inbox.
+	if r.generation != nil && r.generation.Handler != nil {
+		r.generation.Handler.RecordLiveConversations(evt)
+	}
 	r.teeIngress(evt, eventAt)
 	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {

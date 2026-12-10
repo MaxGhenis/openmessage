@@ -996,3 +996,248 @@ func TestGoogleWorkerReplayFillsMissingProtocol(t *testing.T) {
 		t.Fatalf("after replay protocol = (%q, %d), want (RCS, 7000)", proto, ts)
 	}
 }
+
+func TestGoogleAuthoritativeListingsGetOwnInboxRowsInReceiptOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "auth-rows.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var clockMS int64 = 1_800_000_000_000
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time {
+		clockMS++
+		return time.UnixMilli(clockMS)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:         store,
+		Messages:      messages,
+		Reactions:     reactions,
+		Counters:      counters,
+		Logger:        zerolog.Nop(),
+		QueueCapacity: 1,
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}, {
+			Codec:    GoogleHistoryCodec,
+			Platform: bridge.PlatformGoogle,
+			History:  true,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	smsConv := &gmproto.Conversation{
+		ConversationID:       "auth-200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}
+	rcsConv := &gmproto.Conversation{
+		ConversationID:       "auth-200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}
+
+	authSMS1, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, smsConv, time.UnixMilli(5001))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authSMS1.DedupeKey != "" {
+		t.Fatalf("authSMS1.DedupeKey = %q, want empty for dedicated inbox row", authSMS1.DedupeKey)
+	}
+	if err := sink.AppendHistoryIngress(ctx, authSMS1); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Live RCS@5000 advances thread to RCS.
+	liveRCS, err := GoogleConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5002))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveRCS); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Fill the 1-slot worker channel so a lossy replay would be dropped, then
+	// append an identical authoritative Text@5000 listing: it must get its own
+	// durable inbox row and still run on drain.
+	authSMS2, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, smsConv, time.UnixMilli(5003))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, authSMS2); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	conv, err := store.GetConversationByRemote(accountID, "auth-200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(conv.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("after repeated authoritative listing protocol = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+	if snap := counters.Snapshot(accountID); snap.HistoryAppended != 2 || snap.HistoryDeduped != 0 {
+		t.Fatalf("counters = %+v, want HistoryAppended=2 and HistoryDeduped=0", snap)
+	}
+}
+
+func TestGoogleHistoryZeroPeerListingDoesNotOverwriteBoundDirectProtocolAtTie(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "zero-peer-tie.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}, {
+			Codec:    GoogleHistoryCodec,
+			Platform: bridge.PlatformGoogle,
+			History:  true,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind direct thread "200" to Oliver as Text@0.
+	liveConvRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 0,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}, time.UnixMilli(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveConvRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Reused thread ID "200" after a phone swap arrives as an authoritative
+	// listing with no usable peers and RCS@0; it must NOT replace Oliver's Text@0.
+	zeroPeerAuthRec, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 2, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "NoUsablePeer",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 0,
+		Participants: []*gmproto.Participant{{
+			FullName: "Bad",
+			ID:       &gmproto.SmallInfo{Number: "+"},
+		}},
+	}, time.UnixMilli(3000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, zeroPeerAuthRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliver, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliver.MetadataJSON); proto != "Text" || ts != 0 {
+		t.Fatalf("zero-peer authoritative tie overwrote Oliver Text@0: (%q, %d)", proto, ts)
+	}
+}

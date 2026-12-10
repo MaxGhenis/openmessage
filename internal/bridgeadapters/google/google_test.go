@@ -1035,6 +1035,77 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 			t.Fatalf("counters = %+v, want Appended=1 (initial live) and HistoryAppended=1", snap)
 		}
 	})
+
+	t.Run("LiveEventBumpsSequenceBeforeIngressTeeWrites", func(t *testing.T) {
+		host := newTestApp(t)
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+
+		var eventsSeen []string
+		var mu sync.Mutex
+
+		// Wrap sink to record when AppendIngress runs relative to OnLiveConversation.
+		baseSink := &recordingSink{}
+		orderSink := &hookedSink{
+			inner: baseSink,
+			onAppend: func(record bridge.RawIngressRecord) {
+				mu.Lock()
+				eventsSeen = append(eventsSeen, "tee:"+record.Codec)
+				mu.Unlock()
+			},
+		}
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 3,
+		}, orderSink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		host.EventHandler.OnLiveConversation = func(convID string) {
+			mu.Lock()
+			eventsSeen = append(eventsSeen, "seq:"+convID)
+			mu.Unlock()
+		}
+
+		fake.emit(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "msg-seq-1",
+				ConversationID: "conv-seq-1",
+				Timestamp:      5000 * 1000,
+				Type:           4,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			},
+		})
+
+		mu.Lock()
+		got := append([]string(nil), eventsSeen...)
+		mu.Unlock()
+		if len(got) < 2 || got[0] != "seq:conv-seq-1" || got[1] != "tee:"+ingest.GoogleCodec {
+			t.Fatalf("event order = %v, want seq:conv-seq-1 before tee:%s", got, ingest.GoogleCodec)
+		}
+	})
+}
+
+type hookedSink struct {
+	inner    *recordingSink
+	onAppend func(bridge.RawIngressRecord)
+}
+
+func (s *hookedSink) AppendIngress(ctx context.Context, record bridge.RawIngressRecord) error {
+	if s.onAppend != nil {
+		s.onAppend(record)
+	}
+	return s.inner.AppendIngress(ctx, record)
+}
+
+func (s *hookedSink) EmitEphemeral(ctx context.Context, event bridge.EphemeralEvent) error {
+	return s.inner.EmitEphemeral(ctx, event)
+}
+
+func (s *hookedSink) Beat(gen bridge.Generation, at time.Time, detail string) {
+	s.inner.Beat(gen, at, detail)
 }
 
 func TestIngressTeeRoutesTypingButNotLifecycleEvents(t *testing.T) {

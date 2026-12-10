@@ -2314,3 +2314,111 @@ func TestBackfillReplayDoesNotDowngradeLiveProtocolOnTimestampTie(t *testing.T) 
 		t.Fatalf("backfill tie overwrote live RCS: %+v", got)
 	}
 }
+
+type blockingListGMClient struct {
+	*mockGMClient
+	onList func() (*gmproto.ListConversationsResponse, error)
+}
+
+func (c *blockingListGMClient) ListConversationsWithCursor(count int, folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor) (*gmproto.ListConversationsResponse, error) {
+	if c.onList != nil {
+		return c.onList()
+	}
+	return c.mockGMClient.ListConversationsWithCursor(count, folder, cursor)
+}
+
+func TestStartRecentReconcileRetriesQueuedRequestWhenPriorRunAborts(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	gen1Started := make(chan struct{})
+	releaseGen1 := make(chan struct{})
+	gen1Client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			close(gen1Started)
+			<-releaseGen1
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{
+					ConversationID:       "stale-gen1",
+					Name:                 "Stale",
+					Type:                 gmproto.ConversationType_SMS,
+					LastMessageTimestamp: 1000 * 1000,
+				}},
+			}, nil
+		},
+	}
+
+	gen2Done := make(chan struct{})
+	gen2Client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{
+					{
+						ConversationID:       "fresh-gen2",
+						Name:                 "Fresh",
+						Type:                 gmproto.ConversationType_RCS,
+						LastMessageTimestamp: 2000 * 1000,
+					},
+				}},
+			},
+		},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			defer close(gen2Done)
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{
+					ConversationID:       "fresh-gen2",
+					Name:                 "Fresh",
+					Type:                 gmproto.ConversationType_RCS,
+					LastMessageTimestamp: 2000 * 1000,
+				}},
+			}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: gen1Client,
+	}
+
+	if !a.StartRecentReconcile("gen1") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-gen1Started
+
+	// Swap client to generation 2 while generation 1's reconcile is blocked
+	// on the phone, then request a reconnect reconcile.
+	a.gmClient = gen2Client
+	if a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("concurrent StartRecentReconcile() = true, want false while queued")
+	}
+
+	// Unblock generation 1; it aborts on !catchUp.stillCurrent() and must
+	// automatically run the queued generation 2 reconcile.
+	close(releaseGen1)
+
+	select {
+	case <-gen2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued generation 2 reconcile to run")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		conv, err := store.GetConversation("fresh-gen2")
+		if err == nil && conv.DisplayProtocol == "RCS" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fresh-gen2 not reconciled after queued retry: (%+v, %v)", conv, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := store.GetConversation("stale-gen1"); err == nil {
+		t.Fatal("aborted generation 1 conversation unexpectedly stored")
+	}
+}

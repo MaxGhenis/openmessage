@@ -161,6 +161,9 @@ type App struct {
 	BackfillProgress          BackfillProgress
 	backfillRunning           atomic.Bool
 	reconcileRunning          atomic.Bool
+	reconcileMu               sync.Mutex
+	reconcilePending          bool
+	reconcilePendingReason    string
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
 	avatarSyncWG              sync.WaitGroup
@@ -794,11 +797,41 @@ func (a *App) StartDeepBackfill() bool {
 }
 
 func (a *App) StartRecentReconcile(reason string) bool {
-	if a.backfillRunning.Load() || !a.reconcileRunning.CompareAndSwap(false, true) {
+	if a.backfillRunning.Load() {
 		return false
 	}
-	go a.reconcileRecentConversations(reason)
+	a.reconcileMu.Lock()
+	if !a.reconcileRunning.CompareAndSwap(false, true) {
+		a.reconcilePending = true
+		a.reconcilePendingReason = reason
+		a.reconcileMu.Unlock()
+		return false
+	}
+	a.reconcilePending = false
+	a.reconcilePendingReason = ""
+	a.reconcileMu.Unlock()
+	go a.runRecentReconcileLoop(reason)
 	return true
+}
+
+func (a *App) runRecentReconcileLoop(reason string) {
+	for {
+		a.reconcileRecentConversations(reason)
+		if a.backfillRunning.Load() {
+			return
+		}
+		a.reconcileMu.Lock()
+		if !a.reconcilePending || !a.reconcileRunning.CompareAndSwap(false, true) {
+			a.reconcilePending = false
+			a.reconcilePendingReason = ""
+			a.reconcileMu.Unlock()
+			return
+		}
+		reason = a.reconcilePendingReason
+		a.reconcilePending = false
+		a.reconcilePendingReason = ""
+		a.reconcileMu.Unlock()
+	}
 }
 
 func (a *App) currentLiveConversationSeq() uint64 {
