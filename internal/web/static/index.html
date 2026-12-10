@@ -11252,27 +11252,28 @@ body::after {
       });
   }
 
-  async function repairInterruptedQueuedMedia(interruptedMediaIDs) {
-    for (const id of interruptedMediaIDs) {
+  async function repairInterruptedQueuedMedia(mediaIDsToVerify) {
+    for (const id of mediaIDsToVerify) {
       const item = findQueuedSend(id);
       if (!item || item.type !== 'media' || item.status !== 'failed' || item.missing_attachment_data) continue;
       try {
         await pendingSendFile(item);
       } catch (err) {
-        if (err && err.code === 'MISSING_ATTACHMENT_DATA') {
-          const message = userFacingErrorMessage(err, 'send') || 'Attachment data is no longer available.';
-          updateQueuedSend(item.id, {
-            missing_attachment_data: true,
-            last_error: message,
-          });
-          failPairedQueuedTextForMissingMedia(item.id, message);
+        const isMissingData = !!(err && err.code === 'MISSING_ATTACHMENT_DATA');
+        const message = userFacingErrorMessage(err, 'send') || 'Attachment data is no longer available.';
+        const patch = isMissingData
+          ? { missing_attachment_data: true, last_error: message }
+          : (!item.last_error ? { last_error: message } : null);
+        if (patch) {
+          updateQueuedSend(item.id, patch);
         }
+        failPairedQueuedTextForMissingMedia(item.id, message);
       }
     }
   }
 
   function loadQueuedSends() {
-    const interruptedMediaIDs = [];
+    const interruptedMediaIDs = new Set();
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
@@ -11286,7 +11287,7 @@ body::after {
             && !entry.missing_attachment_data
           ) {
             const id = String(entry.id || '').trim();
-            if (id) interruptedMediaIDs.push(id);
+            if (id) interruptedMediaIDs.add(id);
           }
         });
       }
@@ -11297,9 +11298,22 @@ body::after {
       console.warn('Failed to load pending sends:', err);
       pendingSendQueue = [];
     }
-    pendingQueuedSendRepairPromise = interruptedMediaIDs.length
-      ? repairInterruptedQueuedMedia(interruptedMediaIDs).catch(err => {
-          console.warn('Failed to verify interrupted queued media:', err);
+    const pendingPairedMediaIDs = new Set(
+      pendingSendQueue
+        .filter(candidate => candidate.status === 'pending' && candidate.paired_media_id)
+        .map(candidate => candidate.paired_media_id)
+    );
+    const mediaIDsToVerify = pendingSendQueue
+      .filter(item => (
+        item.type === 'media'
+        && item.status === 'failed'
+        && !item.missing_attachment_data
+        && (interruptedMediaIDs.has(item.id) || pendingPairedMediaIDs.has(item.id))
+      ))
+      .map(item => item.id);
+    pendingQueuedSendRepairPromise = mediaIDsToVerify.length
+      ? repairInterruptedQueuedMedia(mediaIDsToVerify).catch(err => {
+          console.warn('Failed to verify queued media:', err);
         })
       : Promise.resolve();
     pruneOrphanedPendingSendFiles().catch(() => {});
@@ -11409,16 +11423,27 @@ body::after {
 
   async function pendingSendFile(item) {
     if (pendingSendFiles.has(item.id)) return pendingSendFiles.get(item.id);
-    const db = await pendingSendsDB();
-    const blob = await new Promise((resolve, reject) => {
-      const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readonly');
-      const req = tx.objectStore(PENDING_SENDS_DB_STORE).get(item.id);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error || new Error('read pending attachment'));
-    });
+    let blob;
+    try {
+      const db = await pendingSendsDB();
+      blob = await new Promise((resolve, reject) => {
+        const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readonly');
+        const req = tx.objectStore(PENDING_SENDS_DB_STORE).get(item.id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error || new Error('read pending attachment'));
+        tx.onabort = () => reject(tx.error || new Error('read pending attachment aborted'));
+        tx.onerror = () => reject(tx.error || new Error('read pending attachment failed'));
+      });
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.attachmentReadFailed = true;
+      }
+      throw err;
+    }
     if (!blob) {
       const err = new Error('Attachment data is no longer available.');
       err.code = 'MISSING_ATTACHMENT_DATA';
+      err.attachmentReadFailed = true;
       throw err;
     }
     rememberPendingSendObjectURL(item.id, blob);
@@ -11895,8 +11920,9 @@ body::after {
           sentAny = true;
         } catch (err) {
           const missingAttachmentData = !!(err && err.code === 'MISSING_ATTACHMENT_DATA');
+          const attachmentReadFailed = missingAttachmentData || !!(err && err.attachmentReadFailed);
           const attempts = Number(item.attempts || 0) + 1;
-          const retryable = !missingAttachmentData && queuedSendErrorIsRetryable(err);
+          const retryable = !attachmentReadFailed && queuedSendErrorIsRetryable(err);
           const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
           const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
           const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
@@ -11914,7 +11940,7 @@ body::after {
             last_error: message,
             missing_attachment_data: missingAttachmentData,
           });
-          if (missingAttachmentData) {
+          if (attachmentReadFailed && !keepPending) {
             failPairedQueuedTextForMissingMedia(item.id, message);
           }
           if (!keepPending && activeConvoId === item.conversation_id) {
@@ -12646,6 +12672,9 @@ body::after {
       return false;
     }
     if (performance.now() >= threadJumpAnchor.expiresAt || hasThreadUserScrollIntent()) {
+      if (threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2) {
+        threadFollowBottomPausedByJump = false;
+      }
       clearThreadJumpAnchor();
       return false;
     }
@@ -12749,6 +12778,9 @@ body::after {
     const token = activeThreadToken;
     const timer = setTimeout(() => {
       if (threadJumpAnchor && threadJumpAnchor.threadToken === token && threadJumpAnchor.messageID === id) {
+        if (threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2) {
+          threadFollowBottomPausedByJump = false;
+        }
         clearThreadJumpAnchor();
       }
     }, THREAD_JUMP_SETTLE_MS);
@@ -12805,7 +12837,9 @@ body::after {
       armProgrammaticInstantScroll(targetScrollTop);
       $messagesArea.scrollTop = targetScrollTop;
     }
-    if (threadFollowBottomPausedByJump) {
+    if (threadDistanceFromBottom() <= 2) {
+      threadFollowBottomPausedByJump = false;
+    } else if (threadFollowBottomPausedByJump) {
       threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
     }
     threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
@@ -12818,13 +12852,16 @@ body::after {
     if (!el || !$messagesArea) return false;
     threadJumpSeq += 1;
     threadShouldFollowBottom = false;
-    threadFollowBottomPausedByJump = true;
     threadScrollIntentUntil = 0;
     threadPointerScrollActive = false;
     clearThreadProgrammaticScroll();
     clearThreadJumpAnchor();
     highlightThreadMessage(el);
     const targetScrollTop = centeredScrollTopForElement(el);
+    const maxScrollTop = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
+    threadFollowBottomPausedByJump = targetScrollTop === null
+      ? threadDistanceFromBottom() > 2
+      : (maxScrollTop - targetScrollTop) > 2;
     threadFollowBottomPausedAtTop = targetScrollTop !== null ? targetScrollTop : $messagesArea.scrollTop;
     if (targetScrollTop === null) {
       if (behavior === 'smooth') {
@@ -12833,6 +12870,7 @@ body::after {
       } else {
         el.scrollIntoView({ behavior: 'auto', block: 'center' });
         armProgrammaticInstantScroll($messagesArea.scrollTop);
+        threadFollowBottomPausedByJump = threadDistanceFromBottom() > 2;
         threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
       }
       if (settle) {

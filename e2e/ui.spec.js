@@ -8973,7 +8973,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  let draftsFetchCount = 0;
+  let abortedDraftsHeld = false;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8993,8 +8993,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
         try {
-          draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          if (phase === 'refresh1_seen_then_aborted' && !abortedDraftsHeld) {
+            abortedDraftsHeld = true;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -10211,7 +10211,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
   let olderRequests = 0;
   let nearTopTargetID = '';
   let holdNextPoll = false;
-  let applyPollUpdate = false;
+  let routinePollTag = false;
   let pollHeld = false;
   let pollFulfilled = false;
   let releaseHeldPoll = () => {};
@@ -10240,6 +10240,10 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           olderFulfilled = true;
           return { handled: true };
         }
+        if (pollHeld && !pollFulfilled) {
+          await route.abort();
+          return { handled: true };
+        }
         const response = await route.fetch();
         const payload = await response.json();
         const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
@@ -10258,18 +10262,17 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
             ...msgs[2],
             MediaID: '',
             MimeType: '',
-            Body: applyPollUpdate ? 'Polled row update' : 'Pre-poll stable row',
+            Body: routinePollTag ? 'Routine poll row update' : 'Pre-poll stable row',
           };
         }
         if (holdNextPoll) {
           holdNextPoll = false;
-          applyPollUpdate = true;
           pollHeld = true;
           await new Promise(resolve => {
             releaseHeldPoll = resolve;
           });
           const updatedMsgs = msgs.length >= 3
-            ? msgs.map((m, idx) => (idx === 2 ? { ...m, MediaID: '', MimeType: '', Body: 'Polled row update' } : m))
+            ? msgs.map((m, idx) => (idx === 2 ? { ...m, MediaID: '', MimeType: '', Body: 'Held poll row update' } : m))
             : msgs;
           await route.fulfill({ response, json: Array.isArray(payload) ? updatedMsgs : { ...payload, messages: updatedMsgs } });
           pollFulfilled = true;
@@ -10325,16 +10328,18 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     await page.waitForTimeout(3100);
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Polled row update');
+    await expect(page.locator('#messages-area')).toContainText('Held poll row update');
     await page.waitForTimeout(250);
     const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
     expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
 
     // A routine poll started after the 3s jump anchor expires while still paused at <72px from bottom must not yank to bottom.
+    routinePollTag = true;
     await Promise.all([
       page.waitForResponse(resp => resp.url().includes(`/api/conversations/${encodeURIComponent(pagedConversationID)}/messages`) && !resp.url().includes('before=')),
       page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0)),
     ]);
+    await expect(page.locator('#messages-area')).toContainText('Routine poll row update');
     await page.waitForTimeout(150);
     const afterRoutinePoll = await measureMessageViewportAlignment(page, nearBottomID);
     expect(Math.abs(afterRoutinePoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
@@ -10430,7 +10435,8 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     CreatedAt: Date.now(),
   }];
   let failDrafts = false;
-  let draftsFailuresServed = 0;
+  let resetMessagesAfterFailDrafts = false;
+  let resetDraftsFailuresServed = 0;
   let holdSendDraft = false;
   let sendDraftHeld = false;
   let sendDraftFulfilled = false;
@@ -10457,7 +10463,9 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       route => {
         if (failDrafts) {
-          draftsFailuresServed += 1;
+          if (resetMessagesAfterFailDrafts) {
+            resetDraftsFailuresServed += 1;
+          }
           return route.fulfill({
             status: 500,
             contentType: 'application/json',
@@ -10511,6 +10519,10 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
         && !url.searchParams.has('before'),
       async route => {
         try {
+          const reqURL = new URL(route.request().url());
+          if (failDrafts && reqURL.searchParams.get('limit') === '100') {
+            resetMessagesAfterFailDrafts = true;
+          }
           if (!holdNextRestoreLatest) {
             await route.continue();
             return;
@@ -10632,14 +10644,16 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     const editedGuardBody = `Edited guard draft ${Date.now()}`;
     await draftTextarea.fill(editedGuardBody);
     failDrafts = true;
-    draftsFailuresServed = 0;
+    resetMessagesAfterFailDrafts = false;
+    resetDraftsFailuresServed = 0;
     holdNextSend = true;
     sendHeld = false;
     sendFulfilled = false;
     await page.locator('#compose-input').fill(`Centered restore during drafts outage ${Date.now()}`);
     await page.locator('#compose-input').press('Enter');
     await expect(searchInput).toHaveValue('');
-    await expect.poll(() => draftsFailuresServed).toBeGreaterThan(0);
+    await expect.poll(() => sendHeld).toBe(true);
+    await expect.poll(() => resetDraftsFailuresServed).toBeGreaterThan(0);
     await expect(draftTextarea).toBeVisible({ timeout: 10000 });
     await expect(draftTextarea).toHaveValue(editedGuardBody);
     failDrafts = false;
@@ -10711,6 +10725,7 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
 
     releaseRestoreLatest();
     await expect.poll(() => restoreLatestFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Paged message 099');
     const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
     await expect(failedMidRestoreMsg).toBeVisible();
     await expect(searchInput).toHaveValue('');
@@ -10721,11 +10736,76 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await expect
       .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
       .toBe(0);
+  } finally {
+    releaseHeldSend();
+    releaseSendDraft();
+    releaseAroundRefresh();
+    releaseRestoreLatest();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
 
-    // 5. Reloading offline during IndexedDB attachment write preserves the queued batch, and coming back online holds the paired text instead of sending without the photo.
+test('guards paired SMS photo and text queued sends across IDB failures and connected uploads', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let sendRequests = [];
+  let holdNextMediaSend = false;
+  let mediaSendHeld = false;
+  let mediaSendFulfilled = false;
+  let releaseHeldMediaSend = () => {};
+
+  try {
+    await page.route(
+      url => url.pathname === '/api/send' || url.pathname === '/api/v1/outbox/messages',
+      async route => {
+        try {
+          const payload = route.request().postDataJSON?.() || {};
+          sendRequests.push(payload);
+          await route.continue();
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/send-media' || url.pathname === '/api/v1/outbox/media',
+      async route => {
+        try {
+          if (holdNextMediaSend) {
+            holdNextMediaSend = false;
+            mediaSendHeld = true;
+            await new Promise(resolve => {
+              releaseHeldMediaSend = resolve;
+            });
+          }
+          await route.continue();
+          mediaSendFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // 1. Reloading offline during IndexedDB attachment write preserves the queued batch, and coming back online holds the paired text instead of sending without the photo.
     await page.addInitScript(() => {
       if (sessionStorage.getItem('testForceOffline') === '1') {
         Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      }
+      if (sessionStorage.getItem('testRejectIDBOpen') === '1') {
+        Object.defineProperty(window.indexedDB, 'open', {
+          configurable: true,
+          value() {
+            const req = {};
+            setTimeout(() => {
+              req.error = new DOMException('IDB open blocked', 'AbortError');
+              if (typeof req.onerror === 'function') req.onerror();
+            }, 0);
+            return req;
+          },
+        });
       }
     });
     await page.evaluate(() => {
@@ -10860,12 +10940,60 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
     await page.reload({ waitUntil: 'domcontentloaded' });
 
-    // 7. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
+    // 3. Startup repair also checks failed photos paired with a pending text and fails the text when IndexedDB read rejects.
+    const failedMediaID = `tmp_failed_media_${Date.now()}`;
+    const failedPairedCaption = `Paired text when IDB rejects ${Date.now()}`;
+    await page.evaluate(({ convID, mediaID, caption }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'failed-idb-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: Date.now(),
+          status: 'failed',
+          last_error: 'Send was interrupted.',
+        },
+        {
+          id: `tmp_paired_text_${Date.now()}`,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: Date.now() + 1,
+          status: 'pending',
+        },
+      ]));
+    }, { convID: pagedConversationID, mediaID: failedMediaID, caption: failedPairedCaption });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(text && text.status === 'failed');
+      }, failedPairedCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === failedPairedCaption || req.body === failedPairedCaption))).toBe(false);
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 4. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
     await openConversation(page, 'Paged Thread');
     const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
-    holdNextSend = true;
-    sendHeld = false;
-    sendFulfilled = false;
+    holdNextMediaSend = true;
+    mediaSendHeld = false;
+    mediaSendFulfilled = false;
     await page.locator('#file-input').setInputFiles({
       name: 'connected-sms-photo.png',
       mimeType: 'image/png',
@@ -10874,19 +11002,80 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await expect(page.locator('#attach-preview')).toHaveClass(/active/);
     await page.locator('#compose-input').fill(onlineNonCenteredCaption);
     await page.locator('#compose-input').press('Enter');
-    await expect.poll(() => sendHeld).toBe(true);
+    await expect.poll(() => mediaSendHeld).toBe(true);
     await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
-    releaseHeldSend();
-    await expect.poll(() => sendFulfilled).toBe(true);
+    releaseHeldMediaSend();
+    await expect.poll(() => mediaSendFulfilled).toBe(true);
     await expect
       .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
       .toBe(0);
     await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
   } finally {
-    releaseHeldSend();
-    releaseSendDraft();
-    releaseAroundRefresh();
-    releaseRestoreLatest();
+    releaseHeldMediaSend();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('reply jump landing at bottom keeps following new messages after anchor expires', async ({ page, request }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const deliveredBody = `Bottom reply jump follow-up ${Date.now()}`;
+  let deliverNewMessage = false;
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        if (msgs.length >= 2) {
+          const targetID = String(msgs[1].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            MediaID: '',
+            MimeType: '',
+            ReplyToID: targetID,
+            Body: 'Reply targeting message right near bottom',
+          };
+          if (deliverNewMessage) {
+            msgs.unshift({
+              MessageID: `e2e-bottom-follow-${Date.now()}`,
+              ConversationID: pagedConversationID,
+              SenderName: 'Pat Page',
+              SenderNumber: '+15550001111',
+              Body: deliveredBody,
+              TimestampMS: Number(msgs[0].TimestampMS || Date.now()) + 1000,
+              Status: 'INCOMING_COMPLETE',
+              IsFromMe: false,
+              source_platform: 'sms',
+            });
+          }
+        }
+        return { response, payload, messages: msgs };
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+    await expect(replyPreview).toBeVisible();
+    await replyPreview.click();
+
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeLessThanOrEqual(2);
+
+    // Wait past the 3s jump anchor, then deliver a new message and verify the view follows to show it.
+    await page.waitForTimeout(3100);
+    deliverNewMessage = true;
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
+
+    await expect(page.locator('#messages-area')).toContainText(deliveredBody, { timeout: 10000 });
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+  } finally {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
