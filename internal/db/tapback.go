@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -89,7 +90,13 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	target, err := s.findTapbackTarget(m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	target, err := findTapbackTargetTx(tx, m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
 	if err != nil {
 		return false, err
 	}
@@ -107,9 +114,15 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 		return false, err
 	}
 	if changed {
-		if _, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, next, target.MessageID); err != nil {
+		if _, err := tx.Exec(
+			`UPDATE messages SET reactions = ?, reactions_version = reactions_version + 1 WHERE message_id = ?`,
+			next, target.MessageID,
+		); err != nil {
 			return false, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -118,6 +131,14 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 // message in the conversation (at or before the tapback) whose body equals the
 // quoted text, or — for truncated quotes — starts with it.
 func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
+	return findTapbackTargetTx(s.db, conversationID, quoted, beforeTS, truncated)
+}
+
+type tapbackQueryRower interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+func findTapbackTargetTx(q tapbackQueryRower, conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
 	quoted = strings.TrimSpace(quoted)
 	// iMessage truncates long quotes with an ellipsis; for those, strip the
 	// trailing ellipsis/period so the remaining text can prefix-match the
@@ -130,7 +151,7 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	if quoted == "" {
 		return nil, nil
 	}
-	rows, err := s.db.Query(
+	rows, err := q.Query(
 		`SELECT message_id, body, reactions FROM messages
 		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,

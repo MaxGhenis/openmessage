@@ -571,6 +571,7 @@ func (s *Store) migrate() error {
 		mime_type TEXT NOT NULL DEFAULT '',
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
+		reactions_version INTEGER NOT NULL DEFAULT 0,
 		reply_to_id TEXT NOT NULL DEFAULT '',
 		edited INTEGER NOT NULL DEFAULT 0
 	);
@@ -651,6 +652,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN decryption_key TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN reactions_version INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''",
 		// Multi-source support
 		"ALTER TABLE messages ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",

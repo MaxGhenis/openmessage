@@ -247,6 +247,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		reads = store
 	}
 	v1 := registerV1Routes(mux, store, logger, opts.V2, opts.V2Primary)
+	reactionLocks := newReactionMessageLocks()
 	diagnosticsStartedAt := time.Now()
 	getClient := func() *client.Client {
 		if opts.Client != nil {
@@ -2409,19 +2410,32 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before reaction", 499)
 			return
 		}
-		var preSendReactions string
+		releaseReactionLock, err := reactionLocks.acquire(r.Context(), req.MessageID)
+		if err != nil {
+			httpError(w, "request canceled before reaction", 499)
+			return
+		}
+		defer releaseReactionLock()
+
+		var preSendVersion int64
 		var preSendLookupFailed bool
 		convID := req.ConversationID
 		if store != nil {
-			if msg, err := store.GetMessageByID(req.MessageID); err != nil {
+			if msgConvID, version, found, err := store.GetMessageReactionState(req.MessageID); err != nil {
 				preSendLookupFailed = true
-				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to read pre-send message reactions")
-			} else if msg != nil {
-				preSendReactions = msg.Reactions
+				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to read pre-send message reaction version")
+			} else if found {
+				preSendVersion = version
 				if convID == "" {
-					convID = msg.ConversationID
+					convID = msgConvID
 				}
+			} else {
+				preSendLookupFailed = true
 			}
+		}
+		if err := r.Context().Err(); err != nil {
+			httpError(w, "request canceled before reaction", 499)
+			return
 		}
 		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
 		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
@@ -2443,7 +2457,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if strings.EqualFold(req.Action, "remove") {
 				storeEmoji = ""
 			}
-			changed, err := store.ApplyMessageReactionIfUnchanged(req.MessageID, preSendReactions, actorID, storeEmoji, aliases...)
+			changed, err := store.ApplyMessageReactionAtVersion(req.MessageID, preSendVersion, actorID, storeEmoji, aliases...)
 			if err != nil {
 				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to store Google reaction update")
 			} else if changed && convID != "" {
@@ -5171,4 +5185,50 @@ func googleReactionActorAndAliases(conv *gmproto.Conversation, store *db.Store, 
 		}
 	}
 	return actorID, aliases
+}
+
+type reactionMessageLocks struct {
+	mu      sync.Mutex
+	entries map[string]*reactionLockEntry
+}
+
+type reactionLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+func newReactionMessageLocks() *reactionMessageLocks {
+	return &reactionMessageLocks{entries: make(map[string]*reactionLockEntry)}
+}
+
+// acquire serializes reaction operations per message while honoring caller cancellation.
+func (l *reactionMessageLocks) acquire(ctx context.Context, messageID string) (func(), error) {
+	l.mu.Lock()
+	entry := l.entries[messageID]
+	if entry == nil {
+		entry = &reactionLockEntry{sem: make(chan struct{}, 1)}
+		l.entries[messageID] = entry
+	}
+	entry.refs++
+	l.mu.Unlock()
+
+	releaseRef := func() {
+		l.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(l.entries, messageID)
+		}
+		l.mu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
 }
