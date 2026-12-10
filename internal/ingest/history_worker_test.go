@@ -47,6 +47,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2wire"
 )
 
 const (
@@ -2057,9 +2058,124 @@ func TestHistoryWorkerPromotesStoredHistoryRowOnlyWhenMarkedLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if liveRec.DedupeKey == histRec.DedupeKey {
+		t.Fatalf("live catch-up DedupeKey %q matched ordinary history DedupeKey", liveRec.DedupeKey)
+	}
 	h.appendHistory(t, liveRec)
 	h.pump(t)
 	if stored := h.message(t, "c-promote", "m-hist-then-live"); stored.FromHistorySync {
 		t.Fatalf("after explicit live catch-up FromHistorySync = true, want false")
+	}
+}
+
+type hwtReadReceiptCapture struct {
+	mu       sync.Mutex
+	requests []bridge.ReadReceiptRequest
+}
+
+func (c *hwtReadReceiptCapture) MarkRead(_ context.Context, req bridge.ReadReceiptRequest) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.requests = append(c.requests, req)
+	return nil
+}
+
+type hwtReadRegistry struct {
+	sender bridge.ReadReceiptSender
+}
+
+func (r *hwtReadRegistry) Snapshot(string) (bridge.Snapshot, bool) { return bridge.Snapshot{}, false }
+func (r *hwtReadRegistry) Acquire(context.Context, string, bridge.Capability) (*bridge.DispatchLease, error) {
+	return &bridge.DispatchLease{ReadReceipt: r.sender}, nil
+}
+func (r *hwtReadRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	if accountID == i01AccountID {
+		return bridge.CapabilitySet{ReadReceipts: true}
+	}
+	return bridge.CapabilitySet{}
+}
+
+func TestHistoryWorkerPromotesCoveredHistoryRowAndV2MarkReadSelectsIt(t *testing.T) {
+	h := newHWTHarness(t, false)
+	conv := hwtConversation("c-promote-cursor", "Karl", false, hwtKarl)
+	h.liveConversation(t, conv)
+	h.pump(t)
+
+	// Store unread X as history, followed later by history Y (>15m later), so
+	// the v2 read cursor advances past X onto Y.
+	msgX := hwtMessage{
+		id: "m-covered-x", conversation: "c-promote-cursor", from: hwtKarl, body: "unread x", at: hwtStart.Add(time.Second),
+	}.proto()
+	histX, err := GoogleHistoryMessageRecord(i01AccountID, hwtGeneration, "c-promote-cursor", conv, msgX, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgY := hwtMessage{
+		id: "m-covered-y", conversation: "c-promote-cursor", from: hwtKarl, body: "older history y", at: hwtStart.Add(30 * time.Minute),
+	}.proto()
+	histY, err := GoogleHistoryMessageRecord(i01AccountID, hwtGeneration, "c-promote-cursor", conv, msgY, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.appendHistory(t, histX)
+	h.appendHistory(t, histY)
+	h.pump(t)
+
+	storedConv := h.conversation(t, "c-promote-cursor")
+	storedX := h.message(t, "c-promote-cursor", "m-covered-x")
+	rowIDs, err := h.messages.GetMessageRowIDs(context.Background(), []string{storedX.MessageID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	xRowID := rowIDs[storedX.MessageID]
+	cursorBefore, err := h.store.GetLatestReadCursorForConversation(context.Background(), storedConv.ConversationID)
+	if err != nil {
+		t.Fatalf("GetLatestReadCursorForConversation before promote = %v", err)
+	}
+	if cursorBefore.LastReadRowID < xRowID {
+		t.Fatalf("cursorBefore.LastReadRowID = %d, want >= %d (covering X)", cursorBefore.LastReadRowID, xRowID)
+	}
+
+	// Re-fetch X as live catch-up; distinct dedupe key lets it reach the worker
+	// even though histX already exists in inbox.
+	liveX, err := GoogleHistoryLiveMessageRecord(i01AccountID, hwtGeneration, "c-promote-cursor", conv, msgX, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveX.DedupeKey == histX.DedupeKey {
+		t.Fatalf("GoogleHistoryLiveMessageRecord reused history DedupeKey %q", liveX.DedupeKey)
+	}
+	h.appendHistory(t, liveX)
+	h.pump(t)
+
+	if promoted := h.message(t, "c-promote-cursor", "m-covered-x"); promoted.FromHistorySync {
+		t.Fatal("promoted message still has FromHistorySync=true")
+	}
+	cursorAfter, err := h.store.GetLatestReadCursorForConversation(context.Background(), storedConv.ConversationID)
+	if err != nil {
+		t.Fatalf("GetLatestReadCursorForConversation after promote = %v", err)
+	}
+	if cursorAfter.LastReadRowID >= xRowID {
+		t.Fatalf("cursorAfter.LastReadRowID = %d, want < %d (rewound below X)", cursorAfter.LastReadRowID, xRowID)
+	}
+	if cursorAfter.LastReadAtMS >= storedX.OccurredAtMS {
+		t.Fatalf("cursorAfter.LastReadAtMS = %d, want < %d", cursorAfter.LastReadAtMS, storedX.OccurredAtMS)
+	}
+
+	capture := &hwtReadReceiptCapture{}
+	reg := &hwtReadRegistry{sender: capture}
+	svc, err := messaging.NewMessageService(h.store, reg, nil, messaging.SystemClock{}, messaging.CryptoIDSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := v2wire.NativeDeps{V2: h.store, Service: svc, Registry: reg}
+	if _, err := v2wire.SubmitMarkReadV2(context.Background(), deps, storedConv.ConversationID, true, hwtStart.Add(31*time.Minute)); err != nil {
+		t.Fatalf("SubmitMarkReadV2 = %v", err)
+	}
+	if _, err := svc.DispatchDue(context.Background(), 10); err != nil {
+		t.Fatalf("DispatchDue = %v", err)
+	}
+	if len(capture.requests) != 1 || len(capture.requests[0].Messages) != 1 || capture.requests[0].Messages[0].RemoteID != "m-covered-x" {
+		t.Fatalf("dispatched read receipts = %+v, want single receipt for m-covered-x", capture.requests)
 	}
 }

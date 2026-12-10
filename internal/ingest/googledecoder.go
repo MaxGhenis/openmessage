@@ -57,12 +57,12 @@ type googleFrameEnvelope struct {
 
 // GoogleIngressDedupeKey is the inbox dedupe key of a Google frame: the kind,
 // the remote ID, and a short hash of the protobuf. Live frames use the kinds
-// "msg" and "conv"; history frames use "hmsg" and "hconv", so the two origins
-// never collapse onto each other's rows. If they shared a key, a fetched copy
-// that reached the inbox first would swallow a later byte-identical live push:
-// the push would be replayed against an already-processed history row and
-// dropped as a stale replay (losing, say, an attachment that only the live
-// path records), and the live-delivery monitors would never see it.
+// "msg" and "conv"; history frames use "hmsg" (or "hmsg_live" when catch-up
+// retains live read-receipt eligibility) and "hconv", so the origins never
+// collapse onto each other's rows. If they shared a key, a fetched copy
+// that reached the inbox first would swallow a later byte-identical live push
+// or promotion: the push would be replayed against an already-processed history
+// row and dropped as a stale replay, losing live delivery or promotion.
 func GoogleIngressDedupeKey(kind, remoteID string, protoBytes []byte) string {
 	digest := sha256.Sum256(protoBytes)
 	return fmt.Sprintf("%s:%s:%x", kind, remoteID, digest[:4])
@@ -204,10 +204,14 @@ func googleHistoryMessageRecord(
 	if err != nil {
 		return bridge.RawIngressRecord{}, err
 	}
+	dedupeKind := "hmsg"
+	if live {
+		dedupeKind = "hmsg_live"
+	}
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey("hmsg", googleMessageID(message), protoBytes),
+		DedupeKey:    GoogleIngressDedupeKey(dedupeKind, googleMessageID(message), protoBytes),
 		Codec:        GoogleHistoryCodec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,

@@ -1062,7 +1062,9 @@ func writeReadCursors(
 	}
 	sort.Strings(ids)
 	type plannedCursor struct {
-		cursor sqlite.ReadCursor
+		cursor        sqlite.ReadCursor
+		firstUnreadID string
+		firstUnreadAt int64
 	}
 	var plannedCursors []plannedCursor
 	var messageIDs []string
@@ -1085,6 +1087,7 @@ func writeReadCursors(
 				fmt.Sprintf("conversation %s had a negative unread_count; treated as zero", legacyID))
 		}
 		cursorIndex := -1
+		firstUnreadIdx := -1
 		if unread == 0 {
 			if len(positions) > 0 {
 				cursorIndex = len(positions) - 1
@@ -1095,20 +1098,41 @@ func writeReadCursors(
 				if positions[i].IsFromMe || positions[i].FromHistorySync {
 					continue
 				}
+				firstUnreadIdx = i
 				remainingUnread--
 				if remainingUnread == 0 {
-					cursorIndex = i - 1
 					break
 				}
 			}
+			if firstUnreadIdx >= 0 {
+				cursorIndex = firstUnreadIdx - 1
+			}
 		}
-		var lastReadID *string
-		lastReadAt := int64(0)
+		var (
+			lastReadID    *string
+			lastReadAt    int64
+			firstUnreadID string
+			firstUnreadAt int64
+		)
 		if cursorIndex >= 0 && cursorIndex < len(positions) {
 			value := positions[cursorIndex].ID
 			lastReadID = &value
 			lastReadAt = positions[cursorIndex].At
 			messageIDs = append(messageIDs, value)
+			if firstUnreadIdx >= 0 {
+				for _, pos := range positions[firstUnreadIdx:] {
+					if pos.IsFromMe || pos.FromHistorySync || pos.At <= 0 {
+						continue
+					}
+					if lastReadAt > pos.At {
+						lastReadAt = pos.At
+					}
+				}
+			}
+		} else if firstUnreadIdx >= 0 && firstUnreadIdx < len(positions) {
+			firstUnreadID = positions[firstUnreadIdx].ID
+			firstUnreadAt = positions[firstUnreadIdx].At
+			messageIDs = append(messageIDs, firstUnreadID)
 		}
 		deviceID := v2keys.DeriveID(
 			"device", conversation.Account.AccountID,
@@ -1124,6 +1148,8 @@ func writeReadCursors(
 				ConversationID: conversation.V2ID, LastReadMessageID: lastReadID,
 				LastReadAtMS: lastReadAt, UpdatedAtMS: updatedAt,
 			},
+			firstUnreadID: firstUnreadID,
+			firstUnreadAt: firstUnreadAt,
 		})
 	}
 	rowIDs := map[string]int64{}
@@ -1138,6 +1164,12 @@ func writeReadCursors(
 		c := plannedCursors[i].cursor
 		if c.LastReadMessageID != nil {
 			c.LastReadRowID = rowIDs[*c.LastReadMessageID]
+		} else if plannedCursors[i].firstUnreadID != "" {
+			if firstRowID := rowIDs[plannedCursors[i].firstUnreadID]; firstRowID > 1 {
+				c.LastReadRowID = firstRowID - 1
+			} else if plannedCursors[i].firstUnreadAt > 1 {
+				c.LastReadAtMS = plannedCursors[i].firstUnreadAt - 1
+			}
 		}
 		if err := target.UpsertReadCursor(c); err != nil {
 			return fmt.Errorf("upsert read cursor for conversation %q: %w", c.ConversationID, err)

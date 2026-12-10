@@ -2435,4 +2435,128 @@ func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
 			t.Fatal("win-in-900 FromHistorySync = true after windowBackfill, want false so MarkRead can acknowledge it")
 		}
 	})
+
+	t.Run("windowBackfill preserves equal-timestamp newest-first order on cold unread thread", func(t *testing.T) {
+		convTie := makeConv("c-win-tie", "WinTie")
+		convTie.Unread = true
+		convTie.LastMessageTimestamp = 1000 * 1000
+
+		// Page arrives newest first: X (unread) and H (older read) share timestamp 1000.
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convTie}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-win-tie": {{
+					makeMsg("tie-unread-x", "c-win-tie", "unread X", 1000),
+					makeMsg("tie-read-h", "c-win-tie", "read H", 1000),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		if !a.beginBackfill() {
+			t.Fatal("beginBackfill() returned false")
+		}
+		a.windowBackfill(time.UnixMilli(800))
+
+		gotX, err := a.Store.GetMessageByID("tie-unread-x")
+		if err != nil {
+			t.Fatalf("GetMessageByID(tie-unread-x): %v", err)
+		}
+		gotH, err := a.Store.GetMessageByID("tie-read-h")
+		if err != nil {
+			t.Fatalf("GetMessageByID(tie-read-h): %v", err)
+		}
+		if gotX.FromHistorySync {
+			t.Fatal("tie-unread-x FromHistorySync = true, want false")
+		}
+		if !gotH.FromHistorySync {
+			t.Fatal("tie-read-h FromHistorySync = false, want true")
+		}
+	})
+
+	t.Run("windowBackfill flushes buffered unread pages on shouldAbort and auth expiry", func(t *testing.T) {
+		t.Run("shouldAbort", func(t *testing.T) {
+			conv := makeConv("c-win-abort", "WinAbort")
+			conv.Unread = true
+			conv.LastMessageTimestamp = 1000 * 1000
+
+			var a *App
+			mock := &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-win-abort": {
+						{makeMsg("abort-p0-in", "c-win-abort", "page 0", 1000)},
+						{makeMsg("abort-p1-in", "c-win-abort", "page 1", 900)},
+					},
+				},
+				afterFetchMessages: func(conversationID string, pageIdx int) {
+					if conversationID == "c-win-abort" && pageIdx == 0 {
+						// Changing gmClient causes catchUp.shouldAbort("messages") on page 1.
+						a.gmClient = &mockGMClient{}
+					}
+				},
+			}
+			a = newTestApp(t, mock)
+			catchUp := a.beginGoogleCatchUp("window")
+			total, aborted, err := a.deepBackfillConversationWithTokenResult(catchUp, "c-win-abort", conv, 800)
+			if !aborted || err != nil {
+				t.Fatalf("deepBackfillConversationWithTokenResult = (%d, %v, %v), want aborted=true err=nil", total, aborted, err)
+			}
+			if total != 1 {
+				t.Fatalf("flushed total = %d, want 1", total)
+			}
+			got, err := a.Store.GetMessageByID("abort-p0-in")
+			if err != nil {
+				t.Fatalf("GetMessageByID(abort-p0-in): %v", err)
+			}
+			if got.FromHistorySync {
+				t.Fatal("abort-p0-in FromHistorySync = true, want false")
+			}
+		})
+
+		t.Run("auth expiry", func(t *testing.T) {
+			conv := makeConv("c-win-auth", "WinAuth")
+			conv.Unread = true
+			conv.LastMessageTimestamp = 1000 * 1000
+
+			var mock *mockGMClient
+			mock = &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-win-auth": {
+						{makeMsg("auth-p0-in", "c-win-auth", "page 0", 1000)},
+						{makeMsg("auth-p1-in", "c-win-auth", "page 1", 900)},
+					},
+				},
+				fetchMsgErrors: map[string]error{},
+				afterFetchMessages: func(conversationID string, pageIdx int) {
+					if conversationID == "c-win-auth" && pageIdx == 0 {
+						mock.fetchMsgErrors["c-win-auth"] = fmt.Errorf("HTTP 401: SESSION_COOKIE_INVALID")
+					}
+				},
+			}
+			a := newTestApp(t, mock)
+			a.Connected.Store(true)
+			catchUp := a.beginGoogleCatchUp("window")
+			total, aborted, err := a.deepBackfillConversationWithTokenResult(catchUp, "c-win-auth", conv, 800)
+			if !aborted || err == nil {
+				t.Fatalf("deepBackfillConversationWithTokenResult = (%d, %v, %v), want aborted=true and auth err", total, aborted, err)
+			}
+			if total != 1 {
+				t.Fatalf("flushed total = %d, want 1", total)
+			}
+			got, err := a.Store.GetMessageByID("auth-p0-in")
+			if err != nil {
+				t.Fatalf("GetMessageByID(auth-p0-in): %v", err)
+			}
+			if got.FromHistorySync {
+				t.Fatal("auth-p0-in FromHistorySync = true, want false")
+			}
+		})
+	})
 }

@@ -65,9 +65,10 @@ type Adapter struct {
 	now             func() time.Time
 	ingressFailures atomic.Uint64
 
-	mu       sync.Mutex
-	current  *run
-	starting bool
+	mu                 sync.Mutex
+	current            *run
+	starting           bool
+	recoveryBusyStreak int
 }
 
 func New(accountID string, live *signallive.Bridge) *Adapter {
@@ -388,8 +389,20 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			Cause:       context.DeadlineExceeded,
 		}
 	}
-	status := a.poller.Status()
+	var status signallive.StatusSnapshot
+	if tryPoller, ok := a.poller.(interface {
+		ReadReceiptStatus() (signallive.StatusSnapshot, bool)
+	}); ok {
+		var ready bool
+		status, ready = tryPoller.ReadReceiptStatus()
+		if !ready {
+			return a.recoveryBusyReadReceiptError(signallive.ErrReceiveRecoveryBusy)
+		}
+	} else {
+		status = a.poller.Status()
+	}
 	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		a.resetRecoveryBusyStreak()
 		return signalNotConnectedError("mark_read")
 	}
 
@@ -411,6 +424,10 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 		err = a.poller.SendReadReceiptRequest(req.Conversation.RemoteID, targets)
 	}
 	if err != nil {
+		if errors.Is(err, signallive.ErrReceiveRecoveryBusy) {
+			return a.recoveryBusyReadReceiptError(err)
+		}
+		a.resetRecoveryBusyStreak()
 		if errors.Is(err, signallive.ErrReadReceiptTargetUnsupported) {
 			dispatch := bridge.DispatchNotCalled
 			if signallive.IsPartialReadReceiptUnsupported(err) {
@@ -469,7 +486,47 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			Cause:       err,
 		}
 	}
+	a.resetRecoveryBusyStreak()
 	return nil
+}
+
+const (
+	signalRecoveryBusyInitialBackoff = 10 * time.Second
+	signalRecoveryBusyMaxBackoff     = 60 * time.Second
+)
+
+func (a *Adapter) recoveryBusyReadReceiptError(cause error) bridge.OpError {
+	a.mu.Lock()
+	streak := a.recoveryBusyStreak
+	if streak < 16 {
+		a.recoveryBusyStreak++
+	}
+	a.mu.Unlock()
+	delay := signalRecoveryBusyInitialBackoff
+	for i := 0; i < streak && delay < signalRecoveryBusyMaxBackoff; i++ {
+		delay *= 2
+	}
+	if delay > signalRecoveryBusyMaxBackoff {
+		delay = signalRecoveryBusyMaxBackoff
+	}
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	return bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Operation:   "mark_read",
+		RetryAt:     now.Add(delay),
+		Fingerprint: "signal_mark_read_recovery_busy",
+		Dispatch:    bridge.DispatchNotCalled,
+		Cause:       cause,
+	}
+}
+
+func (a *Adapter) resetRecoveryBusyStreak() {
+	a.mu.Lock()
+	a.recoveryBusyStreak = 0
+	a.mu.Unlock()
 }
 
 func (a *Adapter) SendMedia(

@@ -1068,16 +1068,27 @@ func (r *MessageRepository) InsertHistoricalMessage(
 }
 
 // PromoteHistoryMessageToLive clears from_history_sync on an existing history
-// row when catch-up explicitly classifies the message as an unread live arrival.
+// row when catch-up explicitly classifies the message as an unread live arrival,
+// and rewinds any covering read_cursors in that conversation below the promoted
+// row so v2 read-receipt selection still acknowledges it.
 func (r *MessageRepository) PromoteHistoryMessageToLive(
 	ctx context.Context,
 	messageID string,
 ) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	messageID = strings.TrimSpace(messageID)
 	if messageID == "" {
 		return false, nil
 	}
-	result, err := r.store.db.ExecContext(ctx, `
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: begin transaction: %w", messageID, err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
 		UPDATE messages
 		SET from_history_sync = 0
 		WHERE message_id = ?
@@ -1090,7 +1101,117 @@ func (r *MessageRepository) PromoteHistoryMessageToLive(
 	if err != nil {
 		return false, fmt.Errorf("promote history message %q to live: read rows affected: %w", messageID, err)
 	}
-	return affected > 0, nil
+	if affected == 0 {
+		return false, nil
+	}
+
+	var (
+		convID       string
+		direction    MessageDirection
+		occurredAtMS int64
+		msgSeq       int64
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT conversation_id, direction, occurred_at_ms, `+messageSeqExpr+`
+		FROM messages
+		WHERE message_id = ?
+	`, messageID).Scan(&convID, &direction, &occurredAtMS, &msgSeq); err != nil {
+		return false, fmt.Errorf("promote history message %q to live: load position: %w", messageID, err)
+	}
+	if direction == MessageDirectionIncoming && convID != "" {
+		nowMS, nowErr := r.nowMS("promote history message to live")
+		if nowErr != nil {
+			return false, nowErr
+		}
+		rows, queryErr := tx.QueryContext(ctx, `
+			SELECT device_id, last_read_message_id, last_read_at_ms, last_read_rowid, clamped_message_ids_json, updated_at_ms
+			FROM read_cursors
+			WHERE conversation_id = ?
+		`, convID)
+		if queryErr != nil {
+			return false, fmt.Errorf("promote history message %q to live: load read cursors: %w", messageID, queryErr)
+		}
+		type cursorRow struct {
+			deviceID    string
+			lastMsgID   sql.NullString
+			lastAtMS    int64
+			lastRowID   int64
+			clampedJSON sql.NullString
+			updatedAtMS int64
+		}
+		var cursors []cursorRow
+		for rows.Next() {
+			var row cursorRow
+			if scanErr := rows.Scan(&row.deviceID, &row.lastMsgID, &row.lastAtMS, &row.lastRowID, &row.clampedJSON, &row.updatedAtMS); scanErr != nil {
+				_ = rows.Close()
+				return false, fmt.Errorf("promote history message %q to live: scan read cursor: %w", messageID, scanErr)
+			}
+			cursors = append(cursors, row)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("promote history message %q to live: iterate read cursors: %w", messageID, rowsErr)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return false, fmt.Errorf("promote history message %q to live: close read cursors: %w", messageID, closeErr)
+		}
+
+		for _, cursor := range cursors {
+			clampedIDs, decErr := decodeClampedMessageIDs(cursor.clampedJSON.String)
+			if decErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: decode clamped ids: %w", messageID, decErr)
+			}
+			filteredClamped := make([]string, 0, len(clampedIDs))
+			hadClamped := false
+			for _, id := range clampedIDs {
+				if id == messageID {
+					hadClamped = true
+					continue
+				}
+				filteredClamped = append(filteredClamped, id)
+			}
+			coversSeq := msgSeq > 0 && cursor.lastRowID >= msgSeq
+			coversID := cursor.lastMsgID.Valid && cursor.lastMsgID.String == messageID
+			coversUnseq := cursor.lastRowID == 0 && occurredAtMS > 0 && cursor.lastAtMS >= occurredAtMS
+			if !coversSeq && !coversID && !coversUnseq && !hadClamped {
+				continue
+			}
+
+			newRowID := cursor.lastRowID
+			if msgSeq > 0 && (cursor.lastRowID >= msgSeq || (cursor.lastRowID == 0 && occurredAtMS <= 1)) {
+				newRowID = msgSeq - 1
+			}
+			newAtMS := cursor.lastAtMS
+			if occurredAtMS > 0 && cursor.lastAtMS >= occurredAtMS {
+				newAtMS = occurredAtMS - 1
+			}
+			var newMsgID any
+			if !coversSeq && !coversID && !coversUnseq && cursor.lastMsgID.Valid {
+				newMsgID = cursor.lastMsgID.String
+			}
+			clampedJSON, encErr := encodeClampedMessageIDs(filteredClamped)
+			if encErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: encode clamped ids: %w", messageID, encErr)
+			}
+			if _, updErr := tx.ExecContext(ctx, `
+				UPDATE read_cursors
+				SET last_read_message_id = ?,
+					last_read_at_ms = ?,
+					last_read_rowid = ?,
+					clamped_message_ids_json = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE device_id = ?
+				  AND conversation_id = ?
+			`, newMsgID, newAtMS, newRowID, clampedJSON, nowMS, cursor.deviceID, convID); updErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: rewind read cursor: %w", messageID, updErr)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("promote history message %q to live: commit: %w", messageID, err)
+	}
+	return true, nil
 }
 
 // ProjectMessage atomically upserts a normalized message by remote ID and

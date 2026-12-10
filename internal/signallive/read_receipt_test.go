@@ -564,11 +564,18 @@ func TestSendReadReceiptRequestContextPreBatchTrackingAndSealedProgress(t *testi
 		}
 	})
 
-	t.Run("begins tracking before Status waits on recoveryMu", func(t *testing.T) {
+	t.Run("begins tracking and fails fast when recoveryMu is held", func(t *testing.T) {
 		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
 		b.recoveryMu.Lock()
+		recoveryLocked := true
+		defer func() {
+			if recoveryLocked {
+				b.recoveryMu.Unlock()
+			}
+		}()
+
 		progress := &bridge.ReadReceiptProgress{}
-		ctx, cancel := context.WithCancel(bridge.WithReadReceiptProgress(context.Background(), progress))
+		ctx := bridge.WithReadReceiptProgress(context.Background(), progress)
 		done := make(chan error, 1)
 		go func() {
 			done <- b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
@@ -576,25 +583,26 @@ func TestSendReadReceiptRequestContextPreBatchTrackingAndSealedProgress(t *testi
 			})
 		}()
 
-		// Wait until BeginTracking has executed before Status blocks on recoveryMu.
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) && !progress.Tracked() {
-			time.Sleep(2 * time.Millisecond)
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(2 * time.Second):
+			b.recoveryMu.Unlock()
+			recoveryLocked = false
+			t.Fatal("SendReadReceiptRequestContext blocked on recoveryMu instead of failing fast")
 		}
 		if !progress.Tracked() {
-			t.Fatal("BeginTracking was not called before blocking on recoveryMu")
+			t.Fatal("BeginTracking was not called before recoveryMu check")
 		}
-		wrapped := progress.SealAndWrapError(context.DeadlineExceeded)
-		cancel()
-		b.recoveryMu.Unlock()
-		<-done
+		if !errors.Is(err, ErrReceiveRecoveryBusy) || !IsSendNotDispatchedError(err) {
+			t.Fatalf("err = %v, want ErrReceiveRecoveryBusy + IsSendNotDispatchedError", err)
+		}
 
-		var partial *bridge.PartialReadReceiptError
-		if !errors.As(wrapped, &partial) || !partial.TrackedReadReceiptProgress() {
-			t.Fatalf("wrapped = %#v, want PartialReadReceiptError with TrackedReadReceiptProgress=true", wrapped)
-		}
-		if len(partial.UncertainReadTargetIDs()) != 0 || len(partial.DispatchedReadTargetIDs()) != 0 {
-			t.Fatalf("partial IDs = %+v, want empty", partial)
+		b.recoveryMu.Unlock()
+		recoveryLocked = false
+		status, ready := b.ReadReceiptStatus()
+		if !ready || !status.Connected || status.Account != account {
+			t.Fatalf("ReadReceiptStatus after unlock = (%+v, %v), want ready connected %q", status, ready, account)
 		}
 	})
 

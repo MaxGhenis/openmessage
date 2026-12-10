@@ -346,7 +346,14 @@ func TestMarkReadBeginsTrackingBeforeBlockingStatus(t *testing.T) {
 		})
 	}()
 
-	<-p.entered
+	select {
+	case <-p.entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		close(p.release)
+		<-done
+		t.Fatal("timed out waiting for Status() call")
+	}
 	wrapped := progress.SealAndWrapError(context.DeadlineExceeded)
 	cancel()
 	close(p.release)
@@ -358,5 +365,81 @@ func TestMarkReadBeginsTrackingBeforeBlockingStatus(t *testing.T) {
 	}
 	if len(partial.UncertainReadTargetIDs()) != 0 || len(partial.DispatchedReadTargetIDs()) != 0 {
 		t.Fatalf("partial IDs = %+v, want none uncertain or dispatched before Status returns", partial)
+	}
+}
+
+type recoveryAwarePoller struct {
+	fakePoller
+	ready       bool
+	statusCalls int
+}
+
+func (p *recoveryAwarePoller) Status() signallive.StatusSnapshot {
+	p.statusCalls++
+	return p.fakePoller.Status()
+}
+
+func (p *recoveryAwarePoller) ReadReceiptStatus() (signallive.StatusSnapshot, bool) {
+	if !p.ready {
+		return signallive.StatusSnapshot{}, false
+	}
+	return p.fakePoller.status, true
+}
+
+func TestMarkReadFailsFastAndBacksOffWhileRecoveryBusy(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	p := &recoveryAwarePoller{
+		fakePoller: fakePoller{
+			started: make(chan *fakePollerRun, 1),
+			status:  signallive.StatusSnapshot{Connected: true, Account: "+15550001111"},
+		},
+		ready: false,
+	}
+	a := &Adapter{
+		accountID: "signal-primary",
+		poller:    p,
+		now:       func() time.Time { return now },
+	}
+	req := bridge.ReadReceiptRequest{
+		Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+		Messages:     []bridge.MessageRef{{RemoteID: "abc", AuthorID: "+15551234567", SentAt: time.UnixMilli(1000)}},
+	}
+
+	wantDelays := []time.Duration{
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		60 * time.Second,
+		60 * time.Second,
+	}
+	for i, wantDelay := range wantDelays {
+		err := a.MarkRead(context.Background(), req)
+		var opErr bridge.OpError
+		if !errors.As(err, &opErr) {
+			t.Fatalf("attempt %d: MarkRead() = %v, want bridge.OpError", i, err)
+		}
+		if opErr.Class != bridge.FailureTransient ||
+			opErr.Dispatch != bridge.DispatchNotCalled ||
+			opErr.Fingerprint != "signal_mark_read_recovery_busy" {
+			t.Fatalf("attempt %d: OpError = %+v, want transient + not_dispatched + recovery_busy", i, opErr)
+		}
+		if gotDelay := opErr.RetryAt.Sub(now); gotDelay != wantDelay {
+			t.Fatalf("attempt %d: RetryAt delay = %v, want %v", i, gotDelay, wantDelay)
+		}
+	}
+	if p.statusCalls != 0 {
+		t.Fatalf("blocking Status() called %d times, want 0", p.statusCalls)
+	}
+
+	// Once recovery completes, MarkRead succeeds and resets backoff streak.
+	p.ready = true
+	if err := a.MarkRead(context.Background(), req); err != nil {
+		t.Fatalf("MarkRead after recovery = %v", err)
+	}
+	p.ready = false
+	err := a.MarkRead(context.Background(), req)
+	var opErr bridge.OpError
+	if !errors.As(err, &opErr) || opErr.RetryAt.Sub(now) != 10*time.Second {
+		t.Fatalf("after reset MarkRead() = %+v, want 10s initial backoff", opErr)
 	}
 }

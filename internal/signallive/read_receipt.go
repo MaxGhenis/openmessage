@@ -15,6 +15,50 @@ import (
 // sent timestamp or a group message with no stored sender).
 var ErrReadReceiptTargetUnsupported = errors.New("signal read receipt target is unsupported")
 
+// ErrReceiveRecoveryBusy reports that receive-recovery replay holds recoveryMu
+// so read receipts fail fast without waiting in Status().
+var ErrReceiveRecoveryBusy = errors.New("signal receive recovery replay in progress")
+
+type receiveRecoveryBusyError struct {
+	prefix string
+}
+
+func (e *receiveRecoveryBusyError) Error() string {
+	return e.prefix + ": " + ErrReceiveRecoveryBusy.Error()
+}
+
+func (e *receiveRecoveryBusyError) Unwrap() error {
+	return ErrReceiveRecoveryBusy
+}
+
+func (*receiveRecoveryBusyError) SignalSendNotDispatched() {}
+
+// ReadReceiptStatus returns the bridge connection snapshot without blocking on
+// recoveryMu. When recoveryMu is held (such as during receive-recovery
+// replay), ready is false so read receipts fail fast instead of stalling the
+// send queue in Status().
+func (b *Bridge) ReadReceiptStatus() (StatusSnapshot, bool) {
+	if b == nil {
+		return StatusSnapshot{}, true
+	}
+	if !b.recoveryMu.TryLock() {
+		return StatusSnapshot{}, false
+	}
+	b.recoveryMu.Unlock()
+	b.mu.RLock()
+	account := b.account
+	if account == "" {
+		account = b.firstStoredAccount()
+	}
+	snapshot := StatusSnapshot{
+		Connected: b.connected,
+		Paired:    account != "",
+		Account:   account,
+	}
+	b.mu.RUnlock()
+	return snapshot, true
+}
+
 // PartialReadReceiptUnsupportedError reports that valid batches were dispatched,
 // while one or more additional targets in the request were unsupported.
 type PartialReadReceiptUnsupportedError struct {
@@ -205,7 +249,10 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 	if !progress.BeginTracking() {
 		return commandNotDispatchedError("send Signal read receipt", context.DeadlineExceeded, nil)
 	}
-	status := b.Status()
+	status, ready := b.ReadReceiptStatus()
+	if !ready {
+		return &receiveRecoveryBusyError{prefix: "send Signal read receipt"}
+	}
 	account := strings.TrimSpace(status.Account)
 	if !status.Connected || account == "" {
 		return errors.New("signal live sync is not connected")

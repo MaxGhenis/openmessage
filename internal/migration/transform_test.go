@@ -1410,8 +1410,8 @@ func TestTransformWithIngestSeqPlacesReadCursorBeforeDelayedUnread(t *testing.T)
 	if cursor.LastReadMessageID == nil || *cursor.LastReadMessageID != replyV2ID {
 		t.Fatalf("LastReadMessageID = %v, want %s (reply)", cursor.LastReadMessageID, replyV2ID)
 	}
-	if cursor.LastReadAtMS != fixtureBaseMS+1_000 {
-		t.Fatalf("LastReadAtMS = %d, want %d", cursor.LastReadAtMS, fixtureBaseMS+1_000)
+	if cursor.LastReadAtMS != fixtureBaseMS+900 {
+		t.Fatalf("LastReadAtMS = %d, want %d (capped at delayed unread)", cursor.LastReadAtMS, fixtureBaseMS+900)
 	}
 
 	repo, err := sqlite.NewMessageRepository(v2, time.Now)

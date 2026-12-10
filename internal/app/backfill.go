@@ -451,6 +451,14 @@ func (a *App) deepBackfillConversationWithTokenResult(
 	if classifyUnreadWindow {
 		localLatestTS, localLatestID = a.localMessageBoundary(convID)
 	}
+	flushUnreadWindow := func() bool {
+		if !classifyUnreadWindow || len(unreadWindowMsgs) == 0 {
+			return false
+		}
+		total = a.storeCatchUpMessages(catchUp, conv, unreadWindowMsgs, localLatestTS, localLatestID)
+		unreadWindowMsgs = nil
+		return catchUp.closed
+	}
 	maxPages := deepBackfillMaxPages
 	if windowed {
 		maxPages = windowBackfillMaxPages
@@ -462,6 +470,7 @@ func (a *App) deepBackfillConversationWithTokenResult(
 
 	for page := 0; ; page++ {
 		if catchUp.shouldAbort("messages") {
+			flushUnreadWindow()
 			return total, true, nil
 		}
 		if page >= maxPages {
@@ -477,6 +486,7 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
 			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
+				flushUnreadWindow()
 				return total, true, err
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Deep backfill: fetch messages failed")
@@ -505,22 +515,29 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 
 		reachedBoundary := false
-		for _, msg := range oldestFirst(msgs) {
-			if classifyUnreadWindow {
+		if classifyUnreadWindow {
+			// Buffer in Google's newest-first page order so storeCatchUpMessages'
+			// single oldestFirst pass reverses equal-timestamp ties only once.
+			for _, msg := range msgs {
 				unreadWindowMsgs = append(unreadWindowMsgs, msg)
-			} else {
+				if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
+					reachedBoundary = true
+				}
+			}
+		} else {
+			for _, msg := range oldestFirst(msgs) {
 				catchUp.storeMessage(convID, conv, msg)
 				if catchUp.closed {
 					// Refused: its generation ended, so it is in neither store.
 					return total, true, nil
 				}
 				total++
-			}
-			// Only a real (positive) timestamp can place a message before the
-			// window; a message with no timestamp says nothing about where
-			// the page is.
-			if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
-				reachedBoundary = true
+				// Only a real (positive) timestamp can place a message before the
+				// window; a message with no timestamp says nothing about where
+				// the page is.
+				if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
+					reachedBoundary = true
+				}
 			}
 		}
 		if reachedBoundary {
@@ -562,11 +579,8 @@ func (a *App) deepBackfillConversationWithTokenResult(
 			Msg("Deep backfill: fetched message batch")
 	}
 
-	if classifyUnreadWindow && len(unreadWindowMsgs) > 0 {
-		total = a.storeCatchUpMessages(catchUp, conv, unreadWindowMsgs, localLatestTS, localLatestID)
-		if catchUp.closed {
-			return total, true, nil
-		}
+	if flushUnreadWindow() {
+		return total, true, nil
 	}
 
 	if total > 0 {
