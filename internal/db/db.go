@@ -23,8 +23,9 @@ type Store struct {
 	afterVacuumHook  func(context.Context, *sql.Conn) error
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
-	afterReclaimBeginHook func(context.Context) error
-	path                  string
+	afterReclaimBeginHook               func(context.Context) error
+	onEnsureMessageIngestSeqBeforeBegin func()
+	path                                string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger
@@ -543,13 +544,8 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return err
 	}
-	hadFromHistorySyncCol := false
 	hadIngestSeqCol := false
 	if hadMessagesTable {
-		hadFromHistorySyncCol, err = s.hasColumn("messages", "from_history_sync")
-		if err != nil {
-			return err
-		}
 		hadIngestSeqCol, err = s.hasColumn("messages", "ingest_seq")
 		if err != nil {
 			return err
@@ -845,8 +841,16 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	if hadMessagesTable && !hadFromHistorySyncCol {
-		if err := s.seedLegacyWhatsAppReadReceiptSuppression(); err != nil {
+	seededVal, seededOK, err := s.GetSetting(settingLegacyWhatsAppReadReceiptSuppressionSeeded)
+	if err != nil {
+		return err
+	}
+	if !seededOK || seededVal != "1" {
+		if !hadMessagesTable {
+			if err := markLegacyWhatsAppReadReceiptSuppressionSeeded(s.db); err != nil {
+				return err
+			}
+		} else if err := s.seedLegacyWhatsAppReadReceiptSuppression(); err != nil {
 			return err
 		}
 	}
@@ -1259,6 +1263,9 @@ func (s *Store) ensureMessageIngestSeq(hadMessagesTable, hadIngestSeqCol bool) e
 	}
 	if hasDeleteTrigger {
 		return raiseIngestSeqAboveCursors(s.db)
+	}
+	if s.onEnsureMessageIngestSeqBeforeBegin != nil {
+		s.onEnsureMessageIngestSeqBeforeBegin()
 	}
 
 	tx, err := s.db.Begin()

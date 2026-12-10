@@ -10,15 +10,31 @@ import (
 )
 
 const (
-	SettingSendReadReceipts   = "send_read_receipts"
-	readReceiptSkewWindowMS   = int64(15 * 60 * 1000)
-	readReceiptForwardPageCap = 200
-	messageSeqExpr            = "(CASE WHEN ingest_seq > 0 THEN ingest_seq ELSE (rowid << 10) END)"
+	SettingSendReadReceipts                           = "send_read_receipts"
+	settingLegacyWhatsAppReadReceiptSuppressionSeeded = "legacy_whatsapp_read_receipt_suppression_seeded"
+	readReceiptSkewWindowMS                           = int64(15 * 60 * 1000)
+	readReceiptForwardPageCap                         = 200
+	messageSeqExpr                                    = "(CASE WHEN ingest_seq > 0 THEN ingest_seq ELSE (rowid << 10) END)"
 )
 
 type dbQueryer interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
+}
+
+type dbExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func markLegacyWhatsAppReadReceiptSuppressionSeeded(exec dbExecer) error {
+	_, err := exec.Exec(`
+		INSERT INTO settings (key, value, updated_at)
+		VALUES (?, '1', 0)
+		ON CONFLICT(key) DO UPDATE SET
+			value = excluded.value,
+			updated_at = excluded.updated_at
+	`, settingLegacyWhatsAppReadReceiptSuppressionSeeded)
+	return err
 }
 
 type ReadReceiptCursor struct {
@@ -762,6 +778,7 @@ func selectUnreadReceiptBatchTx(q dbQueryer, conversationID string, limit int, m
 
 	case convo.UnreadCount > 0:
 		var allUnread []messageWithRowID
+		var outgoingFloorRowID int64
 		for _, entry := range recentEntries {
 			if maxRowID > 0 && entry.rowID > maxRowID {
 				continue
@@ -776,7 +793,13 @@ func selectUnreadReceiptBatchTx(q dbQueryer, conversationID string, limit int, m
 				continue
 			}
 			if entry.msg.IsFromMe {
-				break
+				if entry.rowID > outgoingFloorRowID {
+					outgoingFloorRowID = entry.rowID
+				}
+				continue
+			}
+			if outgoingFloorRowID > 0 && entry.rowID <= outgoingFloorRowID {
+				continue
 			}
 			allUnread = append(allUnread, entry)
 			if len(allUnread) >= convo.UnreadCount {
@@ -1302,6 +1325,15 @@ func (s *Store) seedLegacyWhatsAppReadReceiptSuppression() error {
 	}
 	defer tx.Rollback()
 
+	var seeded string
+	err = tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, settingLegacyWhatsAppReadReceiptSuppressionSeeded).Scan(&seeded)
+	if err == nil && seeded == "1" {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
 	rows, err := tx.Query(`
 		SELECT c.conversation_id, c.unread_count
 		FROM conversations c
@@ -1375,7 +1407,7 @@ func (s *Store) seedLegacyWhatsAppReadReceiptSuppression() error {
 		keptIDs := make(map[string]struct{}, conv.unread)
 		minKeptRowID := int64(0)
 		for _, e := range entries {
-			if e.msg == nil || e.msg.TimestampMS <= 0 || strings.HasPrefix(e.msg.MessageID, "tmp_") {
+			if e.msg == nil || e.msg.TimestampMS <= 0 || e.msg.FromHistorySync || strings.HasPrefix(e.msg.MessageID, "tmp_") {
 				continue
 			}
 			if e.msg.IsFromMe {
@@ -1438,6 +1470,9 @@ func (s *Store) seedLegacyWhatsAppReadReceiptSuppression() error {
 				return err
 			}
 		}
+	}
+	if err := markLegacyWhatsAppReadReceiptSuppressionSeeded(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

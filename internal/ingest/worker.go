@@ -827,7 +827,7 @@ func (w *Worker) applyEvents(
 			}
 		}
 		messageCount++
-		if (history || event.Message.HistorySync) && projection.Message.ConversationID != "" && projection.Message.OccurredAtMS > 0 {
+		if ((history && !event.Message.Live) || event.Message.HistorySync) && projection.Message.ConversationID != "" && projection.Message.OccurredAtMS > 0 {
 			convID := projection.Message.ConversationID
 			prev, ok := historyCursors[convID]
 			if !ok || projection.Message.OccurredAtMS >= prev.occurredAtMS {
@@ -2286,7 +2286,7 @@ func (w *Worker) messageProjection(
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
 			State:            sqlite.MessageStateActive,
-			FromHistorySync:  history || event.HistorySync,
+			FromHistorySync:  (history && !event.Live) || event.HistorySync,
 			OccurredAtMS:     occurredAtMS,
 		},
 		Attachments: attachments,

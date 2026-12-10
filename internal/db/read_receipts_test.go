@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestSendReadReceiptsSettingDefaultsTrueAndPersists(t *testing.T) {
@@ -1170,19 +1169,25 @@ func TestRound5DBReadReceiptFixes(t *testing.T) {
 		}
 
 		// Hold an exclusive SQLite write lock so ensureMessageIngestSeq passes its
-		// initial read check (seeing hasDeleteTrigger == false) and blocks on s1.db.Begin().
+		// initial read check (seeing hasDeleteTrigger == false) and enters its tx recheck.
 		if _, err := raw.Exec(`BEGIN IMMEDIATE`); err != nil {
 			t.Fatalf("BEGIN IMMEDIATE: %v", err)
+		}
+		enteredBegin := make(chan struct{})
+		s1.onEnsureMessageIngestSeqBeforeBegin = func() {
+			close(enteredBegin)
 		}
 		errCh := make(chan error, 1)
 		go func() {
 			errCh <- s1.ensureMessageIngestSeq(true, true)
 		}()
+		<-enteredBegin
+		s1.onEnsureMessageIngestSeqBeforeBegin = nil
 
 		select {
 		case earlyErr := <-errCh:
 			t.Fatalf("ensureMessageIngestSeq returned before lock release: %v", earlyErr)
-		case <-time.After(40 * time.Millisecond):
+		default:
 		}
 
 		for _, stmt := range []string{
@@ -1216,4 +1221,96 @@ func lookupSeq(t *testing.T, s *Store, messageID string) int64 {
 		t.Fatalf("lookup seq %q: %v", messageID, err)
 	}
 	return seq
+}
+
+func TestUncursoredUnreadSelectsLiveIncomingStoredAfterOutgoingReply(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const convID = "conv-google-delayed-after-reply"
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: convID,
+		SourcePlatform: "sms",
+		UnreadCount:    2,
+		LastMessageTS:  1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-reply incoming at 800, outgoing reply at 1000, then delayed offline arrival at 900.
+	for _, msg := range []*Message{
+		{
+			MessageID: "in-pre-reply-800", ConversationID: convID, SenderNumber: "+15550001",
+			Body: "already seen before reply", TimestampMS: 800, SourcePlatform: "sms", FromHistorySync: false,
+		},
+		{
+			MessageID: "out-reply-1000", ConversationID: convID, IsFromMe: true,
+			Body: "my reply", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: false,
+		},
+		{
+			MessageID: "in-delayed-900", ConversationID: convID, SenderNumber: "+15550001",
+			Body: "delayed offline arrival", TimestampMS: 900, SourcePlatform: "sms", FromHistorySync: false,
+		},
+	} {
+		if err := store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	batch, err := store.SelectUnreadReceiptBatch(convID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Targets) != 1 || batch.Targets[0].MessageID != "in-delayed-900" {
+		t.Fatalf("SelectUnreadReceiptBatch() targets = %+v, want only [in-delayed-900]", batch.Targets)
+	}
+	if batch.FallbackGoogleTargetID != "in-delayed-900" {
+		t.Fatalf("FallbackGoogleTargetID = %q, want %q", batch.FallbackGoogleTargetID, "in-delayed-900")
+	}
+}
+
+func TestInterruptedUpgradeStillSeedsWhatsAppSuppression(t *testing.T) {
+	legacyPath := filepath.Join(t.TempDir(), "interrupted_upgrade.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE conversations (conversation_id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', is_group INTEGER NOT NULL DEFAULT 0, participants TEXT NOT NULL DEFAULT '[]', last_message_ts INTEGER NOT NULL DEFAULT 0, unread_count INTEGER NOT NULL DEFAULT 0, notification_mode TEXT NOT NULL DEFAULT 'all', is_favorite INTEGER NOT NULL DEFAULT 0, source_platform TEXT NOT NULL DEFAULT 'sms', display_protocol TEXT NOT NULL DEFAULT '', tab TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE messages (message_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '', sender_number TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', timestamp_ms INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '', is_from_me INTEGER NOT NULL DEFAULT 0, mentions_me INTEGER NOT NULL DEFAULT 0, media_id TEXT NOT NULL DEFAULT '', mime_type TEXT NOT NULL DEFAULT '', decryption_key TEXT NOT NULL DEFAULT '', reactions TEXT NOT NULL DEFAULT '', reply_to_id TEXT NOT NULL DEFAULT '', source_platform TEXT NOT NULL DEFAULT 'sms', source_id TEXT NOT NULL DEFAULT '', transcript TEXT NOT NULL DEFAULT '', transcribed_at INTEGER NOT NULL DEFAULT 0, transcript_model TEXT NOT NULL DEFAULT '', from_history_sync INTEGER NOT NULL DEFAULT 0)`,
+		`INSERT INTO conversations (conversation_id, source_platform, unread_count, last_message_ts) VALUES ('whatsapp:u0@s.whatsapp.net', 'whatsapp', 0, 1000)`,
+		`INSERT INTO messages (message_id, conversation_id, sender_number, timestamp_ms, is_from_me, source_platform, source_id) VALUES ('whatsapp:u0-a', 'whatsapp:u0@s.whatsapp.net', '+15550001111', 1000, 0, 'whatsapp', 'u0-a')`,
+	} {
+		if _, execErr := rawDB.Exec(stmt); execErr != nil {
+			t.Fatalf("seed interrupted-upgrade sql %q: %v", stmt, execErr)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := New(legacyPath)
+	if err != nil {
+		t.Fatalf("New(interrupted-upgrade db): %v", err)
+	}
+	defer store.Close()
+
+	// Delayed arrival at 900 must be targeted without re-sending already-read A at 1000.
+	if _, err := store.UpsertIncomingMessageAtomic(&Conversation{
+		ConversationID: "whatsapp:u0@s.whatsapp.net", SourcePlatform: "whatsapp", LastMessageTS: 900,
+	}, &Message{
+		MessageID: "whatsapp:u0-b", SourceID: "u0-b", ConversationID: "whatsapp:u0@s.whatsapp.net",
+		SenderNumber: "+15550001111", TimestampMS: 900, SourcePlatform: "whatsapp",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := store.SelectUnreadReceiptBatch("whatsapp:u0@s.whatsapp.net", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Targets) != 1 || batch.Targets[0].MessageID != "whatsapp:u0-b" {
+		t.Fatalf("SelectUnreadReceiptBatch() = %+v, want only [whatsapp:u0-b]", batch.Targets)
+	}
 }

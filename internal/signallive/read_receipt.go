@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
@@ -205,7 +206,9 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 	if !status.Connected || account == "" {
 		return errors.New("signal live sync is not connected")
 	}
+	progress := bridge.ReadReceiptProgressFromContext(ctx)
 	batches, unsupported, unsupportedIDs := buildReadReceiptBatches(conversationID, targets, b.resolveContactAddress)
+	progress.MarkUnsupported(unsupportedIDs)
 	if len(batches) == 0 {
 		return unsupported
 	}
@@ -238,8 +241,10 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 			"targetTimestamp": batch.timestamps,
 			"type":            "read",
 		}
+		progress.BeginBatch(batch.remoteIDs)
 		if cmd := b.callDaemonCommandContext(ctx, "send Signal read receipt", "sendReceipt", params); cmd != nil {
 			if IsPermanentRecipientError(cmd) && (dispatched > 0 || i < len(batches)-1 || unsupported != nil) {
+				progress.FinishBatchUnsupported()
 				if firstPermanentErr == nil {
 					firstPermanentErr = cmd
 				}
@@ -249,9 +254,15 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 				unsupportedIDs = append(unsupportedIDs, batch.remoteIDs...)
 				continue
 			}
-			if dispatched > 0 || len(unsupportedIDs) > 0 {
+			isUncertain := !IsRateLimitError(cmd) && !IsSendAccountInvalidError(cmd) && !IsSendNotDispatchedError(cmd) && !IsPermanentRecipientError(cmd)
+			if isUncertain {
+				progress.FinishBatchUncertain()
+			} else {
+				progress.FinishBatchNotDispatched()
+			}
+			if dispatched > 0 || len(unsupportedIDs) > 0 || i < len(batches)-1 {
 				var uncertainIDs []string
-				if !IsRateLimitError(cmd) && !IsSendAccountInvalidError(cmd) && !IsSendNotDispatchedError(cmd) && !IsPermanentRecipientError(cmd) {
+				if isUncertain {
 					uncertainIDs = append([]string(nil), batch.remoteIDs...)
 				}
 				return &PartialReadReceiptSendError{
@@ -264,6 +275,7 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 			}
 			return cmd
 		}
+		progress.FinishBatchDispatched()
 		dispatched++
 		dispatchedIDs = append(dispatchedIDs, batch.remoteIDs...)
 	}

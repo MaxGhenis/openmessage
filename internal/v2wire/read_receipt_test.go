@@ -770,3 +770,69 @@ func TestSubmitMarkReadV2SkipsClampedMessageIDsAndPrunes(t *testing.T) {
 		t.Fatalf("post-ack cursor = %+v, want LastReadRowID=%d and pruned empty ClampedMessageIDs", cur, rowIDs["sig-clamp-2"])
 	}
 }
+
+func TestSubmitMarkReadV2UncursoredSelectsDelayedIncomingStoredAfterReply(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	v2 := openV2TestStore(t)
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	googleDev := v2keys.LocalInstallationDeviceID(googleAccountID)
+	if err := v2.UpsertDevice(sqlite.Device{
+		DeviceID: googleDev, AccountID: googleAccountID, Kind: sqlite.DeviceKindLocalInstallation, DisplayName: "OpenMessage",
+		State: sqlite.DeviceStateActive, IsCurrent: true, CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const convID = "v2-gm-delayed"
+	if err := v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: convID, AccountID: googleAccountID, RemoteConversationID: "gm-delayed",
+		Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		LastMessageAtMS: 1000, CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-reply incoming at 800, live reply at 1000, then delayed arrival at 900.
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "gm-in-800", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-in-800",
+		Direction: sqlite.MessageDirectionIncoming, Body: "old", State: sqlite.MessageStateActive, OccurredAtMS: 800,
+	})
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "gm-out-1000", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-out-1000",
+		Direction: sqlite.MessageDirectionOutgoing, Body: "reply", State: sqlite.MessageStateActive, OccurredAtMS: 1000,
+	})
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "gm-in-900", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-in-900",
+		Direction: sqlite.MessageDirectionIncoming, Body: "delayed", State: sqlite.MessageStateActive, OccurredAtMS: 900,
+	})
+
+	reg := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {ReadReceipts: true}}}
+	svc := newSubmitTestService(t, v2, reg, nil)
+	if _, err := SubmitMarkReadV2(context.Background(), NativeDeps{V2: v2, Service: svc, Registry: reg}, convID, true, now.Add(time.Second)); err != nil {
+		t.Fatalf("SubmitMarkReadV2(): %v", err)
+	}
+
+	pending, err := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending read receipts = %+v, want 1 item for gm-in-900", pending)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(v2, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	obItem, err := outboxRepo.FindByID(context.Background(), pending[0].OutboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "mark-read:" + googleDev + ":gm-in-900"; obItem.IdempotencyKey != want {
+		t.Fatalf("outbox item IdempotencyKey = %q, want %q", obItem.IdempotencyKey, want)
+	}
+}

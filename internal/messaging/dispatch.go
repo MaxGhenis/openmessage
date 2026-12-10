@@ -1095,7 +1095,9 @@ func (s *MessageService) dispatchReadBatch(ctx context.Context, outboxLeases []s
 		ReadAt:       time.UnixMilli(maxReadAtMS),
 	}
 	closeLease = false
-	_, sendErr := callTransport(s, ctx, calledItems[0], readOperation, s.transportTimeout,
+	readProgress := &bridge.ReadReceiptProgress{}
+	callParentCtx := bridge.WithReadReceiptProgress(ctx, readProgress)
+	_, sendErr := callTransport(s, callParentCtx, calledItems[0], readOperation, s.transportTimeout,
 		func(callCtx context.Context) (struct{}, error) {
 			defer dispatchLease.Close()
 			readCtx, cancelRead := context.WithCancelCause(callCtx)
@@ -1115,6 +1117,14 @@ func (s *MessageService) dispatchReadBatch(ctx context.Context, outboxLeases []s
 	if sendErr != nil {
 		postGen, postGenErr := s.outbox.GetReadReceiptPauseGeneration(mutationCtx)
 		if !s.isReadReceiptsEnabled() || (initialGenErr == nil && postGenErr == nil && postGen != initialPauseGen) {
+			if len(calledItems) > 1 {
+				if isolated, err := s.settlePartialReadBatch(mutationCtx, calledItems, targets, sendErr, true); isolated {
+					if err != nil {
+						preCallErrs = append(preCallErrs, err)
+					}
+					return errors.Join(preCallErrs...)
+				}
+			}
 			for _, item := range calledItems {
 				if e := s.rejectPausedReadItem(mutationCtx, item, sendErr); e != nil {
 					preCallErrs = append(preCallErrs, e)
@@ -1237,6 +1247,16 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 	targets []bridge.MessageRef,
 	sendErr error,
 ) (bool, error) {
+	return s.settlePartialReadBatch(ctx, calledItems, targets, sendErr, false)
+}
+
+func (s *MessageService) settlePartialReadBatch(
+	ctx context.Context,
+	calledItems []sqlite.OutboxItem,
+	targets []bridge.MessageRef,
+	sendErr error,
+	paused bool,
+) (bool, error) {
 	opErr, classified := asOpError(sendErr)
 	if !classified {
 		return false, nil
@@ -1251,13 +1271,15 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 		dispatchedSet = readTargetIDSet(dispatchedPartial.DispatchedReadTargetIDs())
 	}
 	var uncertainPartial uncertainReadTargetsError
-	if errors.As(sendErr, &uncertainPartial) {
+	hasUncertainContract := errors.As(sendErr, &uncertainPartial)
+	if hasUncertainContract {
 		uncertainSet = readTargetIDSet(uncertainPartial.UncertainReadTargetIDs())
 	}
 
 	matchedUnsupported := anyReadTargetInSet(calledItems, targets, unsupportedSet)
 	matchedDispatched := anyReadTargetInSet(calledItems, targets, dispatchedSet)
-	if !matchedUnsupported && !matchedDispatched {
+	matchedUncertain := anyReadTargetInSet(calledItems, targets, uncertainSet)
+	if !matchedUnsupported && !matchedDispatched && !matchedUncertain {
 		return false, nil
 	}
 
@@ -1293,9 +1315,31 @@ func (s *MessageService) settlePartialUnsupportedReadBatch(
 			}
 			continue
 		}
+		if paused {
+			if matchedDispatched || hasUncertainContract {
+				if _, isUncertain := uncertainSet[remoteID]; isUncertain {
+					if e := s.markSendUncertain(ctx, item, "paused", "read_receipts_disabled", sendErr); e != nil {
+						errs = append(errs, e)
+					}
+					continue
+				}
+				if item.LeaseToken == nil {
+					errs = append(errs, fmt.Errorf("reject paused read item %q: lease token is missing", item.OutboxID))
+					continue
+				}
+				if e := s.outbox.Reject(ctx, item.OutboxID, *item.LeaseToken, "paused", "read_receipts_disabled", "outbound read receipts disabled"); e != nil {
+					errs = append(errs, fmt.Errorf("reject paused read item %q: %w", item.OutboxID, e))
+				}
+				continue
+			}
+			if e := s.rejectPausedReadItem(ctx, item, sendErr); e != nil {
+				errs = append(errs, e)
+			}
+			continue
+		}
 		if opErr.Class != bridge.FailureUnsupported {
 			itemErr := sendErr
-			if matchedDispatched {
+			if matchedDispatched || hasUncertainContract {
 				if _, isUncertain := uncertainSet[remoteID]; !isUncertain {
 					itemErr = notDispatchedErr
 				}

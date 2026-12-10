@@ -74,6 +74,9 @@ type MessageEvent struct {
 	ReplyToRemoteID      string
 	OccurredAt           time.Time
 	HistorySync          bool
+	// Live marks a catch-up message fetched through a history-codec frame that
+	// must keep live (non-history-sync) read-receipt eligibility.
+	Live bool
 }
 
 type MessageMutationEvent struct {

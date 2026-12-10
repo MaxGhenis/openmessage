@@ -2397,7 +2397,18 @@ func TestMergeUnreadBatchesKeepsOlderMaxTSFloorWhenNewerBatchHasSmallerMaxTS(t *
 		t.Fatalf("delayed message signal:m-X was skipped after merged commit; got %d targets", len(afterBatch.Targets))
 	}
 
-	// When nextBatch has equal or larger MaxTS, taking the larger BackdatedFloorRowID is preserved.
+	// Reversed queue order (tab 2 with smaller MaxTS and higher floor queues first,
+	// stalled tab 1 with higher MaxTS and lower floor queues second) must still take
+	// the floor from the batch supplying MaxTS so X is not skipped.
+	mergedReversed := mergeUnreadBatches(nextBatch, prevBatch)
+	if mergedReversed.MaxTS != prevBatch.MaxTS {
+		t.Fatalf("mergedReversed.MaxTS = %d, want %d", mergedReversed.MaxTS, prevBatch.MaxTS)
+	}
+	if mergedReversed.BackdatedFloorRowID != prevBatch.BackdatedFloorRowID {
+		t.Fatalf("mergedReversed.BackdatedFloorRowID = %d, want %d (must take floor from batch supplying MaxTS)", mergedReversed.BackdatedFloorRowID, prevBatch.BackdatedFloorRowID)
+	}
+
+	// When nextBatch has equal or larger MaxTS, taking the floor from the batch supplying MaxTS is preserved.
 	wantEqualFloor := prevBatch.BackdatedFloorRowID + 10
 	equalTS := &db.UnreadReceiptBatch{MaxTS: 2000, BackdatedFloorRowID: wantEqualFloor}
 	if got := mergeUnreadBatches(prevBatch, equalTS); got.BackdatedFloorRowID != wantEqualFloor {
@@ -2407,5 +2418,11 @@ func TestMergeUnreadBatchesKeepsOlderMaxTSFloorWhenNewerBatchHasSmallerMaxTS(t *
 	higherTS := &db.UnreadReceiptBatch{MaxTS: 2100, BackdatedFloorRowID: wantHigherFloor}
 	if got := mergeUnreadBatches(prevBatch, higherTS); got.BackdatedFloorRowID != wantHigherFloor {
 		t.Fatalf("higher MaxTS floor = %d, want %d", got.BackdatedFloorRowID, wantHigherFloor)
+	}
+	// When higherTS has a smaller BackdatedFloorRowID than prevBatch, higherTS still supplies the floor.
+	lowerFloorAtHigherTS := prevBatch.BackdatedFloorRowID - 1
+	higherTSLowerFloor := &db.UnreadReceiptBatch{MaxTS: 2100, BackdatedFloorRowID: lowerFloorAtHigherTS}
+	if got := mergeUnreadBatches(prevBatch, higherTSLowerFloor); got.BackdatedFloorRowID != lowerFloorAtHigherTS {
+		t.Fatalf("higher MaxTS with lower floor = %d, want %d", got.BackdatedFloorRowID, lowerFloorAtHigherTS)
 	}
 }

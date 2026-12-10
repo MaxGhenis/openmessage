@@ -1425,8 +1425,8 @@ const (
 var (
 	hwtPropRosters     = [][]string{{hwtKarl, hwtShoshana}, {hwtShoshana, hwtAda}, {hwtKarl, hwtAda}}
 	hwtPropStaleRoster = []string{hwtAda, hwtBea}
-	hwtPropReactors = []string{hwtKarl, hwtShoshana, hwtAda}
-	hwtPropEmoji    = []string{"👍", "❤️", "😂"}
+	hwtPropReactors    = []string{hwtKarl, hwtShoshana, hwtAda}
+	hwtPropEmoji       = []string{"👍", "❤️", "😂"}
 )
 
 type hwtPropReaction struct{ Emoji, Actor string }
@@ -1986,5 +1986,37 @@ func TestHistoryWorkerPropertyInsertOnlyAndIdempotent(t *testing.T) {
 	}
 	if err := quick.Check(property, &quick.Config{MaxCount: 40, Rand: rand.New(rand.NewSource(20261008))}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHistoryWorkerPreservesLiveFlagOnCatchUpMessage(t *testing.T) {
+	h := newHWTHarness(t, false)
+	conv := hwtConversation("c-live-catchup", "Karl", false, hwtKarl)
+	h.liveConversation(t, conv)
+	h.pump(t)
+
+	outReply := hwtMessage{
+		id: "m-out-1000", conversation: "c-live-catchup", body: "my reply", at: hwtStart.Add(time.Second),
+	}.proto()
+	h.liveMessage(t, outReply)
+	h.pump(t)
+
+	delayed := hwtMessage{
+		id: "m-delayed-900", conversation: "c-live-catchup", from: hwtKarl, body: "delayed arrival", at: hwtStart.Add(900 * time.Millisecond),
+	}.proto()
+	delayedRec, err := GoogleHistoryLiveMessageRecord(i01AccountID, hwtGeneration, "c-live-catchup", conv, delayed, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.appendHistory(t, delayedRec)
+	h.pump(t)
+
+	storedConv := h.conversation(t, "c-live-catchup")
+	storedDelayed := h.message(t, "c-live-catchup", "m-delayed-900")
+	if storedDelayed.FromHistorySync {
+		t.Fatalf("storedDelayed.FromHistorySync = true, want false so v2 MarkRead can acknowledge it")
+	}
+	if _, err := h.store.GetLatestReadCursorForConversation(context.Background(), storedConv.ConversationID); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("read_cursors error = %v, want ErrNotFound (live catch-up message must not advance history cursor)", err)
 	}
 }

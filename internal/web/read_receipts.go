@@ -535,6 +535,7 @@ func mergeUnreadBatches(prev, next *db.UnreadReceiptBatch) *db.UnreadReceiptBatc
 		merged.LatestCanonicalID = next.LatestCanonicalID
 		merged.FallbackGoogleTargetID = next.FallbackGoogleTargetID
 		merged.LastTargetRowID = next.LastTargetRowID
+		merged.BackdatedFloorRowID = next.BackdatedFloorRowID
 		merged.AckedIDsAtTS = append([]string(nil), next.AckedIDsAtTS...)
 	} else if next.MaxTS == merged.MaxTS {
 		if next.LastTargetRowID > merged.LastTargetRowID {
@@ -549,13 +550,13 @@ func mergeUnreadBatches(prev, next *db.UnreadReceiptBatch) *db.UnreadReceiptBatc
 		if next.FallbackGoogleTargetID != "" && merged.FallbackGoogleTargetID == "" {
 			merged.FallbackGoogleTargetID = next.FallbackGoogleTargetID
 		}
+		if next.BackdatedFloorRowID > merged.BackdatedFloorRowID {
+			merged.BackdatedFloorRowID = next.BackdatedFloorRowID
+		}
 		merged.AckedIDsAtTS = append(merged.AckedIDsAtTS, next.AckedIDsAtTS...)
 	}
 	if next.FirstTargetRowID > 0 && (merged.FirstTargetRowID == 0 || next.FirstTargetRowID < merged.FirstTargetRowID) {
 		merged.FirstTargetRowID = next.FirstTargetRowID
-	}
-	if next.MaxTS >= merged.MaxTS && next.BackdatedFloorRowID > merged.BackdatedFloorRowID {
-		merged.BackdatedFloorRowID = next.BackdatedFloorRowID
 	}
 	if next.SnapshotMaxRowID > merged.SnapshotMaxRowID {
 		merged.SnapshotMaxRowID = next.SnapshotMaxRowID

@@ -66,7 +66,9 @@ func TestEventSubscriberCollapsePreservesLatestStatusAndGlobalRefreshes(t *testi
 }
 
 func TestEventSubscriberCollapsePreservesReadReceiptFailed(t *testing.T) {
-	sub := newEventSubscriber()
+	sub := &eventSubscriber{
+		pending: make(map[string]StreamEvent),
+	}
 	sub.collapseLocked(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c1"})
 	sub.collapseLocked(StreamEvent{Type: EventTypeMessages, ConversationID: "c1"})
 	sub.collapseLocked(StreamEvent{Type: EventTypeReadReceiptFailed, ConversationID: "c2"})
@@ -80,7 +82,9 @@ func TestEventSubscriberCollapsePreservesReadReceiptFailed(t *testing.T) {
 }
 
 func TestEventSubscriberCollapseTrimsOldestReadReceiptFailed(t *testing.T) {
-	sub := newEventSubscriber()
+	sub := &eventSubscriber{
+		pending: make(map[string]StreamEvent),
+	}
 	// Pre-populate more failures than subscriberMaxPending can hold alongside Status+global events.
 	total := subscriberMaxPending + 10
 	for i := 0; i < total; i++ {
@@ -108,7 +112,9 @@ func TestEventSubscriberCollapseTrimsOldestReadReceiptFailed(t *testing.T) {
 }
 
 func TestEventSubscriberEnqueueRefreshPreservesNewestReadReceiptFailedOnCollapse(t *testing.T) {
-	sub := newEventSubscriber()
+	sub := &eventSubscriber{
+		pending: make(map[string]StreamEvent),
+	}
 	// Fill queue below overflow threshold with 120 failures.
 	for i := 0; i < 120; i++ {
 		sub.enqueue(StreamEvent{

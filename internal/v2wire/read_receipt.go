@@ -190,11 +190,24 @@ func submitMarkReadUncursoredV2(
 
 	var incoming []sqlite.Message
 	var uncursorGroupAtMS int64
+	var outgoingFloorRowID int64
 	for _, msg := range recent {
-		if msg.Direction != sqlite.MessageDirectionIncoming {
-			break
+		if msg.OccurredAtMS <= 0 {
+			continue
 		}
-		if msg.FromHistorySync || msg.OccurredAtMS <= 0 {
+		if msg.FromHistorySync {
+			continue
+		}
+		if msg.Direction != sqlite.MessageDirectionIncoming {
+			if loadedRowIDs == nil {
+				break
+			}
+			if rowID := loadedRowIDs[msg.MessageID]; rowID > outgoingFloorRowID {
+				outgoingFloorRowID = rowID
+			}
+			continue
+		}
+		if outgoingFloorRowID > 0 && loadedRowIDs[msg.MessageID] <= outgoingFloorRowID {
 			continue
 		}
 		if uncursorGroupAtMS == 0 {

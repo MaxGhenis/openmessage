@@ -436,6 +436,35 @@ func TestSendReadReceiptGroupContinuesPastPermanentRecipientError(t *testing.T) 
 			t.Fatalf("UncertainReadTargetIDs=%v, want [%s]", partial.UncertainReadTargetIDs(), idB)
 		}
 	})
+
+	t.Run("ambiguous error on batch 0 with untried batch 1 returns PartialReadReceiptSendError", func(t *testing.T) {
+		bridge := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		calls := 0
+		installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+			calls++
+			return nil, newDaemonRPCError("connection reset by peer", nil)
+		})
+		err := bridge.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerA, SentAt: time.UnixMilli(1700000000100)},
+			{RemoteID: idB, AuthorID: peerB, SentAt: time.UnixMilli(1700000000200)},
+		})
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1", calls)
+		}
+		var partial *PartialReadReceiptSendError
+		if !errors.As(err, &partial) || !partial.NotDispatched || IsPartialReadReceiptSendError(err) {
+			t.Fatalf("err = %#v, want PartialReadReceiptSendError with NotDispatched=true", err)
+		}
+		if len(partial.DispatchedReadTargetIDs()) != 0 {
+			t.Fatalf("DispatchedReadTargetIDs=%v, want empty", partial.DispatchedReadTargetIDs())
+		}
+		if !slices.Equal(partial.UncertainReadTargetIDs(), []string{idA}) {
+			t.Fatalf("UncertainReadTargetIDs=%v, want [%s]", partial.UncertainReadTargetIDs(), idA)
+		}
+		if !IsCommandError(err) || IsSendNotDispatchedError(err) {
+			t.Fatalf("err = %v, want uncertain CommandError (!IsSendNotDispatchedError)", err)
+		}
+	})
 }
 
 func TestIsRateLimitErrorAvoidsPhoneNumberFalsePositives(t *testing.T) {

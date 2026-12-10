@@ -1095,9 +1095,7 @@ func (a *App) storeCatchUpMessages(
 
 	markLive := make([]bool, len(ordered))
 	if localLatestTS == 0 {
-		if lastInIdx > lastOutIdx && lastInIdx >= 0 {
-			markLive[lastInIdx] = true
-		} else if lastInIdx >= 0 {
+		if lastInIdx >= 0 {
 			markLive[lastInIdx] = true
 		}
 	} else {
