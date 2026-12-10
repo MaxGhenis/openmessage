@@ -7270,8 +7270,8 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
   }
 
   // (d) Legacy Google queued media send (no message_id returned by /api/send-media, replaced by echo) transfers tmp_
-  // trigger ID via Pass 2 even when queued offline >120s before server acceptance and when a concurrent photo from
-  // another device arrives with a timestamp near the stale enqueue time before the real echo appears.
+  // trigger ID via Pass 2 even when queued offline >120s before server acceptance and when a pre-existing photo from
+  // another device sits near the stale enqueue time before the real echo appears.
   const rachelConvoID = await page.evaluate(async () => {
     const response = await fetch('/api/conversations?limit=200');
     const conversations = await response.json();
@@ -7331,7 +7331,7 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before') || !legacyMediaSent) {
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
       await route.fulfill({ response, json: messages });
       return;
     }
@@ -7345,6 +7345,10 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
       MediaID: 'e2e-other-device-photo',
       MimeType: 'image/png',
     });
+    if (!legacyMediaSent) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
     if (echoPhase === 1) {
       echoPhase = 2;
     } else {
@@ -7365,7 +7369,7 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
         ConversationID: rachelConvoID,
         Body: '',
         IsFromMe: true,
-        TimestampMS: slowSendTS - 1000,
+        TimestampMS: slowSendTS - 2500,
         Status: 'SENT',
         MediaID: 'e2e-slow-send-echo',
         MimeType: 'image/png',
@@ -7492,6 +7496,8 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     await expect(slowEchoImg).toBeVisible({ timeout: 10_000 });
     await expect(slowTmpMsg).toHaveCount(1);
 
+    // Hold the HTTP response >5s past the echo timestamp (slowSendTS - 2500) so an acceptance-only bound would fail.
+    await page.waitForTimeout(3500);
     releaseSlowSend();
     await expect(slowTmpMsg).toHaveCount(0, { timeout: 10_000 });
     await expect(overlay).toBeVisible();
@@ -7630,6 +7636,8 @@ test('legacy media echo cache does not rebind fullscreen trigger to a later same
     });
     await page.locator('#send-btn').click();
     const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpID = await tmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
     const tmpVideo = tmpMsg.locator('.msg-media video');
     await expect(tmpVideo).toBeVisible();
     await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
@@ -7664,10 +7672,10 @@ test('legacy media echo cache does not rebind fullscreen trigger to a later same
     releaseSlowSend();
     await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
     await expect(overlay).toBeVisible();
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
-    await expect(echoBVideo).not.toBeFocused();
     expect(await echoBVideo.evaluate(el => el.currentTime)).toBe(0);
   } finally {
     if (releaseSlowSend) releaseSlowSend();
@@ -7792,6 +7800,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
   });
 
   try {
+    await page.reload();
     await openConversation(page, 'Rachel Green');
     await page.evaluate(() => {
       window.localStorage.setItem('e2e_offline', '1');
@@ -7876,10 +7885,10 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
       return queue.find(item => item.id === id)?.status || '';
     }, tmpID)).toBe('failed');
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
     await page.keyboard.press('Escape');
     await expect(overlay).toHaveCount(0);
-    await expect(otherVideo).not.toBeFocused();
     expect(await otherVideo.evaluate(el => el.currentTime)).toBe(0);
   } finally {
     if (releaseRetrySend) releaseRetrySend();
@@ -7887,6 +7896,648 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
       window.localStorage.removeItem('e2e_offline');
       window.dispatchEvent(new Event('online'));
     });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 counts out-of-window unbaselined echoes and refuses rebind to another video', async ({ page }) => {
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  let slowSendTS = 0;
+  let releaseSlowSend = null;
+  let showEchoA = false;
+  let showVideoB = false;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    slowSendTS = Date.now();
+    await new Promise(resolve => { releaseSlowSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    if (showEchoA) {
+      messages.push({
+        MessageID: 'e2e-out-of-window-echo-a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: slowSendTS - 8000,
+        Status: 'SENT',
+        MediaID: 'e2e-out-of-window-echo-a',
+        MimeType: 'video/webm',
+      });
+    }
+    if (showVideoB) {
+      messages.push({
+        MessageID: 'e2e-in-window-video-b',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: slowSendTS + 200,
+        Status: 'SENT',
+        MediaID: 'e2e-in-window-video-b',
+        MimeType: 'video/webm',
+      });
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-(out-of-window-echo-a|in-window-video-b)(\?|$)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+
+    await page.locator('#file-input').setInputFiles({
+      name: 'out-of-window-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    const tmpID = await tmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+    await expect.poll(() => slowSendTS).toBeGreaterThan(0);
+
+    const tmpVideoBox = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(tmpVideoBox.width / 2), y: Math.round(tmpVideoBox.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    // Poll 1: A's echo arrives outside the timestamp window (-8s), outside the dispatch snapshot.
+    showEchoA = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const echoAVideo = page.locator('#messages-area .msg[data-msg-id="e2e-out-of-window-echo-a"] .msg-media video');
+    await expect(echoAVideo).toBeVisible({ timeout: 10_000 });
+
+    // Poll 2: another phone video B arrives inside the window (+200ms). Pass 2 must count A too and refuse B.
+    showVideoB = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-in-window-video-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+
+    releaseSlowSend();
+    await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
+    await expect(overlay).toBeVisible();
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+  } finally {
+    if (releaseSlowSend) releaseSlowSend();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 skips legacy echo rebind when dispatch snapshot is missing', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  let slowSendTS = 0;
+  let releaseSlowSend = null;
+  let showPostSendVideos = false;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    slowSendTS = Date.now();
+    await new Promise(resolve => { releaseSlowSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before') || !showPostSendVideos) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    messages.push({
+      MessageID: 'e2e-nosnap-echo-a',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: slowSendTS - 6000,
+      Status: 'SENT',
+      MediaID: 'e2e-nosnap-echo-a',
+      MimeType: 'video/webm',
+    });
+    messages.push({
+      MessageID: 'e2e-nosnap-video-b',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: Date.now() + 200,
+      Status: 'SENT',
+      MediaID: 'e2e-nosnap-video-b',
+      MimeType: 'video/webm',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-nosnap-(echo-a|video-b)(\?|$)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('#file-input').setInputFiles({
+      name: 'nosnap-video-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const initialTmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    await expect(initialTmpMsg.locator('.msg-media video')).toBeVisible();
+    const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+
+    // Switch to another thread before going online so Rachel's dispatch snapshot is never captured.
+    await openConversation(page, 'Sarah Chen');
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => slowSendTS).toBeGreaterThan(0);
+
+    // Switch back to Rachel Green while A is still sending and open fullscreen on A (no snapshot exists).
+    await openConversation(page, 'Rachel Green');
+    const tmpMsg = page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`);
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+    const box = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    showPostSendVideos = true;
+    releaseSlowSend();
+    await expect(tmpMsg).toHaveCount(0, { timeout: 10_000 });
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-nosnap-video-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+  } finally {
+    if (releaseSlowSend) releaseSlowSend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('off-window queued video uses acceptedTempMessageIDs before legacy echo matching', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  const baseTS = Date.now();
+  const backdatedTmpTS = baseTS - 200_000;
+  let retryStartedTS = 0;
+  let releaseRetrySend = null;
+  let includeOtherVideoB = false;
+  let includeAcceptedVideoA = false;
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    retryStartedTS = Date.now();
+    await new Promise(resolve => { releaseRetrySend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true, message_id: 'e2e-accepted-video-a' }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    for (let i = 0; i < 145; i++) {
+      messages.push({
+        MessageID: `e2e-accepted-spacer-${i}`,
+        ConversationID: rachelConvoID,
+        Body: `Accepted spacer ${i}`,
+        IsFromMe: false,
+        TimestampMS: baseTS - 160_000 + i * 500,
+        Status: 'RECEIVED',
+      });
+    }
+    if (includeOtherVideoB) {
+      messages.push({
+        MessageID: 'e2e-competing-video-b',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: retryStartedTS + 100,
+        Status: 'SENT',
+        MediaID: 'e2e-competing-video-b',
+        MimeType: 'video/webm',
+      });
+    }
+    if (includeAcceptedVideoA) {
+      messages.push({
+        MessageID: 'e2e-accepted-video-a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: retryStartedTS + 200,
+        Status: 'SENT',
+        MediaID: 'e2e-accepted-video-a',
+        MimeType: 'video/webm',
+      });
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/e2e-(competing-video-b|accepted-video-a)(\?|$)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('#file-input').setInputFiles({
+      name: 'offwindow-accepted-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const initialTmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    await expect(initialTmpMsg.locator('.msg-media video')).toBeVisible();
+    const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+
+    await page.evaluate(({ id, ts }) => {
+      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
+      const queue = raw ? JSON.parse(raw) : [];
+      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
+      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
+    }, { id: tmpID, ts: backdatedTmpTS });
+
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    const offWindowTmpMsg = page.locator(`#messages-area .msg[data-msg-id="${tmpID}"]`);
+    await expect(offWindowTmpMsg).toHaveCount(0);
+
+    for (let step = 0; step < 10; step++) {
+      if (await offWindowTmpMsg.count()) break;
+      await page.evaluate(() => {
+        const area = document.getElementById('messages-area');
+        if (area) {
+          area.scrollTop = 0;
+          area.dispatchEvent(new Event('scroll'));
+        }
+      });
+      await page.waitForTimeout(50);
+    }
+    const offWindowTmpVideo = offWindowTmpMsg.locator('.msg-media video');
+    await expect(offWindowTmpMsg).toBeAttached({ timeout: 10_000 });
+    await offWindowTmpMsg.scrollIntoViewIfNeeded();
+    await expect(offWindowTmpVideo).toBeVisible();
+    await expect.poll(() => offWindowTmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+    const box = await offWindowTmpVideo.boundingBox();
+    await offWindowTmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    // Going online scrolls to bottom (dropping tmp_A from DOM) and starts /api/send-media.
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => retryStartedTS).toBeGreaterThan(0);
+    await expect(offWindowTmpMsg).toHaveCount(0);
+
+    // Server returns A's real ID while only competing video B is in the thread so far.
+    includeOtherVideoB = true;
+    releaseRetrySend();
+    await expect.poll(() => page.evaluate((id) => {
+      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
+      const queue = raw ? JSON.parse(raw) : [];
+      return queue.some(item => item.id === id);
+    }, tmpID)).toBe(false);
+
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-competing-video-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe('e2e-accepted-video-a');
+
+    // Now A's real server row arrives; Escape must sync playhead to A, leaving B at 0.
+    includeAcceptedVideoA = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    const videoA = page.locator('#messages-area .msg[data-msg-id="e2e-accepted-video-a"] .msg-media video');
+    await expect(videoA).toBeVisible({ timeout: 10_000 });
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect.poll(() => videoA.evaluate(el => el.currentTime)).toBeCloseTo(0.25, 1);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+  } finally {
+    if (releaseRetrySend) releaseRetrySend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('switching conversations closes fullscreen viewer so another thread cannot rebind it', async ({ page }) => {
+  await openConversation(page, 'Rachel Green');
+
+  let releaseSlowSend = null;
+  let slowSendTS = 0;
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    slowSendTS = Date.now();
+    await new Promise(resolve => { releaseSlowSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+
+    await page.locator('#file-input').setInputFiles({
+      name: 'switch-convo-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+    await expect.poll(() => slowSendTS).toBeGreaterThan(0);
+
+    const box = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+
+    // Simulate switching threads via notification/keyboard while fullscreen overlay covers the screen.
+    await page.locator('.convo-item', { hasText: 'Sarah Chen' }).first().evaluate(el => el.click());
+    await expect(overlay).toHaveCount(0);
+
+    releaseSlowSend();
+    await expect.poll(() => page.evaluate(() => {
+      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
+      return raw ? JSON.parse(raw).length : 0;
+    })).toBe(0);
+    await expect(overlay).toHaveCount(0);
+  } finally {
+    if (releaseSlowSend) releaseSlowSend();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });

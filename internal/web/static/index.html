@@ -11889,7 +11889,7 @@ body::after {
         attemptedIDs.add(item.id);
         if (item.type === 'media' || item.type === 'gif') {
           sendStartedTimestamps.set(item.id, Date.now());
-          if (activeConvoId === item.conversation_id) {
+          if (activeConvoId === item.conversation_id && threadSearchMode !== 'centered' && activeThreadHasCommitted) {
             sendBaselineMediaKeys.set(
               item.id,
               new Set(
@@ -11911,7 +11911,6 @@ body::after {
           sendBaselineMediaKeys.delete(item.id);
           const openFs = document.querySelector('.msg-image-fullscreen');
           if (openFs && openFs._triggerMsgID === item.id) {
-            delete openFs._pendingLegacyEchoID;
             delete openFs._pendingTmpMedia;
             delete openFs._legacyEchoCandidates;
           }
@@ -12380,6 +12379,8 @@ body::after {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+      if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
       rememberEditedComposeText(previousConvoId);
     }
     activeConvoId = convo.ConversationID;
@@ -13719,7 +13720,11 @@ body::after {
       sendStartedTimestamps.delete(tmpID);
       sendBaselineMediaKeys.delete(tmpID);
       const openFullscreen = document.querySelector('.msg-image-fullscreen');
-      if (openFullscreen && openFullscreen._triggerMsgID === tmpID) {
+      if (
+        openFullscreen
+        && openFullscreen._triggerMsgID === tmpID
+        && (!openFullscreen._triggerConvoID || openFullscreen._triggerConvoID === activeConvoId)
+      ) {
         openFullscreen._triggerMsgID = explicitID;
       }
       const targetKey = `msg:${explicitID}`;
@@ -13756,130 +13761,151 @@ body::after {
       return (slash === 'image' || slash === 'video') ? slash : '';
     };
     const openFullscreen = document.querySelector('.msg-image-fullscreen');
-    if (openFullscreen && openFullscreen._triggerMsgID && openFullscreen._triggerMsgID.startsWith('tmp_')) {
+    if (
+      openFullscreen
+      && openFullscreen._triggerMsgID
+      && openFullscreen._triggerMsgID.startsWith('tmp_')
+      && (!openFullscreen._triggerConvoID || openFullscreen._triggerConvoID === activeConvoId)
+    ) {
       const triggerTmpID = openFullscreen._triggerMsgID;
       const triggerItem = renderItemsByKey.get(`msg:${triggerTmpID}`);
       const departingEntry = unhandledDeparting.find(
         entry => entry.childHasMedia && entry.child && entry.child.dataset && entry.child.dataset.renderKey === `msg:${triggerTmpID}`,
       );
-      const queuedItem = findQueuedSend(triggerTmpID);
-      const settlingEntry = settlingQueuedSends.get(triggerTmpID) || null;
-      const tmpIsSending = !!(queuedItem && queuedItem.status === 'sending');
-      const tmpIsAccepted = !!(
-        settlingEntry
-        || acceptedTempTimestamps.has(triggerTmpID)
-        || !queuedItem
+      const rawQueuedItem = findQueuedSend(triggerTmpID);
+      const rawSettlingEntry = settlingQueuedSends.get(triggerTmpID) || null;
+      const wrongConversation = !!(
+        (rawQueuedItem && rawQueuedItem.conversation_id !== activeConvoId)
+        || (rawSettlingEntry && rawSettlingEntry.item && rawSettlingEntry.item.conversation_id !== activeConvoId)
       );
-      if (!tmpIsSending && !tmpIsAccepted) {
-        delete openFullscreen._pendingLegacyEchoID;
-        delete openFullscreen._pendingTmpMedia;
-        delete openFullscreen._legacyEchoCandidates;
-      } else {
-        const pendingSpec = openFullscreen._pendingTmpMedia || null;
-        const sendingTmpTS = sendStartedTimestamps.get(triggerTmpID) || 0;
-        const acceptedTmpTS = acceptedTempTimestamps.get(triggerTmpID) || (sendingTmpTS ? { minTS: sendingTmpTS, maxTS: Date.now() } : 0);
-        const fallbackQueuedItem = queuedItem || (settlingEntry && settlingEntry.item) || null;
-        const tmpMediaSpec = departingEntry
-          ? {
-              mediaKind: mediaKindOf(departingEntry.tmpMime),
-              mediaID: String((departingEntry.rendered && departingEntry.rendered.MediaID) || ''),
-              tmpTS: acceptedTmpTS || departingEntry.tmpTS,
-            }
-          : (triggerItem && triggerItem.message && (triggerItem.message.MediaID || triggerItem.message.MimeType)
-              ? {
-                  mediaKind: mediaKindOf(triggerItem.message.MimeType),
-                  mediaID: String(triggerItem.message.MediaID || ''),
-                  tmpTS: acceptedTmpTS || Number(triggerItem.message.TimestampMS || 0),
-                }
-              : (pendingSpec
-                  ? {
-                      ...pendingSpec,
-                      tmpTS: acceptedTmpTS || pendingSpec.tmpTS,
-                    }
-                  : (fallbackQueuedItem && (fallbackQueuedItem.type === 'media' || fallbackQueuedItem.type === 'gif')
-                      ? {
-                          mediaKind: mediaKindOf(
-                            fallbackQueuedItem.type === 'gif'
-                              ? (fallbackQueuedItem.mime_type || 'image/gif')
-                              : fallbackQueuedItem.mime_type
-                          ),
-                          mediaID: `pending:${triggerTmpID}`,
-                          tmpTS: acceptedTmpTS || Number(fallbackQueuedItem.timestamp_ms || 0),
-                        }
-                      : null)));
-        if (tmpMediaSpec) {
-          const realMediaItems = renderItems.filter(item =>
-            item.key.startsWith('msg:')
-            && !item.key.startsWith('msg:tmp_')
-            && !claimedRealKeys.has(item.key)
-            && item.message
-            && item.message.IsFromMe
-            && (item.message.MediaID || item.message.MimeType)
-          );
-          const otherActiveSameKindTempCount = renderItems.filter(item =>
-            item.key.startsWith('msg:tmp_')
-            && item.key !== `msg:${triggerTmpID}`
-            && item.message
-            && item.message.IsFromMe
-            && (item.message.MediaID || item.message.MimeType)
-            && mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind,
-          ).length;
-          const departingSameKindCount = unhandledDeparting.filter(
-            entry => entry.childHasMedia && mediaKindOf(entry.tmpMime) === tmpMediaSpec.mediaKind,
-          ).length;
-          const baselineKeys = sendBaselineMediaKeys.get(triggerTmpID) || null;
-          const isValidEchoItem = (item) => !!(
-            item
-            && item.message
-            && !item.key.startsWith('msg:tmp_')
-            && !claimedRealKeys.has(item.key)
-            && item.message.IsFromMe
-            && (item.message.MediaID || item.message.MimeType)
-            && mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind
-            && tempTimestampMatches(tmpMediaSpec.tmpTS, Number(item.message.TimestampMS || 0))
-          );
-          const findUniqueEchoItem = () => {
-            if (tmpMediaSpec.mediaID) {
-              const exact = realMediaItems.filter(item => item.message.MediaID === tmpMediaSpec.mediaID);
-              if (exact.length === 1) return exact[0];
-            }
-            if (otherActiveSameKindTempCount > 0 || (departingEntry && departingSameKindCount > 1)) {
-              return null;
-            }
-            const candidateEchoItems = realMediaItems.filter(
-              item => isValidEchoItem(item) && (!baselineKeys || !baselineKeys.has(item.key)),
-            );
-            if (!openFullscreen._legacyEchoCandidates) {
-              openFullscreen._legacyEchoCandidates = new Set();
-            }
-            candidateEchoItems.forEach(item => {
-              if (item.message && item.message.MessageID) {
-                openFullscreen._legacyEchoCandidates.add(String(item.message.MessageID));
-              }
-            });
-            if (candidateEchoItems.length === 1 && openFullscreen._legacyEchoCandidates.size === 1) {
-              return candidateEchoItems[0];
-            }
-            return null;
-          };
-          const matchedEcho = findUniqueEchoItem();
-          if (!matchedEcho) {
-            delete openFullscreen._pendingLegacyEchoID;
-          }
-          if (tmpIsAccepted && !triggerItem && matchedEcho && matchedEcho.message && matchedEcho.message.MessageID) {
-            openFullscreen._triggerMsgID = String(matchedEcho.message.MessageID);
+      if (!wrongConversation) {
+        const queuedItem = rawQueuedItem;
+        const settlingEntry = rawSettlingEntry;
+        const explicitID = acceptedTempMessageIDs.get(triggerTmpID)
+          || (settlingEntry && settlingEntry.acceptedMessageID ? String(settlingEntry.acceptedMessageID) : '');
+        if (explicitID && explicitID !== triggerTmpID) {
+          openFullscreen._triggerMsgID = explicitID;
+          delete openFullscreen._pendingTmpMedia;
+          delete openFullscreen._legacyEchoCandidates;
+          if (!triggerItem) {
+            acceptedTempMessageIDs.delete(triggerTmpID);
             acceptedTempTimestamps.delete(triggerTmpID);
             sendStartedTimestamps.delete(triggerTmpID);
             sendBaselineMediaKeys.delete(triggerTmpID);
-            delete openFullscreen._pendingLegacyEchoID;
+          }
+        } else {
+          const tmpIsSending = !!(queuedItem && queuedItem.status === 'sending');
+          const tmpIsAccepted = !!(
+            settlingEntry
+            || acceptedTempTimestamps.has(triggerTmpID)
+            || !queuedItem
+          );
+          if (!tmpIsSending && !tmpIsAccepted) {
             delete openFullscreen._pendingTmpMedia;
             delete openFullscreen._legacyEchoCandidates;
           } else {
-            if (matchedEcho && matchedEcho.message && matchedEcho.message.MessageID) {
-              openFullscreen._pendingLegacyEchoID = String(matchedEcho.message.MessageID);
-            }
-            if (!triggerItem && (departingEntry || tmpIsSending || tmpIsAccepted)) {
-              openFullscreen._pendingTmpMedia = tmpMediaSpec;
+            const pendingSpec = openFullscreen._pendingTmpMedia || null;
+            const sendingTmpTS = sendStartedTimestamps.get(triggerTmpID) || 0;
+            const acceptedTmpTS = acceptedTempTimestamps.get(triggerTmpID) || (sendingTmpTS ? { minTS: sendingTmpTS, maxTS: Date.now() } : 0);
+            const fallbackQueuedItem = queuedItem || (settlingEntry && settlingEntry.item) || null;
+            const tmpMediaSpec = departingEntry
+              ? {
+                  mediaKind: mediaKindOf(departingEntry.tmpMime),
+                  mediaID: String((departingEntry.rendered && departingEntry.rendered.MediaID) || ''),
+                  tmpTS: acceptedTmpTS || departingEntry.tmpTS,
+                }
+              : (triggerItem && triggerItem.message && (triggerItem.message.MediaID || triggerItem.message.MimeType)
+                  ? {
+                      mediaKind: mediaKindOf(triggerItem.message.MimeType),
+                      mediaID: String(triggerItem.message.MediaID || ''),
+                      tmpTS: acceptedTmpTS || Number(triggerItem.message.TimestampMS || 0),
+                    }
+                  : (pendingSpec
+                      ? {
+                          ...pendingSpec,
+                          tmpTS: acceptedTmpTS || pendingSpec.tmpTS,
+                        }
+                      : (fallbackQueuedItem && (fallbackQueuedItem.type === 'media' || fallbackQueuedItem.type === 'gif')
+                          ? {
+                              mediaKind: mediaKindOf(
+                                fallbackQueuedItem.type === 'gif'
+                                  ? (fallbackQueuedItem.mime_type || 'image/gif')
+                                  : fallbackQueuedItem.mime_type
+                              ),
+                              mediaID: `pending:${triggerTmpID}`,
+                              tmpTS: acceptedTmpTS || Number(fallbackQueuedItem.timestamp_ms || 0),
+                            }
+                          : null)));
+            if (tmpMediaSpec) {
+              const realMediaItems = renderItems.filter(item =>
+                item.key.startsWith('msg:')
+                && !item.key.startsWith('msg:tmp_')
+                && !claimedRealKeys.has(item.key)
+                && item.message
+                && item.message.IsFromMe
+                && (item.message.MediaID || item.message.MimeType)
+              );
+              const otherActiveSameKindTempCount = renderItems.filter(item =>
+                item.key.startsWith('msg:tmp_')
+                && item.key !== `msg:${triggerTmpID}`
+                && item.message
+                && item.message.IsFromMe
+                && (item.message.MediaID || item.message.MimeType)
+                && mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind,
+              ).length;
+              const departingSameKindCount = unhandledDeparting.filter(
+                entry => entry.childHasMedia && mediaKindOf(entry.tmpMime) === tmpMediaSpec.mediaKind,
+              ).length;
+              const baselineKeys = sendBaselineMediaKeys.get(triggerTmpID) || null;
+              const isValidEchoItem = (item) => !!(
+                item
+                && item.message
+                && !item.key.startsWith('msg:tmp_')
+                && !claimedRealKeys.has(item.key)
+                && item.message.IsFromMe
+                && (item.message.MediaID || item.message.MimeType)
+                && mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind
+                && tempTimestampMatches(tmpMediaSpec.tmpTS, Number(item.message.TimestampMS || 0))
+              );
+              const findUniqueEchoItem = () => {
+                if (tmpMediaSpec.mediaID && !tmpMediaSpec.mediaID.startsWith('pending:')) {
+                  const exact = realMediaItems.filter(item => item.message.MediaID === tmpMediaSpec.mediaID);
+                  if (exact.length === 1) return exact[0];
+                }
+                if (otherActiveSameKindTempCount > 0 || (departingEntry && departingSameKindCount > 1)) {
+                  return null;
+                }
+                if (!baselineKeys) {
+                  return null;
+                }
+                const unbaselinedSameKindItems = realMediaItems.filter(
+                  item => mediaKindOf(item.message.MimeType) === tmpMediaSpec.mediaKind && !baselineKeys.has(item.key),
+                );
+                if (!openFullscreen._legacyEchoCandidates) {
+                  openFullscreen._legacyEchoCandidates = new Set();
+                }
+                unbaselinedSameKindItems.forEach(item => {
+                  if (item.message && item.message.MessageID) {
+                    openFullscreen._legacyEchoCandidates.add(String(item.message.MessageID));
+                  }
+                });
+                if (unbaselinedSameKindItems.length === 1 && openFullscreen._legacyEchoCandidates.size === 1) {
+                  const candidate = unbaselinedSameKindItems[0];
+                  return isValidEchoItem(candidate) ? candidate : null;
+                }
+                return null;
+              };
+              const matchedEcho = findUniqueEchoItem();
+              if (tmpIsAccepted && !triggerItem && matchedEcho && matchedEcho.message && matchedEcho.message.MessageID) {
+                openFullscreen._triggerMsgID = String(matchedEcho.message.MessageID);
+                acceptedTempTimestamps.delete(triggerTmpID);
+                sendStartedTimestamps.delete(triggerTmpID);
+                sendBaselineMediaKeys.delete(triggerTmpID);
+                delete openFullscreen._pendingTmpMedia;
+                delete openFullscreen._legacyEchoCandidates;
+              } else if (!triggerItem && (departingEntry || tmpIsSending || tmpIsAccepted)) {
+                openFullscreen._pendingTmpMedia = tmpMediaSpec;
+              }
             }
           }
         }
@@ -19605,8 +19631,10 @@ body::after {
     overlay.setAttribute('aria-modal', 'true');
     const triggerEl = options && options.triggerEl ? options.triggerEl : null;
     const triggerMsgEl = triggerEl && triggerEl.closest ? triggerEl.closest('.msg[data-msg-id]') : null;
+    const triggerMsg = triggerMsgEl && triggerMsgEl._renderedMessage ? triggerMsgEl._renderedMessage : null;
     overlay._triggerEl = triggerEl;
     overlay._triggerMsgID = triggerMsgEl && triggerMsgEl.dataset ? (triggerMsgEl.dataset.msgId || '') : '';
+    overlay._triggerConvoID = String((triggerMsg && triggerMsg.ConversationID) || activeConvoId || '');
     overlay._triggerSelector = mediaTriggerSelector(triggerEl);
     overlay._restoreFocusOnClose = !!(options && options.fromKeyboard);
     overlay._previousFocus = previousFocus;
@@ -19806,6 +19834,8 @@ body::after {
 
   // Helper: deselect current conversation and return to empty state
   function deselectConversation() {
+    const activeFullscreen = document.querySelector('.msg-image-fullscreen');
+    if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
     rememberEditedComposeText(previousConvoId);
     for (const [id, entry] of settlingQueuedSends.entries()) {
