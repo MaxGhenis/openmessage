@@ -136,9 +136,9 @@ func TestListConversations(t *testing.T) {
 	}
 
 	// Add some conversations
-	if err := ts.store.UpsertConversation(&db.Conversation{
+	if err := ts.store.ApplyGoogleConversationSnapshot(&db.Conversation{
 		ConversationID: "c1", Name: "Alice", LastMessageTS: 200,
-	}); err != nil {
+	}, "RCS", db.LiveGoogleProtocol); err != nil {
 		t.Fatal(err)
 	}
 	if err := ts.store.UpsertConversation(&db.Conversation{
@@ -188,6 +188,9 @@ func TestListConversations(t *testing.T) {
 	// Should be ordered by last_message_ts DESC
 	if convos2[0].Name != "Alice" {
 		t.Fatalf("first conversation should be Alice (most recent), got %q", convos2[0].Name)
+	}
+	if convos2[0].SourcePlatform != "sms" || convos2[0].GoogleProtocol != "RCS" || convos2[1].GoogleProtocol != "" {
+		t.Fatalf("Google route or labels changed: %+v", convos2)
 	}
 	if got, want := convos2[0].LastMessagePreview, "You: Latest Alice preview"; got != want {
 		t.Fatalf("Alice preview = %q, want %q", got, want)

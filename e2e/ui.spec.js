@@ -1000,7 +1000,7 @@ test('coalesces duplicate direct chats into one sidebar row with route tabs in t
   await expect(page.locator('#chat-header-name')).toHaveText('Jordan Rivera');
   await expect(page.locator('#chat-header-source .chat-route-tab')).toHaveCount(2);
   await expect(page.locator('#chat-header-source')).toContainText('WhatsApp');
-  await expect(page.locator('#chat-header-source')).toContainText('SMS');
+  await expect(page.locator('#chat-header-source')).toContainText('Google Messages');
 });
 
 test('shows platform markers on avatars instead of direct-row text pills', async ({ page }) => {
@@ -1016,6 +1016,23 @@ test('shows RCS route badge without a separate protocol status line', async ({ p
   await expect(page.locator('#chat-header-source')).toContainText('RCS');
   await expect(page.locator('#chat-header-source')).not.toContainText('SMS');
   await expect(page.locator('#chat-header-status')).not.toContainText('RCS');
+});
+
+test('uses the reported Google protocol ahead of historical RCS evidence', async ({ page }) => {
+  await page.route('**/api/conversations?limit=200', async route => {
+    const response = await route.fetch();
+    const conversations = await response.json();
+    for (const conversation of conversations) {
+      if (conversation.Name === 'Sarah Chen') conversation.google_protocol = 'Text';
+    }
+    await route.fulfill({ response, json: conversations });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#chat-header-source')).toContainText('SMS');
+  await expect(page.locator('#chat-header-source')).not.toContainText('RCS');
+  await expect(page.locator('#compose-input')).toBeEnabled();
 });
 
 test('opens contact details from the thread header name', async ({ page }) => {
@@ -1829,8 +1846,8 @@ test('switches routes from the thread header tabs while keeping the sidebar pers
   await expect(page.locator('#chat-pane')).not.toContainText('Replies here');
   await expect(page.locator('#chat-pane')).not.toContainText('Reply route');
 
-  await page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'SMS' }).click();
-  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('SMS');
+  await page.locator('#chat-header-source .chat-route-tab').filter({ hasText: 'Google Messages' }).click();
+  await expect(page.locator('#chat-header-source .chat-route-tab.active')).toContainText('Google Messages');
   await expect(page.locator('#compose-input')).toBeEnabled();
 });
 
@@ -1847,9 +1864,9 @@ test('new message surfaces existing routes for the same number', async ({ page }
   await page.locator('#new-msg-phone').fill('+1 (415) 555-0199');
 
   await expect(page.locator('#new-msg-helper')).toContainText('Choose the route you want');
-  await expect(page.locator('#new-msg-routes')).toContainText('SMS');
+  await expect(page.locator('#new-msg-routes')).toContainText('Google Messages');
   await expect(page.locator('#new-msg-routes')).toContainText('WhatsApp');
-  await expect(page.locator('#new-msg-go')).toContainText('Open SMS route');
+  await expect(page.locator('#new-msg-go')).toContainText('Open Google Messages route');
 });
 
 test('forwards text and media messages', async ({ page }) => {

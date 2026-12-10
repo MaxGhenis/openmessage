@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/maxghenis/openmessage/internal/db"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -114,6 +115,10 @@ func (c *googleCatchUp) shouldAbort(phase string) bool {
 // also hand to v2. Any other hand-off failure leaves the legacy write in
 // place and never fails the catch-up; the legacy result is returned unchanged.
 func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) error {
+	return c.storeConversationWithProtocolBoundary(conversation, db.SeedGoogleProtocol)
+}
+
+func (c *googleCatchUp) storeConversationWithProtocolBoundary(conversation *gmproto.Conversation, boundary int64) error {
 	if c.closed {
 		return ErrGoogleHistoryClosed
 	}
@@ -123,7 +128,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 			return ErrGoogleHistoryClosed
 		}
 	}
-	return c.app.storeConversation(conversation)
+	return c.app.storeConversationWithProtocolBoundary(conversation, boundary)
 }
 
 // storeMessage offers the message to v2, together with the snapshot of the

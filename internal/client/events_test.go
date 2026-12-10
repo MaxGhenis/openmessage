@@ -843,3 +843,41 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
 	}
 }
+
+func TestGoogleConversationProtocolUsesExplicitType(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	handler := EventHandler{Store: store, Logger: zerolog.Nop()}
+	conversation := func(kind gmproto.ConversationType) *gmproto.Conversation {
+		return &gmproto.Conversation{ConversationID: "c1", Type: kind}
+	}
+	assertProtocol := func(want string) {
+		t.Helper()
+		got, err := store.GetConversation("c1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.GoogleProtocol != want {
+			t.Fatalf("Google protocol = %q, want %q", got.GoogleProtocol, want)
+		}
+	}
+
+	handler.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{conversation(gmproto.ConversationType_RCS)}})
+	assertProtocol("RCS")
+	handler.Handle(conversation(gmproto.ConversationType_SMS))
+	assertProtocol("Text")
+	handler.Handle(conversation(gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE))
+	handler.Handle(&events.ClientReady{Conversations: []*gmproto.Conversation{conversation(gmproto.ConversationType_RCS)}})
+	assertProtocol("Text")
+
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "history", ConversationID: "c1", TimestampMS: 1000,
+		Status: "TOMBSTONE_RCS", SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertProtocol("Text")
+}

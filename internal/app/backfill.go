@@ -773,6 +773,11 @@ func (a *App) reconcileRecentConversations(reason string) {
 		Int("message_limit", recentReconcileMessageLimit).
 		Msg("Reconciling recent conversations")
 
+	protocolBoundary, err := a.Store.GoogleProtocolBoundary()
+	if err != nil {
+		a.Logger.Warn().Err(err).Msg("Could not capture Google conversation protocol boundary")
+		protocolBoundary = db.SeedGoogleProtocol
+	}
 	resp, err := catchUp.gm.ListConversationsWithCursor(recentReconcileConversationLimit, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "reconcile:"+reason, gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
@@ -796,7 +801,7 @@ func (a *App) reconcileRecentConversations(reason string) {
 			return
 		}
 
-		if err := catchUp.storeConversation(conv); err != nil {
+		if err := catchUp.storeConversationWithProtocolBoundary(conv, protocolBoundary); err != nil {
 			a.Logger.Warn().Err(err).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile: store conversation failed")
 		} else {
 			changed = true
@@ -985,6 +990,10 @@ func reconcileBatchReachedLocalBoundary(msgs []*gmproto.Message, localLatestTS i
 }
 
 func (a *App) storeConversation(conv *gmproto.Conversation) error {
+	return a.storeConversationWithProtocolBoundary(conv, db.SeedGoogleProtocol)
+}
+
+func (a *App) storeConversationWithProtocolBoundary(conv *gmproto.Conversation, boundary int64) error {
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -1031,14 +1040,14 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 		unread = 1
 	}
 
-	if err := a.Store.ApplyConversationSnapshot(&db.Conversation{
+	if err := a.Store.ApplyGoogleConversationSnapshot(&db.Conversation{
 		ConversationID: conv.GetConversationID(),
 		Name:           conv.GetName(),
 		IsGroup:        conv.GetIsGroupChat(),
 		Participants:   participantsJSON,
 		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000,
 		UnreadCount:    unread,
-	}); err != nil {
+	}, client.ConversationDisplayProtocol(conv), boundary); err != nil {
 		return err
 	}
 	a.QueueGoogleAvatarCandidates(avatarCandidates)
