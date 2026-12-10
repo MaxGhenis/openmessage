@@ -1041,7 +1041,7 @@ func TestImportMessagesSignal(t *testing.T) {
 	a := testApp(t)
 
 	originalImportSignalDesktop := importSignalDesktop
-	importSignalDesktop = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
+	importSignalDesktop = func(_ context.Context, store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
 		if store != a.Store {
 			t.Fatal("expected import to use app store")
 		}
