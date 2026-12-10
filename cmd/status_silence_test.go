@@ -256,8 +256,11 @@ func inZone(t *testing.T, zone string) bool {
 	}
 	ctx := context.Background()
 	if deadline, ok := t.Deadline(); ok {
+		// Stop the child a tenth of the remaining time (at most 5 s) before
+		// the test's deadline, so the parent can still report a hung child.
+		grace := min(time.Until(deadline)/10, 5*time.Second)
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-5*time.Second))
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-grace))
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
