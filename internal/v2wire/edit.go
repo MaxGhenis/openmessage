@@ -223,15 +223,17 @@ func EditMessageV2(
 
 	// Transport already accepted the edit; persist locally even if caller ctx
 	// cancels right after dispatch (mirrors dispatch.go storageMutationContext).
+	var acceptedAtMS int64
 	writeRepo := repository
 	if !res.AcceptedAt.IsZero() {
+		acceptedAtMS = res.AcceptedAt.UnixMilli()
 		if stampedRepo, repoErr := sqlite.NewMessageRepository(deps.V2, func() time.Time { return res.AcceptedAt }); repoErr == nil {
 			writeRepo = stampedRepo
 		}
 	}
 	mutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := writeRepo.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body); err != nil {
+	if err := writeRepo.ApplyOutboundEditWithAcceptedAt(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body, acceptedAtMS); err != nil {
 		if errors.Is(err, sqlite.ErrMessageDeleted) {
 			return EditResult{}, fmt.Errorf("%w: message was deleted while editing", ErrEditNotEditable)
 		}

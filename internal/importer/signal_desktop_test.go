@@ -2473,6 +2473,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		const convoID = "signal:+15551234567"
 		const ts = int64(1700000750000)
 		const tsB = ts + 500
+		const tsC = ts + 750
 		const tsC1 = ts + 1000
 		const tsC2 = ts + 2000
 		if err := store.UpsertConversation(&db.Conversation{
@@ -2481,7 +2482,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
 
-		// Desktop imports incoming C (editHistory: A@ts, B@tsB) before WAL replays B.
+		// Desktop imports incoming C (editHistory lists current C@tsC first, then A@ts, B@tsB) before WAL replays B.
 		supportDirC := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
 				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
@@ -2489,7 +2490,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			Messages: []signalDesktopMessageRow{{
 				ID: "desktop-inc-c", ConversationID: "priv-peer", Type: "incoming",
 				Source: "+15551234567", Body: "C", SentAt: ts,
-				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, ts, tsB),
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, tsC, ts, tsB),
 			}},
 		})
 		impC := &SignalDesktop{SupportDir: supportDirC, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
@@ -2572,7 +2573,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			}},
 			Messages: []signalDesktopMessageRow{{
 				ID: "desktop-enc-empty-ref", ConversationID: "priv-peer", Type: "outgoing",
-				Body: "edited caption", SentAt: ts, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+				Body: "", SentAt: ts, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
 			}},
 		})
 		encFile := filepath.Join(supportDir, "attachments.noindex", relAtt)
@@ -2595,7 +2596,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			},
 			{
 				MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
-				Body: "edited caption", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
 				MediaID: "v2blob:canon-enc-empty", MimeType: "image/jpeg",
 				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
 			},
@@ -2614,7 +2615,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("empty-ref encrypted duplicate was not folded: %+v", gone)
 		}
 		gotCanon, _ := store.GetMessageByID(canonID)
-		if gotCanon == nil || gotCanon.MediaID != "v2blob:canon-enc-empty" || gotCanon.Body != "edited caption" {
+		if gotCanon == nil || gotCanon.MediaID != "v2blob:canon-enc-empty" || gotCanon.Body != "[Photo]" {
 			t.Fatalf("canonical after empty-ref encrypted fold = %+v", gotCanon)
 		}
 	})
@@ -2806,7 +2807,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			Messages: []signalDesktopMessageRow{{
 				ID: "desktop-ooo-b", ConversationID: "priv-peer", Type: "incoming",
 				Source: "+15551234567", Body: "B", SentAt: ts2,
-				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d},{"body":"C","timestamp":%d},{"body":"B","timestamp":%d}]`, ts2, ts2C, ts2B),
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"B","timestamp":%d},{"body":"A","timestamp":%d},{"body":"C","timestamp":%d}]`, ts2B, ts2, ts2C),
 			}},
 		})
 		impOOO := &SignalDesktop{SupportDir: supportOOO, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}

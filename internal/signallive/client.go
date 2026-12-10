@@ -3280,6 +3280,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		MimeType:        mimeType,
 		EditedAtMS:      firstNonZeroInt64(dataMessage.Timestamp, envTimestamp, now().UnixMilli()),
 		WindowMS:        int64(reactionMatchWindow / time.Millisecond),
+		IsReadableMedia: b.isReadableMediaRef,
 		AddressesMatch: func(a, bAddr string) bool {
 			return addressesMatch(normalizeSignalAddress(a), normalizeSignalAddress(bAddr))
 		},

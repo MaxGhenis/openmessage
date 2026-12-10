@@ -3,10 +3,12 @@ package db
 import (
 	"crypto/sha1"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -1350,6 +1352,7 @@ type SignalEditParams struct {
 	EditedAtMS      int64
 	WindowMS        int64
 	AddressesMatch  func(a, b string) bool
+	IsReadableMedia func(mediaID string) bool
 }
 
 func signalEditTargetRank(m *Message) int {
@@ -1454,6 +1457,33 @@ func findSignalEditTargetTx(tx *sql.Tx, conversationID string, targetTimestamp i
 	return pickSignalEditTarget(messages, targetAuthor, targetTimestamp, addressesMatch), nil
 }
 
+func signalMediaNeedsRepair(mediaID string, isReadable func(string) bool) bool {
+	trimmed := strings.TrimSpace(mediaID)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "v2blob:") {
+		return false
+	}
+	if isReadable != nil {
+		return !isReadable(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "signallocal:") {
+		raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "signallocal:"))
+		decoded, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil {
+			return true
+		}
+		path := strings.TrimSpace(string(decoded))
+		if path == "" {
+			return true
+		}
+		info, err := os.Stat(path)
+		return err != nil || !info.Mode().IsRegular() || info.Size() <= 0
+	}
+	return false
+}
+
 // ApplySignalEdit resolves the target row, updates its body/metadata, and
 // bumps signal_sync_state edit provenance inside one SQLite write transaction.
 func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
@@ -1484,12 +1514,22 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 		if p.EditedAtMS == st.LiveEditedAtMS && (target.Edited || st.EditCount > 0) {
 			updated := *target
 			changed := false
+			if p.MentionsMe && !updated.MentionsMe {
+				updated.MentionsMe = true
+				changed = true
+			}
 			if strings.TrimSpace(updated.ReplyToID) == "" && strings.TrimSpace(p.ReplyToID) != "" {
 				updated.ReplyToID = strings.TrimSpace(p.ReplyToID)
 				changed = true
 			}
-			if strings.TrimSpace(updated.MediaID) == "" && strings.TrimSpace(p.MediaID) != "" {
-				updated.MediaID = strings.TrimSpace(p.MediaID)
+			if trimmedMedia := strings.TrimSpace(p.MediaID); trimmedMedia != "" &&
+				strings.TrimSpace(updated.MediaID) != trimmedMedia &&
+				signalMediaNeedsRepair(updated.MediaID, p.IsReadableMedia) {
+				updated.MediaID = trimmedMedia
+				if trimmedMime := strings.TrimSpace(p.MimeType); trimmedMime != "" {
+					updated.MimeType = trimmedMime
+				}
+				updated.DecryptionKey = ""
 				changed = true
 			}
 			if strings.TrimSpace(updated.MimeType) == "" && strings.TrimSpace(p.MimeType) != "" {
@@ -1755,7 +1795,7 @@ func isSignalMediaPlaceholderBody(body string) bool {
 	}
 }
 
-func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncState, desktopBody string, desktopEditBodies []string) bool {
+func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncState, desktopBody string, desktopEditBodies []string, desktopBodySynthesized bool) bool {
 	if existing == nil {
 		return false
 	}
@@ -1763,7 +1803,7 @@ func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncStat
 	if trimmedExisting == "" {
 		return true
 	}
-	if trimmedExisting == strings.TrimSpace(desktopBody) {
+	if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
 		return true
 	}
 	for _, histBody := range desktopEditBodies {
@@ -1774,7 +1814,9 @@ func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncStat
 	if existingState != nil && existingState.BodySynthesizedKnown {
 		return existingState.BodySynthesized
 	}
-	return isSignalMediaPlaceholderBody(trimmedExisting)
+	aliasHasEdit := existing.Edited ||
+		(existingState != nil && (existingState.EditCount > 0 || existingState.LiveEditedAtMS > 0))
+	return !aliasHasEdit && desktopBodySynthesized && isSignalMediaPlaceholderBody(trimmedExisting)
 }
 
 // ReconcileSignalDesktopMessage atomically checks for existing local/canonical
@@ -1862,16 +1904,19 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 			hasDesktopAttachment := strings.HasPrefix(effectiveDesktopMedia, "signallocal:")
 			sameDesktopAttachment := hasDesktopAttachment &&
 				strings.TrimSpace(existing.MediaID) == effectiveDesktopMedia
+			desktopBodySynthesized := initialState != nil && initialState.BodySynthesizedKnown && initialState.BodySynthesized
 			emptyRefForAttachment := hasDesktopAttachment &&
 				strings.TrimSpace(existing.MediaID) == "" &&
-				emptyRefBodyMatchesDesktop(existing, existingState, msg.Body, opts.DesktopEditBodies)
+				emptyRefBodyMatchesDesktop(existing, existingState, msg.Body, opts.DesktopEditBodies, desktopBodySynthesized)
 			if canonical != nil {
 				if !sameDesktopAttachment && !emptyRefForAttachment {
 					// Never fold or delete an unverified legacy signal:local row when
 					// a canonical sent row already exists; it may be a receive-time collision.
 					existing = nil
 				}
-			} else if !sameDesktopAttachment && !emptyRefForAttachment && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
+			} else if !sameDesktopAttachment && !emptyRefForAttachment &&
+				((hasDesktopAttachment && strings.TrimSpace(existing.MediaID) == "") ||
+					(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body))) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.
 				verifiedID := signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS)

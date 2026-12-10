@@ -435,9 +435,30 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewMessageRepository: %v", err)
 		}
-		if err := repo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-edit-ts", edit.expected, edit.next); err != nil {
-			t.Fatalf("ApplyOutboundEdit(%s->%s): %v", edit.expected, edit.next, err)
+		if err := repo.ApplyOutboundEditWithAcceptedAt(context.Background(), signalAccountID, convoID, "local-edit-ts", edit.expected, edit.next, edit.at); err != nil {
+			t.Fatalf("ApplyOutboundEditWithAcceptedAt(%s->%s): %v", edit.expected, edit.next, err)
 		}
+	}
+
+	// Pre-upgrade v2 edit stamped only with skewed local completion time (edit_accepted_at_ms IS NULL)
+	// must project editedAtMS=0 so a newer linked-device edit with an earlier timestamp still applies.
+	const sentTSPre = sentTS + 10000
+	const tsPreLocalAhead = sentTSPre + 5000
+	const tsLinkedNewer = sentTSPre + 1000
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-edit", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-edit", RequestID: "req-pre-upgrade-edit",
+			RemoteID: fmt.Sprintf("%d", sentTSPre), Body: "A",
+		},
+	)
+	preRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreLocalAhead) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(pre-upgrade): %v", err)
+	}
+	if err := preRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-edit", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(pre-upgrade): %v", err)
 	}
 
 	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
@@ -461,6 +482,19 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 	afterStale, _ := legacy.GetMessageByID(canonID)
 	if afterStale == nil || afterStale.Body != "C" {
 		t.Fatalf("projected row overwritten by stale edit = %+v, want C", afterStale)
+	}
+
+	// Pre-upgrade v2 edit forwarded editedAtMS=0, so linked-device edit C at tsLinkedNewer < tsPreLocalAhead applies.
+	preCanonID := fmt.Sprintf("signal:%d", sentTSPre)
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSPre,
+		Body: "C", EditedAtMS: tsLinkedNewer, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(newer linked after pre-upgrade v2): %v", err)
+	}
+	afterLinked, _ := legacy.GetMessageByID(preCanonID)
+	if afterLinked == nil || afterLinked.Body != "C" || !afterLinked.Edited {
+		t.Fatalf("pre-upgrade v2 edited row after newer linked edit = %+v, want C", afterLinked)
 	}
 }
 

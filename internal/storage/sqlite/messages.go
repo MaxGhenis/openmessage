@@ -53,6 +53,7 @@ type Message struct {
 	Body             string
 	ReplyToRemoteID  *string
 	LegacySendStatus *string
+	EditAcceptedAtMS *int64
 	State            MessageState
 	OccurredAtMS     int64
 	CreatedAtMS      int64
@@ -627,11 +628,12 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			edit_accepted_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -643,6 +645,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		nullablePositiveInt64(message.EditAcceptedAtMS),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -857,17 +860,25 @@ func (r *MessageRepository) upsertMessage(
 			body,
 			reply_to_remote_id,
 			legacy_send_status,
+			edit_accepted_at_ms,
 			state,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = excluded.legacy_send_status,
+			edit_accepted_at_ms = COALESCE(
+				excluded.edit_accepted_at_ms,
+				CASE
+					WHEN messages.body IS NOT excluded.body OR messages.state IS NOT excluded.state THEN NULL
+					ELSE messages.edit_accepted_at_ms
+				END
+			),
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
@@ -878,6 +889,7 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.body IS NOT excluded.body
 			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
+			OR (excluded.edit_accepted_at_ms IS NOT NULL AND messages.edit_accepted_at_ms IS NOT excluded.edit_accepted_at_ms)
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
 		  )
@@ -891,6 +903,7 @@ func (r *MessageRepository) upsertMessage(
 		message.Body,
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
+		nullablePositiveInt64(message.EditAcceptedAtMS),
 		message.State,
 		message.OccurredAtMS,
 		nowMS,
@@ -1026,6 +1039,7 @@ const messageColumns = `
 	body,
 	reply_to_remote_id,
 	legacy_send_status,
+	edit_accepted_at_ms,
 	state,
 	occurred_at_ms,
 	created_at_ms,
@@ -1041,6 +1055,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.body,
 	` + alias + `.reply_to_remote_id,
 	` + alias + `.legacy_send_status,
+	` + alias + `.edit_accepted_at_ms,
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
@@ -1059,6 +1074,7 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.Body,
 		&message.ReplyToRemoteID,
 		&message.LegacySendStatus,
+		&message.EditAcceptedAtMS,
 		&message.State,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
@@ -1086,6 +1102,14 @@ func nullableTrimmedString(value *string) *string {
 		return nil
 	}
 	return &trimmed
+}
+
+func nullablePositiveInt64(value *int64) *int64 {
+	if value == nil || *value <= 0 {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 func optionalStringEqual(left, right *string) bool {

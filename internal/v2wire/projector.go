@@ -304,8 +304,8 @@ func (p *Projector) projectMessageRow(
 		}
 	} else {
 		var editedAtMS int64
-		if message.State == sqlite.MessageStateEdited {
-			editedAtMS = message.UpdatedAtMS
+		if message.State == sqlite.MessageStateEdited && message.EditAcceptedAtMS != nil && *message.EditAcceptedAtMS > 0 {
+			editedAtMS = *message.EditAcceptedAtMS
 		}
 		if err := p.Legacy.RecordOutgoingMessageWithEditTimestamp(legacyMessage, "", editedAtMS); err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)

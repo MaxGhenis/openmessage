@@ -287,38 +287,52 @@ func (s *Store) EditMessageWithTimestamp(messageID, body string, editedAtMS int6
 		if err := tx.QueryRow(`SELECT body, edited, source_platform FROM messages WHERE message_id = ?`, messageID).Scan(&prevBody, &prevEditedInt, &sourcePlatform); err != nil {
 			return false, err
 		}
-		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
-			return false, err
-		}
 		if sourcePlatform == "signal" {
 			st, err := getSignalSyncStateTx(tx, messageID)
 			if err != nil {
 				return false, err
 			}
-			alreadyCounted := (prevEditedInt != 0 || st.EditCount > 0 || st.LiveEditedAtMS > 0) &&
-				strings.TrimSpace(prevBody) == strings.TrimSpace(body)
-			if !alreadyCounted {
+			staleSignalEdit := editedAtMS > 0 && st.LiveEditedAtMS > 0 && editedAtMS < st.LiveEditedAtMS
+			if staleSignalEdit {
+				if prevEditedInt == 0 {
+					if _, err := tx.Exec(`UPDATE messages SET edited = 1 WHERE message_id = ?`, messageID); err != nil {
+						return false, err
+					}
+				}
 				st.EditCount++
-			}
-			if editedAtMS > 0 {
-				if editedAtMS > st.LiveEditedAtMS {
-					st.LiveEditedAtMS = editedAtMS
-				}
 			} else {
-				editedAt := time.Now().UnixMilli()
-				if editedAt <= st.LiveEditedAtMS {
-					editedAt = st.LiveEditedAtMS + 1
+				if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+					return false, err
 				}
-				st.LiveEditedAtMS = editedAt
+				alreadyCounted := (prevEditedInt != 0 || st.EditCount > 0 || st.LiveEditedAtMS > 0) &&
+					strings.TrimSpace(prevBody) == strings.TrimSpace(body)
+				if !alreadyCounted {
+					st.EditCount++
+				}
+				if editedAtMS > 0 {
+					if editedAtMS > st.LiveEditedAtMS {
+						st.LiveEditedAtMS = editedAtMS
+					}
+				} else {
+					editedAt := time.Now().UnixMilli()
+					if editedAt <= st.LiveEditedAtMS {
+						editedAt = st.LiveEditedAtMS + 1
+					}
+					st.LiveEditedAtMS = editedAt
+				}
+				st.BodySynthesized = false
+				st.BodySynthesizedKnown = true
 			}
-			st.BodySynthesized = false
-			st.BodySynthesizedKnown = true
 			if _, ok := parseSignalTimestampMessageID(messageID); ok {
 				st.SentAtVerified = true
 			}
 			if err := upsertSignalSyncStateTx(tx, st); err != nil {
 				return false, err
 			}
+			return true, nil
+		}
+		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+			return false, err
 		}
 		return true, nil
 	}); err != nil {
@@ -407,8 +421,12 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 	if err := s.EditMessageWithTimestamp(target.MessageID, newBody, editedAtMS); err != nil {
 		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
 	}
-	target.Body = newBody
-	target.Edited = true
+	if updatedTarget, loadErr := s.GetMessageByID(target.MessageID); loadErr == nil && updatedTarget != nil {
+		target = updatedTarget
+	} else {
+		target.Body = newBody
+		target.Edited = true
+	}
 	if params.OnMessagesChange != nil {
 		params.OnMessagesChange(target.ConversationID)
 	}

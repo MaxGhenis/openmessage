@@ -190,19 +190,39 @@ func (r *MessageRepository) ApplyOutboundEdit(
 	expectedBody string,
 	body string,
 ) error {
+	return r.ApplyOutboundEditWithAcceptedAt(ctx, accountID, conversationID, messageID, expectedBody, body, 0)
+}
+
+// ApplyOutboundEditWithAcceptedAt behaves like ApplyOutboundEdit while also
+// recording acceptedAtMS when the transport supplied a platform-accepted edit
+// timestamp (for example Signal AcceptedAt) and clearing it otherwise.
+func (r *MessageRepository) ApplyOutboundEditWithAcceptedAt(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	messageID string,
+	expectedBody string,
+	body string,
+	acceptedAtMS int64,
+) error {
 	nowMS, err := r.nowMS("apply outbound edit")
 	if err != nil {
 		return err
 	}
+	var acceptedAtArg *int64
+	if acceptedAtMS > 0 {
+		copied := acceptedAtMS
+		acceptedAtArg = &copied
+	}
 	result, err := r.store.db.ExecContext(ctx, `
 		UPDATE messages
-		SET body = ?, state = 'edited', updated_at_ms = MAX(updated_at_ms, ?)
+		SET body = ?, state = 'edited', edit_accepted_at_ms = ?, updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE message_id = ?
 		  AND account_id = ?
 		  AND conversation_id = ?
 		  AND state != 'deleted'
 		  AND body = ?
-	`, body, nowMS, messageID, accountID, conversationID, expectedBody)
+	`, body, acceptedAtArg, nowMS, messageID, accountID, conversationID, expectedBody)
 	if err != nil {
 		return fmt.Errorf("apply outbound edit to message %q: %w", messageID, err)
 	}

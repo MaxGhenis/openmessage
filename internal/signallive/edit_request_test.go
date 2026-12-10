@@ -539,4 +539,77 @@ func TestSignalEditTimestampAndFoldedReactionReplyResolution(t *testing.T) {
 	if afterNewer2 == nil || !strings.Contains(afterNewer2.Reactions, "😂") {
 		t.Fatalf("newer reaction after remove2 not stored: %+v", afterNewer2)
 	}
+
+	// 6. Delayed web EditMessage does not clobber newer linked-device edit C that landed mid-RPC.
+	const raceTS = int64(1700100020000)
+	const raceEditTSB = raceTS + 500
+	const raceEditTSC = raceTS + 1000
+	raceCanonID := fmt.Sprintf("signal:%d", raceTS)
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID: raceCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+		Body: "A", TimestampMS: raceTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", raceTS),
+	}, ""); err != nil {
+		t.Fatalf("seed raceCanonID: %v", err)
+	}
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "send" {
+			if _, err := store.ApplySignalEdit(db.SignalEditParams{
+				ConversationID: convoID, TargetTimestamp: raceTS, TargetAuthor: "+15551230000",
+				Body: "C", EditedAtMS: raceEditTSC, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			}); err != nil {
+				t.Fatalf("concurrent linked edit C: %v", err)
+			}
+			return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`, raceEditTSB)), nil
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	editedResp, err := b.EditMessage(convoID, raceCanonID, "B")
+	if err != nil {
+		t.Fatalf("EditMessage(delayed B): %v", err)
+	}
+	if editedResp == nil || editedResp.Body != "C" {
+		t.Fatalf("EditMessage(delayed B) returned %+v, want newer body C", editedResp)
+	}
+	gotRace, _ := store.GetMessageByID(raceCanonID)
+	if gotRace == nil || gotRace.Body != "C" {
+		t.Fatalf("stored row after delayed B = %+v, want C", gotRace)
+	}
+
+	// 7. Equal-ts live edit sets MentionsMe and replaces dead signallocal: ref with signalatt:.
+	const eqGroupID = "signal-group:eq-repair-group"
+	const eqTS = int64(1700100030000)
+	const eqEditTS = eqTS + 500
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: eqGroupID, Name: "Group", IsGroup: true, LastMessageTS: eqTS, SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(group): %v", err)
+	}
+	eqMsgID := fmt.Sprintf("signal:%d", eqTS)
+	if _, _, err := store.ReconcileSignalDesktopMessage(&db.Message{
+		MessageID: eqMsgID, ConversationID: eqGroupID, SenderName: "Peer", SenderNumber: "+15551234567",
+		Body: "hello @me", TimestampMS: eqTS, Status: "received", Edited: true,
+		MediaID: encodeSignalLocalAttachmentRef(filepath.Join(t.TempDir(), "deleted.jpg")), MimeType: "image/jpeg",
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", eqTS),
+	}, true, &db.SignalSyncState{
+		EditCount: 1, LiveEditedAtMS: eqEditTS, SentAtVerified: true, BodySynthesizedKnown: true,
+	}, nil); err != nil {
+		t.Fatalf("seed eqMsgID: %v", err)
+	}
+	if err := b.applySignalEdit(eqGroupID, eqTS, "+15551234567", &signalDataMessage{
+		Timestamp: eqEditTS,
+		Message:   "hello @me",
+		Mentions:  []signalMention{{Number: "+15551230000"}},
+		Attachments: []signalAttachment{{
+			ID:          "att-eq-live",
+			ContentType: "image/png",
+		}},
+	}, "+15551230000", eqEditTS); err != nil {
+		t.Fatalf("applySignalEdit(equal ts repair): %v", err)
+	}
+	gotEq, _ := store.GetMessageByID(eqMsgID)
+	if gotEq == nil || !gotEq.MentionsMe || gotEq.MediaID != "signalatt:att-eq-live" || gotEq.MimeType != "image/png" {
+		t.Fatalf("after equal-ts applySignalEdit = %+v, want MentionsMe=true MediaID=signalatt:att-eq-live", gotEq)
+	}
 }
