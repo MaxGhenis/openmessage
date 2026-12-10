@@ -10917,6 +10917,7 @@ body::after {
 
   function markConnectivityIssue() {
     networkIssueDetected = true;
+    updateQueuedSendPlatformReadiness();
     setConnectionState();
     autoResize();
   }
@@ -11569,19 +11570,47 @@ body::after {
     return false;
   }
 
-  function queuedSendCanFlush(item) {
-    return item
-      && item.status === 'pending'
-      && !item.wait_for_reconnect
-      && Number(item.next_attempt_at || 0) <= Date.now()
-      && platformReadyForQueuedSend(item.platform);
+  function queuedSendEarlierBlockingItem(item) {
+    if (!item || !item.conversation_id) return null;
+    const index = pendingSendQueue.findIndex(candidate => candidate && candidate.id === item.id);
+    if (index <= 0) return null;
+    for (let i = 0; i < index; i += 1) {
+      const earlier = pendingSendQueue[i];
+      if (!earlier || earlier.conversation_id !== item.conversation_id) continue;
+      if (earlier.status === 'pending' || earlier.status === 'sending') {
+        return earlier;
+      }
+    }
+    return null;
   }
 
-  function resetQueuedSendsWaitingForReconnect(platform) {
+  function queuedSendCanFlush(item) {
+    if (
+      !item
+      || item.status !== 'pending'
+      || !platformReadyForQueuedSend(item.platform)
+      || Number(item.next_attempt_at || 0) > Date.now()
+    ) {
+      return false;
+    }
+    if (item.wait_for_reconnect && Number(item.next_attempt_at || 0) <= 0) {
+      return false;
+    }
+    return !queuedSendEarlierBlockingItem(item);
+  }
+
+  function resetQueuedSendsWaitingForReconnect(platform, { onlyDue = false } = {}) {
     let changed = false;
     let activeConversationChanged = false;
+    const now = Date.now();
     pendingSendQueue.forEach(item => {
       if (item.platform !== platform || !item.wait_for_reconnect || item.status !== 'pending') return;
+      if (onlyDue) {
+        const nextAttemptAt = Number(item.next_attempt_at || 0);
+        const isDue = nextAttemptAt > 0 && nextAttemptAt <= now;
+        const unscheduledWithinLimit = nextAttemptAt <= 0 && Number(item.attempts || 0) <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+        if (!isDue && !unscheduledWithinLimit) return;
+      }
       item.wait_for_reconnect = false;
       item.next_attempt_at = 0;
       changed = true;
@@ -11604,8 +11633,11 @@ body::after {
     };
     let changed = false;
     Object.keys(next).forEach(platform => {
-      if (next[platform] && !queuedSendPlatformReady[platform]) {
+      if (!next[platform]) return;
+      if (!queuedSendPlatformReady[platform]) {
         changed = resetQueuedSendsWaitingForReconnect(platform) || changed;
+      } else {
+        changed = resetQueuedSendsWaitingForReconnect(platform, { onlyDue: true }) || changed;
       }
     });
     queuedSendPlatformReady = next;
@@ -11627,6 +11659,26 @@ body::after {
       return 'Message queued. Re-pair Google Messages to send it.';
     }
     return `Message queued. It will send when ${label} reconnects.`;
+  }
+
+  function queuedSendWaitingFeedback(item) {
+    if (!item) return '';
+    if (browserIsOffline() || !platformReadyForQueuedSend(item.platform) || item.wait_for_reconnect) {
+      return queuedSendWaitingMessage(item);
+    }
+    if (Number(item.next_attempt_at || 0) > Date.now()) {
+      return 'Message queued. Retrying automatically.';
+    }
+    const blocker = queuedSendEarlierBlockingItem(item);
+    if (blocker) {
+      if (blocker.wait_for_reconnect || !platformReadyForQueuedSend(blocker.platform)) {
+        return queuedSendWaitingMessage(blocker);
+      }
+      if (Number(blocker.next_attempt_at || 0) > Date.now()) {
+        return 'Message queued behind an earlier message that is retrying.';
+      }
+    }
+    return '';
   }
 
   const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
@@ -11735,7 +11787,12 @@ body::after {
         const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
         if (!item) break;
         attemptedIDs.add(item.id);
-        updateQueuedSend(item.id, { status: 'sending', last_error: '' });
+        updateQueuedSend(item.id, {
+          status: 'sending',
+          wait_for_reconnect: false,
+          next_attempt_at: 0,
+          last_error: '',
+        });
         try {
           const acceptedMessageID = await sendQueuedItem(item);
           await removeQueuedSend(item.id, { preserveVisible: true, acceptedMessageID });
@@ -11744,8 +11801,9 @@ body::after {
         } catch (err) {
           const attempts = Number(item.attempts || 0) + 1;
           const retryable = queuedSendErrorIsRetryable(err);
-          const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
-          const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
+          const platformReady = platformReadyForQueuedSend(item.platform);
+          const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReady);
+          const canTimedRetry = retryable && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS && (!requiresReconnect || platformReady);
           const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
           const keepPending = requiresReconnect || canTimedRetry;
           const message = requiresReconnect
@@ -11794,11 +11852,18 @@ body::after {
     }
     if (pendingSendQueue.some(queuedSendCanFlush)) {
       scheduleQueuedSendFlush(0);
-    } else if (pendingSendQueue.some(item => item.status === 'pending' && item.next_attempt_at > Date.now())) {
-      const nextAttempt = Math.min(...pendingSendQueue
-        .filter(item => item.status === 'pending' && item.next_attempt_at > Date.now())
-        .map(item => item.next_attempt_at));
-      scheduleQueuedSendFlush(Math.max(500, nextAttempt - Date.now()));
+    } else {
+      const now = Date.now();
+      const pendingWithTimer = pendingSendQueue.filter(item => (
+        item.status === 'pending'
+        && Number(item.next_attempt_at || 0) > now
+        && platformReadyForQueuedSend(item.platform)
+        && !queuedSendEarlierBlockingItem(item)
+      ));
+      if (pendingWithTimer.length) {
+        const nextAttempt = Math.min(...pendingWithTimer.map(item => Number(item.next_attempt_at || 0)));
+        scheduleQueuedSendFlush(Math.max(500, nextAttempt - now));
+      }
     }
   }
 
@@ -11815,7 +11880,10 @@ body::after {
       last_error: '',
     }) || item;
     if (!queuedSendCanFlush(updated)) {
-      showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
+      showThreadFeedback(
+        queuedSendWaitingFeedback(updated) || 'Message queued behind an earlier message in this conversation.',
+        'send',
+      );
       return;
     }
     showThreadFeedback('Retrying message...', 'send');
@@ -14596,9 +14664,9 @@ body::after {
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
-      if (waitingItem) {
-        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
+      const waitingFeedback = queuedItems.map(queuedSendWaitingFeedback).find(Boolean);
+      if (waitingFeedback) {
+        showThreadFeedback(waitingFeedback, 'send');
       }
     } catch (err) {
       await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
@@ -16454,9 +16522,9 @@ body::after {
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
-	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
-	      if (waitingItem) {
-	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
+	      const waitingFeedback = queuedItems.map(queuedSendWaitingFeedback).find(Boolean);
+	      if (waitingFeedback) {
+	        showThreadFeedback(waitingFeedback, 'send');
 	      }
 
 	      closeComposePopovers({ schedule: false });
@@ -18962,6 +19030,7 @@ body::after {
   async function retryConnection() {
     networkIssueDetected = false;
     browserOnline = browserReportsOnline();
+    updateQueuedSendPlatformReadiness();
     setConnectionState();
     await checkStatus();
     await loadConversations();
@@ -19129,6 +19198,7 @@ body::after {
   window.addEventListener('offline', () => {
     browserOnline = false;
     networkIssueDetected = false;
+    updateQueuedSendPlatformReadiness();
     setConnectionState();
     autoResize();
     showThreadFeedback('Offline. New messages will queue until you are back online.');
@@ -19137,6 +19207,7 @@ body::after {
   window.addEventListener('online', () => {
     browserOnline = true;
     networkIssueDetected = false;
+    updateQueuedSendPlatformReadiness();
     setConnectionState();
     autoResize();
     checkStatus();
