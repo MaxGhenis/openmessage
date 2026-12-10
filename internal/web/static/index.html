@@ -1688,65 +1688,172 @@ html, body {
 .msg-image-fullscreen {
   position: fixed;
   inset: 0;
-  z-index: 100;
-  background: rgba(0,0,0,0.9);
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  border: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  background: transparent;
+  color: #fff;
+}
+
+.msg-image-fullscreen:not([open]),
+.msg-image-fullscreen [hidden] {
+  display: none;
+}
+
+.msg-image-fullscreen::backdrop {
+  background: rgba(15, 14, 13, 0.95);
+}
+
+.fullscreen-toolbar {
   display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: zoom-out;
+  justify-content: space-between;
 }
 
-.msg-image-fullscreen img {
-  max-width: 90vw;
-  max-height: 90vh;
-  object-fit: contain;
-  border-radius: var(--radius-md);
+.fullscreen-counter {
+  padding-inline: 10px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  color: #e6e1dd;
 }
 
-.msg-image-fullscreen video {
-  max-width: 90vw;
-  max-height: 90vh;
-  object-fit: contain;
-  border-radius: var(--radius-md);
-}
-
-.msg-image-fullscreen .fullscreen-close,
-.msg-image-fullscreen .fullscreen-download {
-  position: absolute;
-  top: 20px;
-  width: 40px;
-  height: 40px;
+.fullscreen-actions {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.fullscreen-control {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 50%;
+  background: rgba(24, 22, 20, 0.86);
   color: #fff;
   cursor: pointer;
-  opacity: 0.85;
-  transition: opacity 0.15s, background 0.15s;
 }
 
-.msg-image-fullscreen .fullscreen-close {
-  right: 24px;
-  font-size: 28px;
+.fullscreen-control:hover:not(:disabled) {
+  background: #403b35;
+}
+
+.fullscreen-control:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 3px;
+}
+
+.fullscreen-control:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.fullscreen-control svg {
+  width: 22px;
+  height: 22px;
+  pointer-events: none;
+}
+
+.fullscreen-close {
+  font-size: 26px;
   line-height: 1;
 }
 
-.msg-image-fullscreen .fullscreen-download {
-  right: 76px;
+.fullscreen-stage {
+  position: relative;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(8px, 2vw, 24px);
+  touch-action: pan-y pinch-zoom;
 }
 
-.msg-image-fullscreen .fullscreen-download svg {
-  width: 18px;
-  height: 18px;
+.fullscreen-stage.is-carousel {
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
 }
 
-.msg-image-fullscreen .fullscreen-close:hover,
-.msg-image-fullscreen .fullscreen-download:hover {
-  opacity: 1;
-  background: rgba(0, 0, 0, 0.72);
+.fullscreen-frame {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-column: 1;
+  grid-row: 1;
+  place-items: center;
+  overflow: hidden;
+}
+
+.is-carousel .fullscreen-frame { grid-column: 2; }
+
+.fullscreen-frame img,
+.fullscreen-frame video {
+  grid-area: 1 / 1;
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+}
+
+.fullscreen-frame img {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.fullscreen-prev, .fullscreen-next {
+  z-index: 1;
+  grid-row: 1;
+}
+
+.fullscreen-prev { grid-column: 1; }
+.fullscreen-next { grid-column: 3; justify-self: end; }
+
+.fullscreen-error {
+  grid-area: 1 / 1;
+  z-index: 1;
+  padding: 12px;
+  color: #e6e1dd;
+  text-align: center;
+}
+
+.fullscreen-caption {
+  justify-self: center;
+  max-width: min(100%, 65ch);
+  max-height: min(6em, 20vh);
+  margin: 0;
+  padding: 6px 12px;
+  overflow: auto;
+  color: #eee9e3;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .fullscreen-stage.is-carousel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .is-carousel .fullscreen-frame, .fullscreen-prev, .fullscreen-next {
+    grid-column: 1;
+  }
+
+  .fullscreen-prev { justify-self: start; }
 }
 
 /* ─── Reactions ─── */
@@ -2924,11 +3031,6 @@ body::after {
   /* Send button icon color */
   .send-btn svg {
     color: #ffffff;
-  }
-
-  /* Fullscreen overlay slightly lighter backdrop */
-  .msg-image-fullscreen {
-    background: rgba(0, 0, 0, 0.75);
   }
 
   /* Reaction pill background uses a light surface */
@@ -11277,7 +11379,7 @@ body::after {
     if (!url) return false;
     const overlay = document.querySelector('.msg-image-fullscreen');
     if (!overlay) return false;
-    return overlay.dataset.sourceBlobUrl === url || overlay.dataset.downloadBlobUrl === url;
+    return overlay._mediaBlobURLs.has(url);
   }
 
   function rememberPendingSendObjectURL(id, blob) {
@@ -12207,6 +12309,7 @@ body::after {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      closeFullscreenOverlay(document.querySelector('.msg-image-fullscreen'));
       rememberEditedComposeText(previousConvoId);
     }
     activeConvoId = convo.ConversationID;
@@ -13164,7 +13267,7 @@ body::after {
         const fsDownloadSrcAttr = downloadInfo.canDownload ? escapeHtml(mediaSrc) : '';
         html += `<div class="msg-media">`;
         html += `<div class="msg-media-loading" data-msg-id="${escapeHtml(msgID)}" data-kind="image"><div class="spinner"></div><span class="msg-media-loading-text">Fetching image...</span></div>`;
-        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" alt="Image" loading="lazy" decoding="async" tabindex="0" role="button" aria-label="View image fullscreen">`;
+        html += `<img src="${escapeHtml(mediaSrc)}" data-media-src="${escapeHtml(mediaSrc)}" data-download-src="${fsDownloadSrcAttr}" data-download-filename="${escapeHtml(downloadInfo.filename)}" alt="Image" loading="lazy" decoding="async" tabindex="0" role="button" aria-label="Open photo viewer">`;
         html += `</div>`;
       } else if (hasMediaID && isAudio && mediaSrc) {
         html += `<div class="msg-media">`;
@@ -13327,6 +13430,8 @@ body::after {
           downloadSrc: currentInfo.canDownload ? currentInfo.src : (fullscreenTriggerEl.dataset.downloadSrc || ''),
           filename: currentInfo.filename || fullscreenTriggerEl.dataset.downloadFilename || '',
           loop: fsKind === 'video' && fullscreenTriggerEl.classList.contains('msg-gif-video'),
+          message: currentMsg,
+          trigger: fullscreenTriggerEl,
         });
       };
       fullscreenTriggerEl.addEventListener('click', openTriggeredFullscreen);
@@ -18289,6 +18394,8 @@ body::after {
                 downloadSrc: info.canDownload ? info.src : '',
                 filename: info.filename,
                 loop: !!(activeMediaEl && activeMediaEl.classList.contains('msg-gif-video')),
+                message,
+                trigger: activeMediaEl,
               });
             }
             return;
@@ -18472,88 +18579,185 @@ body::after {
 
   // ─── Fullscreen Media Viewer ───
   function closeFullscreenOverlay(overlay) {
-    if (!overlay) return;
-    const vid = overlay.querySelector('video');
-    if (vid) vid.pause();
-    const sourceBlob = overlay.dataset.sourceBlobUrl || '';
-    const downloadBlob = overlay.dataset.downloadBlobUrl || '';
+    if (!overlay || !overlay.isConnected) return;
+    overlay.querySelector('video')?.pause();
+    overlay.close();
     overlay.remove();
-    [sourceBlob, downloadBlob].forEach(url => {
-      if (url && deferredRevokedFullscreenBlobURLs.has(url)) {
-        deferredRevokedFullscreenBlobURLs.delete(url);
-        if (!isFullscreenUsingBlobURL(url) && window.URL?.revokeObjectURL) {
-          URL.revokeObjectURL(url);
-        }
+    for (const url of overlay._mediaBlobURLs) {
+      if (deferredRevokedFullscreenBlobURLs.delete(url)) {
+        URL.revokeObjectURL(url);
       }
-    });
+    }
+    if (overlay._opener?.isConnected) {
+      overlay._opener.focus({ preventScroll: true });
+    }
+  }
+
+  function loadedConversationPhotos(message, selected) {
+    const selectedID = messageIDString(message);
+    if (!selectedID) return [selected];
+    const rendered = new Map(Array.from($messagesArea.querySelectorAll('.msg[data-msg-id]'), row => [row.dataset.msgId, row]));
+    const photos = [];
+    for (const photo of loadedMessages) {
+      if (photo.ConversationID !== message.ConversationID) continue;
+      const id = messageIDString(photo);
+      if (id === selectedID) {
+        photos.push(selected);
+        continue;
+      }
+      const info = messageMediaDownloadInfo(photo, rendered.get(id));
+      if (info.kind !== 'image' || !info.src) continue;
+      photos.push({
+        src: info.src,
+        downloadSrc: info.src,
+        filename: info.filename,
+        caption: forwardableBody(photo),
+      });
+    }
+    return photos.includes(selected) ? photos : [selected];
   }
 
   window.showFullscreen = function(src, type, options = {}) {
+    closeFullscreenOverlay(document.querySelector('.msg-image-fullscreen'));
     closeMessageAndComposePopovers();
-    const overlay = document.createElement('div');
-    overlay.className = 'msg-image-fullscreen';
     const isVideo = type === 'video';
-    const mediaEl = document.createElement(isVideo ? 'video' : 'img');
-    mediaEl.src = src;
-    if (isVideo) {
-      mediaEl.controls = true;
-      mediaEl.autoplay = true;
-      mediaEl.playsInline = true;
-      if (options && options.loop) {
-        mediaEl.loop = true;
-        mediaEl.muted = true;
-      }
-    } else {
-      mediaEl.alt = 'Full size';
-    }
+    const selected = {
+      src,
+      downloadSrc: Object.prototype.hasOwnProperty.call(options, 'downloadSrc') ? options.downloadSrc : src,
+      filename: options.filename,
+      caption: options.message ? forwardableBody(options.message) : '',
+    };
+    const slides = isVideo ? [selected] : loadedConversationPhotos(options.message, selected);
+    let index = slides.indexOf(selected);
 
-    const hasExplicitDownloadSrc = !!(options && Object.prototype.hasOwnProperty.call(options, 'downloadSrc'));
-    const downloadSrc = hasExplicitDownloadSrc ? (options.downloadSrc || '') : src;
-    const downloadFilename = (options && options.filename) ? options.filename : '';
-    if (String(src || '').startsWith('blob:')) {
-      overlay.dataset.sourceBlobUrl = src;
-    }
-    if (String(downloadSrc || '').startsWith('blob:')) {
-      overlay.dataset.downloadBlobUrl = downloadSrc;
-    }
+    const overlay = document.createElement('dialog');
+    overlay.className = 'msg-image-fullscreen';
+    overlay.setAttribute('aria-label', isVideo ? 'Video preview' : 'Photo viewer');
+    overlay._opener = options.trigger || document.activeElement;
+    // Queued attachments can be confirmed while the viewer is open. Keep all
+    // referenced object URLs alive until the gallery closes, not just the current slide.
+    overlay._mediaBlobURLs = new Set(slides.flatMap(slide => [slide.src, slide.downloadSrc])
+      .filter(url => url?.startsWith('blob:')));
+    overlay.innerHTML = `
+      <div class="fullscreen-toolbar">
+        <span class="fullscreen-counter" aria-live="polite"></span>
+        <div class="fullscreen-actions">
+          <button type="button" class="fullscreen-control fullscreen-download" aria-label="Download media" title="Download">${DOWNLOAD_ICON_SVG}</button>
+          <button type="button" class="fullscreen-control fullscreen-close" aria-label="Close fullscreen preview" title="Close" autofocus>×</button>
+        </div>
+      </div>
+      <div class="fullscreen-stage">
+        <button type="button" class="fullscreen-control fullscreen-prev" aria-label="Previous photo" title="Previous photo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg>
+        </button>
+        <div class="fullscreen-frame"></div>
+        <button type="button" class="fullscreen-control fullscreen-next" aria-label="Next photo" title="Next photo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>
+        </button>
+      </div>
+      <p class="fullscreen-caption" hidden></p>
+    `;
 
-    const downloadBtn = document.createElement('button');
-    downloadBtn.type = 'button';
-    downloadBtn.className = 'fullscreen-download';
-    downloadBtn.innerHTML = DOWNLOAD_ICON_SVG;
-    if (downloadSrc) {
-      downloadBtn.title = 'Download';
-      downloadBtn.setAttribute('aria-label', 'Download media');
-      downloadBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        triggerMediaDownload(downloadSrc, downloadFilename, isVideo ? 'video' : 'image');
-      });
-    } else {
-      downloadBtn.disabled = true;
-      downloadBtn.hidden = true;
-      downloadBtn.setAttribute('aria-label', 'Download unavailable');
-    }
+    const stage = overlay.querySelector('.fullscreen-stage');
+    const frame = overlay.querySelector('.fullscreen-frame');
+    const counter = overlay.querySelector('.fullscreen-counter');
+    const caption = overlay.querySelector('.fullscreen-caption');
+    const previous = overlay.querySelector('.fullscreen-prev');
+    const next = overlay.querySelector('.fullscreen-next');
+    const close = overlay.querySelector('.fullscreen-close');
+    const download = overlay.querySelector('.fullscreen-download');
+    const isCarousel = slides.length > 1;
+    stage.classList.toggle('is-carousel', isCarousel);
+    previous.hidden = next.hidden = counter.hidden = !isCarousel;
 
-    const closeButton = document.createElement('button');
-    closeButton.type = 'button';
-    closeButton.className = 'fullscreen-close';
-    closeButton.setAttribute('aria-label', 'Close fullscreen preview');
-    closeButton.textContent = '×';
-
-    overlay.append(mediaEl, downloadBtn, closeButton);
-    overlay.addEventListener('click', (e) => {
+    function renderSlide() {
+      const slide = slides[index];
+      const media = document.createElement(isVideo ? 'video' : 'img');
       if (isVideo) {
-        if (e.target === overlay || e.target === closeButton) {
-          closeFullscreenOverlay(overlay);
-        }
-        return;
+        media.controls = true;
+        media.autoplay = true;
+        media.playsInline = true;
+        media.loop = media.muted = !!options.loop;
+      } else {
+        media.alt = slide.caption || 'Photo';
+        media.draggable = false;
+        media.addEventListener('error', () => {
+          if (!media.isConnected) return;
+          const error = document.createElement('div');
+          error.className = 'fullscreen-error';
+          error.setAttribute('role', 'status');
+          error.textContent = 'Couldn’t load this photo.';
+          frame.replaceChildren(error);
+        }, { once: true });
       }
-      if (e.target !== downloadBtn && !downloadBtn.contains(e.target)) {
+      frame.replaceChildren(media);
+      media.src = slide.src;
+      counter.textContent = `${index + 1} / ${slides.length}`;
+      caption.textContent = slide.caption;
+      caption.hidden = !slide.caption;
+      const focused = document.activeElement;
+      previous.disabled = index === 0;
+      next.disabled = index === slides.length - 1;
+      download.hidden = download.disabled = !slide.downloadSrc;
+      if ([previous, next, download].includes(focused) && focused.disabled) {
+        close.focus();
+      }
+    }
+
+    function move(offset) {
+      const target = index + offset;
+      if (target < 0 || target >= slides.length) return;
+      index = target;
+      renderSlide();
+    }
+
+    previous.addEventListener('click', () => move(-1));
+    next.addEventListener('click', () => move(1));
+    download.addEventListener('click', () => {
+      const slide = slides[index];
+      triggerMediaDownload(slide.downloadSrc, slide.filename, isVideo ? 'video' : 'image');
+    });
+    close.addEventListener('click', () => closeFullscreenOverlay(overlay));
+    overlay.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      closeFullscreenOverlay(overlay);
+    });
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay || e.target === stage || e.target === frame) {
         closeFullscreenOverlay(overlay);
       }
     });
+    overlay.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (!isCarousel || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        move(e.key === 'ArrowLeft' ? -1 : 1);
+      }
+    });
 
+    if (isCarousel) {
+      let startTouch = null;
+      stage.addEventListener('touchstart', (e) => {
+        startTouch = e.touches.length === 1 && !e.target.closest('button') ? e.touches[0] : null;
+      }, { passive: true });
+      stage.addEventListener('touchcancel', () => { startTouch = null; });
+      stage.addEventListener('touchend', (e) => {
+        const endTouch = Array.from(e.changedTouches).find(touch => startTouch?.identifier === touch.identifier);
+        if (!endTouch) return;
+        const x = endTouch.clientX - startTouch.clientX;
+        const y = endTouch.clientY - startTouch.clientY;
+        startTouch = null;
+        if (Math.abs(x) >= 48 && Math.abs(x) > Math.abs(y)) {
+          if (e.cancelable) e.preventDefault();
+          move(x < 0 ? 1 : -1);
+        }
+      });
+    }
+
+    renderSlide();
     document.body.appendChild(overlay);
+    overlay.showModal();
   };
 
   // ─── Keyboard Shortcuts ───
@@ -18579,6 +18783,7 @@ body::after {
 
   // Helper: deselect current conversation and return to empty state
   function deselectConversation() {
+    closeFullscreenOverlay(document.querySelector('.msg-image-fullscreen'));
     const previousConvoId = activeConvoId;
     rememberEditedComposeText(previousConvoId);
     for (const [id, entry] of settlingQueuedSends.entries()) {
@@ -18668,12 +18873,6 @@ body::after {
         return;
       }
       if ($contactsOverlay && $contactsOverlay.classList.contains('show')) { closeContacts(); return; }
-      // Close fullscreen image viewer if open
-      const fullscreen = document.querySelector('.msg-image-fullscreen');
-      if (fullscreen) {
-        closeFullscreenOverlay(fullscreen);
-        return;
-      }
       if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(true); return; }
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
