@@ -184,6 +184,7 @@ func (p *PinnedMediaFile) Close() error {
 type VideoCompatResult struct {
 	Passthrough       bool
 	TransientFallback bool
+	SourceHash        string
 	File              *PinnedMediaFile
 	FilePath          string
 	ETag              string
@@ -200,6 +201,7 @@ type VideoCompatLegacyResolved struct {
 	Size              int64
 	RawData           []byte
 	MIME              string
+	HoldPin           *PinnedMediaFile
 }
 
 type videoCompatRefEntry struct {
@@ -220,6 +222,14 @@ type unlinkedPinGroup struct {
 	remainingRefs int
 }
 
+type legacyRefFlight struct {
+	done     chan struct{}
+	res      VideoCompatLegacyResolved
+	err      error
+	finished bool
+	waiters  int
+}
+
 // VideoCompatCache probes and transcodes incompatible video payloads into a
 // bounded, private on-disk cache of faststart H.264/AAC MP4 files.
 type VideoCompatCache struct {
@@ -233,8 +243,9 @@ type VideoCompatCache struct {
 	initErr   error
 	cleanOnce sync.Once
 
-	group    singleflight.Group
-	refGroup singleflight.Group
+	group      singleflight.Group
+	refMu      sync.Mutex
+	refFlights map[string]*legacyRefFlight
 
 	sem         chan struct{}
 	queuedJobs  atomic.Int32
@@ -296,6 +307,20 @@ func (c *VideoCompatCache) MaxInputBytes() int64 {
 		return messaging.DefaultMaxMediaBytes
 	}
 	return c.maxInputBytes
+}
+
+// SetMaxInputBytesForTest overrides the input size cap in unit tests.
+func (c *VideoCompatCache) SetMaxInputBytesForTest(n int64) {
+	if c != nil && n > 0 {
+		c.maxInputBytes = n
+	}
+}
+
+// SetMaxCacheBytesForTest overrides the total disk budget in unit tests.
+func (c *VideoCompatCache) SetMaxCacheBytesForTest(n int64) {
+	if c != nil && n > 0 {
+		c.maxBytes = n
+	}
 }
 
 // HasVideoTranscoder reports whether ffmpeg with libx264 encoding is available.
@@ -1421,6 +1446,7 @@ func (c *VideoCompatCache) openCachedOrig(sourceHash, mime string) (VideoCompatR
 		}
 		return VideoCompatResult{
 			Passthrough: true,
+			SourceHash:  sourceHash,
 			File:        pinned,
 			FilePath:    filepath.Join(dir, baseName),
 			ETag:        sourceHash,
@@ -1485,13 +1511,27 @@ func (c *VideoCompatCache) publishCacheTempFile(
 	expectedSize int64,
 	verifyExistingHash bool,
 ) (bool, error) {
+	reused, _, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, finalBase, expectedHash, expectedSize, verifyExistingHash, false)
+	return reused, err
+}
+
+func (c *VideoCompatCache) publishAndPinCacheTempFile(
+	cacheDir, tmpPath, finalBase, expectedHash string,
+	expectedSize int64,
+	verifyExistingHash bool,
+	pinResult bool,
+) (reused bool, pinned *PinnedMediaFile, err error) {
 	var preInfo os.FileInfo
 	var prePinned *PinnedMediaFile
 	var preHashMatched bool
 	if verifyExistingHash {
 		preInfo, prePinned, preHashMatched = c.pinAndMatchSHA256(cacheDir, finalBase, expectedHash, expectedSize)
 		if prePinned != nil {
-			defer prePinned.Close()
+			defer func() {
+				if prePinned != nil {
+					_ = prePinned.Close()
+				}
+			}()
 		}
 	}
 
@@ -1500,34 +1540,55 @@ func (c *VideoCompatCache) publishCacheTempFile(
 
 	if verifyExistingHash {
 		if preHashMatched {
-			if f, curInfo, err := openRegularNoSymlink(cacheDir, finalBase); err == nil {
+			if f, curInfo, openErr := openRegularNoSymlink(cacheDir, finalBase); openErr == nil {
 				_ = f.Close()
 				if os.SameFile(preInfo, curInfo) && curInfo.Size() == expectedSize {
 					_ = os.Remove(tmpPath)
-					return true, nil
+					if pinResult && prePinned != nil {
+						if _, seekErr := prePinned.Seek(0, io.SeekStart); seekErr == nil {
+							pinned = prePinned
+							prePinned = nil
+						}
+					}
+					return true, pinned, nil
 				}
 			}
 		}
-	} else if f, info, err := openRegularNoSymlink(cacheDir, finalBase); err == nil {
-		_ = f.Close()
+	} else if f, info, openErr := openRegularNoSymlink(cacheDir, finalBase); openErr == nil {
 		if info.Size() == expectedSize {
 			_ = os.Remove(tmpPath)
-			return true, nil
+			if pinResult {
+				if p, ok := c.pinFileIfSameFile(cacheDir, finalBase, f, info); ok {
+					pinned = p
+					return true, pinned, nil
+				}
+			} else {
+				_ = f.Close()
+			}
+			return true, nil, nil
 		}
+		_ = f.Close()
 	}
 
 	if err := os.Chmod(tmpPath, videoCompatFileMode); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	finalPath := filepath.Join(cacheDir, finalBase)
 	c.mu.Lock()
 	c.detachLinkedPinsLocked(finalBase, 0)
-	err := os.Rename(tmpPath, finalPath)
+	renameErr := os.Rename(tmpPath, finalPath)
 	c.mu.Unlock()
-	if err != nil {
-		return false, err
+	if renameErr != nil {
+		return false, nil, renameErr
 	}
-	return false, nil
+	if pinResult {
+		if f, info, openErr := openRegularNoSymlink(cacheDir, finalBase); openErr == nil {
+			if p, ok := c.pinFileIfSameFile(cacheDir, finalBase, f, info); ok {
+				pinned = p
+			}
+		}
+	}
+	return false, pinned, nil
 }
 
 func passthroughCacheKey(sourceHash string, mode VideoCompatMode, normMIME string) string {
@@ -1554,64 +1615,87 @@ func (c *VideoCompatCache) markPassthrough(sourceHash string, mode VideoCompatMo
 // StoreLegacyRaw persists verified legacy passthrough video bytes into the bounded
 // disk cache so subsequent HEAD/Range requests do not re-fetch from remote transports.
 func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error {
+	pinned, err := c.StoreLegacyRawPinned(sourceHash, data)
+	if pinned != nil {
+		_ = pinned.Close()
+	}
+	return err
+}
+
+// StoreLegacyRawPinned persists verified legacy passthrough video bytes into the
+// bounded disk cache and returns an open pinned file descriptor held from publish.
+func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) (*PinnedMediaFile, error) {
 	if c == nil || !isValidSHA256Hex(sourceHash) {
-		return fmt.Errorf("invalid source hash")
+		return nil, fmt.Errorf("invalid source hash")
 	}
 	if int64(len(data)) <= 0 || int64(len(data)) > c.maxBytes {
-		return ErrTooLarge
+		return nil, ErrTooLarge
 	}
 	cacheDir, err := c.ensureDir()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	baseName, err := c.origFileName(sourceHash)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, pinned, matched := c.pinAndMatchSHA256(cacheDir, baseName, sourceHash, int64(len(data))); matched {
+		if _, seekErr := pinned.Seek(0, io.SeekStart); seekErr == nil {
+			return pinned, nil
+		}
 		_ = pinned.Close()
-		return nil
 	}
 	if !c.reserveBudget(cacheDir, "", int64(len(data))) {
-		return ErrVideoTranscodeBusy
+		return nil, ErrVideoTranscodeBusy
 	}
 	defer c.releaseReservation(int64(len(data)))
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpPath := tmpOut.Name()
 	defer os.Remove(tmpPath)
 	_ = tmpOut.Chmod(videoCompatFileMode)
 	if _, err := tmpOut.Write(data); err != nil {
 		_ = tmpOut.Close()
-		return err
+		return nil, err
 	}
 	if err := tmpOut.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true); err != nil {
-		return err
+	_, pinned, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true, true)
+	if err != nil {
+		return nil, err
 	}
 	c.pruneCacheDir(cacheDir, baseName)
-	return nil
+	return pinned, nil
 }
 
 // StoreLegacyRawStream spools prefix + rest into the bounded .orig cache up to
 // MaxCacheBytes while reserving cache budget incrementally as the stream grows,
 // returning the computed SHA-256 hash and size, or ErrTooLarge when exceeded.
 func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []byte, rest io.Reader) (sourceHash string, totalSize int64, err error) {
+	sourceHash, totalSize, pinned, err := c.StoreLegacyRawStreamPinned(ctx, prefix, rest)
+	if pinned != nil {
+		_ = pinned.Close()
+	}
+	return sourceHash, totalSize, err
+}
+
+// StoreLegacyRawStreamPinned behaves like StoreLegacyRawStream and returns an
+// open pinned file descriptor held from publish until the caller closes it.
+func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefix []byte, rest io.Reader) (sourceHash string, totalSize int64, pinned *PinnedMediaFile, err error) {
 	if c == nil {
-		return "", 0, fmt.Errorf("video compat cache unavailable")
+		return "", 0, nil, fmt.Errorf("video compat cache unavailable")
 	}
 	cacheDir, err := c.ensureDir()
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 	maxCap := c.MaxCacheBytes()
 	if int64(len(prefix)) > maxCap {
-		return "", 0, ErrTooLarge
+		return "", 0, nil, ErrTooLarge
 	}
 
 	const streamReserveChunk int64 = 8 << 20
@@ -1643,12 +1727,12 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	}
 
 	if err := ensureReserved(int64(len(prefix))); err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 	tmpPath := tmpOut.Name()
 	defer os.Remove(tmpPath)
@@ -1661,7 +1745,7 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 		totalSize += int64(n)
 		if wErr != nil {
 			_ = tmpOut.Close()
-			return "", 0, wErr
+			return "", 0, nil, wErr
 		}
 	}
 	if rest != nil {
@@ -1669,7 +1753,7 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 		for {
 			if err := ctx.Err(); err != nil {
 				_ = tmpOut.Close()
-				return "", 0, err
+				return "", 0, nil, err
 			}
 			maxRead := (maxCap - totalSize) + 1
 			if maxRead > int64(len(buf)) {
@@ -1679,17 +1763,17 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 			if nr > 0 {
 				if totalSize+int64(nr) > maxCap {
 					_ = tmpOut.Close()
-					return "", totalSize + int64(nr), ErrTooLarge
+					return "", totalSize + int64(nr), nil, ErrTooLarge
 				}
 				if resErr := ensureReserved(totalSize + int64(nr)); resErr != nil {
 					_ = tmpOut.Close()
-					return "", 0, resErr
+					return "", 0, nil, resErr
 				}
 				nw, wErr := mw.Write(buf[:nr])
 				totalSize += int64(nw)
 				if wErr != nil {
 					_ = tmpOut.Close()
-					return "", 0, wErr
+					return "", 0, nil, wErr
 				}
 			}
 			if rErr != nil {
@@ -1697,15 +1781,15 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 					break
 				}
 				_ = tmpOut.Close()
-				return "", 0, rErr
+				return "", 0, nil, rErr
 			}
 		}
 	}
 	if closeErr := tmpOut.Close(); closeErr != nil {
-		return "", 0, closeErr
+		return "", 0, nil, closeErr
 	}
 	if totalSize <= 0 {
-		return "", 0, ErrNoVideoStream
+		return "", 0, nil, ErrNoVideoStream
 	}
 	if reserved > totalSize {
 		c.releaseReservation(reserved - totalSize)
@@ -1714,15 +1798,16 @@ func (c *VideoCompatCache) StoreLegacyRawStream(ctx context.Context, prefix []by
 	sourceHash = hex.EncodeToString(h.Sum(nil))
 	baseName, err := c.origFileName(sourceHash)
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
-	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, totalSize, true); err != nil {
-		return "", 0, err
+	_, pinned, err = c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, totalSize, true, true)
+	if err != nil {
+		return "", 0, nil, err
 	}
 	c.releaseReservation(reserved)
 	reserved = 0
 	c.pruneCacheDir(cacheDir, baseName)
-	return sourceHash, totalSize, nil
+	return sourceHash, totalSize, pinned, nil
 }
 
 // LookupLegacyRef checks the bounded in-memory v1 ref index for a previously
@@ -1745,6 +1830,7 @@ func (c *VideoCompatCache) LookupLegacyRef(refKey string, mode VideoCompatMode) 
 		return VideoCompatResult{}, false
 	}
 	if res, hit := c.OpenCached(entry.sourceHash, mode, entry.mime); hit {
+		res.SourceHash = entry.sourceHash
 		return res, true
 	}
 	return VideoCompatResult{}, false
@@ -1809,30 +1895,96 @@ func (c *VideoCompatCache) acquireWorkerSlot(ctx context.Context) (func(), error
 }
 
 // DoLegacyRef coalesces concurrent legacy v1 attachment fetches/transcodes for
-// the same message reference while respecting caller cancellation.
+// the same message reference while respecting caller cancellation and keeping any
+// HoldPin alive until callers finish opening their own pinned descriptors.
 func (c *VideoCompatCache) DoLegacyRef(
 	ctx context.Context,
 	key string,
 	fn func(context.Context) (VideoCompatLegacyResolved, error),
-) (VideoCompatLegacyResolved, error) {
+) (VideoCompatLegacyResolved, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return VideoCompatLegacyResolved{}, err
+		return VideoCompatLegacyResolved{}, func() {}, err
 	}
-	workBase := context.WithoutCancel(ctx)
-	ch := c.refGroup.DoChan(key, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(workBase, videoTranscodeTimeout)
-		defer cancel()
-		return fn(workCtx)
-	})
+	c.refMu.Lock()
+	if c.refFlights == nil {
+		c.refFlights = make(map[string]*legacyRefFlight)
+	}
+	flight, ok := c.refFlights[key]
+	if !ok {
+		flight = &legacyRefFlight{
+			done:    make(chan struct{}),
+			waiters: 1,
+		}
+		c.refFlights[key] = flight
+		go c.runLegacyRefFlight(key, flight, fn)
+	} else {
+		flight.waiters++
+	}
+	c.refMu.Unlock()
+
+	releaseWaiter := func() {
+		var pinToClose *PinnedMediaFile
+		c.refMu.Lock()
+		flight.waiters--
+		if flight.finished && flight.waiters == 0 && flight.res.HoldPin != nil {
+			pinToClose = flight.res.HoldPin
+			flight.res.HoldPin = nil
+		}
+		c.refMu.Unlock()
+		if pinToClose != nil {
+			_ = pinToClose.Close()
+		}
+	}
+
 	select {
 	case <-ctx.Done():
-		return VideoCompatLegacyResolved{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return VideoCompatLegacyResolved{}, res.Err
+		releaseWaiter()
+		return VideoCompatLegacyResolved{}, func() {}, ctx.Err()
+	case <-flight.done:
+		if flight.err != nil {
+			releaseWaiter()
+			return VideoCompatLegacyResolved{}, func() {}, flight.err
 		}
-		return res.Val.(VideoCompatLegacyResolved), nil
+		var releaseOnce sync.Once
+		res := flight.res
+		res.HoldPin = nil
+		return res, func() { releaseOnce.Do(releaseWaiter) }, nil
 	}
+}
+
+func (c *VideoCompatCache) runLegacyRefFlight(
+	key string,
+	flight *legacyRefFlight,
+	fn func(context.Context) (VideoCompatLegacyResolved, error),
+) {
+	workCtx, cancel := context.WithTimeout(context.Background(), videoTranscodeTimeout)
+	defer cancel()
+
+	var (
+		res VideoCompatLegacyResolved
+		err error
+	)
+	defer func() {
+		var pinToClose *PinnedMediaFile
+		c.refMu.Lock()
+		if c.refFlights[key] == flight {
+			delete(c.refFlights, key)
+		}
+		flight.res = res
+		flight.err = err
+		flight.finished = true
+		if (flight.waiters == 0 || err != nil) && flight.res.HoldPin != nil {
+			pinToClose = flight.res.HoldPin
+			flight.res.HoldPin = nil
+		}
+		c.refMu.Unlock()
+		close(flight.done)
+		if pinToClose != nil {
+			_ = pinToClose.Close()
+		}
+	}()
+
+	res, err = fn(workCtx)
 }
 
 // ResolveReader inspects and, if needed, transcodes a video opened via openSource.
@@ -2305,11 +2457,21 @@ func (c *VideoCompatCache) detachLinkedPinsLocked(fileName string, fallbackSize 
 	delete(c.linkedPins, fileName)
 }
 
-func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fileSize int64) bool {
-	if err := os.Remove(filepath.Join(cacheDir, fileName)); err != nil {
-		return false
+var pruneBeforeRemoveHook func(fileName string)
+
+func (c *VideoCompatCache) removeCacheEntryWithPinCheck(cacheDir, fileName string, fileSize int64, allowPinned bool) (removed bool, skippedPinned bool) {
+	if pruneBeforeRemoveHook != nil {
+		pruneBeforeRemoveHook(fileName)
 	}
 	c.mu.Lock()
+	if !allowPinned && len(c.linkedPins[fileName]) > 0 {
+		c.mu.Unlock()
+		return false, true
+	}
+	if err := os.Remove(filepath.Join(cacheDir, fileName)); err != nil {
+		c.mu.Unlock()
+		return false, false
+	}
 	delete(c.hashETags, fileName)
 	for vk, mapped := range c.variantFiles {
 		if mapped == fileName {
@@ -2318,7 +2480,12 @@ func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fil
 	}
 	c.detachLinkedPinsLocked(fileName, fileSize)
 	c.mu.Unlock()
-	return true
+	return true, false
+}
+
+func (c *VideoCompatCache) removeCacheEntryLocked(cacheDir, fileName string, fileSize int64) bool {
+	removed, _ := c.removeCacheEntryWithPinCheck(cacheDir, fileName, fileSize, true)
+	return removed
 }
 
 func (c *VideoCompatCache) removeCacheEntryIfSameFile(cacheDir, fileName string, expectedInfo os.FileInfo) {
@@ -2442,16 +2609,17 @@ func (c *VideoCompatCache) pruneWithTargetLocked(cacheDir, keepBase string, maxD
 		if f.name == keepBase {
 			continue
 		}
-		if pinned[f.name] {
-			// Removing an open pinned file shifts its size into unlinkedPinnedBytes, so
-			// it cannot reduce total disk usage (only entry count).
-			if totalDisk > maxDiskBytes {
-				continue
-			}
-		}
-		if c.removeCacheEntryLocked(cacheDir, f.name, f.size) {
+		// Removing an open pinned file shifts its size into unlinkedPinnedBytes, so
+		// it cannot reduce total disk usage (only entry count). Recheck pins under
+		// c.mu atomically with os.Remove so a concurrent publisher pin is never unlinked
+		// while over disk budget.
+		allowPinned := totalDisk <= maxDiskBytes
+		removed, skippedPinned := c.removeCacheEntryWithPinCheck(cacheDir, f.name, f.size, allowPinned)
+		if removed {
 			totalDisk -= f.size
 			remaining--
+		} else if skippedPinned {
+			continue
 		}
 	}
 	return totalDisk <= maxDiskBytes

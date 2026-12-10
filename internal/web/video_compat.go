@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,9 +17,18 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/blob"
 )
 
-const mediaWriteChunkSize = 1 << 20
+const (
+	mediaWriteChunkSize       = 1 << 20
+	spoolCopyChunkSize        = 256 << 10
+	defaultMinSpoolFreeBytes  = 256 << 20
+)
 
-var mediaWriteIdleTimeout = 30 * time.Second
+var (
+	mediaWriteIdleTimeout    = 30 * time.Second
+	spoolAvailableBytesFn    = spoolAvailableBytes
+	minSpoolFreeBytes        int64 = defaultMinSpoolFreeBytes
+	beforeLegacyRefServeHook func()
+)
 
 type writeDeadlineResponseWriter struct {
 	http.ResponseWriter
@@ -110,6 +121,23 @@ func videoCompatModeFromRequest(r *http.Request) media.VideoCompatMode {
 	return media.ParseVideoCompatMode(r.URL.Query().Get("compat"))
 }
 
+func replaceFilenameExtensionWithMP4(filename string) string {
+	trimmed := strings.TrimSpace(filename)
+	if trimmed == "" || trimmed == "attachment" {
+		return trimmed
+	}
+	ext := filepath.Ext(trimmed)
+	if strings.EqualFold(ext, ".mp4") {
+		return trimmed
+	}
+	if ext != "" {
+		if stem := strings.TrimSuffix(trimmed, ext); stem != "" {
+			return stem + ".mp4"
+		}
+	}
+	return trimmed + ".mp4"
+}
+
 func writeCompatPinnedFile(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -121,6 +149,9 @@ func writeCompatPinnedFile(
 	mimeType := res.MIME
 	if mimeType == "" {
 		mimeType = "video/mp4"
+	}
+	if !res.Passthrough && media.NormalizeMIME(mimeType) == "video/mp4" {
+		filename = replaceFilenameExtensionWithMP4(filename)
 	}
 	disposition, filename := resolveDownloadDisposition(r, mimeType, media.DispositionInline, filename)
 	setMediaSecurityHeaders(w, cacheControl, mimeType, disposition, filename)
@@ -134,22 +165,23 @@ func cacheLegacyOrigPassthrough(
 	compatMode media.VideoCompatMode,
 	declaredMIME string,
 	data []byte,
-) (sourceHash, resolvedMIME string, ok bool) {
+) (sourceHash, resolvedMIME string, pinned *media.PinnedMediaFile, ok bool) {
 	if compatCache == nil || compatMode != media.VideoCompatAuto ||
 		int64(len(data)) <= 0 || int64(len(data)) > compatCache.MaxCacheBytes() {
-		return "", "", false
+		return "", "", nil, false
 	}
 	sniffN := min(len(data), 512)
 	resolvedMIME, disposition := media.ResolveServing(declaredMIME, data[:sniffN])
 	if disposition != media.DispositionInline || !strings.HasPrefix(resolvedMIME, "video/") {
-		return "", "", false
+		return "", "", nil, false
 	}
 	sourceHash = media.HashBytesSHA256(data)
-	if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr != nil {
-		return "", "", false
+	pinned, storeErr := compatCache.StoreLegacyRawPinned(sourceHash, data)
+	if storeErr != nil {
+		return "", "", nil, false
 	}
 	compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
-	return sourceHash, resolvedMIME, true
+	return sourceHash, resolvedMIME, pinned, true
 }
 
 func writeVideoCompatError(w http.ResponseWriter, err error) {
@@ -360,15 +392,19 @@ func serveLegacyMediaWithCompat(
 	}
 
 	maxInput := compatCache.MaxInputBytes()
-	resolved, err := compatCache.DoLegacyRef(r.Context(), refKey+":"+string(compatMode), func(workCtx context.Context) (media.VideoCompatLegacyResolved, error) {
+	resolved, releaseResolved, err := compatCache.DoLegacyRef(r.Context(), refKey+":"+string(compatMode), func(workCtx context.Context) (media.VideoCompatLegacyResolved, error) {
 		if cached, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && cached.File != nil {
-			_ = cached.File.Close()
+			sourceHash := cached.SourceHash
+			if sourceHash == "" && !cached.Passthrough {
+				sourceHash = cached.ETag
+			}
 			return media.VideoCompatLegacyResolved{
 				Passthrough: cached.Passthrough,
-				SourceHash:  media.HashBytesSHA256(nil),
+				SourceHash:  sourceHash,
 				ETag:        cached.ETag,
 				Size:        cached.Size,
 				MIME:        cached.MIME,
+				HoldPin:     cached.File,
 			}, nil
 		}
 
@@ -407,8 +443,11 @@ func serveLegacyMediaWithCompat(
 			}
 			sniffN := min(len(fetched.data), 512)
 			resolvedMIME, disposition := media.ResolveServing(mimeType, fetched.data[:sniffN])
-			sourceHash, totalSize, storeErr := compatCache.StoreLegacyRawStream(workCtx, fetched.data, fetched.oversizeStream)
+			sourceHash, totalSize, holdPin, storeErr := compatCache.StoreLegacyRawStreamPinned(workCtx, fetched.data, fetched.oversizeStream)
 			if storeErr != nil {
+				if holdPin != nil {
+					_ = holdPin.Close()
+				}
 				if errors.Is(storeErr, media.ErrTooLarge) {
 					return media.VideoCompatLegacyResolved{}, errLegacyAutoOversizePassthrough
 				}
@@ -423,19 +462,21 @@ func serveLegacyMediaWithCompat(
 				ETag:        sourceHash,
 				Size:        totalSize,
 				MIME:        resolvedMIME,
+				HoldPin:     holdPin,
 			}, nil
 		}
 
 		data := fetched.data
 		if int64(len(data)) > maxInput {
 			if compatMode == media.VideoCompatAuto {
-				if sourceHash, resolvedMIME, ok := cacheLegacyOrigPassthrough(compatCache, refKey, compatMode, mimeType, data); ok {
+				if sourceHash, resolvedMIME, holdPin, ok := cacheLegacyOrigPassthrough(compatCache, refKey, compatMode, mimeType, data); ok {
 					return media.VideoCompatLegacyResolved{
 						Passthrough: true,
 						SourceHash:  sourceHash,
 						ETag:        sourceHash,
 						Size:        int64(len(data)),
 						MIME:        resolvedMIME,
+						HoldPin:     holdPin,
 					}, nil
 				}
 				return media.VideoCompatLegacyResolved{
@@ -460,9 +501,6 @@ func serveLegacyMediaWithCompat(
 		if err != nil {
 			return media.VideoCompatLegacyResolved{}, err
 		}
-		if res.File != nil {
-			_ = res.File.Close()
-		}
 		if !res.Passthrough {
 			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, false)
 			return media.VideoCompatLegacyResolved{
@@ -471,7 +509,11 @@ func serveLegacyMediaWithCompat(
 				ETag:        res.ETag,
 				Size:        res.Size,
 				MIME:        resolvedMIME,
+				HoldPin:     res.File,
 			}, nil
+		}
+		if res.File != nil {
+			_ = res.File.Close()
 		}
 		if !res.TransientFallback {
 			if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr == nil {
@@ -508,14 +550,20 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, err)
 		return
 	}
+	defer releaseResolved()
+	if beforeLegacyRefServeHook != nil {
+		beforeLegacyRefServeHook()
+	}
 
 	if !resolved.Passthrough {
 		if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
+			releaseResolved()
 			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 			return
 		}
 		if resolved.SourceHash != "" {
 			if pinned, ok := compatCache.OpenCached(resolved.SourceHash, compatMode, resolved.MIME); ok && pinned.File != nil {
+				releaseResolved()
 				writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 				return
 			}
@@ -526,9 +574,19 @@ func serveLegacyMediaWithCompat(
 		return
 	}
 	if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
+		releaseResolved()
 		writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 		return
 	}
+	if resolved.SourceHash != "" {
+		if pinned, ok := compatCache.OpenCachedOrig(resolved.SourceHash, resolved.MIME); ok && pinned.File != nil {
+			compatCache.StoreLegacyRef(refKey, compatMode, resolved.SourceHash, resolved.MIME, true)
+			releaseResolved()
+			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+			return
+		}
+	}
+	releaseResolved()
 	if resolved.RawData != nil {
 		rawData := resolved.RawData
 		resolved.RawData = nil
@@ -628,11 +686,25 @@ func serveLegacyOriginalUncapped(
 		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType, release)
 		return
 	}
-	if sourceHash, resolvedMIME, ok := cacheLegacyOrigPassthrough(compatCache, refKey, compatMode, mimeType, fetched.data); ok {
-		if pinned, openOK := compatCache.OpenCachedOrig(sourceHash, resolvedMIME); openOK && pinned.File != nil {
+	if sourceHash, resolvedMIME, pinned, ok := cacheLegacyOrigPassthrough(compatCache, refKey, compatMode, mimeType, fetched.data); ok {
+		if pinned != nil {
+			dataSize := int64(len(fetched.data))
 			fetched.data = nil
 			release()
-			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+			writeCompatPinnedFile(w, r, "private, max-age=86400", "", media.VideoCompatResult{
+				Passthrough: true,
+				SourceHash:  sourceHash,
+				File:        pinned,
+				ETag:        sourceHash,
+				Size:        dataSize,
+				MIME:        resolvedMIME,
+			})
+			return
+		}
+		if openPinned, openOK := compatCache.OpenCachedOrig(sourceHash, resolvedMIME); openOK && openPinned.File != nil {
+			fetched.data = nil
+			release()
+			writeCompatPinnedFile(w, r, "private, max-age=86400", "", openPinned)
 			return
 		}
 	}
@@ -640,6 +712,31 @@ func serveLegacyOriginalUncapped(
 	rawData := fetched.data
 	fetched.data = nil
 	writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", mimeType)
+}
+
+func hasSpoolFreeMargin(dir string, pendingWrite int64) bool {
+	if minSpoolFreeBytes <= 0 || spoolAvailableBytesFn == nil {
+		return true
+	}
+	avail, err := spoolAvailableBytesFn(dir)
+	if err != nil {
+		return true
+	}
+	margin := uint64(minSpoolFreeBytes)
+	if pendingWrite > 0 {
+		need := uint64(pendingWrite)
+		if margin > math.MaxUint64-need {
+			return false
+		}
+		margin += need
+	}
+	return avail >= margin
+}
+
+func writeSpoolUnavailable(w http.ResponseWriter, finishSpool func(), msg string) {
+	finishSpool()
+	w.Header().Set("Retry-After", "2")
+	httpError(w, msg, http.StatusServiceUnavailable)
 }
 
 func serveSeekableOversizeStream(
@@ -660,15 +757,19 @@ func serveSeekableOversizeStream(
 		}
 	}
 
+	if !hasSpoolFreeMargin(os.TempDir(), int64(len(prefix))) {
+		writeSpoolUnavailable(w, finishSpool, "insufficient temporary storage space to buffer media stream")
+		return
+	}
+
 	tmp, err := os.CreateTemp("", "openmessage-media-stream-*")
 	if err != nil {
 		// Cannot spool seekably without holding the fetch permit behind slow clients.
-		finishSpool()
-		w.Header().Set("Retry-After", "2")
-		httpError(w, "buffer media stream: "+err.Error(), http.StatusServiceUnavailable)
+		writeSpoolUnavailable(w, finishSpool, "buffer media stream: "+err.Error())
 		return
 	}
 	tmpPath := tmp.Name()
+	tmpDir := filepath.Dir(tmpPath)
 	defer func() {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
@@ -676,6 +777,10 @@ func serveSeekableOversizeStream(
 
 	var totalSize int64
 	if len(prefix) > 0 {
+		if !hasSpoolFreeMargin(tmpDir, int64(len(prefix))) {
+			writeSpoolUnavailable(w, finishSpool, "insufficient temporary storage space to buffer media stream")
+			return
+		}
 		n, wErr := tmp.Write(prefix)
 		totalSize += int64(n)
 		if wErr != nil {
@@ -685,12 +790,30 @@ func serveSeekableOversizeStream(
 		}
 	}
 	if rest != nil {
-		copied, copyErr := io.Copy(tmp, rest)
-		totalSize += copied
-		if copyErr != nil {
-			finishSpool()
-			httpError(w, "read media stream: "+copyErr.Error(), http.StatusBadGateway)
-			return
+		buf := make([]byte, spoolCopyChunkSize)
+		for {
+			nr, rErr := rest.Read(buf)
+			if nr > 0 {
+				if !hasSpoolFreeMargin(tmpDir, int64(nr)) {
+					writeSpoolUnavailable(w, finishSpool, "insufficient temporary storage space to buffer media stream")
+					return
+				}
+				nw, wErr := tmp.Write(buf[:nr])
+				totalSize += int64(nw)
+				if wErr != nil {
+					finishSpool()
+					httpError(w, "buffer media stream: "+wErr.Error(), http.StatusInternalServerError)
+					return
+				}
+			}
+			if rErr != nil {
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				finishSpool()
+				httpError(w, "read media stream: "+rErr.Error(), http.StatusBadGateway)
+				return
+			}
 		}
 	}
 	// Upstream spool is complete: close the remote stream and release the fetch
