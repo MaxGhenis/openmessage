@@ -1394,6 +1394,22 @@ func TestSendReactionWritesDurableIntentWithoutMessageProjection(t *testing.T) {
 		reaction.Action != string(bridge.ReactionAdd) || reaction.CreatedAtMS != clock.Now().UnixMilli() {
 		t.Fatalf("outbox reaction = %+v", reaction)
 	}
+	pending, err := service.ListPending(context.Background(), ListPendingQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListPending(): %v", err)
+	}
+	var foundPendingReaction bool
+	for _, row := range pending {
+		if row.OutboxID == submission.OutboxID {
+			foundPendingReaction = true
+			if row.TargetMessageID != target.LocalMessageID || row.Summary != "👍" {
+				t.Fatalf("pending reaction = %+v, want target_message_id=%q summary=👍", row, target.LocalMessageID)
+			}
+		}
+	}
+	if !foundPendingReaction {
+		t.Fatalf("ListPending() missing submitted reaction %q: %+v", submission.OutboxID, pending)
+	}
 	if _, err := service.messages.GetMessage(context.Background(), "id-005"); !errors.Is(err, sqlite.ErrNotFound) {
 		t.Fatalf("reaction candidate message error = %v, want ErrNotFound", err)
 	}

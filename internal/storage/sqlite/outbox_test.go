@@ -1857,14 +1857,16 @@ func TestOutboxListPendingReturnsTrayRowsDueOrderedWithSummarySources(t *testing
 	if rows[3].State != OutboxStoreFailed || rows[3].AttemptCount != 1 ||
 		rows[3].NextAttemptAtMS != nil || rows[3].ResultRemoteID == nil ||
 		*rows[3].ResultRemoteID != "remote-store-failed" || rows[3].Body == nil ||
-		*rows[3].Body != "store failed body" {
+		*rows[3].Body != "store failed body" || rows[3].TargetMessageID != nil {
 		t.Fatalf("store-failed row = %+v", rows[3])
 	}
 	if rows[4].State != OutboxNotDispatched || rows[4].NextAttemptAtMS == nil ||
 		*rows[4].NextAttemptAtMS != retryAt.UnixMilli() || rows[4].AttemptCount != 0 ||
 		rows[4].ErrorClass == nil || *rows[4].ErrorClass != "transient" ||
 		rows[4].ErrorCode == nil || *rows[4].ErrorCode != "offline" ||
-		rows[4].Emoji == nil || *rows[4].Emoji != "👍" || rows[4].Body != nil {
+		rows[4].Emoji == nil || *rows[4].Emoji != "👍" ||
+		rows[4].TargetMessageID == nil || *rows[4].TargetMessageID != "target-reaction" ||
+		rows[4].Body != nil {
 		t.Fatalf("not-dispatched reaction row = %+v", rows[4])
 	}
 	if rows[5].Body == nil || *rows[5].Body != "media caption" ||
