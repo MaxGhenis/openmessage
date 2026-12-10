@@ -14719,9 +14719,10 @@ body::after {
     draftInputs.forEach(autosizeDraftTextarea);
     const maxScroll = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
     const targetScrollTop = Math.min(prevScrollTop, maxScroll);
-    // Avoid writing scrollTop unless clamping changed it, since assigning the
-    // same value still cancels in-progress smooth scrollIntoView animations.
-    if ($messagesArea.scrollTop !== targetScrollTop) {
+    // Avoid writing scrollTop unless clamping changed it by more than 1px (subpixel
+    // scroll clamping can differ slightly from rounded scrollHeight - clientHeight),
+    // since assigning scrollTop cancels in-progress smooth scrollIntoView animations.
+    if (Math.abs($messagesArea.scrollTop - targetScrollTop) > 1) {
       $messagesArea.scrollTop = targetScrollTop;
     }
   }
@@ -14744,7 +14745,8 @@ body::after {
     let lastPaneHeight = 0;
     let lastBarHeight = 0;
     let lastAccessoriesHeight = 0;
-    let pendingComposeHeightFrame = 0;
+    let pendingComposeResizeFrame = 0;
+    let pendingDraftResizeFrame = 0;
     const chatPaneResizeObserver = new ResizeObserver((entries) => {
       let widthChanged = false;
       let heightChanged = false;
@@ -14776,10 +14778,16 @@ body::after {
           }
         }
       }
-      if (heightChanged && $composeInput.value && !pendingComposeHeightFrame) {
-        pendingComposeHeightFrame = requestAnimationFrame(() => {
-          pendingComposeHeightFrame = 0;
+      if ((widthChanged || heightChanged) && $composeInput.value && !pendingComposeResizeFrame) {
+        pendingComposeResizeFrame = requestAnimationFrame(() => {
+          pendingComposeResizeFrame = 0;
           if ($composeInput.value) autoResize();
+        });
+      }
+      if (widthChanged && $messagesArea && !pendingDraftResizeFrame) {
+        pendingDraftResizeFrame = requestAnimationFrame(() => {
+          pendingDraftResizeFrame = 0;
+          autosizeMountedDrafts();
         });
       }
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {

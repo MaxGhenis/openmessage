@@ -344,9 +344,8 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   const narrowDraftHeight = await draftTextarea.evaluate(el => el.clientHeight);
   await page.setViewportSize({ width: 800, height: 800 });
   await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeGreaterThan(narrowDraftHeight);
-  const furtherNarrowHeight = await draftTextarea.evaluate(el => el.clientHeight);
-  await page.setViewportSize({ width: 920, height: 800 });
-  await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(furtherNarrowHeight);
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(narrowDraftHeight - 100);
   const scrollTopWrites = await page.evaluate(() => {
     const area = document.getElementById('messages-area');
     delete area.scrollTop;
@@ -421,6 +420,7 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   expect(wrapSensitiveOverflow.sawLineWrap).toBe(true);
 
   // Simulate webfont load widening #compose-input glyphs after initial autoResize: document.fonts.ready re-measures and enables scrolling.
+  await page.setViewportSize({ width: 920, height: 800 });
   await input.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6 with enough words to wrap when metrics widen.');
   const beforeFont = await input.evaluate(el => ({
     height: el.offsetHeight,
@@ -446,4 +446,205 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
   }));
   expect(afterFont.height).toBe(160);
   expect(afterFont.scrollHeight).toBeGreaterThan(afterFont.clientHeight);
+});
+
+test('chat-pane 580px breakpoint resize re-measures compose and draft even when element box width stays constant', async ({ page }) => {
+  await page.route('**/api/drafts?*', async route => {
+    const url = new URL(route.request().url());
+    const convoId = url.searchParams.get('conversation_id') || 'conv1';
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ DraftID: 'draft-bp-1', ConversationID: convoId, Body: 'i', CreatedAt: Date.now() }]),
+    });
+  });
+
+  await page.setViewportSize({ width: 540, height: 800 });
+  await page.goto('/');
+  await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+  await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+
+  const input = page.locator('#compose-input');
+  const draftTextarea = page.locator('#messages-area textarea.draft-text');
+  await expect(input).toBeVisible();
+  await expect(draftTextarea).toBeVisible();
+
+  // Measure the exact wide viewport width where #compose-input keeps the same border-box width
+  // as at chat-pane=540px while chat-pane crosses above the 580px @container breakpoint.
+  const narrowComposeWidth = await input.evaluate(el => el.offsetWidth);
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await expect.poll(() => page.evaluate(() => document.querySelector('.chat-pane').offsetWidth)).toBeGreaterThan(580);
+  const matchedWideViewport = await page.evaluate((targetInputWidth) => {
+    const inputEl = document.getElementById('compose-input');
+    return 1200 + (targetInputWidth - inputEl.offsetWidth);
+  }, narrowComposeWidth);
+
+  // Build a compose line that stays on 1 line at 540px (padding 10px 12px) and wraps when
+  // widened to matchedWideViewport (padding 12px 14px) with identical border-box width.
+  await page.setViewportSize({ width: 540, height: 800 });
+  await expect.poll(() => input.evaluate(el => el.offsetWidth)).toBe(narrowComposeWidth);
+  const composeBoundary = await page.evaluate(() => {
+    const el = document.getElementById('compose-input');
+    el.value = 'a';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    const baseHeight = el.clientHeight;
+    let text = 'a';
+    while (text.length < 400) {
+      const next = text + 'i';
+      el.value = next;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (el.clientHeight > baseHeight) {
+        el.value = text;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return { text, narrowHeight: el.clientHeight };
+      }
+      text = next;
+    }
+    throw new Error('compose input did not wrap within 400 chars');
+  });
+
+  await page.setViewportSize({ width: matchedWideViewport, height: 800 });
+  await expect.poll(() => page.evaluate(() => {
+    const el = document.getElementById('compose-input');
+    const pane = document.querySelector('.chat-pane');
+    return {
+      inputWidth: el.offsetWidth,
+      paneWidth: pane.offsetWidth,
+      grew: el.clientHeight > 50,
+      fits: el.scrollHeight <= el.clientHeight,
+    };
+  })).toMatchObject({
+    inputWidth: narrowComposeWidth,
+    grew: true,
+    fits: true,
+  });
+  const composePaneWidth = await page.evaluate(() => document.querySelector('.chat-pane').offsetWidth);
+  expect(composePaneWidth).toBeGreaterThan(580);
+
+  // Widening chat-pane from 578px to 582px keeps #messages-area content-box width unchanged (550px)
+  // while .draft-banner margins/padding grow and narrow textarea.draft-text by 12px.
+  // (.app has a 1px border on each side, so viewport 580->584 maps to chat-pane 578->582.)
+  await page.setViewportSize({ width: 580, height: 800 });
+  await expect.poll(() => page.evaluate(() => document.querySelector('.chat-pane').offsetWidth)).toBe(578);
+  const draftBoundary = await page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    const draft = area.querySelector('textarea.draft-text');
+    draft.value = 'i';
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    const baseHeight = draft.clientHeight;
+    let text = 'i';
+    while (text.length < 400) {
+      const next = text + 'i';
+      draft.value = next;
+      draft.dispatchEvent(new Event('input', { bubbles: true }));
+      if (draft.clientHeight > baseHeight) {
+        draft.value = text;
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+        return {
+          textLen: text.length,
+          draftClientWidth: draft.clientWidth,
+          areaContentWidth: area.clientWidth - parseFloat(getComputedStyle(area).paddingLeft) - parseFloat(getComputedStyle(area).paddingRight),
+          narrowHeight: draft.clientHeight,
+        };
+      }
+      text = next;
+    }
+    throw new Error('draft textarea did not wrap within 400 chars');
+  });
+
+  await page.setViewportSize({ width: 584, height: 800 });
+  await expect.poll(() => page.evaluate(() => {
+    const area = document.getElementById('messages-area');
+    const draft = area.querySelector('textarea.draft-text');
+    const pane = document.querySelector('.chat-pane');
+    const cs = getComputedStyle(area);
+    return {
+      paneWidth: pane.offsetWidth,
+      areaContentWidth: area.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
+      draftClientWidth: draft.clientWidth,
+      grew: draft.clientHeight > 42,
+      fits: draft.scrollHeight <= draft.clientHeight,
+    };
+  })).toEqual({
+    paneWidth: 582,
+    areaContentWidth: draftBoundary.areaContentWidth,
+    draftClientWidth: draftBoundary.draftClientWidth - 12,
+    grew: true,
+    fits: true,
+  });
+});
+
+test.describe('fractional DPR scrollTop clamping', () => {
+  test.use({ deviceScaleFactor: 1.5 });
+
+  test('autosizeMountedDrafts skips scrollTop writes within 1px of fractional clamped bottom', async ({ page }) => {
+    const longDraft = Array.from({ length: 24 }, (_, i) => `Draft paragraph ${i + 1}: wrapping text to test fractional scrollTop clamping.`).join('\n');
+    await page.route('**/api/drafts?*', async route => {
+      const url = new URL(route.request().url());
+      const convoId = url.searchParams.get('conversation_id') || 'conv1';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{ DraftID: 'draft-frac-1', ConversationID: convoId, Body: longDraft, CreatedAt: Date.now() }]),
+      });
+    });
+
+    await page.setViewportSize({ width: 800, height: 800 });
+    await page.goto('/');
+    await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
+    await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
+
+    const draftTextarea = page.locator('#messages-area textarea.draft-text');
+    await expect(draftTextarea).toHaveValue(longDraft);
+
+    await expect.poll(async () => page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      return Math.max(0, area.scrollHeight - area.clientHeight - area.scrollTop);
+    })).toBeLessThanOrEqual(2);
+    await page.evaluate(() => new Promise(resolve => {
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }));
+    await page.waitForTimeout(260);
+
+    const narrowDraftHeight = await draftTextarea.evaluate(el => el.clientHeight);
+    const areaBox = await page.locator('#messages-area').boundingBox();
+    await page.mouse.move(areaBox.x + areaBox.width / 2, areaBox.y + areaBox.height / 2);
+    await page.mouse.wheel(0, -180);
+    await expect.poll(async () => page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      return (area.scrollHeight - area.clientHeight) - area.scrollTop;
+    })).toBeGreaterThanOrEqual(80);
+    // Wait past armThreadUserScrollIntent(400ms) so clamping scrollTop to bottom does not re-enable bottom-follow.
+    await page.waitForTimeout(450);
+
+    await page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      const desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+      area.scrollTop = Math.max(0, area.scrollHeight - area.clientHeight - 100);
+      area.dispatchEvent(new Event('scroll'));
+      window.__fracScrollTopWrites = 0;
+      Object.defineProperty(area, 'scrollTop', {
+        configurable: true,
+        get() { return desc.get.call(this); },
+        set(v) {
+          window.__fracScrollTopWrites += 1;
+          return desc.set.call(this, v);
+        },
+      });
+    });
+
+    // Widen across multiple widths so the draft shrinks >100px and Chrome clamps scrollTop to fractional bottoms.
+    for (const width of [921, 1003, 1277]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(narrowDraftHeight);
+    }
+    await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(narrowDraftHeight - 100);
+
+    const scrollTopWrites = await page.evaluate(() => {
+      const area = document.getElementById('messages-area');
+      delete area.scrollTop;
+      return window.__fracScrollTopWrites;
+    });
+    expect(scrollTopWrites).toBe(0);
+  });
 });
