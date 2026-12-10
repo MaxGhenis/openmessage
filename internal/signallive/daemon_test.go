@@ -472,6 +472,62 @@ func (d *fakeSignalDaemon) send(n daemonReceiveNotification) bool {
 	}
 }
 
+// mustSend queues n or fails the test. Before send existed, a send on a closed
+// fake panicked and failed the test, so a dropped notification still fails it.
+// Call it only from the test goroutine; a callback that runs on the poller's
+// goroutine checks send's result and calls t.Errorf instead.
+func (d *fakeSignalDaemon) mustSend(t testing.TB, n daemonReceiveNotification) {
+	t.Helper()
+	if !d.send(n) {
+		t.Fatalf("fake signal daemon dropped a notification: it was closed or its buffer was full")
+	}
+}
+
+func TestFakeSignalDaemonSendDropsWhenClosedOrFull(t *testing.T) {
+	full := newFakeSignalDaemon("+15551230000")
+	for i := 0; i < cap(full.notifCh); i++ {
+		if !full.send(daemonReceiveNotification{}) {
+			t.Fatalf("send %d dropped before the buffer filled", i)
+		}
+	}
+	if full.send(daemonReceiveNotification{}) {
+		t.Fatal("send on a full buffer reported success; want a drop")
+	}
+
+	closed := newFakeSignalDaemon("+15551230000")
+	if err := closed.Close(context.Background()); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	if closed.send(daemonReceiveNotification{}) {
+		t.Fatal("send after Close reported success; want a drop")
+	}
+
+	// Close while another goroutine sends: without the closed check under d.mu,
+	// a send after Close panics, and -race reports a send racing the close.
+	racing := newFakeSignalDaemon("+15551230000")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			racing.send(daemonReceiveNotification{})
+			if i%64 == 0 {
+				for len(racing.notifCh) > 0 {
+					if _, ok := <-racing.notifCh; !ok {
+						return
+					}
+				}
+			}
+		}
+	}()
+	if err := racing.Close(context.Background()); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	<-done
+	if racing.send(daemonReceiveNotification{}) {
+		t.Fatal("send after a concurrent Close reported success; want a drop")
+	}
+}
+
 func installDaemonTestStubs(t *testing.T, bridge *Bridge, starter func(context.Context, string, zerolog.Logger) (SignalDaemon, error)) {
 	t.Helper()
 	origVersion, origStarter, origHeartbeat := probeSignalCLIVersion, startSignalDaemon, daemonHeartbeatInterval
@@ -532,7 +588,7 @@ func TestBridgeDaemonLifecycleAndConcurrentRequests(t *testing.T) {
 	}
 heartbeatOK:
 
-	daemon.send(daemonReceiveNotification{
+	daemon.mustSend(t, daemonReceiveNotification{
 		Line:             []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","sourceName":"Taylor","timestamp":1700000000777,"dataMessage":{"timestamp":1700000000777,"message":"hello via daemon","attachments":[{"id":"missing.html","contentType":"text/html"}]}}}`),
 		AttachmentErrors: map[string]string{"missing.html": "java.io.IOException: Connection reset"},
 	})
@@ -635,7 +691,7 @@ func TestBridgeDaemonProbeRetryPoisonAndCrashRecovery(t *testing.T) {
 		}
 		<-run.Ready()
 		for i := 0; i < receivePoisonLimit; i++ {
-			daemon.send(daemonReceiveNotification{Exception: `IncomingMessageHandler.getSender() because "content" is null`})
+			daemon.mustSend(t, daemonReceiveNotification{Exception: `IncomingMessageHandler.getSender() because "content" is null`})
 		}
 		if exit := <-run.Done(); exit.Kind != PollerFailureUpgrade || exit.Fingerprint != signalGetSenderPoisonFingerprint {
 			t.Fatalf("poison exit = %+v", exit)
@@ -663,7 +719,7 @@ func TestBridgeDaemonProbeRetryPoisonAndCrashRecovery(t *testing.T) {
 				daemon.accounts = nil
 				daemon.mu.Unlock()
 			} else {
-				daemon.send(daemonReceiveNotification{
+				daemon.mustSend(t, daemonReceiveNotification{
 					Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000000888,"dataMessage":{"timestamp":1700000000888,"message":"before crash"}}}`),
 				})
 				_ = daemon.Close(context.Background())
@@ -1063,7 +1119,7 @@ func TestDaemonPreDispatchAccountErrorsAndPoisonDedupe(t *testing.T) {
 		daemon.mu.Lock()
 		daemon.poisonCount = 1
 		daemon.mu.Unlock()
-		daemon.send(daemonReceiveNotification{Exception: `IncomingMessageHandler.getSender() because "content" is null`})
+		daemon.mustSend(t, daemonReceiveNotification{Exception: `IncomingMessageHandler.getSender() because "content" is null`})
 
 		deadline := time.After(2 * time.Second)
 		seenBatch := false
@@ -1361,10 +1417,12 @@ func TestShutdownDrainsToWALWithoutDeletingWhenDurableObserverInstalled(t *testi
 	daemon1 := newFakeSignalDaemon("+15551230000")
 	daemon1.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
 		if method == "unsubscribeReceive" {
-			daemon1.send(daemonReceiveNotification{
+			if !daemon1.send(daemonReceiveNotification{
 				Line:             []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000002000,"dataMessage":{"timestamp":1700000002000,"message":"shutdown-v2-safe","attachments":[{"id":"shut.png","contentType":"image/png"}]}}}`),
 				AttachmentErrors: map[string]string{"shut.png": "java.io.IOException: 410 Gone"},
-			})
+			}) {
+				t.Errorf("fake signal daemon dropped a notification: it was closed or its buffer was full")
+			}
 		}
 		return nil, nil, false
 	}
@@ -1928,7 +1986,7 @@ func TestPreCancelUnregisterAndStaleGenerationPreserveWALForNextStartup(t *testi
 
 		// Detach observer BEFORE ctx1 cancel, simulating Adapter/Supervisor retirement window.
 		unregister1()
-		daemon1.send(daemonReceiveNotification{
+		daemon1.mustSend(t, daemonReceiveNotification{
 			Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000007000,"dataMessage":{"timestamp":1700000007000,"message":"pre-cancel-after-unregister"}}}`),
 		})
 		deadline := time.After(2 * time.Second)
@@ -2174,9 +2232,11 @@ func TestPR328ReviewFixesCoverage(t *testing.T) {
 		daemon.onCall = func(method string, _ map[string]any) (json.RawMessage, error, bool) {
 			if method == "listAccounts" {
 				// Enqueue a notification right as heartbeat fails.
-				daemon.send(daemonReceiveNotification{
+				if !daemon.send(daemonReceiveNotification{
 					Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000020001,"dataMessage":{"timestamp":1700000020001,"message":"drained-on-hb-fail"}}}`),
-				})
+				}) {
+					t.Errorf("fake signal daemon dropped a notification: it was closed or its buffer was full")
+				}
 			}
 			return nil, nil, false
 		}
@@ -2333,7 +2393,7 @@ func TestPR328ReviewFixesCoverage(t *testing.T) {
 		}
 		<-run.Ready()
 		for i := 0; i < receiveExceptionLimit; i++ {
-			daemon.send(daemonReceiveNotification{Exception: "WebSocket receive loop died unexpectedly"})
+			daemon.mustSend(t, daemonReceiveNotification{Exception: "WebSocket receive loop died unexpectedly"})
 		}
 		exit := <-run.Done()
 		if exit.Kind != PollerFailureTransient || !strings.Contains(exit.Err.Error(), "WebSocket receive loop died") {
@@ -2383,7 +2443,7 @@ func TestPR328ReviewFixesCoverage(t *testing.T) {
 		}()
 		<-run.Ready()
 
-		daemon.send(daemonReceiveNotification{
+		daemon.mustSend(t, daemonReceiveNotification{
 			Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000022001,"dataMessage":{"timestamp":1700000022001,"message":"retry-me"}}}`),
 		})
 		waitForCondition(t, time.Second, func() bool {
@@ -2711,7 +2771,7 @@ func TestPR328Round2ReviewFixesCoverage(t *testing.T) {
 		for cycle := 1; cycle <= 2; cycle++ {
 			failIngress.Store(true)
 			msg := fmt.Sprintf("wal-cycle-%d", cycle)
-			daemon.send(daemonReceiveNotification{
+			daemon.mustSend(t, daemonReceiveNotification{
 				Line: []byte(fmt.Sprintf(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":%d,"dataMessage":{"timestamp":%d,"message":%q}}}`, 1700000102000+int64(cycle), 1700000102000+int64(cycle), msg)),
 			})
 			waitForCondition(t, time.Second, func() bool { return bridge.walRetained.Load() })
@@ -3254,9 +3314,11 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 					daemon.mu.Lock()
 					delete(daemon.activeSubs, id)
 					daemon.mu.Unlock()
-					daemon.send(daemonReceiveNotification{
+					if !daemon.send(daemonReceiveNotification{
 						Line: []byte(`{"account":"+15551230000","envelope":{"source":"+15557654321","timestamp":1700000200001,"dataMessage":{"timestamp":1700000200001,"message":"mid-renewal-msg"}}}`),
-					})
+					}) {
+						t.Errorf("fake signal daemon dropped a notification: it was closed or its buffer was full")
+					}
 					return nil, context.DeadlineExceeded, true
 				}
 			case "subscribeReceive":
@@ -3536,7 +3598,7 @@ func TestPR328Round3ReviewFixesCoverage(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for subscribeReceive on warm-cache reconnect")
 		}
-		d2.send(daemonReceiveNotification{
+		d2.mustSend(t, daemonReceiveNotification{
 			Line: []byte(`{"account":"+15551230000","envelope":{"sourceUuid":"aci-warm","timestamp":1700000201001,"dataMessage":{"timestamp":1700000201001,"message":"warm-cache-msg"}}}`),
 		})
 		select {
