@@ -2907,11 +2907,7 @@ func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) 
 	return ""
 }
 
-const (
-	signalTypingCommandTimeout    = 2 * time.Second
-	signalTypingStopGrace         = 400 * time.Millisecond
-	signalClearTypingFallbackWait = 2 * time.Second
-)
+const signalTypingCommandTimeout = 2 * time.Second
 
 type typingSkipError struct {
 	reason string
@@ -2933,27 +2929,19 @@ func (e *typingSkipError) TypingSkipReason() string {
 	return e.reason
 }
 
-// SendTyping sends an outbound Signal typing start/stop indicator.
-// Typing updates are strictly low-priority and non-blocking: they drop
-// immediately when signal-cli is busy, draining, or servicing real requests.
+// SendTyping sends an outbound Signal typing start/stop indicator via the
+// persistent Signal JSON-RPC daemon.
 func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
-	return b.sendTyping(ctx, conversationID, typing, 0)
+	return b.sendTyping(ctx, conversationID, typing)
 }
 
-// ClearTyping sends a one-off opt-out typing stop, waiting on the signal-cli
-// gate until ctx's deadline (or signalClearTypingFallbackWait when ctx has no
-// deadline) while still yielding to higher-priority commands and receive drains.
+// ClearTyping sends a one-off opt-out typing stop via the persistent Signal
+// JSON-RPC daemon, honoring ctx's deadline.
 func (b *Bridge) ClearTyping(ctx context.Context, conversationID string) error {
-	gateWait := signalClearTypingFallbackWait
-	if ctx != nil {
-		if _, hasDeadline := ctx.Deadline(); hasDeadline {
-			gateWait = -1
-		}
-	}
-	return b.sendTyping(ctx, conversationID, false, gateWait)
+	return b.sendTyping(ctx, conversationID, false)
 }
 
-func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing bool, gateWait time.Duration) error {
+func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing bool) error {
 	if b == nil {
 		return &typingSkipError{reason: "not_connected"}
 	}
@@ -2977,38 +2965,25 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if b.receiveDraining.Load() {
-		return &typingSkipError{reason: "busy"}
+	if b.activeDaemon() == nil {
+		return &typingSkipError{reason: "not_connected", err: errSignalDaemonNotRunning}
 	}
-	var locked bool
-	if gateWait != 0 {
-		locked = b.commandMu.tryLockLowPriorityWithin(gateWait, ctx.Done())
-	} else {
-		locked = b.commandMu.tryLockLowPriority()
+	params := map[string]any{
+		"account": account,
 	}
-	if !locked {
-		return &typingSkipError{reason: "busy"}
-	}
-	if b.receiveDraining.Load() || b.commandMu.priorityWaiters.Load() > 0 {
-		b.commandMu.Unlock()
-		return &typingSkipError{reason: "busy"}
-	}
-	callCtx, cancel := context.WithTimeout(ctx, signalTypingCommandTimeout)
-	defer cancel()
-	callCtx = withSignalStopGrace(callCtx, signalTypingStopGrace)
-	args := []string{"-a", account, "sendTyping"}
+	signalRecipientParams(params, recipient, isGroup)
 	if !typing {
-		args = append(args, "-s")
+		params["stop"] = true
 	}
-	if isGroup {
-		args = append(args, "--group-id", recipient)
-	} else {
-		args = append(args, recipient)
-	}
-	output, err := runSignalCLI(callCtx, b.configDir, args...)
-	b.commandMu.Unlock()
+	_, errData, err, _ := b.callDaemonContext(ctx, signalTypingCommandTimeout, "sendTyping", params)
 	if err != nil {
-		return commandError("send Signal typing", err, output)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) {
+			return &typingSkipError{reason: "not_connected", err: err}
+		}
+		return commandError("send Signal typing", err, errData)
 	}
 	return nil
 }
