@@ -217,8 +217,11 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 			return err
 		}
 		defer lock.Close()
-		backupDir = filepath.Join(dataDir, "repair-backups", time.Now().UTC().Format("20060102-150405"))
-		if cerr := copyStoreFiles(dbPath, backupDir); cerr != nil {
+		backupDir, err = createUniqueBackupDir(filepath.Join(dataDir, "repair-backups"))
+		if err != nil {
+			return fmt.Errorf("create backup dir before repair: %w", err)
+		}
+		if cerr := snapshotRepairStore(dbPath, backupDir); cerr != nil {
 			return fmt.Errorf("back up legacy store before repair: %w", cerr)
 		}
 		store, err = db.New(dbPath)
@@ -232,7 +235,7 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 			return merr
 		}
 		defer os.RemoveAll(tmpDir)
-		if cerr := copyStoreFiles(dbPath, tmpDir); cerr != nil {
+		if cerr := snapshotRepairStore(dbPath, tmpDir); cerr != nil {
 			return fmt.Errorf("copy legacy store for dry run: %w", cerr)
 		}
 		store, err = db.New(filepath.Join(tmpDir, filepath.Base(dbPath)))
@@ -338,13 +341,45 @@ func openRepairStore(dataDir, process string, apply, skipProbe bool) (*sqlite.St
 	}, nil
 }
 
-// backupRepairStore copies the store files to v2/repair-backups/<stamp>/.
+// backupRepairStore snapshots the store transactionally to v2/repair-backups/<stamp>/.
 func backupRepairStore(dataDir, storePath string) (string, error) {
-	backupDir := filepath.Join(dataDir, "v2", "repair-backups", time.Now().UTC().Format("20060102-150405"))
-	if err := copyStoreFiles(storePath, backupDir); err != nil {
+	backupDir, err := createUniqueBackupDir(filepath.Join(dataDir, "v2", "repair-backups"))
+	if err != nil {
+		return "", fmt.Errorf("create v2 repair backup dir: %w", err)
+	}
+	if err := snapshotRepairStore(storePath, backupDir); err != nil {
 		return "", fmt.Errorf("back up v2 store before repair: %w", err)
 	}
 	return backupDir, nil
+}
+
+func createUniqueBackupDir(parentDir string) (string, error) {
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return "", err
+	}
+	stamp := time.Now().UTC().Format("20060102-150405")
+	dir := filepath.Join(parentDir, stamp)
+	err := os.Mkdir(dir, 0o700)
+	if err == nil {
+		return dir, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	return os.MkdirTemp(parentDir, stamp+"-")
+}
+
+// snapshotRepairStore takes a transactionally consistent SQLite snapshot of
+// storePath inside destDir via VACUUM INTO so WAL checkpoints cannot tear the copy.
+func snapshotRepairStore(storePath, destDir string) error {
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return err
+	}
+	destPath := filepath.Join(destDir, filepath.Base(storePath))
+	if err := vacuumInto(context.Background(), storePath, destPath); err != nil {
+		return err
+	}
+	return os.Chmod(destPath, 0o600)
 }
 
 func resolvePathThroughSymlinks(path string) (string, error) {

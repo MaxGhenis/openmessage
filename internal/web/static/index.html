@@ -13524,9 +13524,11 @@ body::after {
             // Keep real 404s even if an unrelated latest fetch committed mid-probe;
             // only drop the 404 when a strictly fresher server response actually saw id.
             if (batchTimelineSeq < (lastSeenInServerFetchSeq.get(id) || 0)) return;
+            // Stamp the 404 with the batch's dispatch seq (not arrival seq) so a
+            // server fetch dispatched after this probe still overrides it.
+            const deletedSeq = Math.max(confirmedDeletedSeqByID.get(id) || 0, batchTimelineSeq);
             deletedIDs.add(id);
             confirmedDeletedTempMessageIDs.add(id);
-            const deletedSeq = ++threadTimelineSeq;
             confirmedDeletedSeqByID.set(id, deletedSeq);
             markTempPlaceholderPruned(id, deletedSeq);
             verifiedOlderTempMessageIDs.delete(id);
@@ -13819,7 +13821,12 @@ body::after {
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
-            pruneConfirmedDeletedFromLoadedThread(deletedBoundaryIDs);
+            const stillDeletedBoundaryIDs = new Set(
+              Array.from(deletedBoundaryIDs).filter(id => confirmedDeletedTempMessageIDs.has(id))
+            );
+            if (stillDeletedBoundaryIDs.size > 0) {
+              pruneConfirmedDeletedFromLoadedThread(stillDeletedBoundaryIDs);
+            }
           }
           return;
         }
@@ -13837,8 +13844,11 @@ body::after {
         clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
         // Prune against the raw latestMsgs page so filtering a confirmed-deleted
         // row out of a full 100-row page does not drop valid older placeholders.
+        // Recheck live confirmedDeletedTempMessageIDs at commit instead of the
+        // pre-drafts deletedBoundaryIDs snapshot so an older-page restore during
+        // fetchDrafts survives.
         const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
-          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)) && !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+          .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
         loadedMessages.forEach(m => {

@@ -2076,3 +2076,168 @@ func TestTmpAliasRound5Fixes(t *testing.T) {
 		t.Fatalf("dualPlan[1] %q should be deleted after second apply: %+v", dualPlan[1].PlaceholderID, m)
 	}
 }
+
+func TestTmpAliasRound6Fixes(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, cid := range []string{"conv-r6-v2", "conv-r6-prio", "conv-r6-ambig"} {
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: cid, Name: cid, SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now().UnixMilli()
+
+	// Round 6 P1 + P3 MatchedAlias: when another exact claim already owns
+	// resultRemoteID after an ID reset, ProjectGoogleV2OutgoingMessage falls through
+	// and inserts the V2 placeholder instead of dropping the send, and an untagged
+	// StoreGoogleMessageAndReconcile reports MatchedAlias=false on claim refusal.
+	if _, err := store.ReserveGoogleTmpAlias("wire-r6-old", "tmp_r6_old", "conv-r6-v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_r6_old", ConversationID: "conv-r6-v2", Body: "old send", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r6-c", ConversationID: "conv-r6-v2", Body: "old send", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 10, SourcePlatform: "sms",
+	}, "wire-r6-old", false); err != nil {
+		t.Fatal(err)
+	}
+
+	v2PlaceholderID := GoogleV2PlaceholderID("wire-r6-new")
+	projRes, err := store.ProjectGoogleV2OutgoingMessage(&Message{
+		MessageID: v2PlaceholderID, ConversationID: "conv-r6-v2", Body: "new v2 send", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 100, SourcePlatform: "sms",
+	}, "wire-r6-new", "canon-r6-c")
+	if err != nil {
+		t.Fatalf("ProjectGoogleV2OutgoingMessage: %v", err)
+	}
+	if projRes.ResolvedID != v2PlaceholderID || !projRes.NotifyEvents {
+		t.Fatalf("ProjectGoogleV2OutgoingMessage on refused claim = %+v, want ResolvedID=%q NotifyEvents=true", projRes, v2PlaceholderID)
+	}
+	if m, _ := store.GetMessageByID(v2PlaceholderID); m == nil || m.Body != "new v2 send" {
+		t.Fatalf("expected V2 placeholder %q to be inserted on refused claim, got %+v", v2PlaceholderID, m)
+	}
+
+	untaggedRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r6-c", ConversationID: "conv-r6-v2", Body: "old send", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 10, SourcePlatform: "sms",
+	}, "", false)
+	if err != nil {
+		t.Fatalf("StoreGoogleMessageAndReconcile(untagged): %v", err)
+	}
+	if untaggedRes.MatchedAlias || len(untaggedRes.DeletedPlaceholderIDs) != 0 {
+		t.Fatalf("untagged reconcile on refused claim = %+v, want MatchedAlias=false and no deletions", untaggedRes)
+	}
+	if m, _ := store.GetMessageByID(v2PlaceholderID); m == nil {
+		t.Fatal("V2 placeholder must remain intact until a tagged echo arrives")
+	}
+
+	taggedRes, err := store.StoreGoogleMessageAndReconcile(&Message{
+		MessageID: "canon-r6-c", ConversationID: "conv-r6-v2", Body: "new v2 send", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 120, SourcePlatform: "sms",
+	}, "wire-r6-new", false)
+	if err != nil || !taggedRes.MatchedAlias || len(taggedRes.DeletedPlaceholderIDs) != 1 || taggedRes.DeletedPlaceholderIDs[0] != v2PlaceholderID {
+		t.Fatalf("tagged echo after V2 fallthrough = (%+v, %v), want MatchedAlias=true deleting %q", taggedRes, err, v2PlaceholderID)
+	}
+
+	// Round 6 P2 #1: Pass 1 reserves linked_send_key before watermarked_alias so an
+	// earlier watermarked placeholder cannot claim a later linked placeholder's canonical.
+	if _, err := store.ReserveGoogleTmpAlias("wire-r6-wm", "tmp_r6_wm", "conv-r6-prio"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "tmp_r6_wm", ConversationID: "conv-r6-prio", Body: "same priority text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 200, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_r6_link", "conv-r6-prio"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_r6_link", "canon-r6-a", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{MessageID: "tmp_r6_link", ConversationID: "conv-r6-prio", Body: "same priority text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 220, SourcePlatform: "sms"},
+		{MessageID: "canon-r6-a", ConversationID: "conv-r6-prio", Body: "same priority text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 210, SourcePlatform: "sms"},
+		{MessageID: "canon-r6-b", ConversationID: "conv-r6-prio", Body: "same priority text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 230, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`DELETE FROM message_ingest_seq WHERE message_id = 'tmp_r6_link'`); err != nil {
+		t.Fatal(err)
+	}
+	prioPlan, err := store.PlanTmpPlaceholderRepair(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prioByTmp := make(map[string]HistoricalTmpRepairPair)
+	for _, item := range prioPlan {
+		if item.ConversationID == "conv-r6-prio" {
+			prioByTmp[item.PlaceholderID] = item
+		}
+	}
+	if got := prioByTmp["tmp_r6_link"]; got.CanonicalID != "canon-r6-a" || got.Kind != "linked_send_key" {
+		t.Fatalf("tmp_r6_link pair = %+v, want CanonicalID=canon-r6-a Kind=linked_send_key", got)
+	}
+	if got := prioByTmp["tmp_r6_wm"]; got.CanonicalID != "canon-r6-b" || got.Kind != "watermarked_alias" {
+		t.Fatalf("tmp_r6_wm pair = %+v, want CanonicalID=canon-r6-b Kind=watermarked_alias", got)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair([]HistoricalTmpRepairPair{
+		prioByTmp["tmp_r6_wm"],
+		prioByTmp["tmp_r6_link"],
+	}); err != nil || removed != 2 {
+		t.Fatalf("ApplyTmpPlaceholderRepair(conv-r6-prio) = (%d, %v), want (2, nil)", removed, err)
+	}
+
+	// Round 6 P2 #2: ApplyTmpPlaceholderRepair rechecks ambiguity for
+	// corroborated_send_window pairs when a second matching row arrives after planning.
+	if _, _, err := store.ClaimOutgoingSendKey("tmp_r6_win", "conv-r6-ambig"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteOutgoingSendKey("tmp_r6_win", "tmp_r6_win", OutgoingSendStatusSent); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Message{
+		{MessageID: "tmp_r6_win", ConversationID: "conv-r6-ambig", Body: "window ambiguous text", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 300, SourcePlatform: "sms"},
+		{MessageID: "canon-r6-w1", ConversationID: "conv-r6-ambig", Body: "window ambiguous text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 310, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`DELETE FROM message_ingest_seq WHERE message_id = ?`, m.MessageID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	winPlan, err := store.PlanTmpPlaceholderRepair(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ambigItems []HistoricalTmpRepairPair
+	for _, item := range winPlan {
+		if item.ConversationID == "conv-r6-ambig" {
+			ambigItems = append(ambigItems, item)
+		}
+	}
+	if len(ambigItems) != 1 || ambigItems[0].PlaceholderID != "tmp_r6_win" || ambigItems[0].Kind != "corroborated_send_window" {
+		t.Fatalf("conv-r6-ambig plan = %+v, want single corroborated_send_window pair", ambigItems)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID: "canon-r6-w2", ConversationID: "conv-r6-ambig", Body: "window ambiguous text", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 320, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := store.ApplyTmpPlaceholderRepair(ambigItems); err != nil || removed != 0 {
+		t.Fatalf("ApplyTmpPlaceholderRepair after second matching row = (%d, %v), want (0, nil)", removed, err)
+	}
+	if m, _ := store.GetMessageByID("tmp_r6_win"); m == nil {
+		t.Fatal("tmp_r6_win must not be deleted when a second matching canonical arrives before apply")
+	}
+}

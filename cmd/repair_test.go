@@ -305,3 +305,96 @@ func TestRunRepairTmpPlaceholdersSymlinkReportAndPreMigrationBackup(t *testing.T
 		t.Fatalf("backup DB outgoing_tmp_aliases table count = %d, want 0 (backup must precede db.New migration)", backupAliases)
 	}
 }
+
+func TestRunRepairTmpPlaceholdersHotWALAndUniqueBackupDirs(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("OPENMESSAGES_DATA_DIR", dataDir)
+	t.Setenv("OPENMESSAGES_DEMO", "0")
+	t.Setenv("OPENMESSAGES_APP_SANDBOX", "1")
+
+	dbPath := filepath.Join(dataDir, "messages.db")
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE wal_marker (v TEXT NOT NULL); INSERT INTO wal_marker(v) VALUES ('base');`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	preCheckpointMain, err := os.ReadFile(dbPath)
+	if err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO wal_marker(v) VALUES ('hot-wal-frame')`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	walBytes, err := os.ReadFile(dbPath + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		rawDB.Close()
+		t.Fatalf("expected non-empty WAL: len=%d err=%v", len(walBytes), err)
+	}
+	rawDB.Close()
+	if err := os.WriteFile(dbPath, preCheckpointMain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath+"-wal", walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out1, err1 bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--apply", "--skip-daemon-probe", "--json"}, &out1, &err1); err != nil {
+		t.Fatalf("first apply failed: %v\n%s", err, err1.String())
+	}
+	var parsed1 tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(out1.Bytes(), &parsed1); err != nil {
+		t.Fatalf("decode first apply: %v", err)
+	}
+
+	// Mutate DB and run a second --apply in the same second; both backups must
+	// stay distinct and retain their respective pre-repair states.
+	mutDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mutDB.Exec(`INSERT INTO wal_marker(v) VALUES ('second-run')`); err != nil {
+		mutDB.Close()
+		t.Fatal(err)
+	}
+	mutDB.Close()
+
+	var out2, err2 bytes.Buffer
+	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--apply", "--skip-daemon-probe", "--json"}, &out2, &err2); err != nil {
+		t.Fatalf("second apply failed: %v\n%s", err, err2.String())
+	}
+	var parsed2 tmpPlaceholderRepairOutput
+	if err := json.Unmarshal(out2.Bytes(), &parsed2); err != nil {
+		t.Fatalf("decode second apply: %v", err)
+	}
+	if parsed1.BackupDir == "" || parsed2.BackupDir == "" || parsed1.BackupDir == parsed2.BackupDir {
+		t.Fatalf("expected distinct backup dirs across back-to-back applies, got %q and %q", parsed1.BackupDir, parsed2.BackupDir)
+	}
+
+	checkBackupCount := func(backupDir string, want int) {
+		t.Helper()
+		bdb, berr := sql.Open("sqlite", filepath.Join(backupDir, "messages.db"))
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		defer bdb.Close()
+		var cnt int
+		if serr := bdb.QueryRow(`SELECT COUNT(*) FROM wal_marker`).Scan(&cnt); serr != nil {
+			t.Fatal(serr)
+		}
+		if cnt != want {
+			t.Fatalf("backup %s wal_marker rows = %d, want %d", backupDir, cnt, want)
+		}
+	}
+	checkBackupCount(parsed1.BackupDir, 2)
+	checkBackupCount(parsed2.BackupDir, 3)
+}

@@ -1061,7 +1061,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 				return nil, rerr
 			}
 			res.DeletedPlaceholderIDs = deletedIDs
-			res.MatchedAlias = aliasMatched
+			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
 			if !aliasMatched && len(deletedIDs) == 0 && claimed {
 				res.RecordedEarlyAlias = true
@@ -1101,12 +1101,12 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 		}
 		qrows.Close()
 		if expectedWireID != "" {
-			deletedIDs, aliasMatched, _, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
+			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
 			if rerr != nil {
 				return nil, rerr
 			}
 			res.DeletedPlaceholderIDs = deletedIDs
-			res.MatchedAlias = aliasMatched
+			res.MatchedAlias = aliasMatched && claimed
 			res.RestoredPlaceholderID = restoredID
 			if err := tx.Commit(); err != nil {
 				return nil, err
@@ -1179,6 +1179,14 @@ func tmpMatchFieldsChanged(before, after *Message) bool {
 func hasEchoedAliasForCanonicalTx(tx *sql.Tx, canonicalID string) (bool, error) {
 	var exists bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ?)`, canonicalID).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+func hasExactEchoedAliasForCanonicalTx(tx *sql.Tx, canonicalID string) (bool, error) {
+	var exists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM outgoing_tmp_aliases WHERE echoed_message_id = ? AND match_kind != ?)`, canonicalID, tmpMatchProvisional).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists, nil
@@ -1297,31 +1305,39 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 				if err != nil {
 					return GoogleV2ProjectionResult{}, err
 				}
+			} else {
+				hasExactClaim, herr := hasExactEchoedAliasForCanonicalTx(tx, resultRemoteID)
+				if herr != nil {
+					return GoogleV2ProjectionResult{}, herr
+				}
+				claimed = !hasExactClaim
 			}
-			var deletedIDs []string
-			if claimed || bareRequestID == "" {
-				deletedIDs, err = s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, resultRemoteID, false, candidateIDs...)
-				if err != nil {
-					return GoogleV2ProjectionResult{}, err
+			// Only short-circuit when the alias actually claimed resultRemoteID;
+			// if another send owns resultRemoteID, fall through and insert the
+			// V2 placeholder so the legacy thread does not lose the send.
+			if claimed {
+				deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, m.ConversationID, resultRemoteID, false, candidateIDs...)
+				if derr != nil {
+					return GoogleV2ProjectionResult{}, derr
 				}
 				if bareRequestID != "" && bareRequestID != resultRemoteID && containsString(deletedIDs, bareRequestID) {
 					if merr := migrateMessageReferencesTx(tx, bareRequestID, resultRemoteID); merr != nil {
 						return GoogleV2ProjectionResult{}, merr
 					}
 				}
+				if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+					return GoogleV2ProjectionResult{}, err
+				}
+				if err := tx.Commit(); err != nil {
+					return GoogleV2ProjectionResult{}, err
+				}
+				return GoogleV2ProjectionResult{
+					ResolvedID:            resultRemoteID,
+					NotifyEvents:          len(deletedIDs) > 0 || restoredID != "",
+					DeletedPlaceholderIDs: deletedIDs,
+					RestoredPlaceholderID: restoredID,
+				}, nil
 			}
-			if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
-				return GoogleV2ProjectionResult{}, err
-			}
-			if err := tx.Commit(); err != nil {
-				return GoogleV2ProjectionResult{}, err
-			}
-			return GoogleV2ProjectionResult{
-				ResolvedID:            resultRemoteID,
-				NotifyEvents:          len(deletedIDs) > 0 || restoredID != "",
-				DeletedPlaceholderIDs: deletedIDs,
-				RestoredPlaceholderID: restoredID,
-			}, nil
 		}
 	}
 
@@ -2023,6 +2039,132 @@ func loadRepairTmpCandidateTx(tx *sql.Tx, messageID, conversationID string, isPl
 	return &list[0], nil
 }
 
+func loadRepairCanonicalCandidatesByConvTx(tx *sql.Tx, convIDs []string) (map[string][]tmpCandidate, error) {
+	canonByConv := make(map[string][]tmpCandidate, len(convIDs))
+	if len(convIDs) == 0 {
+		return canonByConv, nil
+	}
+	if err := forEachStringBatch(convIDs, tmpSQLBatchSize, func(placeholders string, args []any) error {
+		cRows, qerr := tx.Query(`
+			SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+			FROM messages m
+			LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
+			WHERE m.is_from_me = 1
+				AND NOT (m.message_id GLOB 'tmp_*')
+				AND m.status IN `+confirmedGoogleOutgoingStatusSQL+`
+				AND IFNULL(m.source_platform, 'sms') IN ('', 'sms')
+				AND m.conversation_id IN (`+placeholders+`)
+				AND NOT EXISTS (
+					SELECT 1 FROM outgoing_tmp_aliases a
+					WHERE a.echoed_message_id = m.message_id
+						OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
+				)
+			ORDER BY m.timestamp_ms ASC, m.message_id ASC
+		`, args...)
+		if qerr != nil {
+			return qerr
+		}
+		batchCanon, serr := scanTmpCandidates(cRows)
+		if serr != nil {
+			return serr
+		}
+		for _, c := range batchCanon {
+			canonByConv[c.ConversationID] = append(canonByConv[c.ConversationID], c)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return canonByConv, nil
+}
+
+func stagePlannedHistoricalRepairPairTx(
+	tx *sql.Tx,
+	item HistoricalTmpRepairPair,
+	reservedPlaceholders map[string]bool,
+	reservedCanonicals map[string]bool,
+	canonByConv map[string][]tmpCandidate,
+	nowMS int64,
+	toDelete *[]string,
+	maxDeletedTSByConv map[string]int64,
+) error {
+	if reservedPlaceholders[item.PlaceholderID] || reservedCanonicals[item.CanonicalID] {
+		return nil
+	}
+	tmpCand, err := loadRepairTmpCandidateTx(tx, item.PlaceholderID, item.ConversationID, true)
+	if err != nil {
+		return err
+	}
+	if tmpCand == nil || !hasMatchableTmpContent(tmpCand.Body, tmpCand.MimeType) {
+		return nil
+	}
+	canonCand, err := loadRepairTmpCandidateTx(tx, item.CanonicalID, item.ConversationID, false)
+	if err != nil {
+		return err
+	}
+	if canonCand == nil || !tmpMatchesCanonical(*tmpCand, *canonCand) {
+		return nil
+	}
+	switch item.Kind {
+	case "watermarked_alias":
+		afterSeqByID, hasAlias, werr := loadUnEchoedAliasWatermarksTx(tx, []tmpCandidate{*tmpCand})
+		if werr != nil {
+			return werr
+		}
+		if !hasAlias[tmpCand.MessageID] || afterSeqByID[tmpCand.MessageID] < 0 || canonCand.IngestSeq <= afterSeqByID[tmpCand.MessageID] {
+			return nil
+		}
+	case "linked_send_key":
+		linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, *tmpCand, *canonCand)
+		if lerr != nil {
+			return lerr
+		}
+		if !linked {
+			return nil
+		}
+	case "corroborated_send_window":
+		_, corroborated, cerr := isHistoricalPlaceholderCorroboratedTx(tx, *tmpCand, *canonCand)
+		if cerr != nil {
+			return cerr
+		}
+		if !corroborated {
+			return nil
+		}
+		for _, otherCanon := range canonByConv[item.ConversationID] {
+			if otherCanon.MessageID == item.CanonicalID || reservedCanonicals[otherCanon.MessageID] {
+				continue
+			}
+			if !tmpMatchesCanonical(*tmpCand, otherCanon) {
+				continue
+			}
+			_, otherCorrob, ocerr := isHistoricalPlaceholderCorroboratedTx(tx, *tmpCand, otherCanon)
+			if ocerr != nil {
+				return ocerr
+			}
+			if otherCorrob {
+				return nil
+			}
+		}
+	default:
+		return nil
+	}
+
+	snapJSON, serr := snapshotPlaceholderByIDTx(tx, item.PlaceholderID)
+	if serr != nil {
+		return serr
+	}
+	if err := markTmpAliasProvisionalTx(tx, "repair:", "", item.PlaceholderID, item.CanonicalID, snapJSON, nowMS); err != nil {
+		return err
+	}
+	reservedPlaceholders[item.PlaceholderID] = true
+	reservedCanonicals[item.CanonicalID] = true
+	*toDelete = append(*toDelete, item.PlaceholderID)
+	if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || tmpCand.TimestampMS > prev {
+		maxDeletedTSByConv[item.ConversationID] = tmpCand.TimestampMS
+	}
+	return nil
+}
+
 // ApplyTmpPlaceholderRepair executes only the exact pairs produced by
 // PlanTmpPlaceholderRepair inside a single transaction, revalidating every
 // planned pair before deleting its placeholder.
@@ -2039,113 +2181,109 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 	nowMS := time.Now().UnixMilli()
 	deleted := 0
 	maxDeletedTSByConv := make(map[string]int64)
+	reservedPlaceholders := make(map[string]bool)
+	reservedCanonicals := make(map[string]bool)
 	var toDelete []string
 
+	// Phase 1: apply expected_remote claims first so their canonicals are marked
+	// before historical heuristic checks evaluate ambiguity.
 	for _, item := range plan {
-		if item.Kind == "expected_remote" && item.WireTmpID != "" {
-			var aliasExpected, aliasEchoed, aliasMatchKind, aliasConv string
-			qerr := tx.QueryRow(`
-				SELECT expected_remote_id, echoed_message_id, match_kind, conversation_id
-				FROM outgoing_tmp_aliases
-				WHERE wire_tmp_id = ?
-			`, item.WireTmpID).Scan(&aliasExpected, &aliasEchoed, &aliasMatchKind, &aliasConv)
-			if errors.Is(qerr, sql.ErrNoRows) {
-				continue
-			}
-			if qerr != nil {
-				return 0, qerr
-			}
-			if aliasExpected != item.CanonicalID || (aliasConv != "" && aliasConv != item.ConversationID) {
-				continue
-			}
-			if aliasEchoed != "" && (aliasEchoed != item.CanonicalID || aliasMatchKind != tmpMatchExact) {
-				continue
-			}
-			canonSlot, cerr := loadMessageSlotStateTx(tx, item.CanonicalID)
-			if cerr != nil {
-				return 0, cerr
-			}
-			if !canonSlot.ownedByGoogleConversation(item.ConversationID) {
-				continue
-			}
-			_, claimed, cerr := s.claimExactTmpAliasTx(tx, item.WireTmpID, item.PlaceholderID, item.CanonicalID, nowMS, false)
-			if cerr != nil {
-				return 0, cerr
-			}
-			if !claimed {
-				continue
-			}
-			deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, item.ConversationID, item.CanonicalID, false, item.PlaceholderID)
-			if derr != nil {
-				return 0, derr
-			}
-			if !strings.HasPrefix(item.PlaceholderID, "tmp_") && len(deletedIDs) > 0 {
-				if merr := migrateMessageReferencesTx(tx, item.PlaceholderID, item.CanonicalID); merr != nil {
-					return 0, merr
-				}
-			}
-			deleted += len(deletedIDs)
-			if len(deletedIDs) > 0 && item.TimestampMS > 0 {
-				if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || item.TimestampMS > prev {
-					maxDeletedTSByConv[item.ConversationID] = item.TimestampMS
-				}
-			}
+		if item.Kind != "expected_remote" || item.WireTmpID == "" {
 			continue
 		}
+		if reservedPlaceholders[item.PlaceholderID] || reservedCanonicals[item.CanonicalID] {
+			continue
+		}
+		var aliasExpected, aliasEchoed, aliasMatchKind, aliasConv string
+		qerr := tx.QueryRow(`
+			SELECT expected_remote_id, echoed_message_id, match_kind, conversation_id
+			FROM outgoing_tmp_aliases
+			WHERE wire_tmp_id = ?
+		`, item.WireTmpID).Scan(&aliasExpected, &aliasEchoed, &aliasMatchKind, &aliasConv)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			continue
+		}
+		if qerr != nil {
+			return 0, qerr
+		}
+		if aliasExpected != item.CanonicalID || (aliasConv != "" && aliasConv != item.ConversationID) {
+			continue
+		}
+		if aliasEchoed != "" && (aliasEchoed != item.CanonicalID || aliasMatchKind != tmpMatchExact) {
+			continue
+		}
+		canonSlot, cerr := loadMessageSlotStateTx(tx, item.CanonicalID)
+		if cerr != nil {
+			return 0, cerr
+		}
+		if !canonSlot.ownedByGoogleConversation(item.ConversationID) {
+			continue
+		}
+		_, claimed, cerr := s.claimExactTmpAliasTx(tx, item.WireTmpID, item.PlaceholderID, item.CanonicalID, nowMS, false)
+		if cerr != nil {
+			return 0, cerr
+		}
+		if !claimed {
+			continue
+		}
+		reservedCanonicals[item.CanonicalID] = true
+		reservedPlaceholders[item.PlaceholderID] = true
+		deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, item.ConversationID, item.CanonicalID, false, item.PlaceholderID)
+		if derr != nil {
+			return 0, derr
+		}
+		for _, did := range deletedIDs {
+			reservedPlaceholders[did] = true
+		}
+		if !strings.HasPrefix(item.PlaceholderID, "tmp_") && len(deletedIDs) > 0 {
+			if merr := migrateMessageReferencesTx(tx, item.PlaceholderID, item.CanonicalID); merr != nil {
+				return 0, merr
+			}
+		}
+		deleted += len(deletedIDs)
+		if len(deletedIDs) > 0 && item.TimestampMS > 0 {
+			if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || item.TimestampMS > prev {
+				maxDeletedTSByConv[item.ConversationID] = item.TimestampMS
+			}
+		}
+	}
 
-		tmpCand, err := loadRepairTmpCandidateTx(tx, item.PlaceholderID, item.ConversationID, true)
-		if err != nil {
-			return 0, err
-		}
-		if tmpCand == nil || !hasMatchableTmpContent(tmpCand.Body, tmpCand.MimeType) {
-			continue
-		}
-		canonCand, err := loadRepairTmpCandidateTx(tx, item.CanonicalID, item.ConversationID, false)
-		if err != nil {
-			return 0, err
-		}
-		if canonCand == nil || !tmpMatchesCanonical(*tmpCand, *canonCand) {
-			continue
-		}
-		switch item.Kind {
-		case "watermarked_alias":
-			afterSeqByID, hasAlias, werr := loadUnEchoedAliasWatermarksTx(tx, []tmpCandidate{*tmpCand})
-			if werr != nil {
-				return 0, werr
-			}
-			if !hasAlias[tmpCand.MessageID] || afterSeqByID[tmpCand.MessageID] < 0 || canonCand.IngestSeq <= afterSeqByID[tmpCand.MessageID] {
+	// Phase 2: apply higher-confidence deterministic pairs (linked_send_key,
+	// then watermarked_alias) before rechecking send-window pairs.
+	for _, kind := range []string{"linked_send_key", "watermarked_alias"} {
+		for _, item := range plan {
+			if item.Kind != kind {
 				continue
 			}
-		case "linked_send_key":
-			linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, *tmpCand, *canonCand)
-			if lerr != nil {
-				return 0, lerr
+			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, nil, nowMS, &toDelete, maxDeletedTSByConv); err != nil {
+				return 0, err
 			}
-			if !linked {
-				continue
-			}
-		case "corroborated_send_window":
-			_, corroborated, cerr := isHistoricalPlaceholderCorroboratedTx(tx, *tmpCand, *canonCand)
-			if cerr != nil {
-				return 0, cerr
-			}
-			if !corroborated {
-				continue
-			}
-		default:
-			continue
 		}
+	}
 
-		snapJSON, serr := snapshotPlaceholderByIDTx(tx, item.PlaceholderID)
-		if serr != nil {
-			return 0, serr
+	// Phase 3: apply corroborated_send_window pairs only after re-verifying
+	// that no second eligible canonical row matches the placeholder.
+	var windowConvIDs []string
+	windowConvSeen := make(map[string]bool)
+	for _, item := range plan {
+		if item.Kind != "corroborated_send_window" || item.ConversationID == "" || windowConvSeen[item.ConversationID] {
+			continue
 		}
-		if err := markTmpAliasProvisionalTx(tx, "repair:", "", item.PlaceholderID, item.CanonicalID, snapJSON, nowMS); err != nil {
-			return 0, err
+		windowConvSeen[item.ConversationID] = true
+		windowConvIDs = append(windowConvIDs, item.ConversationID)
+	}
+	if len(windowConvIDs) > 0 {
+		canonByConv, cerr := loadRepairCanonicalCandidatesByConvTx(tx, windowConvIDs)
+		if cerr != nil {
+			return 0, cerr
 		}
-		toDelete = append(toDelete, item.PlaceholderID)
-		if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || tmpCand.TimestampMS > prev {
-			maxDeletedTSByConv[item.ConversationID] = tmpCand.TimestampMS
+		for _, item := range plan {
+			if item.Kind != "corroborated_send_window" {
+				continue
+			}
+			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, canonByConv, nowMS, &toDelete, maxDeletedTSByConv); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -2431,55 +2569,32 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 	for cid := range convSet {
 		convIDs = append(convIDs, cid)
 	}
-	canonByConv := make(map[string][]tmpCandidate, len(convIDs))
-	if err := forEachStringBatch(convIDs, tmpSQLBatchSize, func(placeholders string, args []any) error {
-		cRows, qerr := tx.Query(`
-			SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
-			FROM messages m
-			LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
-			WHERE m.is_from_me = 1
-				AND NOT (m.message_id GLOB 'tmp_*')
-				AND m.status IN `+confirmedGoogleOutgoingStatusSQL+`
-				AND IFNULL(m.source_platform, 'sms') IN ('', 'sms')
-				AND m.conversation_id IN (`+placeholders+`)
-				AND NOT EXISTS (
-					SELECT 1 FROM outgoing_tmp_aliases a
-					WHERE a.echoed_message_id = m.message_id
-						OR (a.echoed_message_id = '' AND a.local_message_id = m.message_id)
-				)
-			ORDER BY m.timestamp_ms ASC, m.message_id ASC
-		`, args...)
-		if qerr != nil {
-			return qerr
-		}
-		batchCanon, serr := scanTmpCandidates(cRows)
-		if serr != nil {
-			return serr
-		}
-		for _, c := range batchCanon {
-			canonByConv[c.ConversationID] = append(canonByConv[c.ConversationID], c)
-		}
-		return nil
-	}); err != nil {
+	canonByConv, err := loadRepairCanonicalCandidatesByConvTx(tx, convIDs)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	usedCanonical := make(map[string]bool)
 	matchedPairByIdx := make([]*repairMatchedPair, len(tmps))
 
-	// Pass 1: reserve watermarked aliases and ID-linked historical send keys before
-	// scanning unlinked corroborated send-window heuristics, so an older window match
-	// cannot steal or trigger ambiguity on a canonical ID owned by a linked send.
-	for idx, tmp := range tmps {
-		aliased := hasAlias[tmp.MessageID]
-		afterSeq := aliasWatermark[tmp.MessageID]
-		for i := range canonByConv[tmp.ConversationID] {
-			canon := &canonByConv[tmp.ConversationID][i]
-			if usedCanonical[canon.MessageID] {
+	// Pass 1: reserve ID-linked historical send keys first so an older
+	// watermarked alias cannot claim a canonical row explicitly linked to a
+	// later placeholder via outgoing_send_keys.
+	if opts.RequireCanonicalLink || opts.RequireHistoricalCorroboration {
+		for idx, tmp := range tmps {
+			if hasAlias[tmp.MessageID] {
 				continue
 			}
-			if aliased {
-				if canon.IngestSeq <= afterSeq || !tmpMatchesCanonical(tmp, *canon) {
+			for i := range canonByConv[tmp.ConversationID] {
+				canon := &canonByConv[tmp.ConversationID][i]
+				if usedCanonical[canon.MessageID] || !tmpMatchesCanonical(tmp, *canon) {
+					continue
+				}
+				linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, tmp, *canon)
+				if lerr != nil {
+					return nil, nil, lerr
+				}
+				if !linked {
 					continue
 				}
 				usedCanonical[canon.MessageID] = true
@@ -2488,21 +2603,26 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 					tmpID:          tmp.MessageID,
 					canonID:        canon.MessageID,
 					tmpTS:          tmp.TimestampMS,
-					kind:           "watermarked_alias",
+					kind:           "linked_send_key",
 				}
 				break
 			}
-			if !opts.RequireCanonicalLink && !opts.RequireHistoricalCorroboration {
+		}
+	}
+
+	// Pass 2: reserve watermarked aliases against remaining unreserved canonicals
+	// before running unlinked send-window heuristics.
+	for idx, tmp := range tmps {
+		if matchedPairByIdx[idx] != nil || !hasAlias[tmp.MessageID] {
+			continue
+		}
+		afterSeq := aliasWatermark[tmp.MessageID]
+		for i := range canonByConv[tmp.ConversationID] {
+			canon := &canonByConv[tmp.ConversationID][i]
+			if usedCanonical[canon.MessageID] {
 				continue
 			}
-			if !tmpMatchesCanonical(tmp, *canon) {
-				continue
-			}
-			linked, lerr := isCanonicalLinkedToHistoricalTmpTx(tx, tmp, *canon)
-			if lerr != nil {
-				return nil, nil, lerr
-			}
-			if !linked {
+			if canon.IngestSeq <= afterSeq || !tmpMatchesCanonical(tmp, *canon) {
 				continue
 			}
 			usedCanonical[canon.MessageID] = true
@@ -2511,13 +2631,13 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 				tmpID:          tmp.MessageID,
 				canonID:        canon.MessageID,
 				tmpTS:          tmp.TimestampMS,
-				kind:           "linked_send_key",
+				kind:           "watermarked_alias",
 			}
 			break
 		}
 	}
 
-	// Pass 2: match remaining unaliased historical placeholders using remaining
+	// Pass 3: match remaining unaliased historical placeholders using remaining
 	// unreserved canonicals.
 	if !opts.RequireCanonicalLink {
 		for idx, tmp := range tmps {
