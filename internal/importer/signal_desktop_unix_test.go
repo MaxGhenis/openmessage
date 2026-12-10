@@ -1,4 +1,4 @@
-//go:build unix
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
 package importer
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,7 +168,9 @@ func TestImportFromDBContextCancelCleansUpSnapshotAndKillsHelper(t *testing.T) {
 		t.Fatal("ImportFromDBContext did not abort promptly on context cancel")
 	}
 
-	if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+	if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+		t.Fatal(err)
+	} else if count != 0 {
 		t.Fatalf("expected snapshot temp dirs cleaned up after cancel, found %d", count)
 	}
 }
@@ -314,6 +317,8 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 
 	snapTempRoot := t.TempDir()
 	setTestTempRoot(t, snapTempRoot)
+	cacheRoot := t.TempDir()
+	setTestCacheDir(t, cacheRoot)
 
 	origRunHelper := runSignalDesktopHelper
 	origNodePath := signalDesktopNodePathFn
@@ -344,18 +349,27 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		})
 	}
 
-	// 1. Cross-process holder of the os.TempDir() lock blocks an import into a separate store.
+	// 1. Cross-process holder of the per-user snapshot lock blocks an import even
+	// when TMPDIR differs (e.g. daemon vs CLI with custom TMPDIR on the same disk).
 	storeA, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 	if err != nil {
 		t.Fatalf("db.New storeA: %v", err)
 	}
 	defer storeA.Close()
 
+	otherTempRoot := t.TempDir()
 	tempLockPath := signalTempSnapshotLockPath(snapTempRoot)
+	if otherLockPath := signalTempSnapshotLockPath(otherTempRoot); otherLockPath != tempLockPath {
+		t.Fatalf("expected fixed per-user snapshot lock across TMPDIRs: %s != %s", otherLockPath, tempLockPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(tempLockPath), 0o700); err != nil {
+		t.Fatalf("mkdir lock dir: %v", err)
+	}
 	readyFile := filepath.Join(t.TempDir(), "ready")
 	releaseFile := filepath.Join(t.TempDir(), "release")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSignalImportLockHelperProcess$")
 	cmd.Env = append(os.Environ(),
+		"TMPDIR="+otherTempRoot,
 		"GO_WANT_SIGNAL_IMPORT_LOCK_HELPER=1",
 		"SIGNAL_IMPORT_LOCK_PATH="+tempLockPath,
 		"SIGNAL_IMPORT_READY_FILE="+readyFile,
@@ -430,7 +444,102 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	}).ImportFromDBContext(context.Background(), storeB); err == nil || !strings.Contains(err.Error(), "available temp space") {
 		t.Fatalf("expected storeB import to reject on insufficient temp space, got %v", err)
 	}
-	if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+	if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+		t.Fatal(err)
+	} else if count != 0 {
 		t.Fatalf("expected no temp snapshot dirs after rejection, found %d", count)
 	}
+}
+
+func TestSignalDesktopTempSnapshotLockEdgeCases(t *testing.T) {
+	t.Run("handles TMPDIR ending in a space when cache dir is unavailable", func(t *testing.T) {
+		parent := t.TempDir()
+		spacedTmp := filepath.Join(parent, "tmp with space ")
+		if err := os.MkdirAll(spacedTmp, 0o700); err != nil {
+			t.Fatalf("mkdir spaced tmp: %v", err)
+		}
+		setTestTempRoot(t, spacedTmp)
+		setTestCacheDir(t, "")
+
+		lockPath := signalTempSnapshotLockPath(os.TempDir())
+		if filepath.Dir(lockPath) != filepath.Clean(spacedTmp) && filepath.Dir(lockPath) != spacedTmp {
+			t.Fatalf("lockPath = %q, want under untrimmed %q", lockPath, spacedTmp)
+		}
+		lock, err := acquireSignalTempSnapshotLock(context.Background(), os.TempDir())
+		if err != nil {
+			t.Fatalf("acquireSignalTempSnapshotLock(spaced TMPDIR): %v", err)
+		}
+		if lock == nil {
+			t.Fatal("expected non-nil temp snapshot lock")
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatalf("close temp snapshot lock: %v", err)
+		}
+	})
+
+	t.Run("skips shared lock with warning when another user owns fallback lock file", func(t *testing.T) {
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		setTestCacheDir(t, "")
+
+		fallbackLock := signalTempSnapshotFallbackLockPath(snapTempRoot)
+		if err := os.WriteFile(fallbackLock, []byte("other-user"), 0o600); err != nil {
+			t.Fatalf("write lock file: %v", err)
+		}
+
+		origOwned := isOwnedLockFileFn
+		origWarn := signalSnapshotWarnf
+		t.Cleanup(func() {
+			isOwnedLockFileFn = origOwned
+			signalSnapshotWarnf = origWarn
+		})
+		isOwnedLockFileFn = func(os.FileInfo) bool { return false }
+		var warned string
+		signalSnapshotWarnf = func(format string, args ...any) {
+			warned = fmt.Sprintf(format, args...)
+		}
+
+		lock, err := acquireSignalTempSnapshotLock(context.Background(), snapTempRoot)
+		if err != nil {
+			t.Fatalf("expected non-owned shared lock to be skipped, got err: %v", err)
+		}
+		if lock != nil {
+			_ = lock.Close()
+			t.Fatal("expected nil closer when shared lock is skipped")
+		}
+		if !strings.Contains(warned, "skipping shared Signal temp snapshot lock") {
+			t.Fatalf("expected warning log when skipping non-owned lock, got %q", warned)
+		}
+	})
+
+	t.Run("temp lock wait does not consume snapshot copy deadline", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		setTestCacheDir(t, t.TempDir())
+
+		origTimeout := snapshotCopyTimeout
+		t.Cleanup(func() { snapshotCopyTimeout = origTimeout })
+		snapshotCopyTimeout = 60 * time.Millisecond
+
+		signalSnapshotTempLock <- struct{}{}
+		go func() {
+			time.Sleep(90 * time.Millisecond)
+			<-signalSnapshotTempLock
+		}()
+
+		snapDB, _, cleanup, err := snapshotSQLiteFilesWithMeta(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("expected snapshot copy to succeed after 90ms lock wait despite 60ms copy timeout, got %v", err)
+		}
+		defer cleanup()
+		if _, err := os.Stat(snapDB); err != nil {
+			t.Fatalf("stat snapDB: %v", err)
+		}
+	})
 }

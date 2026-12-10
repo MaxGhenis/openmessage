@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -57,9 +58,13 @@ var (
 	signalDesktopAddonPathFn    = signalDesktopAddonPath
 	signalDesktopSQLKeyFn       = signalDesktopSQLKey
 	writeSignalDesktopHelperFn  = writeSignalDesktopHelper
-	tempDirAvailableBytesFn     = tempDirAvailableBytes
-	signalDesktopExportDBStatFn = os.Stat
-	signalDesktopWriteStepHook  func(phase string)
+	tempDirAvailableBytesFn        = tempDirAvailableBytes
+	signalDesktopExportDBStatFn    = os.Stat
+	signalDesktopWriteStepHook     func(phase string)
+	snapshotCopyTimeout            = signalDesktopSnapshotTimeout
+	snapshotFreeSpaceCheckInterval = uint64(4 << 20)
+	isOwnedLockFileFn              = isOwnedTempDir
+	signalSnapshotWarnf            = log.Printf
 )
 
 //go:embed signal_desktop_export.cjs
@@ -358,7 +363,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		}
 	}
 
-	referenced := map[string]struct{}{}
+	messagesByConvo := make(map[string][]signalDesktopMessageRow)
 	latestByConversation := map[string]int64{}
 	for _, row := range exported.Messages {
 		rawConvoID := strings.TrimSpace(row.ConversationID)
@@ -368,24 +373,93 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		if _, ok := byConversation[rawConvoID]; !ok {
 			continue
 		}
-		referenced[rawConvoID] = struct{}{}
+		messagesByConvo[rawConvoID] = append(messagesByConvo[rawConvoID], row)
 		ts := signalDesktopMessageTimestamp(row)
 		if ts > latestByConversation[rawConvoID] {
 			latestByConversation[rawConvoID] = ts
 		}
 	}
 
+	convoOrder := make([]string, 0, len(messagesByConvo))
+	seenConvo := make(map[string]struct{}, len(messagesByConvo))
+	for _, convo := range exported.Conversations {
+		if len(messagesByConvo[convo.ID]) == 0 {
+			continue
+		}
+		if _, dup := seenConvo[convo.ID]; dup {
+			continue
+		}
+		seenConvo[convo.ID] = struct{}{}
+		convoOrder = append(convoOrder, convo.ID)
+	}
+	for rawConvoID := range messagesByConvo {
+		if _, dup := seenConvo[rawConvoID]; !dup {
+			convoOrder = append(convoOrder, rawConvoID)
+		}
+	}
+
 	result := &ImportResult{}
 	var missingAttachments []string
 	missingSeen := map[string]struct{}{}
-	for rawConvoID := range referenced {
+	for _, rawConvoID := range convoOrder {
+		rawConvo := byConversation[rawConvoID]
+		for _, row := range messagesByConvo[rawConvoID] {
+			if signalDesktopWriteStepHook != nil {
+				signalDesktopWriteStepHook("message")
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			msg, missingAttachment, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			existing, _ := store.GetMessageByID(msg.MessageID)
+			if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
+				canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
+				if canon, _ := store.GetMessageByID(canonID); canon != nil &&
+					canon.ConversationID == msg.ConversationID &&
+					canon.SourcePlatform == "signal" &&
+					canon.IsFromMe {
+					existing = canon
+					msg.MessageID = canon.MessageID
+					msg.SourceID = canon.SourceID
+				}
+			}
+			if existing == nil {
+				dropped, err := store.SignalDuplicateWouldBeDropped(msg)
+				if err != nil {
+					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+					continue
+				}
+				if dropped {
+					result.MessagesDuplicate++
+					continue
+				}
+				result.MessagesImported++
+			} else {
+				result.MessagesDuplicate++
+			}
+			if shouldWatchMissingSignalAttachment(existing, missingAttachment) {
+				if _, seen := missingSeen[missingAttachment]; !seen {
+					missingSeen[missingAttachment] = struct{}{}
+					missingAttachments = append(missingAttachments, missingAttachment)
+				}
+			}
+			if err := store.UpsertMessage(msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			}
+		}
 		if signalDesktopWriteStepHook != nil {
 			signalDesktopWriteStepHook("conversation")
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rawConvo := byConversation[rawConvoID]
 		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestByConversation[rawConvoID], byServiceID, byE164)
 		if !ok {
 			continue
@@ -396,62 +470,6 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		}
 		if err := store.UpsertConversation(conversation); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
-		}
-	}
-
-	for _, row := range exported.Messages {
-		if signalDesktopWriteStepHook != nil {
-			signalDesktopWriteStepHook("message")
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
-		if !ok {
-			continue
-		}
-		msg, missingAttachment, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-			continue
-		}
-		if msg == nil {
-			continue
-		}
-		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
-			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
-			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
-				canon.ConversationID == msg.ConversationID &&
-				canon.SourcePlatform == "signal" &&
-				canon.IsFromMe {
-				existing = canon
-				msg.MessageID = canon.MessageID
-				msg.SourceID = canon.SourceID
-			}
-		}
-		if existing == nil {
-			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				continue
-			}
-			if dropped {
-				result.MessagesDuplicate++
-				continue
-			}
-			result.MessagesImported++
-		} else {
-			result.MessagesDuplicate++
-		}
-		if shouldWatchMissingSignalAttachment(existing, missingAttachment) {
-			if _, seen := missingSeen[missingAttachment]; !seen {
-				missingSeen[missingAttachment] = struct{}{}
-				missingAttachments = append(missingAttachments, missingAttachment)
-			}
-		}
-		if err := store.UpsertMessage(msg); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 		}
 	}
 
@@ -708,11 +726,9 @@ func (s *SignalDesktop) exportDesktopArchiveWithMeta(ctx context.Context, suppor
 	// @signalapp/sqlcipher's native databaseOpen hardcodes SQLITE_OPEN_READWRITE|CREATE
 	// and ignores read-only flags/URIs, so closing the live archive can checkpoint
 	// and delete source -wal/-shm files. Always export from an isolated snapshot copy
-	// using a dedicated snapshot deadline so copying large archives never starves
-	// the helper timeout.
-	snapCtx, snapCancel := context.WithTimeout(ctx, signalDesktopSnapshotTimeout)
-	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithMeta(snapCtx, dbPath)
-	snapCancel()
+	// using a dedicated snapshot deadline that starts after acquiring the snapshot lock
+	// so waiting on another process or copying large archives never starves the helper.
+	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithMeta(ctx, dbPath)
 	if err != nil {
 		return nil, zeroCheck, err
 	}
@@ -1268,37 +1284,112 @@ func configuredSnapshotMaxBytes() (int64, error) {
 	return signalSnapshotMaxBytes, nil
 }
 
+type snapshotSpaceBudget struct {
+	limit      int64
+	reserve    uint64
+	avail      uint64
+	checkSpace bool
+}
+
 func resolveSnapshotCopyLimit(tmpRoot string, metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) (int64, error) {
-	total, err := snapshotSetTotalBytes(metas)
+	budget, err := resolveSnapshotCopyBudget(tmpRoot, metas)
 	if err != nil {
 		return 0, err
+	}
+	return budget.limit, nil
+}
+
+func resolveSnapshotCopyBudget(tmpRoot string, metas [len(sqliteSnapshotSuffixes)]snapshotFileMeta) (snapshotSpaceBudget, error) {
+	total, err := snapshotSetTotalBytes(metas)
+	if err != nil {
+		return snapshotSpaceBudget{}, err
 	}
 	explicitCap, err := configuredSnapshotMaxBytes()
 	if err != nil {
-		return 0, err
+		return snapshotSpaceBudget{}, err
 	}
 	if explicitCap > 0 {
 		if total > explicitCap {
-			return 0, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, explicitCap)
+			return snapshotSpaceBudget{}, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, explicitCap)
 		}
-		return explicitCap, nil
+		return snapshotSpaceBudget{limit: explicitCap}, nil
 	}
 	avail, ok, err := tempDirAvailableBytesFn(tmpRoot)
 	if err != nil {
-		return 0, fmt.Errorf("check temp dir free space for %s: %w", tmpRoot, err)
+		return snapshotSpaceBudget{}, fmt.Errorf("check temp dir free space for %s: %w", tmpRoot, err)
 	}
 	if !ok {
-		return -1, nil
+		return snapshotSpaceBudget{limit: -1}, nil
 	}
 	reserve := min(avail/8, uint64(signalSnapshotFreeSpaceReserve))
 	usable := avail - reserve
 	if uint64(total) > usable {
-		return 0, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds available temp space (%d bytes free)", total, avail)
+		return snapshotSpaceBudget{}, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds available temp space (%d bytes free)", total, avail)
 	}
-	if usable > math.MaxInt64 {
-		return math.MaxInt64, nil
+	limit := int64(math.MaxInt64)
+	if usable <= math.MaxInt64 {
+		limit = int64(usable)
 	}
-	return int64(usable), nil
+	return snapshotSpaceBudget{
+		limit:      limit,
+		reserve:    reserve,
+		avail:      avail,
+		checkSpace: true,
+	}, nil
+}
+
+type snapshotSpaceGuard struct {
+	tmpRoot         string
+	reserve         uint64
+	lastAvail       uint64
+	bytesSinceCheck uint64
+	checkInterval   uint64
+	enabled         bool
+}
+
+func newSnapshotSpaceGuard(tmpRoot string, budget snapshotSpaceBudget) *snapshotSpaceGuard {
+	if !budget.checkSpace {
+		return &snapshotSpaceGuard{}
+	}
+	interval := snapshotFreeSpaceCheckInterval
+	if halfReserve := budget.reserve / 2; halfReserve > 0 && halfReserve < interval {
+		interval = halfReserve
+	}
+	if interval == 0 {
+		interval = 1
+	}
+	return &snapshotSpaceGuard{
+		tmpRoot:       tmpRoot,
+		reserve:       budget.reserve,
+		lastAvail:     budget.avail,
+		checkInterval: interval,
+		enabled:       true,
+	}
+}
+
+func (g *snapshotSpaceGuard) beforeWrite(n int) error {
+	if g == nil || !g.enabled || n <= 0 {
+		return nil
+	}
+	pending := uint64(n)
+	g.bytesSinceCheck += pending
+	if g.bytesSinceCheck < g.checkInterval && g.lastAvail > g.reserve && g.bytesSinceCheck <= g.lastAvail-g.reserve {
+		return nil
+	}
+	avail, ok, err := tempDirAvailableBytesFn(g.tmpRoot)
+	if err != nil {
+		return fmt.Errorf("check temp dir free space for %s: %w", g.tmpRoot, err)
+	}
+	if !ok {
+		g.enabled = false
+		return nil
+	}
+	g.lastAvail = avail
+	g.bytesSinceCheck = pending
+	if avail <= g.reserve || pending > avail-g.reserve {
+		return fmt.Errorf("Signal Desktop database snapshot (%d bytes free) would drop temp space below %d-byte reserve", avail, g.reserve)
+	}
+	return nil
 }
 
 func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), error) {
@@ -1307,6 +1398,10 @@ func snapshotSQLiteFiles(ctx context.Context, dbPath string) (string, func(), er
 }
 
 func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
+	return snapshotSQLiteFilesWithTimeout(ctx, dbPath, snapshotCopyTimeout)
+}
+
+func snapshotSQLiteFilesWithTimeout(ctx context.Context, dbPath string, copyTimeout time.Duration) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
 	var zeroMetas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
 	if err := ctx.Err(); err != nil {
 		return "", zeroMetas, nil, err
@@ -1325,11 +1420,17 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 	if tempLock != nil {
 		defer tempLock.Close()
 	}
+	copyCtx := ctx
+	if copyTimeout > 0 {
+		var copyCancel context.CancelFunc
+		copyCtx, copyCancel = context.WithTimeout(ctx, copyTimeout)
+		defer copyCancel()
+	}
 	before, err := statSnapshotSet(dbPath)
 	if err != nil {
 		return "", zeroMetas, nil, fmt.Errorf("stat Signal DB: %w", err)
 	}
-	copyLimit, err := resolveSnapshotCopyLimit(tmpRoot, before)
+	budget, err := resolveSnapshotCopyBudget(tmpRoot, before)
 	if err != nil {
 		return "", zeroMetas, nil, err
 	}
@@ -1353,7 +1454,7 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 	}
 
 	for attempt := 0; attempt < snapshotMaxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := copyCtx.Err(); err != nil {
 			cleanup()
 			return "", zeroMetas, nil, err
 		}
@@ -1365,10 +1466,10 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 			if delay > 0 {
 				timer := time.NewTimer(delay)
 				select {
-				case <-ctx.Done():
+				case <-copyCtx.Done():
 					timer.Stop()
 					cleanup()
-					return "", zeroMetas, nil, ctx.Err()
+					return "", zeroMetas, nil, copyCtx.Err()
 				case <-timer.C:
 				}
 			}
@@ -1377,18 +1478,19 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 				cleanup()
 				return "", zeroMetas, nil, fmt.Errorf("stat Signal DB: %w", err)
 			}
-			copyLimit, err = resolveSnapshotCopyLimit(tmpRoot, before)
+			budget, err = resolveSnapshotCopyBudget(tmpRoot, before)
 			if err != nil {
 				cleanup()
 				return "", zeroMetas, nil, err
 			}
 		}
-		remainingBudget := copyLimit
-		copied, err := copyFile(ctx, dbPath, snapDB, remainingBudget)
+		remainingBudget := budget.limit
+		guard := newSnapshotSpaceGuard(tmpRoot, budget)
+		copied, err := copyFileChecked(copyCtx, dbPath, snapDB, remainingBudget, guard.beforeWrite)
 		if err != nil {
 			cleanup()
 			if errors.Is(err, errSnapshotByteBudgetExceeded) {
-				return "", zeroMetas, nil, errBudgetExceeded(copyLimit)
+				return "", zeroMetas, nil, errBudgetExceeded(budget.limit)
 			}
 			return "", zeroMetas, nil, fmt.Errorf("snapshot Signal DB: %w", err)
 		}
@@ -1399,11 +1501,11 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 		// wal-index cleanly from the copied -wal bytes instead of reading a stale or
 		// out-of-sync shared-memory index from a live Signal Desktop process.
 		for _, suffix := range sqliteSnapshotSuffixes[1:] {
-			copied, err := copyFile(ctx, dbPath+suffix, snapDB+suffix, remainingBudget)
+			copied, err := copyFileChecked(copyCtx, dbPath+suffix, snapDB+suffix, remainingBudget, guard.beforeWrite)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				cleanup()
 				if errors.Is(err, errSnapshotByteBudgetExceeded) {
-					return "", zeroMetas, nil, errBudgetExceeded(copyLimit)
+					return "", zeroMetas, nil, errBudgetExceeded(budget.limit)
 				}
 				return "", zeroMetas, nil, fmt.Errorf("snapshot Signal DB%s: %w", suffix, err)
 			}
@@ -1437,6 +1539,10 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 var errSnapshotByteBudgetExceeded = errors.New("snapshot byte budget exceeded")
 
 func copyFile(ctx context.Context, src, dst string, maxBytes int64) (int64, error) {
+	return copyFileChecked(ctx, src, dst, maxBytes, nil)
+}
+
+func copyFileChecked(ctx context.Context, src, dst string, maxBytes int64, beforeWrite func(int) error) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1462,6 +1568,12 @@ func copyFile(ctx context.Context, src, dst string, maxBytes int64) (int64, erro
 			if maxBytes >= 0 && int64(n) > maxBytes-written {
 				copyErr = errSnapshotByteBudgetExceeded
 				break
+			}
+			if beforeWrite != nil {
+				if err := beforeWrite(n); err != nil {
+					copyErr = err
+					break
+				}
 			}
 			nw, writeErr := out.Write(buf[:n])
 			written += int64(nw)
@@ -2240,7 +2352,10 @@ func shouldWatchMissingSignalAttachment(existing *db.Message, missingAttachment 
 	return filepath.Clean(storedPath) != filepath.Clean(missingAttachment)
 }
 
-var errSignalImportLockBusy = errors.New("signal import lock busy")
+var (
+	errSignalImportLockBusy = errors.New("signal import lock busy")
+	errSignalLockNotOwned   = errors.New("signal lock path not owned by current user")
+)
 
 type signalImportFileLock struct {
 	file *os.File
@@ -2268,7 +2383,13 @@ func signalImportLockPath(store *db.Store) string {
 }
 
 func signalTempSnapshotLockPath(tmpRoot string) string {
-	tmpRoot = strings.TrimSpace(tmpRoot)
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		return filepath.Join(cacheDir, "openmessage", ".signal-desktop-snapshot.lock")
+	}
+	return signalTempSnapshotFallbackLockPath(tmpRoot)
+}
+
+func signalTempSnapshotFallbackLockPath(tmpRoot string) string {
 	if tmpRoot == "" {
 		return ""
 	}
@@ -2283,7 +2404,30 @@ func acquireSignalImportFileLock(ctx context.Context, store *db.Store) (io.Close
 }
 
 func acquireSignalTempSnapshotLock(ctx context.Context, tmpRoot string) (io.Closer, error) {
-	return acquireSignalLockFile(ctx, signalTempSnapshotLockPath(tmpRoot), "Signal temp snapshot")
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		lockDir := filepath.Join(cacheDir, "openmessage")
+		if err := os.MkdirAll(lockDir, 0o700); err == nil {
+			if info, statErr := os.Lstat(lockDir); statErr == nil && info.IsDir() && isOwnedLockFileFn(info) {
+				lockPath := filepath.Join(lockDir, ".signal-desktop-snapshot.lock")
+				closer, lockErr := acquireSignalLockFile(ctx, lockPath, "Signal temp snapshot")
+				if lockErr == nil {
+					return closer, nil
+				}
+				if errors.Is(lockErr, errSignalLockNotOwned) {
+					signalSnapshotWarnf("warning: skipping shared Signal temp snapshot lock %s: %v", lockPath, lockErr)
+					return nil, nil
+				}
+				return nil, lockErr
+			}
+		}
+	}
+	fallbackPath := signalTempSnapshotFallbackLockPath(tmpRoot)
+	closer, err := acquireSignalLockFile(ctx, fallbackPath, "Signal temp snapshot")
+	if errors.Is(err, errSignalLockNotOwned) {
+		signalSnapshotWarnf("warning: skipping shared Signal temp snapshot lock %s: %v", fallbackPath, err)
+		return nil, nil
+	}
+	return closer, err
 }
 
 func acquireSignalLockFile(ctx context.Context, lockPath, label string) (io.Closer, error) {

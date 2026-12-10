@@ -35,6 +35,14 @@ func setTestTempRoot(t *testing.T, dir string) {
 	t.Setenv("TEMP", dir)
 }
 
+func setTestCacheDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("XDG_CACHE_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("LocalAppData", dir)
+}
+
 func setTestHomeDir(t *testing.T, dir string) {
 	t.Helper()
 	t.Setenv("HOME", dir)
@@ -902,7 +910,9 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if failAttempts != snapshotMaxAttempts {
 			t.Fatalf("expected %d attempts on persistent mutation, got %d", snapshotMaxAttempts, failAttempts)
 		}
-		if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+			t.Fatal(err)
+		} else if count != 0 {
 			t.Fatalf("expected temp snapshot dirs cleaned up after failure, found %d", count)
 		}
 	})
@@ -936,7 +946,9 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "budget") {
 			t.Fatalf("expected temp byte budget error, got %v", err)
 		}
-		if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+			t.Fatal(err)
+		} else if count != 0 {
 			t.Fatalf("expected no temp dirs when budget exceeded, found %d", count)
 		}
 	})
@@ -960,7 +972,9 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "budget") {
 			t.Fatalf("expected env budget error, got %v", err)
 		}
-		if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+			t.Fatal(err)
+		} else if count != 0 {
 			t.Fatalf("expected no temp dirs when env budget exceeded, found %d", count)
 		}
 	})
@@ -1016,8 +1030,49 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "available temp space") {
 			t.Fatalf("expected available temp space error, got %v", err)
 		}
-		if count := countSignalSnapshotTempDirs(t, snapTempRoot); count != 0 {
+		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+			t.Fatal(err)
+		} else if count != 0 {
 			t.Fatalf("expected no temp dirs when disk space insufficient, found %d", count)
+		}
+	})
+
+	t.Run("stops copy mid-stream when volume free space drops below reserve", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 1024), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+		origMax := signalSnapshotMaxBytes
+		origAvail := tempDirAvailableBytesFn
+		origInterval := snapshotFreeSpaceCheckInterval
+		t.Cleanup(func() {
+			signalSnapshotMaxBytes = origMax
+			tempDirAvailableBytesFn = origAvail
+			snapshotFreeSpaceCheckInterval = origInterval
+		})
+		signalSnapshotMaxBytes = 0
+		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "")
+		snapshotFreeSpaceCheckInterval = 128
+
+		var calls atomic.Int32
+		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
+			if calls.Add(1) == 1 {
+				return 4096, true, nil
+			}
+			// Simulate another writer consuming space down to the 512-byte reserve.
+			return 400, true, nil
+		}
+
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "reserve") {
+			t.Fatalf("expected free-space reserve error mid-copy, got %v", err)
+		}
+		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
+			t.Fatal(err)
+		} else if count != 0 {
+			t.Fatalf("expected partial snapshot dir removed on mid-copy reserve stop, found %d", count)
 		}
 	})
 
@@ -2014,7 +2069,12 @@ func TestSignalDesktopConcurrentImportsSerializeAndSweep(t *testing.T) {
 		defer active.Add(-1)
 
 		// Ensure at most one snapshot directory exists inside snapTempRoot at once.
-		if count := countSignalSnapshotTempDirs(t, snapTempRoot); count > 1 {
+		count, err := countSignalSnapshotTempDirs(snapTempRoot)
+		if err != nil {
+			t.Error(err)
+			return nil, err
+		}
+		if count > 1 {
 			err := fmt.Errorf("expected at most 1 snapshot temp dir at a time, found %d", count)
 			t.Error(err)
 			return nil, err
@@ -2193,11 +2253,10 @@ func TestSnapshotSQLiteFilesSameSizeWALAndPreCopyMeta(t *testing.T) {
 	}
 }
 
-func countSignalSnapshotTempDirs(t *testing.T, root string) int {
-	t.Helper()
+func countSignalSnapshotTempDirs(root string) (int, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		t.Fatalf("readdir %s: %v", root, err)
+		return 0, fmt.Errorf("readdir %s: %w", root, err)
 	}
 	count := 0
 	for _, entry := range entries {
@@ -2205,7 +2264,7 @@ func countSignalSnapshotTempDirs(t *testing.T, root string) int {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 func setupTestSignalMultiProfiles(t *testing.T) (betaDir, stableDir string) {
@@ -2732,6 +2791,9 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 			t.Fatalf("expected context.Canceled during message loop, got %v", err)
 		}
 		signalDesktopWriteStepHook = nil
+		if convo, _ := store.GetConversation("signal:+15551234567"); convo != nil {
+			t.Fatalf("expected no conversation summary before all its messages land, got %+v", convo)
+		}
 		msgs, err := store.GetMessagesByConversation("signal:+15551234567", 10)
 		if err != nil {
 			t.Fatalf("GetMessagesByConversation: %v", err)
@@ -2746,6 +2808,58 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 		}
 		if res.MessagesImported != 1 {
 			t.Fatalf("expected remaining message imported after interrupted run, got res=%+v", res)
+		}
+		if convo, _ := store.GetConversation("signal:+15551234567"); convo == nil {
+			t.Fatal("expected conversation summary written after follow-up import")
+		}
+	})
+
+	t.Run("writes completed conversation summary before canceling on next conversation messages", func(t *testing.T) {
+		origHelper := runSignalDesktopHelper
+		t.Cleanup(func() { runSignalDesktopHelper = origHelper })
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{
+					{ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000},
+					{ID: "c2", Type: "private", ProfileFullName: "Bob", E164: "+15557654321", ActiveAt: 1500},
+				},
+				Messages: []signalDesktopMessageRow{
+					{ID: "m1", ConversationID: "c1", Type: "incoming", Body: "a1", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567"},
+					{ID: "m2", ConversationID: "c1", Type: "incoming", Body: "a2", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567"},
+					{ID: "m3", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 1200, ReceivedAt: 1200, Source: "+15557654321"},
+					{ID: "m4", ConversationID: "c2", Type: "incoming", Body: "b2", SentAt: 1500, ReceivedAt: 1500, Source: "+15557654321"},
+				},
+			})
+		}
+
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		msgSteps := 0
+		signalDesktopWriteStepHook = func(phase string) {
+			if phase == "message" {
+				msgSteps++
+				if msgSteps == 4 {
+					cancel()
+				}
+			}
+		}
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true}
+		if _, err := imp.ImportFromDBContext(ctx, store); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during second conversation messages, got %v", err)
+		}
+		signalDesktopWriteStepHook = nil
+
+		if c1, _ := store.GetConversation("signal:+15551234567"); c1 == nil {
+			t.Fatal("expected completed conversation c1 summary to be written")
+		}
+		if c2, _ := store.GetConversation("signal:+15557654321"); c2 != nil {
+			t.Fatalf("expected incomplete conversation c2 summary NOT to be written, got %+v", c2)
 		}
 	})
 }
