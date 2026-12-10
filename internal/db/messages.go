@@ -423,16 +423,27 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	return err
 }
 
+// RecordOutgoingMessageWithEditTimestamp records an outgoing message in the
+// legacy store while preserving Signal sync/edit provenance and associating an
+// explicit edit timestamp when projected from a v2-edited message.
+func (s *Store) RecordOutgoingMessageWithEditTimestamp(m *Message, deleteDraftID string, editedAtMS int64) error {
+	_, err := s.recordOutgoingMessage(m, "", deleteDraftID, editedAtMS)
+	return err
+}
+
 // RecordOutgoingMessageForWireTmpID persists m (or skips inserting a stale
 // OUTGOING_SENDING placeholder if its canonical Google echo already arrived out
 // of order — either reconciled under wireTmpID/local_message_id or matching as
 // an unclaimed post-dispatch canonical echo) and returns the effective
 // message_id.
 func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
+	return s.recordOutgoingMessage(m, wireTmpID, deleteDraftID, 0)
+}
+
+func (s *Store) recordOutgoingMessage(m *Message, wireTmpID, deleteDraftID string, editedAtMS int64) (string, error) {
 	if m == nil {
 		return "", errors.New("record outgoing message: nil message")
 	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -467,12 +478,14 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	}
 
 	canonicalSignalSentTS := int64(0)
+	canonicalTargetExisted := false
 	var canonicalExistingState *SignalSyncState
 	v2EditedApplied := false
+	v2EditStale := false
 	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe {
 		if replyID := strings.TrimSpace(m.ReplyToID); replyID != "" && !signalMessageExistsTx(tx, replyID) {
 			if resolvedID, err := resolveSignalFoldedIDTx(tx, replyID); err != nil {
-				return err
+				return "", err
 			} else if resolvedID != "" && signalMessageExistsTx(tx, resolvedID) {
 				m.ReplyToID = resolvedID
 			}
@@ -492,11 +505,17 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 				if existingScoped, err := getMessageByIDQuery(tx, scopedID); err != nil {
 					return "", err
 				} else if existingScoped != nil {
+					canonicalTargetExisted = true
 					canonicalExistingState, err = getSignalSyncStateTx(tx, scopedID)
 					if err != nil {
 						return "", err
 					}
-					v2EditedApplied = m.Edited && strings.TrimSpace(existingScoped.Body) != "" && strings.TrimSpace(existingScoped.Body) != strings.TrimSpace(m.Body)
+					v2EditStale = editedAtMS > 0 && canonicalExistingState.LiveEditedAtMS > 0 && editedAtMS <= canonicalExistingState.LiveEditedAtMS
+					if v2EditStale && strings.TrimSpace(existingScoped.Body) != "" {
+						m.Body = existingScoped.Body
+					} else {
+						v2EditedApplied = m.Edited && strings.TrimSpace(existingScoped.Body) != "" && strings.TrimSpace(existingScoped.Body) != strings.TrimSpace(m.Body)
+					}
 					preserveSignalCanonicalFieldsFromExisting(m, existingScoped, canonicalExistingState, func(id string) bool {
 						return signalMessageExistsTx(tx, id)
 					})
@@ -504,16 +523,32 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 			} else {
 				canonicalSignalSentTS = ts
 				if existing != nil {
+					canonicalTargetExisted = true
 					canonicalExistingState, err = getSignalSyncStateTx(tx, m.MessageID)
 					if err != nil {
 						return "", err
 					}
-					v2EditedApplied = m.Edited && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(m.Body)
+					v2EditStale = editedAtMS > 0 && canonicalExistingState.LiveEditedAtMS > 0 && editedAtMS <= canonicalExistingState.LiveEditedAtMS
+					if v2EditStale && strings.TrimSpace(existing.Body) != "" {
+						m.Body = existing.Body
+					} else {
+						v2EditedApplied = m.Edited && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(m.Body)
+					}
 					preserveSignalCanonicalFieldsFromExisting(m, existing, canonicalExistingState, func(id string) bool {
 						return signalMessageExistsTx(tx, id)
 					})
 				}
-				if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts, canonicalExistingState); err != nil {
+				foldCanonState := canonicalExistingState
+				if m.Edited && editedAtMS > 0 && !v2EditStale {
+					foldCanonState = cloneSignalSyncState(canonicalExistingState, m.MessageID)
+					if foldCanonState.EditCount == 0 {
+						foldCanonState.EditCount = 1
+					}
+					if editedAtMS > foldCanonState.LiveEditedAtMS {
+						foldCanonState.LiveEditedAtMS = editedAtMS
+					}
+				}
+				if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts, foldCanonState); err != nil {
 					return "", err
 				}
 			}
@@ -523,7 +558,7 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		return "", err
 	}
 	if err := persistMessageTranscriptIfNonEmptyTx(tx, m); err != nil {
-		return err
+		return "", err
 	}
 	if canonicalSignalSentTS > 0 {
 		st, err := getSignalSyncStateTx(tx, m.MessageID)
@@ -532,8 +567,15 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 		needSave := !st.SentAtVerified
 		st.SentAtVerified = true
-		if v2EditedApplied {
-			st.EditCount++
+		if m.Edited && !v2EditStale && (v2EditedApplied || !canonicalTargetExisted || (editedAtMS > 0 && editedAtMS > st.LiveEditedAtMS)) {
+			if v2EditedApplied || !canonicalTargetExisted {
+				st.EditCount++
+			} else if st.EditCount == 0 {
+				st.EditCount = 1
+			}
+			if editedAtMS > st.LiveEditedAtMS {
+				st.LiveEditedAtMS = editedAtMS
+			}
 			st.BodySynthesized = false
 			st.BodySynthesizedKnown = true
 			needSave = true

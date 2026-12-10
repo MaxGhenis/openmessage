@@ -286,7 +286,7 @@ func MirrorReplyTarget(
 	if legacyMessageID == "" {
 		return "", fmt.Errorf("%w: message id is empty", ErrReplyTargetUnavailable)
 	}
-	target, err := legacy.GetMessageByID(legacyMessageID)
+	target, err := legacy.ResolveSignalMessageByID(legacyMessageID)
 	if err != nil {
 		return "", fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)
 	}
@@ -384,7 +384,7 @@ func MirrorReplyTarget(
 		return "", fmt.Errorf("load mirrored reply target %q: %w", legacyMessageID, err)
 	}
 
-	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + legacyMessageID))
+	digest := sha256.Sum256([]byte(accountID + "\x00" + conversationID + "\x00" + target.MessageID))
 	key := fmt.Sprintf("%x", digest[:])
 	messageID := "legacy-reply:" + key
 	inboxID := "legacy-reply-inbox:" + key

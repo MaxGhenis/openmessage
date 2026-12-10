@@ -84,16 +84,14 @@ func (s *Store) dedupeSignalMessages() error {
 	// Resolve duplicate IDs once before deleting: deleteMessages deletes
 	// signal_sync_state before messages, which would otherwise drop verified
 	// signal:local: rows from signalVerifiedRankFilter before the messages delete runs.
-	rows, err := tx.Query(`SELECT message_id, winner_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1`)
+	rows, err := tx.Query(`SELECT message_id, winner_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1 ORDER BY winner_id, rn`)
 	if err != nil {
 		return err
 	}
-	type dupFold struct {
-		dupID    string
-		winnerID string
-	}
 	var duplicates []dupFold
 	var duplicateIDs []string
+	winnerSeen := map[string]struct{}{}
+	var winnerIDs []string
 	for rows.Next() {
 		var id, winnerID string
 		if err := rows.Scan(&id, &winnerID); err != nil {
@@ -103,6 +101,12 @@ func (s *Store) dedupeSignalMessages() error {
 		if id != "" {
 			duplicates = append(duplicates, dupFold{dupID: id, winnerID: winnerID})
 			duplicateIDs = append(duplicateIDs, id)
+			if winnerID != "" && winnerID != id {
+				if _, ok := winnerSeen[winnerID]; !ok {
+					winnerSeen[winnerID] = struct{}{}
+					winnerIDs = append(winnerIDs, winnerID)
+				}
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -111,12 +115,11 @@ func (s *Store) dedupeSignalMessages() error {
 	}
 	rows.Close()
 
-	for _, pair := range duplicates {
-		if pair.winnerID != "" && pair.winnerID != pair.dupID {
-			if err := retargetSignalMessageReferencesTx(tx, pair.dupID, pair.winnerID); err != nil {
-				return err
-			}
-		}
+	if err := mergeSignalDuplicatesIntoWinnersTx(tx, duplicates, winnerIDs, duplicateIDs); err != nil {
+		return err
+	}
+	if err := retargetSignalMessageReferencesBatchTx(tx, duplicates, winnerIDs); err != nil {
+		return err
 	}
 
 	const batchSize = 500
@@ -136,6 +139,199 @@ func (s *Store) dedupeSignalMessages() error {
 		}
 	}
 	return tx.Commit()
+}
+
+type dupFold struct {
+	dupID    string
+	winnerID string
+}
+
+func loadMessagesByIDsTx(tx *sql.Tx, ids []string) (map[string]*Message, error) {
+	out := make(map[string]*Message, len(ids))
+	const batchSize = 500
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		rows, err := tx.Query(`SELECT `+messageColumns+` FROM messages WHERE message_id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		msgs, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		for _, m := range msgs {
+			if m != nil {
+				out[m.MessageID] = m
+			}
+		}
+	}
+	return out, nil
+}
+
+func loadSignalSyncStatesTx(tx *sql.Tx, ids []string) (map[string]*SignalSyncState, error) {
+	out := make(map[string]*SignalSyncState, len(ids))
+	const batchSize = 500
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		rows, err := tx.Query(`
+			SELECT message_id, live_edited_at_ms, edit_count, reaction_state, sent_at_verified, body_synthesized, body_synthesized_known
+			FROM signal_sync_state
+			WHERE message_id IN (`+placeholders+`)
+		`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var msgID, raw string
+			var liveEditedAtMS int64
+			var editCount, sentAtVerified, bodySynthesized, bodySynthesizedKnown int
+			if err := rows.Scan(&msgID, &liveEditedAtMS, &editCount, &raw, &sentAtVerified, &bodySynthesized, &bodySynthesizedKnown); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			st := buildSignalSyncState(msgID, liveEditedAtMS, editCount, raw, sentAtVerified, bodySynthesized, bodySynthesizedKnown)
+			out[msgID] = st
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func mergeSignalDuplicatesIntoWinnersTx(tx *sql.Tx, duplicates []dupFold, winnerIDs, duplicateIDs []string) error {
+	if len(duplicates) == 0 {
+		return nil
+	}
+	allIDs := make([]string, 0, len(winnerIDs)+len(duplicateIDs))
+	allIDs = append(allIDs, winnerIDs...)
+	allIDs = append(allIDs, duplicateIDs...)
+
+	msgsByID, err := loadMessagesByIDsTx(tx, allIDs)
+	if err != nil {
+		return err
+	}
+	statesByID, err := loadSignalSyncStatesTx(tx, allIDs)
+	if err != nil {
+		return err
+	}
+
+	mergedStates := map[string]*SignalSyncState{}
+	for _, pair := range duplicates {
+		if pair.winnerID == "" || pair.winnerID == pair.dupID {
+			continue
+		}
+		dupState := statesByID[pair.dupID]
+		if signalSyncStateIsZero(dupState) {
+			continue
+		}
+		cur := mergedStates[pair.winnerID]
+		if cur == nil {
+			cur = cloneSignalSyncState(statesByID[pair.winnerID], pair.winnerID)
+		}
+		mergedStates[pair.winnerID] = mergeSignalSyncStates(cur, dupState, pair.winnerID)
+	}
+	for _, winnerID := range winnerIDs {
+		if merged := mergedStates[winnerID]; merged != nil {
+			if err := upsertSignalSyncStateTx(tx, merged); err != nil {
+				return err
+			}
+		}
+	}
+
+	effectiveWinnerState := func(winnerID string) *SignalSyncState {
+		if merged := mergedStates[winnerID]; merged != nil {
+			return merged
+		}
+		return statesByID[winnerID]
+	}
+	replyTargetValid := func(id string) bool {
+		return signalMessageExistsTx(tx, id)
+	}
+
+	dirtyWinners := map[string]bool{}
+	for _, pair := range duplicates {
+		if pair.winnerID == "" || pair.winnerID == pair.dupID {
+			continue
+		}
+		winner := msgsByID[pair.winnerID]
+		dup := msgsByID[pair.dupID]
+		if winner == nil || dup == nil {
+			continue
+		}
+		if strings.TrimSpace(winner.MediaID) == "" && strings.TrimSpace(dup.MediaID) != "" {
+			winner.MediaID = dup.MediaID
+			if strings.TrimSpace(dup.MimeType) != "" {
+				winner.MimeType = dup.MimeType
+			}
+			winner.DecryptionKey = dup.DecryptionKey
+			dirtyWinners[winner.MessageID] = true
+		} else if strings.TrimSpace(winner.MimeType) == "" && strings.TrimSpace(dup.MimeType) != "" {
+			winner.MimeType = dup.MimeType
+			dirtyWinners[winner.MessageID] = true
+		}
+		prevT, prevAt, prevModel := winner.Transcript, winner.TranscribedAtMS, winner.TranscriptModel
+		CopySignalTranscript(winner, dup)
+		if winner.Transcript != prevT || winner.TranscribedAtMS != prevAt || winner.TranscriptModel != prevModel {
+			dirtyWinners[winner.MessageID] = true
+		}
+		if strings.TrimSpace(dup.Reactions) != "" {
+			mergedReactions := MergeSignalReactionsJSONByActor(winner.Reactions, dup.Reactions, effectiveWinnerState(winner.MessageID))
+			if mergedReactions != winner.Reactions {
+				winner.Reactions = mergedReactions
+				dirtyWinners[winner.MessageID] = true
+			}
+		}
+		if nextReply := mergeSignalReplyTarget(winner.ReplyToID, dup.ReplyToID, replyTargetValid); nextReply != winner.ReplyToID {
+			winner.ReplyToID = nextReply
+			dirtyWinners[winner.MessageID] = true
+		}
+		if dup.MentionsMe && !winner.MentionsMe {
+			winner.MentionsMe = true
+			dirtyWinners[winner.MessageID] = true
+		}
+	}
+
+	for _, winnerID := range winnerIDs {
+		if !dirtyWinners[winnerID] {
+			continue
+		}
+		w := msgsByID[winnerID]
+		if w == nil {
+			continue
+		}
+		if _, err := tx.Exec(`
+			UPDATE messages
+			SET media_id = ?, mime_type = ?, decryption_key = ?,
+				reactions = ?, reply_to_id = ?, mentions_me = ?,
+				transcript = ?, transcribed_at = ?, transcript_model = ?
+			WHERE message_id = ?
+		`, w.MediaID, w.MimeType, w.DecryptionKey, w.Reactions, w.ReplyToID, w.MentionsMe, w.Transcript, w.TranscribedAtMS, w.TranscriptModel, w.MessageID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SignalDuplicateWouldBeDropped reports whether a new row for m would lose to
@@ -728,21 +924,32 @@ func getSignalSyncStateTx(q messageQueryRower, messageID string) (*SignalSyncSta
 		return st, nil
 	}
 	var raw string
-	var sentAtVerified, bodySynthesized, bodySynthesizedKnown int
+	var liveEditedAtMS int64
+	var editCount, sentAtVerified, bodySynthesized, bodySynthesizedKnown int
 	err := q.QueryRow(`
 		SELECT live_edited_at_ms, edit_count, reaction_state, sent_at_verified, body_synthesized, body_synthesized_known
 		FROM signal_sync_state
 		WHERE message_id = ?
-	`, messageID).Scan(&st.LiveEditedAtMS, &st.EditCount, &raw, &sentAtVerified, &bodySynthesized, &bodySynthesizedKnown)
+	`, messageID).Scan(&liveEditedAtMS, &editCount, &raw, &sentAtVerified, &bodySynthesized, &bodySynthesizedKnown)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return st, nil
 		}
 		return nil, err
 	}
-	st.SentAtVerified = sentAtVerified != 0
-	st.BodySynthesized = bodySynthesized != 0
-	st.BodySynthesizedKnown = bodySynthesizedKnown != 0
+	return buildSignalSyncState(messageID, liveEditedAtMS, editCount, raw, sentAtVerified, bodySynthesized, bodySynthesizedKnown), nil
+}
+
+func buildSignalSyncState(messageID string, liveEditedAtMS int64, editCount int, raw string, sentAtVerified, bodySynthesized, bodySynthesizedKnown int) *SignalSyncState {
+	st := &SignalSyncState{
+		MessageID:            messageID,
+		LiveEditedAtMS:       liveEditedAtMS,
+		EditCount:            editCount,
+		SentAtVerified:       sentAtVerified != 0,
+		BodySynthesized:      bodySynthesized != 0,
+		BodySynthesizedKnown: bodySynthesizedKnown != 0,
+		Reactions:            map[string]SignalReactionState{},
+	}
 	if trimmed := strings.TrimSpace(raw); trimmed != "" && trimmed != "null" {
 		if err := json.Unmarshal([]byte(trimmed), &st.Reactions); err != nil {
 			st.Reactions = map[string]SignalReactionState{}
@@ -751,7 +958,7 @@ func getSignalSyncStateTx(q messageQueryRower, messageID string) (*SignalSyncSta
 	if st.Reactions == nil {
 		st.Reactions = map[string]SignalReactionState{}
 	}
-	return st, nil
+	return st
 }
 
 func signalSyncBoolInt(v bool) int {
@@ -802,7 +1009,7 @@ func retargetSignalMessageReferencesTx(tx *sql.Tx, fromID, toID string) error {
 		return nil
 	}
 	for _, stmt := range []string{
-		`UPDATE messages SET reply_to_id = ? WHERE reply_to_id = ?`,
+		`UPDATE messages SET reply_to_id = ? WHERE reply_to_id != '' AND reply_to_id = ?`,
 		`UPDATE scheduled_messages SET reply_to_id = ? WHERE reply_to_id = ?`,
 		`UPDATE scheduled_messages SET sent_message_id = ? WHERE sent_message_id = ?`,
 		`UPDATE outgoing_send_keys SET message_id = ? WHERE message_id = ?`,
@@ -832,6 +1039,119 @@ func retargetSignalMessageReferencesTx(tx *sql.Tx, fromID, toID string) error {
 		return err
 	}
 	return nil
+}
+
+func retargetSignalMessageReferencesBatchTx(tx *sql.Tx, duplicates []dupFold, winnerIDs []string) error {
+	pairs := make([]dupFold, 0, len(duplicates))
+	for _, pair := range duplicates {
+		fromID := strings.TrimSpace(pair.dupID)
+		toID := strings.TrimSpace(pair.winnerID)
+		if fromID == "" || toID == "" || fromID == toID {
+			continue
+		}
+		pairs = append(pairs, dupFold{dupID: fromID, winnerID: toID})
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	const batchSize = 200
+	for start := 0; start < len(pairs); start += batchSize {
+		end := start + batchSize
+		if end > len(pairs) {
+			end = len(pairs)
+		}
+		chunk := pairs[start:end]
+		if err := batchUpdateColumnMappingTx(tx, "messages", "reply_to_id", "reply_to_id != ''", chunk); err != nil {
+			return err
+		}
+		if err := batchUpdateColumnMappingTx(tx, "scheduled_messages", "reply_to_id", "", chunk); err != nil {
+			return err
+		}
+		if err := batchUpdateColumnMappingTx(tx, "scheduled_messages", "sent_message_id", "", chunk); err != nil {
+			return err
+		}
+		if err := batchUpdateColumnMappingTx(tx, "outgoing_send_keys", "message_id", "", chunk); err != nil {
+			return err
+		}
+		if err := batchRecordSignalFoldedIDsTx(tx, chunk); err != nil {
+			return err
+		}
+	}
+	const winnerBatch = 500
+	for start := 0; start < len(winnerIDs); start += winnerBatch {
+		end := start + winnerBatch
+		if end > len(winnerIDs) {
+			end = len(winnerIDs)
+		}
+		chunk := winnerIDs[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		if _, err := tx.Exec(`DELETE FROM signal_folded_ids WHERE old_id IN (`+placeholders+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func batchUpdateColumnMappingTx(tx *sql.Tx, table, column, extraWhere string, pairs []dupFold) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	args := make([]any, 0, len(pairs)*3)
+	b.WriteString("UPDATE ")
+	b.WriteString(table)
+	b.WriteString(" SET ")
+	b.WriteString(column)
+	b.WriteString(" = CASE ")
+	b.WriteString(column)
+	for _, pair := range pairs {
+		b.WriteString(" WHEN ? THEN ?")
+		args = append(args, pair.dupID, pair.winnerID)
+	}
+	b.WriteString(" ELSE ")
+	b.WriteString(column)
+	b.WriteString(" END WHERE ")
+	if extraWhere != "" {
+		b.WriteString(extraWhere)
+		b.WriteString(" AND ")
+	}
+	b.WriteString(column)
+	b.WriteString(" IN (")
+	for i, pair := range pairs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		args = append(args, pair.dupID)
+	}
+	b.WriteByte(')')
+	_, err := tx.Exec(b.String(), args...)
+	return err
+}
+
+func batchRecordSignalFoldedIDsTx(tx *sql.Tx, pairs []dupFold) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	args := make([]any, 0, len(pairs)*2)
+	b.WriteString("INSERT INTO signal_folded_ids (old_id, canonical_id) VALUES ")
+	for i, pair := range pairs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?, ?)")
+		args = append(args, pair.dupID, pair.winnerID)
+	}
+	b.WriteString(" ON CONFLICT(old_id) DO UPDATE SET canonical_id = excluded.canonical_id")
+	if _, err := tx.Exec(b.String(), args...); err != nil {
+		return err
+	}
+	return batchUpdateColumnMappingTx(tx, "signal_folded_ids", "canonical_id", "", pairs)
 }
 
 func recordSignalFoldedIDTx(tx *sql.Tx, fromID, toID string) error {
@@ -1156,7 +1476,7 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 		if p.EditedAtMS < st.LiveEditedAtMS {
 			return target, nil
 		}
-		if p.EditedAtMS == st.LiveEditedAtMS && target.Edited && sameBody && sameReply && sameMedia {
+		if p.EditedAtMS == st.LiveEditedAtMS && (target.Edited || st.EditCount > 0) {
 			return target, nil
 		}
 	}
@@ -1326,7 +1646,6 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 	if err != nil {
 		return err
 	}
-	folded := false
 	if target == nil {
 		resolvedID, err := resolveSignalFoldedIDTx(tx, targetID)
 		if err != nil {
@@ -1339,7 +1658,6 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 			}
 			if target != nil {
 				targetID = target.MessageID
-				folded = true
 			}
 		}
 	}
@@ -1347,19 +1665,19 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 		return ErrMessageNotFound
 	}
 	nextReactions := reactions
-	if folded {
+	updateReactions := true
+	if strings.TrimSpace(actorID) != "" {
 		computed, changed, err := UpdateSignalStoredReaction(target.Reactions, actorID, storedEmoji)
 		if err != nil {
 			return err
 		}
-		if changed {
-			nextReactions = computed
-		} else {
-			nextReactions = target.Reactions
-		}
+		nextReactions = computed
+		updateReactions = changed
 	}
-	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextReactions, targetID); err != nil {
-		return err
+	if updateReactions {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextReactions, targetID); err != nil {
+			return err
+		}
 	}
 	if actorKey := NormalizeSignalReactionActorKey(actorID); actorKey != "" {
 		st, err := getSignalSyncStateTx(tx, targetID)
@@ -1438,10 +1756,13 @@ func (s *Store) ReconcileSignalDesktopMessageWithMatchMedia(
 			if effectiveDesktopMedia == "" {
 				effectiveDesktopMedia = strings.TrimSpace(msg.MediaID)
 			}
-			sameDesktopAttachment := strings.HasPrefix(effectiveDesktopMedia, "signallocal:") &&
+			hasDesktopAttachment := strings.HasPrefix(effectiveDesktopMedia, "signallocal:")
+			sameDesktopAttachment := hasDesktopAttachment &&
 				strings.TrimSpace(existing.MediaID) == effectiveDesktopMedia
+			emptyRefForAttachment := hasDesktopAttachment &&
+				strings.TrimSpace(existing.MediaID) == ""
 			if canonical != nil {
-				if !sameDesktopAttachment {
+				if !sameDesktopAttachment && !emptyRefForAttachment {
 					// Never fold or delete an unverified legacy signal:local row when
 					// a canonical sent row already exists; it may be a receive-time collision.
 					existing = nil

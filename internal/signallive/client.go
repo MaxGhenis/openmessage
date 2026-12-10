@@ -1729,15 +1729,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 
 	storedEmoji := signalReactionStoreEmoji(emoji, action)
 	actor := firstNonEmpty(b.resolveContactAddress(account), account)
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, actor, storedEmoji)
-	if err != nil {
-		return fmt.Errorf("update local Signal reaction state: %w", err)
-	}
-	if !changed {
-		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateSignalMessageReactions(target.MessageID, nextReactions, actor, storedEmoji, now().UnixMilli()); err != nil {
+	if err := b.store.UpdateSignalMessageReactions(target.MessageID, "", actor, storedEmoji, now().UnixMilli()); err != nil {
 		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {

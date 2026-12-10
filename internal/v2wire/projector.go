@@ -302,8 +302,14 @@ func (p *Projector) projectMessageRow(
 		if !res.NotifyEvents {
 			return nil
 		}
-	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
-		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+	} else {
+		var editedAtMS int64
+		if message.State == sqlite.MessageStateEdited {
+			editedAtMS = message.UpdatedAtMS
+		}
+		if err := p.Legacy.RecordOutgoingMessageWithEditTimestamp(legacyMessage, "", editedAtMS); err != nil {
+			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
 	}
 	if p.Events != nil {
 		p.Events.PublishMessages(row.ConversationID)

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -450,5 +451,28 @@ func TestSignalEditTimestampAndFoldedReactionReplyResolution(t *testing.T) {
 	held, err := b.holdsLegacyReplyTarget(localPhotoID)
 	if err != nil || !held {
 		t.Fatalf("holdsLegacyReplyTarget(folded) = (%v, %v), want (true, nil)", held, err)
+	}
+
+	// 5. SendReaction during a concurrent DB reaction update preserves the concurrent reaction.
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			if err := store.UpdateSignalMessageReactions(
+				canonTextID,
+				`[{"emoji":"🎉","count":1,"actors":["+15559990000"]}]`,
+				"+15559990000",
+				"🎉",
+				signalEditTS+50,
+			); err != nil {
+				t.Fatalf("concurrent UpdateSignalMessageReactions: %v", err)
+			}
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := b.SendReaction(convoID, canonTextID, "🔥", "add"); err != nil {
+		t.Fatalf("SendReaction(concurrent): %v", err)
+	}
+	canonText, _ := store.GetMessageByID(canonTextID)
+	if canonText == nil || !strings.Contains(canonText.Reactions, "🎉") || !strings.Contains(canonText.Reactions, "🔥") {
+		t.Fatalf("concurrent reaction lost after SendReaction: %+v", canonText)
 	}
 }

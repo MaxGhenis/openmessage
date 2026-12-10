@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -3249,6 +3250,320 @@ func TestSignalRound7Regressions(t *testing.T) {
 		}
 		if afterDel, err := store.ResolveSignalMessageByID(foldLocalID); err != nil || afterDel != nil {
 			t.Fatalf("ResolveSignalMessageByID after canonical delete = %+v, %v; want nil", afterDel, err)
+		}
+	})
+}
+
+func TestSignalRound10Regressions(t *testing.T) {
+	t.Run("startup dedupe copies media, transcript, reactions, reply, and mentions from duplicates before deleting", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+
+		const conv = "signal:+15558880001"
+		const ts = int64(1700000800000)
+		const replyTargetID = "signal:1700000790000"
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: replyTargetID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "reply target", TimestampMS: 1700000790000, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000790000",
+		}); err != nil {
+			t.Fatalf("seed reply target: %v", err)
+		}
+
+		// Legacy pre-v0.2.9 body-hashed unedited copy owns the photo, transcript, reaction, reply, and mention.
+		oldPhotoID := "signal:legacy-bodyhash-photo"
+		if err := store.UpsertMessage(&Message{
+			MessageID: oldPhotoID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880001",
+			Body: "old caption", TimestampMS: ts, Status: "received", Edited: false,
+			MediaID: "signalatt:photo-keep", MimeType: "image/jpeg", DecryptionKey: "dek-keep",
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["+15559990001"]}]`,
+			ReplyToID:      replyTargetID,
+			MentionsMe:     true,
+			SourcePlatform: "signal", SourceID: "legacy-bodyhash-photo",
+		}); err != nil {
+			t.Fatalf("seed oldPhotoID: %v", err)
+		}
+		model := "whisper-small"
+		if err := store.SetMessageTranscript(oldPhotoID, "photo voice note", &model); err != nil {
+			t.Fatalf("SetMessageTranscript: %v", err)
+		}
+
+		// Newer edited Desktop copy (encrypted attachment -> no MediaID) ranks first because edited=1.
+		newEditedID := "signal:new-hash-edited"
+		if err := store.UpsertMessage(&Message{
+			MessageID: newEditedID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880001",
+			Body: "edited caption", TimestampMS: ts, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: "new-hash-edited",
+		}); err != nil {
+			t.Fatalf("seed newEditedID: %v", err)
+		}
+
+		// Reply and scheduled message referencing the soon-to-be-deleted oldPhotoID.
+		const followReplyID = "signal:1700000805000"
+		if err := store.UpsertMessage(&Message{
+			MessageID: followReplyID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "nice photo", TimestampMS: ts + 5000, Status: "sent", IsFromMe: true,
+			ReplyToID: oldPhotoID, SourcePlatform: "signal", SourceID: "1700000805000",
+		}); err != nil {
+			t.Fatalf("seed followReplyID: %v", err)
+		}
+		if _, err := store.db.Exec(
+			`INSERT INTO scheduled_messages (id, conversation_id, body, reply_to_id, send_at, status, sent_message_id) VALUES ('sched-1', ?, 'later', ?, ?, 'pending', ?)`,
+			conv, oldPhotoID, ts+10000, oldPhotoID,
+		); err != nil {
+			t.Fatalf("seed scheduled_messages: %v", err)
+		}
+		if _, err := store.db.Exec(
+			`INSERT INTO outgoing_send_keys (idempotency_key, conversation_id, message_id, status) VALUES ('key-1', ?, ?, 'sent')`,
+			conv, oldPhotoID,
+		); err != nil {
+			t.Fatalf("seed outgoing_send_keys: %v", err)
+		}
+		if _, err := store.db.Exec(
+			`INSERT INTO signal_folded_ids (old_id, canonical_id) VALUES ('signal:pre-folded-alias', ?)`,
+			oldPhotoID,
+		); err != nil {
+			t.Fatalf("seed signal_folded_ids: %v", err)
+		}
+
+		// Second duplicate group in the same startup cleanup pass exercises batch CASE updates.
+		const ts2 = ts + 20000
+		dup2ID := "signal:legacy-dup-2"
+		win2ID := fmt.Sprintf("signal:%d", ts2)
+		for _, m := range []*Message{
+			{
+				MessageID: dup2ID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "hi", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+				MediaID: "signalatt:second-photo", MimeType: "image/png",
+				SourcePlatform: "signal", SourceID: "legacy-dup-2",
+			},
+			{
+				MessageID: win2ID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "hi edited", TimestampMS: ts2, Status: "sent", IsFromMe: true, Edited: true,
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts2),
+			},
+			{
+				MessageID: "signal:follow-2", ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880001",
+				Body: "reply 2", TimestampMS: ts2 + 1000, Status: "received",
+				ReplyToID: dup2ID, SourcePlatform: "signal", SourceID: "follow-2",
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		reopened, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("reopen New(): %v", err)
+		}
+		defer reopened.Close()
+
+		if gone, _ := reopened.GetMessageByID(oldPhotoID); gone != nil {
+			t.Fatalf("duplicate %s was not deleted: %+v", oldPhotoID, gone)
+		}
+		winner, err := reopened.GetMessageByID(newEditedID)
+		if err != nil || winner == nil {
+			t.Fatalf("GetMessageByID(%s) = %+v, %v", newEditedID, winner, err)
+		}
+		if winner.Body != "edited caption" || !winner.Edited ||
+			winner.MediaID != "signalatt:photo-keep" || winner.MimeType != "image/jpeg" || winner.DecryptionKey != "dek-keep" ||
+			winner.Transcript != "photo voice note" || winner.TranscriptModel != model || winner.TranscribedAtMS == 0 ||
+			!strings.Contains(winner.Reactions, "❤️") || winner.ReplyToID != replyTargetID || !winner.MentionsMe {
+			t.Fatalf("winner missing preserved metadata from deleted duplicate: %+v", winner)
+		}
+
+		if follow, _ := reopened.GetMessageByID(followReplyID); follow == nil || follow.ReplyToID != newEditedID {
+			t.Fatalf("reply_to_id not retargeted to winner: %+v", follow)
+		}
+		var schedReply, schedSent, sendKeyMsg string
+		if err := reopened.db.QueryRow(`SELECT reply_to_id, sent_message_id FROM scheduled_messages WHERE id = 'sched-1'`).Scan(&schedReply, &schedSent); err != nil {
+			t.Fatalf("read scheduled_messages: %v", err)
+		}
+		if schedReply != newEditedID || schedSent != newEditedID {
+			t.Fatalf("scheduled_messages = (%q, %q), want (%q, %q)", schedReply, schedSent, newEditedID, newEditedID)
+		}
+		if err := reopened.db.QueryRow(`SELECT message_id FROM outgoing_send_keys WHERE idempotency_key = 'key-1'`).Scan(&sendKeyMsg); err != nil {
+			t.Fatalf("read outgoing_send_keys: %v", err)
+		}
+		if sendKeyMsg != newEditedID {
+			t.Fatalf("outgoing_send_keys.message_id = %q, want %q", sendKeyMsg, newEditedID)
+		}
+		if resolved, err := reopened.ResolveSignalMessageByID(oldPhotoID); err != nil || resolved == nil || resolved.MessageID != newEditedID {
+			t.Fatalf("ResolveSignalMessageByID(%s) = %+v, %v; want %q", oldPhotoID, resolved, err, newEditedID)
+		}
+		if resolvedPre, err := reopened.ResolveSignalMessageByID("signal:pre-folded-alias"); err != nil || resolvedPre == nil || resolvedPre.MessageID != newEditedID {
+			t.Fatalf("ResolveSignalMessageByID(pre-folded-alias) = %+v, %v; want %q", resolvedPre, err, newEditedID)
+		}
+		if follow2, _ := reopened.GetMessageByID("signal:follow-2"); follow2 == nil || follow2.ReplyToID != win2ID {
+			t.Fatalf("follow-2 reply_to_id not batch-retargeted to %s: %+v", win2ID, follow2)
+		}
+		if win2, _ := reopened.GetMessageByID(win2ID); win2 == nil || win2.MediaID != "signalatt:second-photo" || win2.MimeType != "image/png" {
+			t.Fatalf("win2 missing copied media from dup2: %+v", win2)
+		}
+
+		// Verify SQLite uses idx_messages_reply_to for reply_to_id retargeting.
+		planRows, err := reopened.db.Query(`EXPLAIN QUERY PLAN UPDATE messages SET reply_to_id = ? WHERE reply_to_id != '' AND reply_to_id = ?`, "x", "y")
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+		}
+		defer planRows.Close()
+		var planDetails []string
+		for planRows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := planRows.Scan(&id, &parent, &notused, &detail); err == nil {
+				planDetails = append(planDetails, detail)
+			}
+		}
+		if !strings.Contains(strings.Join(planDetails, " "), "idx_messages_reply_to") {
+			t.Fatalf("reply_to_id update did not use idx_messages_reply_to: %v", planDetails)
+		}
+	})
+
+	t.Run("ApplySignalEdit ignores WAL replay at equal timestamp and RecordOutgoingMessageWithEditTimestamp tracks v2 timestamp", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15558880002"
+		const ts = int64(1700000810000)
+		const tsB = ts + 500
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		// Desktop imported C with editHistory [A@ts, B@tsB], so LiveEditedAtMS == tsB.
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C", TimestampMS: ts, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, true, &SignalSyncState{
+			SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsB, BodySynthesizedKnown: true,
+		}, nil); err != nil {
+			t.Fatalf("seed Desktop-imported C: %v", err)
+		}
+
+		// WAL replays older edit B whose EditedAtMS == tsB; must NOT overwrite C or bump EditCount.
+		if _, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID: conv, TargetTimestamp: ts, TargetAuthor: "+15550001111",
+			Body: "B", EditedAtMS: tsB, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(WAL replay B): %v", err)
+		}
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "C" || !got.Edited {
+			t.Fatalf("after WAL replay B = %+v, want C preserved", got)
+		}
+		var count int
+		var editedAt int64
+		if err := store.db.QueryRow(`SELECT edit_count, live_edited_at_ms FROM signal_sync_state WHERE message_id = ?`, canonID).Scan(&count, &editedAt); err != nil || count != 2 || editedAt != tsB {
+			t.Fatalf("sync state after WAL replay B = (count=%d, editedAt=%d), err=%v; want (2, %d)", count, editedAt, err, tsB)
+		}
+
+		// v2 projector timestamped edit C -> D -> C advances LiveEditedAtMS and blocks stale replay.
+		const tsC2 = ts + 2000
+		if err := store.RecordOutgoingMessageWithEditTimestamp(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C2", TimestampMS: ts, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, "", tsC2); err != nil {
+			t.Fatalf("RecordOutgoingMessageWithEditTimestamp(C2): %v", err)
+		}
+		if err := store.db.QueryRow(`SELECT edit_count, live_edited_at_ms FROM signal_sync_state WHERE message_id = ?`, canonID).Scan(&count, &editedAt); err != nil || count != 3 || editedAt != tsC2 {
+			t.Fatalf("sync state after v2 edit = (count=%d, editedAt=%d), err=%v; want (3, %d)", count, editedAt, err, tsC2)
+		}
+
+		// Brand-new row projected with Edited=true also records EditCount >= 1 and LiveEditedAtMS.
+		const tsNew = ts + 3000
+		newID := fmt.Sprintf("signal:%d", tsNew)
+		if err := store.RecordOutgoingMessageWithEditTimestamp(&Message{
+			MessageID: newID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "new-edited-in-v2", TimestampMS: tsNew, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsNew),
+		}, "", tsNew+700); err != nil {
+			t.Fatalf("RecordOutgoingMessageWithEditTimestamp(new): %v", err)
+		}
+		if err := store.db.QueryRow(`SELECT edit_count, live_edited_at_ms FROM signal_sync_state WHERE message_id = ?`, newID).Scan(&count, &editedAt); err != nil || count != 1 || editedAt != tsNew+700 {
+			t.Fatalf("sync state for new v2-edited msg = (count=%d, editedAt=%d), err=%v; want (1, %d)", count, editedAt, err, tsNew+700)
+		}
+	})
+
+	t.Run("UpdateSignalMessageReactions preserves concurrent reactions added before write", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880003"
+		const ts = int64(1700000820000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		msgID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: msgID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880003",
+			Body: "msg", TimestampMS: ts, Status: "received",
+			Reactions:      `[{"emoji":"🎉","count":1,"actors":["+15552223333"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed msg: %v", err)
+		}
+
+		// Simulate SendReaction passing stale pre-RPC JSON (only 👍) after concurrent rescan added 🎉.
+		stalePreRPC := `[{"emoji":"👍","count":1,"actors":["+15550001111"]}]`
+		if err := store.UpdateSignalMessageReactions(msgID, stalePreRPC, "+15550001111", "👍", ts+100); err != nil {
+			t.Fatalf("UpdateSignalMessageReactions: %v", err)
+		}
+		got, _ := store.GetMessageByID(msgID)
+		if got == nil || !strings.Contains(got.Reactions, "🎉") || !strings.Contains(got.Reactions, "👍") {
+			t.Fatalf("concurrent reaction lost: got %+v, want both 🎉 and 👍", got)
+		}
+	})
+
+	t.Run("migrate fails when write lock blocks creating signal_folded_ids", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "locked.db")
+		seedStore, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("seed New(): %v", err)
+		}
+		if _, err := seedStore.db.Exec(`DROP TABLE signal_folded_ids`); err != nil {
+			t.Fatalf("drop signal_folded_ids: %v", err)
+		}
+		if err := seedStore.Close(); err != nil {
+			t.Fatalf("Close seedStore: %v", err)
+		}
+
+		locker, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open locker: %v", err)
+		}
+		defer locker.Close()
+		tx, err := locker.Begin()
+		if err != nil {
+			t.Fatalf("locker.Begin: %v", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO contacts (contact_id, name, number) VALUES ('lock', 'Lock', '+1')`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("acquire write lock: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		blockedStore, err := New(dbPath)
+		if err == nil {
+			_ = blockedStore.Close()
+			t.Fatal("New() succeeded despite write lock preventing signal_folded_ids migration")
 		}
 	})
 }

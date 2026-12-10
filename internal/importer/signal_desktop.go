@@ -249,8 +249,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if msg == nil {
 			continue
 		}
+		editEntries := parseSignalDesktopEditHistory(row.EditHistoryJSON)
 		initialState := &db.SignalSyncState{
-			EditCount:            len(parseSignalDesktopEditHistory(row.EditHistoryJSON)),
+			EditCount:            len(editEntries),
+			LiveEditedAtMS:       maxSignalDesktopEditHistoryTimestamp(editEntries),
 			BodySynthesized:      bodySynthesized,
 			BodySynthesizedKnown: true,
 			Reactions:            desktopReactionStateMap(desktopReactions),
@@ -469,6 +471,16 @@ func parseSignalDesktopEditHistory(editHistoryJSON string) []signalDesktopEditHi
 	return entries
 }
 
+func maxSignalDesktopEditHistoryTimestamp(entries []signalDesktopEditHistoryEntry) int64 {
+	var maxTS int64
+	for _, entry := range entries {
+		if entry.Timestamp > maxTS {
+			maxTS = entry.Timestamp
+		}
+	}
+	return maxTS
+}
+
 func signalDesktopEditAdvancesPastLive(entries []signalDesktopEditHistoryEntry, existingBody string, liveEditedAtMS int64, allowPreUpgradeEmptyOrigin bool) bool {
 	trimmedExisting := strings.TrimSpace(existingBody)
 	if trimmedExisting == "" {
@@ -543,7 +555,7 @@ func mergeSignalDesktopMessage(
 		state.LiveEditedAtMS == 0 &&
 		(strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
 		isSignalMediaPlaceholder(existing.Body)
-	preUpgradeEditedWithoutSyncState := existing.Edited && state.EditCount == 0 && state.LiveEditedAtMS == 0
+	preUpgradeEditedWithoutSyncState := existing.Edited && state.LiveEditedAtMS == 0
 	if strings.TrimSpace(incoming.Body) == "" ||
 		(bodySynthesized && strings.TrimSpace(existing.Body) != "" && !existingIsPlaceholder) {
 		incoming.Body = existing.Body
@@ -584,10 +596,15 @@ func mergeSignalDesktopMessage(
 		nextState.BodySynthesized = true
 		nextState.BodySynthesizedKnown = true
 	}
-	if !bodyFromExisting && desktopEditCount > nextState.EditCount {
-		nextState.EditCount = desktopEditCount
+	if !bodyFromExisting && !preUpgradeEditedWithoutSyncState {
+		if desktopEditCount > nextState.EditCount {
+			nextState.EditCount = desktopEditCount
+		}
+		if maxEditTS := maxSignalDesktopEditHistoryTimestamp(editEntries); maxEditTS > nextState.LiveEditedAtMS {
+			nextState.LiveEditedAtMS = maxEditTS
+		}
 	}
-	incoming.Edited = existing.Edited || (bodyReplacedByDesktop && desktopEditCount > 0)
+	incoming.Edited = existing.Edited || (!bodyFromExisting && desktopEditCount > 0)
 
 	if strings.TrimSpace(existing.Status) != "" && !strings.EqualFold(strings.TrimSpace(existing.Status), "sending") {
 		incoming.Status = existing.Status
@@ -642,6 +659,7 @@ func mergeSignalDesktopMessage(
 		existing.DecryptionKey != incoming.DecryptionKey ||
 		existing.Reactions != incoming.Reactions ||
 		existing.ReplyToID != incoming.ReplyToID ||
+		existing.Edited != incoming.Edited ||
 		existing.SourcePlatform != incoming.SourcePlatform ||
 		existing.SourceID != incoming.SourceID
 	return changed, nextState

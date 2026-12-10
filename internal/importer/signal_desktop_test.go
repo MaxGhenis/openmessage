@@ -2229,11 +2229,16 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 	})
 
 	t.Run("Desktop-imported incoming edit survives late original and equal-count rescan restores it", func(t *testing.T) {
-		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		dbPath := filepath.Join(t.TempDir(), "messages.db")
+		store, err := db.New(dbPath)
 		if err != nil {
 			t.Fatalf("db.New: %v", err)
 		}
-		defer store.Close()
+		defer func() {
+			if store != nil {
+				_ = store.Close()
+			}
+		}()
 
 		const convoID = "signal:+15551234567"
 		const ts = int64(1700000720000)
@@ -2271,13 +2276,29 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("after late original A = %+v, want body=B edited=true", got)
 		}
 
-		// Even if DB holds unedited A at equal edit_count=1, rescan restores B when history contains A.
-		if err := store.UpsertMessage(&db.Message{
-			MessageID: incID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
-			Body: "A", TimestampMS: ts, Status: "received", Edited: false,
-			SourcePlatform: "signal", SourceID: incSrc,
-		}); err != nil {
-			t.Fatalf("overwrite with A: %v", err)
+		// Force the stored row back to unedited A at equal edit_count=1 so rescan must actually repair it.
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close before raw overwrite: %v", err)
+		}
+		store = nil
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := rawDB.Exec(`UPDATE messages SET body = 'A', edited = 0 WHERE message_id = ?`, incID); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("raw overwrite with A: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+		store, err = db.New(dbPath)
+		if err != nil {
+			t.Fatalf("reopen db.New: %v", err)
+		}
+		beforeRescan, _ := store.GetMessageByID(incID)
+		if beforeRescan == nil || beforeRescan.Body != "A" || beforeRescan.Edited {
+			t.Fatalf("before equal-count rescan = %+v, want unedited A", beforeRescan)
 		}
 		if res, err := imp.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
 			t.Fatalf("ImportFromDB(rescan) = %+v, %v", res, err)
@@ -2351,6 +2372,250 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		got, _ := store.GetMessageByID(canonID)
 		if got == nil || got.Body != "C" || !got.Edited {
 			t.Fatalf("after Desktop-only C = %+v, want body=C edited=true", got)
+		}
+	})
+
+	t.Run("pre-upgrade edit cycle survives progressive lagging Desktop snapshots until timestamped edit", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000740000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		// Pre-upgrade row edited X -> A -> B -> A on main (Edited=true, no signal_sync_state).
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "A", TimestampMS: ts, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed pre-upgrade A: %v", err)
+		}
+
+		// Lagging snapshot 1: Desktop only saw X -> A.
+		supportDirA := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-snap-a", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "A", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"X","timestamp":%d}]`, ts),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirA, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(snap A) = %+v, %v", res, err)
+		}
+
+		// Lagging snapshot 2: Desktop advances to intermediate B (X -> A -> B). Must STILL keep A!
+		supportDirB := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-snap-b", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "B", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"X","timestamp":%d},{"body":"A","timestamp":%d}]`, ts, ts+200),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirB, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(snap B) = %+v, %v", res, err)
+		}
+		gotAfterLag, _ := store.GetMessageByID(canonID)
+		if gotAfterLag == nil || gotAfterLag.Body != "A" || !gotAfterLag.Edited {
+			t.Fatalf("after progressive lagging snapshots A then B = %+v, want A preserved", gotAfterLag)
+		}
+
+		// Once a real timestamped edit C arrives, subsequent Desktop edit C -> D advances.
+		const tsC = ts + 1000
+		if err := store.EditMessageWithTimestamp(canonID, "C", tsC); err != nil {
+			t.Fatalf("EditMessageWithTimestamp(C): %v", err)
+		}
+		supportDirD := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-snap-d", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "D", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"X","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d},{"body":"C","timestamp":%d}]`, ts, ts+200, ts+400, tsC),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirD, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(snap D) = %+v, %v", res, err)
+		}
+		gotD, _ := store.GetMessageByID(canonID)
+		if gotD == nil || gotD.Body != "D" {
+			t.Fatalf("after timestamped edit C then Desktop D = %+v, want D", gotD)
+		}
+	})
+
+	t.Run("Desktop import of C blocks WAL replay of B and v2 switch-back blocks lagging D", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000750000)
+		const tsB = ts + 500
+		const tsC1 = ts + 1000
+		const tsC2 = ts + 2000
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// Desktop imports incoming C (editHistory: A@ts, B@tsB) before WAL replays B.
+		supportDirC := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-inc-c", ConversationID: "priv-peer", Type: "incoming",
+				Source: "+15551234567", Body: "C", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, ts, tsB),
+			}},
+		})
+		impC := &SignalDesktop{SupportDir: supportDirC, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+		if res, err := impC.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(C) = %+v, %v", res, err)
+		}
+		incID, _ := signalDesktopMessageIDs(convoID, "+15551234567", ts, "", false)
+		if _, err := store.ApplySignalEdit(db.SignalEditParams{
+			ConversationID: convoID, TargetTimestamp: ts, TargetAuthor: "+15551234567",
+			Body: "B", EditedAtMS: tsB, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(WAL replay B): %v", err)
+		}
+		if res, err := impC.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(re-import C) = %+v, %v", res, err)
+		}
+		gotInc, _ := store.GetMessageByID(incID)
+		if gotInc == nil || gotInc.Body != "C" || !gotInc.Edited {
+			t.Fatalf("incoming C after WAL replay B = %+v, want C preserved", gotInc)
+		}
+
+		// v2-primary edit B -> C -> D -> C switched back via timestamped projection blocks lagging Desktop D.
+		outTS := ts + 10000
+		canonOutID := fmt.Sprintf("signal:%d", outTS)
+		if err := store.RecordOutgoingMessageWithEditTimestamp(&db.Message{
+			MessageID: canonOutID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "B", TimestampMS: outTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", outTS),
+		}, "", 0); err != nil {
+			t.Fatalf("seed B: %v", err)
+		}
+		if err := store.RecordOutgoingMessageWithEditTimestamp(&db.Message{
+			MessageID: canonOutID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C", TimestampMS: outTS, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", outTS),
+		}, "", tsC2); err != nil {
+			t.Fatalf("project v2 edit C: %v", err)
+		}
+		supportDirLagD := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: outTS,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-lag-d", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "D", SentAt: outTS,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"B","timestamp":%d},{"body":"C","timestamp":%d}]`, outTS, tsC1),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirLagD, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(lagging D) = %+v, %v", res, err)
+		}
+		gotOut, _ := store.GetMessageByID(canonOutID)
+		if gotOut == nil || gotOut.Body != "C" || !gotOut.Edited {
+			t.Fatalf("after v2 switch-back + lagging Desktop D = %+v, want C preserved", gotOut)
+		}
+	})
+
+	t.Run("folds pre-upgrade encrypted Desktop copy that originally had empty MediaID", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000760000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		const relAtt = "enc/later-saved.jpg"
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-enc-empty-ref", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "edited caption", SentAt: ts, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+			}},
+		})
+		encFile := filepath.Join(supportDir, "attachments.noindex", relAtt)
+		if err := os.MkdirAll(filepath.Dir(encFile), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(encFile, []byte("encrypted-bytes"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		// Old main copy had empty MediaID because file was missing at earlier import time.
+		localID, localSrc := signalDesktopMessageIDs(convoID, "+15550001111", ts, "", true)
+		canonID := fmt.Sprintf("signal:%d", ts)
+		for _, m := range []*db.Message{
+			{
+				MessageID: localID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MediaID: "", MimeType: "",
+				SourcePlatform: "signal", SourceID: localSrc,
+			},
+			{
+				MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "edited caption", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-enc-empty", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+		if gone, _ := store.GetMessageByID(localID); gone != nil {
+			t.Fatalf("empty-ref encrypted duplicate was not folded: %+v", gone)
+		}
+		gotCanon, _ := store.GetMessageByID(canonID)
+		if gotCanon == nil || gotCanon.MediaID != "v2blob:canon-enc-empty" || gotCanon.Body != "edited caption" {
+			t.Fatalf("canonical after empty-ref encrypted fold = %+v", gotCanon)
 		}
 	})
 }

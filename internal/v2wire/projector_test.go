@@ -398,6 +398,72 @@ func TestProjectorRunValidatesDependenciesAndAllowsNilEvents(t *testing.T) {
 	}
 }
 
+func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convoID = "signal:+15551230000"
+	const sentTS = int64(1700000950123)
+	seedLegacyConversation(t, legacy, convoID, "signal", false)
+	if _, _, err := MirrorConversation(legacy, v2, convoID); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(sentTS)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-edit-ts", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-edit-ts", RequestID: "req-edit-ts",
+			RemoteID: "1700000950123", Body: "B",
+		},
+	)
+
+	const tsC1 = sentTS + 500
+	const tsD = sentTS + 1000
+	const tsC2 = sentTS + 1500
+	for _, edit := range []struct {
+		expected string
+		next     string
+		at       int64
+	}{
+		{expected: "B", next: "C", at: tsC1},
+		{expected: "C", next: "D", at: tsD},
+		{expected: "D", next: "C", at: tsC2},
+	} {
+		repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(edit.at) })
+		if err != nil {
+			t.Fatalf("NewMessageRepository: %v", err)
+		}
+		if err := repo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-edit-ts", edit.expected, edit.next); err != nil {
+			t.Fatalf("ApplyOutboundEdit(%s->%s): %v", edit.expected, edit.next, err)
+		}
+	}
+
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor := newProjectorCursor(sentTS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	canonID := fmt.Sprintf("signal:%d", sentTS)
+	got, err := legacy.GetMessageByID(canonID)
+	if err != nil || got == nil || got.Body != "C" || !got.Edited {
+		t.Fatalf("projected legacy row = %+v, %v; want body=C edited=true", got, err)
+	}
+	// Earlier WAL replay at tsC1 (< tsC2) must be rejected because Projector persisted tsC2.
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTS,
+		Body: "D", EditedAtMS: tsC1, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(stale): %v", err)
+	}
+	afterStale, _ := legacy.GetMessageByID(canonID)
+	if afterStale == nil || afterStale.Body != "C" {
+		t.Fatalf("projected row overwritten by stale edit = %+v, want C", afterStale)
+	}
+}
+
 type projectorMessageSeed struct {
 	OutboxID        string
 	AccountID       string

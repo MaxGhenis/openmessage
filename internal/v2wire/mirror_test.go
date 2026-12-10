@@ -234,6 +234,59 @@ func TestMirrorReplyTargetReturnsExistingNaturalKeyMessageID(t *testing.T) {
 	}
 }
 
+func TestMirrorReplyTargetResolvesFoldedSignalMessageID(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convoID = "signal:+15551230000"
+	const ts = int64(1700000900123)
+	seedLegacyConversation(t, legacy, convoID, "signal", false)
+
+	// Seed a verified local row before canonical exists, then fold it into signal:<ts>.
+	foldedID := "signal:local:fedcba9876543210fedcba9876543210fedcba98"
+	if _, _, err := legacy.ReconcileSignalDesktopMessage(&db.Message{
+		MessageID: foldedID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "hello", TimestampMS: ts, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "local:fedcba9876543210fedcba9876543210fedcba98",
+	}, true, &db.SignalSyncState{SentAtVerified: true}, nil); err != nil {
+		t.Fatalf("seed fold target: %v", err)
+	}
+	canonID := "signal:1700000900123"
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "hello", TimestampMS: ts, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700000900123",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(canon): %v", err)
+	}
+	desktopMsg := &db.Message{
+		MessageID: foldedID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+		Body: "hello", TimestampMS: ts, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "local:fedcba9876543210fedcba9876543210fedcba98",
+	}
+	if _, _, err := legacy.ReconcileSignalDesktopMessage(desktopMsg, true, &db.SignalSyncState{SentAtVerified: true}, func(existing, canonical *db.Message, _, _, state *db.SignalSyncState, _ func(string) bool) (bool, string, *db.SignalSyncState) {
+		desktopMsg.MessageID = canonical.MessageID
+		desktopMsg.SourceID = canonical.SourceID
+		return true, existing.MessageID, state
+	}); err != nil {
+		t.Fatalf("ReconcileSignalDesktopMessage(fold): %v", err)
+	}
+	if gone, _ := legacy.GetMessageByID(foldedID); gone != nil {
+		t.Fatalf("foldedID still present: %+v", gone)
+	}
+
+	mirroredFoldedID, err := MirrorReplyTarget(legacy, v2, foldedID)
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(foldedID): %v", err)
+	}
+	mirroredCanonID, err := MirrorReplyTarget(legacy, v2, canonID)
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(canonID): %v", err)
+	}
+	if mirroredFoldedID == "" || mirroredFoldedID != mirroredCanonID {
+		t.Fatalf("MirrorReplyTarget(folded=%q) vs (canon=%q): got %q vs %q", foldedID, canonID, mirroredFoldedID, mirroredCanonID)
+	}
+}
+
 func openLegacyTestStore(t *testing.T) *db.Store {
 	t.Helper()
 	store, err := db.New(":memory:")

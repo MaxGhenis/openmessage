@@ -202,7 +202,7 @@ func EditMessageV2(
 	if err != nil {
 		return EditResult{}, err
 	}
-	if _, err := lease.Edit.EditMessage(ctx, bridge.EditRequest{
+	res, err := lease.Edit.EditMessage(ctx, bridge.EditRequest{
 		AccountID: target.AccountID,
 		Conversation: bridge.ConversationRef{
 			RemoteID: conversation.RemoteConversationID,
@@ -216,15 +216,22 @@ func EditMessageV2(
 		ReplyTo:   replyTo,
 		Body:      body,
 		RequestID: reqID,
-	}); err != nil {
+	})
+	if err != nil {
 		return EditResult{}, err
 	}
 
 	// Transport already accepted the edit; persist locally even if caller ctx
 	// cancels right after dispatch (mirrors dispatch.go storageMutationContext).
+	writeRepo := repository
+	if !res.AcceptedAt.IsZero() {
+		if stampedRepo, repoErr := sqlite.NewMessageRepository(deps.V2, func() time.Time { return res.AcceptedAt }); repoErr == nil {
+			writeRepo = stampedRepo
+		}
+	}
 	mutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := repository.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body); err != nil {
+	if err := writeRepo.ApplyOutboundEdit(mutCtx, target.AccountID, target.ConversationID, target.MessageID, target.Body, body); err != nil {
 		if errors.Is(err, sqlite.ErrMessageDeleted) {
 			return EditResult{}, fmt.Errorf("%w: message was deleted while editing", ErrEditNotEditable)
 		}
