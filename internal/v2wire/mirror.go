@@ -148,6 +148,8 @@ func mirrorConversation(
 	if conversation.IsGroup {
 		kind = sqlite.ConversationKindGroup
 	}
+	// MetadataJSON is written on insert only: refreshing an existing row keeps
+	// the metadata ingest keeps there (roster_incomplete among it).
 	if err := v2.UpsertOwnedConversation(sqlite.Conversation{
 		ConversationID:       legacyConversationID,
 		AccountID:            accountID,

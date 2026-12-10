@@ -3,10 +3,60 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 )
+
+// ConversationMetadataRosterIncompleteKey marks a group conversation whose
+// stored participant set was built from a snapshot with unaddressable peer(s),
+// so its visible peer set may be a strict subset of the real group.
+const ConversationMetadataRosterIncompleteKey = "roster_incomplete"
+
+// ConversationRosterIncomplete reports whether metadataJSON marks the
+// conversation's stored roster as incomplete.
+func ConversationRosterIncomplete(metadataJSON string) bool {
+	raw := strings.TrimSpace(metadataJSON)
+	if raw == "" || raw == "{}" {
+		return false
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return false
+	}
+	incomplete, _ := meta[ConversationMetadataRosterIncompleteKey].(bool)
+	return incomplete
+}
+
+// SetConversationRosterIncomplete returns metadataJSON with roster_incomplete
+// set when incomplete is true or removed when false.
+func SetConversationRosterIncomplete(metadataJSON string, incomplete bool) string {
+	if !incomplete && !ConversationRosterIncomplete(metadataJSON) {
+		return metadataJSON
+	}
+	meta := map[string]any{}
+	if raw := strings.TrimSpace(metadataJSON); raw != "" && raw != "{}" {
+		_ = json.Unmarshal([]byte(raw), &meta)
+	}
+	if meta == nil {
+		// JSON null (json_valid accepts it) unmarshals to a nil map.
+		meta = map[string]any{}
+	}
+	if incomplete {
+		meta[ConversationMetadataRosterIncompleteKey] = true
+	} else {
+		delete(meta, ConversationMetadataRosterIncompleteKey)
+	}
+	if len(meta) == 0 {
+		return "{}"
+	}
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return metadataJSON
+	}
+	return string(encoded)
+}
 
 // DisplacedRemoteIDPrefix marks a conversation whose remote ID binding was
 // taken over by another thread. Google Messages remote conversation IDs are
@@ -164,6 +214,9 @@ func (s *Store) FindGroupConversationByPeerSet(
 		return Conversation{}, fmt.Errorf("list group conversations: %w", err)
 	}
 	for _, group := range groups {
+		if ConversationRosterIncomplete(group.MetadataJSON) {
+			continue
+		}
 		peers, err := s.ListConversationPeerIdentities(accountID, group.ConversationID)
 		if err != nil {
 			return Conversation{}, err

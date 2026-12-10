@@ -1022,6 +1022,27 @@ func (w *Worker) refreshConversation(
 	if strings.TrimSpace(remoteID) == "" {
 		return sqlite.Conversation{}, fmt.Errorf("conversation remote ID is empty")
 	}
+	// Leave entries without a usable address off before anything reads the
+	// roster. One such entry used to fail IdentityKey and quarantine the whole
+	// snapshot, so a thread's kind, title and roster missed that update; and
+	// the roster written below and #176's rebinding
+	// (googleConversationEventTarget) now judge the same entries.
+	usable, unaddressable := addressableParticipants(accountID, platform, event.Participants)
+	event.Participants = usable
+	unaddressableSelf := 0
+	for _, participant := range unaddressable {
+		if participant.Identity.IsSelf {
+			unaddressableSelf++
+		}
+	}
+	if len(unaddressable) > 0 {
+		w.logger.Info().
+			Str("account_id", accountID).
+			Str("remote_conversation_id", remoteID).
+			Int("unaddressable", len(unaddressable)).
+			Int("unaddressable_self", unaddressableSelf).
+			Msg("Left conversation snapshot participants without a usable address off the roster")
+	}
 	type preparedParticipant struct {
 		participant bridge.Participant
 		role        sqlite.ParticipantRole
@@ -1076,6 +1097,7 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
+	peerUnaddressable := len(unaddressable) > unaddressableSelf
 	conversation, err := w.store.GetConversationByRemote(accountID, remoteID)
 	if platform == bridge.PlatformGoogle && rebind {
 		// Google remote IDs are device-local and re-key on a phone swap or
@@ -1087,12 +1109,55 @@ func (w *Worker) refreshConversation(
 			remoteID,
 			conversation,
 			err,
+			peerUnaddressable,
 		)
 	}
 	if err == nil && isStaleWhatsAppRevision(conversation.RemoteRevision, event.RemoteRevision) {
 		return conversation, nil
 	}
 	existed := err == nil
+	groupEvent := event.Kind == string(sqlite.ConversationKindGroup)
+	kindChanges := existed && strings.TrimSpace(event.Kind) != "" &&
+		sqlite.ConversationKind(strings.TrimSpace(event.Kind)) != conversation.Kind
+	if existed && peerUnaddressable && (groupEvent || kindChanges) {
+		// An incomplete snapshot cannot confirm whether this wire still
+		// belongs to the bound thread or was reused after a phone restore
+		// unless one of its addressable peers is a stored peer. Hold it (keep
+		// the bound thread's kind, metadata and roster intact until a complete
+		// or overlapping snapshot confirms it) when it names no addressable
+		// peer and is a group or would change the thread's kind, and when it
+		// is a group sharing no addressable peer with the thread. Applied, a
+		// snapshot naming no addressable peer would turn a bound 1:1 into a
+		// group, or a bound group into a 1:1, still holding the old peers (a
+		// left-out entry may be any of them); CheckSendTarget then sees
+		// matching kinds and no keyable remote peer, and lets a send through
+		// to whoever holds the wire now. A disjoint group snapshot would add
+		// unconfirmed peers to send-target checks and later rebind decisions.
+		storedPeers, peerErr := w.store.ListConversationPeerIdentities(accountID, conversation.ConversationID)
+		if peerErr != nil {
+			return sqlite.Conversation{}, peerErr
+		}
+		if len(storedPeers) > 0 {
+			// Judge the deduplicated entries, whose IsSelf folds every copy:
+			// an unflagged copy of an entry the snapshot also flags as the
+			// account is the account, not a shared member. createOnly keeps a
+			// held snapshot from rewriting stored identities.
+			peerEvent := event
+			peerEvent.Participants = make([]bridge.Participant, 0, len(prepared))
+			for _, item := range prepared {
+				if item.participant.Active && !item.participant.Identity.IsSelf {
+					peerEvent.Participants = append(peerEvent.Participants, item.participant)
+				}
+			}
+			resolvedPeers, resolveErr := w.resolveEventPeers(accountID, platform, peerEvent, true)
+			if resolveErr != nil {
+				return sqlite.Conversation{}, resolveErr
+			}
+			if len(resolvedPeers) == 0 || (groupEvent && !rostersConsistent(false, resolvedPeers, storedPeers)) {
+				return conversation, nil
+			}
+		}
+	}
 	var existingParticipants []sqlite.ConversationParticipant
 	var existingTitleDerived bool
 	var existingHasLiveWaState bool
@@ -1166,6 +1231,35 @@ func (w *Worker) refreshConversation(
 		}
 		conversation.UpdatedAtMS = nowMS
 	}
+	isHistorySnapshot := event.TitleProvenance == "history" &&
+		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
+	skipHistoryParticipants := existed &&
+		isHistorySnapshot &&
+		(len(existingParticipants) > 0 || existingHasLiveWaState)
+	// A snapshot that completes the roster clears roster_incomplete in the
+	// roster write below (ReplaceCompleteConversationParticipants), not in
+	// this row write: a failure in between would otherwise leave the old
+	// partial roster stored as complete, for a complete subset snapshot on
+	// another wire to claim. The roster write follows whenever the snapshot
+	// replaces it (len(participants) >= len(prepared)).
+	rosterComplete := false
+	if !skipHistoryParticipants {
+		rosterReplaced := !event.KeepParticipantsIfEmpty || len(prepared) > 0
+		if conversation.Kind == sqlite.ConversationKindGroup {
+			if peerUnaddressable {
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, true)
+			} else if rosterReplaced {
+				rosterComplete = true
+			}
+		} else if !peerUnaddressable {
+			if rosterReplaced {
+				rosterComplete = true
+			} else {
+				// No roster write follows to clear it with.
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
+			}
+		}
+	}
 	if err := w.store.UpsertConversation(conversation); err != nil {
 		return sqlite.Conversation{}, err
 	}
@@ -1177,11 +1271,6 @@ func (w *Worker) refreshConversation(
 		return sqlite.Conversation{}, err
 	}
 
-	isHistorySnapshot := event.TitleProvenance == "history" &&
-		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")
-	skipHistoryParticipants := existed &&
-		isHistorySnapshot &&
-		(len(existingParticipants) > 0 || existingHasLiveWaState)
 	if !skipHistoryParticipants {
 		participants := make([]sqlite.ConversationParticipant, 0, len(prepared))
 		createOnlyIdentity := !rebind || isHistorySnapshot
@@ -1201,9 +1290,48 @@ func (w *Worker) refreshConversation(
 				IsActive:       item.participant.Active,
 			})
 		}
-		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
-			if err := w.store.ReplaceConversationParticipants(conversation.ConversationID, participants); err != nil {
+		if len(unaddressable) > 0 {
+			// A stored participant the snapshot doesn't name stays when it may be
+			// one of the entries the snapshot couldn't address. An entry flagged
+			// as the account can only be one of the account's own identities; any
+			// other entry could be anyone, the account included (#160 saw its
+			// number listed unflagged). A complete snapshot still replaces the
+			// roster.
+			stored, err := w.store.ListParticipants(conversation.ConversationID)
+			if err != nil {
 				return sqlite.Conversation{}, err
+			}
+			named := make(map[string]struct{}, len(participants))
+			for _, participant := range participants {
+				named[participant.IdentityID] = struct{}{}
+			}
+			peerUnaddressable := len(unaddressable) > unaddressableSelf
+			for _, participant := range stored {
+				if _, ok := named[participant.IdentityID]; ok {
+					continue
+				}
+				if !peerUnaddressable {
+					identity, err := w.store.GetIdentity(participant.IdentityID)
+					if err != nil {
+						return sqlite.Conversation{}, err
+					}
+					if !identity.IsSelf {
+						continue
+					}
+				}
+				participants = append(participants, participant)
+			}
+		}
+		if !event.KeepParticipantsIfEmpty || len(participants) > 0 {
+			replace := w.store.ReplaceConversationParticipants
+			if rosterComplete {
+				replace = w.store.ReplaceCompleteConversationParticipants
+			}
+			if err := replace(conversation.ConversationID, participants); err != nil {
+				return sqlite.Conversation{}, err
+			}
+			if rosterComplete {
+				conversation.MetadataJSON = sqlite.SetConversationRosterIncomplete(conversation.MetadataJSON, false)
 			}
 		}
 	}
@@ -1413,13 +1541,18 @@ func (w *Worker) existingConversation(
 // deliver), or with one that cannot be keyed (such as a bare "+"), is left off
 // the roster instead of making the whole snapshot unusable. That also keeps the
 // stale-binding check from failing open on such an entry: an error there would
-// skip the snapshot without marking its remote ID contradicted.
+// skip the snapshot without marking its remote ID contradicted. The mint gets
+// the snapshot with those entries still in it: refreshConversation leaves
+// them off the roster itself and marks a group missing a peer
+// roster_incomplete, as a live mint is, so a complete snapshot of the visible
+// subset on another wire cannot claim the minted thread.
 func (w *Worker) applyHistoryConversation(
 	accountID string,
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	snapshot := event
 	usable := make([]bridge.Participant, 0, len(event.Participants))
 	for _, participant := range event.Participants {
 		raw := identityRaw(participant.Identity)
@@ -1471,7 +1604,7 @@ func (w *Worker) applyHistoryConversation(
 	}
 	// Either a fresh mint, or an earlier attempt of this frame committed the
 	// thread row and failed before its roster: write both again.
-	if _, err := w.refreshConversation(accountID, platform, event, false); err != nil {
+	if _, err := w.refreshConversation(accountID, platform, snapshot, false); err != nil {
 		return false, err
 	}
 	progress.setConversation(remoteID, true)
