@@ -250,18 +250,25 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		editEntries := parseSignalDesktopEditHistory(row.EditHistoryJSON)
+		editBodies := make([]string, 0, len(editEntries))
+		for _, entry := range editEntries {
+			editBodies = append(editBodies, entry.Body)
+		}
 		initialState := &db.SignalSyncState{
 			EditCount:            len(editEntries),
-			LiveEditedAtMS:       maxSignalDesktopEditHistoryTimestamp(editEntries),
+			LiveEditedAtMS:       signalDesktopCurrentEditTimestamp(editEntries, msg.Body, bodySynthesized),
 			BodySynthesized:      bodySynthesized,
 			BodySynthesizedKnown: true,
 			Reactions:            desktopReactionStateMap(desktopReactions),
 		}
-		imported, updated, err := store.ReconcileSignalDesktopMessageWithMatchMedia(
+		imported, updated, err := store.ReconcileSignalDesktopMessageWithOptions(
 			msg,
-			matchMediaRef,
-			row.SentAt > 0,
-			initialState,
+			db.SignalDesktopReconcileOptions{
+				MatchMediaID:      matchMediaRef,
+				DesktopEditBodies: editBodies,
+				HasSentAt:         row.SentAt > 0,
+				InitialState:      initialState,
+			},
 			func(existing, canonical *db.Message, existingState, canonicalState, state *db.SignalSyncState, hasMessage func(string) bool) (bool, string, *db.SignalSyncState) {
 				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
 					merged := *canonical
@@ -481,6 +488,26 @@ func maxSignalDesktopEditHistoryTimestamp(entries []signalDesktopEditHistoryEntr
 	return maxTS
 }
 
+func signalDesktopCurrentEditTimestamp(entries []signalDesktopEditHistoryEntry, currentBody string, bodySynthesized bool) int64 {
+	trimmedCurrent := strings.TrimSpace(currentBody)
+	var matchedMax int64
+	foundMatch := false
+	for _, entry := range entries {
+		entryBody := strings.TrimSpace(entry.Body)
+		if entryBody != trimmedCurrent && !(bodySynthesized && entryBody == "") {
+			continue
+		}
+		if !foundMatch || entry.Timestamp > matchedMax {
+			matchedMax = entry.Timestamp
+			foundMatch = true
+		}
+	}
+	if foundMatch {
+		return matchedMax
+	}
+	return maxSignalDesktopEditHistoryTimestamp(entries)
+}
+
 func signalDesktopEditAdvancesPastLive(entries []signalDesktopEditHistoryEntry, existingBody string, liveEditedAtMS int64, allowPreUpgradeEmptyOrigin bool) bool {
 	trimmedExisting := strings.TrimSpace(existingBody)
 	if trimmedExisting == "" {
@@ -556,6 +583,7 @@ func mergeSignalDesktopMessage(
 		(strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
 		isSignalMediaPlaceholder(existing.Body)
 	preUpgradeEditedWithoutSyncState := existing.Edited && state.LiveEditedAtMS == 0
+	currentEditTS := signalDesktopCurrentEditTimestamp(editEntries, incoming.Body, bodySynthesized)
 	if strings.TrimSpace(incoming.Body) == "" ||
 		(bodySynthesized && strings.TrimSpace(existing.Body) != "" && !existingIsPlaceholder) {
 		incoming.Body = existing.Body
@@ -563,7 +591,9 @@ func mergeSignalDesktopMessage(
 	} else if strings.TrimSpace(existing.Body) != "" &&
 		!existingIsPlaceholder &&
 		strings.TrimSpace(existing.Body) != strings.TrimSpace(incoming.Body) {
+		desktopIsOlderThanLive := currentEditTS > 0 && state.LiveEditedAtMS > 0 && currentEditTS < state.LiveEditedAtMS
 		if preUpgradeEditedWithoutSyncState ||
+			desktopIsOlderThanLive ||
 			desktopEditCount < state.EditCount ||
 			!signalDesktopEditAdvancesPastLive(editEntries, existing.Body, state.LiveEditedAtMS, allowPreUpgradeEmptyOrigin) {
 			incoming.Body = existing.Body
@@ -600,8 +630,8 @@ func mergeSignalDesktopMessage(
 		if desktopEditCount > nextState.EditCount {
 			nextState.EditCount = desktopEditCount
 		}
-		if maxEditTS := maxSignalDesktopEditHistoryTimestamp(editEntries); maxEditTS > nextState.LiveEditedAtMS {
-			nextState.LiveEditedAtMS = maxEditTS
+		if currentEditTS > nextState.LiveEditedAtMS {
+			nextState.LiveEditedAtMS = currentEditTS
 		}
 	}
 	incoming.Edited = existing.Edited || (!bodyFromExisting && desktopEditCount > 0)

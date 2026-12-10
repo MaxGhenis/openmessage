@@ -1254,15 +1254,31 @@ func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration
 	return result, nil, nil, false
 }
 
-func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemon(sendTimeout, method, params)
+func (b *Bridge) callDaemonCommandResult(op, method string, params map[string]any) (json.RawMessage, error) {
+	result, errData, err, _ := b.callDaemon(sendTimeout, method, params)
 	if err == nil {
-		return nil
+		return result, nil
 	}
 	if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) || isDaemonPreDispatchRPCError(err) {
-		return commandNotDispatchedError(op, err, errData)
+		return nil, commandNotDispatchedError(op, err, errData)
 	}
-	return commandError(op, err, errData)
+	return nil, commandError(op, err, errData)
+}
+
+func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
+	_, err := b.callDaemonCommandResult(op, method, params)
+	return err
+}
+
+func (b *Bridge) callDaemonReaction(op string, params map[string]any) (int64, error) {
+	result, err := b.callDaemonCommandResult(op, "sendReaction", params)
+	if err != nil {
+		return 0, err
+	}
+	if decoded, decErr := decodeSignalSendJSON(result); decErr == nil && decoded.Timestamp > 0 {
+		return decoded.Timestamp, nil
+	}
+	return 0, nil
 }
 
 func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (int64, error) {
@@ -1723,13 +1739,15 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 	}
 	signalRecipientParams(params, recipient, isGroup)
 
-	if err := b.callDaemonCommand("send Signal reaction", "sendReaction", params); err != nil {
+	sendStartedAtMS := now().UnixMilli()
+	reactionTS, err := b.callDaemonReaction("send Signal reaction", params)
+	if err != nil {
 		return err
 	}
 
 	storedEmoji := signalReactionStoreEmoji(emoji, action)
 	actor := firstNonEmpty(b.resolveContactAddress(account), account)
-	if err := b.store.UpdateSignalMessageReactions(target.MessageID, "", actor, storedEmoji, now().UnixMilli()); err != nil {
+	if err := b.store.UpdateSignalMessageReactions(target.MessageID, "", actor, storedEmoji, firstNonZeroInt64(reactionTS, sendStartedAtMS)); err != nil {
 		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {

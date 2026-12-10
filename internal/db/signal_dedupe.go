@@ -940,6 +940,11 @@ func getSignalSyncStateTx(q messageQueryRower, messageID string) (*SignalSyncSta
 	return buildSignalSyncState(messageID, liveEditedAtMS, editCount, raw, sentAtVerified, bodySynthesized, bodySynthesizedKnown), nil
 }
 
+// GetSignalSyncState returns the stored Signal sync provenance state for messageID.
+func (s *Store) GetSignalSyncState(messageID string) (*SignalSyncState, error) {
+	return getSignalSyncStateTx(s.db, messageID)
+}
+
 func buildSignalSyncState(messageID string, liveEditedAtMS int64, editCount int, raw string, sentAtVerified, bodySynthesized, bodySynthesizedKnown int) *SignalSyncState {
 	st := &SignalSyncState{
 		MessageID:            messageID,
@@ -1477,7 +1482,36 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 			return target, nil
 		}
 		if p.EditedAtMS == st.LiveEditedAtMS && (target.Edited || st.EditCount > 0) {
-			return target, nil
+			updated := *target
+			changed := false
+			if strings.TrimSpace(updated.ReplyToID) == "" && strings.TrimSpace(p.ReplyToID) != "" {
+				updated.ReplyToID = strings.TrimSpace(p.ReplyToID)
+				changed = true
+			}
+			if strings.TrimSpace(updated.MediaID) == "" && strings.TrimSpace(p.MediaID) != "" {
+				updated.MediaID = strings.TrimSpace(p.MediaID)
+				changed = true
+			}
+			if strings.TrimSpace(updated.MimeType) == "" && strings.TrimSpace(p.MimeType) != "" {
+				updated.MimeType = strings.TrimSpace(p.MimeType)
+				changed = true
+			}
+			if !changed {
+				return target, nil
+			}
+			if err := s.upsertMessageAndIndexTx(tx, &updated); err != nil {
+				return nil, err
+			}
+			if _, ok := parseSignalTimestampMessageID(updated.MessageID); ok && !st.SentAtVerified {
+				st.SentAtVerified = true
+				if err := upsertSignalSyncStateTx(tx, st); err != nil {
+					return nil, err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
+			return &updated, nil
 		}
 	}
 
@@ -1664,6 +1698,17 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 	if target == nil {
 		return ErrMessageNotFound
 	}
+	actorKey := NormalizeSignalReactionActorKey(actorID)
+	var st *SignalSyncState
+	if actorKey != "" {
+		st, err = getSignalSyncStateTx(tx, targetID)
+		if err != nil {
+			return err
+		}
+		if prev, ok := st.Reactions[actorKey]; ok && updatedAtMS > 0 && prev.UpdatedAtMS > updatedAtMS {
+			return nil
+		}
+	}
 	nextReactions := reactions
 	updateReactions := true
 	if strings.TrimSpace(actorID) != "" {
@@ -1679,11 +1724,7 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 			return err
 		}
 	}
-	if actorKey := NormalizeSignalReactionActorKey(actorID); actorKey != "" {
-		st, err := getSignalSyncStateTx(tx, targetID)
-		if err != nil {
-			return err
-		}
+	if actorKey != "" {
 		st.Reactions[actorKey] = SignalReactionState{
 			Source:      "live",
 			Emoji:       strings.TrimSpace(storedEmoji),
@@ -1696,6 +1737,46 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 	return tx.Commit()
 }
 
+// SignalDesktopReconcileOptions configures optional matching hints when
+// reconciling a Signal Desktop message inside ReconcileSignalDesktopMessageWithOptions.
+type SignalDesktopReconcileOptions struct {
+	MatchMediaID      string
+	DesktopEditBodies []string
+	HasSentAt         bool
+	InitialState      *SignalSyncState
+}
+
+func isSignalMediaPlaceholderBody(body string) bool {
+	switch strings.TrimSpace(body) {
+	case "[Attachment]", "[Photo]", "[Video]", "[Audio]":
+		return true
+	default:
+		return false
+	}
+}
+
+func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncState, desktopBody string, desktopEditBodies []string) bool {
+	if existing == nil {
+		return false
+	}
+	trimmedExisting := strings.TrimSpace(existing.Body)
+	if trimmedExisting == "" {
+		return true
+	}
+	if trimmedExisting == strings.TrimSpace(desktopBody) {
+		return true
+	}
+	for _, histBody := range desktopEditBodies {
+		if trimmedExisting == strings.TrimSpace(histBody) {
+			return true
+		}
+	}
+	if existingState != nil && existingState.BodySynthesizedKnown {
+		return existingState.BodySynthesized
+	}
+	return isSignalMediaPlaceholderBody(trimmedExisting)
+}
+
 // ReconcileSignalDesktopMessage atomically checks for existing local/canonical
 // matches inside a write transaction, runs prepare when an existing row is
 // found, and inserts, updates, retargets references, or drops msg accordingly.
@@ -1705,7 +1786,10 @@ func (s *Store) ReconcileSignalDesktopMessage(
 	initialState *SignalSyncState,
 	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
 ) (imported bool, updated bool, err error) {
-	return s.ReconcileSignalDesktopMessageWithMatchMedia(msg, "", hasSentAt, initialState, prepare)
+	return s.ReconcileSignalDesktopMessageWithOptions(msg, SignalDesktopReconcileOptions{
+		HasSentAt:    hasSentAt,
+		InitialState: initialState,
+	}, prepare)
 }
 
 // ReconcileSignalDesktopMessageWithMatchMedia behaves like
@@ -1719,6 +1803,25 @@ func (s *Store) ReconcileSignalDesktopMessageWithMatchMedia(
 	initialState *SignalSyncState,
 	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
 ) (imported bool, updated bool, err error) {
+	return s.ReconcileSignalDesktopMessageWithOptions(msg, SignalDesktopReconcileOptions{
+		MatchMediaID: matchMediaID,
+		HasSentAt:    hasSentAt,
+		InitialState: initialState,
+	}, prepare)
+}
+
+// ReconcileSignalDesktopMessageWithOptions behaves like
+// ReconcileSignalDesktopMessageWithMatchMedia while carrying Desktop edit
+// history bodies to safely constrain empty-ref alias folding.
+func (s *Store) ReconcileSignalDesktopMessageWithOptions(
+	msg *Message,
+	opts SignalDesktopReconcileOptions,
+	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
+) (imported bool, updated bool, err error) {
+	hasSentAt := opts.HasSentAt
+	matchMediaID := opts.MatchMediaID
+	initialState := opts.InitialState
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, false, err
@@ -1760,14 +1863,15 @@ func (s *Store) ReconcileSignalDesktopMessageWithMatchMedia(
 			sameDesktopAttachment := hasDesktopAttachment &&
 				strings.TrimSpace(existing.MediaID) == effectiveDesktopMedia
 			emptyRefForAttachment := hasDesktopAttachment &&
-				strings.TrimSpace(existing.MediaID) == ""
+				strings.TrimSpace(existing.MediaID) == "" &&
+				emptyRefBodyMatchesDesktop(existing, existingState, msg.Body, opts.DesktopEditBodies)
 			if canonical != nil {
 				if !sameDesktopAttachment && !emptyRefForAttachment {
 					// Never fold or delete an unverified legacy signal:local row when
 					// a canonical sent row already exists; it may be a receive-time collision.
 					existing = nil
 				}
-			} else if !sameDesktopAttachment && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
+			} else if !sameDesktopAttachment && !emptyRefForAttachment && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.
 				verifiedID := signalVerifiedOutgoingMessageID(msg.ConversationID, msg.TimestampMS)

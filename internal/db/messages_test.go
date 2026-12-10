@@ -3566,4 +3566,140 @@ func TestSignalRound10Regressions(t *testing.T) {
 			t.Fatal("New() succeeded despite write lock preventing signal_folded_ids migration")
 		}
 	})
+
+	t.Run("ReconcileSignalDesktopMessageWithOptions keeps unrelated unverified empty-ref text", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880004"
+		const ts = int64(1700000830000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		localID := signalLocalOutgoingMessageID(conv, ts)
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: localID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "unrelated text A", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed local text A: %v", err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			MediaID: "v2blob:photo-b", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed canonical photo B: %v", err)
+		}
+		desktopMsg := &Message{
+			MessageID: localID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(localID, "signal:"),
+		}
+		_, _, err := store.ReconcileSignalDesktopMessageWithOptions(desktopMsg, SignalDesktopReconcileOptions{
+			MatchMediaID:      "signallocal:photo-b",
+			DesktopEditBodies: []string{""},
+			HasSentAt:         true,
+			InitialState:      &SignalSyncState{SentAtVerified: true, BodySynthesized: true, BodySynthesizedKnown: true},
+		}, func(existing, canonical *Message, _, _, state *SignalSyncState, _ func(string) bool) (bool, string, *SignalSyncState) {
+			if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
+				return true, existing.MessageID, state
+			}
+			return false, "", state
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSignalDesktopMessageWithOptions: %v", err)
+		}
+		keptA, err := store.GetMessageByID(localID)
+		if err != nil || keptA == nil || keptA.Body != "unrelated text A" {
+			t.Fatalf("unrelated local text A = %+v, %v; want preserved", keptA, err)
+		}
+	})
+
+	t.Run("ApplySignalEdit on equal timestamp fills missing media, mime, and reply target without raising EditCount", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880005"
+		const ts = int64(1700000840000)
+		const editTS = ts + 500
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		msgID := fmt.Sprintf("signal:%d", ts)
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: msgID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880005",
+			Body: "desktop edited caption", TimestampMS: ts, Status: "received", Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, true, &SignalSyncState{
+			EditCount:            2,
+			LiveEditedAtMS:       editTS,
+			SentAtVerified:       true,
+			BodySynthesizedKnown: true,
+		}, nil); err != nil {
+			t.Fatalf("seed Desktop-imported edit: %v", err)
+		}
+
+		updated, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts,
+			TargetAuthor:    "+15558880005",
+			Body:            "live body ignored at equal ts",
+			MediaID:         "signalatt:live-1",
+			MimeType:        "image/jpeg",
+			ReplyToID:       "signal:reply-target",
+			EditedAtMS:      editTS,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(equal ts): %v", err)
+		}
+		if updated.Body != "desktop edited caption" || updated.MediaID != "signalatt:live-1" || updated.MimeType != "image/jpeg" || updated.ReplyToID != "signal:reply-target" {
+			t.Fatalf("after equal-ts ApplySignalEdit = %+v", updated)
+		}
+		var editCount int
+		if err := store.db.QueryRow(`SELECT edit_count FROM signal_sync_state WHERE message_id = ?`, msgID).Scan(&editCount); err != nil || editCount != 2 {
+			t.Fatalf("edit_count = (%d, %v), want 2", editCount, err)
+		}
+	})
+
+	t.Run("UpdateSignalMessageReactions skips stale removal when newer actor reaction exists", func(t *testing.T) {
+		store := newTestStore(t)
+		const conv = "signal:+15558880006"
+		const ts = int64(1700000850000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		msgID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&Message{
+			MessageID: msgID, ConversationID: conv, SenderName: "Peer", SenderNumber: "+15558880006",
+			Body: "msg", TimestampMS: ts, Status: "received",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed msg: %v", err)
+		}
+		if err := store.UpdateSignalMessageReactions(msgID, "", "+15550001111", "❤️", ts+500); err != nil {
+			t.Fatalf("UpdateSignalMessageReactions(newer add): %v", err)
+		}
+		// Stale removal from an earlier send (ts+200 < ts+500) must not delete ❤️.
+		if err := store.UpdateSignalMessageReactions(msgID, "", "+15550001111", "", ts+200); err != nil {
+			t.Fatalf("UpdateSignalMessageReactions(stale remove): %v", err)
+		}
+		got, _ := store.GetMessageByID(msgID)
+		if got == nil || !strings.Contains(got.Reactions, "❤️") {
+			t.Fatalf("newer reaction erased by stale removal: %+v", got)
+		}
+		st, err := store.GetSignalSyncState(msgID)
+		if err != nil {
+			t.Fatalf("GetSignalSyncState: %v", err)
+		}
+		if gotState := st.Reactions["+15550001111"]; gotState.Emoji != "❤️" || gotState.UpdatedAtMS != ts+500 {
+			t.Fatalf("reaction sync state overwritten = %+v, want ❤️ @ %d", gotState, ts+500)
+		}
+	})
 }

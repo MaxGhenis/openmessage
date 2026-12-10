@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"reflect"
@@ -474,5 +475,68 @@ func TestSignalEditTimestampAndFoldedReactionReplyResolution(t *testing.T) {
 	canonText, _ := store.GetMessageByID(canonTextID)
 	if canonText == nil || !strings.Contains(canonText.Reactions, "🎉") || !strings.Contains(canonText.Reactions, "🔥") {
 		t.Fatalf("concurrent reaction lost after SendReaction: %+v", canonText)
+	}
+
+	// 6. SendReaction remove stamps Signal's returned timestamp (not local now()) and
+	// does not erase a newer reaction added by another device on the same account.
+	const reactMsgTS = int64(1700100005000)
+	canonReactionID := fmt.Sprintf("signal:%d", reactMsgTS)
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID: canonReactionID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+		Body: "react target", TimestampMS: reactMsgTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", reactMsgTS),
+	}, ""); err != nil {
+		t.Fatalf("seed canonReactionID: %v", err)
+	}
+	const olderAddTS = reactMsgTS + 50
+	const removeSendTS = reactMsgTS + 200
+	const newerAddTS = reactMsgTS + 300
+	if err := store.UpdateSignalMessageReactions(canonReactionID, "", "+15551230000", "👍", olderAddTS); err != nil {
+		t.Fatalf("seed own 👍 reaction: %v", err)
+	}
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			// Another device on the same account adds ❤️ at newerAddTS (> removeSendTS) while remove RPC is in flight.
+			if err := store.UpdateSignalMessageReactions(canonReactionID, "", "+15551230000", "❤️", newerAddTS); err != nil {
+				t.Fatalf("concurrent newer device reaction: %v", err)
+			}
+			return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[]}`, removeSendTS)), nil
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := b.SendReaction(convoID, canonReactionID, "👍", "remove"); err != nil {
+		t.Fatalf("SendReaction(stale remove): %v", err)
+	}
+	afterStaleRemove, _ := store.GetMessageByID(canonReactionID)
+	if afterStaleRemove == nil || !strings.Contains(afterStaleRemove.Reactions, "❤️") {
+		t.Fatalf("newer same-account reaction erased by stale remove: %+v", afterStaleRemove)
+	}
+
+	// When SendReaction remove completes first, it stores removeSendTS (not local now())
+	// so a newer reaction at newer2AddTS (< now()) is not rejected later.
+	const remove2SendTS = reactMsgTS + 400
+	const newer2AddTS = reactMsgTS + 500
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method == "sendReaction" {
+			return json.RawMessage(fmt.Sprintf(`{"timestamp":%d,"results":[]}`, remove2SendTS)), nil
+		}
+		return json.RawMessage(`{}`), nil
+	})
+	if err := b.SendReaction(convoID, canonReactionID, "❤️", "remove"); err != nil {
+		t.Fatalf("SendReaction(remove2): %v", err)
+	}
+	stAfterRemove, err := store.GetSignalSyncState(canonReactionID)
+	if err != nil {
+		t.Fatalf("GetSignalSyncState: %v", err)
+	}
+	if gotR := stAfterRemove.Reactions["+15551230000"]; gotR.Emoji != "" || gotR.UpdatedAtMS != remove2SendTS {
+		t.Fatalf("reaction state after remove = %+v, want empty @ %d", gotR, remove2SendTS)
+	}
+	if err := store.UpdateSignalMessageReactions(canonReactionID, "", "+15551230000", "😂", newer2AddTS); err != nil {
+		t.Fatalf("apply newer reaction after remove2: %v", err)
+	}
+	afterNewer2, _ := store.GetMessageByID(canonReactionID)
+	if afterNewer2 == nil || !strings.Contains(afterNewer2.Reactions, "😂") {
+		t.Fatalf("newer reaction after remove2 not stored: %+v", afterNewer2)
 	}
 }
