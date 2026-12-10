@@ -260,6 +260,7 @@ type VideoCompatResult struct {
 	Passthrough       bool
 	TransientFallback bool
 	SourceHash        string
+	SourceMIME        string
 	File              *PinnedMediaFile
 	FilePath          string
 	ETag              string
@@ -272,6 +273,7 @@ type VideoCompatLegacyResolved struct {
 	Passthrough       bool
 	TransientFallback bool
 	SourceHash        string
+	SourceMIME        string
 	ETag              string
 	Size              int64
 	RawData           []byte
@@ -344,8 +346,10 @@ type VideoCompatCache struct {
 	respSem     chan struct{}
 	queuedResp  atomic.Int32
 
-	pruneMu sync.Mutex
-	mu      sync.RWMutex
+	pruneMu               sync.Mutex
+	mu                    sync.RWMutex
+	spaceMu               sync.Mutex
+	pendingFreeSpaceBytes int64
 
 	passthrough          map[string]struct{}
 	hashETags            map[string]string
@@ -427,23 +431,53 @@ func (c *VideoCompatCache) SetFreeSpaceCheckForTest(minFree int64, fn func(strin
 	}
 }
 
-func (c *VideoCompatCache) hasCacheFreeMargin(dir string, pendingWrite int64) bool {
+var beforeFreeSpaceWriteHook func(pending int64)
+
+func (c *VideoCompatCache) reserveCacheFreeMargin(dir string, pendingWrite int64) (int64, bool) {
 	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
-		return true
+		return 0, true
 	}
+	c.spaceMu.Lock()
+	defer c.spaceMu.Unlock()
 	avail, err := c.availableSpaceFn(dir)
 	if err != nil {
-		return true
+		return 0, true
 	}
 	margin := uint64(c.minFreeBytes)
+	pendingTotal := c.pendingFreeSpaceBytes
 	if pendingWrite > 0 {
-		need := uint64(pendingWrite)
+		if pendingTotal > math.MaxInt64-pendingWrite {
+			return 0, false
+		}
+		pendingTotal += pendingWrite
+	}
+	if pendingTotal > 0 {
+		need := uint64(pendingTotal)
 		if margin > math.MaxUint64-need {
-			return false
+			return 0, false
 		}
 		margin += need
 	}
-	return avail >= margin
+	if avail < margin {
+		return 0, false
+	}
+	if pendingWrite > 0 {
+		c.pendingFreeSpaceBytes += pendingWrite
+		return pendingWrite, true
+	}
+	return 0, true
+}
+
+func (c *VideoCompatCache) releaseCacheFreeMargin(reserved int64) {
+	if c == nil || reserved <= 0 {
+		return
+	}
+	c.spaceMu.Lock()
+	c.pendingFreeSpaceBytes -= reserved
+	if c.pendingFreeSpaceBytes < 0 {
+		c.pendingFreeSpaceBytes = 0
+	}
+	c.spaceMu.Unlock()
 }
 
 // HasVideoTranscoder reports whether ffmpeg with libx264 encoding is available.
@@ -1780,6 +1814,19 @@ func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) 
 	}
 	defer c.releaseReservation(int64(len(data)))
 
+	reservedSpace, ok := c.reserveCacheFreeMargin(cacheDir, int64(len(data)))
+	if !ok {
+		return nil, ErrInsufficientCacheSpace
+	}
+	defer func() {
+		if reservedSpace > 0 {
+			c.releaseCacheFreeMargin(reservedSpace)
+		}
+	}()
+	if beforeFreeSpaceWriteHook != nil {
+		beforeFreeSpaceWriteHook(reservedSpace)
+	}
+
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
 		return nil, err
@@ -1787,12 +1834,15 @@ func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) 
 	tmpPath := tmpOut.Name()
 	defer os.Remove(tmpPath)
 	_ = tmpOut.Chmod(videoCompatFileMode)
-	if _, err := tmpOut.Write(data); err != nil {
-		_ = tmpOut.Close()
-		return nil, err
+	_, writeErr := tmpOut.Write(data)
+	closeErr := tmpOut.Close()
+	c.releaseCacheFreeMargin(reservedSpace)
+	reservedSpace = 0
+	if writeErr != nil {
+		return nil, writeErr
 	}
-	if err := tmpOut.Close(); err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	_, pinned, err := c.publishAndPinCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true, true)
 	if err != nil {
@@ -1859,8 +1909,19 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	if err := ensureReserved(int64(len(prefix))); err != nil {
 		return "", 0, nil, err
 	}
-	if !c.hasCacheFreeMargin(cacheDir, int64(len(prefix))) {
+	var reservedSpace int64
+	defer func() {
+		if reservedSpace > 0 {
+			c.releaseCacheFreeMargin(reservedSpace)
+		}
+	}()
+	prefixSpace, ok := c.reserveCacheFreeMargin(cacheDir, int64(len(prefix)))
+	if !ok {
 		return "", 0, nil, ErrInsufficientCacheSpace
+	}
+	reservedSpace += prefixSpace
+	if beforeFreeSpaceWriteHook != nil && len(prefix) > 0 {
+		beforeFreeSpaceWriteHook(prefixSpace)
 	}
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
@@ -1874,11 +1935,9 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	h := sha256.New()
 	mw := io.MultiWriter(tmpOut, h)
 	if len(prefix) > 0 {
-		if !c.hasCacheFreeMargin(cacheDir, int64(len(prefix))) {
-			_ = tmpOut.Close()
-			return "", 0, nil, ErrInsufficientCacheSpace
-		}
 		n, wErr := mw.Write(prefix)
+		c.releaseCacheFreeMargin(prefixSpace)
+		reservedSpace -= prefixSpace
 		totalSize += int64(n)
 		if wErr != nil {
 			_ = tmpOut.Close()
@@ -1906,11 +1965,18 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 					_ = tmpOut.Close()
 					return "", 0, nil, resErr
 				}
-				if !c.hasCacheFreeMargin(cacheDir, int64(nr)) {
+				chunkSpace, ok := c.reserveCacheFreeMargin(cacheDir, int64(nr))
+				if !ok {
 					_ = tmpOut.Close()
 					return "", 0, nil, ErrInsufficientCacheSpace
 				}
+				reservedSpace += chunkSpace
+				if beforeFreeSpaceWriteHook != nil {
+					beforeFreeSpaceWriteHook(chunkSpace)
+				}
 				nw, wErr := mw.Write(buf[:nr])
+				c.releaseCacheFreeMargin(chunkSpace)
+				reservedSpace -= chunkSpace
 				totalSize += int64(nw)
 				if wErr != nil {
 					_ = tmpOut.Close()
@@ -1966,12 +2032,14 @@ func (c *VideoCompatCache) LookupLegacyRef(refKey string, mode VideoCompatMode) 
 	if entry.passthrough {
 		if res, hit := c.openCachedOrig(entry.sourceHash, entry.mime); hit {
 			res.Passthrough = true
+			res.SourceMIME = entry.mime
 			return res, true
 		}
 		return VideoCompatResult{}, false
 	}
 	if res, hit := c.OpenCached(entry.sourceHash, mode, entry.mime); hit {
 		res.SourceHash = entry.sourceHash
+		res.SourceMIME = entry.mime
 		return res, true
 	}
 	return VideoCompatResult{}, false

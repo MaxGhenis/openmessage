@@ -7902,31 +7902,8 @@ body::after {
       return false;
     }
 
-    const hadOriginalBytes =
-      el.dataset.mediaHeadOk === 'true' ||
-      el.dataset.mediaOriginalOk === 'true' ||
-      (el.readyState >= 1 && !el.error);
-    if (hadOriginalBytes) {
-      el.dataset.mediaOriginalOk = 'true';
-    }
-
-    el.dataset.mediaCompatTried = 'true';
-    mediaRetriesInFlight.add(el);
-    delete el.dataset.mediaLoaded;
-    delete el.dataset.mediaRetries;
-    delete el.dataset.mediaHeadOk;
-    delete el.dataset.mediaLastHeadStatus;
-    delete el.dataset.mediaLastVideoError;
-    el.style.display = 'none';
-    const loader = ensureMediaLoader(el, 'video');
-    clearMediaLoaderTimer(loader);
-    if (loader) {
-      loader.classList.remove('is-deferred', 'is-error');
-      loader.classList.add('show-label');
-      setMediaLoaderLabel(loader, 'Converting video...');
-    }
-
     const compatSrc = appendMediaQueryParam(baseSrc, 'compat', 'h264');
+    mediaRetriesInFlight.add(el);
     let scheduledRetry = false;
     try {
       if (requireOriginalHeadOk) {
@@ -7937,6 +7914,30 @@ body::after {
         }
         el.dataset.mediaOriginalOk = 'true';
       }
+
+      const hadOriginalBytes =
+        el.dataset.mediaHeadOk === 'true' ||
+        el.dataset.mediaOriginalOk === 'true' ||
+        (el.readyState >= 1 && !el.error);
+      if (hadOriginalBytes) {
+        el.dataset.mediaOriginalOk = 'true';
+      }
+
+      el.dataset.mediaCompatTried = 'true';
+      delete el.dataset.mediaLoaded;
+      delete el.dataset.mediaRetries;
+      delete el.dataset.mediaHeadOk;
+      delete el.dataset.mediaLastHeadStatus;
+      delete el.dataset.mediaLastVideoError;
+      el.style.display = 'none';
+      const loader = ensureMediaLoader(el, 'video');
+      clearMediaLoaderTimer(loader);
+      if (loader) {
+        loader.classList.remove('is-deferred', 'is-error');
+        loader.classList.add('show-label');
+        setMediaLoaderLabel(loader, 'Converting video...');
+      }
+
       const compatResp = await fetch(compatSrc, { method: 'HEAD', cache: 'no-store' });
       if (!el.isConnected) return true;
       el.dataset.mediaLastHeadStatus = String(compatResp.status);
@@ -8090,7 +8091,7 @@ body::after {
       if (canTryCompatH264 && await tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk: true })) {
         return;
       }
-      if (kind === 'video' && el.dataset.mediaCompatTried === 'true' && baseSrc.startsWith('/api/')) {
+      if (kind === 'video' && isCompatRetry && baseSrc.startsWith('/api/')) {
         try {
           const checkResp = await fetch(activeSrc, { method: 'HEAD', cache: 'no-store' });
           if (!el.isConnected) return;
@@ -14686,7 +14687,7 @@ body::after {
 
   $messagesArea.addEventListener('scroll', () => {
     const curScrollTop = $messagesArea.scrollTop;
-    if (!shouldIgnoreThreadScrollSync() && (hasThreadUserScrollIntent() || isThreadNearBottom() || curScrollTop < lastObservedThreadScrollTop)) {
+    if (!shouldIgnoreThreadScrollSync() && (hasThreadUserScrollIntent() || (curScrollTop < lastObservedThreadScrollTop && !isThreadNearBottom()))) {
       syncThreadBottomFollowState();
     }
     lastObservedThreadScrollTop = curScrollTop;
@@ -14700,6 +14701,18 @@ body::after {
     }
     if (threadDistanceFromBottom() < 120 && lastRenderedWindowEnd < loadedMessages.length) {
       shiftThreadRenderWindow(THREAD_RENDER_WINDOW_STEP);
+    }
+  });
+
+  const THREAD_SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ', 'Spacebar']);
+  $messagesArea.addEventListener('keydown', (event) => {
+    const target = event.target;
+    const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (target && target.isContentEditable)) {
+      return;
+    }
+    if (THREAD_SCROLL_KEYS.has(event.key)) {
+      armThreadUserScrollIntent();
     }
   });
 

@@ -404,6 +404,7 @@ func serveLegacyMediaWithCompat(
 			return media.VideoCompatLegacyResolved{
 				Passthrough: cached.Passthrough,
 				SourceHash:  sourceHash,
+				SourceMIME:  cached.SourceMIME,
 				ETag:        cached.ETag,
 				Size:        cached.Size,
 				MIME:        cached.MIME,
@@ -506,12 +507,17 @@ func serveLegacyMediaWithCompat(
 		}
 		if !res.Passthrough {
 			compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, false)
+			servedMIME := res.MIME
+			if servedMIME == "" {
+				servedMIME = "video/mp4"
+			}
 			return media.VideoCompatLegacyResolved{
 				Passthrough: false,
 				SourceHash:  sourceHash,
+				SourceMIME:  resolvedMIME,
 				ETag:        res.ETag,
 				Size:        res.Size,
-				MIME:        resolvedMIME,
+				MIME:        servedMIME,
 				HoldPin:     res.File,
 			}, nil
 		}
@@ -585,7 +591,11 @@ func serveLegacyMediaWithCompat(
 			return
 		}
 		if resolved.SourceHash != "" {
-			if pinned, ok := compatCache.OpenCached(resolved.SourceHash, compatMode, resolved.MIME); ok && pinned.File != nil {
+			lookupMIME := resolved.SourceMIME
+			if lookupMIME == "" {
+				lookupMIME = resolved.MIME
+			}
+			if pinned, ok := compatCache.OpenCached(resolved.SourceHash, compatMode, lookupMIME); ok && pinned.File != nil {
 				releaseResolved()
 				writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 				return
