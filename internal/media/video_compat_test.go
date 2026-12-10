@@ -1082,3 +1082,185 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("StoreLegacyRaw did not overwrite same-size corrupt .orig: got=%q err=%v", got, err)
 	}
 }
+
+func TestPruneRechecksPinsUnderLockBeforeUnlink(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "prune-recheck")
+	c := NewVideoCompatCache(dir)
+	c.maxBytes = 500
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	targetPayload := bytes.Repeat([]byte("A"), 200)
+	targetHash := HashBytesSHA256(targetPayload)
+	targetBase, err := c.origFileName(targetHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(dir, targetBase)
+	if err := os.WriteFile(targetPath, targetPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	idlePayload := bytes.Repeat([]byte("B"), 200)
+	idleHash := HashBytesSHA256(idlePayload)
+	idleBase, err := c.origFileName(idleHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idlePath := filepath.Join(dir, idleBase)
+	if err := os.WriteFile(idlePath, idlePayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure targetBase sorts ahead of idleBase by modTime so prune visits targetBase first.
+	now := time.Now()
+	_ = os.Chtimes(targetPath, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+	_ = os.Chtimes(idlePath, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+	var midPrunePin *PinnedMediaFile
+	t.Cleanup(func() {
+		pruneBeforeRemoveHook = nil
+		if midPrunePin != nil {
+			_ = midPrunePin.Close()
+		}
+	})
+	pruneBeforeRemoveHook = func(fileName string) {
+		if fileName != targetBase || midPrunePin != nil {
+			return
+		}
+		f, info, openErr := openRegularNoSymlink(dir, targetBase)
+		if openErr != nil {
+			return
+		}
+		if p, ok := c.pinFileIfSameFile(dir, targetBase, f, info); ok {
+			midPrunePin = p
+		}
+	}
+
+	// Reserving 300 bytes needs totalDisk <= 200. targetBase becomes pinned mid-prune,
+	// so prune must skip targetBase and evict idleBase instead.
+	if !c.reserveBudget(dir, "", 300) {
+		t.Fatal("expected reserveBudget(300) to succeed by evicting idleBase instead of newly-pinned targetBase")
+	}
+	pruneBeforeRemoveHook = nil
+	if midPrunePin == nil {
+		t.Fatal("expected hook to pin targetBase mid-prune")
+	}
+	if _, statErr := os.Stat(targetPath); statErr != nil {
+		t.Fatalf("expected newly-pinned targetBase to remain on disk, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(idlePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected idleBase to be evicted, statErr=%v", statErr)
+	}
+	c.mu.RLock()
+	unlinked := c.unlinkedPinnedBytes
+	reserved := c.reservedStagingBytes
+	c.mu.RUnlock()
+	if unlinked != 0 || reserved != 300 {
+		t.Fatalf("cache accounting = unlinked:%d reserved:%d, want (0, 300)", unlinked, reserved)
+	}
+	c.releaseReservation(300)
+
+	// Trying to reserve 350 bytes while targetBase (200 bytes) is pinned must fail
+	// rather than unlinking targetBase and overcommitting maxBytes.
+	if c.reserveBudget(dir, "", 350) {
+		t.Fatal("expected reserveBudget(350) to fail while pinned 200-byte targetBase is on disk")
+	}
+	if _, statErr := os.Stat(targetPath); statErr != nil {
+		t.Fatalf("expected pinned targetBase to survive failed reserveBudget, statErr=%v", statErr)
+	}
+}
+
+func TestDoLegacyRefHoldPinReleaseAndCancel(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ref-hold")
+	c := NewVideoCompatCache(dir)
+	payload := []byte("legacy-hold-pin-test-payload-0123456789")
+	hash := HashBytesSHA256(payload)
+	origBase, err := c.origFileName(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. All waiters cancelling mid-flight closes HoldPin automatically when fn completes.
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, rel, doErr := c.DoLegacyRef(ctx1, "cancel-key", func(context.Context) (VideoCompatLegacyResolved, error) {
+			close(entered)
+			<-proceed
+			pin, storeErr := c.StoreLegacyRawPinned(hash, payload)
+			if storeErr != nil {
+				return VideoCompatLegacyResolved{}, storeErr
+			}
+			return VideoCompatLegacyResolved{
+				Passthrough: true,
+				SourceHash:  hash,
+				ETag:        hash,
+				Size:        int64(len(payload)),
+				MIME:        "video/mp4",
+				HoldPin:     pin,
+			}, nil
+		})
+		if rel != nil {
+			rel()
+		}
+		errCh <- doErr
+	}()
+	<-entered
+	cancel1()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled DoLegacyRef err = %v, want context.Canceled", err)
+	}
+	close(proceed)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.RLock()
+		pinsLeft := len(c.linkedPins[origBase])
+		c.mu.RUnlock()
+		if pinsLeft == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.mu.RLock()
+	pinsAfterCancel := len(c.linkedPins[origBase])
+	c.mu.RUnlock()
+	if pinsAfterCancel != 0 {
+		t.Fatalf("expected HoldPin released after cancelled waiter, got %d pins", pinsAfterCancel)
+	}
+
+	// 2. Active waiter keeps HoldPin alive until release() is called.
+	res, rel, err := c.DoLegacyRef(context.Background(), "active-key", func(context.Context) (VideoCompatLegacyResolved, error) {
+		pin, storeErr := c.StoreLegacyRawPinned(hash, payload)
+		if storeErr != nil {
+			return VideoCompatLegacyResolved{}, storeErr
+		}
+		return VideoCompatLegacyResolved{
+			Passthrough: true,
+			SourceHash:  hash,
+			ETag:        hash,
+			Size:        int64(len(payload)),
+			MIME:        "video/mp4",
+			HoldPin:     pin,
+		}, nil
+	})
+	if err != nil || res.SourceHash != hash {
+		t.Fatalf("DoLegacyRef = (%+v, %v)", res, err)
+	}
+	c.mu.RLock()
+	pinsWhileHeld := len(c.linkedPins[origBase])
+	c.mu.RUnlock()
+	if pinsWhileHeld != 1 {
+		t.Fatalf("expected 1 HoldPin before release(), got %d", pinsWhileHeld)
+	}
+	rel()
+	c.mu.RLock()
+	pinsAfterRel := len(c.linkedPins[origBase])
+	c.mu.RUnlock()
+	if pinsAfterRel != 0 {
+		t.Fatalf("expected 0 pins after release(), got %d", pinsAfterRel)
+	}
+}

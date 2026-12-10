@@ -1425,6 +1425,8 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(btn).not.toBeFocused();
+  await expect(page.locator('#messages-area .msg').last()).toContainText('🎉');
+  await expect(page.locator('#messages-area .msg').last().locator('.action-forward')).toBeEnabled();
 
   // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
   const firstMsg = page.locator('#messages-area .msg').first();
