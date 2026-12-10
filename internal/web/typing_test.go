@@ -1293,6 +1293,14 @@ func TestTypingSettingsOptOutEnforcesOverallDeadlineAndCapsConcurrency(t *testin
 
 	nowMS := time.Now().UnixMilli()
 	var heldWG sync.WaitGroup
+	var releaseHeldOnce, releaseClearsOnce sync.Once
+	closeHeld := func() { releaseHeldOnce.Do(func() { close(releaseHeld) }) }
+	closeClears := func() { releaseClearsOnce.Do(func() { close(releaseClears) }) }
+	t.Cleanup(func() {
+		closeHeld()
+		closeClears()
+		heldWG.Wait()
+	})
 	for i := 0; i < heldStarts; i++ {
 		id := fmt.Sprintf("signal:+1555222%04d", i)
 		if err := capSrv.store.UpsertConversation(&db.Conversation{
@@ -1315,7 +1323,7 @@ func TestTypingSettingsOptOutEnforcesOverallDeadlineAndCapsConcurrency(t *testin
 	select {
 	case <-allHeld:
 	case <-time.After(time.Second):
-		close(releaseHeld)
+		closeHeld()
 		t.Fatal("held ordinary dispatches did not start")
 	}
 
@@ -1351,21 +1359,21 @@ func TestTypingSettingsOptOutEnforcesOverallDeadlineAndCapsConcurrency(t *testin
 	select {
 	case <-expectedClearsFull:
 	case <-time.After(time.Second):
-		close(releaseHeld)
-		close(releaseClears)
+		closeHeld()
+		closeClears()
 		heldWG.Wait()
 		t.Fatal("clears never filled remaining semaphore slots")
 	}
 	// Give any unthrottled extra clear workers time to overshoot if they bypassed typingCoord.sem.
 	time.Sleep(30 * time.Millisecond)
 	if peakWhileHeld := peakClears.Load(); peakWhileHeld > int32(maxConcurrentTypingDispatch-heldStarts) {
-		close(releaseHeld)
-		close(releaseClears)
+		closeHeld()
+		closeClears()
 		heldWG.Wait()
 		t.Fatalf("peak concurrent clears while %d slots held = %d, want <= %d (clear workers bypassed typingCoord.sem)", heldStarts, peakWhileHeld, maxConcurrentTypingDispatch-heldStarts)
 	}
-	close(releaseHeld)
-	close(releaseClears)
+	closeHeld()
+	closeClears()
 	heldWG.Wait()
 
 	if status := <-optOutStatus; status != http.StatusOK {

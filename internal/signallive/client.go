@@ -484,6 +484,10 @@ type Bridge struct {
 	lastReceiveRecoveryAt int64
 	lastTmpSweep          time.Time
 
+	typingMu        sync.Mutex
+	typingLanes     map[string]*signalTypingLane
+	typingWatchStop chan struct{}
+
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
 	// the join, reuse of package state after Close — tests swapping stubs or
@@ -2957,6 +2961,203 @@ func (b *Bridge) ClearTyping(ctx context.Context, conversationID string) error {
 	return b.sendTyping(ctx, conversationID, false)
 }
 
+type trackedCallDaemon interface {
+	CallTracked(ctx context.Context, method string, params any) (json.RawMessage, <-chan struct{}, error)
+}
+
+type signalTypingLane struct {
+	daemon            SignalDaemon
+	inFlight          bool
+	inFlightTyping    bool
+	inFlightDone      chan struct{}
+	deferredClear     bool
+	deferredAccount   string
+	deferredRecipient string
+	deferredIsGroup   bool
+}
+
+func signalTypingLaneKey(recipient string, isGroup bool) string {
+	if isGroup {
+		return "group:" + recipient
+	}
+	return "dm:" + recipient
+}
+
+func (b *Bridge) typingWatcherStopChan() chan struct{} {
+	b.typingMu.Lock()
+	defer b.typingMu.Unlock()
+	if b.typingWatchStop == nil {
+		b.typingWatchStop = make(chan struct{})
+	}
+	return b.typingWatchStop
+}
+
+func (b *Bridge) stopTypingWatchers() {
+	b.typingMu.Lock()
+	if b.typingWatchStop != nil {
+		close(b.typingWatchStop)
+		b.typingWatchStop = nil
+	}
+	b.typingMu.Unlock()
+}
+
+func callDaemonTypingContext(ctx context.Context, daemon SignalDaemon, method string, params map[string]any) (json.RawMessage, []byte, error, bool, <-chan struct{}) {
+	if daemon == nil {
+		return nil, nil, errSignalDaemonNotRunning, false, nil
+	}
+	var (
+		result   json.RawMessage
+		lateDone <-chan struct{}
+		err      error
+	)
+	if tracked, ok := daemon.(trackedCallDaemon); ok {
+		result, lateDone, err = tracked.CallTracked(ctx, method, params)
+	} else {
+		result, err = daemon.Call(ctx, method, params)
+	}
+	if err != nil {
+		timedOut := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil
+		errData := extractRPCResponseData(err)
+		if len(errData) == 0 {
+			errData = []byte(err.Error())
+		}
+		return nil, errData, err, timedOut, lateDone
+	}
+	return result, nil, nil, false, nil
+}
+
+func (b *Bridge) finishSignalTypingLane(daemon SignalDaemon, laneKey string, done chan struct{}, allowDeferred bool) {
+	b.typingMu.Lock()
+	lane := b.typingLanes[laneKey]
+	if lane == nil || lane.daemon != daemon || lane.inFlightDone != done {
+		b.typingMu.Unlock()
+		return
+	}
+	if allowDeferred && lane.deferredClear && lane.inFlightTyping && b.activeDaemon() == daemon {
+		account := lane.deferredAccount
+		recipient := lane.deferredRecipient
+		isGroup := lane.deferredIsGroup
+		lane.deferredClear = false
+		lane.deferredAccount = ""
+		lane.deferredRecipient = ""
+		lane.deferredIsGroup = false
+
+		clearDone := make(chan struct{})
+		lane.inFlight = true
+		lane.inFlightTyping = false
+		lane.inFlightDone = clearDone
+		b.typingMu.Unlock()
+
+		close(done)
+		b.launchDeferredSignalTypingClear(daemon, laneKey, clearDone, account, recipient, isGroup)
+		return
+	}
+	lane.inFlight = false
+	lane.inFlightTyping = false
+	lane.inFlightDone = nil
+	lane.deferredClear = false
+	lane.deferredAccount = ""
+	lane.deferredRecipient = ""
+	lane.deferredIsGroup = false
+	delete(b.typingLanes, laneKey)
+	b.typingMu.Unlock()
+	close(done)
+}
+
+func (b *Bridge) queueDeferredSignalTypingClear(
+	daemon SignalDaemon,
+	laneKey string,
+	waitDone chan struct{},
+	account, recipient string,
+	isGroup bool,
+) {
+	b.typingMu.Lock()
+	lane := b.typingLanes[laneKey]
+	if lane != nil && lane.daemon == daemon && lane.inFlight && lane.inFlightDone == waitDone && lane.inFlightTyping {
+		lane.deferredClear = true
+		lane.deferredAccount = account
+		lane.deferredRecipient = recipient
+		lane.deferredIsGroup = isGroup
+		b.typingMu.Unlock()
+		return
+	}
+	if b.activeDaemon() != daemon {
+		b.typingMu.Unlock()
+		return
+	}
+	if lane != nil && lane.daemon == daemon && lane.inFlight {
+		b.typingMu.Unlock()
+		return
+	}
+	if lane == nil {
+		lane = &signalTypingLane{daemon: daemon}
+		if b.typingLanes == nil {
+			b.typingLanes = make(map[string]*signalTypingLane)
+		}
+		b.typingLanes[laneKey] = lane
+	}
+	clearDone := make(chan struct{})
+	lane.inFlight = true
+	lane.inFlightTyping = false
+	lane.inFlightDone = clearDone
+	lane.deferredClear = false
+	lane.deferredAccount = ""
+	lane.deferredRecipient = ""
+	lane.deferredIsGroup = false
+	b.typingMu.Unlock()
+
+	b.launchDeferredSignalTypingClear(daemon, laneKey, clearDone, account, recipient, isGroup)
+}
+
+func (b *Bridge) launchDeferredSignalTypingClear(
+	daemon SignalDaemon,
+	laneKey string,
+	clearDone chan struct{},
+	account, recipient string,
+	isGroup bool,
+) {
+	stopWatchCh := b.typingWatcherStopChan()
+	b.goTracked(func() {
+		b.mu.RLock()
+		connected := b.connected && !b.needsReauth && !b.upgradeRequired
+		b.mu.RUnlock()
+		if !connected || b.activeDaemon() != daemon {
+			b.finishSignalTypingLane(daemon, laneKey, clearDone, false)
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stopCancel := make(chan struct{})
+		go func() {
+			select {
+			case <-stopWatchCh:
+				cancel()
+			case <-stopCancel:
+			}
+		}()
+		defer close(stopCancel)
+
+		callCtx, callCancel := context.WithTimeout(ctx, signalTypingCommandTimeout)
+		defer callCancel()
+
+		params := map[string]any{
+			"account": account,
+			"stop":    true,
+		}
+		signalRecipientParams(params, recipient, isGroup)
+		_, _, _, _, lateDone := callDaemonTypingContext(callCtx, daemon, "sendTyping", params)
+		if lateDone == nil {
+			b.finishSignalTypingLane(daemon, laneKey, clearDone, false)
+			return
+		}
+		select {
+		case <-lateDone:
+		case <-stopWatchCh:
+		}
+		b.finishSignalTypingLane(daemon, laneKey, clearDone, false)
+	})
+}
+
 func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing bool) error {
 	if b == nil {
 		return &typingSkipError{reason: "not_connected"}
@@ -2984,6 +3185,64 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 	if b.activeDaemon() == nil {
 		return &typingSkipError{reason: "not_connected", err: errSignalDaemonNotRunning}
 	}
+
+	callCtx, cancel := context.WithTimeout(ctx, signalTypingCommandTimeout)
+	defer cancel()
+
+	laneKey := signalTypingLaneKey(recipient, isGroup)
+	var (
+		daemon SignalDaemon
+		done   chan struct{}
+	)
+	b.typingMu.Lock()
+	for {
+		daemon = b.activeDaemon()
+		if daemon == nil {
+			b.typingMu.Unlock()
+			return &typingSkipError{reason: "not_connected", err: errSignalDaemonNotRunning}
+		}
+		lane := b.typingLanes[laneKey]
+		if lane == nil || lane.daemon != daemon {
+			lane = &signalTypingLane{daemon: daemon}
+			if b.typingLanes == nil {
+				b.typingLanes = make(map[string]*signalTypingLane)
+			}
+			b.typingLanes[laneKey] = lane
+		}
+		if typing {
+			// A fresh start supersedes any un-sent deferred clear from an earlier stop/opt-out.
+			lane.deferredClear = false
+			lane.deferredAccount = ""
+			lane.deferredRecipient = ""
+			lane.deferredIsGroup = false
+		}
+		if !lane.inFlight {
+			done = make(chan struct{})
+			lane.inFlight = true
+			lane.inFlightTyping = typing
+			lane.inFlightDone = done
+			b.typingMu.Unlock()
+			break
+		}
+		waitDone := lane.inFlightDone
+		inFlightIsStart := lane.inFlightTyping
+		b.typingMu.Unlock()
+
+		select {
+		case <-waitDone:
+			b.typingMu.Lock()
+			continue
+		case <-callCtx.Done():
+			if !typing && inFlightIsStart {
+				b.queueDeferredSignalTypingClear(daemon, laneKey, waitDone, account, recipient, isGroup)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return &typingSkipError{reason: "busy", err: callCtx.Err()}
+		}
+	}
+
 	params := map[string]any{
 		"account": account,
 	}
@@ -2991,7 +3250,20 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 	if !typing {
 		params["stop"] = true
 	}
-	_, errData, err, timedOut := b.callDaemonContext(ctx, signalTypingCommandTimeout, "sendTyping", params)
+	_, errData, err, timedOut, lateDone := callDaemonTypingContext(callCtx, daemon, "sendTyping", params)
+	if lateDone != nil {
+		stopWatchCh := b.typingWatcherStopChan()
+		b.goTracked(func() {
+			select {
+			case <-lateDone:
+				b.finishSignalTypingLane(daemon, laneKey, done, true)
+			case <-stopWatchCh:
+				b.finishSignalTypingLane(daemon, laneKey, done, false)
+			}
+		})
+	} else {
+		b.finishSignalTypingLane(daemon, laneKey, done, false)
+	}
 	if err != nil {
 		if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -3003,7 +3275,8 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 			return &typingSkipError{reason: "not_connected", err: err}
 		}
 		if timedOut && !isDaemonPreDispatchRPCError(err) {
-			// Request bytes were already written to daemon stdin, so signal-cli may still execute it late.
+			// Request bytes were already written (or are finishing on a non-deadline pipe),
+			// so signal-cli may still execute it late.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return &typingUncertainDeliveryError{err: ctxErr}
 			}
@@ -3711,6 +3984,7 @@ func (b *Bridge) cancelBackgroundWork(clearPairQR bool) {
 		b.qr = QRSnapshot{}
 	}
 	b.mu.Unlock()
+	b.stopTypingWatchers()
 }
 
 func (b *Bridge) usableAccount() (string, error) {
