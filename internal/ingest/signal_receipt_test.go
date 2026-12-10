@@ -622,7 +622,8 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001046000,"syncMessage":{"sentMessage":{"destinationNumber":"%s","timestamp":1700001046000,"message":"authorless reply to linked ACI","quote":{"id":1700001045000,"text":"peer ACI parent"}}}}}`, selfNum, selfNum, peerNum))
 	// Incoming message quotes our own confirmed outgoing message WITHOUT quote author.
 	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001042000,"dataMessage":{"timestamp":1700001042000,"message":"authorless reply to self","quote":{"id":1700001041000,"text":"authorless reply to peer"}}}}`, selfNum, peerNum))
-	// Explicit quote of an outgoing message kept under local:<hash> resolves ReplyToRemoteID to local:<hash>.
+	// Explicit quote of an outgoing message kept under local:<hash> resolves ReplyToRemoteID to local:<hash>,
+	// while NOT upgrading the legacy local:<hash> row's receipt_status (P2-4).
 	const localQuoteTS = int64(1700001047000)
 	localAliasID := v2keys.SignalLocalAlias("signal:"+peerNum, localQuoteTS)
 	if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
@@ -633,6 +634,19 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("ImportMessage(local-alias): %v", err)
 	}
 	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001048000,"dataMessage":{"timestamp":1700001048000,"message":"quote local alias","quote":{"id":%d,"authorNumber":"%s","text":"outgoing under local alias"}}}}`, selfNum, peerNum, localQuoteTS, selfNum))
+	// Peer receipt and reaction targeting localQuoteTS must also NOT mark the legacy local: row read,
+	// while reactions still attach to it.
+	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001048200,"receiptMessage":{"when":1700001048200,"isRead":true,"timestamps":[%d]}}}`, selfNum, peerNum, localQuoteTS))
+	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001048400,"dataMessage":{"timestamp":1700001048400,"reaction":{"emoji":"👍","targetAuthorNumber":"%s","targetSentTimestamp":%d}}}}`, selfNum, peerNum, selfNum, localQuoteTS))
+	localAliasRow, err := msgs2.GetMessage(ctx, "m-local-quoted-out")
+	if err != nil || localAliasRow.ReceiptStatus != "" {
+		t.Fatalf("legacy local: alias row after quote+receipt+reaction = (%+v, %v), want empty receipt_status", localAliasRow, err)
+	}
+	reacts2, err := sqlite.NewReactionRepository(reopened, now)
+	if err != nil {
+		t.Fatalf("NewReactionRepository: %v", err)
+	}
+	assertSingleActiveReaction(t, reacts2, "m-local-quoted-out", "👍", peerNum, false)
 
 	wantPeerRemote := v2keys.SignalIncomingSourceID("signal:"+peerNum, peerNum, 1700001040000)
 	replyToPeer, err := msgs2.GetMessageByRemote(ctx, accountID, directCID, "1700001041000")
@@ -746,33 +760,17 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("m-grp-early receipt_status = (%+v, %v), want empty", grpRow, err)
 	}
 
-	// 7b. Post-save recheck deletes newly persisted pending receipt when Outbox.Confirm
-	// commits for a rosterless group between initial lookup and SavePendingPeerReceipt.
+	// 7b. Post-save recheck deletes newly persisted pending receipt when a rosterless group
+	// outgoing message lands between initial lookup and SavePendingPeerReceipt (tested via
+	// ImportMessage rather than Outbox.Confirm so Confirm's best-effort reconcile doesn't mask the worker fix).
 	const grpRaceTS = "1700001051900"
-	_, _, err = outbox2.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
-		OutboxID: "ob-grp-recheck", AccountID: accountID, ConversationID: groupEmptyCID,
-		Kind: sqlite.OutboxKindText, IdempotencyKey: "idem-grp-recheck", PayloadHash: "hash-grp-recheck",
-		Operation: "send_text", LocalMessageID: "m-grp-recheck", TransportRequestID: "req-grp-recheck",
-	}, sqlite.Message{
-		MessageID: "m-grp-recheck", ConversationID: groupEmptyCID, AccountID: accountID,
-		RemoteMessageID: "req-grp-recheck", Direction: sqlite.MessageDirectionOutgoing,
-		Body: "recheck grp msg", State: sqlite.MessageStateActive, OccurredAtMS: 1700001051900,
-	})
-	if err != nil {
-		t.Fatalf("enqueue grp recheck: %v", err)
-	}
-	recheckLeases, err := outbox2.LeaseDue(ctx, sqlite.LeaseRequest{Owner: "t", Now: now(), Duration: time.Minute, Limit: 10})
-	if err != nil || len(recheckLeases) != 1 {
-		t.Fatalf("LeaseDue(grp recheck): (%+v, %v)", recheckLeases, err)
-	}
-	if err := outbox2.MarkTransportCalled(ctx, sqlite.Attempt{OutboxID: recheckLeases[0].OutboxID, LeaseToken: *recheckLeases[0].LeaseToken}); err != nil {
-		t.Fatalf("MarkTransportCalled(grp recheck): %v", err)
-	}
 	worker2.fault = func(point string) error {
 		if point == "before_signal_pending_recheck" {
-			return outbox2.Confirm(ctx, sqlite.Confirmation{
-				OutboxID: recheckLeases[0].OutboxID, LeaseToken: *recheckLeases[0].LeaseToken, ResultRemoteID: grpRaceTS,
-			})
+			return msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
+				MessageID: "m-grp-recheck", ConversationID: groupEmptyCID, AccountID: accountID,
+				RemoteMessageID: grpRaceTS, Direction: sqlite.MessageDirectionOutgoing,
+				Body: "recheck grp msg", State: sqlite.MessageStateActive, OccurredAtMS: 1700001051900,
+			}})
 		}
 		return nil
 	}
@@ -780,6 +778,16 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 	worker2.fault = nil
 	if grpRecheckRow, err := msgs2.GetMessage(ctx, "m-grp-recheck"); err != nil || grpRecheckRow.ReceiptStatus != "" {
 		t.Fatalf("m-grp-recheck receipt_status = (%+v, %v), want empty", grpRecheckRow, err)
+	}
+	preDrainDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open(preDrain): %v", err)
+	}
+	var preDrainGrpRecheck int
+	err = preDrainDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, grpRaceTS).Scan(&preDrainGrpRecheck)
+	_ = preDrainDB.Close()
+	if err != nil || preDrainGrpRecheck != 0 {
+		t.Fatalf("pending rows immediately after recheck = (%d, %v), want 0 (deleted by worker recheck)", preDrainGrpRecheck, err)
 	}
 
 	// 8. Worker.Run drains leftover pending_peer_receipts (e.g. from crash/timeout after Confirm commit).

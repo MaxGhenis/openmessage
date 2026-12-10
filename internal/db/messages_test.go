@@ -2957,9 +2957,9 @@ func TestRound4SignalLocalPromotionAndDedupeHardening(t *testing.T) {
 			t.Fatalf("photo B after dedupe = (%+v, %v), want preserved", gotB, err)
 		}
 
-		// Matching media AND caption on an unanchored local duplicate still predicts drop and dedupes.
+		// Matching sender, media AND caption on an unanchored local duplicate still predicts drop and dedupes.
 		sameMediaDup := &Message{
-			MessageID: "signal:local:same-media", ConversationID: convID, SenderNumber: "",
+			MessageID: "signal:local:same-media", ConversationID: convID, SenderNumber: "+15550000000",
 			Body: "sunset", MediaID: "signalatt:photo-b", MimeType: "image/jpeg",
 			TimestampMS: ts, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "local:same-media",
 		}
@@ -2974,6 +2974,141 @@ func TestRound4SignalLocalPromotionAndDedupeHardening(t *testing.T) {
 		}
 		if gone, _ := store.GetMessageByID("signal:local:same-media"); gone != nil {
 			t.Fatalf("same-media duplicate survived dedupe: %+v", gone)
+		}
+	})
+
+	t.Run("dedupe and SignalDuplicateWouldBeDropped enforce sender match, edited-winner re-import, sent-local photo precedence, and atomic alias merge", func(t *testing.T) {
+		store := newTestStore(t)
+		const convID = "signal:+15550009996"
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: convID, Name: "Peer", LastMessageTS: 1700010025000, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// 1. P2-1: Old import without --account (SenderNumber=="") holding "OK" at received_at==T
+		// must NOT be merged into or dropped by a new send "OK" at wire time T with SenderNumber="+15550000000".
+		const textTS = int64(1700010020000)
+		oldNoAcctID := "signal:" + v2keys.SignalLocalAlias(convID, textTS)
+		oldNoAcct := &Message{
+			MessageID: oldNoAcctID, ConversationID: convID, SenderNumber: "",
+			Body: "OK", TimestampMS: textTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: v2keys.SignalLocalAlias(convID, textTS),
+		}
+		if err := store.UpsertMessage(oldNoAcct); err != nil {
+			t.Fatalf("UpsertMessage(oldNoAcct): %v", err)
+		}
+		newSendOK := &Message{
+			MessageID: "signal:1700010020000", ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "OK", TimestampMS: textTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010020000",
+		}
+		if err := store.UpsertMessage(newSendOK); err != nil {
+			t.Fatalf("UpsertMessage(newSendOK): %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(oldNoAcct): %v", err)
+		}
+		if keptOld, _ := store.GetMessageByID(oldNoAcctID); keptOld == nil {
+			t.Fatal("old Desktop row without --account was deleted by matching-body send")
+		}
+		if keptNew, _ := store.GetMessageByID("signal:1700010020000"); keptNew == nil {
+			t.Fatal("new canonical send missing after dedupe")
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(oldNoAcct); err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(oldNoAcct vs +15550000000) = (%v, %v), want (false, nil)", dropped, err)
+		}
+
+		// 2. P2-2: Re-import WITH --account of a Desktop row without sent_at (received: prefix,
+		// received_at == wire time) beside an edited canonical send must be skipped & deduped.
+		const editTS = int64(1700010021000)
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:1700010021000", ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "original text", TimestampMS: editTS, Status: "read", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010021000",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(edit canon): %v", err)
+		}
+		if err := store.EditMessage("signal:1700010021000", "edited shorter"); err != nil {
+			t.Fatalf("EditMessage(edit canon): %v", err)
+		}
+		staleReceivedCopy := &Message{
+			MessageID: "signal:" + v2keys.SignalLocalAlias(convID, editTS), ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "original text", TimestampMS: editTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "received:" + strings.TrimPrefix(v2keys.SignalLocalAlias(convID, editTS), "local:"),
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(staleReceivedCopy); err != nil || !dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(stale received copy of edited send) = (%v, %v), want (true, nil)", dropped, err)
+		}
+		if err := store.UpsertMessage(staleReceivedCopy); err != nil {
+			t.Fatalf("UpsertMessage(staleReceivedCopy): %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(staleReceivedCopy): %v", err)
+		}
+		if gone, _ := store.GetMessageByID(staleReceivedCopy.MessageID); gone != nil {
+			t.Fatalf("stale received copy survived dedupe beside edited canonical send: %+v", gone)
+		}
+
+		// 3. P2-3: Pre-v0.2.9 Desktop photo with a longer caption at received_at==T must NOT outrank
+		// or delete a confirmed sent-local: photo B at wire time T when another chat owns signal:T.
+		const photoTS = int64(1700010022000)
+		oldPhotoA := &Message{
+			MessageID: "signal:local:old-photo-longer", ConversationID: convID, SenderNumber: "",
+			Body: "a much longer caption on the old pre-v0.2.9 photo", MediaID: "signallocal:photo-a", MimeType: "image/jpeg",
+			TimestampMS: photoTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "local:old-photo-longer",
+		}
+		if err := store.UpsertMessage(oldPhotoA); err != nil {
+			t.Fatalf("UpsertMessage(oldPhotoA): %v", err)
+		}
+		confirmedPhotoB := &Message{
+			MessageID: "signal:" + v2keys.SignalLocalAlias(convID, photoTS), ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "short", MediaID: "signalatt:photo-b", MimeType: "image/jpeg",
+			TimestampMS: photoTS, Status: "delivered", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: v2keys.SignalSentLocalAlias(convID, photoTS),
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(confirmedPhotoB); err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(confirmedPhotoB vs longer oldPhotoA) = (%v, %v), want (false, nil)", dropped, err)
+		}
+		if err := store.UpsertMessage(confirmedPhotoB); err != nil {
+			t.Fatalf("UpsertMessage(confirmedPhotoB): %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(photoA vs photoB): %v", err)
+		}
+		if gotB, _ := store.GetMessageByID(confirmedPhotoB.MessageID); gotB == nil || gotB.MediaID != "signalatt:photo-b" {
+			t.Fatalf("confirmedPhotoB deleted or altered by dedupe: %+v", gotB)
+		}
+		if gotA, _ := store.GetMessageByID(oldPhotoA.MessageID); gotA == nil || gotA.MediaID != "signallocal:photo-a" {
+			t.Fatalf("oldPhotoA deleted or altered by dedupe: %+v", gotA)
+		}
+
+		// 4. P2-5: Upserting an exact sent-local: row when canonical signal:<ts> already exists in the
+		// same conversation (e.g. racing importer vs live bridge echo) merges atomically into canonical.
+		const raceTS = int64(1700010023000)
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:1700010023000", ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "live echo", TimestampMS: raceTS, Status: "read", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010023000",
+		}); err != nil {
+			t.Fatalf("UpsertMessage(race canon): %v", err)
+		}
+		sentLocalRace := &Message{
+			MessageID: "signal:" + v2keys.SignalLocalAlias(convID, raceTS), ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "live echo", TimestampMS: raceTS, Status: "sent", IsFromMe: true,
+			Reactions:      `[{"emoji":"❤️","count":1}]`,
+			SourcePlatform: "signal", SourceID: v2keys.SignalSentLocalAlias(convID, raceTS),
+		}
+		if err := store.UpsertMessage(sentLocalRace); err != nil {
+			t.Fatalf("UpsertMessage(sentLocalRace): %v", err)
+		}
+		if dup, _ := store.GetMessageByID("signal:" + v2keys.SignalLocalAlias(convID, raceTS)); dup != nil {
+			t.Fatalf("sent-local row should merge into canonical instead of creating duplicate: %+v", dup)
+		}
+		mergedCanon, _ := store.GetMessageByID("signal:1700010023000")
+		if mergedCanon == nil || mergedCanon.Status != "read" || !strings.Contains(mergedCanon.Reactions, "❤️") {
+			t.Fatalf("canonical after sent-local merge = %+v, want read + reaction", mergedCanon)
 		}
 	})
 }
@@ -3086,7 +3221,8 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	}
 
 	// Regression: shortened edited Signal message outranks and removes an anchored
-	// confirmed Desktop duplicate, while unanchored local: rows with a different body stay distinct.
+	// confirmed Desktop duplicate and a same-sender re-imported unanchored copy,
+	// while an unanchored local: row without --account (SenderNumber=="") stays distinct.
 	if err := store.UpsertMessage(&Message{
 		MessageID: "signal:1700000100000", ConversationID: "signal:+15551234567",
 		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
@@ -3097,16 +3233,27 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	if err := store.EditMessage("signal:1700000100000", "ok"); err != nil {
 		t.Fatalf("EditMessage(signal): %v", err)
 	}
-	unanchoredDup := &Message{
+	unanchoredNoAcct := &Message{
 		MessageID: "signal:local:zzzdifferenthash", ConversationID: "signal:+15551234567",
-		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		SenderNumber: "", Body: "very long unedited message before shortening",
 		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "local:zzzdifferenthash",
 	}
-	if dropped, err := store.SignalDuplicateWouldBeDropped(unanchoredDup); err != nil || dropped {
-		t.Fatalf("SignalDuplicateWouldBeDropped(unanchored mismatched body) = (%v, %v), want (false, nil)", dropped, err)
+	if dropped, err := store.SignalDuplicateWouldBeDropped(unanchoredNoAcct); err != nil || dropped {
+		t.Fatalf("SignalDuplicateWouldBeDropped(unanchored no-account mismatched sender) = (%v, %v), want (false, nil)", dropped, err)
 	}
-	if err := store.UpsertMessage(unanchoredDup); err != nil {
-		t.Fatalf("insert unanchored dup: %v", err)
+	if err := store.UpsertMessage(unanchoredNoAcct); err != nil {
+		t.Fatalf("insert unanchored no-acct row: %v", err)
+	}
+	unanchoredSameSender := &Message{
+		MessageID: "signal:local:zzzsamesender", ConversationID: "signal:+15551234567",
+		SenderNumber: "+15550001111", Body: "very long unedited message before shortening",
+		TimestampMS: 1700000100000, Status: "sent", IsFromMe: true, SourcePlatform: "signal", SourceID: "received:zzzsamesender",
+	}
+	if dropped, err := store.SignalDuplicateWouldBeDropped(unanchoredSameSender); err != nil || !dropped {
+		t.Fatalf("SignalDuplicateWouldBeDropped(same-sender unanchored copy of edited send) = (%v, %v), want (true, nil)", dropped, err)
+	}
+	if err := store.UpsertMessage(unanchoredSameSender); err != nil {
+		t.Fatalf("insert unanchored same-sender dup: %v", err)
 	}
 	desktopDup := &Message{
 		MessageID: "signal:" + v2keys.SignalLocalAlias("signal:+15551234567", 1700000100000), ConversationID: "signal:+15551234567",
@@ -3134,7 +3281,10 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	if gone, err := store.GetMessageByID(desktopDup.MessageID); err != nil || gone != nil {
 		t.Fatalf("anchored desktop dup after dedupe = (%+v, %v), want deleted", gone, err)
 	}
-	if stillUnanchored, err := store.GetMessageByID(unanchoredDup.MessageID); err != nil || stillUnanchored == nil {
-		t.Fatalf("unanchored mismatched-body row after dedupe = (%+v, %v), want preserved", stillUnanchored, err)
+	if goneSameSender, err := store.GetMessageByID(unanchoredSameSender.MessageID); err != nil || goneSameSender != nil {
+		t.Fatalf("same-sender unanchored copy of edited send = (%+v, %v), want deleted", goneSameSender, err)
+	}
+	if stillUnanchored, err := store.GetMessageByID(unanchoredNoAcct.MessageID); err != nil || stillUnanchored == nil {
+		t.Fatalf("unanchored no-account row after dedupe = (%+v, %v), want preserved", stillUnanchored, err)
 	}
 }

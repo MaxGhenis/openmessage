@@ -976,7 +976,7 @@ func (w *Worker) applyEvents(
 				continue
 			}
 			reaction := *event.Reaction
-			target, found, err := w.resolveReactionTarget(
+			target, found, viaLocalAlias, err := w.resolveReactionTarget(
 				ctx,
 				accountID,
 				platform,
@@ -1006,7 +1006,9 @@ func (w *Worker) applyEvents(
 			if platform == bridge.PlatformSignal &&
 				!reaction.Actor.IsSelf &&
 				reaction.Action != bridge.ReactionRemove &&
-				target.Direction == sqlite.MessageDirectionOutgoing {
+				target.Direction == sqlite.MessageDirectionOutgoing &&
+				!viaLocalAlias &&
+				!strings.HasPrefix(strings.TrimSpace(target.RemoteMessageID), "local:") {
 				upgraded, err := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
 					ctx,
 					target.MessageID,
@@ -1276,35 +1278,23 @@ func (w *Worker) applySignalMessageReceiptEffects(
 	}
 	if replyID != "" {
 		target, err := w.messages.GetMessageByRemote(ctx, accountID, msg.ConversationID, replyID)
-		if errors.Is(err, sqlite.ErrNotFound) {
-			if ts, parseErr := strconv.ParseInt(replyID, 10, 64); parseErr == nil && ts > 0 {
-				if conv, convErr := w.store.GetConversation(msg.ConversationID); convErr == nil {
-					target, err = w.messages.GetMessageByRemote(
-						ctx,
-						accountID,
-						msg.ConversationID,
-						v2keys.SignalLocalAlias(conv.RemoteConversationID, ts),
-					)
-				} else {
-					err = convErr
-				}
-			}
-		}
 		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
 			return false, err
 		}
 		if err == nil {
 			if target.Direction == sqlite.MessageDirectionOutgoing {
-				upgraded, upgradeErr := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
-					ctx,
-					target.MessageID,
-					"read",
-				)
-				if upgradeErr != nil {
-					return false, upgradeErr
-				}
-				if upgraded {
-					changed = true
+				if !strings.HasPrefix(strings.TrimSpace(target.RemoteMessageID), "local:") {
+					upgraded, upgradeErr := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
+						ctx,
+						target.MessageID,
+						"read",
+					)
+					if upgradeErr != nil {
+						return false, upgradeErr
+					}
+					if upgraded {
+						changed = true
+					}
 				}
 			} else {
 				quoteTargetsOther = true
@@ -2336,17 +2326,17 @@ func (w *Worker) resolveReactionTarget(
 	accountID string,
 	platform bridge.Platform,
 	reaction bridge.ReactionEvent,
-) (sqlite.Message, bool, error) {
+) (sqlite.Message, bool, bool, error) {
 	conversation, remoteConversationID, err := w.existingConversation(
 		accountID,
 		platform,
 		reaction.RemoteConversationID,
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	if err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
 	targetRemoteID := strings.TrimSpace(reaction.TargetRemoteMessageID)
 	target, err := w.messages.GetMessageByRemote(
@@ -2356,18 +2346,18 @@ func (w *Worker) resolveReactionTarget(
 		targetRemoteID,
 	)
 	if err == nil {
-		return target, true, nil
+		return target, true, false, nil
 	}
 	if !errors.Is(err, sqlite.ErrNotFound) {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
 	if platform != bridge.PlatformSignal {
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 
 	timestamp, err := strconv.ParseInt(targetRemoteID, 10, 64)
 	if err != nil {
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	alias := v2keys.SignalLocalAlias(remoteConversationID, timestamp)
 	target, err = w.messages.GetMessageByRemote(
@@ -2377,12 +2367,12 @@ func (w *Worker) resolveReactionTarget(
 		alias,
 	)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	if err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
-	return target, true, nil
+	return target, true, true, nil
 }
 
 func (w *Worker) countOrphanReaction(

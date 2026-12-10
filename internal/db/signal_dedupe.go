@@ -23,15 +23,26 @@ END`
 
 const signalDedupePriorityExpr = `CASE
 	WHEN is_from_me = 1 AND message_id = 'signal:' || CAST((` + signalDedupeWireTSExpr + `) AS TEXT) THEN 0
-	WHEN is_from_me = 1 AND (substr(message_id, 1, 13) = 'signal:local:' OR substr(source_id, 1, 6) = 'local:' OR substr(source_id, 1, 5) = 'sent:' OR substr(source_id, 1, 11) = 'sent-local:') THEN 2
-	ELSE 1
+	WHEN is_from_me = 1 AND (
+		(source_id != '' AND source_id NOT GLOB '*[^0-9]*' AND CAST(source_id AS INTEGER) > 0)
+		OR (substr(source_id, 1, 5) = 'sent:' AND substr(source_id, 6) != '' AND substr(source_id, 6) NOT GLOB '*[^0-9]*' AND CAST(substr(source_id, 6) AS INTEGER) > 0)
+		OR substr(source_id, 1, 11) = 'sent-local:'
+	) THEN 1
+	WHEN is_from_me = 1 AND (
+		substr(message_id, 1, 13) = 'signal:local:'
+		OR substr(message_id, 1, 16) = 'signal:received:'
+		OR substr(source_id, 1, 6) = 'local:'
+		OR substr(source_id, 1, 9) = 'received:'
+	) THEN 3
+	ELSE 2
 END`
 
 // signalDuplicateRanks ranks Signal rows that share a conversation, sender
 // (normalized across outgoing rows), and wire/message timestamp: canonical
-// outgoing "signal:<wire_ts>" first (0), regular rows next (1), and
-// "signal:local:..." aliases last (2); within each tier, edited rows, then most
-// reactions, then longest body, then lowest message_id wins.
+// outgoing "signal:<wire_ts>" first (0), confirmed anchored outgoing rows next
+// (1), regular rows next (2), and unanchored "signal:local:..."/"received:..."
+// aliases last (3); within each tier, edited rows, then most reactions, then
+// longest body, then lowest message_id wins.
 const signalDuplicateRanks = `
 	SELECT
 		message_id,
@@ -253,7 +264,7 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 	rows, err := tx.Query(`
 		WITH ranked AS (` + signalDuplicateRanks + `)
 		SELECT r.part_conv, r.part_from_me, r.part_sender, r.part_ts, r.rn, r.message_id,
-		       m.status, m.source_id, m.reactions, m.reply_to_id, m.body, m.media_id, m.mime_type, m.decryption_key,
+		       m.sender_number, (m.edited != 0), m.status, m.source_id, m.reactions, m.reply_to_id, m.body, m.media_id, m.mime_type, m.decryption_key,
 		       m.transcript, m.transcribed_at, m.transcript_model
 		FROM ranked r
 		JOIN messages m ON m.message_id = r.message_id
@@ -274,6 +285,8 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 	type groupState struct {
 		winnerID              string
 		winnerFromMe          bool
+		winnerSender          string
+		winnerEdited          bool
 		winnerStatus          string
 		winnerSourceID        string
 		winnerReact           string
@@ -304,12 +317,13 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 	for rows.Next() {
 		var key groupKey
 		var rn int
-		var msgID, status, sourceID, reactions, replyTo, body, mediaID, mimeType, decKey string
+		var senderNumber, msgID, status, sourceID, reactions, replyTo, body, mediaID, mimeType, decKey string
 		var transcript, transcriptModel string
+		var edited bool
 		var transcribedAt int64
 		if err := rows.Scan(
 			&key.convID, &key.fromMe, &key.sender, &key.ts, &rn, &msgID,
-			&status, &sourceID, &reactions, &replyTo, &body, &mediaID, &mimeType, &decKey,
+			&senderNumber, &edited, &status, &sourceID, &reactions, &replyTo, &body, &mediaID, &mimeType, &decKey,
 			&transcript, &transcribedAt, &transcriptModel,
 		); err != nil {
 			return signalDedupePreservations{}, err
@@ -323,6 +337,8 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 		if rn == 1 {
 			st.winnerID = msgID
 			st.winnerFromMe = key.fromMe
+			st.winnerSender = senderNumber
+			st.winnerEdited = edited
 			st.winnerStatus = status
 			st.winnerSourceID = strings.TrimSpace(sourceID)
 			st.winnerReact = reactions
@@ -346,7 +362,14 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 			st.bestTranscribedAt = transcribedAt
 			st.bestTranscriptModel = transcriptModel
 		} else {
-			if isSignalUnanchoredLocalAlias(key.fromMe, msgID, sourceID, key.convID, key.ts) && !signalLocalPromotionCompatible(body, mediaID, st.winnerBody, st.winnerMediaID) {
+			winnerUnanchored := isSignalUnanchoredLocalAlias(key.fromMe, st.winnerID, st.winnerSourceID, key.convID, key.ts)
+			loserUnanchored := isSignalUnanchoredLocalAlias(key.fromMe, msgID, sourceID, key.convID, key.ts)
+			if winnerUnanchored && !loserUnanchored {
+				// Never delete an anchored outgoing row under an unanchored row.
+				continue
+			}
+			if (winnerUnanchored || loserUnanchored) &&
+				!signalUnanchoredAliasMergeable(senderNumber, body, mediaID, st.winnerSender, st.winnerBody, st.winnerMediaID, st.winnerEdited) {
 				// Leave incompatible pre-PR Desktop outgoing rows (keyed at received_at == ts)
 				// intact instead of folding or deleting them under another send at ts.
 				continue
@@ -494,7 +517,11 @@ func isSignalUnanchoredLocalAlias(fromMe bool, msgID, sourceID, convID string, w
 		return false
 	}
 	trimmed := strings.TrimSpace(sourceID)
-	if !strings.HasPrefix(msgID, "signal:local:") && !strings.HasPrefix(trimmed, "local:") {
+	if !strings.HasPrefix(msgID, "signal:local:") &&
+		!strings.HasPrefix(msgID, "signal:received:") &&
+		!strings.HasPrefix(trimmed, "local:") &&
+		!strings.HasPrefix(trimmed, "received:") &&
+		!strings.HasPrefix(trimmed, "sent-local:") {
 		return false
 	}
 	if isAllDigits(trimmed) {
@@ -509,19 +536,26 @@ func isSignalUnanchoredLocalAlias(fromMe bool, msgID, sourceID, convID string, w
 	return true
 }
 
+func signalUnanchoredAliasMergeable(candidateSender, candidateBody, candidateMediaID, winnerSender, winnerBody, winnerMediaID string, winnerEdited bool) bool {
+	if strings.TrimSpace(candidateSender) != strings.TrimSpace(winnerSender) {
+		return false
+	}
+	return winnerEdited || signalLocalPromotionCompatible(candidateBody, candidateMediaID, winnerBody, winnerMediaID)
+}
+
 func signalDedupeCandidateKeys(m *Message) (partSender string, wireTS int64, priority int) {
 	if m == nil {
-		return "", 0, 1
+		return "", 0, 2
 	}
 	wireTS = m.TimestampMS
+	trimmedSource := strings.TrimSpace(m.SourceID)
 	if m.IsFromMe {
-		sourceID := strings.TrimSpace(m.SourceID)
-		if isAllDigits(sourceID) {
-			if parsed, err := strconv.ParseInt(sourceID, 10, 64); err == nil && parsed > 0 {
+		if isAllDigits(trimmedSource) {
+			if parsed, err := strconv.ParseInt(trimmedSource, 10, 64); err == nil && parsed > 0 {
 				wireTS = parsed
 			}
-		} else if strings.HasPrefix(sourceID, "sent:") {
-			suffix := strings.TrimPrefix(sourceID, "sent:")
+		} else if strings.HasPrefix(trimmedSource, "sent:") {
+			suffix := strings.TrimPrefix(trimmedSource, "sent:")
 			if isAllDigits(suffix) {
 				if parsed, err := strconv.ParseInt(suffix, 10, 64); err == nil && parsed > 0 {
 					wireTS = parsed
@@ -542,10 +576,18 @@ func signalDedupeCandidateKeys(m *Message) (partSender string, wireTS int64, pri
 	switch {
 	case m.IsFromMe && wireTS > 0 && m.MessageID == "signal:"+strconv.FormatInt(wireTS, 10):
 		priority = 0
-	case m.IsFromMe && (strings.HasPrefix(m.MessageID, "signal:local:") || strings.HasPrefix(m.SourceID, "local:") || strings.HasPrefix(m.SourceID, "sent:") || strings.HasPrefix(m.SourceID, "sent-local:")):
-		priority = 2
-	default:
+	case m.IsFromMe && (isAllDigits(trimmedSource) ||
+		(strings.HasPrefix(trimmedSource, "sent:") && isAllDigits(strings.TrimPrefix(trimmedSource, "sent:"))) ||
+		(strings.HasPrefix(trimmedSource, "sent-local:") && m.ConversationID != "" && trimmedSource == v2keys.SignalSentLocalAlias(m.ConversationID, wireTS))):
 		priority = 1
+	case m.IsFromMe && (strings.HasPrefix(m.MessageID, "signal:local:") ||
+		strings.HasPrefix(m.MessageID, "signal:received:") ||
+		strings.HasPrefix(trimmedSource, "local:") ||
+		strings.HasPrefix(trimmedSource, "received:") ||
+		strings.HasPrefix(trimmedSource, "sent-local:")):
+		priority = 3
+	default:
+		priority = 2
 	}
 	return partSender, wireTS, priority
 }
@@ -571,9 +613,10 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 	if m.Edited {
 		editedInt = 1
 	}
-	var winnerBody, winnerMediaID string
+	var winnerBody, winnerMediaID, winnerSender, winnerID, winnerSourceID string
+	var winnerEdited bool
 	err := s.db.QueryRow(`
-		SELECT body, media_id FROM messages
+		SELECT body, media_id, sender_number, (edited != 0), message_id, source_id FROM messages
 		WHERE source_platform = 'signal'
 		  AND timestamp_ms > 0
 		  AND conversation_id = ?
@@ -607,15 +650,20 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 		editedInt, editedInt,
 		m.Reactions, m.Reactions,
 		m.Body, m.Body, m.MessageID,
-	).Scan(&winnerBody, &winnerMediaID)
+	).Scan(&winnerBody, &winnerMediaID, &winnerSender, &winnerEdited, &winnerID, &winnerSourceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if isSignalUnanchoredLocalAlias(m.IsFromMe, m.MessageID, m.SourceID, m.ConversationID, wireTS) {
-		return signalLocalPromotionCompatible(m.Body, m.MediaID, winnerBody, winnerMediaID), nil
+	candUnanchored := isSignalUnanchoredLocalAlias(m.IsFromMe, m.MessageID, m.SourceID, m.ConversationID, wireTS)
+	winnerUnanchored := isSignalUnanchoredLocalAlias(m.IsFromMe, winnerID, winnerSourceID, m.ConversationID, wireTS)
+	if winnerUnanchored && !candUnanchored {
+		return false, nil
+	}
+	if candUnanchored || winnerUnanchored {
+		return signalUnanchoredAliasMergeable(m.SenderNumber, m.Body, m.MediaID, winnerSender, winnerBody, winnerMediaID, winnerEdited), nil
 	}
 	return true, nil
 }

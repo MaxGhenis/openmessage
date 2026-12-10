@@ -1926,4 +1926,71 @@ func TestMessageReceiptStatusMigrationAndRepositoryMethods(t *testing.T) {
 			t.Fatalf("remaining pending rows = (%d, %v), want %d", remaining, err, total-wantApplied)
 		}
 	})
+
+	t.Run("startup DrainPendingPeerReceipts cursor includes account_id on tied timestamps", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct-a", "signal")
+		seedMessageAccount(t, store, "acct-b", "signal")
+		seedMessageConversation(t, store, "conv-a", "acct-a")
+		seedMessageConversation(t, store, "conv-b", "acct-b")
+		mustExec(t, store.db, `
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-a', 'acct-a', 'phone', '+15552223333', '+15552223333', 'Peer A', 0, '{}', ?, ?),
+			       ('id-peer-b', 'acct-b', 'phone', '+15552223333', '+15552223333', 'Peer B', 0, '{}', ?, ?);
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct-a', 'conv-a', 'id-peer-a', 'member', 'Peer A', 1),
+			       ('acct-b', 'conv-b', 'id-peer-b', 'member', 'Peer B', 1);
+		`, messageTestTimeMS, messageTestTimeMS, messageTestTimeMS, messageTestTimeMS)
+
+		// Fill page 1 with (drainPendingBatchSize - 1) earlier rows, then two rows that tie on
+		// created_at_ms, updated_at_ms, remote_message_id, and actor_raw, differing only by account_id.
+		for i := 0; i < drainPendingBatchSize-1; i++ {
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       "acct-a",
+				RemoteMessageID: fmt.Sprintf("1700010%06d", i),
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%d): %v", i, err)
+			}
+		}
+		const tiedRemoteID = "1700019999999"
+		for _, spec := range []struct {
+			acctID string
+			convID string
+			msgID  string
+		}{
+			{"acct-a", "conv-a", "m-tied-a"},
+			{"acct-b", "conv-b", "m-tied-b"},
+		} {
+			if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+				MessageID: spec.msgID, ConversationID: spec.convID, AccountID: spec.acctID,
+				RemoteMessageID: tiedRemoteID, Direction: MessageDirectionOutgoing,
+				Body: "tied", State: MessageStateActive, OccurredAtMS: 1700019999999,
+			}}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", spec.msgID, err)
+			}
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       spec.acctID,
+				RemoteMessageID: tiedRemoteID,
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%s): %v", spec.acctID, err)
+			}
+		}
+
+		applied, err := repo.DrainPendingPeerReceipts(ctx)
+		if err != nil || applied != 2 {
+			t.Fatalf("DrainPendingPeerReceipts = (%d, %v), want (2, nil)", applied, err)
+		}
+		for _, msgID := range []string{"m-tied-a", "m-tied-b"} {
+			got, err := repo.GetMessage(ctx, msgID)
+			if err != nil || got.ReceiptStatus != "read" {
+				t.Fatalf("%s receipt_status = (%+v, %v), want read", msgID, got, err)
+			}
+		}
+	})
 }

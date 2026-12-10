@@ -69,19 +69,23 @@ func (s *Store) notifySignalOutgoing(m *Message) {
 }
 
 func (s *Store) UpsertMessage(m *Message) error {
+	if m == nil {
+		return errors.New("upsert message: nil message")
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+	copied := *m
+	if err := s.upsertMessageAndIndexTx(tx, &copied); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.notifySignalOutgoing(m)
+	s.notifySignalOutgoing(&copied)
 	return nil
 }
 
@@ -197,7 +201,7 @@ func (s *Store) promoteSignalLocalMessageTx(tx *sql.Tx, oldMessageID string, nex
 	if (canonMeta.ok && canonMeta.convID != promoted.ConversationID) || sourceCollision {
 		promoted.MessageID = oldMessageID
 		promoted.SourceID = strings.TrimPrefix(oldMessageID, "signal:")
-		if err := s.upsertMessageAndIndexTx(tx, &promoted); err != nil {
+		if _, err := s.upsertMessageAndIndexCoreTx(tx, &promoted, 0, false); err != nil {
 			return nil, err
 		}
 		return &promoted, nil
@@ -275,7 +279,7 @@ func (s *Store) promoteSignalLocalMessageTx(tx *sql.Tx, oldMessageID string, nex
 			return nil, err
 		}
 	}
-	if err := s.upsertMessageAndIndexTx(tx, &promoted); err != nil {
+	if _, err := s.upsertMessageAndIndexCoreTx(tx, &promoted, 0, false); err != nil {
 		return nil, err
 	}
 	if bestTranscript != "" || bestTranscribedAt > 0 || bestTranscriptModel != "" {
@@ -320,30 +324,67 @@ func shouldTrackIngestSeq(m *Message) bool {
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
-	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe && strings.HasPrefix(m.MessageID, "signal:") {
-		suffix := strings.TrimPrefix(m.MessageID, "signal:")
-		if isAllDigits(suffix) && strings.TrimSpace(m.ConversationID) != "" {
-			if ts, parseErr := strconv.ParseInt(suffix, 10, 64); parseErr == nil && ts > 0 {
-				alias := v2keys.SignalLocalAlias(m.ConversationID, ts)
-				sentAlias := v2keys.SignalSentLocalAlias(m.ConversationID, ts)
-				var existingLocalID, existingSourceID, existingBody, existingMediaID string
+	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe && strings.TrimSpace(m.ConversationID) != "" {
+		if strings.HasPrefix(m.MessageID, "signal:") {
+			suffix := strings.TrimPrefix(m.MessageID, "signal:")
+			if isAllDigits(suffix) {
+				if ts, parseErr := strconv.ParseInt(suffix, 10, 64); parseErr == nil && ts > 0 {
+					alias := v2keys.SignalLocalAlias(m.ConversationID, ts)
+					sentAlias := v2keys.SignalSentLocalAlias(m.ConversationID, ts)
+					var existingLocalID, existingSourceID, existingBody, existingMediaID, existingSenderNumber string
+					err := tx.QueryRow(`
+						SELECT message_id, source_id, body, media_id, sender_number
+						FROM messages
+						WHERE conversation_id = ?
+						  AND source_platform = 'signal'
+						  AND is_from_me = 1
+						  AND substr(message_id, 1, 13) = 'signal:local:'
+						  AND source_id IN (?, ?, ?, ?)
+						ORDER BY message_id ASC
+						LIMIT 1
+					`, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID, &existingSenderNumber)
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					if err == nil && existingLocalID != "" &&
+						(existingSourceID != alias ||
+							(strings.TrimSpace(existingSenderNumber) == strings.TrimSpace(m.SenderNumber) &&
+								signalLocalPromotionCompatible(existingBody, existingMediaID, m.Body, m.MediaID))) {
+						promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, existingLocalID, m)
+						if promoteErr != nil {
+							return promoteErr
+						}
+						if promoted != nil {
+							*m = *promoted
+						}
+						return nil
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(m.MessageID, "signal:local:") && m.TimestampMS > 0 {
+			trimmedSource := strings.TrimSpace(m.SourceID)
+			if strings.HasPrefix(trimmedSource, "sent-local:") && trimmedSource == v2keys.SignalSentLocalAlias(m.ConversationID, m.TimestampMS) {
+				tsStr := strconv.FormatInt(m.TimestampMS, 10)
+				var canonID, canonSourceID string
 				err := tx.QueryRow(`
-					SELECT message_id, source_id, body, media_id
+					SELECT message_id, source_id
 					FROM messages
 					WHERE conversation_id = ?
 					  AND source_platform = 'signal'
 					  AND is_from_me = 1
-					  AND substr(message_id, 1, 13) = 'signal:local:'
-					  AND source_id IN (?, ?, ?, ?)
-					ORDER BY message_id ASC
+					  AND (message_id = ? OR source_id = ?)
+					ORDER BY CASE WHEN message_id = ? THEN 0 ELSE 1 END, message_id ASC
 					LIMIT 1
-				`, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID)
+				`, m.ConversationID, "signal:"+tsStr, tsStr, "signal:"+tsStr).Scan(&canonID, &canonSourceID)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
-				if err == nil && existingLocalID != "" &&
-					(existingSourceID != alias || signalLocalPromotionCompatible(existingBody, existingMediaID, m.Body, m.MediaID)) {
-					promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, existingLocalID, m)
+				if err == nil && canonID != "" {
+					merged := *m
+					merged.MessageID = canonID
+					merged.SourceID = canonSourceID
+					promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, m.MessageID, &merged)
 					if promoteErr != nil {
 						return promoteErr
 					}
@@ -774,10 +815,11 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+	copied := *m
+	if err := s.upsertMessageAndIndexTx(tx, &copied); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, copied.TimestampMS, copied.ConversationID); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {
@@ -788,8 +830,8 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
-	s.notifySignalOutgoing(m)
-	return m.MessageID, nil
+	s.notifySignalOutgoing(&copied)
+	return copied.MessageID, nil
 }
 
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {

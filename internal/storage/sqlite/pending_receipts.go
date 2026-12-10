@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -222,11 +221,12 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 	applied := 0
 	scanned := 0
 	var (
-		hasCursor    bool
-		lastCreated  int64
-		lastUpdated  int64
-		lastRemoteID string
-		lastActorRaw string
+		hasCursor     bool
+		lastCreated   int64
+		lastUpdated   int64
+		lastAccountID string
+		lastRemoteID  string
+		lastActorRaw  string
 	)
 	for scanned < maxTotalPendingPeerReceipts {
 		limit := drainPendingBatchSize
@@ -244,7 +244,7 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 			rows, err = tx.QueryContext(ctx, `
 				SELECT account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms
 				FROM pending_peer_receipts
-				ORDER BY created_at_ms ASC, updated_at_ms ASC, remote_message_id ASC, actor_raw ASC
+				ORDER BY created_at_ms ASC, updated_at_ms ASC, account_id ASC, remote_message_id ASC, actor_raw ASC
 				LIMIT ?
 			`, limit)
 		} else {
@@ -253,11 +253,12 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 				FROM pending_peer_receipts
 				WHERE (created_at_ms > ?)
 				   OR (created_at_ms = ? AND updated_at_ms > ?)
-				   OR (created_at_ms = ? AND updated_at_ms = ? AND remote_message_id > ?)
-				   OR (created_at_ms = ? AND updated_at_ms = ? AND remote_message_id = ? AND actor_raw > ?)
-				ORDER BY created_at_ms ASC, updated_at_ms ASC, remote_message_id ASC, actor_raw ASC
+				   OR (created_at_ms = ? AND updated_at_ms = ? AND account_id > ?)
+				   OR (created_at_ms = ? AND updated_at_ms = ? AND account_id = ? AND remote_message_id > ?)
+				   OR (created_at_ms = ? AND updated_at_ms = ? AND account_id = ? AND remote_message_id = ? AND actor_raw > ?)
+				ORDER BY created_at_ms ASC, updated_at_ms ASC, account_id ASC, remote_message_id ASC, actor_raw ASC
 				LIMIT ?
-			`, lastCreated, lastCreated, lastUpdated, lastCreated, lastUpdated, lastRemoteID, lastCreated, lastUpdated, lastRemoteID, lastActorRaw, limit)
+			`, lastCreated, lastCreated, lastUpdated, lastCreated, lastUpdated, lastAccountID, lastCreated, lastUpdated, lastAccountID, lastRemoteID, lastCreated, lastUpdated, lastAccountID, lastRemoteID, lastActorRaw, limit)
 		}
 		if err != nil {
 			_ = tx.Rollback()
@@ -312,6 +313,7 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 		hasCursor = true
 		lastCreated = last.CreatedAtMS
 		lastUpdated = last.UpdatedAtMS
+		lastAccountID = last.AccountID
 		lastRemoteID = last.RemoteMessageID
 		lastActorRaw = last.ActorRaw
 		if len(pendingList) < limit {
@@ -322,8 +324,8 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 }
 
 // FindOutgoingSignalCandidatesForRemoteID returns outgoing messages in accountID
-// matching rawRemoteID directly or via Signal's per-conversation local:<sha1>
-// alias when rawRemoteID is a positive decimal timestamp.
+// matching rawRemoteID directly. Unanchored local:<sha1> aliases are excluded so
+// legacy Desktop rows at received_at == ts never receive wire-time receipts.
 func (s *Store) FindOutgoingSignalCandidatesForRemoteID(
 	ctx context.Context,
 	accountID, rawRemoteID string,
@@ -341,40 +343,7 @@ func findOutgoingSignalCandidatesTx(
 	if accountID == "" || rawRemoteID == "" {
 		return nil, nil
 	}
-	lookupIDs := []string{rawRemoteID}
-	if ts, err := strconv.ParseInt(rawRemoteID, 10, 64); err == nil && ts > 0 {
-		seen := map[string]struct{}{rawRemoteID: {}}
-		rows, err := q.QueryContext(ctx, `
-			SELECT remote_conversation_id
-			FROM conversations
-			WHERE account_id = ?
-		`, accountID)
-		if err != nil {
-			return nil, fmt.Errorf("list conversations for signal alias lookup: %w", err)
-		}
-		var remoteConvIDs []string
-		for rows.Next() {
-			var remoteConvID string
-			if scanErr := rows.Scan(&remoteConvID); scanErr != nil {
-				rows.Close()
-				return nil, fmt.Errorf("scan conversation remote id for signal alias: %w", scanErr)
-			}
-			remoteConvIDs = append(remoteConvIDs, remoteConvID)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("iterate conversation remote ids for signal alias: %w", err)
-		}
-		rows.Close()
-		for _, remoteConvID := range remoteConvIDs {
-			alias := v2keys.SignalLocalAlias(remoteConvID, ts)
-			if _, exists := seen[alias]; !exists {
-				seen[alias] = struct{}{}
-				lookupIDs = append(lookupIDs, alias)
-			}
-		}
-	}
-	return findOutgoingMessagesByRemoteIDsTx(ctx, q, accountID, lookupIDs)
+	return findOutgoingMessagesByRemoteIDsTx(ctx, q, accountID, []string{rawRemoteID})
 }
 
 // VerifyReceiptSenderForConversation verifies whether actorRaw is permitted to
@@ -432,30 +401,14 @@ func (s *Store) reconcilePendingPeerReceiptsForMessageTx(
 		return false, nil
 	}
 
-	lookupPendingIDs := []string{msg.RemoteMessageID}
-	if platform == "signal" && strings.HasPrefix(msg.RemoteMessageID, "local:") && msg.OccurredAtMS > 0 {
-		conv, convErr := getConversationTx(ctx, q, msg.ConversationID)
-		if convErr == nil && msg.RemoteMessageID == v2keys.SignalLocalAlias(conv.RemoteConversationID, msg.OccurredAtMS) {
-			lookupPendingIDs = append(lookupPendingIDs, strconv.FormatInt(msg.OccurredAtMS, 10))
-		}
-	}
-
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(lookupPendingIDs)), ",")
-	args := make([]any, 0, 2+len(lookupPendingIDs))
-	args = append(args, accountID)
-	for _, id := range lookupPendingIDs {
-		args = append(args, id)
-	}
-	args = append(args, nowMS-pendingPeerReceiptTTLMS)
-
 	rows, err := q.QueryContext(ctx, `
 		SELECT account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms
 		FROM pending_peer_receipts
 		WHERE account_id = ?
-		  AND remote_message_id IN (`+placeholders+`)
+		  AND remote_message_id = ?
 		  AND created_at_ms >= ?
 		ORDER BY created_at_ms ASC, updated_at_ms ASC
-	`, args...)
+	`, accountID, msg.RemoteMessageID, nowMS-pendingPeerReceiptTTLMS)
 	if err != nil {
 		return false, fmt.Errorf("query pending peer receipts for %q: %w", messageID, err)
 	}
