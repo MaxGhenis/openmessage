@@ -14688,10 +14688,21 @@ body::after {
     refreshOpenComposePopoverBounds();
   }
 
-  function observeWidthResize(el, onWidthChange, box = 'border-box') {
+  function createRafCoalescer(fn) {
+    let pendingFrame = 0;
+    return () => {
+      if (pendingFrame) return;
+      pendingFrame = requestAnimationFrame(() => {
+        pendingFrame = 0;
+        fn();
+      });
+    };
+  }
+
+  function observeWidthResize(el, onWidthChange, box = 'border-box', defer = true) {
     if (typeof ResizeObserver !== 'function' || !el) return;
     let lastWidth = 0;
-    let pendingFrame = 0;
+    const trigger = defer ? createRafCoalescer(onWidthChange) : onWidthChange;
     const isContentBox = box === 'content-box';
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -14701,11 +14712,7 @@ body::after {
       const nextWidth = Math.round(typeof boxSize === 'number' ? boxSize : fallback);
       if (nextWidth > 0 && nextWidth !== lastWidth) {
         lastWidth = nextWidth;
-        if (pendingFrame) return;
-        pendingFrame = requestAnimationFrame(() => {
-          pendingFrame = 0;
-          onWidthChange();
-        });
+        trigger();
       }
     });
     observer.observe(el, { box });
@@ -14727,11 +14734,16 @@ body::after {
     }
   }
 
-  observeWidthResize($composeInput, () => {
-    if ($composeInput.value) autoResize();
+  const scheduleComposeResize = createRafCoalescer(() => {
+    if ($composeInput && $composeInput.value) autoResize();
   });
+  const scheduleDraftResize = createRafCoalescer(autosizeMountedDrafts);
 
-  observeWidthResize($messagesArea, autosizeMountedDrafts, 'content-box');
+  observeWidthResize($composeInput, () => {
+    if ($composeInput.value) scheduleComposeResize();
+  }, 'border-box', false);
+
+  observeWidthResize($messagesArea, scheduleDraftResize, 'content-box', false);
 
   if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
     document.fonts.ready.then(() => {
@@ -14745,8 +14757,6 @@ body::after {
     let lastPaneHeight = 0;
     let lastBarHeight = 0;
     let lastAccessoriesHeight = 0;
-    let pendingComposeResizeFrame = 0;
-    let pendingDraftResizeFrame = 0;
     const chatPaneResizeObserver = new ResizeObserver((entries) => {
       let widthChanged = false;
       let heightChanged = false;
@@ -14778,17 +14788,11 @@ body::after {
           }
         }
       }
-      if ((widthChanged || heightChanged) && $composeInput.value && !pendingComposeResizeFrame) {
-        pendingComposeResizeFrame = requestAnimationFrame(() => {
-          pendingComposeResizeFrame = 0;
-          if ($composeInput.value) autoResize();
-        });
+      if ((widthChanged || heightChanged) && $composeInput.value) {
+        scheduleComposeResize();
       }
-      if (widthChanged && $messagesArea && !pendingDraftResizeFrame) {
-        pendingDraftResizeFrame = requestAnimationFrame(() => {
-          pendingDraftResizeFrame = 0;
-          autosizeMountedDrafts();
-        });
+      if (widthChanged && $messagesArea) {
+        scheduleDraftResize();
       }
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
         $composeAccessories.scrollTop = $composeAccessories.scrollHeight;

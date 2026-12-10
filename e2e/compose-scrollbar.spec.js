@@ -6,6 +6,13 @@ test.use({
   viewport: { width: 1280, height: 800 },
 });
 
+async function waitAnimationFrames(page, count = 2) {
+  await page.evaluate(n => new Promise(resolve => {
+    const step = remaining => (remaining <= 0 ? resolve() : requestAnimationFrame(() => step(remaining - 1)));
+    step(n);
+  }), count);
+}
+
 test('compose and draft textareas use themed scrollbars without resize loops or spurious overflow', async ({ page }) => {
   const pageErrors = [];
   page.on('pageerror', err => pageErrors.push(err.message));
@@ -421,6 +428,7 @@ test('messages-area observer preserves scrollTop, catches scrollbar width change
 
   // Simulate webfont load widening #compose-input glyphs after initial autoResize: document.fonts.ready re-measures and enables scrolling.
   await page.setViewportSize({ width: 920, height: 800 });
+  await waitAnimationFrames(page, 2);
   await input.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6 with enough words to wrap when metrics widen.');
   const beforeFont = await input.evaluate(el => ({
     height: el.offsetHeight,
@@ -483,6 +491,7 @@ test('chat-pane 580px breakpoint resize re-measures compose and draft even when 
   // widened to matchedWideViewport (padding 12px 14px) with identical border-box width.
   await page.setViewportSize({ width: 540, height: 800 });
   await expect.poll(() => input.evaluate(el => el.offsetWidth)).toBe(narrowComposeWidth);
+  await waitAnimationFrames(page, 2);
   const composeBoundary = await page.evaluate(() => {
     const el = document.getElementById('compose-input');
     el.value = 'a';
@@ -526,6 +535,7 @@ test('chat-pane 580px breakpoint resize re-measures compose and draft even when 
   // (.app has a 1px border on each side, so viewport 580->584 maps to chat-pane 578->582.)
   await page.setViewportSize({ width: 580, height: 800 });
   await expect.poll(() => page.evaluate(() => document.querySelector('.chat-pane').offsetWidth)).toBe(578);
+  await waitAnimationFrames(page, 2);
   const draftBoundary = await page.evaluate(() => {
     const area = document.getElementById('messages-area');
     const draft = area.querySelector('textarea.draft-text');
@@ -589,8 +599,9 @@ test.describe('fractional DPR scrollTop clamping', () => {
       });
     });
 
-    await page.setViewportSize({ width: 800, height: 800 });
+    await page.setViewportSize({ width: 1000, height: 1000 });
     await page.goto('/');
+    await page.evaluate(() => { document.documentElement.style.zoom = '1.25'; });
     await page.locator('#conversation-list .convo-name').getByText('Sarah Chen', { exact: true }).first().click();
     await expect(page.locator('#chat-header-name')).toHaveText('Sarah Chen');
 
@@ -633,12 +644,23 @@ test.describe('fractional DPR scrollTop clamping', () => {
       });
     });
 
-    // Widen across multiple widths so the draft shrinks >100px and Chrome clamps scrollTop to fractional bottoms.
-    for (const width of [921, 1003, 1277]) {
-      await page.setViewportSize({ width, height: 800 });
+    // Widen across multiple widths under page zoom so the draft shrinks >100px and Chrome clamps scrollTop to fractional bottoms.
+    let sawFractionalClamp = false;
+    for (const width of [1151, 1253, 1597]) {
+      await page.setViewportSize({ width, height: 1000 });
       await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(narrowDraftHeight);
+      await waitAnimationFrames(page, 2);
+      const clampGap = await page.evaluate(() => {
+        const area = document.getElementById('messages-area');
+        const maxScroll = Math.max(0, area.scrollHeight - area.clientHeight);
+        return Math.abs(maxScroll - area.scrollTop);
+      });
+      if (clampGap > 0 && clampGap <= 1) {
+        sawFractionalClamp = true;
+      }
     }
     await expect.poll(() => draftTextarea.evaluate(el => el.clientHeight)).toBeLessThan(narrowDraftHeight - 100);
+    expect(sawFractionalClamp).toBe(true);
 
     const scrollTopWrites = await page.evaluate(() => {
       const area = document.getElementById('messages-area');
