@@ -403,10 +403,9 @@ func (h *EventHandler) handleAuthRefresh() {
 	if h.Client == nil || h.SessionPath == "" {
 		return
 	}
-	authData := h.Client.GM.AuthData
-	authData.CookiesLock.RLock()
+	h.cookieSaveMu.Lock()
+	defer h.cookieSaveMu.Unlock()
 	sessionData, err := h.Client.SessionData()
-	authData.CookiesLock.RUnlock()
 	if err != nil {
 		h.Logger.Error().Err(err).Msg("Failed to get session data for save")
 		return
@@ -446,26 +445,24 @@ func (h *EventHandler) maybePersistRotatedCookies() {
 	h.nextCookieSaveAt = now.Add(interval)
 	retryAt := now.Add(interval / cookieSaveRetryDivisor)
 
-	authData := h.Client.GM.AuthData
-	authData.CookiesLock.RLock()
-	cookiesJSON, err := json.Marshal(authData.Cookies)
-	if err != nil {
-		// Keeps the full interval on purpose: a marshal failure is deterministic
-		// for these cookies, so an early retry only repeats it.
-		authData.CookiesLock.RUnlock()
-		h.Logger.Warn().Err(err).Msg("Failed to marshal rotated Google cookies")
-		return
-	}
-	cookieHash := sha256.Sum256(cookiesJSON)
-	if cookieHash == h.lastCookieHash {
-		authData.CookiesLock.RUnlock()
-		return
-	}
 	sessionData, err := h.Client.SessionData()
-	authData.CookiesLock.RUnlock()
 	if err != nil {
 		h.nextCookieSaveAt = retryAt
 		h.Logger.Warn().Err(err).Msg("Failed to get session data for rotated cookie save")
+		return
+	}
+	// libgm locks the cookie jar while marshaling AuthData. Use the same
+	// snapshot for change detection and persistence without taking a nested
+	// read lock that can deadlock when a cookie writer is pending.
+	var auth struct {
+		Cookies json.RawMessage `json:"cookies"`
+	}
+	if err := json.Unmarshal(sessionData.AuthDataJSON, &auth); err != nil {
+		h.Logger.Warn().Err(err).Msg("Failed to read cookies from session snapshot")
+		return
+	}
+	cookieHash := sha256.Sum256(auth.Cookies)
+	if cookieHash == h.lastCookieHash {
 		return
 	}
 	if err := SaveSession(h.SessionPath, sessionData); err != nil {
