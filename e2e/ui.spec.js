@@ -1958,23 +1958,36 @@ test('lists a reaction in the tray only while the app is still sending it', asyn
   }
 });
 
-async function reactToLastReceivedMessage(page) {
+async function readScrollMetrics(messagesArea) {
+  return messagesArea.evaluate(el => ({
+    scrollTop: el.scrollTop,
+    maxScrollTop: el.scrollHeight - el.clientHeight,
+  }));
+}
+
+async function clickMessageReaction(message, emojiIndex = 0) {
+  await message.hover();
+  await message.locator('.action-react').click();
+  const btn = message.locator('.emoji-picker button[data-emoji]').nth(emojiIndex);
+  const emoji = (await btn.textContent()).trim();
+  await btn.click();
+  return emoji;
+}
+
+async function reactToLastReceivedMessage(page, emojiIndex = 0) {
   const target = page.locator('#messages-area .msg.received').last();
   const messageID = await target.getAttribute('data-msg-id');
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
   const answered = page.waitForResponse(response =>
     response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
-  await message.hover();
-  await message.locator('.action-react').click();
-  const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
-  await message.locator('.emoji-picker button').first().click();
+  const emoji = await clickMessageReaction(message, emojiIndex);
   return { message, emoji, response: await answered };
 }
 
 test('sends a reaction through the outbox and shows it on the message', async ({ page }) => {
   await openConversation(page, 'Sarah Chen');
 
-  const { message, emoji, response } = await reactToLastReceivedMessage(page);
+  const { message, emoji, response } = await reactToLastReceivedMessage(page, 0);
   expect(response.status()).toBe(200);
   expect(await response.json()).toMatchObject({ success: true, state: 'confirmed' });
 
@@ -1982,7 +1995,328 @@ test('sends a reaction through the outbox and shows it on the message', async ({
   // reaction the app recorded when the transport accepted it.
   const pill = message.locator('.reaction-pill').filter({ hasText: emoji });
   await expect(pill).toHaveCount(1);
+  await expect(pill).not.toHaveClass(/\bpending\b/);
   await expect(pill).toHaveAttribute('title', /You/);
+});
+
+test('renders an optimistic translucent reaction pill immediately and makes it opaque once confirmed', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
+
+  let releaseReact = () => {};
+  let reactSeen = false;
+  await page.route('**/api/react', async route => {
+    reactSeen = true;
+    await new Promise(resolve => {
+      releaseReact = resolve;
+    });
+    await route.continue();
+  });
+
+  const emoji = await clickMessageReaction(message, 1);
+
+  await expect.poll(() => reactSeen).toBe(true);
+  const pendingPill = message.locator('.reaction-pill.pending').filter({ hasText: emoji });
+  await expect(pendingPill).toHaveCount(1);
+  await expect
+    .poll(() => pendingPill.evaluate(el => parseFloat(getComputedStyle(el).opacity)))
+    .toBeLessThan(0.9);
+
+  releaseReact();
+  const confirmedPill = message.locator('.reaction-pill').filter({ hasText: emoji });
+  await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
+  await expect(confirmedPill).toHaveCount(1);
+  await expect
+    .poll(() => confirmedPill.evaluate(el => parseFloat(getComputedStyle(el).opacity)))
+    .toBe(1);
+});
+
+test('preserves scroll position when reacting at the bottom or while scrolled up', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const messagesArea = page.locator('#messages-area');
+  await expect(messagesArea.locator('.msg')).toHaveCount(100);
+
+  let releaseReact = () => {};
+  let reactCount = 0;
+  await page.route('**/api/react', async route => {
+    reactCount += 1;
+    await new Promise(resolve => {
+      releaseReact = resolve;
+    });
+    await route.continue();
+  });
+
+  // 1) At bottom: reacting must keep the thread near the bottom (never jump to 0).
+  const bottomScrollBefore = await readScrollMetrics(messagesArea);
+  expect(bottomScrollBefore.maxScrollTop).toBeGreaterThan(200);
+  expect(Math.abs(bottomScrollBefore.maxScrollTop - bottomScrollBefore.scrollTop)).toBeLessThan(24);
+
+  const bottomTarget = messagesArea.locator('.msg.received').last();
+  const bottomID = await bottomTarget.getAttribute('data-msg-id');
+  const bottomMsg = messagesArea.locator(`.msg[data-msg-id="${bottomID}"]`);
+  await clickMessageReaction(bottomMsg, 0);
+
+  await expect.poll(() => reactCount).toBe(1);
+  await expect(bottomMsg.locator('.reaction-pill.pending')).toHaveCount(1);
+  const bottomScrollPending = await readScrollMetrics(messagesArea);
+  expect(bottomScrollPending.scrollTop).toBeGreaterThan(200);
+  expect(Math.abs(bottomScrollPending.maxScrollTop - bottomScrollPending.scrollTop)).toBeLessThan(24);
+
+  releaseReact();
+  await expect(bottomMsg.locator('.reaction-pill.pending')).toHaveCount(0);
+  const bottomScrollConfirmed = await readScrollMetrics(messagesArea);
+  expect(bottomScrollConfirmed.scrollTop).toBeGreaterThan(200);
+  expect(Math.abs(bottomScrollConfirmed.maxScrollTop - bottomScrollConfirmed.scrollTop)).toBeLessThan(24);
+
+  // 2) Scrolled up in the middle: reacting must keep the viewport anchored.
+  const midMsg = messagesArea.locator('.msg.received').nth(25);
+  const midID = await midMsg.getAttribute('data-msg-id');
+  const midLocator = messagesArea.locator(`.msg[data-msg-id="${midID}"]`);
+  await midLocator.scrollIntoViewIfNeeded();
+  const midScrollBefore = (await readScrollMetrics(messagesArea)).scrollTop;
+  expect(midScrollBefore).toBeGreaterThan(100);
+
+  await clickMessageReaction(midLocator, 0);
+
+  await expect.poll(() => reactCount).toBe(2);
+  await expect(midLocator.locator('.reaction-pill.pending')).toHaveCount(1);
+  const midScrollPending = (await readScrollMetrics(messagesArea)).scrollTop;
+  expect(Math.abs(midScrollPending - midScrollBefore)).toBeLessThan(24);
+
+  releaseReact();
+  await expect(midLocator.locator('.reaction-pill.pending')).toHaveCount(0);
+  const midScrollConfirmed = (await readScrollMetrics(messagesArea)).scrollTop;
+  expect(Math.abs(midScrollConfirmed - midScrollBefore)).toBeLessThan(24);
+});
+
+test('transitions a queued (202) reaction pill from translucent to opaque when confirmed asynchronously', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  for (let i = 0; i < 12; i++) {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
+  }
+  try {
+    const { message, emoji, response } = await reactToLastReceivedMessage(page, 4);
+    expect(response.status()).toBe(202);
+    const body = await response.json();
+    expect(body).toMatchObject({ success: true, queued: true });
+    expect(body.outbox_id).toBeTruthy();
+
+    const pendingPill = message.locator('.reaction-pill.pending').filter({ hasText: emoji });
+    await expect(pendingPill).toHaveCount(1);
+
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+    const retryResp = await request.post(`/api/v1/outbox/${encodeURIComponent(body.outbox_id)}/retry`);
+    expect(retryResp.status()).toBe(200);
+
+    const confirmedPill = message.locator('.reaction-pill').filter({ hasText: emoji });
+    await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
+    await expect(confirmedPill).toHaveCount(1);
+    await expect(confirmedPill).toHaveAttribute('title', /You/);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('rolls back an optimistic pill when a network failure prevents reaching the app', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
+
+  let releaseAbort = () => {};
+  let abortedSeen = false;
+  await page.route('**/api/react', async route => {
+    abortedSeen = true;
+    await new Promise(resolve => {
+      releaseAbort = resolve;
+    });
+    await route.abort('failed');
+  });
+
+  const emoji = await clickMessageReaction(message, 5);
+
+  await expect.poll(() => abortedSeen).toBe(true);
+  await expect(message.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
+
+  releaseAbort();
+  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
+  await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
+});
+
+test('reconciles an ambiguous network drop to opaque when the reaction reached the server', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
+
+  await page.route('**/api/react', async route => {
+    const payload = JSON.parse(route.request().postData() || '{}');
+    const serverResp = await request.post('/api/react', { data: payload });
+    expect(serverResp.status()).toBe(200);
+    await route.abort('failed');
+  });
+
+  const emoji = await clickMessageReaction(message, 5);
+  await expect(page.locator('#thread-feedback')).toContainText("Couldn't confirm the reaction reached the app");
+  const settledPill = message.locator('.reaction-pill').filter({ hasText: emoji });
+  await expect(message.locator('.reaction-pill.pending')).toHaveCount(0);
+  await expect(settledPill).toHaveCount(1);
+  await expect(settledPill).toHaveAttribute('title', /You/);
+});
+
+test('switches an existing reaction optimistically and rolls back to the prior reaction on refusal', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+  const { message, emoji: firstEmoji, response } = await reactToLastReceivedMessage(page, 0);
+  expect(response.status()).toBe(200);
+  await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(1);
+
+  await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'rejected' } });
+  let releaseReact = () => {};
+  let reactSeen = false;
+  await page.route('**/api/react', async route => {
+    reactSeen = true;
+    await new Promise(resolve => {
+      releaseReact = resolve;
+    });
+    await route.continue();
+  });
+
+  try {
+    const nextEmoji = await clickMessageReaction(message, 1);
+    await expect.poll(() => reactSeen).toBe(true);
+    await expect(message.locator('.reaction-pill.pending').filter({ hasText: nextEmoji })).toHaveCount(1);
+    await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(0);
+
+    releaseReact();
+    await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
+    await expect(message.locator('.reaction-pill').filter({ hasText: nextEmoji })).toHaveCount(0);
+    await expect(message.locator('.reaction-pill').filter({ hasText: firstEmoji })).toHaveCount(1);
+  } finally {
+    await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
+  }
+});
+
+test('preserves an optimistic reaction when a tmp_ outgoing message promotes to its real server ID', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+  const outbound = `Tmp react promo ${Date.now()}`;
+  const realID = `srv-react-promo-${Date.now()}`;
+  let capturedKey = '';
+  let promote = false;
+
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    capturedKey = `tmp_${body.idempotency_key}`;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        outbox_id: `outbox-${Date.now()}`,
+        state: 'confirmed',
+        local_message_id: realID,
+      }),
+    });
+  });
+
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    if (capturedKey) {
+      rows.unshift({
+        MessageID: promote ? realID : capturedKey,
+        ConversationID: conversationID,
+        SenderName: 'Jonathan Backer',
+        Body: outbound,
+        TimestampMS: Date.now(),
+        Status: promote ? 'OUTGOING_COMPLETE' : 'OUTGOING_SENDING',
+        IsFromMe: true,
+        SourcePlatform: 'sms',
+      });
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
+  });
+
+  let releaseReact = () => {};
+  let reactSeen = false;
+  await page.route('**/api/react', async route => {
+    reactSeen = true;
+    await new Promise(resolve => {
+      releaseReact = resolve;
+    });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, state: 'confirmed' }),
+    });
+  });
+
+  await page.locator('#compose-input').fill(outbound);
+  await page.locator('#send-btn').click();
+
+  const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
+  await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
+
+  const emoji = await clickMessageReaction(msg, 0);
+  await expect.poll(() => reactSeen).toBe(true);
+  await expect(msg.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
+
+  promote = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(msg).toHaveAttribute('data-msg-id', realID);
+  await expect(msg.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
+
+  releaseReact();
+  await expect(msg.locator('.reaction-pill.pending')).toHaveCount(0);
+  await expect(msg.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(1);
+});
+
+test('supports reacting from a centered thread search result', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const messagesArea = page.locator('#messages-area');
+  await expect(messagesArea.locator('.msg')).toHaveCount(100);
+
+  await page.locator('#thread-search-input').fill('Paged message 005');
+  const searchResult = page.locator('#thread-search-results .thread-search-result').first();
+  await expect(searchResult).toBeVisible();
+  await searchResult.click();
+
+  const centeredMsg = messagesArea.locator('.msg').filter({ hasText: 'Paged message 005' }).first();
+  await expect(centeredMsg).toBeVisible();
+  await expect(page.locator('#thread-feedback')).toContainText('Showing thread search result.');
+
+  const reactResp = page.waitForResponse(res => res.request().method() === 'POST' && /\/api\/react(\?|$)/.test(res.url()));
+  const emoji = await clickMessageReaction(centeredMsg, 0);
+  expect((await reactResp).status()).toBe(200);
+
+  const confirmedPill = centeredMsg.locator('.reaction-pill').filter({ hasText: emoji });
+  await expect(centeredMsg.locator('.reaction-pill.pending')).toHaveCount(0);
+  await expect(confirmedPill).toHaveCount(1);
+});
+
+test('rolls back a 202 queued reaction pill when its outbox lookup returns 404', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.route('**/api/react', async route => {
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, queued: true, outbox_id: 'missing-outbox-404', state: 'queued' }),
+    });
+  });
+  await page.route('**/api/v1/outbox/missing-outbox-404', async route => {
+    await route.fulfill({
+      status: 404,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: 'outbox item not found' }),
+    });
+  });
+
+  const { message, emoji } = await reactToLastReceivedMessage(page, 6);
+  await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
 });
 
 test('reports a queued reaction and lists it in the outbox while the platform is down', async ({ page, request }) => {
@@ -1993,10 +2327,11 @@ test('reports a queued reaction and lists it in the outbox while the platform is
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'not_connected' } });
   }
   try {
-    const { response } = await reactToLastReceivedMessage(page);
+    const { message, emoji, response } = await reactToLastReceivedMessage(page, 2);
     expect(response.status()).toBe(202);
     expect(await response.json()).toMatchObject({ success: true, queued: true, state: 'not_dispatched' });
     await expect(page.locator('#thread-feedback')).toContainText('Reaction not sent yet');
+    await expect(message.locator('.reaction-pill.pending').filter({ hasText: emoji })).toHaveCount(1);
 
     await page.locator('#outbox-toggle-btn').click();
     const row = page.locator('#outbox-tray .outbox-row').filter({ hasText: 'Reaction' });
@@ -2004,6 +2339,7 @@ test('reports a queued reaction and lists it in the outbox while the platform is
     await expect(row).toContainText('Retrying…');
     await row.locator('.outbox-row-action').click();
     await expect(row).toHaveCount(0);
+    await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
   } finally {
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
   }
@@ -2013,10 +2349,11 @@ test('says so when the platform refuses a reaction', async ({ page, request }) =
   await openConversation(page, 'Sarah Chen');
   await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'rejected' } });
   try {
-    const { response } = await reactToLastReceivedMessage(page);
+    const { message, emoji, response } = await reactToLastReceivedMessage(page, 3);
     expect(response.status()).toBe(502);
     expect(await response.json()).toMatchObject({ success: false, state: 'rejected' });
     await expect(page.locator('#thread-feedback')).toContainText('refused the reaction');
+    await expect(message.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(0);
   } finally {
     await request.post('/_e2e/bridges/google-primary/next-reaction', { data: { next_result: 'clear' } });
   }

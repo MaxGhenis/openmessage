@@ -1011,9 +1011,9 @@ func TestBridgeSendReactionBuildsOutgoingWhatsAppReactionAndUpdatesLocalState(t 
 	if err != nil {
 		t.Fatalf("GetMessageByID(): %v", err)
 	}
-	reactions, err := parseStoredReactions(msg.Reactions)
+	reactions, err := db.ParseStoredReactions(msg.Reactions)
 	if err != nil {
-		t.Fatalf("parseStoredReactions(): %v", err)
+		t.Fatalf("db.ParseStoredReactions(): %v", err)
 	}
 	if len(reactions) != 1 || reactions[0].Emoji != "😂" || reactions[0].Count != 1 {
 		t.Fatalf("reactions = %#v, want single 😂 reaction", reactions)
@@ -2495,7 +2495,7 @@ func TestHandleMessageAppliesWhatsAppReactionsToTargetMessage(t *testing.T) {
 		t.Fatal("expected target message to exist")
 	}
 
-	var reactions []storedReaction
+	var reactions []db.StoredReaction
 	if err := json.Unmarshal([]byte(msg.Reactions), &reactions); err != nil {
 		t.Fatalf("json.Unmarshal(reactions): %v", err)
 	}

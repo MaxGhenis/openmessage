@@ -2344,6 +2344,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
+		req.MessageID = strings.TrimSpace(req.MessageID)
+		req.Emoji = strings.TrimSpace(req.Emoji)
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
 		if req.MessageID == "" || req.Emoji == "" {
 			httpError(w, "message_id and emoji are required", 400)
 			return
@@ -2390,8 +2393,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		// Get SIM payload from conversation
 		var sim *gmproto.SIMPayload
+		var conv *gmproto.Conversation
 		if req.ConversationID != "" {
-			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
+			if c, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
+				conv = c
 				_, sim = app.ExtractSIMAndParticipant(conv)
 			} else if markGoogleAuthExpired(err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -2411,6 +2416,25 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
 			return
+		}
+		if resp.GetSuccess() && store != nil {
+			convID := req.ConversationID
+			if convID == "" {
+				if msg, err := store.GetMessageByID(req.MessageID); err == nil && msg != nil {
+					convID = msg.ConversationID
+				}
+			}
+			actorID, aliases := googleReactionActorAndAliases(conv, store, convID)
+			storeEmoji := req.Emoji
+			if strings.EqualFold(strings.TrimSpace(req.Action), "remove") {
+				storeEmoji = ""
+			}
+			changed, err := store.ApplyMessageReaction(req.MessageID, actorID, storeEmoji, aliases...)
+			if err != nil {
+				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to store Google reaction update")
+			} else if changed && convID != "" {
+				publishMessages(convID)
+			}
 		}
 		writeJSON(w, map[string]any{
 			"success": resp.GetSuccess(),
@@ -5070,4 +5094,67 @@ func addSilence(
 		judge(platform, last, baseline.events, false)
 	}
 	out["silence_stalled"] = anyStalled
+}
+
+func googleReactionActorAndAliases(conv *gmproto.Conversation, store *db.Store, conversationID string) (string, []string) {
+	liveID := ""
+	if conv != nil {
+		for _, p := range conv.GetParticipants() {
+			if p.GetIsMe() {
+				if id := strings.TrimSpace(p.GetID().GetParticipantID()); id != "" {
+					liveID = id
+					break
+				}
+			}
+		}
+	}
+
+	var storedMeIDs []string
+	hasStoredParticipants := false
+	liveInStored := false
+	if store != nil && strings.TrimSpace(conversationID) != "" {
+		if storedConv, err := store.GetConversation(conversationID); err == nil && storedConv != nil && strings.TrimSpace(storedConv.Participants) != "" {
+			var participants []conversationParticipant
+			if err := json.Unmarshal([]byte(storedConv.Participants), &participants); err == nil && len(participants) > 0 {
+				hasStoredParticipants = true
+				for _, p := range participants {
+					if !p.IsMe && !p.IsMeCamel {
+						continue
+					}
+					if id := strings.TrimSpace(p.ID); id != "" {
+						storedMeIDs = append(storedMeIDs, id)
+						if id == liveID {
+							liveInStored = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	actorID := "me"
+	if hasStoredParticipants {
+		switch {
+		case liveID != "" && liveInStored:
+			actorID = liveID
+		case len(storedMeIDs) > 0:
+			actorID = storedMeIDs[0]
+		}
+	} else if liveID != "" {
+		actorID = liveID
+	}
+
+	var aliases []string
+	if actorID != "me" {
+		aliases = append(aliases, "me")
+	}
+	if liveID != "" && liveID != actorID {
+		aliases = append(aliases, liveID)
+	}
+	for _, id := range storedMeIDs {
+		if id != actorID && id != liveID {
+			aliases = append(aliases, id)
+		}
+	}
+	return actorID, aliases
 }

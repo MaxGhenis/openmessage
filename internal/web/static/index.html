@@ -1779,9 +1779,13 @@ html, body {
   border: 1px solid var(--border);
   font-size: 14px;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  transition: background 0.15s, border-color 0.15s, opacity 0.2s ease;
   box-shadow: 0 1px 3px rgba(0,0,0,0.08);
   line-height: 1.4;
+}
+
+.reaction-pill.pending {
+  opacity: 0.45;
 }
 
 .reaction-pill:hover {
@@ -7129,40 +7133,56 @@ body::after {
     return head || raw;
   }
 
+  function findReactionParticipant(actorId, convo) {
+    const raw = String(actorId || '').trim();
+    if (!raw) return null;
+    const participants = conversationParticipants(convo);
+    // 1) Google Messages: exact participant-ID match.
+    for (const p of participants) {
+      if (p && p.id && String(p.id).trim() === raw) {
+        return p;
+      }
+    }
+    // 2) Match via normalized numbers/JIDs (stripping :device/@domain) or UUIDs.
+    const actorKeys = participantMatchKeys({ id: raw });
+    if (!actorKeys.size) return null;
+    for (const p of participants) {
+      if (!p) continue;
+      for (const key of participantMatchKeys(p)) {
+        if (actorKeys.has(key)) return p;
+      }
+    }
+    return null;
+  }
+
+  function reactionActorIsMe(actorId, convo) {
+    const raw = String(actorId || '').trim();
+    if (!raw) return false;
+    if (raw.toLowerCase() === 'me') return true;
+    const selfKeys = selfParticipantKeys();
+    for (const key of participantMatchKeys({ id: raw })) {
+      if (selfKeys.has(key)) return true;
+    }
+    const matched = findReactionParticipant(raw, convo);
+    return !!(matched && participantIsSelf(matched, selfKeys));
+  }
+
   // Resolve a single reaction actor identifier to a display name.
   // Actors are platform-specific: Google Messages participant IDs, WhatsApp JIDs,
   // Signal accounts/numbers, or the literal "me".
   function reactionActorName(actorId, convo) {
     const raw = String(actorId || '').trim();
     if (!raw) return '';
-    if (raw.toLowerCase() === 'me') return 'You';
+    if (reactionActorIsMe(raw, convo)) return 'You';
 
-    const norm = normalizeParticipantIdentifier(raw);
-    const myWa = normalizeParticipantIdentifier((whatsAppStatus && whatsAppStatus.account_jid) || '');
-    const mySignal = normalizeParticipantIdentifier((signalStatus && signalStatus.account) || '');
-    if (norm && (norm === myWa || norm === mySignal)) return 'You';
-
-    const participants = conversationParticipants(convo);
-    // 1) Google Messages: exact participant-ID match.
-    for (const p of participants) {
-      if (p && p.id && String(p.id).trim() === raw) {
-        if (p.is_me) return 'You';
-        return p.name || formatReactorFallback(p.number) || formatReactorFallback(raw);
-      }
-    }
-    // 2) Match by number/JID digits.
-    if (norm) {
-      for (const p of participants) {
-        const pn = normalizeParticipantIdentifier((p && (p.number || p.id)) || '');
-        if (pn && pn === norm) {
-          if (p.is_me) return 'You';
-          return p.name || formatReactorFallback(p.number) || formatReactorFallback(raw);
-        }
-      }
+    const matched = findReactionParticipant(raw, convo);
+    if (matched) {
+      return matched.name || formatReactorFallback(matched.number) || formatReactorFallback(raw);
     }
     // 3) 1:1 fallback: the only non-me reactor is the other party.
     if (convo && !convo.IsGroup) {
-      const others = participants.filter(p => p && !p.is_me);
+      const selfKeys = selfParticipantKeys();
+      const others = conversationParticipants(convo).filter(p => p && !participantIsSelf(p, selfKeys));
       if (others.length === 1 && (others[0].name || others[0].number)) {
         return others[0].name || formatReactorFallback(others[0].number);
       }
@@ -10992,7 +11012,11 @@ body::after {
       : (externalSignal ? { signal: externalSignal } : undefined);
     try {
       const r = await fetch(API + url, fetchOpts);
-      if (!r.ok) throw new Error(await responseError(r));
+      if (!r.ok) {
+        const err = new Error(await responseError(r));
+        err.status = r.status;
+        throw err;
+      }
       return await r.json();
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
@@ -12969,6 +12993,7 @@ body::after {
       pendingFileSize: hasAttachment && pendingSend && message._pendingSendItem ? (message._pendingSendItem.file_size || 0) : 0,
     };
 
+    const pendingReaction = pendingReactionForMessage(message);
     const patchable = {
       timestampMS: Number(message && message.TimestampMS || 0),
       status: (message && message.Status) || '',
@@ -12976,6 +13001,7 @@ body::after {
       senderName: (message && message.SenderName) || '',
       senderNumber: (message && message.SenderNumber) || '',
       reactions: (message && message.Reactions) || '',
+      pendingReaction: pendingReaction ? `${pendingReaction.emoji}:${pendingReaction.status}:${pendingReaction.opToken}` : '',
       edited: !!(message && message.edited),
       editable: isMessageEditable(message, activeConversation),
       pendingSend,
@@ -12998,20 +13024,93 @@ body::after {
     return !!(message && message._pendingSend && message._pendingSendItem && message._pendingSendItem.status === 'failed');
   }
 
-  function messageReactionsInnerHTML(message) {
-    if (!message || !message.Reactions) return '';
+  function parseStoredReactionsJSON(raw) {
+    if (!raw) return [];
     try {
-      const reactions = JSON.parse(message.Reactions);
-      if (!Array.isArray(reactions) || reactions.length === 0) return '';
-      return reactions.map(r => {
-        const count = Number(r.count) || 0;
-        const emoji = escapeHtml(r.emoji || '');
-        const tip = escapeHtml(reactionTooltip(r, activeConversation));
-        return `<span class="reaction-pill" title="${tip}">${emoji}<span class="reaction-count">${count > 1 ? count : ''}</span></span>`;
-      }).join('');
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter(r => r && r.emoji)
+        .map(r => ({
+          emoji: String(r.emoji),
+          count: Number(r.count) || 0,
+          actors: Array.isArray(r.actors) ? r.actors.slice() : [],
+        }));
     } catch (e) {
-      return '';
+      return [];
     }
+  }
+
+  function reactionEntryHasMe(entry, convo = activeConversation) {
+    return !!(entry && Array.isArray(entry.actors) && entry.actors.some(a => reactionActorIsMe(a, convo)));
+  }
+
+  function reactionsHaveOwnEmoji(reactions, emoji, convo = activeConversation) {
+    return Array.isArray(reactions) && reactions.some(r => r.emoji === emoji && reactionEntryHasMe(r, convo));
+  }
+
+  function untrackedReactionCountForEmoji(reactions, emoji) {
+    if (!Array.isArray(reactions)) return 0;
+    const match = reactions.find(r => r.emoji === emoji && r.actors.length === 0 && r.count > 0);
+    return match ? match.count : 0;
+  }
+
+  function reactionReflectedInServer(reactions, emoji, baseUntrackedCount, convo = activeConversation) {
+    if (reactionsHaveOwnEmoji(reactions, emoji, convo)) return true;
+    return untrackedReactionCountForEmoji(reactions, emoji) > (baseUntrackedCount || 0);
+  }
+
+  function effectiveMessageReactions(message, convo = activeConversation) {
+    const base = parseStoredReactionsJSON(message && message.Reactions);
+    const pending = pendingReactionForMessage(message);
+    if (!pending) {
+      return base.map(r => ({ ...r, _pending: false }));
+    }
+    const isPendingState = pending.status !== 'confirmed';
+    if (pending.status === 'confirmed' && reactionReflectedInServer(base, pending.emoji, pending.baseUntrackedCount, convo)) {
+      return base.map(r => ({ ...r, _pending: false }));
+    }
+
+    const next = base.map(r => ({ ...r, actors: r.actors.slice(), _pending: false }));
+    for (let i = next.length - 1; i >= 0; i--) {
+      if (next[i].emoji === pending.emoji) continue;
+      const beforeLen = next[i].actors.length;
+      next[i].actors = next[i].actors.filter(a => !reactionActorIsMe(a, convo));
+      const removed = beforeLen - next[i].actors.length;
+      if (removed > 0) {
+        next[i].count = Math.max(0, next[i].count - removed);
+      }
+      if (next[i].count <= 0) next.splice(i, 1);
+    }
+
+    const existing = next.find(r => r.emoji === pending.emoji);
+    if (existing) {
+      if (!reactionEntryHasMe(existing, convo)) {
+        existing.actors.push('me');
+        existing.count += 1;
+      }
+      existing._pending = isPendingState;
+    } else {
+      next.push({
+        emoji: pending.emoji,
+        count: 1,
+        actors: ['me'],
+        _pending: isPendingState,
+      });
+    }
+    return next;
+  }
+
+  function messageReactionsInnerHTML(message) {
+    const reactions = effectiveMessageReactions(message, activeConversation);
+    if (!reactions.length) return '';
+    return reactions.map(r => {
+      const count = Number(r.count) || 0;
+      const emoji = escapeHtml(r.emoji || '');
+      const tip = escapeHtml(reactionTooltip(r, activeConversation));
+      const cls = r._pending ? 'reaction-pill pending' : 'reaction-pill';
+      return `<span class="${cls}" title="${tip}">${emoji}<span class="reaction-count">${count > 1 ? count : ''}</span></span>`;
+    }).join('');
   }
 
   function messageTimeInnerHTML(message) {
@@ -13406,6 +13505,16 @@ body::after {
     return draftEl;
   }
 
+  function assignMessageRenderItemModel(item, message, context) {
+    const model = threadMessageRenderModel(message, context);
+    item.signature = model.renderSignature;
+    item.structureSignature = model.structureSignature;
+    item.contentSignature = model.contentSignature;
+    item.create = () => buildThreadMessageNode(message, context, model);
+    item.update = (existing) => updateThreadMessageNode(existing, message, context, model);
+    return item;
+  }
+
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
@@ -13427,16 +13536,11 @@ body::after {
         nextMessage: allMsgs[absoluteMessageIndex + 1],
       };
       const key = threadMessageRenderKey(message, absoluteMessageIndex);
-      const model = threadMessageRenderModel(message, context);
-      items.push({
+      items.push(assignMessageRenderItemModel({
         key,
-        signature: model.renderSignature,
         message,
-        structureSignature: model.structureSignature,
-        contentSignature: model.contentSignature,
-        create: () => buildThreadMessageNode(message, context, model),
-        update: (existing) => updateThreadMessageNode(existing, message, context, model),
-      });
+        context,
+      }, message, context));
     });
 
     drafts.forEach((draft, index) => {
@@ -13561,6 +13665,10 @@ body::after {
       acceptedTempMessageIDs.delete(tmpID);
       const targetKey = `msg:${explicitID}`;
       const targetItem = renderItemsByKey.get(targetKey);
+      if (migratePendingReactionID(tmpID, explicitID) && targetItem && targetItem.context) {
+        assignMessageRenderItemModel(targetItem, targetItem.message, targetItem.context);
+        lastThreadSignature = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
+      }
       if (!targetItem || claimedRealKeys.has(targetKey) || !targetItem.message || !targetItem.message.IsFromMe) {
         return;
       }
@@ -13641,6 +13749,11 @@ body::after {
       if (hasOtherSameContent) return;
 
       if (promoteTempMessageNode(entry.child, targetItem)) {
+        const oldID = (entry.rendered && entry.rendered.MessageID) ? String(entry.rendered.MessageID) : '';
+        if (oldID && targetID && migratePendingReactionID(oldID, targetID) && targetItem.context) {
+          assignMessageRenderItemModel(targetItem, targetItem.message, targetItem.context);
+          lastThreadSignature = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
+        }
         claimedRealKeys.add(targetItem.key);
         existingByKey.set(targetItem.key, entry.child);
       }
@@ -13882,14 +13995,14 @@ body::after {
   }
 
   async function loadMessages(convoId, options = {}) {
-    if (!convoId || convoId !== activeConvoId) return;
+    if (!convoId || convoId !== activeConvoId) return false;
 
     const older = !!options.older;
     const reset = !!options.reset;
     const poll = !!options.poll;
     const forceBottom = !!options.forceBottom;
-    if (poll && !forceBottom && threadSearchMode === 'centered') return;
-    if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return;
+    if (poll && !forceBottom && threadSearchMode === 'centered') return false;
+    if (older && (!hasOlderMessages || loadingOlderMessages || !oldestLoadedTS)) return false;
 
     if (reset) {
       pendingInitialThreadLoad = true;
@@ -13904,9 +14017,9 @@ body::after {
     const trackPendingLoad = !older;
     const previousScrollTop = $messagesArea.scrollTop;
     const previousScrollHeight = $messagesArea.scrollHeight;
-    const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
     const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
+    const previousAnchor = (older || (!reset && !forceBottom && !wasNearBottom)) ? captureThreadViewportAnchor() : null;
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -13933,9 +14046,9 @@ body::after {
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
         );
         msgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return false;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return false;
         msgs.forEach(m => {
           const id = messageIDString(m);
           if (id) {
@@ -13968,7 +14081,7 @@ body::after {
         const olderRequestSeq = ++threadTimelineSeq;
         const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
-        if (isStaleRequest()) return;
+        if (isStaleRequest()) return false;
         const filteredOlderMsgs = olderMsgs.filter(m => {
           const id = messageIDString(m);
           if (!id) return false;
@@ -13997,7 +14110,7 @@ body::after {
           isStaleRequest,
           { restoreBaselineSeq: olderRequestSeq },
         );
-        if (olderCheckStale) return;
+        if (olderCheckStale) return false;
         const effectiveDeletedOlderIDs = new Set(
           Array.from(deletedOlderIDs).filter(id =>
             confirmedDeletedTempMessageIDs.has(id)
@@ -14049,7 +14162,7 @@ body::after {
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
         );
         latestMsgs.reverse();
-        if (!canCommitThreadFetch(fetchGeneration)) return;
+        if (!canCommitThreadFetch(fetchGeneration)) return false;
 
         const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
         if (wasThreadInvalidated || latestPageChanged) {
@@ -14073,7 +14186,7 @@ body::after {
           deletedIDs: deletedBoundaryIDs,
           stale: boundaryCheckStale,
         } = await partitionDeletedServerPlaceholders(convoId, threadToken, missingCandidates, isStaleRequest);
-        if (boundaryCheckStale) return;
+        if (boundaryCheckStale) return false;
 
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
@@ -14085,7 +14198,7 @@ body::after {
               pruneConfirmedDeletedFromLoadedThread(stillDeletedBoundaryIDs);
             }
           }
-          return;
+          return false;
         }
 
         latestMsgs.forEach(m => {
@@ -14159,14 +14272,16 @@ body::after {
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      reconcilePendingReactionsWithLoadedMessages(convoId, loadedMessages);
       renderLoadedMessages({
         older,
         previousScrollTop,
         previousScrollHeight,
         stickToBottom: shouldStickToBottom,
-        preserveAnchor: previousAnchor,
+        preserveAnchor: shouldStickToBottom ? null : previousAnchor,
       });
       scheduleThreadDateDividerRefresh();
+      return true;
     } catch (err) {
       console.error('Failed to load messages:', err);
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
@@ -14185,6 +14300,7 @@ body::after {
         threadRetryUntil = Date.now() + retryDelay;
         scheduleThreadRefresh(convoId, retryDelay, { isRetry: true });
       }
+      return false;
     } finally {
       const isCurrentThread = threadToken === activeThreadToken && activeConvoId === convoId;
       if (older && isCurrentThread) loadingOlderMessages = false;
@@ -14304,15 +14420,19 @@ body::after {
     return Array.from($messagesArea.querySelectorAll('[data-msg-id]')).find(el => el.dataset.msgId === id) || null;
   }
 
+  let centeredSearchFetchGeneration = 0;
+
   async function centerThreadOnMessage(messageID) {
     if (!activeConvoId || !messageID) return;
+    const convoId = activeConvoId;
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     resetLoadedThreadState({ preserveThreadSearch: true });
-    loadScheduledMessages(activeConvoId);
+    loadScheduledMessages(convoId);
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = messageID;
     const threadToken = activeThreadToken;
+    const centeredGen = ++centeredSearchFetchGeneration;
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading search result...');
     try {
@@ -14321,16 +14441,18 @@ body::after {
         before: '60',
         after: '60',
       });
-      const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(activeConvoId)}/messages-around?${params.toString()}`);
-      if (threadToken !== activeThreadToken) return;
+      const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(convoId)}/messages-around?${params.toString()}`);
+      if (threadToken !== activeThreadToken || activeConvoId !== convoId || centeredGen !== centeredSearchFetchGeneration) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
-      const drafts = await fetchDrafts(activeConvoId, threadToken);
-      if (threadToken !== activeThreadToken) return;
+      const drafts = await fetchDrafts(convoId, threadToken);
+      if (threadToken !== activeThreadToken || activeConvoId !== convoId || centeredGen !== centeredSearchFetchGeneration) return;
       loadedDrafts = drafts;
       syncDraftEditCache(loadedDrafts);
+      activeThreadHasCommitted = true;
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      reconcilePendingReactionsWithLoadedMessages(convoId, loadedMessages);
       renderLoadedMessages({ stickToBottom: false });
       scheduleThreadDateDividerRefresh();
       requestAnimationFrame(() => {
@@ -15607,6 +15729,7 @@ body::after {
       }
       setOutboxStatus('');
       renderOutboxTray();
+      reconcilePendingReactionsWithOutbox(outboxRows, requestID);
       return outboxRows;
     } catch (err) {
       if (requestID !== outboxRequestID || state.v2Primary !== true) return [];
@@ -18107,22 +18230,301 @@ body::after {
   // the response was lost) keeps its idempotency key, so tapping it again
   // replays the same intent instead of storing a second one.
   const unresolvedReactionKeys = new Map();
+  // Optimistic reactions rendered immediately with transparency until confirmed
+  // sent (or rolled back on failure/cancel).
+  const pendingReactions = new Map();
+  const promotedReactionMessageIDs = new Map();
+  const CONFIRMED_REACTION_GRACE_MS = 10000;
+  let nextPendingReactionOpToken = 0;
+
+  function resolvePendingReactionMessageKey(msgKey) {
+    let key = String(msgKey || '').trim();
+    const seen = new Set();
+    while (key && promotedReactionMessageIDs.has(key) && !seen.has(key)) {
+      seen.add(key);
+      key = promotedReactionMessageIDs.get(key);
+    }
+    return key;
+  }
+
+  function migratePendingReactionID(oldID, newID) {
+    const from = String(oldID || '').trim();
+    const to = String(newID || '').trim();
+    if (!from || !to || from === to) return false;
+    const entry = pendingReactions.get(from);
+    if (!entry) return false;
+    promotedReactionMessageIDs.set(from, to);
+    if (promotedReactionMessageIDs.size > 200) {
+      const oldestKey = promotedReactionMessageIDs.keys().next().value;
+      if (oldestKey) promotedReactionMessageIDs.delete(oldestKey);
+    }
+    pendingReactions.delete(from);
+    if (!pendingReactions.has(to)) {
+      pendingReactions.set(to, entry);
+      return true;
+    }
+    return false;
+  }
+
+  function deletePendingReactionEntry(msgId, entry, { clearIntentKey = false } = {}) {
+    pendingReactions.delete(msgId);
+    if (clearIntentKey && entry && entry.intent) {
+      unresolvedReactionKeys.delete(entry.intent);
+    }
+  }
+
+  function sweepExpiredConfirmedPendingReactions(now = Date.now()) {
+    for (const [msgId, entry] of pendingReactions.entries()) {
+      if (entry.status === 'confirmed' && entry.confirmedAt && now - entry.confirmedAt > CONFIRMED_REACTION_GRACE_MS) {
+        deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
+      }
+    }
+  }
+
+  function pendingReactionForMessage(message) {
+    const id = messageIDString(message);
+    if (!id) return null;
+    const entry = pendingReactions.get(id);
+    if (!entry) return null;
+    const msgConvo = String((message && message.ConversationID) || activeConvoId || '');
+    if (entry.conversationId && msgConvo && entry.conversationId !== msgConvo) {
+      return null;
+    }
+    return entry;
+  }
+
+  function rerenderActiveThreadIfMatch(conversationId) {
+    if (conversationId && activeConvoId === conversationId && activeThreadHasCommitted && $messagesArea) {
+      const wasNearBottom = threadSearchMode !== 'centered' && isThreadNearBottom();
+      const preserveAnchor = wasNearBottom ? null : captureThreadViewportAnchor();
+      renderLoadedMessages({
+        previousScrollTop: $messagesArea.scrollTop,
+        previousScrollHeight: $messagesArea.scrollHeight,
+        stickToBottom: wasNearBottom,
+        preserveAnchor,
+      });
+    }
+  }
+
+  async function refreshActiveThreadAfterReaction(conversationId) {
+    if (!conversationId || activeConvoId !== conversationId) return false;
+    if (threadSearchMode === 'centered' && threadSearchAnchorMessageID) {
+      const threadToken = activeThreadToken;
+      const anchorID = threadSearchAnchorMessageID;
+      const centeredGen = ++centeredSearchFetchGeneration;
+      try {
+        const params = new URLSearchParams({
+          message_id: anchorID,
+          before: '60',
+          after: '60',
+        });
+        const msgs = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationId)}/messages-around?${params.toString()}`);
+        if (
+          threadToken !== activeThreadToken
+          || activeConvoId !== conversationId
+          || threadSearchMode !== 'centered'
+          || centeredGen !== centeredSearchFetchGeneration
+        ) {
+          return false;
+        }
+        loadedMessages = Array.isArray(msgs) ? msgs : [];
+        updateLoadedMessageBounds();
+        rememberKnownMessages(loadedMessages);
+        reconcilePendingReactionsWithLoadedMessages(conversationId, loadedMessages);
+        rerenderActiveThreadIfMatch(conversationId);
+        return true;
+      } catch (err) {
+        console.error('Failed to refresh centered messages after reaction:', err);
+        return false;
+      }
+    }
+    return !!(await loadMessages(conversationId, { poll: true }));
+  }
+
+  function reconcilePendingReactionsWithLoadedMessages(convoId, messages) {
+    if (!pendingReactions.size) return;
+    const now = Date.now();
+    sweepExpiredConfirmedPendingReactions(now);
+    if (!pendingReactions.size || !Array.isArray(messages)) return;
+    const byId = new Map();
+    messages.forEach(m => {
+      const id = messageIDString(m);
+      if (id) byId.set(id, m);
+    });
+    for (const [msgId, entry] of pendingReactions.entries()) {
+      if (entry.conversationId !== convoId) continue;
+      const msg = byId.get(msgId);
+      if (!msg) continue;
+      const reactions = parseStoredReactionsJSON(msg.Reactions);
+      const reflected = reactionReflectedInServer(reactions, entry.emoji, entry.baseUntrackedCount, activeConversation);
+      if (entry.status === 'confirmed') {
+        if (reflected) {
+          deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
+        }
+      } else if (entry.status === 'queued' && !entry.outboxId && !entry.hadOwnEmojiBefore && reflected) {
+        deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
+      }
+    }
+  }
+
+  function applySettledOutboxReactionState(msgId, entry, deliveryState) {
+    if (deliveryState === 'confirmed' || deliveryState === 'store_failed') {
+      entry.status = 'confirmed';
+      entry.confirmedAt = Date.now();
+      if (entry.intent) unresolvedReactionKeys.delete(entry.intent);
+      return {
+        changedActive: entry.conversationId === activeConvoId,
+        reloadConvoId: entry.conversationId === activeConvoId ? entry.conversationId : '',
+      };
+    }
+    deletePendingReactionEntry(msgId, entry, { clearIntentKey: true });
+    return {
+      changedActive: entry.conversationId === activeConvoId,
+      reloadConvoId: '',
+    };
+  }
+
+  function reconcilePendingReactionsWithOutbox(rows, requestID = 0) {
+    if (!pendingReactions.size || state.v2Primary !== true) return;
+    sweepExpiredConfirmedPendingReactions();
+    if (!pendingReactions.size) return;
+    const list = Array.isArray(rows) ? rows : [];
+    const byOutboxId = new Map();
+    list.forEach(r => {
+      if (r && r.outbox_id) byOutboxId.set(r.outbox_id, r);
+    });
+    let changedActive = false;
+    const reloadConvoIds = new Set();
+    const missingOutboxLookups = [];
+    const untrackedQueued = [];
+
+    for (const [msgId, entry] of pendingReactions.entries()) {
+      if (entry.status !== 'queued') continue;
+      if (entry.outboxId) {
+        const row = byOutboxId.get(entry.outboxId);
+        const rowState = String(row && row.state || '').trim().toLowerCase();
+        if (row && OUTBOX_REACTION_STATES.has(rowState)) continue;
+        if (row) {
+          const outcome = applySettledOutboxReactionState(msgId, entry, rowState);
+          if (outcome.changedActive) changedActive = true;
+          if (outcome.reloadConvoId) reloadConvoIds.add(outcome.reloadConvoId);
+        } else if (entry.checkingOutboxId !== entry.outboxId) {
+          missingOutboxLookups.push({ msgId, entry });
+        }
+      } else {
+        if (requestID && entry.queuedAfterOutboxSeq && requestID <= entry.queuedAfterOutboxSeq) {
+          continue;
+        }
+        const matchedRow = list.find(r =>
+          r
+          && OUTBOX_REACTION_STATES.has(String(r.state || '').trim().toLowerCase())
+          && String(r.kind || '').trim().toLowerCase() === 'reaction'
+          && r.conversation_id === entry.conversationId
+          && String(r.summary || '').trim() === entry.emoji
+          && (!r.target_message_id || r.target_message_id === msgId)
+        );
+        if (matchedRow) {
+          if (matchedRow.target_message_id === msgId && matchedRow.outbox_id) {
+            entry.outboxId = matchedRow.outbox_id;
+          }
+        } else if (!entry.reconcilingUntracked) {
+          untrackedQueued.push({ msgId, entry });
+        }
+      }
+    }
+
+    if (changedActive) {
+      rerenderActiveThreadIfMatch(activeConvoId);
+      for (const convoId of reloadConvoIds) {
+        refreshActiveThreadAfterReaction(convoId);
+      }
+    }
+
+    for (const { msgId, entry } of missingOutboxLookups) {
+      const outboxId = entry.outboxId;
+      entry.checkingOutboxId = outboxId;
+      fetchJSON(`/api/v1/outbox/${encodeURIComponent(outboxId)}`, { timeoutMs: REFRESH_FETCH_TIMEOUT_MS })
+        .then(async delivery => {
+          const current = pendingReactions.get(msgId);
+          if (!current || current.opToken !== entry.opToken || current.status !== 'queued') return;
+          current.checkingOutboxId = '';
+          const deliveryState = String(delivery && delivery.state || '').trim().toLowerCase();
+          if (OUTBOX_REACTION_STATES.has(deliveryState)) return;
+          const outcome = applySettledOutboxReactionState(msgId, current, deliveryState);
+          if (outcome.changedActive) rerenderActiveThreadIfMatch(current.conversationId);
+          if (outcome.reloadConvoId) await refreshActiveThreadAfterReaction(outcome.reloadConvoId);
+        })
+        .catch(err => {
+          const current = pendingReactions.get(msgId);
+          if (!current || current.opToken !== entry.opToken) return;
+          current.checkingOutboxId = '';
+          if (err && Number(err.status) === 404 && current.status === 'queued') {
+            deletePendingReactionEntry(msgId, current);
+            rerenderActiveThreadIfMatch(current.conversationId);
+          }
+        });
+    }
+
+    for (const { msgId, entry } of untrackedQueued) {
+      entry.reconcilingUntracked = true;
+      (async () => {
+        const refreshed = entry.conversationId === activeConvoId
+          ? await refreshActiveThreadAfterReaction(entry.conversationId)
+          : true;
+        const current = pendingReactions.get(msgId);
+        if (current && current.opToken === entry.opToken) {
+          current.reconcilingUntracked = false;
+          if (refreshed && current.status === 'queued' && !current.outboxId) {
+            deletePendingReactionEntry(msgId, current);
+            rerenderActiveThreadIfMatch(current.conversationId);
+          }
+        }
+      })();
+    }
+  }
 
   window.sendReaction = async function(messageId, emoji) {
     // Close pickers
     closeMessageAndComposePopovers();
     const conversationId = activeConvoId;
-    const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
+    const msgKey = String(messageId || '').trim();
+    const trimmedEmoji = String(emoji || '').trim();
+    if (!msgKey || !trimmedEmoji) return;
+    const initialMsgKey = resolvePendingReactionMessageKey(msgKey);
+    const opToken = ++nextPendingReactionOpToken;
+    const intent = JSON.stringify([conversationId, initialMsgKey, trimmedEmoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
     unresolvedReactionKeys.set(intent, key);
+    const targetMsg = Array.isArray(loadedMessages)
+      ? loadedMessages.find(m => messageIDString(m) === initialMsgKey)
+      : null;
+    const existingReactions = parseStoredReactionsJSON(targetMsg && targetMsg.Reactions);
+    const hadOwnEmojiBefore = reactionsHaveOwnEmoji(existingReactions, trimmedEmoji, activeConversation);
+    const baseUntrackedCount = untrackedReactionCountForEmoji(existingReactions, trimmedEmoji);
+    pendingReactions.set(initialMsgKey, {
+      opToken,
+      key,
+      intent,
+      conversationId,
+      emoji: trimmedEmoji,
+      status: 'sending',
+      outboxId: '',
+      hadOwnEmojiBefore,
+      baseUntrackedCount,
+      confirmedAt: 0,
+      checkingOutboxId: '',
+      reconcilingUntracked: false,
+      queuedAfterOutboxSeq: 0,
+    });
+    rerenderActiveThreadIfMatch(conversationId);
     let response;
     try {
       response = await fetch(API + '/api/react', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message_id: messageId,
-          emoji: emoji,
+          message_id: initialMsgKey,
+          emoji: trimmedEmoji,
           conversation_id: conversationId,
           action: 'add',
           idempotency_key: key,
@@ -18131,6 +18533,17 @@ body::after {
     } catch (err) {
       // The request may have reached the app and been stored: don't call it
       // unsent. The key stays, so another tap replays this reaction.
+      const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
+      const current = pendingReactions.get(activeKey);
+      if (current && current.opToken === opToken) {
+        if (state.v2Primary === true) {
+          current.status = 'queued';
+          current.queuedAfterOutboxSeq = outboxRequestID;
+        } else {
+          deletePendingReactionEntry(activeKey, current);
+        }
+        rerenderActiveThreadIfMatch(conversationId);
+      }
       showThreadFeedback("Couldn't confirm the reaction reached the app. Check the outbox; tapping it again won't send it twice.", 'send');
       scheduleOutboxRefresh(0);
       console.error('Failed to send reaction:', err);
@@ -18142,13 +18555,35 @@ body::after {
     try {
       if (!response.ok) throw await reactionError(response);
       const result = await response.json().catch(() => null);
-      if (response.status === 202 || (result && result.queued)) {
+      if (result && result.success === false) {
+        throw new Error((result && result.error) || 'Failed to send reaction');
+      }
+      const isQueued = response.status === 202 || !!(result && result.queued);
+      const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
+      const current = pendingReactions.get(activeKey);
+      if (current && current.opToken === opToken) {
+        if (isQueued) {
+          current.status = 'queued';
+          current.outboxId = (result && result.outbox_id) || '';
+        } else {
+          current.status = 'confirmed';
+          current.confirmedAt = Date.now();
+        }
+        rerenderActiveThreadIfMatch(conversationId);
+      }
+      if (isQueued) {
         showThreadFeedback("Reaction not sent yet. The app keeps trying; it's in the outbox, where you can cancel it.", 'send');
         scheduleOutboxRefresh(0);
       }
-      // Reload to see updated reactions
-      if (conversationId) await loadMessages(conversationId, {poll: true});
+      // Reload to sync with server state
+      if (conversationId) await refreshActiveThreadAfterReaction(conversationId);
     } catch (err) {
+      const activeKey = resolvePendingReactionMessageKey(initialMsgKey);
+      const current = pendingReactions.get(activeKey);
+      if (current && current.opToken === opToken) {
+        deletePendingReactionEntry(activeKey, current);
+        rerenderActiveThreadIfMatch(conversationId);
+      }
       showThreadFeedback(err.message || 'Failed to send reaction', 'send');
       console.error('Failed to send reaction:', err);
     }

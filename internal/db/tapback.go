@@ -157,18 +157,12 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	return nil, rows.Err()
 }
 
-type tapbackReaction struct {
-	Emoji  string   `json:"emoji"`
-	Count  int      `json:"count"`
-	Actors []string `json:"actors,omitempty"`
-}
-
 // mergeReaction adds or removes an actor's reaction for an emoji in the stored
 // reactions JSON ([{emoji,count,actors}]). It's idempotent: re-adding the same
 // actor/emoji is a no-op.
 func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool, error) {
 	existingJSON = strings.TrimSpace(existingJSON)
-	var reactions []tapbackReaction
+	var reactions []StoredReaction
 	if existingJSON != "" && existingJSON != "null" {
 		_ = json.Unmarshal([]byte(existingJSON), &reactions)
 	}
@@ -201,14 +195,14 @@ func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool
 			break
 		}
 		if !found {
-			reactions = append(reactions, tapbackReaction{Emoji: emoji, Count: 1, Actors: []string{actor}})
+			reactions = append(reactions, StoredReaction{Emoji: emoji, Count: 1, Actors: []string{actor}})
 			changed = true
 		}
 	}
 	if !changed {
 		return existingJSON, false, nil
 	}
-	compacted := make([]tapbackReaction, 0, len(reactions))
+	compacted := make([]StoredReaction, 0, len(reactions))
 	for _, r := range reactions {
 		if r.Count > 0 && strings.TrimSpace(r.Emoji) != "" {
 			compacted = append(compacted, r)

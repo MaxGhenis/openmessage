@@ -108,10 +108,11 @@ type ListPendingParams struct {
 // by the messaging layer to build kind-specific summaries.
 type PendingRow struct {
 	OutboxItem
-	Body      *string
-	MediaFile *string
-	MediaMIME *string
-	Emoji     *string
+	Body            *string
+	MediaFile       *string
+	MediaMIME       *string
+	Emoji           *string
+	TargetMessageID *string
 }
 
 // CarryableIntent is the complete, self-contained payload needed to recreate
@@ -1227,7 +1228,8 @@ func (r *OutboxRepository) ListPending(
 			m.body,
 			oa.filename,
 			oa.mime,
-			orx.emoji
+			orx.emoji,
+			orx.target_message_id
 		FROM outbox o
 		LEFT JOIN messages m ON m.message_id = o.local_message_id
 		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
@@ -1275,7 +1277,8 @@ func (r *OutboxRepository) ListConfirmedSince(
 			m.body,
 			oa.filename,
 			oa.mime,
-			orx.emoji
+			orx.emoji,
+			orx.target_message_id
 		FROM outbox o
 		LEFT JOIN messages m ON m.message_id = o.local_message_id
 		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
@@ -3325,6 +3328,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.MediaFile,
 		&pending.MediaMIME,
 		&pending.Emoji,
+		&pending.TargetMessageID,
 	)
 	return pending, err
 }

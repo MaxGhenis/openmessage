@@ -2313,7 +2313,7 @@ func TestHandleReceiveOutputAppliesIncomingSignalReactionToTargetMessage(t *test
 	if msg == nil {
 		t.Fatal("expected target message to exist")
 	}
-	var reactions []storedReaction
+	var reactions []db.StoredReaction
 	if err := json.Unmarshal([]byte(msg.Reactions), &reactions); err != nil {
 		t.Fatalf("json.Unmarshal(reactions): %v", err)
 	}
@@ -2438,7 +2438,7 @@ func TestHandleReceiveOutputAppliesIncomingSignalReactionToNearbyLocalOutgoingMe
 	if msg == nil {
 		t.Fatal("expected outgoing message to exist")
 	}
-	var reactions []storedReaction
+	var reactions []db.StoredReaction
 	if err := json.Unmarshal([]byte(msg.Reactions), &reactions); err != nil {
 		t.Fatalf("json.Unmarshal(reactions): %v", err)
 	}
@@ -2698,7 +2698,7 @@ func TestLegacySendReactionCharacterizationPreservesTransportAndLocalState(t *te
 	if err != nil {
 		t.Fatalf("GetMessageByID(target): %v", err)
 	}
-	var reactions []storedReaction
+	var reactions []db.StoredReaction
 	if err := json.Unmarshal([]byte(msg.Reactions), &reactions); err != nil {
 		t.Fatalf("json.Unmarshal(reactions): %v", err)
 	}
