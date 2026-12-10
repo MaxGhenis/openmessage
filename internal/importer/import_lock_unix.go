@@ -1,4 +1,4 @@
-//go:build unix
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
 package importer
 
@@ -19,9 +19,9 @@ func openSignalImportLockFile(lockPath string) (*os.File, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || !isOwnedTempDir(info) {
 		_ = f.Close()
-		return nil, fmt.Errorf("Signal import lock path %s is not a regular file", lockPath)
+		return nil, fmt.Errorf("Signal import lock path %s is not a regular file owned by current user", lockPath)
 	}
 	return f, nil
 }
