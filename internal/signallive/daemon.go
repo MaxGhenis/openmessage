@@ -1613,7 +1613,8 @@ func (c *jsonRPCConn) Call(ctx context.Context, method string, params any) (json
 		removePending()
 		return nil, wrapDaemonPreWriteError(err)
 	}
-	if writeErr := c.writeRequest(ctx, reqBytes); writeErr != nil {
+	keepOpenOnZeroTimeout := method == "sendTyping"
+	if writeErr := c.writeRequest(ctx, reqBytes, keepOpenOnZeroTimeout); writeErr != nil {
 		removePending()
 		return nil, writeErr
 	}
@@ -1648,7 +1649,27 @@ func (c *jsonRPCConn) Call(ctx context.Context, method string, params any) (json
 	}
 }
 
-func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
+func isWriteDeadlineError(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func resolveWriteRequestError(ctx context.Context, timedOut, hasDeadline bool, writeErr error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if timedOut {
+		if hasDeadline {
+			return context.DeadlineExceeded
+		}
+		return os.ErrDeadlineExceeded
+	}
+	if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return writeErr
+}
+
+func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpenOnZeroTimeout bool) error {
 	if c.writeClosed.Load() {
 		return wrapDaemonPreWriteError(net.ErrClosed)
 	}
@@ -1707,6 +1728,12 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 		if writeErr == nil {
 			_ = c.conn.SetWriteDeadline(time.Time{})
 			return nil
+		}
+		// Best-effort typing requests time out or cancel often when signal-cli falls behind;
+		// if nothing was written before the deadline/cancel, keep shared stdin open so ordinary sends survive.
+		if n == 0 && keepOpenOnZeroTimeout && isWriteDeadlineError(writeErr) {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return wrapDaemonPreWriteError(resolveWriteRequestError(ctx, false, hasDeadline, writeErr))
 		}
 	} else {
 		type writeRes struct {
@@ -1787,20 +1814,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	if !skipAbort {
 		c.abortWriteStream()
 	}
-	var resolvedErr error
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		resolvedErr = ctxErr
-	} else if timedOut {
-		if hasDeadline {
-			resolvedErr = context.DeadlineExceeded
-		} else {
-			resolvedErr = os.ErrDeadlineExceeded
-		}
-	} else if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
-		resolvedErr = context.DeadlineExceeded
-	} else {
-		resolvedErr = writeErr
-	}
+	resolvedErr := resolveWriteRequestError(ctx, timedOut, hasDeadline, writeErr)
 	if n == 0 {
 		return wrapDaemonPreWriteError(resolvedErr)
 	}

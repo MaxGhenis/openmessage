@@ -1,13 +1,18 @@
 package signallive
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,18 +223,23 @@ func TestClearTypingRunsConcurrentlyAndHonorsCallerDeadline(t *testing.T) {
 		account:   "+15550001111",
 	}
 	var (
-		mu    sync.Mutex
-		calls int
+		active        atomic.Int32
+		calls         atomic.Int32
+		bothStarted   = make(chan struct{})
+		releaseClears = make(chan struct{})
+		bothOnce      sync.Once
 	)
 	installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		if method != "sendTyping" || params["stop"] != true {
 			return nil, errors.New("unexpected RPC")
 		}
+		if active.Add(1) == 2 {
+			bothOnce.Do(func() { close(bothStarted) })
+		}
+		defer active.Add(-1)
 		select {
-		case <-time.After(60 * time.Millisecond):
-			mu.Lock()
-			calls++
-			mu.Unlock()
+		case <-releaseClears:
+			calls.Add(1)
 			return json.RawMessage(`{}`), nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -248,17 +258,296 @@ func TestClearTypingRunsConcurrentlyAndHonorsCallerDeadline(t *testing.T) {
 			errs[i] = bridge.ClearTyping(overallCtx, target)
 		}()
 	}
+	select {
+	case <-bothStarted:
+	case <-time.After(time.Second):
+		close(releaseClears)
+		wg.Wait()
+		t.Fatal("ClearTyping calls did not execute concurrently")
+	}
+	close(releaseClears)
 	wg.Wait()
 	if errs[0] != nil || errs[1] != nil {
 		t.Fatalf("parallel ClearTyping errs = %v, want both nil", errs)
 	}
-	if calls != 2 {
-		t.Fatalf("parallel calls = %d, want 2", calls)
+	if calls.Load() != 2 {
+		t.Fatalf("parallel calls = %d, want 2", calls.Load())
 	}
 
+	installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method != "sendTyping" || params["stop"] != true {
+			return nil, errors.New("unexpected RPC")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
 	shortCtx, cancelShort := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	defer cancelShort()
 	if err := bridge.ClearTyping(shortCtx, "signal:+15551234567"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("short-deadline ClearTyping err = %v, want context.DeadlineExceeded", err)
 	}
+}
+
+func TestSendTypingPostWriteTimeoutMarksPossiblyDeliveredAndPreWriteDoesNot(t *testing.T) {
+	origTimeout := signalTypingCommandTimeout
+	signalTypingCommandTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+
+	rpc := newJSONRPCConn(clientConn, t.TempDir(), nil)
+	t.Cleanup(func() { _ = rpc.Close() })
+
+	receivedReq := make(chan string, 4)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		scanner := bufio.NewScanner(serverConn)
+		for scanner.Scan() {
+			receivedReq <- scanner.Text()
+		}
+	}()
+
+	bridge := &Bridge{
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+		connected: true,
+		account:   "+15550001111",
+		daemon:    &processDaemon{jsonRPCConn: rpc},
+	}
+
+	var (
+		uncertain interface{ TypingPossiblyDelivered() bool }
+		skipper   interface{ TypingSkipReason() string }
+	)
+
+	// 1. Post-write timeout after request is written to daemon stdin marks possibly delivered.
+	err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("post-write timeout err = %v, want TypingPossiblyDelivered=true", err)
+	}
+	if errors.As(err, &skipper) {
+		t.Fatalf("post-write timeout err %v unexpectedly reported TypingSkipReason=%q", err, skipper.TypingSkipReason())
+	}
+	select {
+	case reqLine := <-receivedReq:
+		if !bytes.Contains([]byte(reqLine), []byte(`"method":"sendTyping"`)) {
+			t.Fatalf("unexpected written RPC line = %q", reqLine)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("daemon never received sendTyping request before timeout")
+	}
+	if rpc.writeClosed.Load() {
+		t.Fatal("post-write timeout unexpectedly closed daemon write stream")
+	}
+
+	// 2. Pre-write timeout while writeSem is held skips as busy without possibly delivered.
+	rpc.writeSem <- struct{}{}
+	preWriteErr := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	<-rpc.writeSem
+	if errors.As(preWriteErr, &uncertain) && uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("pre-write timeout err %v unexpectedly marked TypingPossiblyDelivered", preWriteErr)
+	}
+	if !errors.As(preWriteErr, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("pre-write timeout err = %v, want TypingSkipReason=busy", preWriteErr)
+	}
+
+	// 3. Post-write caller cancellation marks possibly delivered while preserving context.Canceled.
+	signalTypingCommandTimeout = 2 * time.Second
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelErrCh := make(chan error, 1)
+	go func() {
+		cancelErrCh <- bridge.SendTyping(cancelCtx, "signal:+15551234567", true)
+	}()
+	select {
+	case <-receivedReq:
+	case <-time.After(time.Second):
+		t.Fatal("daemon never received sendTyping request for cancel case")
+	}
+	cancel()
+	cancelErr := <-cancelErrCh
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("post-write cancel err = %v, want context.Canceled", cancelErr)
+	}
+	if !errors.As(cancelErr, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("post-write cancel err = %v, want TypingPossiblyDelivered=true", cancelErr)
+	}
+
+	// 4. Pre-dispatch JSON-RPC error (-32602) does not mark possibly delivered even if canceled.
+	installDaemonCallForTest(bridge, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+		return nil, &jsonRPCError{Code: -32602, Message: "Invalid params"}
+	})
+	rpcErr := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	if errors.As(rpcErr, &uncertain) && uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("pre-dispatch RPC error %v unexpectedly marked TypingPossiblyDelivered", rpcErr)
+	}
+}
+
+func fillPipeUntilFullForTest(t *testing.T, w *os.File) int {
+	t.Helper()
+	chunk := bytes.Repeat([]byte{'\n'}, 4096)
+	total := 0
+	for {
+		if err := w.SetWriteDeadline(time.Now().Add(2 * time.Millisecond)); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+		n, err := w.Write(chunk)
+		total += n
+		if err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("unexpected pipe fill error: %v", err)
+			}
+			break
+		}
+	}
+	if err := w.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear SetWriteDeadline: %v", err)
+	}
+	return total
+}
+
+func TestSendTypingWriteCancelAndTimeoutDoNotCloseDaemonStdin(t *testing.T) {
+	origTimeout := signalTypingCommandTimeout
+	signalTypingCommandTimeout = 2 * time.Second
+	t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe(stdin): %v", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		t.Fatalf("os.Pipe(stdout): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+	})
+
+	rpc := newJSONRPCConn(newStdioTransport(stdoutR, stdinW), t.TempDir(), nil)
+	t.Cleanup(func() { _ = rpc.Close() })
+
+	bridge := &Bridge{
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+		connected: true,
+		account:   "+15550001111",
+		daemon:    &processDaemon{jsonRPCConn: rpc},
+	}
+
+	assertOrdinarySendWorks := func(drainBytes int, wantText string) {
+		t.Helper()
+		if drainBytes > 0 {
+			buf := make([]byte, drainBytes)
+			if _, err := io.ReadFull(stdinR, buf); err != nil {
+				t.Fatalf("drain pipe filler (%d bytes): %v", drainBytes, err)
+			}
+		}
+
+		// Read one NDJSON request line from stdinR and reply on stdoutW.
+		readDone := make(chan error, 1)
+		go func() {
+			r := bufio.NewReader(stdinR)
+			var line []byte
+			for {
+				raw, err := r.ReadBytes('\n')
+				if err != nil {
+					readDone <- err
+					return
+				}
+				if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+					line = trimmed
+					break
+				}
+			}
+			var req struct {
+				ID     string         `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(line, &req); err != nil {
+				readDone <- err
+				return
+			}
+			if req.Method != "send" || req.Params["message"] != wantText {
+				readDone <- errors.New("unexpected RPC line: " + string(line))
+				return
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"timestamp": 1700000000123},
+			})
+			_, err := stdoutW.Write(append(resp, '\n'))
+			readDone <- err
+		}()
+
+		sendCtx, cancelSend := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelSend()
+		res, err := rpc.Call(sendCtx, "send", map[string]any{"message": wantText})
+		if err != nil {
+			t.Fatalf("ordinary send after failed typing write failed: %v", err)
+		}
+		if !bytes.Contains(res, []byte("1700000000123")) {
+			t.Fatalf("ordinary send result = %s", res)
+		}
+		if err := <-readDone; err != nil {
+			t.Fatalf("server reader failed: %v", err)
+		}
+	}
+
+	var (
+		uncertain interface{ TypingPossiblyDelivered() bool }
+		skipper   interface{ TypingSkipReason() string }
+	)
+
+	// 1. Stop/caller cancel while typing start write is blocked on a full stdin pipe keeps stdin open.
+	filled := fillPipeUntilFullForTest(t, stdinW)
+	cancelCtx, cancelTyping := context.WithCancel(context.Background())
+	typingErrCh := make(chan error, 1)
+	go func() {
+		typingErrCh <- bridge.SendTyping(cancelCtx, "signal:+15551234567", true)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for len(rpc.writeSem) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(rpc.writeSem) == 0 {
+		cancelTyping()
+		t.Fatal("typing write never acquired writeSem")
+	}
+	time.Sleep(15 * time.Millisecond)
+	cancelTyping()
+
+	cancelErr := <-typingErrCh
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("canceled blocked typing write err = %v, want context.Canceled", cancelErr)
+	}
+	if errors.As(cancelErr, &uncertain) && uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("canceled pre-write typing err %v unexpectedly marked TypingPossiblyDelivered", cancelErr)
+	}
+	if rpc.writeClosed.Load() {
+		t.Fatal("canceled blocked typing write closed daemon stdin")
+	}
+	assertOrdinarySendWorks(filled, "after-cancel")
+
+	// 2. Typing 2s timeout while stdin pipe is full keeps stdin open and returns busy skip.
+	signalTypingCommandTimeout = 35 * time.Millisecond
+	filled = fillPipeUntilFullForTest(t, stdinW)
+	timeoutErr := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+	if !errors.As(timeoutErr, &skipper) || skipper.TypingSkipReason() != "busy" {
+		t.Fatalf("timed-out blocked typing write err = %v, want TypingSkipReason=busy", timeoutErr)
+	}
+	if errors.As(timeoutErr, &uncertain) && uncertain.TypingPossiblyDelivered() {
+		t.Fatalf("timed-out pre-write typing err %v unexpectedly marked TypingPossiblyDelivered", timeoutErr)
+	}
+	if rpc.writeClosed.Load() {
+		t.Fatal("timed-out blocked typing write closed daemon stdin")
+	}
+	assertOrdinarySendWorks(filled, "after-timeout")
 }

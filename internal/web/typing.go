@@ -23,13 +23,15 @@ const (
 	typingCancelHandoffWait     = 150 * time.Millisecond
 	typingStopHandoffWait       = 2 * time.Second
 	typingStopSemWait           = 1 * time.Second
-	typingDrainWait             = 1500 * time.Millisecond
 	typingTargetRetention       = 60 * time.Second
 )
 
-// typingOptOutTotalTimeout bounds the combined drain and clearing-stop dispatch
-// when send_typing_indicators is turned off. Var so tests can compress it.
-var typingOptOutTotalTimeout = 2500 * time.Millisecond
+// typingDrainWait and typingOptOutTotalTimeout bound opt-out lease draining and
+// clearing-stop dispatch. Vars so tests can compress them.
+var (
+	typingDrainWait          = 1500 * time.Millisecond
+	typingOptOutTotalTimeout = 2500 * time.Millisecond
+)
 
 type inFlightTypingLease struct {
 	cancel context.CancelFunc
@@ -47,6 +49,8 @@ type typingTargetState struct {
 	latestSeq          uint64
 	lastDelivered      bool
 	lastTyping         bool
+	lastUncertainStart bool
+	lastUncertainAt    time.Time
 	lastDeliveredEpoch uint64
 	lastDispatchedAt   time.Time
 	lastActivityAt     time.Time
@@ -79,6 +83,9 @@ func shouldRetainTargetState(entry *typingTargetState, now time.Time) bool {
 		return true
 	}
 	if entry.lastDelivered && entry.lastTyping && !entry.lastDispatchedAt.IsZero() && now.Sub(entry.lastDispatchedAt) < typingTargetRetention {
+		return true
+	}
+	if entry.lastUncertainStart && !entry.lastUncertainAt.IsZero() && now.Sub(entry.lastUncertainAt) < typingTargetRetention {
 		return true
 	}
 	return false
@@ -206,8 +213,11 @@ func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingT
 			// after this opt-out epoch bump (for example in standalone unit calls).
 			continue
 		}
-		if _, already := addedKeys[key]; !already && entry.lastDelivered && entry.lastTyping &&
-			!entry.lastDispatchedAt.IsZero() && now.Sub(entry.lastDispatchedAt) < typingTargetRetention &&
+		hasDeliveredStart := entry.lastDelivered && entry.lastTyping &&
+			!entry.lastDispatchedAt.IsZero() && now.Sub(entry.lastDispatchedAt) < typingTargetRetention
+		hasUncertainStart := entry.lastUncertainStart &&
+			!entry.lastUncertainAt.IsZero() && now.Sub(entry.lastUncertainAt) < typingTargetRetention
+		if _, already := addedKeys[key]; !already && (hasDeliveredStart || hasUncertainStart) &&
 			strings.TrimSpace(entry.lastReq.RemoteID) != "" {
 			req := entry.lastReq
 			req.Typing = false
@@ -215,6 +225,8 @@ func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingT
 		}
 		entry.lastDelivered = false
 		entry.lastTyping = false
+		entry.lastUncertainStart = false
+		entry.lastUncertainAt = time.Time{}
 		entry.lastDeliveredEpoch = 0
 		entry.lastDispatchedAt = time.Time{}
 		entry.lastReq = app.TypingTargetRequest{}
@@ -226,10 +238,19 @@ func (c *typingDispatchCoordinator) CancelAll(ctx context.Context) []app.TypingT
 	return clearTargets
 }
 
+type typingDispatchOutcome uint8
+
+const (
+	typingOutcomeFailed typingDispatchOutcome = iota
+	typingOutcomeDelivered
+	typingOutcomePossiblyDelivered
+)
+
 type typingDispatchLease struct {
-	ctx    context.Context
-	epoch  uint64
-	finish func(delivered bool)
+	ctx           context.Context
+	epoch         uint64
+	finish        func(delivered bool)
+	finishOutcome func(outcome typingDispatchOutcome)
 }
 
 func (c *typingDispatchCoordinator) currentEpoch() uint64 {
@@ -397,38 +418,58 @@ func (c *typingDispatchCoordinator) acquire(
 		c.mu.Unlock()
 
 		var once sync.Once
-		return typingDispatchLease{
-			ctx:   ctx,
-			epoch: expectedEpoch,
-			finish: func(delivered bool) {
-				once.Do(func() {
-					cancel()
-					c.mu.Lock()
-					delete(c.inFlight, id)
-					doneNow := time.Now()
-					if entry.done == done {
-						entry.active = false
-						entry.activeCanceled = false
-						entry.cancelActive = nil
-						entry.done = nil
-						entry.lastActivityAt = doneNow
-						if delivered && (c.epoch == expectedEpoch || !typing) {
+		finishOutcome := func(outcome typingDispatchOutcome) {
+			once.Do(func() {
+				cancel()
+				c.mu.Lock()
+				delete(c.inFlight, id)
+				doneNow := time.Now()
+				if entry.done == done {
+					entry.active = false
+					entry.activeCanceled = false
+					entry.cancelActive = nil
+					entry.done = nil
+					entry.lastActivityAt = doneNow
+					switch outcome {
+					case typingOutcomeDelivered:
+						if c.epoch == expectedEpoch || !typing {
 							entry.lastDelivered = true
 							entry.lastTyping = typing
+							entry.lastUncertainStart = false
+							entry.lastUncertainAt = time.Time{}
 							entry.lastDeliveredEpoch = expectedEpoch
 							entry.lastDispatchedAt = doneNow
 							entry.lastReq = req
 						}
+					case typingOutcomePossiblyDelivered:
+						if typing && c.epoch == expectedEpoch {
+							entry.lastUncertainStart = true
+							entry.lastUncertainAt = doneNow
+							entry.lastDeliveredEpoch = expectedEpoch
+							entry.lastReq = req
+						}
 					}
-					// Free the semaphore slot before waking waiters on done so a
-					// woken waiter can immediately claim capacity cleanly.
-					<-c.sem
-					close(done)
-					c.pruneTargetIfIdleLocked(targetKey, entry, doneNow)
-					c.pruneStaleTargetsLocked(doneNow)
-					c.mu.Unlock()
-				})
+				}
+				// Free the semaphore slot before waking waiters on done so a
+				// woken waiter can immediately claim capacity cleanly.
+				<-c.sem
+				close(done)
+				c.pruneTargetIfIdleLocked(targetKey, entry, doneNow)
+				c.pruneStaleTargetsLocked(doneNow)
+				c.mu.Unlock()
+			})
+		}
+		return typingDispatchLease{
+			ctx:   ctx,
+			epoch: expectedEpoch,
+			finish: func(delivered bool) {
+				if delivered {
+					finishOutcome(typingOutcomeDelivered)
+				} else {
+					finishOutcome(typingOutcomeFailed)
+				}
 			},
+			finishOutcome: finishOutcome,
 		}, ""
 	}
 }
@@ -469,6 +510,14 @@ func typingSkipReasonFromError(err error) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func typingPossiblyDeliveredFromError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var marker interface{ TypingPossiblyDelivered() bool }
+	return errors.As(err, &marker) && marker.TypingPossiblyDelivered()
 }
 
 func isSupportedTypingPlatform(raw string) bool {

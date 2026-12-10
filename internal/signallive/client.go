@@ -2907,7 +2907,7 @@ func (b *Bridge) typingSenderName(conversationID, source, envSourceName string) 
 	return ""
 }
 
-const signalTypingCommandTimeout = 2 * time.Second
+var signalTypingCommandTimeout = 2 * time.Second
 
 type typingSkipError struct {
 	reason string
@@ -2927,6 +2927,22 @@ func (e *typingSkipError) Unwrap() error {
 
 func (e *typingSkipError) TypingSkipReason() string {
 	return e.reason
+}
+
+type typingUncertainDeliveryError struct {
+	err error
+}
+
+func (e *typingUncertainDeliveryError) Error() string {
+	return e.err.Error()
+}
+
+func (e *typingUncertainDeliveryError) Unwrap() error {
+	return e.err
+}
+
+func (*typingUncertainDeliveryError) TypingPossiblyDelivered() bool {
+	return true
 }
 
 // SendTyping sends an outbound Signal typing start/stop indicator via the
@@ -2975,13 +2991,26 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing b
 	if !typing {
 		params["stop"] = true
 	}
-	_, errData, err, _ := b.callDaemonContext(ctx, signalTypingCommandTimeout, "sendTyping", params)
+	_, errData, err, timedOut := b.callDaemonContext(ctx, signalTypingCommandTimeout, "sendTyping", params)
 	if err != nil {
+		if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+				return &typingSkipError{reason: "busy", err: err}
+			}
+			return &typingSkipError{reason: "not_connected", err: err}
+		}
+		if timedOut && !isDaemonPreDispatchRPCError(err) {
+			// Request bytes were already written to daemon stdin, so signal-cli may still execute it late.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return &typingUncertainDeliveryError{err: ctxErr}
+			}
+			return &typingUncertainDeliveryError{err: commandError("send Signal typing", err, errData)}
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
-		}
-		if errors.Is(err, errSignalDaemonNotRunning) || isDaemonPreWriteError(err) {
-			return &typingSkipError{reason: "not_connected", err: err}
 		}
 		return commandError("send Signal typing", err, errData)
 	}

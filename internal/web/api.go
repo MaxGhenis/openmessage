@@ -3568,10 +3568,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		var lease typingDispatchLease
 		var leaseAcquired bool
-		delivered := false
+		outcome := typingOutcomeFailed
 		defer func() {
 			if leaseAcquired {
-				lease.finish(delivered)
+				lease.finishOutcome(outcome)
 			}
 		}()
 
@@ -3623,6 +3623,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			sendErr = opts.SendTyping(lease.ctx, dispatchReq.Platform, dispatchReq.RemoteID, dispatchReq.Typing)
 		}
 		if sendErr != nil {
+			if typingPossiblyDeliveredFromError(sendErr) {
+				outcome = typingOutcomePossiblyDelivered
+			}
 			if reason, ok := typingSkipReasonFromError(sendErr); ok {
 				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": reason})
 				return
@@ -3637,7 +3640,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			writeJSON(w, map[string]any{"ok": true, "sent": false})
 			return
 		}
-		delivered = true
+		outcome = typingOutcomeDelivered
 		writeJSON(w, map[string]any{"ok": true, "sent": true})
 	})
 
