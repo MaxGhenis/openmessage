@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1289,7 +1290,7 @@ func TestRound8CacheHardening(t *testing.T) {
 
 	var calls atomic.Int32
 	sc.SetFreeSpaceCheckForTest(100, func(string) (uint64, error) {
-		if calls.Add(1) <= 2 {
+		if calls.Add(1) <= 1 {
 			return 200, nil // enough for prefix (10B) + margin (100B)
 		}
 		return 110, nil // 110 < 100 + 32B chunk
@@ -1302,22 +1303,128 @@ func TestRound8CacheHardening(t *testing.T) {
 		t.Fatalf("reservedStagingBytes after mid-stream fail = %d, want 0", sc.reservedStagingBytes)
 	}
 	sc.mu.RUnlock()
+	sc.spaceMu.Lock()
+	if sc.pendingFreeSpaceBytes != 0 {
+		sc.spaceMu.Unlock()
+		t.Fatalf("pendingFreeSpaceBytes after mid-stream fail = %d, want 0", sc.pendingFreeSpaceBytes)
+	}
+	sc.spaceMu.Unlock()
 	if entries, err := os.ReadDir(spaceDir); err != nil || len(entries) != 0 {
 		t.Fatalf("expected no temp/cache files after low-space abort, entries=%v err=%v", entries, err)
 	}
 
-	// 2. Entry-count prune skips pinned files and Clone keeps independent seek offsets even after unlink.
+	// 1b. StoreLegacyRawPinned enforces minFreeBytes margin before writing.
+	bufPayload := bytes.Repeat([]byte("Q"), 60)
+	bufHash := HashBytesSHA256(bufPayload)
+	sc.SetFreeSpaceCheckForTest(100, func(string) (uint64, error) { return 150, nil }) // 150 < 100 + 60
+	if p, err := sc.StoreLegacyRawPinned(bufHash, bufPayload); !errors.Is(err, ErrInsufficientCacheSpace) || p != nil {
+		t.Fatalf("buffered low space = (%v, %v), want ErrInsufficientCacheSpace", p, err)
+	}
+	sc.mu.RLock()
+	if sc.reservedStagingBytes != 0 {
+		t.Fatalf("reservedStagingBytes after buffered low-space = %d, want 0", sc.reservedStagingBytes)
+	}
+	sc.mu.RUnlock()
+	sc.spaceMu.Lock()
+	if sc.pendingFreeSpaceBytes != 0 {
+		sc.spaceMu.Unlock()
+		t.Fatalf("pendingFreeSpaceBytes after buffered low-space = %d, want 0", sc.pendingFreeSpaceBytes)
+	}
+	sc.spaceMu.Unlock()
+	if entries, err := os.ReadDir(spaceDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected no temp/cache files after buffered low-space abort, entries=%v err=%v", entries, err)
+	}
+
+	// 1c. Concurrent stream and buffered writers account for each other's pending writes.
+	sc.SetFreeSpaceCheckForTest(256, func(string) (uint64, error) { return 385, nil })
+	enteredWrite := make(chan struct{}, 1)
+	releaseWrite := make(chan struct{})
+	var hookOnce sync.Once
+	t.Cleanup(func() { beforeFreeSpaceWriteHook = nil })
+	beforeFreeSpaceWriteHook = func(pending int64) {
+		hookOnce.Do(func() {
+			enteredWrite <- struct{}{}
+			<-releaseWrite
+		})
+	}
+	var wg sync.WaitGroup
+	var stream1Err error
+	var stream1Pin *PinnedMediaFile
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, stream1Pin, stream1Err = sc.StoreLegacyRawStreamPinned(context.Background(), bytes.Repeat([]byte("S"), 128), nil)
+	}()
+	<-enteredWrite
+	// 385 free - 256 margin = 129; stream1 holds 128 pending, so another 128 stream or buffered writer must fail.
+	if _, _, p2, err2 := sc.StoreLegacyRawStreamPinned(context.Background(), bytes.Repeat([]byte("T"), 128), nil); !errors.Is(err2, ErrInsufficientCacheSpace) || p2 != nil {
+		close(releaseWrite)
+		wg.Wait()
+		t.Fatalf("concurrent stream2 = (%v, %v), want ErrInsufficientCacheSpace", p2, err2)
+	}
+	buf128 := bytes.Repeat([]byte("B"), 128)
+	if p3, err3 := sc.StoreLegacyRawPinned(HashBytesSHA256(buf128), buf128); !errors.Is(err3, ErrInsufficientCacheSpace) || p3 != nil {
+		close(releaseWrite)
+		wg.Wait()
+		t.Fatalf("concurrent buffered while stream pending = (%v, %v), want ErrInsufficientCacheSpace", p3, err3)
+	}
+	close(releaseWrite)
+	wg.Wait()
+	beforeFreeSpaceWriteHook = nil
+	if stream1Err != nil || stream1Pin == nil {
+		t.Fatalf("stream1 = (%v, %v), want success", stream1Pin, stream1Err)
+	}
+	_ = stream1Pin.Close()
+
+	// Reverse direction: buffered writer holds 128 pending while stream writer checks.
+	enteredBuf := make(chan struct{}, 1)
+	releaseBuf := make(chan struct{})
+	var bufHookOnce sync.Once
+	beforeFreeSpaceWriteHook = func(pending int64) {
+		bufHookOnce.Do(func() {
+			enteredBuf <- struct{}{}
+			<-releaseBuf
+		})
+	}
+	buf2 := bytes.Repeat([]byte("R"), 128)
+	var bufPin *PinnedMediaFile
+	var bufErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		bufPin, bufErr = sc.StoreLegacyRawPinned(HashBytesSHA256(buf2), buf2)
+	}()
+	<-enteredBuf
+	if _, _, p4, err4 := sc.StoreLegacyRawStreamPinned(context.Background(), bytes.Repeat([]byte("U"), 128), nil); !errors.Is(err4, ErrInsufficientCacheSpace) || p4 != nil {
+		close(releaseBuf)
+		wg.Wait()
+		t.Fatalf("concurrent stream while buffered pending = (%v, %v), want ErrInsufficientCacheSpace", p4, err4)
+	}
+	close(releaseBuf)
+	wg.Wait()
+	beforeFreeSpaceWriteHook = nil
+	if bufErr != nil || bufPin == nil {
+		t.Fatalf("buffered1 = (%v, %v), want success", bufPin, bufErr)
+	}
+	_ = bufPin.Close()
+	sc.spaceMu.Lock()
+	if sc.pendingFreeSpaceBytes != 0 {
+		sc.spaceMu.Unlock()
+		t.Fatalf("pendingFreeSpaceBytes after concurrent writes = %d, want 0", sc.pendingFreeSpaceBytes)
+	}
+	sc.spaceMu.Unlock()
+
+	// 2. Entry-count prune skips files pinned after snapshot, and Clone keeps independent seek offsets even after unlink.
 	pruneDir := filepath.Join(t.TempDir(), "entry-prune")
 	pc := NewVideoCompatCache(pruneDir)
-	pc.maxEntries = 1
+	pc.maxEntries = 2
 	pc.maxBytes = 10 << 20
 
 	heldPayload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
 	heldHash := HashBytesSHA256(heldPayload)
 	heldBase, _ := pc.origFileName(heldHash)
-	heldPin, err := pc.StoreLegacyRawPinned(heldHash, heldPayload)
-	if err != nil || heldPin == nil {
-		t.Fatalf("StoreLegacyRawPinned = (%v, %v)", heldPin, err)
+	if err := pc.StoreLegacyRaw(heldHash, heldPayload); err != nil {
+		t.Fatalf("StoreLegacyRaw(held) = %v", err)
 	}
 	// Backdate held file so it sorts ahead of newer unpinned file in pruneWithTargetLocked.
 	oldTime := time.Now().Add(-2 * time.Hour)
@@ -1330,12 +1437,37 @@ func TestRound8CacheHardening(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.Chtimes(filepath.Join(pruneDir, idleBase), oldTime.Add(time.Minute), oldTime.Add(time.Minute))
+	pc.maxEntries = 1
+
+	var heldPin *PinnedMediaFile
+	t.Cleanup(func() {
+		pruneBeforeRemoveHook = nil
+		if heldPin != nil {
+			_ = heldPin.Close()
+		}
+	})
+	pruneBeforeRemoveHook = func(fileName string) {
+		if fileName != heldBase || heldPin != nil {
+			return
+		}
+		f, info, openErr := openRegularNoSymlink(pruneDir, heldBase)
+		if openErr != nil {
+			return
+		}
+		if p, ok := pc.pinFileIfSameFile(pruneDir, heldBase, f, info); ok {
+			heldPin = p
+		}
+	}
 
 	newerPayload := []byte("newer-unpinned-file-bytes")
 	newerHash := HashBytesSHA256(newerPayload)
 	newerBase, _ := pc.origFileName(newerHash)
 	if err := pc.StoreLegacyRaw(newerHash, newerPayload); err != nil {
 		t.Fatal(err)
+	}
+	pruneBeforeRemoveHook = nil
+	if heldPin == nil {
+		t.Fatal("expected pruneBeforeRemoveHook to pin heldBase after snapshot")
 	}
 	if _, err := os.Stat(filepath.Join(pruneDir, heldBase)); err != nil {
 		t.Fatalf("expected pinned %s to survive entry-count prune, stat err=%v", heldBase, err)

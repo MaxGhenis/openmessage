@@ -1269,7 +1269,9 @@ func TestRound8ReviewHardening(t *testing.T) {
 	}
 	t.Cleanup(func() { beforeLegacyRefServeHook = nil })
 	beforeLegacyRefServeHook = func() {
-		_ = os.Remove(origPath)
+		if err := os.Remove(origPath); err != nil {
+			t.Errorf("os.Remove(%s) = %v", origPath, err)
+		}
 	}
 	var unlinkFetchCalls atomic.Int32
 	recUnlink := httptest.NewRecorder()
@@ -1319,8 +1321,8 @@ func TestRound8ReviewHardening(t *testing.T) {
 	tfRefKey := legacyCompatRefKey(tfMsg)
 
 	// Force transient transcoder unavailability while serving compat=auto.
-	origPATH := os.Getenv("PATH")
-	t.Setenv("PATH", t.TempDir())
+	origFFmpegPath, hadFFmpegPath := os.LookupEnv("OPENMESSAGE_FFMPEG_PATH")
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
 	recTF := httptest.NewRecorder()
 	reqTF, _ := http.NewRequest(http.MethodGet, "/api/media/m-transient-corrupt?compat=auto", nil)
 	serveLegacyMediaWithCompat(recTF, reqTF, tfCache, tfMsg, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
@@ -1334,8 +1336,12 @@ func TestRound8ReviewHardening(t *testing.T) {
 		t.Fatalf("expected StoreLegacyRef skipped after transient fallback")
 	}
 
-	// Restore PATH: next request must transcode fresh bytes instead of serving corrupt .orig.
-	t.Setenv("PATH", origPATH)
+	// Restore OPENMESSAGE_FFMPEG_PATH: next request must transcode fresh bytes instead of serving corrupt .orig.
+	if hadFFmpegPath {
+		t.Setenv("OPENMESSAGE_FFMPEG_PATH", origFFmpegPath)
+	} else {
+		_ = os.Unsetenv("OPENMESSAGE_FFMPEG_PATH")
+	}
 	recRecovered := httptest.NewRecorder()
 	reqRecovered, _ := http.NewRequest(http.MethodGet, "/api/media/m-transient-corrupt?compat=auto", nil)
 	serveLegacyMediaWithCompat(recRecovered, reqRecovered, tfCache, tfMsg, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
@@ -1346,6 +1352,59 @@ func TestRound8ReviewHardening(t *testing.T) {
 			recRecovered.Code, recRecovered.Body.Len(),
 			bytes.Equal(recRecovered.Body.Bytes(), corruptBytes),
 			bytes.Equal(recRecovered.Body.Bytes(), hevcMP4))
+	}
+}
+
+func TestRound9ColdQuicktimeConversionHeaders(t *testing.T) {
+	hevcMOV := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=96x64:rate=15:duration=0.3",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-f", "mov",
+	)
+
+	// 1. Cold compat=auto conversion of a video/quicktime source must serve Content-Type: video/mp4.
+	coldCache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "qt-cold"))
+	recCold := httptest.NewRecorder()
+	reqCold, _ := http.NewRequest(http.MethodGet, "/api/media/m-qt-cold?compat=auto", nil)
+	serveLegacyMediaWithCompat(recCold, reqCold, coldCache, &db.Message{
+		MessageID:      "m-qt-cold",
+		MediaID:        "wa:qt-cold",
+		SourcePlatform: "whatsapp",
+		MimeType:       "video/quicktime",
+	}, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		return legacyMediaFetchResult{data: hevcMOV, mimeType: "video/quicktime"}, nil
+	}, nil)
+	if recCold.Code != http.StatusOK {
+		t.Fatalf("cold quicktime status = %d body=%q, want 200", recCold.Code, recCold.Body.String())
+	}
+	if gotCT := recCold.Header().Get("Content-Type"); gotCT != "video/mp4" {
+		t.Fatalf("cold quicktime Content-Type = %q, want video/mp4", gotCT)
+	}
+	if bytes.Equal(recCold.Body.Bytes(), hevcMOV) {
+		t.Fatal("expected cold quicktime response body to be transcoded MP4, got raw MOV")
+	}
+
+	// 2. Cold compat=auto&download=1 conversion of a video/quicktime source must name the download video.mp4.
+	dlCache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "qt-cold-dl"))
+	recDL := httptest.NewRecorder()
+	reqDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-qt-dl?compat=auto&download=1", nil)
+	serveLegacyMediaWithCompat(recDL, reqDL, dlCache, &db.Message{
+		MessageID:      "m-qt-dl",
+		MediaID:        "wa:qt-dl",
+		SourcePlatform: "whatsapp",
+		MimeType:       "video/quicktime",
+	}, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		return legacyMediaFetchResult{data: hevcMOV, mimeType: "video/quicktime"}, nil
+	}, nil)
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("cold quicktime download status = %d body=%q, want 200", recDL.Code, recDL.Body.String())
+	}
+	if gotCT := recDL.Header().Get("Content-Type"); gotCT != "video/mp4" {
+		t.Fatalf("cold quicktime download Content-Type = %q, want video/mp4", gotCT)
+	}
+	gotCD := recDL.Header().Get("Content-Disposition")
+	if !strings.Contains(gotCD, "attachment") || !strings.Contains(gotCD, `filename="video.mp4"`) {
+		t.Fatalf("cold quicktime download Content-Disposition = %q, want attachment with video.mp4", gotCD)
 	}
 }
 
