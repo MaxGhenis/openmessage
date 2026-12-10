@@ -4566,15 +4566,30 @@ func (b *Bridge) DownloadMediaContext(ctx context.Context, msg *db.Message, maxB
 		return nil, "", errors.New("signal media message is required")
 	}
 	if localPath, err := decodeSignalLocalAttachmentRef(msg.MediaID); err == nil {
+		statInfo, statErr := os.Stat(localPath)
+		if statErr != nil {
+			return nil, "", fmt.Errorf("read local Signal attachment: %w", statErr)
+		}
+		if !statInfo.Mode().IsRegular() {
+			return nil, "", fmt.Errorf("read local Signal attachment: %s is not a regular file", localPath)
+		}
+		if maxBytes > 0 && statInfo.Size() > maxBytes {
+			return nil, "", media.ErrTooLarge
+		}
 		f, openErr := os.Open(localPath)
 		if openErr != nil {
 			return nil, "", fmt.Errorf("read local Signal attachment: %w", openErr)
 		}
 		defer f.Close()
-		if maxBytes > 0 {
-			if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
-				return nil, "", media.ErrTooLarge
-			}
+		info, fStatErr := f.Stat()
+		if fStatErr != nil {
+			return nil, "", fmt.Errorf("read local Signal attachment: %w", fStatErr)
+		}
+		if !info.Mode().IsRegular() || !os.SameFile(statInfo, info) {
+			return nil, "", fmt.Errorf("read local Signal attachment: %s is not a regular file", localPath)
+		}
+		if maxBytes > 0 && info.Size() > maxBytes {
+			return nil, "", media.ErrTooLarge
 		}
 		var reader io.Reader = f
 		if maxBytes > 0 {
@@ -4697,12 +4712,19 @@ func (b *Bridge) readStoredLocalAttachmentWithLimit(attachmentID string, maxByte
 			continue
 		}
 		fullPath := filepath.Join(attachmentsDir, base)
+		statInfo, statErr := os.Stat(fullPath)
+		if statErr != nil || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
+			continue
+		}
+		if maxBytes > 0 && statInfo.Size() > maxBytes {
+			return nil, true, media.ErrTooLarge
+		}
 		f, openErr := os.Open(fullPath)
 		if openErr != nil {
 			continue
 		}
-		info, statErr := f.Stat()
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		info, fStatErr := f.Stat()
+		if fStatErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(statInfo, info) {
 			f.Close()
 			continue
 		}

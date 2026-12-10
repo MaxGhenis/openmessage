@@ -2328,9 +2328,15 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "signal media not available", 404)
 				return
 			}
-			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, _ bool) (legacyMediaFetchResult, error) {
+			serveLegacyMediaWithCompat(w, r, videoCompat, msg, func(fetchCtx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
 				if err := fetchCtx.Err(); err != nil {
 					return legacyMediaFetchResult{}, err
+				}
+				// Signal JSON-RPC getAttachment transfers the full reply regardless of
+				// maxBytes, so in compat=auto bypass the input cap to avoid repeating the RPC.
+				effectiveMax := maxBytes
+				if allowOversize {
+					effectiveMax = -1
 				}
 				var (
 					data     []byte
@@ -2338,7 +2344,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					err      error
 				)
 				if opts.DownloadSignalMediaContext != nil {
-					data, mimeType, err = opts.DownloadSignalMediaContext(fetchCtx, msg, maxBytes)
+					data, mimeType, err = opts.DownloadSignalMediaContext(fetchCtx, msg, effectiveMax)
 				} else {
 					data, mimeType, err = opts.DownloadSignalMedia(msg)
 				}
@@ -2354,7 +2360,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if err := fetchCtx.Err(); err != nil {
 					return legacyMediaFetchResult{}, err
 				}
-				if maxBytes > 0 && int64(len(data)) > maxBytes {
+				if effectiveMax > 0 && int64(len(data)) > effectiveMax {
 					return legacyMediaFetchResult{}, media.ErrTooLarge
 				}
 				return legacyMediaFetchResult{data: data, mimeType: mimeType}, nil
