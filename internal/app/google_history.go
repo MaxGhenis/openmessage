@@ -123,7 +123,13 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 			return ErrGoogleHistoryClosed
 		}
 	}
-	return c.app.storeConversation(conversation)
+	if err := c.app.storeConversation(conversation); err != nil {
+		return err
+	}
+	if c.reason != "deep_backfill" && c.reason != "window_backfill" {
+		c.app.SeedGoogleConversation(conversation)
+	}
+	return nil
 }
 
 // storeMessage offers the message to v2, together with the snapshot of the

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -250,15 +251,16 @@ func (a *App) sendSMSMedia(conversationID string, data []byte, filename, mime, c
 	if err != nil {
 		return nil, fmt.Errorf("upload media: %w", err)
 	}
-	conv, err := getGoogleConversationForSend(a, conversationID)
-	if err != nil {
-		return nil, fmt.Errorf("get conversation: %w", err)
+	dispatch, resp, err, lookupErr := a.sendGooglePayloadWithCachedMeta(
+		context.Background(),
+		conversationID,
+		func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest {
+			return BuildSendMediaPayloadWithTmpID(conversationID, media, participantID, sim, wireTmpID)
+		},
+	)
+	if lookupErr != nil {
+		return nil, fmt.Errorf("get conversation: %w", lookupErr)
 	}
-	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-		payload := BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
-		return sendGoogleTextPayload(a, payload)
-	})
 	if err != nil {
 		return nil, googleSendStepError(err)
 	}
@@ -321,15 +323,16 @@ func (a *App) routeReady(conversationID string) bool {
 
 // sendSMSText sends a Google Messages (SMS/RCS) text and records it locally.
 func (a *App) sendSMSText(conversationID, body, replyToID string) (*db.Message, error) {
-	conv, err := getGoogleConversationForSend(a, conversationID)
-	if err != nil {
-		return nil, fmt.Errorf("get conversation: %w", err)
+	dispatch, resp, err, lookupErr := a.sendGooglePayloadWithCachedMeta(
+		context.Background(),
+		conversationID,
+		func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest {
+			return BuildSendPayloadWithTmpID(conversationID, body, replyToID, participantID, sim, wireTmpID)
+		},
+	)
+	if lookupErr != nil {
+		return nil, fmt.Errorf("get conversation: %w", lookupErr)
 	}
-	myParticipantID, simPayload := ExtractSIMAndParticipant(conv)
-	dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-		payload := BuildSendPayloadWithTmpID(conversationID, body, replyToID, myParticipantID, simPayload, wireTmpID)
-		return sendGoogleTextPayload(a, payload)
-	})
 	if err != nil {
 		return nil, googleSendStepError(err)
 	}

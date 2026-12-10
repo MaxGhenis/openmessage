@@ -200,6 +200,7 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
+	googleConvCache           GoogleConversationCache
 }
 
 type GoogleStatusSnapshot struct {
@@ -326,7 +327,12 @@ func (a *App) RecordGoogleSendError(err error) {
 	// An account-switch answer (IsGoogleAccountSwitchError) is deliberately not
 	// counted here: needs_repair parks the transport, and in that state push
 	// is the only delivery still working. pull_health.account_switch reports it.
+	if IsGoogleAccountSwitchError(err) {
+		a.InvalidateGoogleConversationCache()
+		return
+	}
 	if isGoogleAuthInvalid(err) {
+		a.InvalidateGoogleConversationCache()
 		a.markGoogleNeedsRepairAndPark(err)
 	}
 }
@@ -612,6 +618,7 @@ func (a *App) setClient(cli *client.Client) {
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
 	a.Client = cli
+	a.googleConvCache.InvalidateAll()
 }
 
 func (a *App) LoadAndConnect() error {
@@ -643,9 +650,12 @@ func (a *App) LoadAndConnect() error {
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:           a.OnTypingChange,
-		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		OnTypingChange:               a.OnTypingChange,
+		OnGoogleAvatarCandidates:     a.QueueGoogleAvatarCandidates,
+		OnGoogleSessionReset:         a.InvalidateGoogleConversationCache,
+		OnGoogleConversationSnapshot: a.HandleGoogleConversationSnapshot,
 		OnRealtimeGapRecovered: func(reason string) {
+			a.InvalidateGoogleConversationCache()
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: func(responding bool) {
@@ -661,6 +671,7 @@ func (a *App) LoadAndConnect() error {
 			// Transient: keep the session so the reconnect watchdog can
 			// recover without a manual re-pair.
 			a.Connected.Store(false)
+			a.InvalidateGoogleConversationCache()
 			a.setGoogleLastError("Google Messages connection lost; reconnecting…")
 			a.emitStatusChange(false)
 			a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
@@ -689,6 +700,7 @@ func (a *App) LoadAndConnect() error {
 					Bytes("stack", debug.Stack()).
 					Msg("Recovered from panic in Google Messages event handler")
 				a.Connected.Store(false)
+				a.InvalidateGoogleConversationCache()
 				a.setGoogleLastError("Google Messages sync interrupted; reconnecting…")
 				a.emitStatusChange(false)
 			}
@@ -738,6 +750,7 @@ func isGoogleAuthInvalid(err error) bool {
 // Unpair deletes the session file so the app can re-pair.
 func (a *App) Unpair() error {
 	a.Connected.Store(false)
+	a.InvalidateGoogleConversationCache()
 	a.setGoogleLastError("")
 	a.emitStatusChange(false)
 	if cli := a.GetClient(); cli != nil {

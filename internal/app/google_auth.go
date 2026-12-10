@@ -29,6 +29,7 @@ func (a *App) HandleGoogleAuthExpiredError(err error) bool {
 		return false
 	}
 	a.Connected.Store(false)
+	a.InvalidateGoogleConversationCache()
 	firstNotification := a.googleAuthExpired.CompareAndSwap(false, true)
 	a.setGoogleLastError(googleAuthExpiredStatusMessage)
 	a.emitStatusChange(false)

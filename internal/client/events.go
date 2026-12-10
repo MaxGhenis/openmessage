@@ -28,22 +28,24 @@ type OnSessionInvalid func()
 type OnConnectionLost func()
 
 type EventHandler struct {
-	Store                    *db.Store
-	Logger                   zerolog.Logger
-	SessionPath              string
-	Client                   *Client
-	Now                      func() time.Time
-	PersistCookiesEvery      time.Duration
-	OnConversationsChange    func()
-	OnSessionInvalid         OnSessionInvalid
-	OnConnectionLost         OnConnectionLost
-	OnIncomingMessage        func(*db.Message)
-	OnPendingMedia           func(conversationID, messageID string)
-	OnMessagesChange         func(string)
-	OnRealtimeGapRecovered   func(string)
-	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
-	OnPhoneRespondingChange  func(bool)
+	Store                        *db.Store
+	Logger                       zerolog.Logger
+	SessionPath                  string
+	Client                       *Client
+	Now                          func() time.Time
+	PersistCookiesEvery          time.Duration
+	OnConversationsChange        func()
+	OnSessionInvalid             OnSessionInvalid
+	OnConnectionLost             OnConnectionLost
+	OnIncomingMessage            func(*db.Message)
+	OnPendingMedia               func(conversationID, messageID string)
+	OnMessagesChange             func(string)
+	OnRealtimeGapRecovered       func(string)
+	OnTypingChange               func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleAvatarCandidates     func([]db.ContactAvatarCandidate)
+	OnPhoneRespondingChange      func(bool)
+	OnGoogleSessionReset         func()
+	OnGoogleConversationSnapshot func(*gmproto.Conversation)
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -68,6 +70,9 @@ func (h *EventHandler) Handle(rawEvt any) {
 		h.handleAuthRefresh()
 	case *events.PairSuccessful:
 		h.Logger.Info().Str("phone_id", evt.PhoneID).Msg("Pairing successful")
+		if h.OnGoogleSessionReset != nil {
+			h.OnGoogleSessionReset()
+		}
 	case *events.ListenFatalError:
 		// Treat as transient: mark the connection lost (keep the session) and
 		// let the reconnect watchdog retry. libgm raises this on a single
@@ -136,6 +141,9 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 		Msg("Client ready")
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
+	}
+	if h.OnGoogleSessionReset != nil {
+		h.OnGoogleSessionReset()
 	}
 
 	for _, conv := range evt.Conversations {
@@ -261,6 +269,9 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 }
 
 func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	if h.OnGoogleConversationSnapshot != nil {
+		h.OnGoogleConversationSnapshot(conv)
+	}
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {

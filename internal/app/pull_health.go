@@ -201,6 +201,9 @@ func (a *App) recordGooglePull(clientToken any, trigger, folder string, count in
 		rec.local = a.countGoogleConversations()
 	}
 
+	if rec.accountSwitch {
+		a.InvalidateGoogleConversationCache()
+	}
 	var (
 		snap            GooglePullHealthSnapshot
 		raised, cleared bool

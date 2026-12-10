@@ -775,6 +775,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				Reads:                 reads,
 				V2Primary:             v2Primary,
 				Client:                a.GetClient,
+				GoogleConvCache:       a.GoogleConversationCache(),
 				Events:                events,
 				IdentityName:          identityName,
 				IsConnected:           isConnected,

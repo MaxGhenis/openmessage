@@ -124,6 +124,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
+			a.SeedGoogleConversation(conv)
 			if !conv.GetIsGroupChat() {
 				return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 			}
@@ -157,6 +158,7 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 			return errorResult("no conversation ID returned by Google Messages"), nil
 		}
+		a.SeedGoogleConversation(conv)
 		if !conv.GetIsGroupChat() {
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
