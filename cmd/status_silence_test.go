@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -218,14 +220,59 @@ func downDaemon(t *testing.T) *localapi.Client {
 	return localapi.NewClient("http://127.0.0.1:1", "")
 }
 
-// pinLocal sets time.Local for the test. The daemon judges silence in
-// time.Local, and pinning it to a zone other than the one a test passes the
-// CLI (statusDeps.loc) proves the CLI used the one it was given.
-func pinLocal(t *testing.T, loc *time.Location) {
+// inZone reruns the calling test in a child test process with TZ set to
+// zone, so the child starts with time.Local in that zone. The daemon
+// judges silence in time.Local, and when time.Local differs from the zone
+// a test passes the CLI (statusDeps.loc), a correct verdict shows the CLI
+// used that zone. A write to time.Local inside the test process instead
+// races with every goroutine that reads the clock, and the race detector
+// fails the test. inZone returns true in the parent, which then returns;
+// in the child it checks the zone and returns false, and the test body
+// runs.
+func inZone(t *testing.T, zone string) bool {
 	t.Helper()
-	saved := time.Local
-	time.Local = loc
-	t.Cleanup(func() { time.Local = saved })
+	if os.Getenv("OPENMESSAGE_STATUS_TZ_CHILD") == zone {
+		want, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, at := range []time.Time{
+			time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC),
+			time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC),
+		} {
+			_, got := at.In(time.Local).Zone()
+			_, wantOffset := at.In(want).Zone()
+			if got != wantOffset {
+				t.Fatalf("time.Local offset at %s = %d, want %d for TZ=%s", at, got, wantOffset, zone)
+			}
+		}
+		return false
+	}
+	args := []string{"-test.run=^" + t.Name() + "$", "-test.count=1", "-test.v"}
+	// Under -cover, the child writes its counters to the parent's coverage
+	// directory, so the parent's profile includes the code the child ran.
+	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
+		args = append(args, "-test.gocoverdir="+dir.Value.String())
+	}
+	ctx := context.Background()
+	if deadline, ok := t.Deadline(); ok {
+		// Stop the child a tenth of the remaining time (at most 5 s) before
+		// the test's deadline, so the parent can still report a hung child.
+		grace := min(time.Until(deadline)/10, 5*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-grace))
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	cmd.Env = append(os.Environ(), "TZ="+zone, "OPENMESSAGE_STATUS_TZ_CHILD="+zone)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s with TZ=%s: %v\n%s", t.Name(), zone, err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("%s with TZ=%s did not report a pass:\n%s", t.Name(), zone, out)
+	}
+	return true
 }
 
 // statusPlatform returns the --json row for platform.
@@ -276,8 +323,10 @@ func stall1006Frames(loc *time.Location) []time.Time {
 // under the 6-hour limit) and stalled at 14:12. time.Local is UTC here, so
 // the verdict must come from the zone the CLI was given.
 func TestRunStatusFlagsThe20261006GoogleStallLocally(t *testing.T) {
+	if inZone(t, "UTC") {
+		return
+	}
 	loc := newYork(t)
-	pinLocal(t, time.UTC)
 	dataDir := t.TempDir()
 	seedStatusV2Store(t, dataDir, statusV2Seed{
 		account:     statusGoogleAccount,
@@ -597,8 +646,10 @@ func TestRunStatusSkipsSilenceInDemoMode(t *testing.T) {
 // before, drop those hours' frames and gain none at the start, so the zone
 // shows in baseline_events.
 func TestStatusLocalSilenceMatchesTheDaemon(t *testing.T) {
+	if inZone(t, "America/New_York") {
+		return
+	}
 	loc := newYork(t)
-	pinLocal(t, loc)
 	now := time.Now().In(loc)
 	last := time.Date(now.Year(), now.Month(), now.Day(), 1, 11, 0, 0, loc)
 	if last.After(now) {
