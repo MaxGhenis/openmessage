@@ -3,7 +3,9 @@ package client
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -29,8 +31,15 @@ const RequestTimeout = 35 * time.Second
 const WholeCallTimeout = RequestTimeout + 10*time.Second
 
 type Client struct {
-	GM     *libgm.Client
-	Logger zerolog.Logger
+	GM           *libgm.Client
+	Logger       zerolog.Logger
+	authObserver *authObserver
+}
+
+// ClientOptions configures optional callbacks and transport overrides for a session Client.
+type ClientOptions struct {
+	OnAuthExpired     func(error)
+	TransportOverride func(exhttp.ClientSettings) http.RoundTripper
 }
 
 // httpSettings mirrors the fork's HTTP client timeouts: 2-minute whole-request
@@ -45,13 +54,110 @@ var httpSettings = exhttp.ClientSettings{
 	IdleConnTimeout:       90 * time.Second,
 }.WithDialTimeout(10 * time.Second)
 
+type authObserver struct {
+	mu            sync.Mutex
+	onAuthExpired func(error)
+	triggered     bool
+}
+
+func (o *authObserver) setOnAuthExpired(fn func(error)) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.onAuthExpired = fn
+	o.mu.Unlock()
+}
+
+func (o *authObserver) notify(err error) {
+	if o == nil || err == nil {
+		return
+	}
+	o.mu.Lock()
+	fn := o.onAuthExpired
+	if fn == nil || o.triggered {
+		o.mu.Unlock()
+		return
+	}
+	o.triggered = true
+	o.mu.Unlock()
+	go fn(err)
+}
+
+type authObservingRoundTripper struct {
+	base     http.RoundTripper
+	observer *authObserver
+}
+
+func (t *authObservingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && isGoogleMessagesAuthRequest(req) {
+		t.observer.notify(fmt.Errorf("google messages %s: HTTP 401 Unauthorized", req.URL.Path))
+	}
+	return resp, err
+}
+
+func (t *authObservingRoundTripper) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func isGoogleMessagesAuthRequest(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	if strings.Contains(req.URL.Path, "/$rpc/google.internal.communications.instantmessaging.v1.") {
+		return true
+	}
+	return strings.HasPrefix(req.Header.Get("Authorization"), "SAPISIDHASH ")
+}
+
 func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
-	cli := libgm.NewClient(authData, pushKeys, logger, httpSettings)
-	cli.SetResponseHardTimeout(RequestTimeout)
+	cli, _ := newGMClientWithSettings(authData, pushKeys, logger, httpSettings, nil)
 	return cli
 }
 
+func newGMClientWithSettings(
+	authData *libgm.AuthData,
+	pushKeys *libgm.PushKeys,
+	logger zerolog.Logger,
+	settings exhttp.ClientSettings,
+	observer *authObserver,
+) (*libgm.Client, *authObserver) {
+	if observer != nil {
+		baseOverride := settings.TransportOverride
+		settings.TransportOverride = func(cs exhttp.ClientSettings) http.RoundTripper {
+			var base http.RoundTripper
+			if baseOverride != nil {
+				base = baseOverride(cs)
+			} else {
+				base = cs.Configure(&http.Transport{})
+			}
+			return &authObservingRoundTripper{base: base, observer: observer}
+		}
+	}
+	cli := libgm.NewClient(authData, pushKeys, logger, settings)
+	cli.SetResponseHardTimeout(RequestTimeout)
+	return cli, observer
+}
+
+// SetOnAuthExpired registers (or clears, when nil) a callback invoked once
+// when any authenticated Google Messages HTTP RPC returns HTTP 401.
+func (c *Client) SetOnAuthExpired(fn func(error)) {
+	if c == nil || c.authObserver == nil {
+		return
+	}
+	c.authObserver.setOnAuthExpired(fn)
+}
+
 func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, error) {
+	return NewFromSessionWithOptions(sessionData, logger, ClientOptions{})
+}
+
+// NewFromSessionWithOptions restores a Client from sessionData with optional
+// lifecycle callbacks attached.
+func NewFromSessionWithOptions(sessionData *SessionData, logger zerolog.Logger, opts ClientOptions) (*Client, error) {
 	authData := libgm.NewAuthData()
 	if err := json.Unmarshal(sessionData.AuthDataJSON, authData); err != nil {
 		return nil, fmt.Errorf("unmarshal auth data: %w", err)
@@ -65,8 +171,13 @@ func NewFromSession(sessionData *SessionData, logger zerolog.Logger) (*Client, e
 		}
 	}
 
-	cli := newGMClient(authData, pushKeys, logger)
-	return &Client{GM: cli, Logger: logger}, nil
+	observer := &authObserver{onAuthExpired: opts.OnAuthExpired}
+	settings := httpSettings
+	if opts.TransportOverride != nil {
+		settings.TransportOverride = opts.TransportOverride
+	}
+	cli, _ := newGMClientWithSettings(authData, pushKeys, logger, settings, observer)
+	return &Client{GM: cli, Logger: logger, authObserver: observer}, nil
 }
 
 func NewForPairing(logger zerolog.Logger) *Client {

@@ -1,16 +1,21 @@
 package app
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -554,5 +559,81 @@ func TestGoogleEventCallbackRecoversPanics(t *testing.T) {
 	}
 	if a.Connected.Load() {
 		t.Fatal("recovered callback panic must mark Google disconnected")
+	}
+}
+
+type appTestRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f appTestRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAppSetOnAuthExpiredIgnoresStaleClient(t *testing.T) {
+	a := &App{Logger: zerolog.Nop()}
+	new401Client := func() *client.Client {
+		cli, err := client.NewFromSessionWithOptions(
+			&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+			zerolog.Nop(),
+			client.ClientOptions{
+				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+					return appTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					})
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+		}
+		return cli
+	}
+	currentCli := new401Client()
+	staleCli := new401Client()
+	a.setClient(currentCli)
+	a.Connected.Store(true)
+
+	staleDone := make(chan struct{})
+	staleCli.SetOnAuthExpired(func(err error) {
+		defer close(staleDone)
+		if a.GetClient() != staleCli {
+			return
+		}
+		a.HandleGoogleAuthExpiredError(err)
+	})
+	currentDone := make(chan struct{})
+	currentCli.SetOnAuthExpired(func(err error) {
+		defer close(currentDone)
+		if a.GetClient() != currentCli {
+			return
+		}
+		a.HandleGoogleAuthExpiredError(err)
+	})
+
+	if err := staleCli.GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected staleCli.GM.SetActiveSession() to fail with HTTP 401")
+	}
+	select {
+	case <-staleDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for staleCli auth callback")
+	}
+	if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+		t.Fatalf("stale client 401 must not disconnect active client; status = %+v", a.GoogleStatus())
+	}
+
+	if err := currentCli.GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected currentCli.GM.SetActiveSession() to fail with HTTP 401")
+	}
+	select {
+	case <-currentDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for currentCli auth callback")
+	}
+	if a.Connected.Load() || !a.GoogleStatus().AuthExpired {
+		t.Fatalf("current client 401 must mark Google disconnected + auth_expired; status = %+v", a.GoogleStatus())
 	}
 }
