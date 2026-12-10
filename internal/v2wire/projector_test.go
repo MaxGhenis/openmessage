@@ -496,6 +496,48 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 	if afterLinked == nil || afterLinked.Body != "C" || !afterLinked.Edited {
 		t.Fatalf("pre-upgrade v2 edited row after newer linked edit = %+v, want C", afterLinked)
 	}
+
+	// On restart within 24h, replaying a pre-upgrade v2 edit (EditAcceptedAtMS == nil) must NOT
+	// overwrite a stored linked-device edit newer than the v2 row's UpdatedAtMS.
+	const sentTSReplay = sentTS + 20000
+	const tsPreV2Update = sentTSReplay + 500
+	const tsLinkedAfterV2 = sentTSReplay + 1000
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-replay", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-replay", RequestID: "req-pre-upgrade-replay",
+			RemoteID: fmt.Sprintf("%d", sentTSReplay), Body: "A",
+		},
+	)
+	replayRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreV2Update) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(replay): %v", err)
+	}
+	if err := replayRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-replay", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(replay): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(initial replay seed): %v", err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplay,
+		Body: "C", EditedAtMS: tsLinkedAfterV2, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(linked after pre-upgrade v2): %v", err)
+	}
+	restartCursor := newProjectorCursor(sentTSReplay - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(restart replay): %v", err)
+	}
+	replayCanonID := fmt.Sprintf("signal:%d", sentTSReplay)
+	afterRestart, _ := legacy.GetMessageByID(replayCanonID)
+	if afterRestart == nil || afterRestart.Body != "C" || !afterRestart.Edited {
+		t.Fatalf("pre-upgrade v2 replay overwrote newer linked edit = %+v, want C", afterRestart)
+	}
+	if st, err := legacy.GetSignalSyncState(replayCanonID); err != nil || st.LiveEditedAtMS != tsLinkedAfterV2 {
+		t.Fatalf("sync state after restart replay = (%+v, %v), want LiveEditedAtMS=%d", st, err, tsLinkedAfterV2)
+	}
 }
 
 type projectorMessageSeed struct {

@@ -3893,5 +3893,37 @@ func TestSignalRound10Regressions(t *testing.T) {
 		if err != nil || st.EditCount != 1 {
 			t.Fatalf("sync state after equal-ts repair = (%+v, %v), want EditCount=1", st, err)
 		}
+
+		// Equal-ts live copy removing mention must clear MentionsMe back to false.
+		cleared, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID:  conv,
+			TargetTimestamp: ts,
+			TargetAuthor:    "+15558880009",
+			Body:            "hey @me",
+			MentionsMe:      false,
+			EditedAtMS:      editTS,
+			WindowMS:        1000,
+			AddressesMatch:  func(a, b string) bool { return a == b },
+		})
+		if err != nil {
+			t.Fatalf("ApplySignalEdit(equal ts clear MentionsMe): %v", err)
+		}
+		if cleared.MentionsMe {
+			t.Fatalf("after equal-ts clear MentionsMe = %+v, want MentionsMe=false", cleared)
+		}
+	})
+
+	t.Run("emptyRefBodyMatchesDesktop accepts captionless [Photo] with empty history and rejects edited alias without history", func(t *testing.T) {
+		unverifiedPhoto := &Message{Body: "[Photo]", Edited: false}
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "first caption", []string{"", "first caption"}, false) {
+			t.Fatal("expected pre-upgrade [Photo] without edit state to match Desktop edit history containing empty original body")
+		}
+		editedAlias := &Message{Body: "photo caption", Edited: true}
+		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", nil, false) {
+			t.Fatal("expected edited alias to be rejected when Desktop has no edit history")
+		}
+		if !emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old", "photo caption"}, false) {
+			t.Fatal("expected edited alias to match when Desktop has matching edit history")
+		}
 	})
 }

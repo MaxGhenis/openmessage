@@ -2831,4 +2831,82 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("after Desktop delayed B + live C = %+v, want C", gotOOO)
 		}
 	})
+
+	t.Run("pre-upgrade empty-ref [Photo] gets first caption without duplicating, and edited alias colliding with photo caption stays distinct", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const photoTS = int64(1700000810000)
+		const collideTS = int64(1700000820000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: collideTS, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		// 1) Pre-upgrade captionless [Photo] stored at signal:local: without MediaID.
+		photoLocalID, photoLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", photoTS, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: photoLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: photoTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: photoLocalSrc,
+		}); err != nil {
+			t.Fatalf("seed photoLocalID: %v", err)
+		}
+
+		// 2) Pre-upgrade edited text A carrying received time == collideTS, colliding with unedited photo B sent at collideTS with caption == A.Body.
+		collideLocalID, collideLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", collideTS, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: collideLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "shared caption", TimestampMS: collideTS, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: collideLocalSrc,
+		}); err != nil {
+			t.Fatalf("seed collideLocalID: %v", err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: collideTS,
+			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-photo-first-caption", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "vacation", SentAt: photoTS,
+					AttachmentPath: "enc/vacation.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d},{"body":"vacation","timestamp":%d}]`, photoTS, photoTS+500),
+				},
+				{
+					ID: "desktop-collide-photo", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "shared caption", SentAt: collideTS,
+					AttachmentPath: "enc/collide.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+				},
+			},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+
+		msgs, err := store.GetMessagesByConversation(convoID, 10)
+		if err != nil {
+			t.Fatalf("GetMessagesByConversation: %v", err)
+		}
+		// Expect 3 messages total: 1 updated photoLocalID ("vacation") + 2 distinct at collideTS (collideLocalID edited text + signal:sent: photo).
+		if len(msgs) != 3 {
+			t.Fatalf("got %d messages, want 3 (%+v)", len(msgs), msgs)
+		}
+		gotPhoto, _ := store.GetMessageByID(photoLocalID)
+		if gotPhoto == nil || gotPhoto.Body != "vacation" || !gotPhoto.Edited {
+			t.Fatalf("updated captionless photo = %+v, want Body=vacation Edited=true", gotPhoto)
+		}
+		gotEditedAlias, _ := store.GetMessageByID(collideLocalID)
+		if gotEditedAlias == nil || gotEditedAlias.Body != "shared caption" || !gotEditedAlias.Edited {
+			t.Fatalf("edited colliding alias = %+v, want preserved", gotEditedAlias)
+		}
+	})
 }

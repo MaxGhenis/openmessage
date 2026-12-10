@@ -129,6 +129,7 @@ func TestMirrorReplyTargetDerivesRemoteIDsAndTypedErrors(t *testing.T) {
 		conversationID string
 		platform       string
 		message        *db.Message
+		verifySentAt   bool
 		wantRemoteID   string
 		wantErr        error
 	}{
@@ -154,6 +155,21 @@ func TestMirrorReplyTargetDerivesRemoteIDsAndTypedErrors(t *testing.T) {
 			wantRemoteID:   "signal:1700000000123",
 		},
 		{
+			name:           "signal sent verified",
+			conversationID: "signal:+15551230000",
+			platform:       "signal",
+			message:        &db.Message{MessageID: "signal:sent:abc123", SourceID: "sent:abc123", Body: "[Photo]", TimestampMS: 1_700_000_000_456, IsFromMe: true},
+			verifySentAt:   true,
+			wantRemoteID:   "signal:sent:abc123",
+		},
+		{
+			name:           "signal sent unverified unavailable",
+			conversationID: "signal:+15551230000",
+			platform:       "signal",
+			message:        &db.Message{MessageID: "signal:sent:unverified", SourceID: "sent:unverified", Body: "[Photo]", TimestampMS: 1_700_000_000_457, IsFromMe: true},
+			wantErr:        ErrReplyTargetUnavailable,
+		},
+		{
 			name:           "signal local unavailable",
 			conversationID: "signal:+15551230000",
 			platform:       "signal",
@@ -176,7 +192,11 @@ func TestMirrorReplyTargetDerivesRemoteIDsAndTypedErrors(t *testing.T) {
 			seedLegacyConversation(t, legacy, test.conversationID, test.platform, false)
 			test.message.ConversationID = test.conversationID
 			test.message.SourcePlatform = test.platform
-			if err := legacy.UpsertMessage(test.message); err != nil {
+			if test.verifySentAt {
+				if _, _, err := legacy.ReconcileSignalDesktopMessage(test.message, true, &db.SignalSyncState{SentAtVerified: true}, nil); err != nil {
+					t.Fatalf("ReconcileSignalDesktopMessage(): %v", err)
+				}
+			} else if err := legacy.UpsertMessage(test.message); err != nil {
 				t.Fatalf("UpsertMessage(): %v", err)
 			}
 

@@ -270,18 +270,19 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				InitialState:      initialState,
 			},
 			func(existing, canonical *db.Message, existingState, canonicalState, state *db.SignalSyncState, hasMessage func(string) bool) (bool, string, *db.SignalSyncState) {
+				hasDesktopMedia := matchMediaRef != "" || strings.TrimSpace(row.ContentType) != ""
 				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
 					merged := *canonical
 					mergedState := cloneSignalSyncStateLocal(state, canonical.MessageID)
 					foldLocalSignalIntoCanonical(&merged, existing, canonicalState, existingState, mergedState, s.SignalConfigDir, row.AttachmentEncrypted, hasMessage)
-					_, nextState := mergeSignalDesktopMessage(&merged, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, desktopReactions, s.SignalConfigDir, mergedState, hasMessage)
+					_, nextState := mergeSignalDesktopMessage(&merged, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, hasDesktopMedia, desktopReactions, s.SignalConfigDir, mergedState, hasMessage)
 					return true, existing.MessageID, nextState
 				}
 				target := existing
 				if canonical != nil {
 					target = canonical
 				}
-				changed, nextState := mergeSignalDesktopMessage(target, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, desktopReactions, s.SignalConfigDir, state, hasMessage)
+				changed, nextState := mergeSignalDesktopMessage(target, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, hasDesktopMedia, desktopReactions, s.SignalConfigDir, state, hasMessage)
 				return changed, "", nextState
 			},
 		)
@@ -537,6 +538,7 @@ func mergeSignalDesktopMessage(
 	rowSentAt int64,
 	editHistoryJSON string,
 	bodySynthesized bool,
+	hasDesktopMedia bool,
 	desktopReactions []signalDesktopActorReaction,
 	signalConfigDir string,
 	state *db.SignalSyncState,
@@ -580,7 +582,7 @@ func mergeSignalDesktopMessage(
 		!state.BodySynthesizedKnown &&
 		state.EditCount == 0 &&
 		state.LiveEditedAtMS == 0 &&
-		(strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
+		(hasDesktopMedia || strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
 		isSignalMediaPlaceholder(existing.Body)
 	preUpgradeEditedWithoutSyncState := existing.Edited && state.LiveEditedAtMS == 0
 	currentEditTS := signalDesktopCurrentEditTimestamp(editEntries, incoming.Body, bodySynthesized)

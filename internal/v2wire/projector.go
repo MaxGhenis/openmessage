@@ -304,10 +304,15 @@ func (p *Projector) projectMessageRow(
 		}
 	} else {
 		var editedAtMS int64
-		if message.State == sqlite.MessageStateEdited && message.EditAcceptedAtMS != nil && *message.EditAcceptedAtMS > 0 {
-			editedAtMS = *message.EditAcceptedAtMS
+		var fallbackUpdatedAtMS int64
+		if message.State == sqlite.MessageStateEdited {
+			if message.EditAcceptedAtMS != nil && *message.EditAcceptedAtMS > 0 {
+				editedAtMS = *message.EditAcceptedAtMS
+			} else if message.UpdatedAtMS > 0 {
+				fallbackUpdatedAtMS = message.UpdatedAtMS
+			}
 		}
-		if err := p.Legacy.RecordOutgoingMessageWithEditTimestamp(legacyMessage, "", editedAtMS); err != nil {
+		if err := p.Legacy.RecordOutgoingMessageWithEditFallback(legacyMessage, "", editedAtMS, fallbackUpdatedAtMS); err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 		}
 	}

@@ -1514,8 +1514,8 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 		if p.EditedAtMS == st.LiveEditedAtMS && (target.Edited || st.EditCount > 0) {
 			updated := *target
 			changed := false
-			if p.MentionsMe && !updated.MentionsMe {
-				updated.MentionsMe = true
+			if updated.MentionsMe != p.MentionsMe {
+				updated.MentionsMe = p.MentionsMe
 				changed = true
 			}
 			if strings.TrimSpace(updated.ReplyToID) == "" && strings.TrimSpace(p.ReplyToID) != "" {
@@ -1799,6 +1799,11 @@ func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncStat
 	if existing == nil {
 		return false
 	}
+	aliasHasEdit := existing.Edited ||
+		(existingState != nil && (existingState.EditCount > 0 || existingState.LiveEditedAtMS > 0))
+	if aliasHasEdit && len(desktopEditBodies) == 0 {
+		return false
+	}
 	trimmedExisting := strings.TrimSpace(existing.Body)
 	if trimmedExisting == "" {
 		return true
@@ -1806,17 +1811,23 @@ func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncStat
 	if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
 		return true
 	}
+	hasEmptyHistory := false
 	for _, histBody := range desktopEditBodies {
-		if trimmedExisting == strings.TrimSpace(histBody) {
+		trimmedHist := strings.TrimSpace(histBody)
+		if trimmedHist == "" {
+			hasEmptyHistory = true
+		}
+		if trimmedExisting == trimmedHist {
 			return true
 		}
+	}
+	if aliasHasEdit {
+		return existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized && (desktopBodySynthesized || hasEmptyHistory)
 	}
 	if existingState != nil && existingState.BodySynthesizedKnown {
 		return existingState.BodySynthesized
 	}
-	aliasHasEdit := existing.Edited ||
-		(existingState != nil && (existingState.EditCount > 0 || existingState.LiveEditedAtMS > 0))
-	return !aliasHasEdit && desktopBodySynthesized && isSignalMediaPlaceholderBody(trimmedExisting)
+	return isSignalMediaPlaceholderBody(trimmedExisting) && (desktopBodySynthesized || hasEmptyHistory)
 }
 
 // ReconcileSignalDesktopMessage atomically checks for existing local/canonical
