@@ -2,8 +2,9 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"os/exec"
+	"net"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -94,15 +95,15 @@ func TestHandleTypingMessageSupportsDirectGroupIDAndResolvesContactName(t *testi
 	}
 }
 
-func TestSendTypingBuildsSignalCLIArgs(t *testing.T) {
-	origRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = origRun })
-
-	var calls [][]string
-	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		return nil, nil
+func TestSendTypingCallsSignalDaemonRPC(t *testing.T) {
+	type rpcCall struct {
+		method string
+		params map[string]any
 	}
+	var (
+		mu    sync.Mutex
+		calls []rpcCall
+	)
 
 	bridge := &Bridge{
 		configDir: t.TempDir(),
@@ -110,6 +111,12 @@ func TestSendTypingBuildsSignalCLIArgs(t *testing.T) {
 		connected: true,
 		account:   "+15550001111",
 	}
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		mu.Lock()
+		calls = append(calls, rpcCall{method: method, params: params})
+		mu.Unlock()
+		return json.RawMessage(`{}`), nil
+	})
 
 	if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
 		t.Fatalf("SendTyping(dm, true): %v", err)
@@ -120,142 +127,115 @@ func TestSendTypingBuildsSignalCLIArgs(t *testing.T) {
 	if err := bridge.SendTyping(context.Background(), "signal-group:grp123", true); err != nil {
 		t.Fatalf("SendTyping(group, true): %v", err)
 	}
+	if err := bridge.ClearTyping(context.Background(), "signal-group:grp123"); err != nil {
+		t.Fatalf("ClearTyping(group): %v", err)
+	}
 
-	want := [][]string{
-		{"-a", "+15550001111", "sendTyping", "+15551234567"},
-		{"-a", "+15550001111", "sendTyping", "-s", "+15551234567"},
-		{"-a", "+15550001111", "sendTyping", "--group-id", "grp123"},
+	want := []rpcCall{
+		{
+			method: "sendTyping",
+			params: map[string]any{
+				"account":    "+15550001111",
+				"recipients": []string{"+15551234567"},
+			},
+		},
+		{
+			method: "sendTyping",
+			params: map[string]any{
+				"account":    "+15550001111",
+				"recipients": []string{"+15551234567"},
+				"stop":       true,
+			},
+		},
+		{
+			method: "sendTyping",
+			params: map[string]any{
+				"account": "+15550001111",
+				"groupId": "grp123",
+			},
+		},
+		{
+			method: "sendTyping",
+			params: map[string]any{
+				"account": "+15550001111",
+				"groupId": "grp123",
+				"stop":    true,
+			},
+		},
 	}
 	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("signal-cli calls = %#v, want %#v", calls, want)
+		t.Fatalf("daemon RPC calls = %#v, want %#v", calls, want)
 	}
 }
 
-func TestSendTypingYieldsImmediatelyWhenBusyOrDrainingOrPrioritized(t *testing.T) {
-	origRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = origRun })
+func TestSendTypingSkipsWhenDisconnectedOrDaemonStopped(t *testing.T) {
+	var skipper interface{ TypingSkipReason() string }
 
-	var runCalls int
-	runSignalCLI = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
-		runCalls++
-		return nil, nil
-	}
-
-	bridge := &Bridge{
-		configDir: t.TempDir(),
-		logger:    zerolog.Nop(),
-		connected: true,
-		account:   "+15550001111",
-	}
-
-	// 1. Disconnected bridge reports skipped not_connected without spawning signal-cli.
+	// 1. Disconnected bridge reports skipped not_connected without invoking daemon.
 	disconnected := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop(), account: "+15550001111"}
 	err := disconnected.SendTyping(context.Background(), "signal:+15551234567", true)
-	var skipper interface{ TypingSkipReason() string }
 	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
 		t.Fatalf("disconnected SendTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
 
-	// 2. When commandMu is already held by a poll or send, SendTyping must drop immediately without waiting.
-	bridge.commandMu.Lock()
-	start := time.Now()
-	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
-	elapsed := time.Since(start)
-	bridge.commandMu.Unlock()
-	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		t.Fatalf("busy SendTyping error = %v, want TypingSkipReason=busy", err)
+	// 2. Connected bridge without an active daemon reports not_connected.
+	noDaemon := &Bridge{
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+		connected: true,
+		account:   "+15550001111",
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("SendTyping blocked for %v while gate busy, want immediate drop", elapsed)
+	err = noDaemon.SendTyping(context.Background(), "signal:+15551234567", true)
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
+		t.Fatalf("no-daemon SendTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
-
-	// 3. When a high-priority waiter is waiting on commandMu, SendTyping yields even if the slot just opened.
-	bridge.commandMu.priorityWaiters.Store(1)
-	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
-	bridge.commandMu.priorityWaiters.Store(0)
-	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		t.Fatalf("prioritized waiter SendTyping error = %v, want TypingSkipReason=busy", err)
+	err = noDaemon.ClearTyping(context.Background(), "signal:+15551234567")
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
+		t.Fatalf("no-daemon ClearTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
 
-	// 4. When receiveDraining is active, SendTyping drops immediately.
-	bridge.receiveDraining.Store(true)
-	err = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
-	bridge.receiveDraining.Store(false)
-	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		t.Fatalf("draining SendTyping error = %v, want TypingSkipReason=busy", err)
+	// 3. Pre-write closed daemon transport reports not_connected skip instead of hard error.
+	closedDaemon := &Bridge{
+		configDir: t.TempDir(),
+		logger:    zerolog.Nop(),
+		connected: true,
+		account:   "+15550001111",
 	}
-
-	if runCalls != 0 {
-		t.Fatalf("runSignalCLI called %d times when skipped/busy, want 0", runCalls)
+	installDaemonCallForTest(closedDaemon, func(_ context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+		return nil, wrapDaemonPreWriteError(net.ErrClosed)
+	})
+	err = closedDaemon.SendTyping(context.Background(), "signal:+15551234567", true)
+	if !errors.As(err, &skipper) || skipper.TypingSkipReason() != "not_connected" {
+		t.Fatalf("pre-write closed SendTyping error = %v, want TypingSkipReason=not_connected", err)
 	}
 }
 
-func TestClearTypingWaitsBrieflyForGateAndYieldsToPriority(t *testing.T) {
-	origRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = origRun })
-
-	var calls [][]string
-	runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		calls = append(calls, append([]string(nil), args...))
-		return nil, nil
-	}
-
+func TestClearTypingRunsConcurrentlyAndHonorsCallerDeadline(t *testing.T) {
 	bridge := &Bridge{
 		configDir: t.TempDir(),
 		logger:    zerolog.Nop(),
 		connected: true,
 		account:   "+15550001111",
 	}
-
-	// Regular SendTyping drops immediately while gate is held, whereas ClearTyping
-	// waits briefly for the gate to release and succeeds.
-	bridge.commandMu.Lock()
-	var skipper interface{ TypingSkipReason() string }
-	if err := bridge.SendTyping(context.Background(), "signal:+15551234567", false); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		bridge.commandMu.Unlock()
-		t.Fatalf("SendTyping while held = %v, want busy", err)
-	}
-	go func() {
-		time.Sleep(40 * time.Millisecond)
-		bridge.commandMu.Unlock()
-	}()
-	if err := bridge.ClearTyping(context.Background(), "signal:+15551234567"); err != nil {
-		t.Fatalf("ClearTyping after brief gate wait = %v, want nil", err)
-	}
-	if len(calls) != 1 {
-		t.Fatalf("calls = %#v, want 1 clear call", calls)
-	}
-
-	// ClearTyping still yields immediately when a priority waiter arrives.
-	bridge.commandMu.priorityWaiters.Store(1)
-	if err := bridge.ClearTyping(context.Background(), "signal:+15551234567"); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		bridge.commandMu.priorityWaiters.Store(0)
-		t.Fatalf("ClearTyping with priorityWaiters = %v, want busy", err)
-	}
-	bridge.commandMu.priorityWaiters.Store(0)
-
-	// Cancelled typing runs attach signalTypingStopGrace (< signalStopGrace = 3s) so
-	// they do not hold commandMu past opt-out drains or stop handoffs.
-	var cmd exec.Cmd
-	configureSignalStop(withSignalStopGrace(context.Background(), signalTypingStopGrace), &cmd, "", "")
-	if cmd.WaitDelay != signalTypingStopGrace || cmd.WaitDelay >= signalStopGrace {
-		t.Fatalf("typing cmd.WaitDelay = %v, want %v (< %v)", cmd.WaitDelay, signalTypingStopGrace, signalStopGrace)
-	}
-
-	// Parallel ClearTyping calls sharing an overall deadline wait past 400ms instead of
-	// failing busy on the second call when the first holds the gate for 450ms.
-	var callMu sync.Mutex
-	calls = nil
-	runSignalCLI = func(callCtx context.Context, _ string, args ...string) ([]byte, error) {
-		if grace, ok := callCtx.Value(signalStopGraceKey{}).(time.Duration); !ok || grace != signalTypingStopGrace {
-			t.Errorf("runSignalCLI typing grace = (%v, %v), want %v", grace, ok, signalTypingStopGrace)
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+	installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		if method != "sendTyping" || params["stop"] != true {
+			return nil, errors.New("unexpected RPC")
 		}
-		time.Sleep(450 * time.Millisecond)
-		callMu.Lock()
-		calls = append(calls, append([]string(nil), args...))
-		callMu.Unlock()
-		return nil, nil
-	}
+		select {
+		case <-time.After(60 * time.Millisecond):
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return json.RawMessage(`{}`), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
 	overallCtx, cancelOverall := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelOverall()
 	var wg sync.WaitGroup
@@ -272,16 +252,13 @@ func TestClearTypingWaitsBrieflyForGateAndYieldsToPriority(t *testing.T) {
 	if errs[0] != nil || errs[1] != nil {
 		t.Fatalf("parallel ClearTyping errs = %v, want both nil", errs)
 	}
-	if len(calls) != 2 {
-		t.Fatalf("parallel calls = %d, want 2", len(calls))
+	if calls != 2 {
+		t.Fatalf("parallel calls = %d, want 2", calls)
 	}
 
-	// ClearTyping still returns busy cleanly once caller deadline expires while gate is held.
-	bridge.commandMu.Lock()
-	defer bridge.commandMu.Unlock()
-	shortCtx, cancelShort := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	defer cancelShort()
-	if err := bridge.ClearTyping(shortCtx, "signal:+15551234567"); !errors.As(err, &skipper) || skipper.TypingSkipReason() != "busy" {
-		t.Fatalf("short-deadline ClearTyping err = %v, want busy", err)
+	if err := bridge.ClearTyping(shortCtx, "signal:+15551234567"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short-deadline ClearTyping err = %v, want context.DeadlineExceeded", err)
 	}
 }
