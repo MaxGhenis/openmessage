@@ -67,8 +67,8 @@ type quoteDiffEntry struct {
 // The two must produce identical signal-cli arguments, and the new path must
 // never need the legacy row (the ref is always described).
 func TestV2DescribedQuoteMatchesLegacyLookup(t *testing.T) {
-	restore := signallive.SetRunSignalCLIForTest(func(context.Context, string, ...string) ([]byte, error) {
-		return nil, errors.New("signal-cli is not available in this test")
+	restore := signallive.SetSignalRPCForTest(func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("signal daemon is not available in this test")
 	})
 	t.Cleanup(restore)
 

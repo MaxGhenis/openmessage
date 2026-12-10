@@ -2,8 +2,11 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -288,10 +291,6 @@ func TestReactionTargetArgsInvariants(t *testing.T) {
 	}
 }
 
-// TestSendReactionRequestTargetsTheDescribedMessage checks the signal-cli argv
-// SendReactionRequest runs for each kind of target the v2 dispatcher hands it,
-// and that a target it cannot name fails before signal-cli runs, with an
-// error the adapter reports as not dispatched.
 func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 	incoming := v2keys.SignalIncomingSourceID("signal:"+reactionTestSender, reactionTestSender, 1700000000123)
 	tests := []struct {
@@ -299,7 +298,7 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 		conversation string
 		target       ReactionTarget
 		action       string
-		want         []string
+		want         map[string]any
 		wantErr      string
 	}{
 		{
@@ -307,9 +306,12 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 			conversation: "signal:" + reactionTestSender,
 			target:       ReactionTarget{RemoteID: incoming, AuthorID: reactionTestSender, SentAt: time.UnixMilli(1700000000123)},
 			action:       "add",
-			want: []string{
-				"-a", reactionTestAccount, "sendReaction", "-e", "👍",
-				"-a", reactionTestSender, "-t", "1700000000123", reactionTestSender,
+			want: map[string]any{
+				"account":         reactionTestAccount,
+				"emoji":           "👍",
+				"targetAuthor":    reactionTestSender,
+				"targetTimestamp": int64(1700000000123),
+				"recipients":      []string{reactionTestSender},
 			},
 		},
 		{
@@ -317,9 +319,13 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 			conversation: "signal-group:test-group",
 			target:       ReactionTarget{RemoteID: incoming, AuthorID: reactionTestACI, SentAt: time.UnixMilli(1700000000124)},
 			action:       "remove",
-			want: []string{
-				"-a", reactionTestAccount, "sendReaction", "-e", "👍",
-				"-a", reactionTestACI, "-t", "1700000000124", "-r", "--group-id", "test-group",
+			want: map[string]any{
+				"account":         reactionTestAccount,
+				"emoji":           "👍",
+				"targetAuthor":    reactionTestACI,
+				"targetTimestamp": int64(1700000000124),
+				"remove":          true,
+				"groupId":         "test-group",
 			},
 		},
 		{
@@ -327,9 +333,12 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 			conversation: "signal:" + reactionTestSender,
 			target:       ReactionTarget{RemoteID: "1700000000555", Outgoing: true, SentAt: time.UnixMilli(1700000000000)},
 			action:       "switch",
-			want: []string{
-				"-a", reactionTestAccount, "sendReaction", "-e", "👍",
-				"-a", reactionTestAccount, "-t", "1700000000555", reactionTestSender,
+			want: map[string]any{
+				"account":         reactionTestAccount,
+				"emoji":           "👍",
+				"targetAuthor":    reactionTestAccount,
+				"targetTimestamp": int64(1700000000555),
+				"recipients":      []string{reactionTestSender},
 			},
 		},
 		{
@@ -372,8 +381,6 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 		},
 	}
 
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{
@@ -382,11 +389,14 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 				configDir: t.TempDir(),
 				logger:    zerolog.Nop(),
 			}
-			var calls [][]string
-			runSignalCLI = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-				calls = append(calls, slices.Clone(args))
-				return []byte("ok"), nil
-			}
+			var calls []map[string]any
+			installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				if method != "sendReaction" {
+					t.Fatalf("unexpected method %q", method)
+				}
+				calls = append(calls, maps.Clone(params))
+				return json.RawMessage("{}"), nil
+			})
 
 			err := bridge.SendReactionRequest(tc.conversation, tc.target, "👍", tc.action)
 			if tc.wantErr != "" {
@@ -394,15 +404,15 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 					t.Fatalf("SendReactionRequest() = %v (%T); want plain pre-call error %q", err, err, tc.wantErr)
 				}
 				if len(calls) != 0 {
-					t.Fatalf("signal-cli calls = %q, want none for a target it cannot name", calls)
+					t.Fatalf("daemon calls = %#v, want none for a target it cannot name", calls)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("SendReactionRequest(): %v", err)
 			}
-			if len(calls) != 1 || !slices.Equal(calls[0], tc.want) {
-				t.Fatalf("signal-cli calls = %q, want one %q", calls, tc.want)
+			if len(calls) != 1 || !reflect.DeepEqual(calls[0], tc.want) {
+				t.Fatalf("daemon sendReaction calls = %#v, want one %#v", calls, tc.want)
 			}
 		})
 	}
@@ -410,11 +420,9 @@ func TestSendReactionRequestTargetsTheDescribedMessage(t *testing.T) {
 
 func TestSendReactionRequestStillRequiresATargetRemoteID(t *testing.T) {
 	bridge := &Bridge{account: reactionTestAccount, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return nil, errors.New("signal-cli must not run")
-	}
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("daemon must not run")
+	})
 	err := bridge.SendReactionRequest(
 		"signal:"+reactionTestSender,
 		ReactionTarget{RemoteID: " ", AuthorID: reactionTestSender, SentAt: time.UnixMilli(1700000000123)},
