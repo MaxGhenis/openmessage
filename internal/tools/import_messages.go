@@ -16,13 +16,13 @@ import (
 
 var (
 	importGChatDirectory = importer.ImportGChatDirectory
-	importSignalDesktop  = func(store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
+	importSignalDesktop  = func(ctx context.Context, store *db.Store, supportDir, name, address string) (*importer.ImportResult, error) {
 		imp := &importer.SignalDesktop{
 			SupportDir: supportDir,
 			MyName:     name,
 			MyAddress:  address,
 		}
-		return imp.ImportFromDB(store)
+		return imp.ImportFromDBContext(ctx, store)
 	}
 )
 
@@ -86,7 +86,7 @@ func importMessagesHandler(a *app.App) server.ToolHandlerFunc {
 			result, err = imp.Import(a.Store, f)
 
 		case "signal":
-			result, err = importSignalDesktop(a.Store, path, name, address)
+			result, err = importSignalDesktop(ctx, a.Store, path, name, address)
 
 		default:
 			return errorResult(fmt.Sprintf("unknown source: %s (supported: gchat, gchat_conversation, imessage, whatsapp, signal)", source)), nil

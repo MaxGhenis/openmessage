@@ -4,8 +4,10 @@ package importer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -171,5 +173,135 @@ func TestImportFromDBContextCancelCleansUpSnapshotAndKillsHelper(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("expected snapshot temp dirs cleaned up after cancel, found %d", len(leftovers))
+	}
+}
+
+func TestSignalImportLockHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_SIGNAL_IMPORT_LOCK_HELPER") != "1" {
+		return
+	}
+	lockPath := os.Getenv("SIGNAL_IMPORT_LOCK_PATH")
+	readyFile := os.Getenv("SIGNAL_IMPORT_READY_FILE")
+	releaseFile := os.Getenv("SIGNAL_IMPORT_RELEASE_FILE")
+	f, err := openSignalImportLockFile(lockPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	defer f.Close()
+	if err := tryLockSignalImportFile(f); err != nil {
+		os.Exit(3)
+	}
+	defer unlockSignalImportFile(f)
+	if err := os.WriteFile(readyFile, []byte("locked"), 0o600); err != nil {
+		os.Exit(4)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(releaseFile); err == nil {
+			os.Exit(0)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	os.Exit(5)
+}
+
+func TestSignalDesktopImportFileLockSerializesAcrossProcesses(t *testing.T) {
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-bytes"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+	})
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: "+15550001111",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+			}},
+		})
+	}
+
+	dataDir := t.TempDir()
+	store, err := db.New(filepath.Join(dataDir, "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	lockPath := signalImportLockPath(store)
+	readyFile := filepath.Join(dataDir, "ready")
+	releaseFile := filepath.Join(dataDir, "release")
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSignalImportLockHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"GO_WANT_SIGNAL_IMPORT_LOCK_HELPER=1",
+		"SIGNAL_IMPORT_LOCK_PATH="+lockPath,
+		"SIGNAL_IMPORT_READY_FILE="+readyFile,
+		"SIGNAL_IMPORT_RELEASE_FILE="+releaseFile,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		_ = cmd.Wait()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("helper process did not acquire lock in time: %v", err)
+	}
+
+	// While child process holds the data-dir file lock, a canceled import unblocks with context.Canceled.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelWait()
+	if _, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Me",
+		MyAddress:  "+15550001111",
+		SinceMS:    -1,
+	}).ImportFromDBContext(waitCtx, store); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ImportFromDBContext to block on cross-process lock until deadline, got %v", err)
+	}
+
+	// Release child lock and verify import now succeeds.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write release file: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process exited with error: %v", err)
+	}
+	if _, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Me",
+		MyAddress:  "+15550001111",
+		SinceMS:    -1,
+	}).ImportFromDBContext(context.Background(), store); err != nil {
+		t.Fatalf("ImportFromDBContext after cross-process lock release: %v", err)
 	}
 }
