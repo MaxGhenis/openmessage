@@ -236,6 +236,7 @@ func (s *MessageService) SendText(
 		Operation:          textOperation,
 		LocalMessageID:     localMessageID,
 		TransportRequestID: requestID,
+		ReplyToMessageID:   cmd.ReplyToMessageID,
 		ScheduledFor:       scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
@@ -363,6 +364,7 @@ func (s *MessageService) SendMedia(
 		Operation:          mediaOperation,
 		LocalMessageID:     localMessageID,
 		TransportRequestID: requestID,
+		ReplyToMessageID:   cmd.ReplyToMessageID,
 		ScheduledFor:       scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
@@ -1392,6 +1394,9 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 func mapEnqueueError(op string, err error) error {
 	if errors.Is(err, sqlite.ErrDisplacedConversation) {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
+	}
+	if errors.Is(err, sqlite.ErrInvalidMessage) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidCommand, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }

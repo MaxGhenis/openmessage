@@ -1258,17 +1258,7 @@ func findUnresolvedWhatsAppPlaceholderAliasWith(q sqlQuerier, conversationID str
 			AND conversation_id = ?
 			AND timestamp_ms = ?
 			AND body = ?
-			AND literal_text = 0
-			AND (
-				media_placeholder = 1
-				OR (
-					IFNULL(mime_type, '') = ''
-					AND IFNULL(decryption_key, '') = ''
-					AND IFNULL(transcript, '') = ''
-				)
-			)
 			AND IFNULL(media_id, '') = ''
-			AND IFNULL(reactions, '') = ''
 			AND IFNULL(source_id, '') <> ?
 		ORDER BY media_placeholder DESC, message_id ASC
 	`
@@ -1281,60 +1271,56 @@ func findUnresolvedWhatsAppPlaceholderAliasWith(q sqlQuerier, conversationID str
 	if err != nil {
 		return nil, err
 	}
-	var allUnmarked []*Message
-	var allMarked []*Message
-	for _, candidate := range messages {
-		if candidate == nil {
-			continue
-		}
-		if candidate.MediaPlaceholder {
-			allMarked = append(allMarked, candidate)
-		} else {
-			allUnmarked = append(allUnmarked, candidate)
-		}
-	}
-	uniqueCandidate := func(list []*Message) *Message {
-		if len(list) == 1 {
-			return list[0]
-		}
-		return nil
-	}
-	if !filterSender {
-		if len(allMarked) > 0 {
-			return uniqueCandidate(allMarked), nil
-		}
-		return uniqueCandidate(allUnmarked), nil
-	}
-	var markedMatched []*Message
-	var unmarkedMatched []*Message
-	for _, candidate := range messages {
-		if candidate == nil {
-			continue
+	// Count main's full candidate set before applying reaction, literal,
+	// marked, or sender filters so pre-upgrade unmarked multi-sender buckets
+	// never narrow down to a single row and delete a real text message.
+	totalMainCandidates := len(messages)
+	matchesSender := func(candidate *Message) bool {
+		if !filterSender {
+			return true
 		}
 		if candidate.IsFromMe != isFromMe {
-			continue
+			return false
 		}
 		candidateSender := normalizeWhatsAppPlaceholderSender(candidate.SenderNumber)
-		if !isFromMe && candidateSender != normalizedSender {
+		if !isFromMe {
+			return candidateSender == normalizedSender
+		}
+		return normalizedSender == "" || candidateSender == "" || candidateSender == normalizedSender
+	}
+	isEligibleBase := func(candidate *Message) bool {
+		return !candidate.LiteralText && strings.TrimSpace(candidate.Reactions) == ""
+	}
+	isEligibleUnmarked := func(candidate *Message) bool {
+		return isEligibleBase(candidate) &&
+			strings.TrimSpace(candidate.MimeType) == "" &&
+			strings.TrimSpace(candidate.DecryptionKey) == "" &&
+			strings.TrimSpace(candidate.Transcript) == ""
+	}
+
+	var markedMatchedAll []*Message
+	var markedMatchedEligible []*Message
+	for _, candidate := range messages {
+		if candidate == nil || !candidate.MediaPlaceholder || !matchesSender(candidate) {
 			continue
 		}
-		if isFromMe && normalizedSender != "" && candidateSender != "" && candidateSender != normalizedSender {
-			continue
-		}
-		if candidate.MediaPlaceholder {
-			markedMatched = append(markedMatched, candidate)
-		} else {
-			unmarkedMatched = append(unmarkedMatched, candidate)
+		markedMatchedAll = append(markedMatchedAll, candidate)
+		if isEligibleBase(candidate) {
+			markedMatchedEligible = append(markedMatchedEligible, candidate)
 		}
 	}
-	if len(markedMatched) > 0 {
-		return uniqueCandidate(markedMatched), nil
+	if len(markedMatchedAll) > 0 {
+		if len(markedMatchedAll) == 1 && len(markedMatchedEligible) == 1 {
+			return markedMatchedEligible[0], nil
+		}
+		return nil, nil
 	}
-	// Preserve main's ambiguity safety for pre-upgrade unmarked rows: only
-	// match an unmarked row when exactly one unmarked candidate exists across
-	// all senders in that timestamp bucket.
-	if len(allUnmarked) == 1 {
-		return uniqueCandidate(unmarkedMatched), nil
+	if totalMainCandidates != 1 {
+		return nil, nil
+	}
+	candidate := messages[0]
+	if candidate != nil && !candidate.MediaPlaceholder && matchesSender(candidate) && isEligibleUnmarked(candidate) {
+		return candidate, nil
 	}
 	return nil, nil
 }

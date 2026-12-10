@@ -64,6 +64,7 @@ type NewOutboxItem struct {
 	LocalMessageID      string
 	TransportRequestID  string
 	SendAgainOfOutboxID string
+	ReplyToMessageID    string
 	ScheduledFor        time.Time
 	ScheduledForMS      int64
 }
@@ -672,7 +673,49 @@ func (r *OutboxRepository) enqueue(
 		}
 	}
 	if disposition == EnqueueInserted && message != nil {
-		if err := r.insertOutgoingMessage(ctx, tx, item, *message, nowMS); err != nil {
+		msgToInsert := *message
+		if replyTargetID := strings.TrimSpace(item.ReplyToMessageID); replyTargetID != "" {
+			var (
+				replyAccountID      string
+				replyConversationID string
+				replyRemoteID       string
+			)
+			err := tx.QueryRowContext(ctx, `
+				SELECT account_id, conversation_id, remote_message_id
+				FROM messages
+				WHERE message_id = ?
+			`, replyTargetID).Scan(&replyAccountID, &replyConversationID, &replyRemoteID)
+			switch {
+			case err == nil:
+				if replyAccountID != item.AccountID || replyConversationID != item.ConversationID {
+					return OutboxItem{}, "", fmt.Errorf(
+						"enqueue outbox item %q: %w: reply target %q is outside conversation %q",
+						item.OutboxID,
+						ErrInvalidMessage,
+						replyTargetID,
+						item.ConversationID,
+					)
+				}
+				msgToInsert.ReplyToRemoteID = &replyRemoteID
+			case errors.Is(err, sql.ErrNoRows):
+				if msgToInsert.ReplyToRemoteID == nil {
+					return OutboxItem{}, "", fmt.Errorf(
+						"enqueue outbox item %q: %w: reply target %q not found",
+						item.OutboxID,
+						ErrNotFound,
+						replyTargetID,
+					)
+				}
+			default:
+				return OutboxItem{}, "", fmt.Errorf(
+					"enqueue outbox item %q: read reply target %q: %w",
+					item.OutboxID,
+					replyTargetID,
+					err,
+				)
+			}
+		}
+		if err := r.insertOutgoingMessage(ctx, tx, item, msgToInsert, nowMS); err != nil {
 			return OutboxItem{}, "", err
 		}
 	}

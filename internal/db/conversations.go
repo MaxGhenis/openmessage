@@ -784,13 +784,13 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 			snapshot.UnreadCount = 0
 		}
 		hasLock := existing.KeepArchived || existing.RestrictedFolder
-		if (!isStale || hasLock) && snapshot.FolderStatusKnown {
+		lockUS := existing.FolderLockUS
+		if hasLock && lockUS == 0 {
+			lockUS = existingLastUS
+		}
+		if snapshot.FolderStatusKnown && ((!hasLock && !isStale) || (hasLock && snapshotLastUS >= lockUS)) {
 			nextKeep := targetKeepArchived
 			nextRestricted := targetRestricted
-			lockUS := existing.FolderLockUS
-			if hasLock && lockUS == 0 {
-				lockUS = existingLastUS
-			}
 			nextFolderLockUS := lockUS
 			newerThanLock := !hasLock || snapshotLastUS > lockUS
 			if !newerThanLock {
