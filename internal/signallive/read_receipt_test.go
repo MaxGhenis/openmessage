@@ -12,6 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -489,4 +490,76 @@ func TestIsRateLimitErrorAvoidsPhoneNumberFalsePositives(t *testing.T) {
 			t.Fatalf("IsRateLimitError(%q) = false, want true", msg)
 		}
 	}
+}
+
+func TestSendReadReceiptRequestContextPreBatchTrackingAndSealedProgress(t *testing.T) {
+	const (
+		account   = "+15550000001"
+		peerACI   = "b2b98e48-2222-4000-a000-000000000002"
+		groupConv = "signal-group:group-prebatch"
+	)
+	idA := v2keys.SignalIncomingSourceID(groupConv, peerACI, 1700000000100)
+
+	t.Run("contact refresh during pre-batch setup marks progress tracked and stops on cancel", func(t *testing.T) {
+		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		ctx, cancel := context.WithCancel(context.Background())
+		progress := &bridge.ReadReceiptProgress{}
+		ctx = bridge.WithReadReceiptProgress(ctx, progress)
+
+		var methods []string
+		installDaemonCallForTest(b, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			methods = append(methods, method)
+			if method == "listContacts" {
+				// Simulate transport timeout sealing and canceling while resolving ACIs.
+				cancel()
+				return nil, context.Canceled
+			}
+			return nil, nil
+		})
+
+		err := b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
+		})
+		if err == nil || !IsSendNotDispatchedError(err) {
+			t.Fatalf("err = %v, want IsSendNotDispatchedError", err)
+		}
+		if !reflect.DeepEqual(methods, []string{"listContacts"}) {
+			t.Fatalf("methods = %v, want [listContacts] (must not call sendReceipt)", methods)
+		}
+		wrapped := progress.SealAndWrapError(errors.New("timeout"))
+		var partial *bridge.PartialReadReceiptError
+		if !errors.As(wrapped, &partial) || !partial.TrackedReadReceiptProgress() {
+			t.Fatalf("wrapped = %#v, want PartialReadReceiptError with TrackedReadReceiptProgress=true", wrapped)
+		}
+		if len(partial.DispatchedReadTargetIDs()) != 0 || len(partial.UncertainReadTargetIDs()) != 0 || len(partial.UnsupportedReadTargetIDs()) != 0 {
+			t.Fatalf("partial IDs = %+v, want all empty", partial)
+		}
+	})
+
+	t.Run("sealed progress refuses new batch before sendReceipt RPC", func(t *testing.T) {
+		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		progress := &bridge.ReadReceiptProgress{}
+		ctx := bridge.WithReadReceiptProgress(context.Background(), progress)
+
+		sendCalls := 0
+		installDaemonCallForTest(b, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			if method == "listContacts" {
+				// Seal right after BeginTracking / before BeginBatch without canceling ctx.
+				_ = progress.SealAndWrapError(errors.New("sealed at deadline"))
+				return json.RawMessage("[]"), nil
+			}
+			sendCalls++
+			return nil, nil
+		})
+
+		err := b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
+		})
+		if err == nil || !IsSendNotDispatchedError(err) {
+			t.Fatalf("err = %v, want IsSendNotDispatchedError", err)
+		}
+		if sendCalls != 0 {
+			t.Fatalf("sendCalls = %d, want 0 after progress was sealed", sendCalls)
+		}
+	})
 }

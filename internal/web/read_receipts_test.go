@@ -2426,3 +2426,59 @@ func TestMergeUnreadBatchesKeepsOlderMaxTSFloorWhenNewerBatchHasSmallerMaxTS(t *
 		t.Fatalf("higher MaxTS with lower floor = %d, want %d", got.BackdatedFloorRowID, lowerFloorAtHigherTS)
 	}
 }
+
+func TestLatestGoogleReadTargetSelectsNewestByTimestampThenSequence(t *testing.T) {
+	t.Parallel()
+
+	targets := []*db.Message{
+		{MessageID: "msg-a", TimestampMS: 1100},
+		{MessageID: "msg-f", TimestampMS: 2000},
+		{MessageID: "msg-x", TimestampMS: 1050},
+	}
+	rowIDs := map[string]int64{
+		"msg-a": 1024,
+		"msg-f": 2048,
+		"msg-x": 3072, // delayed older timestamp stored last with highest sequence
+	}
+	if got := latestGoogleReadTarget(targets, rowIDs, ""); got != "msg-f" {
+		t.Fatalf("latestGoogleReadTarget(delayed X after F) = %q, want msg-f", got)
+	}
+
+	// Tie on TimestampMS picks higher sequence rather than slice order.
+	tiedTargets := []*db.Message{
+		{MessageID: "msg-high-seq", TimestampMS: 2000},
+		{MessageID: "msg-low-seq", TimestampMS: 2000},
+	}
+	tiedRows := map[string]int64{
+		"msg-high-seq": 4096,
+		"msg-low-seq":  1024,
+	}
+	if got := latestGoogleReadTarget(tiedTargets, tiedRows, ""); got != "msg-high-seq" {
+		t.Fatalf("latestGoogleReadTarget(tied ts) = %q, want msg-high-seq", got)
+	}
+
+	// Verify mergeUnreadBatches + prepareAction picks msg-f (2000), not delayed msg-x (1050).
+	batch1 := &db.UnreadReceiptBatch{
+		Conversation: &db.Conversation{ConversationID: "google-conv", SourcePlatform: "sms"},
+		Targets: []*db.Message{
+			{MessageID: "msg-a", TimestampMS: 1100},
+			{MessageID: "msg-f", TimestampMS: 2000},
+		},
+		TargetRowIDs: map[string]int64{"msg-a": 1024, "msg-f": 2048},
+		MaxTS:        2000,
+	}
+	batch2 := &db.UnreadReceiptBatch{
+		Conversation: &db.Conversation{ConversationID: "google-conv", SourcePlatform: "sms"},
+		Targets: []*db.Message{
+			{MessageID: "msg-x", TimestampMS: 1050},
+		},
+		TargetRowIDs: map[string]int64{"msg-x": 3072},
+		MaxTS:        1050,
+	}
+	merged := mergeUnreadBatches(batch1, batch2)
+	d := &readReceiptDispatcher{}
+	action := d.prepareAction("google-conv", merged, true)
+	if action.kind != readActionAsync || action.platform != "google" || action.googleMsgID != "msg-f" {
+		t.Fatalf("prepareAction(merged) = %+v, want googleMsgID=msg-f", action)
+	}
+}

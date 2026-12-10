@@ -3668,6 +3668,10 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 }
 
 func (b *Bridge) resolveContactAddress(value string) string {
+	return b.resolveContactAddressContext(context.Background(), value)
+}
+
+func (b *Bridge) resolveContactAddressContext(ctx context.Context, value string) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
 		return ""
@@ -3681,7 +3685,13 @@ func (b *Bridge) resolveContactAddress(value string) string {
 	if resolved != "" {
 		return resolved
 	}
-	b.refreshContacts("")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return value
+	}
+	_ = b.refreshContactsContext(ctx, "")
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if resolved = normalizeSignalAddress(b.contactByACI[value]); resolved != "" {

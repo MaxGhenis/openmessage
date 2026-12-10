@@ -1117,13 +1117,11 @@ func (s *MessageService) dispatchReadBatch(ctx context.Context, outboxLeases []s
 	if sendErr != nil {
 		postGen, postGenErr := s.outbox.GetReadReceiptPauseGeneration(mutationCtx)
 		if !s.isReadReceiptsEnabled() || (initialGenErr == nil && postGenErr == nil && postGen != initialPauseGen) {
-			if len(calledItems) > 1 {
-				if isolated, err := s.settlePartialReadBatch(mutationCtx, calledItems, targets, sendErr, true); isolated {
-					if err != nil {
-						preCallErrs = append(preCallErrs, err)
-					}
-					return errors.Join(preCallErrs...)
+			if isolated, err := s.settlePartialReadBatch(mutationCtx, calledItems, targets, sendErr, true); isolated {
+				if err != nil {
+					preCallErrs = append(preCallErrs, err)
 				}
+				return errors.Join(preCallErrs...)
 			}
 			for _, item := range calledItems {
 				if e := s.rejectPausedReadItem(mutationCtx, item, sendErr); e != nil {
@@ -1132,13 +1130,11 @@ func (s *MessageService) dispatchReadBatch(ctx context.Context, outboxLeases []s
 			}
 			return errors.Join(preCallErrs...)
 		}
-		if len(calledItems) > 1 {
-			if isolated, err := s.settlePartialUnsupportedReadBatch(mutationCtx, calledItems, targets, sendErr); isolated {
-				if err != nil {
-					preCallErrs = append(preCallErrs, err)
-				}
-				return errors.Join(preCallErrs...)
+		if isolated, err := s.settlePartialUnsupportedReadBatch(mutationCtx, calledItems, targets, sendErr); isolated {
+			if err != nil {
+				preCallErrs = append(preCallErrs, err)
 			}
+			return errors.Join(preCallErrs...)
 		}
 		for _, item := range calledItems {
 			if e := s.recordSendError(mutationCtx, item, sendErr, readOperation); e != nil {
@@ -1213,6 +1209,10 @@ type uncertainReadTargetsError interface {
 	UncertainReadTargetIDs() []string
 }
 
+type trackedReadProgressError interface {
+	TrackedReadReceiptProgress() bool
+}
+
 func readTargetIDSet(ids []string) map[string]struct{} {
 	if len(ids) == 0 {
 		return nil
@@ -1275,11 +1275,13 @@ func (s *MessageService) settlePartialReadBatch(
 	if hasUncertainContract {
 		uncertainSet = readTargetIDSet(uncertainPartial.UncertainReadTargetIDs())
 	}
+	var trackedPartial trackedReadProgressError
+	hasTrackedProgress := errors.As(sendErr, &trackedPartial) && trackedPartial.TrackedReadReceiptProgress()
 
 	matchedUnsupported := anyReadTargetInSet(calledItems, targets, unsupportedSet)
 	matchedDispatched := anyReadTargetInSet(calledItems, targets, dispatchedSet)
 	matchedUncertain := anyReadTargetInSet(calledItems, targets, uncertainSet)
-	if !matchedUnsupported && !matchedDispatched && !matchedUncertain {
+	if !matchedUnsupported && !matchedDispatched && !matchedUncertain && !hasTrackedProgress {
 		return false, nil
 	}
 
@@ -1316,7 +1318,7 @@ func (s *MessageService) settlePartialReadBatch(
 			continue
 		}
 		if paused {
-			if matchedDispatched || hasUncertainContract {
+			if matchedDispatched || hasUncertainContract || hasTrackedProgress {
 				if _, isUncertain := uncertainSet[remoteID]; isUncertain {
 					if e := s.markSendUncertain(ctx, item, "paused", "read_receipts_disabled", sendErr); e != nil {
 						errs = append(errs, e)
@@ -1339,7 +1341,7 @@ func (s *MessageService) settlePartialReadBatch(
 		}
 		if opErr.Class != bridge.FailureUnsupported {
 			itemErr := sendErr
-			if matchedDispatched || hasUncertainContract {
+			if matchedDispatched || hasUncertainContract || hasTrackedProgress {
 				if _, isUncertain := uncertainSet[remoteID]; !isUncertain {
 					itemErr = notDispatchedErr
 				}

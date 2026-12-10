@@ -207,7 +207,15 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 		return errors.New("signal live sync is not connected")
 	}
 	progress := bridge.ReadReceiptProgressFromContext(ctx)
-	batches, unsupported, unsupportedIDs := buildReadReceiptBatches(conversationID, targets, b.resolveContactAddress)
+	if !progress.BeginTracking() {
+		return commandNotDispatchedError("send Signal read receipt", context.DeadlineExceeded, nil)
+	}
+	batches, unsupported, unsupportedIDs := buildReadReceiptBatches(conversationID, targets, func(value string) string {
+		return b.resolveContactAddressContext(ctx, value)
+	})
+	if err := ctx.Err(); err != nil {
+		return commandNotDispatchedError("send Signal read receipt", err, nil)
+	}
 	progress.MarkUnsupported(unsupportedIDs)
 	if len(batches) == 0 {
 		return unsupported
@@ -217,15 +225,19 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 	var dispatchedIDs []string
 	var firstPermanentErr error
 	for i, batch := range batches {
-		if err := ctx.Err(); err != nil {
+		cancelErr := ctx.Err()
+		if cancelErr == nil && !progress.BeginBatch(batch.remoteIDs) {
+			cancelErr = context.DeadlineExceeded
+		}
+		if cancelErr != nil {
 			if dispatched > 0 {
 				return &PartialReadReceiptSendError{
-					Cause:          commandError("send Signal read receipt", err, nil),
+					Cause:          commandError("send Signal read receipt", cancelErr, nil),
 					DispatchedIDs:  append([]string(nil), dispatchedIDs...),
 					UnsupportedIDs: append([]string(nil), unsupportedIDs...),
 				}
 			}
-			gateErr := commandNotDispatchedError("send Signal read receipt", err, nil)
+			gateErr := commandNotDispatchedError("send Signal read receipt", cancelErr, nil)
 			if len(unsupportedIDs) > 0 {
 				return &PartialReadReceiptSendError{
 					Cause:          gateErr,
@@ -241,7 +253,6 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 			"targetTimestamp": batch.timestamps,
 			"type":            "read",
 		}
-		progress.BeginBatch(batch.remoteIDs)
 		if cmd := b.callDaemonCommandContext(ctx, "send Signal read receipt", "sendReceipt", params); cmd != nil {
 			if IsPermanentRecipientError(cmd) && (dispatched > 0 || i < len(batches)-1 || unsupported != nil) {
 				progress.FinishBatchUnsupported()

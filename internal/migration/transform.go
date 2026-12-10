@@ -759,6 +759,9 @@ func writeHistory(
 				continue
 			}
 			sort.Slice(msgs, func(i, j int) bool {
+				if dataset.hasIngestSeq && msgs[i].IngestSeq != msgs[j].IngestSeq {
+					return msgs[i].IngestSeq > msgs[j].IngestSeq
+				}
 				if msgs[i].TimestampMS != msgs[j].TimestampMS {
 					return msgs[i].TimestampMS > msgs[j].TimestampMS
 				}
@@ -865,6 +868,9 @@ func writeHistory(
 		})
 	}
 	sort.Slice(planned, func(i, j int) bool {
+		if dataset.hasIngestSeq && planned[i].legacy.IngestSeq != planned[j].legacy.IngestSeq {
+			return planned[i].legacy.IngestSeq < planned[j].legacy.IngestSeq
+		}
 		if planned[i].legacy.TimestampMS != planned[j].legacy.TimestampMS {
 			return planned[i].legacy.TimestampMS < planned[j].legacy.TimestampMS
 		}
@@ -1029,14 +1035,19 @@ func writeReadCursors(
 	report *Report,
 ) error {
 	type messagePosition struct {
-		ID string
-		At int64
+		ID        string
+		At        int64
+		IngestSeq int64
 	}
 	byConversation := map[string][]messagePosition{}
 	for _, expected := range state.expectedHistory {
 		byConversation[expected.Legacy.ConversationID] = append(
 			byConversation[expected.Legacy.ConversationID],
-			messagePosition{ID: expected.V2ID, At: expected.Legacy.TimestampMS},
+			messagePosition{
+				ID:        expected.V2ID,
+				At:        expected.Legacy.TimestampMS,
+				IngestSeq: expected.Legacy.IngestSeq,
+			},
 		)
 	}
 	ids := make([]string, 0, len(state.conversations))
@@ -1053,6 +1064,9 @@ func writeReadCursors(
 		conversation := state.conversations[legacyID]
 		positions := byConversation[legacyID]
 		sort.Slice(positions, func(i, j int) bool {
+			if dataset.hasIngestSeq && positions[i].IngestSeq != positions[j].IngestSeq {
+				return positions[i].IngestSeq < positions[j].IngestSeq
+			}
 			if positions[i].At != positions[j].At {
 				return positions[i].At < positions[j].At
 			}
@@ -1083,8 +1097,8 @@ func writeReadCursors(
 			conversation.Account.AccountID+"\x1flocal",
 		)
 		updatedAt := state.baseTimestampMS
-		if len(positions) > 0 {
-			updatedAt = maxInt64(updatedAt, positions[len(positions)-1].At)
+		for _, pos := range positions {
+			updatedAt = maxInt64(updatedAt, pos.At)
 		}
 		plannedCursors = append(plannedCursors, plannedCursor{
 			cursor: sqlite.ReadCursor{

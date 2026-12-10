@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1265,6 +1266,157 @@ func TestSignalPartialAndTimeoutBatchLeavesUntriedNotDispatched(t *testing.T) {
 			t.Fatalf("untried item state = %s, want %s", got, OutboxNotDispatched)
 		}
 		hung.open()
+		waitForStillRunning(t, svc, 0)
+	})
+
+	t.Run("timeout_before_first_batch_with_tracking_leaves_all_not_dispatched", func(t *testing.T) {
+		for _, targetCount := range []int{1, 3} {
+			c := newBoundClock(messagingTestTime, testTextBound)
+			st := openMessagingTestStore(t, c.Now())
+			seedDispatchDevice(t, st, "device-r9-pre", c.Now())
+			id := "identity-r9-pre"
+			seedDispatchIdentity(t, st, id, "+15553334444", c.Now())
+
+			targetIDs := make([]string, 0, targetCount)
+			for i := 0; i < targetCount; i++ {
+				suffix := string(rune('a' + i))
+				m := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+					MessageID: "m-r9-pre-" + suffix, ConversationID: "conversation-1", AccountID: "account-1",
+					RemoteMessageID: "remote-r9-pre-" + suffix, SenderIdentityID: &id,
+					Direction: sqlite.MessageDirectionIncoming, Body: suffix, State: sqlite.MessageStateActive,
+					OccurredAtMS: c.Now().Add(-time.Duration(targetCount-i) * time.Minute).UnixMilli(),
+				})
+				targetIDs = append(targetIDs, m.MessageID)
+			}
+
+			hung := newGate()
+			hung.onEnter = func() {
+				c.Advance(defaultTransportCallTimeout + time.Second)
+				c.expire()
+			}
+			t.Cleanup(hung.open)
+
+			var calls atomic.Int32
+			reg := newScriptedRegistry("r9-pre", &scriptedTextSender{})
+			reg.setReadReceiptSender(funcReadReceiptSender{
+				fn: func(ctx context.Context, _ bridge.ReadReceiptRequest) error {
+					if calls.Add(1) == 1 {
+						progress := bridge.ReadReceiptProgressFromContext(ctx)
+						if !progress.BeginTracking() {
+							return errors.New("unexpectedly sealed")
+						}
+						// Simulate timeout during pre-batch contact resolution (0 BeginBatch calls).
+						hung.block()
+						return nil
+					}
+					return nil
+				},
+			})
+			reg.setAvailable(true)
+			svc := withTestTransportBounds(newMessagingTestService(t, st, reg, c))
+
+			subs, err := svc.MarkReadBatch(context.Background(), MarkReadBatchCommand{
+				CommonCommand:    testCommonCommand("r9-pre-" + string(rune('0'+targetCount))),
+				DeviceID:         "device-r9-pre",
+				TargetMessageIDs: targetIDs,
+				ReadAt:           c.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dispatchWithin(t, svc, context.Background(), 10, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			for i, sub := range subs {
+				if got := mustDelivery(t, svc, sub.OutboxID).State; got != OutboxNotDispatched {
+					t.Fatalf("count=%d item[%d] state = %s, want %s", targetCount, i, got, OutboxNotDispatched)
+				}
+			}
+			hung.open()
+			waitForStillRunning(t, svc, 0)
+
+			// Advance past retry backoff and verify every item dispatches and confirms cleanly.
+			c.Advance(2 * time.Minute)
+			if _, err := dispatchWithin(t, svc, context.Background(), 10, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			for i, sub := range subs {
+				if got := mustDelivery(t, svc, sub.OutboxID).State; got != OutboxConfirmed {
+					t.Fatalf("count=%d retried item[%d] state = %s, want %s", targetCount, i, got, OutboxConfirmed)
+				}
+			}
+		}
+	})
+
+	t.Run("transport_bound_timeout_seals_progress_before_cancel_and_blocks_new_batch", func(t *testing.T) {
+		c := newBoundClock(messagingTestTime, testTextBound)
+		st := openMessagingTestStore(t, c.Now())
+		seedDispatchDevice(t, st, "device-r9-seal", c.Now())
+		id := "identity-r9-seal"
+		seedDispatchIdentity(t, st, id, "+15553334444", c.Now())
+
+		mA := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+			MessageID: "m-r9-seal-a", ConversationID: "conversation-1", AccountID: "account-1",
+			RemoteMessageID: "remote-r9-seal-a", SenderIdentityID: &id,
+			Direction: sqlite.MessageDirectionIncoming, Body: "a", State: sqlite.MessageStateActive,
+			OccurredAtMS: c.Now().Add(-2 * time.Minute).UnixMilli(),
+		})
+		mB := mustProjectDispatchMessage(t, st, c, sqlite.Message{
+			MessageID: "m-r9-seal-b", ConversationID: "conversation-1", AccountID: "account-1",
+			RemoteMessageID: "remote-r9-seal-b", SenderIdentityID: &id,
+			Direction: sqlite.MessageDirectionIncoming, Body: "b", State: sqlite.MessageStateActive,
+			OccurredAtMS: c.Now().Add(-1 * time.Minute).UnixMilli(),
+		})
+
+		hung := newGate()
+		hung.onEnter = func() {
+			c.Advance(defaultTransportCallTimeout + time.Second)
+			c.expire()
+		}
+		t.Cleanup(hung.open)
+
+		var calls atomic.Int32
+		bStartedAfterSeal := make(chan bool, 1)
+		reg := newScriptedRegistry("r9-seal", &scriptedTextSender{})
+		reg.setReadReceiptSender(funcReadReceiptSender{
+			fn: func(ctx context.Context, _ bridge.ReadReceiptRequest) error {
+				if calls.Add(1) == 1 {
+					progress := bridge.ReadReceiptProgressFromContext(ctx)
+					progress.BeginBatch([]string{"remote-r9-seal-a"})
+					progress.FinishBatchDispatched()
+					// Pause right before BeginBatch(B) until callTransport hits timeout & cancels ctx.
+					hung.block()
+					bStartedAfterSeal <- progress.BeginBatch([]string{"remote-r9-seal-b"})
+					return nil
+				}
+				return nil
+			},
+		})
+		reg.setAvailable(true)
+		svc := withTestTransportBounds(newMessagingTestService(t, st, reg, c))
+
+		subs, err := svc.MarkReadBatch(context.Background(), MarkReadBatchCommand{
+			CommonCommand:    testCommonCommand("r9-seal"),
+			DeviceID:         "device-r9-seal",
+			TargetMessageIDs: []string{mA.MessageID, mB.MessageID},
+			ReadAt:           c.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dispatchWithin(t, svc, context.Background(), 10, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustDelivery(t, svc, subs[0].OutboxID).State; got != OutboxConfirmed {
+			t.Fatalf("dispatched item A state = %s, want %s", got, OutboxConfirmed)
+		}
+		if got := mustDelivery(t, svc, subs[1].OutboxID).State; got != OutboxNotDispatched {
+			t.Fatalf("untried item B state = %s, want %s", got, OutboxNotDispatched)
+		}
+		hung.open()
+		if started := <-bStartedAfterSeal; started {
+			t.Fatal("BeginBatch(B) returned true after callTransport timeout sealed progress")
+		}
 		waitForStillRunning(t, svc, 0)
 	})
 }

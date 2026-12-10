@@ -1360,3 +1360,69 @@ func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
 		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
 	}
 }
+
+func TestTransformWithIngestSeqPlacesReadCursorBeforeDelayedUnread(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	const convID = "signal:+16505550444"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Delayed Peer", SourcePlatform: "signal", UnreadCount: 1,
+		Participants: `[{"name":"Delayed Peer","number":"+16505550444"}]`, LastMessageTS: fixtureBaseMS + 1_000,
+	}))
+	// Outgoing reply stored first at ts=1000, followed by delayed incoming arrival at ts=900.
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:reply-1000", ConversationID: convID,
+		Body: "reply", TimestampMS: fixtureBaseMS + 1_000, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000000900", ConversationID: convID,
+		SenderNumber: "+16505550444", Body: "delayed incoming",
+		TimestampMS: fixtureBaseMS + 900, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+
+	v2ConvID := v2keys.DeriveID("conversation", "signal-primary", convID)
+	v2DeviceID := v2keys.DeriveID("device", "signal-primary", "signal-primary\x1flocal")
+	replyV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1freply-1000")
+	delayedV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1f1700000000900")
+
+	cursor, err := v2.GetReadCursor(v2DeviceID, v2ConvID)
+	mustNoError(t, err)
+	if cursor.LastReadMessageID == nil || *cursor.LastReadMessageID != replyV2ID {
+		t.Fatalf("LastReadMessageID = %v, want %s (reply)", cursor.LastReadMessageID, replyV2ID)
+	}
+	if cursor.LastReadAtMS != fixtureBaseMS+1_000 {
+		t.Fatalf("LastReadAtMS = %d, want %d", cursor.LastReadAtMS, fixtureBaseMS+1_000)
+	}
+
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	mustNoError(t, err)
+	rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{replyV2ID, delayedV2ID})
+	mustNoError(t, err)
+	if cursor.LastReadRowID != rowIDs[replyV2ID] {
+		t.Fatalf("LastReadRowID = %d, want %d (reply)", cursor.LastReadRowID, rowIDs[replyV2ID])
+	}
+	if rowIDs[delayedV2ID] <= cursor.LastReadRowID {
+		t.Fatalf("delayed rowid %d <= cursor LastReadRowID %d (v2 selector would skip delayed unread)", rowIDs[delayedV2ID], cursor.LastReadRowID)
+	}
+}

@@ -54,6 +54,7 @@ type legacyMessage struct {
 	TranscriptModel string
 	FromHistorySync bool
 	Edited          bool
+	IngestSeq       int64
 }
 
 type legacyContact struct {
@@ -88,6 +89,7 @@ type legacyDataset struct {
 	conversations      []legacyConversation
 	messages           []legacyMessage
 	hasFromHistorySync bool
+	hasIngestSeq       bool
 	contacts           []legacyContact
 	unified            []legacyUnifiedContact
 	scheduled          []legacyScheduledMessage
@@ -260,6 +262,11 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
 	}
+	ingestSeqExpr := "0"
+	if msgCols["ingest_seq"] {
+		dataset.hasIngestSeq = true
+		ingestSeqExpr = "(CASE WHEN COALESCE(ingest_seq, 0) > 0 THEN ingest_seq ELSE (rowid << 10) END)"
+	}
 
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
 	// columns the clean-slate schema treats as non-null (observed: SMS rows with
@@ -274,7 +281,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
-		       `+fromHistoryExpr+`, `+editedExpr+`
+		       `+fromHistoryExpr+`, `+editedExpr+`, `+ingestSeqExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -288,7 +295,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel, &row.FromHistorySync, &row.Edited,
+			&row.TranscriptModel, &row.FromHistorySync, &row.Edited, &row.IngestSeq,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)

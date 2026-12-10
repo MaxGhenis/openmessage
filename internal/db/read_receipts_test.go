@@ -1181,7 +1181,11 @@ func TestRound5DBReadReceiptFixes(t *testing.T) {
 		go func() {
 			errCh <- s1.ensureMessageIngestSeq(true, true)
 		}()
-		<-enteredBegin
+		select {
+		case <-enteredBegin:
+		case earlyErr := <-errCh:
+			t.Fatalf("ensureMessageIngestSeq returned before entering tx begin: %v", earlyErr)
+		}
 		s1.onEnsureMessageIngestSeqBeforeBegin = nil
 
 		select {

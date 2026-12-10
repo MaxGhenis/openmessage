@@ -11,6 +11,8 @@ type readReceiptProgressKey struct{}
 // read receipt request so outer transport timeouts retain partial certainty.
 type ReadReceiptProgress struct {
 	mu          sync.Mutex
+	tracked     bool
+	sealed      bool
 	dispatched  []string
 	uncertain   []string
 	unsupported []string
@@ -24,6 +26,7 @@ type PartialReadReceiptError struct {
 	DispatchedIDs  []string
 	UncertainIDs   []string
 	UnsupportedIDs []string
+	Tracked        bool
 }
 
 func (e *PartialReadReceiptError) Error() string {
@@ -64,6 +67,12 @@ func (e *PartialReadReceiptError) UnsupportedReadTargetIDs() []string {
 	return append([]string(nil), e.UnsupportedIDs...)
 }
 
+// TrackedReadReceiptProgress reports whether the transport began tracking
+// per-batch progress before failure or abandonment.
+func (e *PartialReadReceiptError) TrackedReadReceiptProgress() bool {
+	return e != nil && (e.Tracked || len(e.DispatchedIDs) > 0 || len(e.UncertainIDs) > 0 || len(e.UnsupportedIDs) > 0)
+}
+
 // WithReadReceiptProgress attaches progress to ctx for multi-batch read receipt transports.
 func WithReadReceiptProgress(ctx context.Context, progress *ReadReceiptProgress) context.Context {
 	if ctx == nil || progress == nil {
@@ -81,6 +90,21 @@ func ReadReceiptProgressFromContext(ctx context.Context) *ReadReceiptProgress {
 	return progress
 }
 
+// BeginTracking records that the transport began preparing/tracking read
+// receipt batches. It returns false if progress has already been sealed.
+func (p *ReadReceiptProgress) BeginTracking() bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sealed {
+		return false
+	}
+	p.tracked = true
+	return true
+}
+
 // MarkUnsupported records remote target IDs known to be permanently unsupported.
 func (p *ReadReceiptProgress) MarkUnsupported(ids []string) {
 	if p == nil || len(ids) == 0 {
@@ -88,17 +112,27 @@ func (p *ReadReceiptProgress) MarkUnsupported(ids []string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return
+	}
+	p.tracked = true
 	p.unsupported = append(p.unsupported, ids...)
 }
 
-// BeginBatch marks ids as the currently in-flight recipient batch.
-func (p *ReadReceiptProgress) BeginBatch(ids []string) {
+// BeginBatch marks ids as the currently in-flight recipient batch. It returns
+// false if progress has already been sealed so callers must not start a new RPC.
+func (p *ReadReceiptProgress) BeginBatch(ids []string) bool {
 	if p == nil {
-		return
+		return true
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return false
+	}
+	p.tracked = true
 	p.inFlight = append([]string(nil), ids...)
+	return true
 }
 
 // FinishBatchDispatched promotes the current in-flight batch to dispatched.
@@ -108,6 +142,9 @@ func (p *ReadReceiptProgress) FinishBatchDispatched() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return
+	}
 	if len(p.inFlight) > 0 {
 		p.dispatched = append(p.dispatched, p.inFlight...)
 		p.inFlight = nil
@@ -121,6 +158,9 @@ func (p *ReadReceiptProgress) FinishBatchUnsupported() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return
+	}
 	if len(p.inFlight) > 0 {
 		p.unsupported = append(p.unsupported, p.inFlight...)
 		p.inFlight = nil
@@ -134,6 +174,9 @@ func (p *ReadReceiptProgress) FinishBatchUncertain() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return
+	}
 	if len(p.inFlight) > 0 {
 		p.uncertain = append(p.uncertain, p.inFlight...)
 		p.inFlight = nil
@@ -147,23 +190,28 @@ func (p *ReadReceiptProgress) FinishBatchNotDispatched() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sealed {
+		return
+	}
 	p.inFlight = nil
 }
 
-// WrapError wraps cause with recorded partial progress when any target was
-// dispatched, in-flight/uncertain, or unsupported.
-func (p *ReadReceiptProgress) WrapError(cause error) error {
+// SealAndWrapError seals progress against new batches and wraps cause with the
+// recorded tracking state and partial batch outcomes.
+func (p *ReadReceiptProgress) SealAndWrapError(cause error) error {
 	if p == nil || cause == nil {
 		return cause
 	}
 	p.mu.Lock()
+	p.sealed = true
+	tracked := p.tracked
 	dispatched := append([]string(nil), p.dispatched...)
 	uncertain := make([]string, 0, len(p.uncertain)+len(p.inFlight))
 	uncertain = append(uncertain, p.uncertain...)
 	uncertain = append(uncertain, p.inFlight...)
 	unsupported := append([]string(nil), p.unsupported...)
 	p.mu.Unlock()
-	if len(dispatched) == 0 && len(uncertain) == 0 && len(unsupported) == 0 {
+	if !tracked && len(dispatched) == 0 && len(uncertain) == 0 && len(unsupported) == 0 {
 		return cause
 	}
 	return &PartialReadReceiptError{
@@ -171,5 +219,12 @@ func (p *ReadReceiptProgress) WrapError(cause error) error {
 		DispatchedIDs:  dispatched,
 		UncertainIDs:   uncertain,
 		UnsupportedIDs: unsupported,
+		Tracked:        tracked,
 	}
+}
+
+// WrapError seals progress and wraps cause with recorded partial progress when
+// tracking started or any target was dispatched, in-flight/uncertain, or unsupported.
+func (p *ReadReceiptProgress) WrapError(cause error) error {
+	return p.SealAndWrapError(cause)
 }

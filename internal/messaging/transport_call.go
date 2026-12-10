@@ -294,8 +294,9 @@ func callTransport[T any](
 	if reason == abandonReasonShutdown {
 		cause := fmt.Errorf("%s: abandoned at shutdown: %w", operation, ctx.Err())
 		if progress := bridge.ReadReceiptProgressFromContext(callCtx); progress != nil {
-			cause = progress.WrapError(cause)
+			cause = progress.SealAndWrapError(cause)
 		}
+		cancel()
 		return zero, bridge.OpError{
 			Class:       bridge.FailureTransient,
 			Operation:   transportTimeoutOperation,
@@ -310,8 +311,9 @@ func callTransport[T any](
 		timeout,
 	)
 	if progress := bridge.ReadReceiptProgressFromContext(callCtx); progress != nil {
-		cause = progress.WrapError(cause)
+		cause = progress.SealAndWrapError(cause)
 	}
+	cancel()
 	return zero, bridge.OpError{
 		Class:       bridge.FailureTransient,
 		Operation:   transportTimeoutOperation,

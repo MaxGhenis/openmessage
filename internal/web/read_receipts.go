@@ -262,7 +262,7 @@ func (d *readReceiptDispatcher) prepareAction(conversationID string, batch *db.U
 	platform := resolveReadReceiptPlatform(conversationID, batch.Conversation)
 	switch platform {
 	case "google":
-		msgID := latestGoogleReadTarget(batch.Targets, batch.FallbackGoogleTargetID)
+		msgID := latestGoogleReadTarget(batch.Targets, batch.TargetRowIDs, batch.FallbackGoogleTargetID)
 		if msgID == "" {
 			return preparedReadAction{kind: readActionSyncCursor, ifHasUnreadOrPending: true}
 		}
@@ -312,7 +312,7 @@ func (d *readReceiptDispatcher) shouldReportHeld(conversationID string, batch *d
 	if resolveReadReceiptPlatform(conversationID, batch.Conversation) != "google" {
 		return false
 	}
-	return latestGoogleReadTarget(batch.Targets, batch.FallbackGoogleTargetID) != "" && !d.googleReady()
+	return latestGoogleReadTarget(batch.Targets, batch.TargetRowIDs, batch.FallbackGoogleTargetID) != "" && !d.googleReady()
 }
 
 func (d *readReceiptDispatcher) dispatch(conversationID string, batch *db.UnreadReceiptBatch, sendReceipt bool) {
@@ -904,16 +904,31 @@ func resolveReadReceiptPlatform(conversationID string, convo *db.Conversation) s
 	return "google"
 }
 
-func latestGoogleReadTarget(targets []*db.Message, fallbackID string) string {
-	for i := len(targets) - 1; i >= 0; i-- {
-		msg := targets[i]
+func latestGoogleReadTarget(targets []*db.Message, targetRowIDs map[string]int64, fallbackID string) string {
+	var bestID string
+	var bestTS int64
+	var bestSeq int64
+	found := false
+	for _, msg := range targets {
 		if msg == nil || msg.IsFromMe || msg.FromHistorySync {
 			continue
 		}
 		id := strings.TrimSpace(msg.MessageID)
-		if id != "" && !strings.HasPrefix(id, "tmp_") {
-			return id
+		if id == "" || strings.HasPrefix(id, "tmp_") {
+			continue
 		}
+		seq := targetRowIDs[id]
+		if !found ||
+			msg.TimestampMS > bestTS ||
+			(msg.TimestampMS == bestTS && seq >= bestSeq) {
+			bestID = id
+			bestTS = msg.TimestampMS
+			bestSeq = seq
+			found = true
+		}
+	}
+	if found {
+		return bestID
 	}
 	trimmed := strings.TrimSpace(fallbackID)
 	if trimmed != "" && !strings.HasPrefix(trimmed, "tmp_") {
