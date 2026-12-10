@@ -189,7 +189,7 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 	if err := validateRepairReportPath(reportPath, dataDir, dbPath); err != nil {
 		return err
 	}
-	if _, err := os.Stat(dbPath); err != nil {
+	if err := ensureStoreNotTruncated(dbPath); err != nil {
 		return fmt.Errorf("legacy store %q: %w", dbPath, err)
 	}
 
@@ -297,7 +297,7 @@ func runRepairTmpPlaceholders(logger zerolog.Logger, args []string, stdout, stde
 // opens the store without migrating.
 func openRepairStore(dataDir, process string, apply, skipProbe bool) (*sqlite.Store, string, func(), error) {
 	storePath := filepath.Join(dataDir, "v2", "store.sqlite3")
-	if _, err := os.Stat(storePath); err != nil {
+	if err := ensureStoreNotTruncated(storePath); err != nil {
 		return nil, "", nil, fmt.Errorf("v2 store %q: %w", storePath, err)
 	}
 	var lock *instanceLock
@@ -353,11 +353,13 @@ func backupRepairStore(dataDir, storePath string) (string, error) {
 	return backupDir, nil
 }
 
+var repairNow = time.Now
+
 func createUniqueBackupDir(parentDir string) (string, error) {
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return "", err
 	}
-	stamp := time.Now().UTC().Format("20060102-150405")
+	stamp := repairNow().UTC().Format("20060102-150405")
 	dir := filepath.Join(parentDir, stamp)
 	err := os.Mkdir(dir, 0o700)
 	if err == nil {
@@ -369,9 +371,25 @@ func createUniqueBackupDir(parentDir string) (string, error) {
 	return os.MkdirTemp(parentDir, stamp+"-")
 }
 
+// ensureStoreNotTruncated mirrors compact's preflight guard so SQLite never
+// opens a truncated main file (< 1 page) and deletes a non-empty WAL beside it.
+func ensureStoreNotTruncated(storePath string) error {
+	info, err := os.Stat(storePath)
+	if err != nil {
+		return err
+	}
+	if info.Size() < minSQLiteFileBytes {
+		return errTruncatedStore
+	}
+	return nil
+}
+
 // snapshotRepairStore takes a transactionally consistent SQLite snapshot of
 // storePath inside destDir via VACUUM INTO so WAL checkpoints cannot tear the copy.
 func snapshotRepairStore(storePath, destDir string) error {
+	if err := ensureStoreNotTruncated(storePath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return err
 	}

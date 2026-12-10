@@ -2167,7 +2167,10 @@ func stagePlannedHistoricalRepairPairTx(
 
 // ApplyTmpPlaceholderRepair executes only the exact pairs produced by
 // PlanTmpPlaceholderRepair inside a single transaction, revalidating every
-// planned pair before deleting its placeholder.
+// planned pair before deleting its placeholder. Because an expected_remote item
+// stores no fingerprint of the canonical row seen at planning time, callers
+// must pass a fresh plan from PlanTmpPlaceholderRepair rather than reusing a
+// stale plan across external mutations.
 func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, error) {
 	if len(plan) == 0 {
 		return 0, nil
@@ -2183,15 +2186,24 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 	maxDeletedTSByConv := make(map[string]int64)
 	reservedPlaceholders := make(map[string]bool)
 	reservedCanonicals := make(map[string]bool)
+	reservedExpectedWireByCanonical := make(map[string]string)
 	var toDelete []string
 
 	// Phase 1: apply expected_remote claims first so their canonicals are marked
-	// before historical heuristic checks evaluate ambiguity.
+	// before historical heuristic checks evaluate ambiguity. One wire_tmp_id may
+	// have multiple planned placeholders (e.g. local_message_id and tmp_v2_<wire>).
 	for _, item := range plan {
 		if item.Kind != "expected_remote" || item.WireTmpID == "" {
 			continue
 		}
-		if reservedPlaceholders[item.PlaceholderID] || reservedCanonicals[item.CanonicalID] {
+		if reservedPlaceholders[item.PlaceholderID] {
+			continue
+		}
+		if prevWire := reservedExpectedWireByCanonical[item.CanonicalID]; prevWire != "" {
+			if prevWire != item.WireTmpID {
+				continue
+			}
+		} else if reservedCanonicals[item.CanonicalID] {
 			continue
 		}
 		var aliasExpected, aliasEchoed, aliasMatchKind, aliasConv string
@@ -2227,6 +2239,7 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			continue
 		}
 		reservedCanonicals[item.CanonicalID] = true
+		reservedExpectedWireByCanonical[item.CanonicalID] = item.WireTmpID
 		reservedPlaceholders[item.PlaceholderID] = true
 		deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, item.ConversationID, item.CanonicalID, false, item.PlaceholderID)
 		if derr != nil {

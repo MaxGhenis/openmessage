@@ -2241,3 +2241,82 @@ func TestTmpAliasRound6Fixes(t *testing.T) {
 		t.Fatal("tmp_r6_win must not be deleted when a second matching canonical arrives before apply")
 	}
 }
+
+func TestTmpAliasRound7Fixes(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "conv-r7-dual",
+		Name:           "conv-r7-dual",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UnixMilli()
+	for _, m := range []*Message{
+		{MessageID: "tmp_r7_dual", ConversationID: "conv-r7-dual", Body: "dual single apply", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now, SourcePlatform: "sms"},
+		{MessageID: GoogleV2PlaceholderID("wire-r7-dual"), ConversationID: "conv-r7-dual", Body: "dual single apply", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now, SourcePlatform: "sms"},
+		{MessageID: "canon-r7-dual", ConversationID: "conv-r7-dual", Body: "dual single apply", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: now + 20, SourcePlatform: "sms"},
+		{MessageID: "tmp_r7_conflict", ConversationID: "conv-r7-dual", Body: "dual single apply", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: now + 30, SourcePlatform: "sms"},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+		VALUES
+			('wire-r7-dual', 'tmp_r7_dual', 'canon-r7-dual', 'conv-r7-dual', -1, ?),
+			('wire-r7-conflict', 'tmp_r7_conflict', 'canon-r7-dual', 'conv-r7-dual', -1, ?)
+	`, now, now+30); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 2 {
+		t.Fatalf("PlanTmpPlaceholderRepair len = %d (%+v), want 2 placeholders for wire-r7-dual", len(plan), plan)
+	}
+	for _, item := range plan {
+		if item.WireTmpID != "wire-r7-dual" {
+			t.Fatalf("unexpected plan item wire_tmp_id %q, want wire-r7-dual", item.WireTmpID)
+		}
+	}
+
+	// Include a second wire_tmp_id targeting the same canonical to ensure
+	// ApplyTmpPlaceholderRepair still skips competing wires while applying all
+	// planned placeholders for the winning wire_tmp_id in one call.
+	combinedPlan := append(append([]HistoricalTmpRepairPair{}, plan...), HistoricalTmpRepairPair{
+		ConversationID: "conv-r7-dual",
+		PlaceholderID:  "tmp_r7_conflict",
+		CanonicalID:    "canon-r7-dual",
+		TimestampMS:    now + 30,
+		Kind:           "expected_remote",
+		WireTmpID:      "wire-r7-conflict",
+	})
+	removed, err := store.ApplyTmpPlaceholderRepair(combinedPlan)
+	if err != nil {
+		t.Fatalf("ApplyTmpPlaceholderRepair(combinedPlan) error: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("ApplyTmpPlaceholderRepair(combinedPlan) removed = %d, want 2", removed)
+	}
+	for _, goneID := range []string{"tmp_r7_dual", GoogleV2PlaceholderID("wire-r7-dual")} {
+		if m, _ := store.GetMessageByID(goneID); m != nil {
+			t.Fatalf("placeholder %q should be deleted in single apply: %+v", goneID, m)
+		}
+	}
+	if m, _ := store.GetMessageByID("canon-r7-dual"); m == nil {
+		t.Fatal("canonical canon-r7-dual must remain")
+	}
+	if m, _ := store.GetMessageByID("tmp_r7_conflict"); m == nil {
+		t.Fatal("competing wire placeholder tmp_r7_conflict must not be deleted")
+	}
+}

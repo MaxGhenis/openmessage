@@ -347,6 +347,11 @@ func TestRunRepairTmpPlaceholdersHotWALAndUniqueBackupDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	fixedTime := time.Date(2026, 12, 10, 5, 0, 0, 0, time.UTC)
+	prevNow := repairNow
+	repairNow = func() time.Time { return fixedTime }
+	t.Cleanup(func() { repairNow = prevNow })
+
 	var out1, err1 bytes.Buffer
 	if err := runRepairTmpPlaceholders(zerolog.Nop(), []string{"--apply", "--skip-daemon-probe", "--json"}, &out1, &err1); err != nil {
 		t.Fatalf("first apply failed: %v\n%s", err, err1.String())
@@ -397,4 +402,72 @@ func TestRunRepairTmpPlaceholdersHotWALAndUniqueBackupDirs(t *testing.T) {
 	}
 	checkBackupCount(parsed1.BackupDir, 2)
 	checkBackupCount(parsed2.BackupDir, 3)
+}
+
+func TestRunRepairTruncatedStorePreservesWAL(t *testing.T) {
+	walPayload := []byte("non-empty-wal-sentinel-bytes-must-survive")
+
+	for _, size := range []int64{0, minSQLiteFileBytes - 1} {
+		dataDir := t.TempDir()
+		t.Setenv("OPENMESSAGES_DATA_DIR", dataDir)
+		t.Setenv("OPENMESSAGES_DEMO", "0")
+		t.Setenv("OPENMESSAGES_APP_SANDBOX", "1")
+
+		dbPath := filepath.Join(dataDir, "messages.db")
+		if err := os.WriteFile(dbPath, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dbPath+"-wal", walPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, apply := range []bool{false, true} {
+			var args []string
+			if apply {
+				args = []string{"--apply", "--skip-daemon-probe", "--json"}
+			} else {
+				args = []string{"--json"}
+			}
+			var out, errBuf bytes.Buffer
+			err := runRepairTmpPlaceholders(zerolog.Nop(), args, &out, &errBuf)
+			if !errors.Is(err, errTruncatedStore) {
+				t.Fatalf("size=%d apply=%v: err = %v, want errors.Is(_, errTruncatedStore)", size, apply, err)
+			}
+			gotWAL, rerr := os.ReadFile(dbPath + "-wal")
+			if rerr != nil {
+				t.Fatalf("size=%d apply=%v: WAL missing after truncated check: %v", size, apply, rerr)
+			}
+			if !bytes.Equal(gotWAL, walPayload) {
+				t.Fatalf("size=%d apply=%v: WAL mutated = %q, want %q", size, apply, gotWAL, walPayload)
+			}
+			if entries, derr := os.ReadDir(filepath.Join(dataDir, "repair-backups")); derr == nil && len(entries) > 0 {
+				t.Fatalf("size=%d apply=%v: unexpected backup dirs created: %v", size, apply, entries)
+			}
+		}
+
+		v2Dir := filepath.Join(dataDir, "v2")
+		if err := os.MkdirAll(v2Dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		v2Path := filepath.Join(v2Dir, "store.sqlite3")
+		if err := os.WriteFile(v2Path, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(v2Path+"-wal", walPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, apply := range []bool{false, true} {
+			_, _, _, err := openRepairStore(dataDir, "openmessage repair test", apply, true)
+			if !errors.Is(err, errTruncatedStore) {
+				t.Fatalf("v2 size=%d apply=%v: err = %v, want errors.Is(_, errTruncatedStore)", size, apply, err)
+			}
+			gotWAL, rerr := os.ReadFile(v2Path + "-wal")
+			if rerr != nil {
+				t.Fatalf("v2 size=%d apply=%v: WAL missing: %v", size, apply, rerr)
+			}
+			if !bytes.Equal(gotWAL, walPayload) {
+				t.Fatalf("v2 size=%d apply=%v: WAL mutated = %q, want %q", size, apply, gotWAL, walPayload)
+			}
+		}
+	}
 }

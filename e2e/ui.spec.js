@@ -7747,6 +7747,9 @@ test('late 404 arrival does not override an earlier-dispatched latest refresh th
     );
     release404();
     await probe404Response;
+    // Wait until the page's 404 handler records the deletion and prunes the
+    // stale placeholder from the DOM before releasing /api/drafts.
+    await expect(placeholderMsg).toHaveCount(0);
 
     // Step 3: Release /api/drafts so the newer latest refresh commits; placeholderID must stay visible.
     releaseDrafts();
