@@ -66,11 +66,11 @@ var (
 )
 
 const (
-	defaultVideoCompatMaxBytes   = 512 << 20
-	defaultVideoCompatMaxEntries = 128
-	defaultVideoCompatMaxRefs    = 512
-	defaultVideoCompatMaxPass    = 1024
-	defaultMaxOutputBytes        = 128 << 20
+	defaultVideoCompatMaxBytes     = 512 << 20
+	defaultVideoCompatMaxEntries   = 128
+	defaultVideoCompatMaxRefs      = 512
+	defaultVideoCompatMaxPass      = 1024
+	defaultMaxOutputBytes          = 128 << 20
 	maxConcurrentVideoTranscodes   = 2
 	maxQueuedVideoJobs             = 8
 	maxConcurrentLegacyFetches     = 4
@@ -78,19 +78,19 @@ const (
 	maxConcurrentBufferedResponses = 4
 	maxQueuedBufferedResponses     = 16
 	workerWaitTimeout              = 15 * time.Second
-	videoProbeTimeout            = 15 * time.Second
-	videoTranscodeTimeout        = 120 * time.Second
-	maxProbeStdoutBytes          = 256 << 10
-	maxFFmpegStderrBytes         = 16 << 10
-	staleTempAge                 = 10 * time.Minute
-	videoCompatDirMode           = 0o700
-	videoCompatFileMode          = 0o600
-	videoCompatScaleFilter       = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
-	h264Level41MaxMacroblocks    = 8192
-	h264Level41MaxMBPerSec       = 245760
-	h264Level41MaxBitrateBPS     = 50_000_000
-	h264EncodeMaxBitrateArg      = "25M"
-	h264EncodeBufSizeArg         = "50M"
+	videoProbeTimeout              = 15 * time.Second
+	videoTranscodeTimeout          = 120 * time.Second
+	maxProbeStdoutBytes            = 256 << 10
+	maxFFmpegStderrBytes           = 16 << 10
+	staleTempAge                   = 10 * time.Minute
+	videoCompatDirMode             = 0o700
+	videoCompatFileMode            = 0o600
+	videoCompatScaleFilter         = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
+	h264Level41MaxMacroblocks      = 8192
+	h264Level41MaxMBPerSec         = 245760
+	h264Level41MaxBitrateBPS       = 50_000_000
+	h264EncodeMaxBitrateArg        = "25M"
+	h264EncodeBufSizeArg           = "50M"
 )
 
 var (
@@ -1448,18 +1448,50 @@ func hashRegularFileSHA256(cacheDir, baseName string) (string, os.FileInfo, erro
 	return hex.EncodeToString(h.Sum(nil)), info, nil
 }
 
+var publishPinHashHook func()
+
+func (c *VideoCompatCache) pinAndMatchSHA256(cacheDir, baseName, expectedHash string, expectedSize int64) (os.FileInfo, *PinnedMediaFile, bool) {
+	for attempt := 0; attempt < 2; attempt++ {
+		f, info, err := openRegularNoSymlink(cacheDir, baseName)
+		if err != nil {
+			return nil, nil, false
+		}
+		if expectedSize >= 0 && info.Size() != expectedSize {
+			_ = f.Close()
+			return nil, nil, false
+		}
+		// Hold a pin while hashing outside pruneMu so concurrent reserveBudget/prune
+		// cannot unlink the open inode unseen and overcommit the cache disk budget.
+		pinned, ok := c.pinFileIfSameFile(cacheDir, baseName, f, info)
+		if !ok {
+			continue
+		}
+		if publishPinHashHook != nil {
+			publishPinHashHook()
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, pinned)
+		if err != nil || n != info.Size() || hex.EncodeToString(h.Sum(nil)) != expectedHash {
+			_ = pinned.Close()
+			return nil, nil, false
+		}
+		return info, pinned, true
+	}
+	return nil, nil, false
+}
+
 func (c *VideoCompatCache) publishCacheTempFile(
 	cacheDir, tmpPath, finalBase, expectedHash string,
 	expectedSize int64,
 	verifyExistingHash bool,
 ) (bool, error) {
 	var preInfo os.FileInfo
+	var prePinned *PinnedMediaFile
 	var preHashMatched bool
 	if verifyExistingHash {
-		if existingHash, info, hErr := hashRegularFileSHA256(cacheDir, finalBase); hErr == nil &&
-			info.Size() == expectedSize && existingHash == expectedHash {
-			preInfo = info
-			preHashMatched = true
+		preInfo, prePinned, preHashMatched = c.pinAndMatchSHA256(cacheDir, finalBase, expectedHash, expectedSize)
+		if prePinned != nil {
+			defer prePinned.Close()
 		}
 	}
 
@@ -1536,11 +1568,9 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if err != nil {
 		return err
 	}
-	if f, info, err := openRegularNoSymlink(cacheDir, baseName); err == nil {
-		_ = f.Close()
-		if info.Size() == int64(len(data)) {
-			return nil
-		}
+	if _, pinned, matched := c.pinAndMatchSHA256(cacheDir, baseName, sourceHash, int64(len(data))); matched {
+		_ = pinned.Close()
+		return nil
 	}
 	if !c.reserveBudget(cacheDir, "", int64(len(data))) {
 		return ErrVideoTranscodeBusy
@@ -1561,7 +1591,7 @@ func (c *VideoCompatCache) StoreLegacyRaw(sourceHash string, data []byte) error 
 	if err := tmpOut.Close(); err != nil {
 		return err
 	}
-	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), false); err != nil {
+	if _, err := c.publishCacheTempFile(cacheDir, tmpPath, baseName, sourceHash, int64(len(data)), true); err != nil {
 		return err
 	}
 	c.pruneCacheDir(cacheDir, baseName)

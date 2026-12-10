@@ -984,7 +984,8 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected regular file after replacing symlink, mode=%v err=%v", linfo, err)
 	}
 
-	// 3. publishCacheTempFile hashes existing target before acquiring pruneMu, then reuses matching inode.
+	// 3. publishCacheTempFile pins target during hash outside pruneMu so concurrent prune/reserve
+	// cannot evict it as free space or overrun the budget, then reuses matching inode.
 	reuseBase := HashBytesSHA256([]byte("reuse-orig")) + ".orig"
 	reusePath := filepath.Join(dir, reuseBase)
 	if err := os.WriteFile(reusePath, goodPayload, 0o600); err != nil {
@@ -994,11 +995,90 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 	if err := os.WriteFile(tmpReuse, goodPayload, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	prevMaxBytes := c.maxBytes
+	c.maxBytes = int64(len(goodPayload))*2 + 10
+	if !c.reserveBudget(dir, "", int64(len(goodPayload))) {
+		t.Fatal("reserveBudget for tmpReuse failed")
+	}
+	var hookSawPin bool
+	var overBudgetReserveOK bool
+	publishPinHashHook = func() {
+		c.mu.RLock()
+		hookSawPin = len(c.linkedPins[reuseBase]) > 0
+		c.mu.RUnlock()
+		// A concurrent reservation needing reuseBase's bytes must fail rather than pruning mid-hash.
+		overBudgetReserveOK = c.reserveBudget(dir, "", int64(len(goodPayload))+1)
+	}
+	t.Cleanup(func() { publishPinHashHook = nil })
 	reusedMatch, err := c.publishCacheTempFile(dir, tmpReuse, reuseBase, goodETag, int64(len(goodPayload)), true)
+	publishPinHashHook = nil
+	c.releaseReservation(int64(len(goodPayload)))
+	c.maxBytes = prevMaxBytes
 	if err != nil || !reusedMatch {
 		t.Fatalf("publishCacheTempFile(match) = (%v, %v), want (true, nil)", reusedMatch, err)
 	}
+	if !hookSawPin || overBudgetReserveOK {
+		t.Fatalf("during publish hash: hookSawPin=%v overBudgetReserveOK=%v, want (true, false)", hookSawPin, overBudgetReserveOK)
+	}
 	if _, statErr := os.Stat(tmpReuse); !os.IsNotExist(statErr) {
 		t.Fatalf("expected temp file removed on reuse, statErr=%v", statErr)
+	}
+
+	// 4. Concurrent prune by entry count during publish hash detaches pin cleanly and publishes replacement.
+	evictPayload := []byte("evict-during-hash-payload-123456")
+	evictETag := HashBytesSHA256(evictPayload)
+	evictBase := evictETag + ".orig"
+	evictPath := filepath.Join(dir, evictBase)
+	if err := os.WriteFile(evictPath, evictPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpEvict := filepath.Join(dir, ".compat-orig-evict.tmp")
+	if err := os.WriteFile(tmpEvict, evictPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var unlinkedDuringHook int64
+	publishPinHashHook = func() {
+		c.pruneMu.Lock()
+		c.pruneWithTargetLocked(dir, "", c.maxBytes, 0)
+		c.pruneMu.Unlock()
+		c.mu.RLock()
+		unlinkedDuringHook = c.unlinkedPinnedBytes
+		c.mu.RUnlock()
+	}
+	reusedEvicted, err := c.publishCacheTempFile(dir, tmpEvict, evictBase, evictETag, int64(len(evictPayload)), true)
+	publishPinHashHook = nil
+	if err != nil || reusedEvicted {
+		t.Fatalf("publishCacheTempFile(evicted mid-hash) = (%v, %v), want (false, nil)", reusedEvicted, err)
+	}
+	if unlinkedDuringHook < int64(len(evictPayload)) {
+		t.Fatalf("expected unlinkedPinnedBytes >= %d during mid-hash prune, got %d", len(evictPayload), unlinkedDuringHook)
+	}
+	c.mu.RLock()
+	unlinkedAfterEvict := c.unlinkedPinnedBytes
+	c.mu.RUnlock()
+	if unlinkedAfterEvict != 0 {
+		t.Fatalf("expected unlinkedPinnedBytes=0 after publishCacheTempFile returns, got %d", unlinkedAfterEvict)
+	}
+	if got, err := os.ReadFile(evictPath); err != nil || !bytes.Equal(got, evictPayload) {
+		t.Fatalf("expected published replacement at %s, err=%v", evictPath, err)
+	}
+
+	// 5. StoreLegacyRaw verifies hash on existing same-size .orig and replaces corrupt bytes.
+	freshOrig := []byte("fresh-orig-bytes-1234567890")
+	freshHash := HashBytesSHA256(freshOrig)
+	corruptOrig := bytes.Repeat([]byte("X"), len(freshOrig))
+	origBase, err := c.origFileName(freshHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origPath := filepath.Join(dir, origBase)
+	if err := os.WriteFile(origPath, corruptOrig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StoreLegacyRaw(freshHash, freshOrig); err != nil {
+		t.Fatalf("StoreLegacyRaw(replace corrupt same-size .orig): %v", err)
+	}
+	if got, err := os.ReadFile(origPath); err != nil || !bytes.Equal(got, freshOrig) {
+		t.Fatalf("StoreLegacyRaw did not overwrite same-size corrupt .orig: got=%q err=%v", got, err)
 	}
 }

@@ -583,13 +583,14 @@ func (r *blockingReadCloser) Close() error {
 }
 
 type deadlineTestResponseWriter struct {
-	header      http.Header
-	code        int
-	mu          sync.Mutex
-	deadline    time.Time
-	clearedZero bool
-	writeCalls  int
-	body        bytes.Buffer
+	header             http.Header
+	code               int
+	mu                 sync.Mutex
+	deadline           time.Time
+	sawNonZeroDeadline bool
+	clearedZero        bool
+	writeCalls         int
+	body               bytes.Buffer
 }
 
 func (d *deadlineTestResponseWriter) Header() http.Header {
@@ -609,6 +610,8 @@ func (d *deadlineTestResponseWriter) SetWriteDeadline(t time.Time) error {
 	d.deadline = t
 	if t.IsZero() {
 		d.clearedZero = true
+	} else {
+		d.sawNonZeroDeadline = true
 	}
 	return nil
 }
@@ -809,8 +812,141 @@ func TestWebCompatOversizeAndUncappedReleaseFetchPermitBeforeResponseWrite(t *te
 	dw := &deadlineTestResponseWriter{}
 	reqDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-deadline?compat=auto", nil)
 	writeCompatBufferedMediaResponse(dw, reqDL, cache, bytes.Repeat([]byte("D"), 128), "", "application/octet-stream")
-	if dw.writeCalls == 0 || !dw.clearedZero {
-		t.Fatalf("expected write deadline applied and cleared, writeCalls=%d clearedZero=%v", dw.writeCalls, dw.clearedZero)
+	if dw.writeCalls == 0 || !dw.sawNonZeroDeadline || !dw.clearedZero || !dw.deadline.IsZero() {
+		t.Fatalf("expected nonzero write deadline applied and cleared, writeCalls=%d nonzero=%v clearedZero=%v final=%v",
+			dw.writeCalls, dw.sawNonZeroDeadline, dw.clearedZero, dw.deadline)
+	}
+}
+
+func TestWebCompatRound6DeadlineTempFailDownloadAndSingleSignalRPC(t *testing.T) {
+	rawClip := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("V"), 64)...)
+
+	// 1. serveSeekableOversizeStream applies a nonzero idle write deadline and clears it on exit.
+	prevTimeout := mediaWriteIdleTimeout
+	mediaWriteIdleTimeout = 25 * time.Millisecond
+	defer func() { mediaWriteIdleTimeout = prevTimeout }()
+	dw := &deadlineTestResponseWriter{}
+	reqDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-spool-dl?compat=auto", nil)
+	serveSeekableOversizeStream(dw, reqDL, rawClip[:16], bytes.NewReader(rawClip[16:]), "video/mp4", nil)
+	if dw.writeCalls == 0 || !dw.sawNonZeroDeadline || !dw.clearedZero || !dw.deadline.IsZero() {
+		t.Fatalf("serveSeekableOversizeStream deadline: writeCalls=%d nonzero=%v clearedZero=%v final=%v",
+			dw.writeCalls, dw.sawNonZeroDeadline, dw.clearedZero, dw.deadline)
+	}
+
+	// 2. serveSeekableOversizeStream honors download=1 on spooled responses.
+	reqSpoolDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-spool-dl?compat=auto&download=1", nil)
+	recSpoolDL := httptest.NewRecorder()
+	serveSeekableOversizeStream(recSpoolDL, reqSpoolDL, rawClip[:16], bytes.NewReader(rawClip[16:]), "video/mp4", nil)
+	if recSpoolDL.Code != http.StatusOK {
+		t.Fatalf("spool download=1 status = %d, want 200", recSpoolDL.Code)
+	}
+	if cd := recSpoolDL.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, `attachment; filename="video.mp4"`) {
+		t.Fatalf("spool download=1 Content-Disposition = %q, want attachment; filename=\"video.mp4\"", cd)
+	}
+
+	// 3. serveSeekableOversizeStream returns 503 and frees fetch permit immediately when CreateTemp fails.
+	cache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "spool-fail"))
+	relSpool, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLegacyFetch: %v", err)
+	}
+	var held [3]func()
+	for i := range held {
+		h, err := cache.AcquireLegacyFetch(context.Background())
+		if err != nil {
+			t.Fatalf("AcquireLegacyFetch(%d): %v", i, err)
+		}
+		held[i] = h
+	}
+	defer func() {
+		for _, h := range held {
+			if h != nil {
+				h()
+			}
+		}
+	}()
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-tmp"))
+	rcRelease := make(chan struct{})
+	close(rcRelease)
+	rc := &blockingReadCloser{data: rawClip, started: make(chan struct{}), release: rcRelease}
+	reqFail, _ := http.NewRequest(http.MethodGet, "/api/media/m-temp-fail?compat=auto", nil)
+	recFail := httptest.NewRecorder()
+	serveSeekableOversizeStream(recFail, reqFail, nil, rc, "video/mp4", relSpool)
+	if recFail.Code != http.StatusServiceUnavailable || recFail.Header().Get("Retry-After") != "2" {
+		t.Fatalf("CreateTemp failure = status %d retry=%q, want 503 Retry-After=2", recFail.Code, recFail.Header().Get("Retry-After"))
+	}
+	if !rc.closed.Load() {
+		t.Fatal("expected upstream stream closed immediately when CreateTemp fails")
+	}
+	relFree, err := cache.AcquireLegacyFetch(context.Background())
+	if err != nil {
+		t.Fatalf("expected fetch permit freed immediately on CreateTemp failure: %v", err)
+	}
+	relFree()
+
+	// 4. writeCompatPinnedFile honors download=1 on cached compat responses and uncapped .orig responses.
+	pinnedRec := httptest.NewRecorder()
+	reqPinnedDL, _ := http.NewRequest(http.MethodGet, "/api/media/m-pinned?compat=auto&download=1", nil)
+	serveLegacyOriginalUncapped(pinnedRec, reqPinnedDL, cache, &db.Message{MessageID: "m-pinned", MimeType: "video/mp4"},
+		func(context.Context, int64, bool) (legacyMediaFetchResult, error) {
+			return legacyMediaFetchResult{data: rawClip, mimeType: "video/mp4"}, nil
+		}, "ref-pinned-dl", media.VideoCompatAuto, nil)
+	if pinnedRec.Code != http.StatusOK {
+		t.Fatalf("uncapped .orig download=1 status = %d, want 200", pinnedRec.Code)
+	}
+	if cd := pinnedRec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, `attachment; filename="video.mp4"`) {
+		t.Fatalf("uncapped .orig download=1 Content-Disposition = %q, want attachment; filename=\"video.mp4\"", cd)
+	}
+
+	// 5. Signal compat=auto fetches once with maxBytes < 0 (no duplicate getAttachment RPC),
+	// while compat=h264 still enforces positive maxBytes.
+	var sigAutoCalls atomic.Int32
+	var sigAutoMaxBytes atomic.Int64
+	var sigStrictMaxBytes atomic.Int64
+	ts := newTestServerWithOptions(t, APIOptions{
+		MediaCompatCacheDir: filepath.Join(t.TempDir(), "sig-once"),
+		DownloadSignalMediaContext: func(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+			if msg.MessageID == "m-sig-once" {
+				sigAutoCalls.Add(1)
+				sigAutoMaxBytes.Store(maxBytes)
+				return rawClip, "video/mp4", nil
+			}
+			sigStrictMaxBytes.Store(maxBytes)
+			return nil, "", media.ErrTooLarge
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c-sig", Name: "Sig", LastMessageTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*db.Message{
+		{MessageID: "m-sig-once", ConversationID: "c-sig", MediaID: "signalatt:once", SourcePlatform: "signal", MimeType: "video/mp4", TimestampMS: 1},
+		{MessageID: "m-sig-strict", ConversationID: "c-sig", MediaID: "signalatt:strict", SourcePlatform: "signal", MimeType: "video/mp4", TimestampMS: 2},
+	} {
+		if err := ts.store.UpsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sigAutoResp := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-sig-once?compat=auto", nil, nil)
+	if sigAutoResp.Code != http.StatusOK || !bytes.Equal(sigAutoResp.Body.Bytes(), rawClip) {
+		t.Fatalf("signal compat=auto = status %d len=%d, want 200 len=%d", sigAutoResp.Code, sigAutoResp.Body.Len(), len(rawClip))
+	}
+	if sigAutoCalls.Load() != 1 || sigAutoMaxBytes.Load() >= 0 {
+		t.Fatalf("signal compat=auto calls=%d maxBytes=%d, want 1 call with maxBytes < 0", sigAutoCalls.Load(), sigAutoMaxBytes.Load())
+	}
+	sigStrictResp := serveMediaRequest(ts.server.Config.Handler, http.MethodGet, "/api/media/m-sig-strict?compat=h264", nil, nil)
+	if sigStrictResp.Code != http.StatusRequestEntityTooLarge || sigStrictMaxBytes.Load() <= 0 {
+		t.Fatalf("signal compat=h264 = status %d maxBytes=%d, want 413 with positive maxBytes", sigStrictResp.Code, sigStrictMaxBytes.Load())
+	}
+
+	// 6. cacheLegacyOrigPassthrough caches oversize passthrough bytes to .orig so Range lookups avoid re-fetching.
+	origHash, origMIME, ok := cacheLegacyOrigPassthrough(cache, "ref-oversize-orig", media.VideoCompatAuto, "video/mp4", rawClip)
+	if !ok || origHash == "" || origMIME != "video/mp4" {
+		t.Fatalf("cacheLegacyOrigPassthrough = (%q, %q, %v)", origHash, origMIME, ok)
+	}
+	if pinned, hit := cache.LookupLegacyRef("ref-oversize-orig", media.VideoCompatAuto); !hit || pinned.File == nil {
+		t.Fatalf("expected LookupLegacyRef hit after cacheLegacyOrigPassthrough, got (%+v, %v)", pinned, hit)
+	} else {
+		_ = pinned.File.Close()
 	}
 }
 
