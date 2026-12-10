@@ -1292,7 +1292,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 	}
 	defer tx.Rollback()
 
-	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID, resultRemoteID)
+	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID)
 	if err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
@@ -1375,7 +1375,8 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 						return GoogleV2ProjectionResult{}, merr
 					}
 				}
-				if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
+				convChanged, err := applyOutgoingConversationActivityTx(tx, m, unarchive)
+				if err != nil {
 					return GoogleV2ProjectionResult{}, err
 				}
 				if err := tx.Commit(); err != nil {
@@ -1383,7 +1384,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 				}
 				return GoogleV2ProjectionResult{
 					ResolvedID:            resultRemoteID,
-					NotifyEvents:          len(deletedIDs) > 0 || restoredID != "",
+					NotifyEvents:          len(deletedIDs) > 0 || restoredID != "" || convChanged,
 					DeletedPlaceholderIDs: deletedIDs,
 					RestoredPlaceholderID: restoredID,
 				}, nil
@@ -1406,7 +1407,8 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 					return GoogleV2ProjectionResult{}, merr
 				}
 			}
-			if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
+			convChanged, err := applyOutgoingConversationActivityTx(tx, m, unarchive)
+			if err != nil {
 				return GoogleV2ProjectionResult{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -1414,7 +1416,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			}
 			return GoogleV2ProjectionResult{
 				ResolvedID:            echoedID,
-				NotifyEvents:          len(deletedIDs) > 0,
+				NotifyEvents:          len(deletedIDs) > 0 || convChanged,
 				DeletedPlaceholderIDs: deletedIDs,
 			}, nil
 		}
@@ -1446,7 +1448,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
-	if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
+	if _, err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1552,7 +1554,7 @@ func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID 
 	}
 
 	rows, qerr := tx.Query(`
-		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.timestamp_us, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
 		FROM messages m
 		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
 		WHERE m.conversation_id = ?
@@ -1625,6 +1627,7 @@ type tmpCandidate struct {
 	ConversationID string
 	Body           string
 	TimestampMS    int64
+	TimestampUS    int64
 	MimeType       string
 	ReplyToID      string
 	IngestSeq      int64
@@ -1636,6 +1639,7 @@ func tmpCandidateFromMessage(m *Message) tmpCandidate {
 		ConversationID: m.ConversationID,
 		Body:           m.Body,
 		TimestampMS:    m.TimestampMS,
+		TimestampUS:    m.TimestampUS,
 		MimeType:       m.MimeType,
 		ReplyToID:      m.ReplyToID,
 	}
@@ -1646,7 +1650,7 @@ func scanTmpCandidates(rows *sql.Rows) ([]tmpCandidate, error) {
 	var candidates []tmpCandidate
 	for rows.Next() {
 		var c tmpCandidate
-		if err := rows.Scan(&c.MessageID, &c.ConversationID, &c.Body, &c.TimestampMS, &c.MimeType, &c.ReplyToID, &c.IngestSeq); err != nil {
+		if err := rows.Scan(&c.MessageID, &c.ConversationID, &c.Body, &c.TimestampMS, &c.TimestampUS, &c.MimeType, &c.ReplyToID, &c.IngestSeq); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, c)
@@ -1720,7 +1724,7 @@ func (s *Store) matchUnpairedTmpPlaceholderTx(tx *sql.Tx, m *Message, canonSeq, 
 	}
 
 	rows, err := tx.Query(`
-		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.timestamp_us, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
 		FROM messages m
 		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
 		WHERE m.conversation_id = ?
@@ -1915,6 +1919,7 @@ type HistoricalTmpRepairPair struct {
 	PlaceholderID  string `json:"placeholder_id"`
 	CanonicalID    string `json:"canonical_id"`
 	TimestampMS    int64  `json:"timestamp_ms"`
+	TimestampUS    int64  `json:"timestamp_us,omitempty"`
 	Kind           string `json:"kind,omitempty"`
 	WireTmpID      string `json:"wire_tmp_id,omitempty"`
 }
@@ -1970,7 +1975,7 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	expectedWireByCanonical := make(map[string]string)
 
 	expRows, err := tx.Query(`
-		SELECT a.wire_tmp_id, p.message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0)
+		SELECT a.wire_tmp_id, p.message_id, a.expected_remote_id, c.conversation_id, COALESCE(p.timestamp_ms, 0), COALESCE(p.timestamp_us, 0)
 		FROM outgoing_tmp_aliases a
 		JOIN messages c ON c.message_id = a.expected_remote_id
 		JOIN messages p ON p.conversation_id = c.conversation_id
@@ -1998,8 +2003,8 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 	}
 	for expRows.Next() {
 		var wireID, placeholderID, expectedRemote, convID string
-		var ts int64
-		if serr := expRows.Scan(&wireID, &placeholderID, &expectedRemote, &convID, &ts); serr != nil {
+		var ts, us int64
+		if serr := expRows.Scan(&wireID, &placeholderID, &expectedRemote, &convID, &ts, &us); serr != nil {
 			expRows.Close()
 			return nil, serr
 		}
@@ -2017,6 +2022,7 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 			PlaceholderID:  placeholderID,
 			CanonicalID:    expectedRemote,
 			TimestampMS:    ts,
+			TimestampUS:    effectiveTimestampUS(ts, us),
 			Kind:           "expected_remote",
 			WireTmpID:      wireID,
 		})
@@ -2046,6 +2052,7 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 			PlaceholderID:  p.tmpID,
 			CanonicalID:    p.canonID,
 			TimestampMS:    p.tmpTS,
+			TimestampUS:    p.tmpUS,
 			Kind:           p.kind,
 		})
 	}
@@ -2073,7 +2080,7 @@ func loadRepairTmpCandidateTx(tx *sql.Tx, messageID, conversationID string, isPl
 		`
 	}
 	rows, err := tx.Query(`
-		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.timestamp_us, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
 		FROM messages m
 		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
 		`+where+`
@@ -2096,7 +2103,7 @@ func loadRepairCanonicalCandidatesByConvTx(tx *sql.Tx, convIDs []string) (map[st
 	}
 	if err := forEachStringBatch(convIDs, tmpSQLBatchSize, func(placeholders string, args []any) error {
 		cRows, qerr := tx.Query(`
-			SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+			SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.timestamp_us, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
 			FROM messages m
 			LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
 			WHERE m.is_from_me = 1
@@ -2136,7 +2143,7 @@ func stagePlannedHistoricalRepairPairTx(
 	canonByConv map[string][]tmpCandidate,
 	nowMS int64,
 	toDelete *[]string,
-	maxDeletedTSByConv map[string]int64,
+	maxDeletedByConv map[string]recencyWatermark,
 ) error {
 	if reservedPlaceholders[item.PlaceholderID] || reservedCanonicals[item.CanonicalID] {
 		return nil
@@ -2209,9 +2216,7 @@ func stagePlannedHistoricalRepairPairTx(
 	reservedPlaceholders[item.PlaceholderID] = true
 	reservedCanonicals[item.CanonicalID] = true
 	*toDelete = append(*toDelete, item.PlaceholderID)
-	if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || tmpCand.TimestampMS > prev {
-		maxDeletedTSByConv[item.ConversationID] = tmpCand.TimestampMS
-	}
+	recordRecencyWatermark(maxDeletedByConv, item.ConversationID, tmpCand.TimestampMS, tmpCand.TimestampUS)
 	return nil
 }
 
@@ -2233,7 +2238,7 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 
 	nowMS := time.Now().UnixMilli()
 	deleted := 0
-	maxDeletedTSByConv := make(map[string]int64)
+	maxDeletedByConv := make(map[string]recencyWatermark)
 	reservedPlaceholders := make(map[string]bool)
 	reservedCanonicals := make(map[string]bool)
 	reservedExpectedWireByCanonical := make(map[string]string)
@@ -2291,6 +2296,14 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 		reservedCanonicals[item.CanonicalID] = true
 		reservedExpectedWireByCanonical[item.CanonicalID] = item.WireTmpID
 		reservedPlaceholders[item.PlaceholderID] = true
+		var phTS, phUS int64
+		if qerr := tx.QueryRow(`
+			SELECT COALESCE(timestamp_ms, 0), COALESCE(timestamp_us, 0)
+			FROM messages
+			WHERE message_id = ? AND conversation_id = ?
+		`, item.PlaceholderID, item.ConversationID).Scan(&phTS, &phUS); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return 0, qerr
+		}
 		deletedIDs, derr := s.deleteTargetPlaceholderIDsTx(tx, item.ConversationID, item.CanonicalID, false, item.PlaceholderID)
 		if derr != nil {
 			return 0, derr
@@ -2304,10 +2317,14 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			}
 		}
 		deleted += len(deletedIDs)
-		if len(deletedIDs) > 0 && item.TimestampMS > 0 {
-			if prev, ok := maxDeletedTSByConv[item.ConversationID]; !ok || item.TimestampMS > prev {
-				maxDeletedTSByConv[item.ConversationID] = item.TimestampMS
+		if len(deletedIDs) > 0 {
+			if phTS == 0 {
+				phTS = item.TimestampMS
 			}
+			if phUS == 0 {
+				phUS = item.TimestampUS
+			}
+			recordRecencyWatermark(maxDeletedByConv, item.ConversationID, phTS, phUS)
 		}
 	}
 
@@ -2318,7 +2335,7 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			if item.Kind != kind {
 				continue
 			}
-			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, nil, nowMS, &toDelete, maxDeletedTSByConv); err != nil {
+			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, nil, nowMS, &toDelete, maxDeletedByConv); err != nil {
 				return 0, err
 			}
 		}
@@ -2344,7 +2361,7 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 			if item.Kind != "corroborated_send_window" {
 				continue
 			}
-			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, canonByConv, nowMS, &toDelete, maxDeletedTSByConv); err != nil {
+			if err := stagePlannedHistoricalRepairPairTx(tx, item, reservedPlaceholders, reservedCanonicals, canonByConv, nowMS, &toDelete, maxDeletedByConv); err != nil {
 				return 0, err
 			}
 		}
@@ -2366,7 +2383,7 @@ func (s *Store) ApplyTmpPlaceholderRepair(plan []HistoricalTmpRepairPair) (int, 
 	}
 
 	if deleted > 0 {
-		if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedTSByConv); err != nil {
+		if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedByConv); err != nil {
 			return 0, err
 		}
 	}
@@ -2434,18 +2451,19 @@ func (s *Store) RepairOrphanTmpMessagesWithOptions(opts RepairOrphanOptions) (in
 	return deleted, nil
 }
 
-func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDeletedTSByConv map[string]int64) (int, error) {
+func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDeletedByConv map[string]recencyWatermark) (int, error) {
 	type expectedAlias struct {
 		wireTmpID        string
 		localMessageID   string
 		expectedRemoteID string
 		conversationID   string
 		placeholderTS    int64
+		placeholderUS    int64
 		placeholderConv  string
 	}
 	rows, err := tx.Query(`
 		SELECT a.wire_tmp_id, a.local_message_id, a.expected_remote_id, c.conversation_id,
-		       COALESCE(p.timestamp_ms, 0), COALESCE(p.conversation_id, '')
+		       COALESCE(p.timestamp_ms, 0), COALESCE(p.timestamp_us, 0), COALESCE(p.conversation_id, '')
 		FROM outgoing_tmp_aliases a
 		JOIN messages c ON c.message_id = a.expected_remote_id
 		LEFT JOIN messages p ON p.message_id = a.local_message_id
@@ -2470,7 +2488,7 @@ func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDelete
 	var items []expectedAlias
 	for rows.Next() {
 		var item expectedAlias
-		if serr := rows.Scan(&item.wireTmpID, &item.localMessageID, &item.expectedRemoteID, &item.conversationID, &item.placeholderTS, &item.placeholderConv); serr != nil {
+		if serr := rows.Scan(&item.wireTmpID, &item.localMessageID, &item.expectedRemoteID, &item.conversationID, &item.placeholderTS, &item.placeholderUS, &item.placeholderConv); serr != nil {
 			rows.Close()
 			return 0, serr
 		}
@@ -2484,15 +2502,26 @@ func (s *Store) repairExpectedRemoteAliasesTx(tx *sql.Tx, nowMS int64, maxDelete
 
 	deleted := 0
 	for _, item := range items {
+		var candTS, candUS int64
+		if qerr := tx.QueryRow(`
+			SELECT COALESCE(MAX(timestamp_ms), 0), COALESCE(MAX(`+msgEffUSExpr+`), 0)
+			FROM messages
+			WHERE conversation_id = ?
+				AND message_id IN (?, ?, ?)
+				AND message_id != ?
+		`, item.conversationID, item.wireTmpID, item.localMessageID, GoogleV2PlaceholderID(item.wireTmpID), item.expectedRemoteID).Scan(&candTS, &candUS); qerr != nil {
+			return 0, qerr
+		}
 		deletedIDs, _, _, _, rerr := s.resolveExactTmpPlaceholderTx(tx, item.conversationID, item.wireTmpID, item.expectedRemoteID, nowMS, false)
 		if rerr != nil {
 			return 0, rerr
 		}
 		deleted += len(deletedIDs)
-		if len(deletedIDs) > 0 && item.placeholderConv == item.conversationID && item.placeholderTS > 0 {
-			if prev, ok := maxDeletedTSByConv[item.conversationID]; !ok || item.placeholderTS > prev {
-				maxDeletedTSByConv[item.conversationID] = item.placeholderTS
+		if len(deletedIDs) > 0 {
+			if item.placeholderConv == item.conversationID {
+				recordRecencyWatermark(maxDeletedByConv, item.conversationID, item.placeholderTS, item.placeholderUS)
 			}
+			recordRecencyWatermark(maxDeletedByConv, item.conversationID, candTS, candUS)
 		}
 	}
 	return deleted, nil
@@ -2503,6 +2532,7 @@ type repairMatchedPair struct {
 	tmpID          string
 	canonID        string
 	tmpTS          int64
+	tmpUS          int64
 	snapshotJSON   string
 	kind           string
 }
@@ -2573,7 +2603,7 @@ func isHistoricalPlaceholderCorroboratedTx(tx *sql.Tx, cand tmpCandidate, canon 
 
 func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptions, withSnapshots bool) ([]repairMatchedPair, map[string][]tmpCandidate, error) {
 	tmpRows, err := tx.Query(`
-		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
+		SELECT m.message_id, m.conversation_id, m.body, m.timestamp_ms, m.timestamp_us, m.mime_type, m.reply_to_id, COALESCE(s.ingest_seq, 0)
 		FROM messages m
 		LEFT JOIN message_ingest_seq s ON s.message_id = m.message_id
 		WHERE m.is_from_me = 1
@@ -2666,6 +2696,7 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 					tmpID:          tmp.MessageID,
 					canonID:        canon.MessageID,
 					tmpTS:          tmp.TimestampMS,
+					tmpUS:          tmp.TimestampUS,
 					kind:           "linked_send_key",
 				}
 				break
@@ -2694,6 +2725,7 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 				tmpID:          tmp.MessageID,
 				canonID:        canon.MessageID,
 				tmpTS:          tmp.TimestampMS,
+				tmpUS:          tmp.TimestampUS,
 				kind:           "watermarked_alias",
 			}
 			break
@@ -2745,6 +2777,7 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 				tmpID:          tmp.MessageID,
 				canonID:        matchedCanon.MessageID,
 				tmpTS:          tmp.TimestampMS,
+				tmpUS:          tmp.TimestampUS,
 				kind:           matchedKind,
 			}
 		}
@@ -2769,8 +2802,8 @@ func (s *Store) computeRepairOrphanTmpPairsTx(tx *sql.Tx, opts RepairOrphanOptio
 
 func (s *Store) repairOrphanTmpPlaceholdersTx(tx *sql.Tx, opts RepairOrphanOptions) (int, error) {
 	nowMS := time.Now().UnixMilli()
-	maxDeletedTSByConv := make(map[string]int64)
-	deleted, err := s.repairExpectedRemoteAliasesTx(tx, nowMS, maxDeletedTSByConv)
+	maxDeletedByConv := make(map[string]recencyWatermark)
+	deleted, err := s.repairExpectedRemoteAliasesTx(tx, nowMS, maxDeletedByConv)
 	if err != nil {
 		return 0, err
 	}
@@ -2781,7 +2814,7 @@ func (s *Store) repairOrphanTmpPlaceholdersTx(tx *sql.Tx, opts RepairOrphanOptio
 	}
 	if len(pairs) == 0 {
 		if deleted > 0 {
-			if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedTSByConv); err != nil {
+			if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedByConv); err != nil {
 				return 0, err
 			}
 		}
@@ -2790,9 +2823,7 @@ func (s *Store) repairOrphanTmpPlaceholdersTx(tx *sql.Tx, opts RepairOrphanOptio
 
 	toDelete := make([]string, 0, len(pairs))
 	for _, p := range pairs {
-		if prev, ok := maxDeletedTSByConv[p.conversationID]; !ok || p.tmpTS > prev {
-			maxDeletedTSByConv[p.conversationID] = p.tmpTS
-		}
+		recordRecencyWatermark(maxDeletedByConv, p.conversationID, p.tmpTS, p.tmpUS)
 		toDelete = append(toDelete, p.tmpID)
 		if err := markTmpAliasProvisionalTx(tx, "repair:", "", p.tmpID, p.canonID, p.snapshotJSON, nowMS); err != nil {
 			return 0, err
@@ -2812,7 +2843,7 @@ func (s *Store) repairOrphanTmpPlaceholdersTx(tx *sql.Tx, opts RepairOrphanOptio
 		return 0, err
 	}
 
-	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedTSByConv); err != nil {
+	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxDeletedByConv); err != nil {
 		return 0, err
 	}
 	return deleted, nil

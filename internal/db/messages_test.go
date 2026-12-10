@@ -2385,3 +2385,45 @@ func TestQualifyingContentPlaceholderTapbackAndWhatsAppAliasGuards(t *testing.T)
 		t.Fatalf("archived after confirm reopened by projector: tab=%q, want %q", got.Tab, TabArchive)
 	}
 }
+
+func TestRecordOutgoingMessageForWireTmpIDFailedSendPreservesKeepArchived(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	const convID = "c-failed-keep-archived"
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:    convID,
+		Name:              "KeepArchived",
+		LastMessageTS:     1000,
+		LastMessageUS:     1_000_000,
+		SourcePlatform:    "sms",
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderLockUS:      1_000_000,
+		ArchivedTS:        1000,
+		ArchivedUS:        1_000_000,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	if _, err := store.RecordOutgoingMessageForWireTmpID(&Message{
+		MessageID:      "tmp_failed_keep_archived",
+		ConversationID: convID,
+		Body:           "failed outgoing send",
+		IsFromMe:       true,
+		TimestampMS:    2000,
+		Status:         "OUTGOING_FAILED:FAILURE_2",
+		SourcePlatform: "sms",
+	}, "tmp_failed_keep_archived", ""); err != nil {
+		t.Fatalf("RecordOutgoingMessageForWireTmpID: %v", err)
+	}
+
+	conv, err := store.GetConversation(convID)
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 1_000_000 {
+		t.Fatalf("failed send modified archive/lock state: %+v, want Tab=archive KeepArchived=true FolderLockUS=1000000", conv)
+	}
+}

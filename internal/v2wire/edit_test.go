@@ -637,10 +637,82 @@ func TestEditMessageV2ConcurrencyAndFailureModes(t *testing.T) {
 			t.Fatalf("requests = %+v, want 2 calls (with ReplyTo then nil ReplyTo)", requests)
 		}
 	})
+
+	t.Run("signal edit does not retry without quote when dispatch is ambiguous", func(t *testing.T) {
+		store := openV2TestStore(t)
+		nowMS := time.Now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID:   "account-signal",
+			BridgeKey:   "signal",
+			DisplayName: "Signal",
+			Mode:        sqlite.AccountModeLive,
+			Enabled:     true,
+			ConfigJSON:  "{}",
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := store.UpsertConversation(sqlite.Conversation{
+			ConversationID:       "conv-sig-group",
+			AccountID:            "account-signal",
+			RemoteConversationID: "signal-group:crew",
+			Kind:                 sqlite.ConversationKindGroup,
+			Title:                "Crew",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          nowMS,
+			UpdatedAtMS:          nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		missingQuoteID := "sig-missing-aci-or-e164-hash"
+		projectV2TestMessage(t, store, sqlite.Message{
+			MessageID:       "msg-sig-reply-ambig",
+			ConversationID:  "conv-sig-group",
+			AccountID:       "account-signal",
+			RemoteMessageID: "1700000000901",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "before",
+			ReplyToRemoteID: &missingQuoteID,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    nowMS,
+		})
+
+		var requests []bridge.EditRequest
+		sender := &hookEditSender{
+			onSend: func(req bridge.EditRequest) {
+				requests = append(requests, req)
+			},
+		}
+		adapter := &conditionalMissingQuoteEditSender{
+			inner:    sender,
+			dispatch: bridge.DispatchUncertain,
+		}
+		deps := NativeDeps{
+			V2: store,
+			Registry: editTestRegistry{
+				caps:   map[string]bridge.CapabilitySet{"account-signal": {TextSend: true, EditMessage: true}},
+				sender: adapter,
+			},
+		}
+		_, err := EditMessageV2(context.Background(), deps, EditInput{
+			ConversationID: "conv-sig-group",
+			MessageID:      "msg-sig-reply-ambig",
+			Body:           "after",
+		})
+		if err == nil {
+			t.Fatal("EditMessageV2(ambiguous dispatch) succeeded, want error")
+		}
+		if len(requests) != 1 || requests[0].ReplyTo == nil {
+			t.Fatalf("requests = %+v, want 1 call with ReplyTo", requests)
+		}
+	})
 }
 
 type conditionalMissingQuoteEditSender struct {
-	inner *hookEditSender
+	inner    *hookEditSender
+	dispatch bridge.DispatchCertainty
 }
 
 func (c *conditionalMissingQuoteEditSender) EditMessage(ctx context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
@@ -648,11 +720,15 @@ func (c *conditionalMissingQuoteEditSender) EditMessage(ctx context.Context, req
 		c.inner.onSend(req)
 	}
 	if req.ReplyTo != nil {
+		dispatch := c.dispatch
+		if dispatch == "" {
+			dispatch = bridge.DispatchNotCalled
+		}
 		return bridge.SendResult{}, bridge.OpError{
 			Class:       bridge.FailureUnsupported,
 			Operation:   "edit_message",
 			Fingerprint: "signal_edit_reply_target_missing",
-			Dispatch:    bridge.DispatchNotCalled,
+			Dispatch:    dispatch,
 			Cause:       errors.New("signal reply target not found"),
 		}
 	}
