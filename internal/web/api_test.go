@@ -4839,11 +4839,16 @@ func TestApplyMessageReactionPreservesConcurrentActors(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	var ready sync.WaitGroup
+	start := make(chan struct{})
 	errs := make(chan error, 2)
 	for _, actor := range []string{"actor-a", "actor-b"} {
+		ready.Add(1)
 		wg.Add(1)
 		go func(a string) {
 			defer wg.Done()
+			ready.Done()
+			<-start
 			changed, err := store.ApplyMessageReaction("msg-concurrent", a, "👍")
 			if err != nil {
 				errs <- err
@@ -4854,6 +4859,8 @@ func TestApplyMessageReactionPreservesConcurrentActors(t *testing.T) {
 			}
 		}(actor)
 	}
+	ready.Wait()
+	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -5008,9 +5015,19 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 		t.Fatalf("after padded remove = (%+v, %v), want empty reactions", msg, err)
 	}
 
-	// 2. If a phone event updates reactions while SendReaction is in flight, the stale local write is skipped.
+	// 2. If a phone event updates reactions while SendReaction is in flight
+	// (including an ABA revert 👍 -> ❤️), the stale local write is skipped.
 	mu.Lock()
 	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
 		_ = ts.store.UpsertMessage(&db.Message{
 			MessageID:      "msg-gm-race",
 			ConversationID: "conv-gm-race",
@@ -5038,5 +5055,122 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	reactions, err := db.ParseStoredReactions(msg.Reactions)
 	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
 		t.Fatalf("stored reactions after concurrent phone event = %+v (%v), want preserved ❤️", reactions, err)
+	}
+
+	// Even when pre-send and post-phone reactions text match (ABA revert back to ❤️),
+	// bumping reactions_version prevents overwriting ❤️ with 👍.
+	mu.Lock()
+	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+	}
+	mu.Unlock()
+	abaReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+	abaReq.Header.Set("Content-Type", "application/json")
+	abaReq.RemoteAddr = "127.0.0.1:12345"
+	abaRec := httptest.NewRecorder()
+	handler.ServeHTTP(abaRec, abaReq)
+	if abaRec.Code != http.StatusOK {
+		t.Fatalf("ABA POST /api/react = %d (%s), want 200", abaRec.Code, abaRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after ABA = (%+v, %v)", msg, err)
+	}
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after ABA phone revert = %+v (%v), want preserved ❤️", reactions, err)
+	}
+
+	// 3. Two quick concurrent taps on the same message serialize per-message so
+	// the second tap snapshots after the first local write and wins, while a
+	// caller canceled while waiting never calls SendReaction.
+	if err := ts.store.UpdateMessageReactions("msg-gm-race", ""); err != nil {
+		t.Fatal(err)
+	}
+	firstEnteredSend := make(chan struct{})
+	releaseFirstSend := make(chan struct{})
+	var sendCalls atomic.Int32
+	mu.Lock()
+	onSendReaction = func() {
+		if sendCalls.Add(1) == 1 {
+			close(firstEnteredSend)
+			<-releaseFirstSend
+		}
+	}
+	mu.Unlock()
+
+	var tapWG sync.WaitGroup
+	firstRec := httptest.NewRecorder()
+	tapWG.Add(1)
+	go func() {
+		defer tapWG.Done()
+		req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(firstRec, req1)
+	}()
+
+	<-firstEnteredSend
+
+	secondRec := httptest.NewRecorder()
+	tapWG.Add(1)
+	go func() {
+		defer tapWG.Done()
+		req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"❤️","action":"add"}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(secondRec, req2)
+	}()
+
+	// A canceled third request waiting on the per-message lock must exit with 499 without sending.
+	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+	canceledRec := httptest.NewRecorder()
+	canceledDone := make(chan struct{})
+	go func() {
+		defer close(canceledDone)
+		req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"😂","action":"add"}`)).WithContext(cancelCtx)
+		req3.Header.Set("Content-Type", "application/json")
+		req3.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(canceledRec, req3)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancelWaiter()
+	<-canceledDone
+	if canceledRec.Code != 499 {
+		t.Fatalf("canceled waiting POST /api/react = %d (%s), want 499", canceledRec.Code, canceledRec.Body.String())
+	}
+
+	close(releaseFirstSend)
+	tapWG.Wait()
+	if firstRec.Code != http.StatusOK || secondRec.Code != http.StatusOK {
+		t.Fatalf("concurrent taps = (%d, %d), want (200, 200)", firstRec.Code, secondRec.Code)
+	}
+	if gotCalls := sendCalls.Load(); gotCalls != 2 {
+		t.Fatalf("SendReaction call count = %d, want 2 (canceled caller must not send)", gotCalls)
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after concurrent taps = (%+v, %v)", msg, err)
+	}
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after concurrent quick taps = %+v (%v), want second tap ❤️", reactions, err)
 	}
 }

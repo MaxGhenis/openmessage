@@ -134,6 +134,22 @@ func UpdateStoredReactions(existingJSON, actorID, emoji string, aliasActors ...s
 	return string(data), true, nil
 }
 
+// GetMessageReactionState returns a message's conversation ID and monotonic
+// reactions_version counter for compare-and-swap reaction updates.
+func (s *Store) GetMessageReactionState(messageID string) (conversationID string, version int64, found bool, err error) {
+	err = s.db.QueryRow(
+		`SELECT conversation_id, reactions_version FROM messages WHERE message_id = ?`,
+		messageID,
+	).Scan(&conversationID, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return conversationID, version, true, nil
+}
+
 // ApplyMessageReaction atomically reads, updates, and writes messages.reactions
 // inside a write transaction. Returns changed=false if the message does not
 // exist or no reaction change was needed.
@@ -141,13 +157,13 @@ func (s *Store) ApplyMessageReaction(messageID, actorID, emoji string, aliasActo
 	return s.applyMessageReaction(messageID, actorID, emoji, nil, aliasActors...)
 }
 
-// ApplyMessageReactionIfUnchanged atomically updates messages.reactions only
-// when the stored reactions string still matches expectedReactions.
-func (s *Store) ApplyMessageReactionIfUnchanged(messageID, expectedReactions, actorID, emoji string, aliasActors ...string) (bool, error) {
-	return s.applyMessageReaction(messageID, actorID, emoji, &expectedReactions, aliasActors...)
+// ApplyMessageReactionAtVersion atomically updates messages.reactions only when
+// the message's reactions_version still equals expectedVersion.
+func (s *Store) ApplyMessageReactionAtVersion(messageID string, expectedVersion int64, actorID, emoji string, aliasActors ...string) (bool, error) {
+	return s.applyMessageReaction(messageID, actorID, emoji, &expectedVersion, aliasActors...)
 }
 
-func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedReactions *string, aliasActors ...string) (bool, error) {
+func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedVersion *int64, aliasActors ...string) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -155,13 +171,14 @@ func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedR
 	defer tx.Rollback()
 
 	var existing string
-	if err := tx.QueryRow(`SELECT reactions FROM messages WHERE message_id = ?`, messageID).Scan(&existing); err != nil {
+	var version int64
+	if err := tx.QueryRow(`SELECT reactions, reactions_version FROM messages WHERE message_id = ?`, messageID).Scan(&existing, &version); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
 	}
-	if expectedReactions != nil && existing != *expectedReactions {
+	if expectedVersion != nil && version != *expectedVersion {
 		return false, nil
 	}
 
@@ -170,7 +187,7 @@ func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedR
 		return false, err
 	}
 
-	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, next, messageID); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, reactions_version = reactions_version + 1 WHERE message_id = ?`, next, messageID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
