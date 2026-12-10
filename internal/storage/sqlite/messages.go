@@ -30,6 +30,7 @@ const (
 // ProcessedAtMS are populated on reads; AppendInbox stamps ReceivedAtMS with
 // the repository's injected clock and always stores ProcessedAtMS as NULL.
 type InboxRecord struct {
+	RowID         int64
 	InboxID       string
 	AccountID     string
 	Generation    int64
@@ -118,9 +119,21 @@ func (r *MessageRepository) AppendInbox(
 	ctx context.Context,
 	record InboxRecord,
 ) (string, error) {
+	effectiveID, _, err := r.AppendInboxWithSeq(ctx, record)
+	return effectiveID, err
+}
+
+// AppendInboxWithSeq commits a raw transport frame before decoding and returns
+// the effective inbox ID plus a monotonic inbox sequence (the inserted row's
+// rowid on a fresh append, or the highest committed inbox rowid at the time a
+// deduplicated replay was observed).
+func (r *MessageRepository) AppendInboxWithSeq(
+	ctx context.Context,
+	record InboxRecord,
+) (string, int64, error) {
 	receivedAtMS, err := r.nowMS("append inbox")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	result, err := r.store.db.ExecContext(ctx, `
@@ -146,17 +159,21 @@ func (r *MessageRepository) AppendInbox(
 		record.Payload,
 	)
 	if err != nil {
-		return "", invalidInboxConstraintError(err, record.InboxID)
+		return "", 0, invalidInboxConstraintError(err, record.InboxID)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return "", fmt.Errorf("append inbox %q: read rows affected: %w", record.InboxID, err)
+		return "", 0, fmt.Errorf("append inbox %q: read rows affected: %w", record.InboxID, err)
 	}
 	if affected == 1 {
-		return record.InboxID, nil
+		rowID, err := result.LastInsertId()
+		if err != nil {
+			return "", 0, fmt.Errorf("append inbox %q: read inserted rowid: %w", record.InboxID, err)
+		}
+		return record.InboxID, rowID, nil
 	}
 	if affected != 0 || record.DedupeKey == "" {
-		return "", fmt.Errorf(
+		return "", 0, fmt.Errorf(
 			"append inbox %q: unexpected rows affected: %d",
 			record.InboxID,
 			affected,
@@ -164,18 +181,19 @@ func (r *MessageRepository) AppendInbox(
 	}
 
 	var existingID string
+	var maxRowID int64
 	if err := r.store.db.QueryRowContext(ctx, `
-		SELECT inbox_id
+		SELECT inbox_id, COALESCE((SELECT MAX(rowid) FROM inbox), 0)
 		FROM inbox
 		WHERE account_id = ? AND dedupe_key = ?
-	`, record.AccountID, record.DedupeKey).Scan(&existingID); err != nil {
-		return "", fmt.Errorf(
+	`, record.AccountID, record.DedupeKey).Scan(&existingID, &maxRowID); err != nil {
+		return "", 0, fmt.Errorf(
 			"append inbox %q: read existing deduplicated row: %w",
 			record.InboxID,
 			err,
 		)
 	}
-	return existingID, nil
+	return existingID, maxRowID, nil
 }
 
 // Unprocessed returns durable frames in append order. Multiple workers may
@@ -211,55 +229,6 @@ func (r *MessageRepository) MarkInboxProcessed(
 		return err
 	}
 	return markInboxProcessed(ctx, r.store.db, inboxID, accountID, nowMS)
-}
-
-// FindMessageConversationByRemoteID returns the single conversation holding
-// remoteMessageID under accountID, or ("", false, nil) if absent or ambiguous
-// across multiple threads.
-func (r *MessageRepository) FindMessageConversationByRemoteID(
-	ctx context.Context,
-	accountID string,
-	remoteMessageID string,
-) (string, bool, error) {
-	if r == nil || r.store == nil || r.store.db == nil {
-		return "", false, nil
-	}
-	accountID = strings.TrimSpace(accountID)
-	remoteMessageID = strings.TrimSpace(remoteMessageID)
-	if accountID == "" || remoteMessageID == "" {
-		return "", false, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	rows, err := r.store.db.QueryContext(ctx, `
-		SELECT DISTINCT conversation_id
-		FROM messages
-		WHERE account_id = ? AND remote_message_id = ?
-		LIMIT 2
-	`, accountID, remoteMessageID)
-	if err != nil {
-		return "", false, fmt.Errorf("find message conversation (%q, %q): %w", accountID, remoteMessageID, err)
-	}
-	defer rows.Close()
-
-	var convID string
-	count := 0
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return "", false, fmt.Errorf("scan message conversation (%q, %q): %w", accountID, remoteMessageID, err)
-		}
-		convID = id
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		return "", false, fmt.Errorf("iterate message conversation (%q, %q): %w", accountID, remoteMessageID, err)
-	}
-	if count != 1 {
-		return "", false, nil
-	}
-	return convID, true, nil
 }
 
 type inboxProcessExecer interface {
@@ -1091,6 +1060,7 @@ func (r *MessageRepository) recordProjectionAttachments(
 }
 
 const inboxColumns = `
+	rowid,
 	inbox_id,
 	account_id,
 	generation,
@@ -1104,6 +1074,7 @@ const inboxColumns = `
 func scanInboxRecord(row rowScanner) (InboxRecord, error) {
 	var record InboxRecord
 	err := row.Scan(
+		&record.RowID,
 		&record.InboxID,
 		&record.AccountID,
 		&record.Generation,

@@ -66,8 +66,6 @@ type ConversationEvent struct {
 	DisplayProtocolTS            int64
 	DisplayProtocolAuthoritative bool
 	ProtocolSender               *IdentityRef
-	ProtocolRemoteMessageID      string
-	RequireMessageThread         bool
 }
 
 type MessageEvent struct {

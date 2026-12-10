@@ -1615,7 +1615,9 @@ func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
 		t.Fatalf("Group thread relabeled by mismatched ConversationID status: (%q, %d), want (Text, 2000)", proto, ts)
 	}
 
-	// 5. Matching (ConversationID, MessageID) updates the owning thread.
+	// 5. Non-empty messages carrying content (not contentless stubs) update
+	//    their owning thread, while matching-(C, M) contentless non-tombstone
+	//    statuses stay skipped.
 	storeMsg(&gmproto.Message{
 		MessageID:         "msg-bob-out-1",
 		ConversationID:    "300",
@@ -1638,6 +1640,40 @@ func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfter.MetadataJSON); proto != "Text" || ts != 2000 {
 		t.Fatalf("Alice thread relabeled by contentless status: (%q, %d), want (Text, 2000)", proto, ts)
 	}
+	bobAfterStub, _ := store.GetConversation(bobConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobAfterStub.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Bob thread relabeled by contentless non-tombstone stub: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+	groupAfterStub, _ := store.GetConversation(groupConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(groupAfterStub.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Group thread relabeled by contentless non-tombstone stub: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+
+	// Non-empty messages with content on the owning thread do update protocol.
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-bob-out-1",
+		ConversationID:    "300",
+		Timestamp:         5100 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "to bob"}},
+		}},
+	}, 5100)
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-group-in-1",
+		ConversationID:    "group-400",
+		Timestamp:         5300 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT},
+		SenderParticipant: bobPart,
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "in group"}},
+		}},
+	}, 5300)
+	worker.drain(ctx)
+
 	bobAfter, _ := store.GetConversation(bobConv.ConversationID)
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobAfter.MetadataJSON); proto != "RCS" || ts != 5100 {
 		t.Fatalf("Bob thread protocol = (%q, %d), want (RCS, 5100)", proto, ts)
@@ -1733,25 +1769,19 @@ func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
 	}
 	worker.drain(ctx)
 
-	// Reconcile appends an authoritative RCS@5000 listing, and before/while the
-	// worker runs, the phone repeats the earlier Text@5000 push byte for byte.
-	// Drain the queued RCS@5000 listing first, then run the worker on the
-	// replayed Text@5000 item: the replay must not overwrite RCS@5000.
+	// Queue a replayed Text@5000 push BEFORE reconcile appends an authoritative
+	// RCS@5000 listing. Because worker.Run drains unprocessed durable rows
+	// (RCS@5000) before consuming the queued replay item, the replay runs after
+	// RCS@5000 and must lose tie authority to the newer competing write.
+	beforeReplayDecoded := counters.Snapshot(accountID).DecodedEvents
+	if err := sink.AppendIngress(ctx, textRec); err != nil {
+		t.Fatal(err)
+	}
 	rcsRec, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5000))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := sink.AppendHistoryIngress(ctx, rcsRec); err != nil {
-		t.Fatal(err)
-	}
-	worker.drain(ctx)
-	// Drain the work channel notification from AppendHistoryIngress before
-	// queuing the replay so Run executes the replay after RCS@5000.
-	for len(worker.work) > 0 {
-		<-worker.work
-	}
-	beforeReplayDecoded := counters.Snapshot(accountID).DecodedEvents
-	if err := sink.AppendIngress(ctx, textRec); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1761,10 +1791,10 @@ func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
 		runErr <- worker.Run(runCtx)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
-	for counters.Snapshot(accountID).DecodedEvents == beforeReplayDecoded {
+	for counters.Snapshot(accountID).DecodedEvents < beforeReplayDecoded+2 {
 		if time.Now().After(deadline) {
 			cancel()
-			t.Fatal("timed out waiting for worker to consume replay item")
+			t.Fatal("timed out waiting for worker to consume RCS listing and replay item")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1779,5 +1809,128 @@ func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 5000 {
 		t.Fatalf("protocol after replayed Text@5000 tie = (%q, %d), want (RCS, 5000)", proto, ts)
+	}
+}
+
+func TestGoogleReplayedLiveConversationKeepsTieAuthorityWhenLatest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-replay-switch-back.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{
+			{Codec: GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: NewGoogleDecoder(counters)},
+			{Codec: GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: NewGoogleDecoder(counters)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	textConv := &gmproto.Conversation{
+		ConversationID:       "conv-switch-back",
+		Name:                 "Peer Switch",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer Switch",
+			ID:              &gmproto.SmallInfo{Number: "+15555550134"},
+			FormattedNumber: "+1 555-555-0134",
+		}},
+	}
+	rcsConv := &gmproto.Conversation{
+		ConversationID:       "conv-switch-back",
+		Name:                 "Peer Switch",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants:         textConv.Participants,
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- worker.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Errorf("worker.Run: %v", err)
+		}
+	}()
+	startDeadline := time.Now().Add(2 * time.Second)
+	for !worker.Running() {
+		if time.Now().After(startDeadline) {
+			t.Fatal("timed out waiting for worker.Run to become active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	textRec, err := GoogleConversationRecord(accountID, 1, textConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcsRec, err := GoogleConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Text@5000 -> RCS@5000 -> Text@5000 (live switch back at equal timestamp).
+	for _, rec := range []bridge.RawIngressRecord{textRec, rcsRec, textRec} {
+		if err := sink.AppendIngress(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Sync(ctx); err != nil {
+			t.Fatalf("worker.Sync: %v", err)
+		}
+	}
+
+	got, err := store.GetConversationByRemote(accountID, "conv-switch-back")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("protocol after Text@5000 -> RCS@5000 -> Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
 	}
 }

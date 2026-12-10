@@ -906,7 +906,20 @@ func (a *App) recordLiveConversation(convID string, protocolTS int64) {
 	}
 	marks = append(marks, liveConvMark{seq: seq, tsMS: protocolTS})
 	if len(marks) > 64 {
-		marks = marks[len(marks)-64:]
+		// Carry the highest timestamp from evicted marks into the oldest kept
+		// mark so delayed older pushes cannot evict protection for a recent tie.
+		excess := len(marks) - 64
+		maxDroppedTS := marks[0].tsMS
+		for _, dropped := range marks[1:excess] {
+			if dropped.tsMS > maxDroppedTS {
+				maxDroppedTS = dropped.tsMS
+			}
+		}
+		if maxDroppedTS > marks[excess].tsMS {
+			marks[excess].tsMS = maxDroppedTS
+		}
+		copy(marks, marks[excess:])
+		marks = marks[:64]
 	}
 	a.liveConvAt[convID] = marks
 	a.liveConvMu.Unlock()

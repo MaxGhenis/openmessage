@@ -615,13 +615,12 @@ func TestGoogleDecoderDisplayProtocolAndEmptyStubProtocolEvent(t *testing.T) {
 	}
 	pe := tombstoneEvents[0].Conversation
 	if !pe.UpdateOnlyIfExists || !pe.KeepParticipantsIfEmpty || !pe.KeepTitleIfEmpty ||
-		pe.DisplayProtocol != "RCS" || pe.DisplayProtocolTS != 6000 || pe.DisplayProtocolAuthoritative ||
-		pe.RequireMessageThread {
+		pe.DisplayProtocol != "RCS" || pe.DisplayProtocolTS != 6000 || pe.DisplayProtocolAuthoritative {
 		t.Fatalf("tombstone protocol event = %+v, unexpected fields", pe)
 	}
 
-	// Empty OUTGOING_DISPLAYED also emits protocol-only EventConversation without MessageEvent,
-	// requiring an existing stored message thread so phone-swapped IDs cannot be relabeled.
+	// Empty OUTGOING_DISPLAYED non-tombstone stub is skipped without emitting
+	// a message or protocol event (matching legacy, preventing phone-swap stub relabeling).
 	outDispEvents := decodeGoogleMessage(t, decoder, "account-1", &gmproto.Message{
 		MessageID:      "m-out-disp-empty",
 		ConversationID: "conv-200",
@@ -631,11 +630,8 @@ func TestGoogleDecoderDisplayProtocolAndEmptyStubProtocolEvent(t *testing.T) {
 			IsMe: true,
 		},
 	}, false)
-	if len(outDispEvents) != 1 || outDispEvents[0].Kind != bridge.EventConversation ||
-		outDispEvents[0].Conversation.DisplayProtocol != "RCS" ||
-		!outDispEvents[0].Conversation.RequireMessageThread ||
-		outDispEvents[0].Conversation.ProtocolRemoteMessageID != "m-out-disp-empty" {
-		t.Fatalf("empty OUTGOING_DISPLAYED events = %+v, want protocol-only RCS EventConversation requiring message thread", outDispEvents)
+	if len(outDispEvents) != 0 {
+		t.Fatalf("empty OUTGOING_DISPLAYED events = %+v, want 0 (skipped non-tombstone stub)", outDispEvents)
 	}
 
 	// Type=1 INCOMING_DISPLAYED stays non-RCS; Type=4 INCOMING_DISPLAYED infers RCS.

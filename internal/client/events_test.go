@@ -582,7 +582,6 @@ func TestHandleMessage_RemovesAliasedAndUntaggedTmpPlaceholdersSafely(t *testing
 		t.Fatal(err)
 	}
 
-<<<<<<< HEAD
 	// 2. Two identical untagged sends ("ok"); second must survive a status update on the first canonical echo.
 	for _, m := range []*db.Message{
 		{MessageID: "tmp_ok_1", ConversationID: "c1", Body: "ok", Status: "OUTGOING_SENDING", IsFromMe: true, TimestampMS: 2000},

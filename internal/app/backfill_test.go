@@ -2521,7 +2521,11 @@ func TestStartRecentReconcileQueuesSameClientGapAndMergesInitialListenRecovered(
 			if tc.handlerFirst {
 				close(passRelease)
 				gen.Handler.OnRealtimeGapRecovered("listen_recovered")
+				handlerDeadline := time.Now().Add(2 * time.Second)
 				for app.reconcileRunning.Load() {
+					if time.Now().After(handlerDeadline) {
+						t.Fatal("timed out waiting for handler-first reconcile to finish")
+					}
 					time.Sleep(time.Millisecond)
 				}
 				if app.StartRecentReconcile("supervisor_reconnected") {

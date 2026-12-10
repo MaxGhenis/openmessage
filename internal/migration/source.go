@@ -501,28 +501,6 @@ func validateLegacyRelationships(dataset *legacyDataset) error {
 	return nil
 }
 
-func legacyTableColumns(ctx context.Context, database *sql.DB, table string) (map[string]bool, error) {
-	rows, err := database.QueryContext(ctx, "PRAGMA table_info("+table+")")
-	if err != nil {
-		return nil, err
-	}
-	columns := map[string]bool{}
-	for rows.Next() {
-		var cid, notNull, primaryKey int64
-		var name, dataType string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		columns[name] = true
-	}
-	if err := closeRows(rows); err != nil {
-		return nil, err
-	}
-	return columns, nil
-}
-
 func validateLegacySchema(ctx context.Context, database *sql.DB) error {
 	tables := make([]string, 0, len(requiredLegacyColumns))
 	for table := range requiredLegacyColumns {

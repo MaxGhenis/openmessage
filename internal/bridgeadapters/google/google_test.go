@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1106,11 +1108,21 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 	t.Run("initial ListenRecovered merges observer and handler while second gap runs", func(t *testing.T) {
 		host := newTestApp(t)
 		fake := &fakeTransport{}
-		a := newTestAdapter(t, host, fake)
+		var listCalls atomic.Int32
+		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, action := decodeOutgoingRPC(t, req)
+			if action == gmproto.ActionType_LIST_CONVERSATIONS {
+				listCalls.Add(1)
+			}
+			return nil, errors.New("mock list failure")
+		}))
+		t.Cleanup(gmCli.Disconnect)
+		a := New("google-primary", host, func() bool { return true })
+		a.newClient = func() (*client.Client, transportClient, error) {
+			return &client.Client{GM: gmCli, Logger: zerolog.Nop()}, fake, nil
+		}
 		sink := &recordingSink{}
 
-		var reconcileReasons []string
-		var mu sync.Mutex
 		run, err := a.Start(context.Background(), bridge.StartRequest{
 			AccountID:  "google-primary",
 			Generation: 2,
@@ -1120,29 +1132,34 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		}
 		t.Cleanup(func() { stopRun(t, run) })
 
-		prevOnGap := host.EventHandler.OnRealtimeGapRecovered
-		host.EventHandler.OnRealtimeGapRecovered = func(reason string) {
-			mu.Lock()
-			reconcileReasons = append(reconcileReasons, "handler:"+reason)
-			mu.Unlock()
-			prevOnGap(reason)
-		}
-
 		// Emitting ListenRecovered as the first ready event closes run.Ready()
-		// and also invokes the handler; MarkInitialGapReady merges both calls.
+		// and also invokes the handler; MarkInitialGapReady merges both calls
+		// into a single ListConversations reconcile RPC.
 		fake.emit(&events.ListenRecovered{})
 		<-run.Ready()
+		deadline := time.Now().Add(2 * time.Second)
+		for listCalls.Load() < 1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for initial ListenRecovered list call (got %d)", listCalls.Load())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		if host.StartRecentReconcile("supervisor_reconnected") {
 			t.Fatal("supervisor_reconnected started a second reconcile after initial ListenRecovered")
 		}
 
-		// A subsequent ListenRecovered on the same generation is not suppressed.
+		// A subsequent ListenRecovered on the same generation is not suppressed
+		// and triggers a second ListConversations RPC.
 		host.EventHandler.OnRealtimeGapRecovered("listen_recovered")
-		mu.Lock()
-		gotReasons := append([]string(nil), reconcileReasons...)
-		mu.Unlock()
-		if len(gotReasons) != 2 {
-			t.Fatalf("handler gap callbacks = %v, want 2", gotReasons)
+		deadline = time.Now().Add(2 * time.Second)
+		for listCalls.Load() < 2 {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for second ListenRecovered list call (got %d)", listCalls.Load())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := listCalls.Load(); got != 2 {
+			t.Fatalf("ListConversations RPC calls = %d, want 2", got)
 		}
 	})
 }
