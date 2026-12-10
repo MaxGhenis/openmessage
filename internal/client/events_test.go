@@ -1178,7 +1178,8 @@ func TestHandleMessageStubsInferProtocolWithoutEmptyStubOrIncomingNotify(t *test
 		t.Fatalf("OnConversationsChange calls = %d, want 1", convChanges)
 	}
 
-	// Contentless OUTGOING_DISPLAYED updates DisplayProtocol without storing stub.
+	// Contentless non-tombstone OUTGOING_DISPLAYED stub is skipped without
+	// inferring DisplayProtocol or storing a stub row.
 	handler.handleMessage(&libgm.WrappedMessage{
 		Message: &gmproto.Message{
 			MessageID:      "m-out-disp-empty",
@@ -1194,11 +1195,11 @@ func TestHandleMessageStubsInferProtocolWithoutEmptyStubOrIncomingNotify(t *test
 		t.Fatalf("OUTGOING_DISPLAYED stub stored messages = (%+v, %v), want 0", msgs, err)
 	}
 	convDisp, _ := store.GetConversation("c-stub-displayed")
-	if convDisp.DisplayProtocol != "RCS" {
-		t.Fatalf("OUTGOING_DISPLAYED protocol = %q, want RCS", convDisp.DisplayProtocol)
+	if convDisp.DisplayProtocol != "" {
+		t.Fatalf("OUTGOING_DISPLAYED non-tombstone stub protocol = %q, want empty", convDisp.DisplayProtocol)
 	}
-	if convChanges != 2 {
-		t.Fatalf("OnConversationsChange calls = %d, want 2", convChanges)
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange calls = %d, want 1", convChanges)
 	}
 
 	// INCOMING_DISPLAYED alone on Type == 1 SMS must NOT infer RCS.

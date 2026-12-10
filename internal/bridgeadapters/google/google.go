@@ -624,6 +624,9 @@ func (r *run) handleEvent(evt any) {
 	}
 	if eventMakesReady(evt) {
 		r.readyOnce.Do(func() {
+			if isGapRecoveryEvent(evt) {
+				r.generation.MarkInitialGapReady()
+			}
 			if r.generation.Ready() {
 				close(r.ready)
 			}
@@ -895,6 +898,15 @@ func eventMakesReady(evt any) bool {
 	case *events.ListenRecovered, *events.PhoneNotResponding,
 		*events.PhoneRespondingAgain, *events.NoDataReceived,
 		*libgm.WrappedMessage, *gmproto.Conversation, *gmproto.TypingData:
+		return true
+	default:
+		return false
+	}
+}
+
+func isGapRecoveryEvent(evt any) bool {
+	switch evt.(type) {
+	case *events.ListenRecovered, *events.PhoneRespondingAgain:
 		return true
 	default:
 		return false

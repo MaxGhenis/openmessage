@@ -983,7 +983,7 @@ func TestGoogleWorkerReplayFillsMissingProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed, err := worker.applyEvents(ctx, bridge.PlatformGoogle, false, liveRec, replayedInboxID, events, nil)
+	changed, err := worker.applyEvents(ctx, bridge.PlatformGoogle, false, liveRec, replayedInboxID, events, nil, false)
 	if err != nil || !changed {
 		t.Fatalf("applyEvents replay = (%v, %v), want (true, nil)", changed, err)
 	}
@@ -1567,8 +1567,9 @@ func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
 		SenderParticipant: &gmproto.Participant{IsMe: true},
 	}, 5000)
 
-	// 2. Outgoing contentless status referencing Bob's message even when wire
-	//    ConversationID is swapped ("200") updates Bob's thread, NOT Alice's.
+	// 2. Outgoing contentless status referencing Bob's message ID when wire
+	//    ConversationID is swapped ("200", Alice's thread) must NOT relabel
+	//    Bob's thread or Alice's thread (phone-swap message ID reuse guard).
 	storeMsg(&gmproto.Message{
 		MessageID:         "msg-bob-out-1",
 		ConversationID:    "200",
@@ -1589,11 +1590,43 @@ func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
 		SenderParticipant: bobPart,
 	}, 5200)
 
-	// 4. Incoming contentless status referencing the stored group message updates
-	//    the group thread without touching Alice or Bob's direct threads.
+	// 4. Incoming contentless status referencing the group message ID under a
+	//    mismatched ConversationID ("200") must NOT relabel any thread.
 	storeMsg(&gmproto.Message{
 		MessageID:         "msg-group-in-1",
 		ConversationID:    "200",
+		Timestamp:         5300 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT},
+		SenderParticipant: bobPart,
+	}, 5300)
+	worker.drain(ctx)
+
+	aliceAfterMismatch, _ := store.GetConversation(aliceConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfterMismatch.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Alice thread relabeled by mismatched status: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+	bobAfterMismatch, _ := store.GetConversation(bobConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobAfterMismatch.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Bob thread relabeled by mismatched ConversationID status: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+	groupAfterMismatch, _ := store.GetConversation(groupConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(groupAfterMismatch.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Group thread relabeled by mismatched ConversationID status: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+
+	// 5. Matching (ConversationID, MessageID) updates the owning thread.
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-bob-out-1",
+		ConversationID:    "300",
+		Timestamp:         5100 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+	}, 5100)
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-group-in-1",
+		ConversationID:    "group-400",
 		Timestamp:         5300 * 1000,
 		Type:              4,
 		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT},
@@ -1612,5 +1645,139 @@ func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
 	groupAfter, _ := store.GetConversation(groupConv.ConversationID)
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(groupAfter.MetadataJSON); proto != "RCS" || ts != 5300 {
 		t.Fatalf("Group thread protocol = (%q, %d), want (RCS, 5300)", proto, ts)
+	}
+}
+
+func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{
+			{Codec: GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: NewGoogleDecoder(counters)},
+			{Codec: GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: NewGoogleDecoder(counters)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	textConv := &gmproto.Conversation{
+		ConversationID:       "conv-replay-tie",
+		Name:                 "Peer Tie",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer Tie",
+			ID:              &gmproto.SmallInfo{Number: "+15555550133"},
+			FormattedNumber: "+1 555-555-0133",
+		}},
+	}
+	rcsConv := &gmproto.Conversation{
+		ConversationID:       "conv-replay-tie",
+		Name:                 "Peer Tie",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants:         textConv.Participants,
+	}
+
+	textRec, err := GoogleConversationRecord(accountID, 1, textConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, textRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Reconcile appends an authoritative RCS@5000 listing, and before/while the
+	// worker runs, the phone repeats the earlier Text@5000 push byte for byte.
+	// Drain the queued RCS@5000 listing first, then run the worker on the
+	// replayed Text@5000 item: the replay must not overwrite RCS@5000.
+	rcsRec, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, rcsRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+	// Drain the work channel notification from AppendHistoryIngress before
+	// queuing the replay so Run executes the replay after RCS@5000.
+	for len(worker.work) > 0 {
+		<-worker.work
+	}
+	beforeReplayDecoded := counters.Snapshot(accountID).DecodedEvents
+	if err := sink.AppendIngress(ctx, textRec); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- worker.Run(runCtx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for counters.Snapshot(accountID).DecodedEvents == beforeReplayDecoded {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("timed out waiting for worker to consume replay item")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runErr; err != nil {
+		t.Fatalf("worker.Run: %v", err)
+	}
+
+	got, err := store.GetConversationByRemote(accountID, "conv-replay-tie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 5000 {
+		t.Fatalf("protocol after replayed Text@5000 tie = (%q, %d), want (RCS, 5000)", proto, ts)
 	}
 }

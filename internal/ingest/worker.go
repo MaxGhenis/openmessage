@@ -248,9 +248,10 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
-			// dedupe-equivalent frame to exercise stale-replay classification.
+			// dedupe-equivalent frame without tie authority to exercise
+			// stale-replay classification without clobbering newer ties.
 			if item.replay {
-				w.handleRecord(ctx, item.inboxID, item.record)
+				w.handleRecordWithReplay(ctx, item.inboxID, item.record, true)
 			}
 			w.drain(ctx)
 		}
@@ -397,6 +398,15 @@ func (w *Worker) handleRecord(
 	inboxID string,
 	record bridge.RawIngressRecord,
 ) (changed bool) {
+	return w.handleRecordWithReplay(ctx, inboxID, record, false)
+}
+
+func (w *Worker) handleRecordWithReplay(
+	ctx context.Context,
+	inboxID string,
+	record bridge.RawIngressRecord,
+	replay bool,
+) (changed bool) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			changed = false
@@ -412,7 +422,7 @@ func (w *Worker) handleRecord(
 	progress := &historyFrameProgress{}
 	err := retryTransient(ctx, func() error {
 		var err error
-		changed, err = w.processRecordAttempt(ctx, inboxID, record, progress)
+		changed, err = w.processRecordAttemptWithReplay(ctx, inboxID, record, progress, replay)
 		return err
 	})
 	if err == nil || ctx.Err() != nil {
@@ -556,6 +566,16 @@ func (w *Worker) processRecordAttempt(
 	record bridge.RawIngressRecord,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	return w.processRecordAttemptWithReplay(ctx, inboxID, record, progress, false)
+}
+
+func (w *Worker) processRecordAttemptWithReplay(
+	ctx context.Context,
+	inboxID string,
+	record bridge.RawIngressRecord,
+	progress *historyFrameProgress,
+	replay bool,
+) (bool, error) {
 	registration, exists := w.decoders[record.Codec]
 	if !exists {
 		return false, quarantine(fmt.Errorf("unknown ingress codec %q", record.Codec))
@@ -572,7 +592,7 @@ func (w *Worker) processRecordAttempt(
 		}
 	}
 	w.counters.account(record.AccountID).decodedEvents.Add(uint64(len(events)))
-	changed, err := w.applyEvents(ctx, registration.platform, registration.history, record, inboxID, events, progress)
+	changed, err := w.applyEvents(ctx, registration.platform, registration.history, record, inboxID, events, progress, replay)
 	return changed, classifyApplyError(err)
 }
 
@@ -645,7 +665,17 @@ func (w *Worker) applyEvents(
 	inboxID string,
 	events []bridge.Event,
 	progress *historyFrameProgress,
+	replay bool,
 ) (bool, error) {
+	if replay {
+		for i := range events {
+			if events[i].Kind == bridge.EventConversation && events[i].Conversation != nil {
+				conv := *events[i].Conversation
+				conv.DisplayProtocolAuthoritative = false
+				events[i].Conversation = &conv
+			}
+		}
+	}
 	accountID := record.AccountID
 	changed := false
 	googleSnapshots := make(map[string]*googleReactionSnapshot)
@@ -922,16 +952,30 @@ func (w *Worker) applyEvents(
 			if remoteMessageID == "" {
 				continue
 			}
-			targetConvID, found, err := w.messages.FindMessageConversationByRemoteID(ctx, accountID, remoteMessageID)
+			bound, _, err := w.existingConversation(accountID, platform, pe.RemoteConversationID)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				continue
+			}
 			if err != nil {
 				return false, err
 			}
-			if !found {
+			if !history {
+				contradicts, err := w.protocolEventContradictsBound(accountID, platform, pe)
+				if err != nil {
+					return false, err
+				}
+				if contradicts {
+					continue
+				}
+			}
+			if _, err := w.messages.GetMessageByRemote(ctx, accountID, bound.ConversationID, remoteMessageID); errors.Is(err, sqlite.ErrNotFound) {
 				continue
+			} else if err != nil {
+				return false, err
 			}
 			updated, err := w.store.UpdateConversationDisplayProtocol(
 				ctx,
-				targetConvID,
+				bound.ConversationID,
 				pe.DisplayProtocol,
 				pe.DisplayProtocolTS,
 				pe.DisplayProtocolAuthoritative,

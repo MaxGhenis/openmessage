@@ -2744,3 +2744,97 @@ func TestReconcileStatusMessageDuringFetchDoesNotStripListingAuthority(t *testin
 		t.Fatalf("v2 conv2 after status during fetch = (%q, %v), want RCS", v2Conv2, err)
 	}
 }
+
+func TestReconcileDelayedLiveConversationDoesNotStripListingAuthority(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	const conv1 = "conv-first-delayed"
+	const conv2 = "conv-delayed-live"
+	makeConv := func(id, phone string, typ gmproto.ConversationType, tsMS int64) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       id,
+			Name:                 "Peer " + id,
+			Type:                 typ,
+			LastMessageTimestamp: tsMS * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Peer " + id,
+				ID:              &gmproto.SmallInfo{Number: phone},
+				FormattedNumber: phone,
+			}},
+		}
+	}
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				makeConv(conv1, "+15555550193", gmproto.ConversationType_SMS, 5000),
+				makeConv(conv2, "+15555550194", gmproto.ConversationType_RCS, 5000),
+			}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			conv1: {{makeMsg("m-delayed-1", conv1, "hi", 4900)}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	ingress := &hcdIngress{sink: v2.sink}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+
+	// Seed both stores with Text@5000.
+	for _, c := range []*gmproto.Conversation{
+		makeConv(conv1, "+15555550193", gmproto.ConversationType_SMS, 5000),
+		makeConv(conv2, "+15555550194", gmproto.ConversationType_SMS, 5000),
+	} {
+		if err := a.storeConversationWithAuthority(c, true); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, c, time.UnixMilli(5000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.sink.AppendIngress(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v2.drain(t)
+
+	liveHandler := &client.EventHandler{
+		Store:                     a.Store,
+		Logger:                    zerolog.Nop(),
+		OnLiveConversation:        a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
+	}
+	delayedSent := false
+	mock.afterFetchMessages = func(id string, page int) {
+		if id == conv1 && page == 0 && !delayedSent {
+			delayedSent = true
+			// Deliver a delayed Text@4000 live conversation push while
+			// reconcile is holding a fresh RCS@5000 listing for conv2.
+			// Because 4000 < 5000, the delayed push must not strip the
+			// listing's tie-breaking authority.
+			delayed := makeConv(conv2, "+15555550194", gmproto.ConversationType_SMS, 4000)
+			a.WithLiveConversationApply(func() {
+				liveHandler.RecordLiveConversations(delayed)
+				rec, recErr := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, delayed, time.UnixMilli(4000))
+				if recErr == nil {
+					_ = v2.sink.AppendIngress(context.Background(), rec)
+				}
+			})
+			liveHandler.Handle(delayed)
+		}
+	}
+
+	a.reconcileRecentConversations("listen_recovered")
+	v2.drain(t)
+	if !delayedSent {
+		t.Fatal("delayed live push hook did not run")
+	}
+
+	legacyConv2, err := a.Store.GetConversation(conv2)
+	if err != nil || legacyConv2.DisplayProtocol != "RCS" || legacyConv2.DisplayProtocolTS != 5000 {
+		t.Fatalf("legacy conv2 after delayed live push = (%+v, %v), want RCS@5000", legacyConv2, err)
+	}
+	v2Conv2, err := sqliteV2Proto(v2.store, conv2)
+	if err != nil || v2Conv2 != "RCS" {
+		t.Fatalf("v2 conv2 after delayed live push = (%q, %v), want RCS", v2Conv2, err)
+	}
+}

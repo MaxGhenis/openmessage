@@ -28,23 +28,23 @@ type OnSessionInvalid func()
 type OnConnectionLost func()
 
 type EventHandler struct {
-	Store                    *db.Store
-	Logger                   zerolog.Logger
-	SessionPath              string
-	Client                   *Client
-	Now                      func() time.Time
-	PersistCookiesEvery      time.Duration
-	OnConversationsChange    func()
-	OnSessionInvalid         OnSessionInvalid
-	OnConnectionLost         OnConnectionLost
-	OnIncomingMessage        func(*db.Message)
-	OnPendingMedia           func(conversationID, messageID string)
-	OnMessagesChange         func(string)
-	OnRealtimeGapRecovered   func(string)
-	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
-	OnPhoneRespondingChange  func(bool)
-	OnLiveConversation       func(string)
+	Store                     *db.Store
+	Logger                    zerolog.Logger
+	SessionPath               string
+	Client                    *Client
+	Now                       func() time.Time
+	PersistCookiesEvery       time.Duration
+	OnConversationsChange     func()
+	OnSessionInvalid          OnSessionInvalid
+	OnConnectionLost          OnConnectionLost
+	OnIncomingMessage         func(*db.Message)
+	OnPendingMedia            func(conversationID, messageID string)
+	OnMessagesChange          func(string)
+	OnRealtimeGapRecovered    func(string)
+	OnTypingChange            func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleAvatarCandidates  func([]db.ContactAvatarCandidate)
+	OnPhoneRespondingChange   func(bool)
+	OnLiveConversation        func(convID string, protocolTS int64)
 	WithLiveConversationWrite func(func())
 
 	cookieSaveMu     sync.Mutex
@@ -133,22 +133,23 @@ func (h *EventHandler) Handle(rawEvt any) {
 
 // RecordLiveConversations notifies OnLiveConversation for any live
 // conversation update before ingest teeing or legacy storage runs. Status-only
-// and message events are excluded because they never win equal-timestamp ties
-// and must not strip a concurrent listing's authority.
+// and message events, as well as snapshots without a display protocol, are
+// excluded because they never win equal-timestamp ties and must not strip a
+// concurrent listing's authority.
 func (h *EventHandler) RecordLiveConversations(rawEvt any) {
 	if h == nil || h.OnLiveConversation == nil {
 		return
 	}
 	switch evt := rawEvt.(type) {
 	case *gmproto.Conversation:
-		if convID := liveConversationID(evt); convID != "" {
-			h.OnLiveConversation(convID)
+		if convID, protocolTS, ok := liveConversationProtocol(evt); ok {
+			h.OnLiveConversation(convID, protocolTS)
 		}
 	case *events.ClientReady:
 		if evt != nil {
 			for _, conv := range evt.Conversations {
-				if convID := liveConversationID(conv); convID != "" {
-					h.OnLiveConversation(convID)
+				if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
+					h.OnLiveConversation(convID, protocolTS)
 				}
 			}
 		}
@@ -173,14 +174,19 @@ func liveConversationID(conv *gmproto.Conversation) string {
 	return strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
 }
 
-func liveMessageConversationID(msg *gmproto.Message) string {
-	if msg == nil {
-		return ""
+func liveConversationProtocol(conv *gmproto.Conversation) (string, int64, bool) {
+	if conv == nil {
+		return "", 0, false
 	}
-	if id := strings.TrimSpace(msg.GetConversationID()); id != "" {
-		return id
+	convID := liveConversationID(conv)
+	if convID == "" || ConversationDisplayProtocol(conv.GetType()) == "" {
+		return "", 0, false
 	}
-	return strings.TrimSpace(msg.GetSomeKindOfGroupID().GetConversationID())
+	ts := conv.GetLastMessageTimestamp() / 1000
+	if ts < 0 {
+		ts = 0
+	}
+	return convID, ts, true
 }
 
 func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
@@ -247,15 +253,17 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		return
 	}
 
-	protocolUpdated := inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg)
-
 	// Drop completed contentless stubs (e.g. an empty message that group
 	// activity leaks into a 1:1 thread). They would render as "Empty message"
-	// and wrongly surface the conversation in recents. Protocol evidence was
-	// extracted above so status-only/tombstone stubs still update the badge.
+	// and wrongly surface the conversation in recents. Only tombstone stubs
+	// carry standalone thread-level protocol transitions here; non-tombstone
+	// stubs are skipped without inferring protocol (matching main) so a leaked
+	// or phone-swapped stub cannot relabel an unrelated thread.
 	if db.IsEmptyStubMessage(dbMsg) {
-		if protocolUpdated && h.OnConversationsChange != nil {
-			h.OnConversationsChange()
+		if IsTombstoneStatus(dbMsg.Status) {
+			if inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg) && h.OnConversationsChange != nil {
+				h.OnConversationsChange()
+			}
 		}
 		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
 		return
@@ -265,6 +273,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}
+	_ = inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg)
 
 	h.Logger.Debug().
 		Str("msg_id", dbMsg.MessageID).
@@ -317,7 +326,9 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	var stored bool
 	h.withLiveConversationWrite(func() {
 		if h.OnLiveConversation != nil && conv != nil {
-			h.OnLiveConversation(liveConversationID(conv))
+			if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
+				h.OnLiveConversation(convID, protocolTS)
+			}
 		}
 		stored = h.storeConversation(conv)
 	})

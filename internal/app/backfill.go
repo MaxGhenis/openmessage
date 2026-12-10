@@ -759,8 +759,6 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 }
 
 func (a *App) reconcileRecentConversations(reason string) {
-	defer a.reconcileRunning.Store(false)
-
 	catchUp := a.beginGoogleCatchUp("reconcile_" + reason)
 	if catchUp == nil {
 		a.Logger.Warn().Str("reason", reason).Msg("Skipping recent reconcile because client is not connected")
@@ -1036,14 +1034,13 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
 
-	// Infer protocol evidence before skipping contentless stubs so status-only
-	// frames (such as OUTGOING_DISPLAYED or INCOMING_FAILED_TO_DECRYPT) update
-	// the thread badge without storing "Empty message" rows.
-	client.InferDisplayProtocolFromMessage(a.Store, a.Logger, msg, dbMsg)
-
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
-	// message" rows that the live path and startup repair remove.
+	// message" rows that the live path and startup repair remove. Only
+	// tombstone stubs carry standalone thread-level protocol transitions.
 	if db.IsEmptyStubMessage(dbMsg) {
+		if client.IsTombstoneStatus(dbMsg.Status) {
+			client.InferDisplayProtocolFromMessage(a.Store, a.Logger, msg, dbMsg)
+		}
 		return
 	}
 
@@ -1051,4 +1048,5 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
 		return
 	}
+	client.InferDisplayProtocolFromMessage(a.Store, a.Logger, msg, dbMsg)
 }

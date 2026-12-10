@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"sync/atomic"
 
 	"github.com/maxghenis/openmessage/internal/client"
 )
@@ -15,6 +16,10 @@ type GoogleGeneration struct {
 	Handler *client.EventHandler
 	// history is fixed at birth (BeginGoogleGenerationWithHistory).
 	history GoogleHistoryIngress
+
+	hasInitialGap      atomic.Bool
+	initialGapInFlight atomic.Bool
+	initialGapClaimed  atomic.Bool
 }
 
 // BeginGoogleGeneration installs a fresh legacy client for the unchanged
@@ -49,9 +54,13 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnTypingChange:           a.OnTypingChange,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
+			if generation.initialGapInFlight.Swap(false) {
+				a.startRecentReconcileForInitialGap(reason, generation)
+				return
+			}
 			a.StartRecentReconcile(reason)
 		},
-		OnPhoneRespondingChange: generation.PhoneResponding,
+		OnPhoneRespondingChange:   generation.PhoneResponding,
 		OnConnectionLost:          generation.ConnectionLost,
 		OnSessionInvalid:          generation.SessionInvalid,
 		OnLiveConversation:        a.recordLiveConversation,
@@ -75,6 +84,18 @@ func (g *GoogleGeneration) current() bool {
 	current := g.Client != nil && g.app.googleGeneration == g && g.app.Client == g.Client
 	g.app.clientMu.RUnlock()
 	return current
+}
+
+// MarkInitialGapReady records that this generation's initial Ready() transition
+// was triggered by a realtime gap-recovery event (ListenRecovered or
+// PhoneRespondingAgain), so the supervisor observer and handler calls from that
+// single event merge into one reconcile pass.
+func (g *GoogleGeneration) MarkInitialGapReady() {
+	if g == nil {
+		return
+	}
+	g.hasInitialGap.Store(true)
+	g.initialGapInFlight.Store(true)
 }
 
 // Ready publishes compatibility status only after the adapter has observed a

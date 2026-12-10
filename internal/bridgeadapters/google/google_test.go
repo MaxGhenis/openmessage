@@ -1063,7 +1063,7 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		}
 		t.Cleanup(func() { stopRun(t, run) })
 
-		host.EventHandler.OnLiveConversation = func(convID string) {
+		host.EventHandler.OnLiveConversation = func(convID string, _ int64) {
 			mu.Lock()
 			eventsSeen = append(eventsSeen, "seq:"+convID)
 			mu.Unlock()
@@ -1100,6 +1100,49 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		mu.Unlock()
 		if len(got) < 3 || got[1] != "seq:conv-seq-1" || got[2] != "tee:"+ingest.GoogleCodec {
 			t.Fatalf("event order = %v, want seq:conv-seq-1 before tee:%s", got, ingest.GoogleCodec)
+		}
+	})
+
+	t.Run("initial ListenRecovered merges observer and handler while second gap runs", func(t *testing.T) {
+		host := newTestApp(t)
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+		sink := &recordingSink{}
+
+		var reconcileReasons []string
+		var mu sync.Mutex
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 2,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		prevOnGap := host.EventHandler.OnRealtimeGapRecovered
+		host.EventHandler.OnRealtimeGapRecovered = func(reason string) {
+			mu.Lock()
+			reconcileReasons = append(reconcileReasons, "handler:"+reason)
+			mu.Unlock()
+			prevOnGap(reason)
+		}
+
+		// Emitting ListenRecovered as the first ready event closes run.Ready()
+		// and also invokes the handler; MarkInitialGapReady merges both calls.
+		fake.emit(&events.ListenRecovered{})
+		<-run.Ready()
+		if host.StartRecentReconcile("supervisor_reconnected") {
+			t.Fatal("supervisor_reconnected started a second reconcile after initial ListenRecovered")
+		}
+
+		// A subsequent ListenRecovered on the same generation is not suppressed.
+		host.EventHandler.OnRealtimeGapRecovered("listen_recovered")
+		mu.Lock()
+		gotReasons := append([]string(nil), reconcileReasons...)
+		mu.Unlock()
+		if len(gotReasons) != 2 {
+			t.Fatalf("handler gap callbacks = %v, want 2", gotReasons)
 		}
 	})
 }

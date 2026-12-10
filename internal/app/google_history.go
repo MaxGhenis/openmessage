@@ -141,12 +141,16 @@ func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conver
 		return c.app.storeConversationWithAuthority(nil, false)
 	}
 	convID := conversation.GetConversationID()
-	if !c.app.hasLiveConversationSince(convID, fetchSeq) {
+	listingTS := conversation.GetLastMessageTimestamp() / 1000
+	if listingTS < 0 {
+		listingTS = 0
+	}
+	if !c.app.hasLiveConversationSince(convID, fetchSeq, listingTS) {
 		var closedErr error
 		var legacyErr error
 		var wroteAuthoritative bool
 		c.app.WithLiveConversationApply(func() {
-			if c.app.hasLiveConversationSince(convID, fetchSeq) {
+			if c.app.hasLiveConversationSince(convID, fetchSeq, listingTS) {
 				return
 			}
 			wroteAuthoritative = true

@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -165,7 +164,6 @@ type App struct {
 	reconcileMu               sync.Mutex
 	reconcilePending          bool
 	reconcilePendingReason    string
-	reconcileClientToken      any
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
 	avatarSyncWG              sync.WaitGroup
@@ -208,7 +206,12 @@ type App struct {
 	liveConvMu                sync.Mutex
 	liveConvApplyMu           sync.Mutex
 	liveConvSeq               atomic.Uint64
-	liveConvAt                map[string]uint64
+	liveConvAt                map[string][]liveConvMark
+}
+
+type liveConvMark struct {
+	seq  uint64
+	tsMS int64
 }
 
 type GoogleStatusSnapshot struct {
@@ -662,7 +665,7 @@ func (a *App) LoadAndConnect() error {
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
-		OnLiveConversation:      a.recordLiveConversation,
+		OnLiveConversation:        a.recordLiveConversation,
 		WithLiveConversationWrite: a.WithLiveConversationApply,
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
@@ -801,20 +804,26 @@ func (a *App) StartDeepBackfill() bool {
 }
 
 func (a *App) StartRecentReconcile(reason string) bool {
-	if a.backfillRunning.Load() {
-		return false
-	}
-	a.reconcileMu.Lock()
-	if a.backfillRunning.Load() {
-		a.reconcileMu.Unlock()
-		return false
-	}
-	curToken := a.currentReconcileClientToken()
-	if !a.reconcileRunning.CompareAndSwap(false, true) {
-		if sameClientToken(curToken, a.reconcileClientToken) {
-			a.reconcileMu.Unlock()
-			return false
+	if reason == "supervisor_reconnected" {
+		if gen := a.currentGoogleGeneration(); gen != nil && gen.hasInitialGap.Load() {
+			if !gen.initialGapClaimed.CompareAndSwap(false, true) {
+				return false
+			}
 		}
+	}
+	return a.queueOrStartRecentReconcile(reason)
+}
+
+func (a *App) startRecentReconcileForInitialGap(reason string, gen *GoogleGeneration) bool {
+	if gen != nil && !gen.initialGapClaimed.CompareAndSwap(false, true) {
+		return false
+	}
+	return a.queueOrStartRecentReconcile(reason)
+}
+
+func (a *App) queueOrStartRecentReconcile(reason string) bool {
+	a.reconcileMu.Lock()
+	if a.backfillRunning.Load() || !a.reconcileRunning.CompareAndSwap(false, true) {
 		a.reconcilePending = true
 		a.reconcilePendingReason = reason
 		a.reconcileMu.Unlock()
@@ -822,7 +831,6 @@ func (a *App) StartRecentReconcile(reason string) bool {
 	}
 	a.reconcilePending = false
 	a.reconcilePendingReason = ""
-	a.reconcileClientToken = curToken
 	a.reconcileMu.Unlock()
 	go a.runRecentReconcileLoop(reason)
 	return true
@@ -832,16 +840,7 @@ func (a *App) runRecentReconcileLoop(reason string) {
 	for {
 		a.reconcileRecentConversations(reason)
 		a.reconcileMu.Lock()
-		if !a.reconcileRunning.CompareAndSwap(false, true) {
-			a.reconcileMu.Unlock()
-			return
-		}
 		if !a.reconcilePending || a.backfillRunning.Load() {
-			if a.backfillRunning.Load() {
-				a.reconcilePending = false
-				a.reconcilePendingReason = ""
-			}
-			a.reconcileClientToken = nil
 			a.reconcileRunning.Store(false)
 			a.reconcileMu.Unlock()
 			return
@@ -849,36 +848,18 @@ func (a *App) runRecentReconcileLoop(reason string) {
 		reason = a.reconcilePendingReason
 		a.reconcilePending = false
 		a.reconcilePendingReason = ""
-		a.reconcileClientToken = a.currentReconcileClientToken()
 		a.reconcileMu.Unlock()
 	}
 }
 
-func (a *App) currentReconcileClientToken() any {
+func (a *App) currentGoogleGeneration() *GoogleGeneration {
 	if a == nil {
 		return nil
 	}
-	if a.gmClient != nil {
-		return a.gmClient
-	}
 	a.clientMu.RLock()
-	cli := a.Client
+	gen := a.googleGeneration
 	a.clientMu.RUnlock()
-	if cli != nil && cli.GM != nil {
-		return cli.GM
-	}
-	return nil
-}
-
-func sameClientToken(a, b any) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
-		return false
-	}
-	return a == b
+	return gen
 }
 
 // WithLiveConversationApply serializes live conversation sequence recording and
@@ -903,24 +884,35 @@ func (a *App) currentLiveConversationSeq() uint64 {
 	return a.liveConvSeq.Load()
 }
 
-func (a *App) recordLiveConversation(convID string) {
+func (a *App) recordLiveConversation(convID string, protocolTS int64) {
 	if a == nil {
 		return
 	}
 	convID = strings.TrimSpace(convID)
 	if convID == "" {
 		return
+	}
+	if protocolTS < 0 {
+		protocolTS = 0
 	}
 	seq := a.liveConvSeq.Add(1)
 	a.liveConvMu.Lock()
 	if a.liveConvAt == nil {
-		a.liveConvAt = make(map[string]uint64)
+		a.liveConvAt = make(map[string][]liveConvMark)
 	}
-	a.liveConvAt[convID] = seq
+	marks := a.liveConvAt[convID]
+	for len(marks) > 0 && marks[len(marks)-1].tsMS <= protocolTS {
+		marks = marks[:len(marks)-1]
+	}
+	marks = append(marks, liveConvMark{seq: seq, tsMS: protocolTS})
+	if len(marks) > 64 {
+		marks = marks[len(marks)-64:]
+	}
+	a.liveConvAt[convID] = marks
 	a.liveConvMu.Unlock()
 }
 
-func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64) bool {
+func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64, minProtocolTS int64) bool {
 	if a == nil {
 		return false
 	}
@@ -928,10 +920,20 @@ func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64) bool {
 	if convID == "" {
 		return false
 	}
+	if minProtocolTS < 0 {
+		minProtocolTS = 0
+	}
 	a.liveConvMu.Lock()
-	seq := a.liveConvAt[convID]
+	marks := a.liveConvAt[convID]
+	var matched bool
+	for _, mark := range marks {
+		if mark.seq > sinceSeq && mark.tsMS >= minProtocolTS {
+			matched = true
+			break
+		}
+	}
 	a.liveConvMu.Unlock()
-	return seq > sinceSeq
+	return matched
 }
 
 var pendingMediaRefreshSchedule = []time.Duration{
@@ -1101,7 +1103,20 @@ func (a *App) beginBackfill() bool {
 }
 
 func (a *App) endBackfill() {
+	a.reconcileMu.Lock()
 	a.backfillRunning.Store(false)
+	var startReason string
+	var start bool
+	if a.reconcilePending && a.reconcileRunning.CompareAndSwap(false, true) {
+		startReason = a.reconcilePendingReason
+		a.reconcilePending = false
+		a.reconcilePendingReason = ""
+		start = true
+	}
+	a.reconcileMu.Unlock()
+	if start {
+		go a.runRecentReconcileLoop(startReason)
+	}
 }
 
 func (a *App) emitConversationsChange() {

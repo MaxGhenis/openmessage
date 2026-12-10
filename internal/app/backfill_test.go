@@ -2236,7 +2236,8 @@ func TestBackfillInfersRCSFromEmptyStubAndOutgoingDisplayedWithoutInsertingStub(
 		t.Fatalf("conv-stub-tomb display_protocol = %q, want RCS", convTomb.DisplayProtocol)
 	}
 
-	// Newer contentless OUTGOING_DISPLAYED upgrades Text -> RCS without storing stub row.
+	// Contentless non-tombstone OUTGOING_DISPLAYED stub is skipped without
+	// relabeling the thread or storing a stub row.
 	a.storeMessage(&gmproto.Message{
 		MessageID:      "bf-out-disp-empty",
 		ConversationID: "conv-stub-disp",
@@ -2250,8 +2251,8 @@ func TestBackfillInfersRCSFromEmptyStubAndOutgoingDisplayedWithoutInsertingStub(
 		t.Fatalf("conv-stub-disp messages = (%+v, %v), want 0", msgs, err)
 	}
 	convDisp, _ := store.GetConversation("conv-stub-disp")
-	if convDisp.DisplayProtocol != "RCS" {
-		t.Fatalf("conv-stub-disp display_protocol = %q, want RCS", convDisp.DisplayProtocol)
+	if convDisp.DisplayProtocol != "Text" {
+		t.Fatalf("conv-stub-disp display_protocol = %q, want Text", convDisp.DisplayProtocol)
 	}
 
 	// Newer Type=1 INCOMING_DISPLAYED must keep SMS/Text rather than marking RCS.
@@ -2424,7 +2425,195 @@ func TestStartRecentReconcileRetriesQueuedRequestWhenPriorRunAborts(t *testing.T
 	}
 }
 
-func TestStartRecentReconcileSkipsQueueWhenRunningForSameClient(t *testing.T) {
+func TestStartRecentReconcileQueuesSameClientGapAndMergesInitialListenRecovered(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Part 1: A second gap request on the same client while a pass is active
+	// must queue and run afterward.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+
+	if !a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-started
+
+	if a.StartRecentReconcile("listen_recovered") {
+		t.Fatal("second StartRecentReconcile() while running = true, want false")
+	}
+	a.reconcileMu.Lock()
+	queued := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if !queued {
+		t.Fatal("reconcilePending = false while second gap queued, want true")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for queued reconcile to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("ListConversationsWithCursor calls after same-client second gap = %d, want 2", got)
+	}
+	a.reconcileMu.Lock()
+	pendingAfter := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if pendingAfter {
+		t.Fatal("reconcilePending = true after passes finished, want false")
+	}
+
+	// Part 2: Merging the two calls from one ListenRecovered event (both
+	// handler-first after completion and observer-first while running).
+	for _, tc := range []struct {
+		name         string
+		handlerFirst bool
+	}{
+		{name: "handler_finishes_before_observer", handlerFirst: true},
+		{name: "observer_before_handler", handlerFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			passStarted := make(chan struct{})
+			passRelease := make(chan struct{})
+			c := &blockingListGMClient{
+				mockGMClient: &mockGMClient{},
+				onList: func() (*gmproto.ListConversationsResponse, error) {
+					if calls.Add(1) == 1 {
+						close(passStarted)
+						<-passRelease
+					}
+					return &gmproto.ListConversationsResponse{}, nil
+				},
+			}
+			app := &App{
+				Store:    store,
+				Logger:   zerolog.Nop(),
+				gmClient: c,
+			}
+			gen := app.BeginGoogleGeneration(nil)
+			gen.MarkInitialGapReady()
+
+			if tc.handlerFirst {
+				close(passRelease)
+				gen.Handler.OnRealtimeGapRecovered("listen_recovered")
+				for app.reconcileRunning.Load() {
+					time.Sleep(time.Millisecond)
+				}
+				if app.StartRecentReconcile("supervisor_reconnected") {
+					t.Fatal("supervisor_reconnected started second pass after handler already reconciled initial ListenRecovered")
+				}
+			} else {
+				if !app.StartRecentReconcile("supervisor_reconnected") {
+					t.Fatal("supervisor_reconnected = false, want true")
+				}
+				<-passStarted
+				gen.Handler.OnRealtimeGapRecovered("listen_recovered")
+				close(passRelease)
+			}
+
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for app.reconcileRunning.Load() {
+				if time.Now().After(waitDeadline) {
+					t.Fatal("timed out waiting for merged reconcile to finish")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			app.reconcileMu.Lock()
+			pending := app.reconcilePending
+			app.reconcileMu.Unlock()
+			if pending {
+				t.Fatal("reconcilePending = true after merged ListenRecovered, want false")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestStartRecentReconcileQueuesDuringBackfillAndRunsAfterEndBackfill(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	done := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(done)
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+	if !a.beginBackfill() {
+		t.Fatal("beginBackfill() = false")
+	}
+
+	if a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("StartRecentReconcile() during backfill = true, want false")
+	}
+	a.reconcileMu.Lock()
+	queued := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if !queued {
+		t.Fatal("reconcilePending = false during backfill, want true")
+	}
+
+	a.endBackfill()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued reconcile to run after endBackfill")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for post-backfill reconcile to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
+	}
+}
+
+func TestRunRecentReconcileLoopPreservesPendingWhenBackfillStarts(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -2451,83 +2640,44 @@ func TestStartRecentReconcileSkipsQueueWhenRunningForSameClient(t *testing.T) {
 		gmClient: client,
 	}
 
-	if !a.StartRecentReconcile("supervisor_reconnected") {
+	if !a.StartRecentReconcile("gen1") {
 		t.Fatal("first StartRecentReconcile() = false, want true")
 	}
 	<-started
 
-	// A second reconcile request on the same client (e.g. ListenRecovered
-	// firing right after supervisor_reconnected) must be skipped, not queued.
-	if a.StartRecentReconcile("listen_recovered") {
-		t.Fatal("second StartRecentReconcile() on same client = true, want false")
+	// If a backfill starts and a reconcile is queued while the current
+	// reconcile pass is in flight, runRecentReconcileLoop exits without
+	// dropping reconcilePending, and endBackfill() runs it afterward.
+	if !a.beginBackfill() {
+		t.Fatal("beginBackfill() = false")
+	}
+	if a.StartRecentReconcile("gen3_reconnect") {
+		t.Fatal("StartRecentReconcile() during backfill = true, want false")
 	}
 	close(release)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for a.reconcileRunning.Load() {
 		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for reconcile to finish")
+			t.Fatal("timed out waiting for active reconcile pass to yield to backfill")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := listCalls.Load(); got != 1 {
-		t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
-	}
-}
-
-func TestRunRecentReconcileLoopPreservesPendingWhenAnotherStartWins(t *testing.T) {
-	store, err := db.New(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	a := &App{
-		Store:  store,
-		Logger: zerolog.Nop(),
-	}
-
-	// Simulate an active StartRecentReconcile holding reconcileRunning=true and a
-	// queued reconcilePending=true while an older runRecentReconcileLoop exits
-	// after failing CompareAndSwap(false, true).
-	a.reconcileRunning.Store(true)
-	a.reconcilePending = true
-	a.reconcilePendingReason = "gen3_reconnect"
-
-	// Make reconcileRecentConversations exit immediately without a connected client,
-	// clearing reconcileRunning before runRecentReconcileLoop locks reconcileMu.
-	// Hold reconcileMu briefly via a goroutine or re-acquire reconcileRunning=true
-	// before runRecentReconcileLoop can CAS it.
-	a.reconcileMu.Lock()
-	done := make(chan struct{})
-	go func() {
-		a.runRecentReconcileLoop("gen1")
-		close(done)
-	}()
-
-	// Wait for reconcileRecentConversations to clear reconcileRunning, then claim
-	// reconcileRunning=true and queue a pending request under reconcileMu before
-	// letting runRecentReconcileLoop check CompareAndSwap.
-	deadline := time.Now().Add(2 * time.Second)
-	for a.reconcileRunning.Load() {
-		if time.Now().After(deadline) {
-			a.reconcileMu.Unlock()
-			t.Fatal("timed out waiting for reconcileRecentConversations to finish")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	a.reconcileRunning.Store(true)
-	a.reconcilePending = true
-	a.reconcilePendingReason = "gen3_reconnect"
-	a.reconcileMu.Unlock()
-
-	<-done
 
 	a.reconcileMu.Lock()
 	pending := a.reconcilePending
 	reason := a.reconcilePendingReason
 	a.reconcileMu.Unlock()
 	if !pending || reason != "gen3_reconnect" {
-		t.Fatalf("reconcilePending after lost CAS = (%v, %q), want (true, gen3_reconnect)", pending, reason)
+		t.Fatalf("reconcilePending while backfill active = (%v, %q), want (true, gen3_reconnect)", pending, reason)
+	}
+
+	a.endBackfill()
+	deadline = time.Now().Add(2 * time.Second)
+	for listCalls.Load() < 2 || a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for queued reconcile after endBackfill (calls=%d)", listCalls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
