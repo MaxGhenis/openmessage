@@ -12617,11 +12617,24 @@ body::after {
   }
 
   function syncThreadBottomFollowState() {
-    if (threadSearchMode === 'centered' || hasActiveThreadJumpAnchor()) {
+    if (threadSearchMode === 'centered') {
       threadShouldFollowBottom = false;
       return;
     }
+    if (hasActiveThreadJumpAnchor()) {
+      threadShouldFollowBottom = !threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2;
+      return;
+    }
     threadShouldFollowBottom = isThreadNearBottom();
+  }
+
+  function syncJumpBottomFollowIfAtBottom() {
+    if (threadDistanceFromBottom() > 2) return false;
+    threadFollowBottomPausedByJump = false;
+    if (threadSearchMode !== 'centered') {
+      threadShouldFollowBottom = true;
+    }
+    return true;
   }
 
   function holdThreadBottomFollow(ms = 180) {
@@ -12672,7 +12685,9 @@ body::after {
       return false;
     }
     if (performance.now() >= threadJumpAnchor.expiresAt || hasThreadUserScrollIntent()) {
-      if (threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2) {
+      if (performance.now() >= threadJumpAnchor.expiresAt && !hasThreadUserScrollIntent()) {
+        syncJumpBottomFollowIfAtBottom();
+      } else if (threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2) {
         threadFollowBottomPausedByJump = false;
       }
       clearThreadJumpAnchor();
@@ -12726,7 +12741,9 @@ body::after {
     if (!threadProgrammaticScroll || threadProgrammaticScroll.mode !== 'smooth') return;
     clearThreadProgrammaticScroll();
     const prevTop = $messagesArea ? $messagesArea.scrollTop : 0;
-    recenterThreadJumpAnchor();
+    if (!recenterThreadJumpAnchor()) {
+      syncJumpBottomFollowIfAtBottom();
+    }
     if (!threadProgrammaticScroll && $messagesArea) {
       armProgrammaticInstantScroll(prevTop);
     }
@@ -12778,9 +12795,7 @@ body::after {
     const token = activeThreadToken;
     const timer = setTimeout(() => {
       if (threadJumpAnchor && threadJumpAnchor.threadToken === token && threadJumpAnchor.messageID === id) {
-        if (threadFollowBottomPausedByJump && threadDistanceFromBottom() <= 2) {
-          threadFollowBottomPausedByJump = false;
-        }
+        syncJumpBottomFollowIfAtBottom();
         clearThreadJumpAnchor();
       }
     }, THREAD_JUMP_SETTLE_MS);
@@ -12832,15 +12847,15 @@ body::after {
     if (!el) return false;
     const targetScrollTop = centeredScrollTopForElement(el);
     if (targetScrollTop === null) return false;
-    threadShouldFollowBottom = false;
     if (Math.abs($messagesArea.scrollTop - targetScrollTop) > 1) {
       armProgrammaticInstantScroll(targetScrollTop);
       $messagesArea.scrollTop = targetScrollTop;
     }
-    if (threadDistanceFromBottom() <= 2) {
-      threadFollowBottomPausedByJump = false;
-    } else if (threadFollowBottomPausedByJump) {
-      threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+    if (!syncJumpBottomFollowIfAtBottom()) {
+      threadShouldFollowBottom = false;
+      if (threadFollowBottomPausedByJump) {
+        threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+      }
     }
     threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
     return true;
@@ -12870,7 +12885,7 @@ body::after {
       } else {
         el.scrollIntoView({ behavior: 'auto', block: 'center' });
         armProgrammaticInstantScroll($messagesArea.scrollTop);
-        threadFollowBottomPausedByJump = threadDistanceFromBottom() > 2;
+        threadFollowBottomPausedByJump = !syncJumpBottomFollowIfAtBottom();
         threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
       }
       if (settle) {
@@ -12893,6 +12908,7 @@ body::after {
     }
     armProgrammaticInstantScroll(targetScrollTop);
     $messagesArea.scrollTop = targetScrollTop;
+    syncJumpBottomFollowIfAtBottom();
     if (threadJumpAnchor) {
       threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
     }

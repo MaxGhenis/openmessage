@@ -10244,6 +10244,12 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           await route.abort();
           return { handled: true };
         }
+        let isHeldPoll = false;
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          pollHeld = true;
+          isHeldPoll = true;
+        }
         const response = await route.fetch();
         const payload = await response.json();
         const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
@@ -10265,9 +10271,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
             Body: routinePollTag ? 'Routine poll row update' : 'Pre-poll stable row',
           };
         }
-        if (holdNextPoll) {
-          holdNextPoll = false;
-          pollHeld = true;
+        if (isHeldPoll) {
           await new Promise(resolve => {
             releaseHeldPoll = resolve;
           });
@@ -10437,6 +10441,8 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
   let failDrafts = false;
   let resetMessagesAfterFailDrafts = false;
   let resetDraftsFailuresServed = 0;
+  let outageMarker = '';
+  let restoreMarker = '';
   let holdSendDraft = false;
   let sendDraftHeld = false;
   let sendDraftFulfilled = false;
@@ -10521,7 +10527,24 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
         try {
           const reqURL = new URL(route.request().url());
           if (failDrafts && reqURL.searchParams.get('limit') === '100') {
-            resetMessagesAfterFailDrafts = true;
+            if (!resetMessagesAfterFailDrafts) {
+              resetMessagesAfterFailDrafts = true;
+              const response = await route.fetch();
+              const payload = await response.json();
+              const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+              if (msgs.length > 0 && outageMarker) {
+                msgs[0] = { ...msgs[0], Body: outageMarker };
+              }
+              await route.fulfill({
+                response,
+                json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs },
+              });
+              return;
+            }
+            if (resetDraftsFailuresServed === 0) {
+              await route.abort();
+              return;
+            }
           }
           if (!holdNextRestoreLatest) {
             await route.continue();
@@ -10534,7 +10557,14 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
           await new Promise(resolve => {
             releaseRestoreLatest = resolve;
           });
-          await route.fulfill({ response, json: payload });
+          const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+          if (msgs.length > 0 && restoreMarker) {
+            msgs[0] = { ...msgs[0], Body: restoreMarker };
+          }
+          await route.fulfill({
+            response,
+            json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs },
+          });
           restoreLatestFulfilled = true;
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
@@ -10646,6 +10676,7 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     failDrafts = true;
     resetMessagesAfterFailDrafts = false;
     resetDraftsFailuresServed = 0;
+    outageMarker = `Outage reset latest ${Date.now()}`;
     holdNextSend = true;
     sendHeld = false;
     sendFulfilled = false;
@@ -10654,6 +10685,7 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await expect(searchInput).toHaveValue('');
     await expect.poll(() => sendHeld).toBe(true);
     await expect.poll(() => resetDraftsFailuresServed).toBeGreaterThan(0);
+    await expect(page.locator('#messages-area')).toContainText(outageMarker);
     await expect(draftTextarea).toBeVisible({ timeout: 10000 });
     await expect(draftTextarea).toHaveValue(editedGuardBody);
     failDrafts = false;
@@ -10704,6 +10736,7 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     holdNextRestoreLatest = true;
     restoreLatestHeld = false;
     restoreLatestFulfilled = false;
+    restoreMarker = `Restored latest after 501 ${Date.now()}`;
     nextSendStatus = 501;
     nextSendError = 'ffmpeg is required to convert animated media';
     const midRestoreFailBody = `Mid-restore 501 send ${Date.now()}`;
@@ -10725,7 +10758,7 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
 
     releaseRestoreLatest();
     await expect.poll(() => restoreLatestFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Paged message 099');
+    await expect(page.locator('#messages-area')).toContainText(restoreMarker);
     const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
     await expect(failedMidRestoreMsg).toBeVisible();
     await expect(searchInput).toHaveValue('');
@@ -10988,6 +11021,54 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
+    // 3b. Live flush also fails a pending photo and its paired pending text when IndexedDB read rejects.
+    const pendingIDBMediaID = `tmp_pending_idb_media_${Date.now()}`;
+    const pendingIDBPairedCaption = `Pending paired text when IDB rejects ${Date.now()}`;
+    await page.evaluate(({ convID, mediaID, caption }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'pending-idb-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: Date.now(),
+          status: 'pending',
+        },
+        {
+          id: `tmp_pending_idb_text_${Date.now()}`,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: Date.now() + 1,
+          status: 'pending',
+        },
+      ]));
+    }, { convID: pagedConversationID, mediaID: pendingIDBMediaID, caption: pendingIDBPairedCaption });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.file_name === 'pending-idb-photo.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'failed' && text && text.status === 'failed');
+      }, pendingIDBPairedCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === pendingIDBPairedCaption || req.body === pendingIDBPairedCaption))).toBe(false);
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
     // 4. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
     await openConversation(page, 'Paged Thread');
     const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
@@ -11018,6 +11099,7 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
 
 test('reply jump landing at bottom keeps following new messages after anchor expires', async ({ page, request }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const deliveredID = `e2e-bottom-follow-${Date.now()}`;
   const deliveredBody = `Bottom reply jump follow-up ${Date.now()}`;
   let deliverNewMessage = false;
 
@@ -11040,7 +11122,7 @@ test('reply jump landing at bottom keeps following new messages after anchor exp
           };
           if (deliverNewMessage) {
             msgs.unshift({
-              MessageID: `e2e-bottom-follow-${Date.now()}`,
+              MessageID: deliveredID,
               ConversationID: pagedConversationID,
               SenderName: 'Pat Page',
               SenderNumber: '+15550001111',
@@ -11067,8 +11149,11 @@ test('reply jump landing at bottom keeps following new messages after anchor exp
       .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
       .toBeLessThanOrEqual(2);
 
-    // Wait past the 3s jump anchor, then deliver a new message and verify the view follows to show it.
+    // Wait past the 3s jump anchor, shrink the viewport height by 100px, then deliver a new message and verify it stays visible.
     await page.waitForTimeout(3100);
+    const prevViewport = page.viewportSize() || { width: 1280, height: 720 };
+    await page.setViewportSize({ width: prevViewport.width, height: Math.max(360, prevViewport.height - 100) });
+    await page.waitForTimeout(150);
     deliverNewMessage = true;
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
 
