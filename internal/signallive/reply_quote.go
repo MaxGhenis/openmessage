@@ -132,11 +132,11 @@ func resolveQuoteSpec(target ReplyTarget, account string, resolveAuthor func(str
 // legacy-primary mirror (v2wire.MirrorReplyTarget) keys a message that way,
 // and its copy carries no sender or attachment, so the legacy row stays the
 // better source there, exactly as before.
-func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteSpec, error) {
+func (b *Bridge) replyQuoteSpec(conversationID string, reply ReplyTarget, account string) (signalQuoteSpec, error) {
 	if reply.SentAt.IsZero() {
-		return b.signalQuoteSpec(reply.RemoteID, account)
+		return b.signalQuoteSpec(conversationID, reply.RemoteID, account)
 	}
-	held, err := b.holdsLegacyReplyTarget(reply.RemoteID)
+	held, err := b.holdsLegacyReplyTarget(conversationID, reply.RemoteID)
 	if err != nil {
 		// A failed lookup is not an absent row: quoting from the mirror's
 		// description instead would name this account as the author of an
@@ -145,15 +145,16 @@ func (b *Bridge) replyQuoteSpec(reply ReplyTarget, account string) (signalQuoteS
 		return signalQuoteSpec{}, err
 	}
 	if held {
-		return b.signalQuoteSpec(reply.RemoteID, account)
+		return b.signalQuoteSpec(conversationID, reply.RemoteID, account)
 	}
 	return resolveQuoteSpec(reply, account, b.resolveContactAddress)
 }
 
 // holdsLegacyReplyTarget reports whether remoteID is a legacy Signal message
-// ID whose row the legacy lookup can quote. A lookup that fails (as opposed
-// to finding no row) is returned as an error.
-func (b *Bridge) holdsLegacyReplyTarget(remoteID string) (bool, error) {
+// ID whose row in conversationID the legacy lookup can quote. A lookup that
+// fails (as opposed to finding no row) is returned as an error.
+func (b *Bridge) holdsLegacyReplyTarget(conversationID, remoteID string) (bool, error) {
+	conversationID = strings.TrimSpace(conversationID)
 	remoteID = strings.TrimSpace(remoteID)
 	if b == nil || b.store == nil || !strings.HasPrefix(remoteID, "signal:") {
 		return false, nil
@@ -162,7 +163,7 @@ func (b *Bridge) holdsLegacyReplyTarget(remoteID string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("look up Signal reply target %q: %w", remoteID, err)
 	}
-	return target != nil && target.SourcePlatform == "signal" && target.TimestampMS != 0, nil
+	return target != nil && target.SourcePlatform == "signal" && target.TimestampMS != 0 && (conversationID == "" || target.ConversationID == conversationID), nil
 }
 
 // legacyReplyTarget describes a legacy Signal row for QuoteArgs exactly as the

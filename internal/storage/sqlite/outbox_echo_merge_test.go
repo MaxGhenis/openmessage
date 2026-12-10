@@ -1497,7 +1497,7 @@ func TestOutboxRepointRewritesStaleReplyToRemoteID(t *testing.T) {
 		t.Fatalf("reply ReplyToRemoteID = %v, want %q", gotReply.ReplyToRemoteID, echoMergeRealID)
 	}
 
-	// Replaying an incoming echo of the reply with the real parent ID twice succeeds without conflict.
+	// Replaying a processed inbox row (and a second inbox row) with the real parent ID succeeds without conflict.
 	realParentID := echoMergeRealID
 	for i := 1; i <= 2; i++ {
 		echoInbox := messageTestInbox(
@@ -1509,7 +1509,7 @@ func TestOutboxRepointRewritesStaleReplyToRemoteID(t *testing.T) {
 		if _, err := msgRepo.AppendInbox(ctx, echoInbox); err != nil {
 			t.Fatalf("AppendInbox(%d): %v", i, err)
 		}
-		if err := msgRepo.ProjectMessage(ctx, MessageProjection{
+		projection := MessageProjection{
 			InboxID: echoInbox.InboxID,
 			Message: Message{
 				MessageID:       fmt.Sprintf("msg-reply-echo-discarded-%d", i),
@@ -1522,8 +1522,14 @@ func TestOutboxRepointRewritesStaleReplyToRemoteID(t *testing.T) {
 				State:           MessageStateActive,
 				OccurredAtMS:    outboxTestTimeMS,
 			},
-		}); err != nil {
+		}
+		if err := msgRepo.ProjectMessage(ctx, projection); err != nil {
 			t.Fatalf("ProjectMessage(reply echo %d): %v", i, err)
+		}
+		if i == 1 {
+			if err := msgRepo.ProjectMessage(ctx, projection); err != nil {
+				t.Fatalf("ProjectMessage(replay processed inbox %d): %v", i, err)
+			}
 		}
 	}
 	gotReplyAfterEcho, err := msgRepo.GetMessage(ctx, reply.LocalMessageID)

@@ -705,7 +705,7 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					return "", err
 				}
 			}
-			if err := applyOutgoingConversationActivityTx(tx, m, true); err != nil {
+			if _, err := applyOutgoingConversationActivityTx(tx, m, true); err != nil {
 				return "", err
 			}
 			if deleteDraftID != "" {
@@ -726,7 +726,8 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		copied.PendingOutgoingSync = true
 		outgoing = &copied
 	}
-	if err := s.recordOutgoingMessageTx(tx, outgoing, deleteDraftID, true); err != nil {
+	unarchive := !strings.HasPrefix(strings.TrimSpace(outgoing.Status), "OUTGOING_FAILED")
+	if err := s.recordOutgoingMessageTx(tx, outgoing, deleteDraftID, unarchive); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -781,7 +782,7 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 		}
 		firstProjection = affected > 0
 	}
-	if !allowUnarchive || !firstProjection {
+	if !allowUnarchive || !firstProjection || strings.HasPrefix(strings.TrimSpace(m.Status), "OUTGOING_FAILED") {
 		return false, nil
 	}
 	for _, id := range candidateIDs {
@@ -806,21 +807,38 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 		return true, nil
 	}
 	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	archivedUS := max(conv.ArchivedUS, conv.ArchivedTS*1000)
+	qualifyingUS := max(conv.QualifyingActivityUS, conv.QualifyingActivityTS*1000)
+	beforeBaseline := msgUS < archivedUS || msgUS < qualifyingUS
+	if m.TimestampUS <= 0 && m.TimestampMS > 0 {
+		beforeBaseline = m.TimestampMS < archivedUS/1000 || m.TimestampMS < qualifyingUS/1000
+	}
 	if m.TimestampMS < conv.LastMessageTS ||
-		msgUS < max(conv.ArchivedUS, conv.ArchivedTS*1000) ||
-		msgUS < max(conv.QualifyingActivityUS, conv.QualifyingActivityTS*1000) ||
+		beforeBaseline ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
 		return false, nil
 	}
 	return true, nil
 }
 
-func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) error {
+func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) (bool, error) {
 	if m == nil {
-		return nil
+		return false, nil
 	}
 	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
 	if unarchive {
+		var folderChanged bool
+		if err := tx.QueryRow(
+			`SELECT EXISTS(
+				SELECT 1 FROM conversations
+				WHERE conversation_id = ?
+				  AND restricted_folder = 0
+				  AND (tab = ? OR (tab IN (?, ?) AND (keep_archived != 0 OR folder_lock_us != 0)))
+			)`,
+			m.ConversationID, TabArchive, TabArchive, TabInbox,
+		).Scan(&folderChanged); err != nil {
+			return false, err
+		}
 		_, err := tx.Exec(
 			`UPDATE conversations
 			 SET last_message_ts = CASE WHEN last_message_ts < ? THEN ? ELSE last_message_ts END,
@@ -833,7 +851,7 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 			 WHERE conversation_id = ?`,
 			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, m.ConversationID,
 		)
-		return err
+		return folderChanged && err == nil, err
 	}
 	_, err := tx.Exec(
 		`UPDATE conversations
@@ -844,14 +862,14 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 		 WHERE conversation_id = ?`,
 		m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.ConversationID,
 	)
-	return err
+	return false, err
 }
 
 func (s *Store) recordOutgoingMessageTx(tx *sql.Tx, m *Message, deleteDraftID string, unarchive bool) error {
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return err
 	}
-	if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
+	if _, err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 		return err
 	}
 	if deleteDraftID != "" {
