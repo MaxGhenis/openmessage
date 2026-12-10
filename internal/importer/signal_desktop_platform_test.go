@@ -16,6 +16,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -930,6 +932,7 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		origMax := signalSnapshotMaxBytes
 		t.Cleanup(func() { signalSnapshotMaxBytes = origMax })
 		signalSnapshotMaxBytes = 200
+		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "")
 
 		snapTempRoot := t.TempDir()
 		setTestTempRoot(t, snapTempRoot)
@@ -1105,6 +1108,171 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		}
 	})
 
+	t.Run("accepts append-only WAL growth under the same header on a busy database", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		writer, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open writer: %v", err)
+		}
+		defer writer.Close()
+
+		for _, stmt := range []string{
+			`PRAGMA journal_mode = WAL;`,
+			`PRAGMA wal_autocheckpoint = 0;`,
+			`CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT);`,
+			`INSERT INTO items VALUES ('base', 'one');`,
+			`PRAGMA wal_checkpoint(TRUNCATE);`,
+			`INSERT INTO items VALUES ('wal_one', 'two');`,
+		} {
+			if _, err := writer.Exec(stmt); err != nil {
+				t.Fatalf("writer exec %q: %v", stmt, err)
+			}
+		}
+
+		origDelay := snapshotRetryDelayFn
+		origHook := snapshotRetryHook
+		t.Cleanup(func() {
+			snapshotRetryDelayFn = origDelay
+			snapshotRetryHook = origHook
+		})
+		snapshotRetryDelayFn = func(int) time.Duration { return 5 * time.Millisecond }
+		attempts := 0
+		snapshotRetryHook = func(attempt int) {
+			attempts = attempt + 1
+			// Commit a new row while the snapshot copy has already completed,
+			// simulating continuous WAL appends during a slow snapshot.
+			if _, execErr := writer.Exec(`INSERT OR REPLACE INTO items VALUES ('wal_two', 'three');`); execErr != nil {
+				t.Fatalf("append WAL row during hook: %v", execErr)
+			}
+		}
+
+		snapPath, returnedMetas, cleanup, err := snapshotSQLiteFilesWithMeta(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("snapshotSQLiteFilesWithMeta(busy WAL): %v", err)
+		}
+		defer cleanup()
+		if attempts != 1 {
+			t.Fatalf("expected busy append-only WAL snapshot to succeed in 1 attempt, got %d", attempts)
+		}
+
+		curMetas, err := statSnapshotSet(dbPath)
+		if err != nil {
+			t.Fatalf("statSnapshotSet after busy WAL: %v", err)
+		}
+		if returnedMetas[1] == curMetas[1] {
+			t.Fatalf("expected returned WAL meta to stay behind post-copy WAL growth so SkipUnchanged re-syncs trailing commits")
+		}
+
+		snapReader, err := sql.Open("sqlite", snapPath)
+		if err != nil {
+			t.Fatalf("sql.Open snapshot: %v", err)
+		}
+		defer snapReader.Close()
+
+		var walOne string
+		if err := snapReader.QueryRow(`SELECT val FROM items WHERE id = 'wal_one'`).Scan(&walOne); err != nil || walOne != "two" {
+			t.Fatalf("snapshot wal_one = (%q, %v), want two", walOne, err)
+		}
+	})
+
+	t.Run("ignores partial trailing WAL frame in snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		writer, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open writer: %v", err)
+		}
+		defer writer.Close()
+
+		for _, stmt := range []string{
+			`PRAGMA journal_mode = WAL;`,
+			`PRAGMA wal_autocheckpoint = 0;`,
+			`CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT);`,
+			`INSERT INTO items VALUES ('base', 'one');`,
+			`PRAGMA wal_checkpoint(TRUNCATE);`,
+			`INSERT INTO items VALUES ('wal_committed', 'two');`,
+		} {
+			if _, err := writer.Exec(stmt); err != nil {
+				t.Fatalf("writer exec %q: %v", stmt, err)
+			}
+		}
+
+		// Append half a WAL frame after the committed frame to simulate copying mid-append.
+		f, err := os.OpenFile(dbPath+"-wal", os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatalf("open wal for trailing partial bytes: %v", err)
+		}
+		if _, err := f.Write(bytes.Repeat([]byte{0x5a}, 128)); err != nil {
+			_ = f.Close()
+			t.Fatalf("append partial frame bytes: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close wal: %v", err)
+		}
+
+		snapPath, cleanup, err := snapshotSQLiteFiles(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("snapshotSQLiteFiles(partial WAL frame): %v", err)
+		}
+		defer cleanup()
+
+		snapReader, err := sql.Open("sqlite", snapPath)
+		if err != nil {
+			t.Fatalf("sql.Open snapshot: %v", err)
+		}
+		defer snapReader.Close()
+
+		var val string
+		if err := snapReader.QueryRow(`SELECT val FROM items WHERE id = 'wal_committed'`).Scan(&val); err != nil || val != "two" {
+			t.Fatalf("snapshot wal_committed = (%q, %v), want two", val, err)
+		}
+	})
+
+	t.Run("retries when WAL header resets even if WAL grows", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		if err := os.WriteFile(dbPath, []byte("main-db"), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+		walHeader1 := bytes.Repeat([]byte("A"), 64)
+		walHeader2 := bytes.Repeat([]byte("B"), 128)
+		if err := os.WriteFile(dbPath+"-wal", walHeader1, 0o600); err != nil {
+			t.Fatalf("write wal: %v", err)
+		}
+
+		origDelay := snapshotRetryDelayFn
+		origHook := snapshotRetryHook
+		t.Cleanup(func() {
+			snapshotRetryDelayFn = origDelay
+			snapshotRetryHook = origHook
+		})
+		snapshotRetryDelayFn = func(int) time.Duration { return 5 * time.Millisecond }
+		attempts := 0
+		snapshotRetryHook = func(attempt int) {
+			attempts = attempt + 1
+			if attempt == 0 {
+				_ = os.WriteFile(dbPath+"-wal", walHeader2, 0o600)
+			}
+		}
+
+		snapPath, cleanup, err := snapshotSQLiteFiles(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("snapshotSQLiteFiles(WAL header reset): %v", err)
+		}
+		defer cleanup()
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts when WAL header reset, got %d", attempts)
+		}
+		gotWAL, err := os.ReadFile(snapPath + "-wal")
+		if err != nil {
+			t.Fatalf("read snap wal: %v", err)
+		}
+		if !bytes.Equal(gotWAL, walHeader2) {
+			t.Fatalf("expected snapshot WAL after reset, got %d bytes", len(gotWAL))
+		}
+	})
+
 	t.Run("stops immediately when context is canceled", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "db.sqlite")
@@ -1238,12 +1406,12 @@ func TestExportDesktopArchiveAlwaysUsesSnapshot(t *testing.T) {
 		if _, err := os.Stat(args[0] + "-shm"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected snapshot to omit -shm, stat err=%v", err)
 		}
-		// Mutate and remove snapshot files to prove live source files remain untouched.
+		// Mutate snapshot files in place to prove live source files are not hard-linked.
 		if err := os.WriteFile(args[0], []byte("mutated-snapshot"), 0o600); err != nil {
 			t.Fatalf("mutate snapshot db: %v", err)
 		}
-		if err := os.Remove(args[0] + "-wal"); err != nil {
-			t.Fatalf("remove snapshot -wal: %v", err)
+		if err := os.WriteFile(args[0]+"-wal", []byte("mutated-snapshot-wal"), 0o600); err != nil {
+			t.Fatalf("mutate snapshot -wal: %v", err)
 		}
 		return okJSON, nil
 	}
@@ -1406,20 +1574,49 @@ func TestImportFromDBMultiProfileMatchingAndMismatch(t *testing.T) {
 		t.Fatalf("expected errSignalProfileAccountMismatch when no profile matches, got %v", err)
 	}
 
-	// If newer profile fails export (e.g. missing Beta Keychain secret/config), continue to older matching profile.
+	// If newer profile fails export (e.g. missing Beta Keychain secret/config), continue to older matching profile
+	// and cache both profiles' fingerprints so idle polls skip copying Stable until Beta or Stable changes.
 	signalDesktopSQLKeyFn = func(cfgPath string) (string, error) {
 		if filepath.Clean(cfgPath) == betaCfg {
 			return "", errors.New("missing Beta keychain entry")
 		}
 		return defaultSQLKeyFn(cfgPath)
 	}
-	resFallback, err := imp.ImportFromDB(store)
+	cachedFallback := &SignalDesktop{MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true}
+	var stableHelperCalls atomic.Int32
+	origTestHelper := runSignalDesktopHelper
+	runSignalDesktopHelper = func(ctx context.Context, helperPath, nodePath, sqlKey string, args ...string) ([]byte, error) {
+		stableHelperCalls.Add(1)
+		return origTestHelper(ctx, helperPath, nodePath, sqlKey, args...)
+	}
+	resFallback, err := cachedFallback.ImportFromDB(store)
 	if err != nil {
 		t.Fatalf("expected fallback past Beta export error, got %v", err)
 	}
 	if resFallback == nil {
 		t.Fatal("expected non-nil ImportResult after fallback")
 	}
+	if stableHelperCalls.Load() != 1 {
+		t.Fatalf("expected 1 helper call on initial fallback, got %d", stableHelperCalls.Load())
+	}
+	if _, err := cachedFallback.ImportFromDB(store); err != nil {
+		t.Fatalf("cached repeat after Beta fallback failed: %v", err)
+	}
+	if stableHelperCalls.Load() != 1 {
+		t.Fatalf("expected idle poll after Beta key failure to skip copying Stable, got %d helper calls", stableHelperCalls.Load())
+	}
+	// Updating Beta's config.json invalidates the cached fingerprint and retries Beta.
+	if err := os.WriteFile(betaCfg, []byte(`{"encryptedKey":"updated"}`), 0o600); err != nil {
+		t.Fatalf("write beta config.json: %v", err)
+	}
+	signalDesktopSQLKeyFn = defaultSQLKeyFn
+	if _, err := cachedFallback.ImportFromDB(store); err != nil {
+		t.Fatalf("import after Beta config change failed: %v", err)
+	}
+	if stableHelperCalls.Load() <= 1 {
+		t.Fatalf("expected Beta config.json change to invalidate cache and re-probe, got %d helper calls", stableHelperCalls.Load())
+	}
+	runSignalDesktopHelper = origTestHelper
 
 	// Newer unverified profile (missing number_id and unresolvable uuid_id) must be rejected fail-closed.
 	signalDesktopSQLKeyFn = defaultSQLKeyFn
@@ -1677,5 +1874,259 @@ func TestSignalDesktopSkipUnchangedCachesAndInvalidates(t *testing.T) {
 	}
 	if _, err := manual.ImportFromDB(store1); err != nil || helperCalls != 9 {
 		t.Fatalf("manual 2nd run: calls=%d want=9 err=%v", helperCalls, err)
+	}
+}
+
+func TestSignalDesktopSkipUnchangedRerunsWhenMissingAttachmentAppears(t *testing.T) {
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-v1"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+	})
+
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	helperCalls := 0
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+		helperCalls++
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: "+15550001111",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID:             "m-attach",
+				ConversationID: "c1",
+				Type:           "incoming",
+				SentAt:         2000,
+				ReceivedAt:     2000,
+				Source:         "+15551234567",
+				ContentType:    "image/png",
+				AttachmentPath: "ab/late.png",
+			}},
+		})
+	}
+
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	imp := &SignalDesktop{
+		SupportDir:    supportDir,
+		MyName:        "Me",
+		MyAddress:     "+15550001111",
+		SinceMS:       -1,
+		SkipUnchanged: true,
+	}
+
+	// 1. sql/ landed before attachments.noindex/: message imports without MediaID.
+	if _, err := imp.ImportFromDB(store); err != nil || helperCalls != 1 {
+		t.Fatalf("initial import: calls=%d err=%v", helperCalls, err)
+	}
+	msgID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15551234567", 2000, "[Photo]", false)
+	gotMsg, err := store.GetMessageByID(msgID)
+	if err != nil || gotMsg == nil || gotMsg.MediaID != "" {
+		t.Fatalf("expected unlinked media before attachment file appears, got %+v err=%v", gotMsg, err)
+	}
+
+	// 2. While attachment is still missing, repeat skips.
+	if _, err := imp.ImportFromDB(store); err != nil || helperCalls != 1 {
+		t.Fatalf("expected skip while attachment still missing: calls=%d err=%v", helperCalls, err)
+	}
+
+	// 3. Attachment lands without sql/db.sqlite changing: cache invalidates and links media.
+	attachFile := filepath.Join(supportDir, "attachments.noindex", "ab", "late.png")
+	if err := os.MkdirAll(filepath.Dir(attachFile), 0o700); err != nil {
+		t.Fatalf("mkdir attachment dir: %v", err)
+	}
+	if err := os.WriteFile(attachFile, []byte("png-bytes"), 0o600); err != nil {
+		t.Fatalf("write late attachment: %v", err)
+	}
+	if _, err := imp.ImportFromDB(store); err != nil || helperCalls != 2 {
+		t.Fatalf("expected rerun once missing attachment appears: calls=%d want=2 err=%v", helperCalls, err)
+	}
+	gotMsg, err = store.GetMessageByID(msgID)
+	if err != nil || gotMsg == nil || !strings.HasPrefix(gotMsg.MediaID, "signallocal:") {
+		t.Fatalf("expected linked local media after attachment appeared, got %+v err=%v", gotMsg, err)
+	}
+
+	// 4. Subsequent idle poll skips again cleanly.
+	if _, err := imp.ImportFromDB(store); err != nil || helperCalls != 2 {
+		t.Fatalf("expected skip after attachment linked: calls=%d want=2 err=%v", helperCalls, err)
+	}
+}
+
+func TestSignalDesktopConcurrentImportsSerializeAndSweep(t *testing.T) {
+	supportDir := t.TempDir()
+	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir sql: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("db-v1"), 0o600); err != nil {
+		t.Fatalf("write db: %v", err)
+	}
+
+	snapTempRoot := t.TempDir()
+	setTestTempRoot(t, snapTempRoot)
+
+	origRunHelper := runSignalDesktopHelper
+	origNodePath := signalDesktopNodePathFn
+	origAddonPath := signalDesktopAddonPathFn
+	origSQLKey := signalDesktopSQLKeyFn
+	origWriteHelper := writeSignalDesktopHelperFn
+	t.Cleanup(func() {
+		runSignalDesktopHelper = origRunHelper
+		signalDesktopNodePathFn = origNodePath
+		signalDesktopAddonPathFn = origAddonPath
+		signalDesktopSQLKeyFn = origSQLKey
+		writeSignalDesktopHelperFn = origWriteHelper
+	})
+
+	signalDesktopNodePathFn = func() (string, error) { return "/usr/bin/node", nil }
+	signalDesktopAddonPathFn = func() (string, error) { return "/tmp/addon.node", nil }
+	signalDesktopSQLKeyFn = func(string) (string, error) { return "test-key", nil }
+	writeSignalDesktopHelperFn = func() (string, func(), error) { return "/tmp/helper.cjs", func() {}, nil }
+
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	enteredFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+	runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+		n := active.Add(1)
+		for {
+			cur := maxActive.Load()
+			if n <= cur || maxActive.CompareAndSwap(cur, n) {
+				break
+			}
+		}
+		defer active.Add(-1)
+
+		// Ensure at most one snapshot directory exists inside snapTempRoot at once.
+		entries, err := os.ReadDir(snapTempRoot)
+		if err != nil {
+			t.Fatalf("readdir snapTempRoot: %v", err)
+		}
+		if len(entries) > 1 {
+			t.Fatalf("expected at most 1 snapshot temp dir at a time, found %d", len(entries))
+		}
+
+		if callNum.Add(1) == 1 {
+			close(enteredFirst)
+			<-releaseFirst
+		}
+		return json.Marshal(signalDesktopExport{
+			SelfNumber: "+15550001111",
+			Conversations: []signalDesktopConversationRow{{
+				ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000,
+			}},
+		})
+	}
+
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	incImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", Incremental: true}
+	fullImp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 3)
+	go func() {
+		defer wg.Done()
+		_, err := fullImp.ImportFromDBContext(context.Background(), store)
+		errCh <- err
+	}()
+	<-enteredFirst
+	go func() {
+		defer wg.Done()
+		_, err := incImp.ImportFromDBContext(context.Background(), store)
+		errCh <- err
+	}()
+
+	// A third caller with a canceled context waiting on the lock unblocks promptly.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancelWait()
+	}()
+	if _, err := (&SignalDesktop{SupportDir: supportDir}).ImportFromDBContext(waitCtx, store); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected waiting import to abort with context.Canceled, got %v", err)
+	}
+
+	close(releaseFirst)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent ImportFromDBContext failed: %v", err)
+		}
+	}
+	if maxActive.Load() != 1 {
+		t.Fatalf("max concurrent Signal Desktop imports = %d, want 1", maxActive.Load())
+	}
+}
+
+func TestSweepSignalDesktopSnapshotDirs(t *testing.T) {
+	tmpRoot := t.TempDir()
+	origAlive := signalProcessAliveFn
+	t.Cleanup(func() { signalProcessAliveFn = origAlive })
+	signalProcessAliveFn = func(pid int) bool {
+		return pid == 424242
+	}
+
+	mkDir := func(name string) string {
+		dir := filepath.Join(tmpRoot, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		return dir
+	}
+
+	legacyDir := mkDir("openmessage-signal-db-legacy")
+	deadPIDDir := mkDir("openmessage-signal-db-999999-stale")
+	liveOtherPIDDir := mkDir("openmessage-signal-db-424242-active")
+	activeOwnDir := mkDir("openmessage-signal-db-own-active")
+	activeSignalSnapshotDirs.Store(activeOwnDir, struct{}{})
+	t.Cleanup(func() { activeSignalSnapshotDirs.Delete(activeOwnDir) })
+	unrelatedDir := mkDir("other-temp-dir")
+
+	removed := sweepSignalDesktopSnapshotDirs(tmpRoot)
+	if removed != 2 {
+		t.Fatalf("sweepSignalDesktopSnapshotDirs removed %d dirs, want 2", removed)
+	}
+	for _, gone := range []string{legacyDir, deadPIDDir} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale dir %s to be removed, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{liveOtherPIDDir, activeOwnDir, unrelatedDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected dir %s to be preserved: %v", kept, err)
+		}
 	}
 }

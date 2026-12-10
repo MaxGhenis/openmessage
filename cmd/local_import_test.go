@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -114,11 +116,11 @@ func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 					waCalls++
 					return &importer.ImportResult{MessagesImported: 1}, nil
 				},
-				importSignalIncremental: func(account string) (*importer.ImportResult, error) {
+				importSignalIncremental: func(context.Context, string) (*importer.ImportResult, error) {
 					sigIncCalls++
 					return &importer.ImportResult{MessagesImported: 1}, nil
 				},
-				importSignalFull: func(account string) (*importer.ImportResult, error) {
+				importSignalFull: func(context.Context, string) (*importer.ImportResult, error) {
 					sigFullCalls++
 					return &importer.ImportResult{MessagesImported: 1}, nil
 				},
@@ -230,5 +232,39 @@ func TestIMessageSyncScheduler(t *testing.T) {
 	now = now.Add(20 * time.Minute)
 	if s.shouldUseIncremental() {
 		t.Fatal("sync at fullInterval boundary must run periodic full pass")
+	}
+}
+
+func TestLocalImportRunnerPropagatesShutdownContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var logs bytes.Buffer
+	var seenIncCtx, seenFullCtx context.Context
+	runner := &localImportRunner{
+		ctx:           ctx,
+		policy:        app.ParseLocalImportPolicy(""),
+		logger:        zerolog.New(&logs),
+		signalAccount: func() (string, bool) { return "+15550100100", true },
+		importSignalIncremental: func(callCtx context.Context, _ string) (*importer.ImportResult, error) {
+			seenIncCtx = callCtx
+			cancel()
+			return nil, callCtx.Err()
+		},
+		importSignalFull: func(callCtx context.Context, _ string) (*importer.ImportResult, error) {
+			seenFullCtx = callCtx
+			return nil, callCtx.Err()
+		},
+	}
+
+	runner.safeSyncIncremental()
+	runner.safeSyncSignalFull()
+
+	if seenIncCtx != ctx {
+		t.Fatalf("expected incremental import to receive runner ctx")
+	}
+	if seenFullCtx != nil {
+		t.Fatalf("expected full import not to start after ctx was canceled")
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("expected no shutdown error logs on context cancellation, got %q", logs.String())
 	}
 }
