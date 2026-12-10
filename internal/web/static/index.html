@@ -11578,6 +11578,32 @@ body::after {
     });
   }
 
+  function isLegacyMediaSettlingEntry(entry) {
+    return !!(
+      entry
+      && entry.item
+      && !entry.acceptedMessageID
+      && (entry.item.type === 'media' || entry.item.type === 'gif')
+    );
+  }
+
+  function settledTempMessageFromEntry(entry) {
+    const item = entry.item;
+    const isGif = item.type === 'gif';
+    return {
+      MessageID: item.id,
+      ConversationID: item.conversation_id,
+      Body: item.body || '',
+      TimestampMS: Number(entry.acceptedAt || item.timestamp_ms || Date.now()),
+      Status: 'OUTGOING_SENDING',
+      IsFromMe: true,
+      MediaID: `pending:${item.id}`,
+      MimeType: isGif ? (item.mime_type || 'image/gif') : (item.mime_type || ''),
+      ReplyToID: item.reply_to_id,
+      SourcePlatform: item.platform,
+    };
+  }
+
   function deleteSettlingQueuedSend(id) {
     if (!settlingQueuedSends.delete(id)) return false;
     forgetPendingSendFileInMemory(id);
@@ -11591,19 +11617,30 @@ body::after {
     const fetchedIDs = Array.isArray(fetchedMessages)
       ? new Set(fetchedMessages.map(message => String((message && message.MessageID) || '')))
       : null;
+    const promotedLegacyMessages = [];
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item) {
         settlingQueuedSends.delete(id);
         continue;
       }
-      if (
-        entry.item.conversation_id !== conversationID
-        || entry.minFetchGeneration <= fetchGeneration
-        || (fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID))
-      ) {
+      if (entry.item.conversation_id !== conversationID) {
+        deleteSettlingQueuedSend(id);
+        continue;
+      }
+      const hasExplicitAcceptedMatch = !!(fetchedIDs && entry.acceptedMessageID && fetchedIDs.has(entry.acceptedMessageID));
+      const hasTempInFetchedPage = !!(fetchedIDs && fetchedIDs.has(id));
+      if (hasExplicitAcceptedMatch || hasTempInFetchedPage) {
+        deleteSettlingQueuedSend(id);
+        continue;
+      }
+      if (entry.minFetchGeneration <= fetchGeneration) {
+        if (isLegacyMediaSettlingEntry(entry) && Array.isArray(fetchedMessages)) {
+          promotedLegacyMessages.push(settledTempMessageFromEntry(entry));
+        }
         deleteSettlingQueuedSend(id);
       }
     }
+    return promotedLegacyMessages;
   }
 
   function mergeQueuedSends(messages, conversationID) {
@@ -11671,6 +11708,7 @@ body::after {
         item,
         minFetchGeneration: latestThreadFetchGeneration + 1,
         acceptedMessageID: resolvedID,
+        acceptedAt,
       });
       // Remove the persisted IndexedDB blob immediately on server acceptance while
       // keeping the in-memory object URL alive until settlement completes.
@@ -14299,8 +14337,9 @@ body::after {
         if (threadInvalidationSeq === startInvalidationSeq) {
           threadMessagesInvalidated = false;
         }
-        clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
-        loadedMessages = mergeQueuedSends(msgs, convoId);
+        const promotedSettlingMsgs = clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
+        const survivingPromoted = pruneMissingLatestTempMessages(promotedSettlingMsgs, msgs);
+        loadedMessages = mergeQueuedSends(mergeMessages(survivingPromoted, msgs), convoId);
         loadedDrafts = drafts;
         syncDraftEditCache(drafts);
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
@@ -14446,13 +14485,16 @@ body::after {
           threadMessagesInvalidated = false;
         }
         const hadCommitted = activeThreadHasCommitted;
-        clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
+        const promotedSettlingMsgs = clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
+        const baseBeforePrune = promotedSettlingMsgs.length
+          ? mergeMessages(loadedMessages, promotedSettlingMsgs)
+          : loadedMessages;
         // Prune against the raw latestMsgs page so filtering a confirmed-deleted
         // row out of a full 100-row page does not drop valid older placeholders.
         // Recheck live confirmedDeletedTempMessageIDs at commit instead of the
         // pre-drafts deletedBoundaryIDs snapshot so an older-page restore during
         // fetchDrafts survives.
-        const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
+        const prunedBase = pruneMissingLatestTempMessages(baseBeforePrune, latestMsgs)
           .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));

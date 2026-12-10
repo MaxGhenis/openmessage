@@ -7327,7 +7327,7 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
       body: JSON.stringify({ status: 'SENT', success: true }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -7589,7 +7589,7 @@ test('legacy media echo cache does not rebind fullscreen trigger to a later same
       body: JSON.stringify({ status: 'SENT', success: true }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -7727,7 +7727,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
       body: JSON.stringify({ error: 'Permanent media upload failure' }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -7974,7 +7974,7 @@ test('Pass 2 counts out-of-window unbaselined echoes and refuses rebind to anoth
       body: JSON.stringify({ status: 'SENT', success: true }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -8148,7 +8148,7 @@ test('Pass 2 skips legacy echo rebind when dispatch snapshot is missing', async 
       body: JSON.stringify({ status: 'SENT', success: true }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -8320,7 +8320,7 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
       body: JSON.stringify({ status: 'SENT', success: true, message_id: 'e2e-accepted-video-a' }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -8562,7 +8562,7 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
       body: JSON.stringify({ status: 'SENT', success: true }),
     });
   });
-  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages`), async route => {
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -8578,6 +8578,28 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
         IsFromMe: false,
         TimestampMS: baseTS - 160_000 + i * 500,
         Status: 'RECEIVED',
+      });
+    }
+    if (includeOtherVideoB) {
+      for (let i = 0; i < 100; i++) {
+        messages.push({
+          MessageID: `e2e-ahead-spacer-${i}`,
+          ConversationID: rachelConvoID,
+          Body: `Ahead spacer ${i}`,
+          IsFromMe: false,
+          TimestampMS: retryStartedTS + 30_000 + i * 100,
+          Status: 'RECEIVED',
+        });
+      }
+      messages.push({
+        MessageID: 'e2e-offwindow-settling-video-b',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: retryStartedTS + 60_000,
+        Status: 'SENT',
+        MediaID: 'e2e-offwindow-settling-video-b',
+        MimeType: 'video/webm',
       });
     }
     if (includeOffWindowEchoA) {
@@ -8597,24 +8619,22 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
           ConversationID: rachelConvoID,
           Body: `Post echo spacer ${i}`,
           IsFromMe: false,
-          TimestampMS: retryStartedTS - 1500 + i * 10,
+          TimestampMS: retryStartedTS + 45_000 + i * 10,
           Status: 'RECEIVED',
         });
       }
-    }
-    if (includeOtherVideoB) {
       messages.push({
-        MessageID: 'e2e-offwindow-settling-video-b',
+        MessageID: 'e2e-echo-arrived-marker',
         ConversationID: rachelConvoID,
-        Body: '',
-        IsFromMe: true,
-        TimestampMS: retryStartedTS + 100,
-        Status: 'SENT',
-        MediaID: 'e2e-offwindow-settling-video-b',
-        MimeType: 'video/webm',
+        Body: 'Echo arrived marker',
+        IsFromMe: false,
+        TimestampMS: retryStartedTS + 61_000,
+        Status: 'RECEIVED',
       });
     }
-    await route.fulfill({ response, json: messages });
+    messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
+    const payload = includeOtherVideoB && !includeOffWindowEchoA ? messages.slice(0, 100) : messages;
+    await route.fulfill({ response, json: payload });
   });
   await page.route(/\/api\/media\/e2e-offwindow-(echo-a|settling-video-b)(\?|$)/, fulfillVideo);
 
@@ -8698,9 +8718,16 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-offwindow-settling-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
 
-    // Google accepts A without a message ID, then the queued text marks 'sending' and renders before any poll.
+    // Google accepts A without a message ID, then the queued text marks 'sending' and holds before completion.
     releaseMediaSend();
     await expect.poll(() => textSendHit).toBe(true);
+    // Intentionally trigger a post-acceptance refresh while only B is present and A's tmp_ row is omitted.
+    const postAcceptanceRefresh = page.waitForResponse(resp =>
+      resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
+      && resp.status() === 200,
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await postAcceptanceRefresh;
     await expect(overlay).toBeVisible();
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -8712,6 +8739,8 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
       const queue = raw ? JSON.parse(raw) : [];
       return queue.length;
     })).toBe(0);
+    // Wait until the post-echo fetch (carrying off-window echo A) commits and renders the bottom marker.
+    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-echo-arrived-marker"]')).toBeVisible({ timeout: 10_000 });
     await expect(videoB).toBeVisible({ timeout: 10_000 });
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -8721,6 +8750,253 @@ test('Pass 2 skips legacy rebind while off-window settling entry stays in loaded
   } finally {
     if (releaseMediaSend) releaseMediaSend();
     if (releaseTextSend) releaseTextSend();
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('Pass 2 retains non-pending tmp_ copy at acceptance time when post-acceptance refresh serves B alone on ahead clock', async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => !window.localStorage.getItem('e2e_offline'),
+      });
+    } catch {}
+  });
+  await openConversation(page, 'Rachel Green');
+
+  const rachelConvoID = await page.evaluate(async () => {
+    const response = await fetch('/api/conversations?limit=200');
+    const conversations = await response.json();
+    return conversations.find(c => c.Name === 'Rachel Green')?.ConversationID || '';
+  });
+  expect(rachelConvoID).toBeTruthy();
+
+  let releaseMediaSend = null;
+  let mediaSendStartedTS = 0;
+  let aheadClockStartTS = 0;
+  let serveAheadClockB = false;
+  let includeEchoA = false;
+  let tmpDeletedOnServer = false;
+  let placeholderChecked = false;
+  let targetTmpID = '';
+
+  const fulfillVideo = async (route) => {
+    const req = route.request();
+    if (req.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(sampleWebM320x240.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(req.headers()['range'], sampleWebM320x240.length);
+    if (byteRange) {
+      const slice = sampleWebM320x240.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': 'video/webm',
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${sampleWebM320x240.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/webm',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(sampleWebM320x240.length),
+      },
+      body: sampleWebM320x240,
+    });
+  };
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: false, paired: true },
+    }),
+  }));
+  await page.route('**/api/send-media', async route => {
+    mediaSendStartedTS = Date.now();
+    await new Promise(resolve => { releaseMediaSend = resolve; });
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'SENT', success: true }),
+    });
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages-around`), async route => {
+    const url = new URL(route.request().url());
+    const messageID = url.searchParams.get('message_id') || '';
+    if (targetTmpID && messageID === targetTmpID) {
+      placeholderChecked = true;
+      if (!tmpDeletedOnServer) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ messages: [] }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(new RegExp(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages(?:\\?|$)`), async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    if (!Array.isArray(messages) || url.searchParams.has('before') || !serveAheadClockB) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    for (let i = 0; i < 100; i++) {
+      messages.push({
+        MessageID: `e2e-ahead-clock-spacer-${i}`,
+        ConversationID: rachelConvoID,
+        Body: `Ahead clock spacer ${i}`,
+        IsFromMe: false,
+        TimestampMS: aheadClockStartTS + i * 100,
+        Status: 'RECEIVED',
+      });
+    }
+    messages.push({
+      MessageID: 'e2e-ahead-clock-video-b',
+      ConversationID: rachelConvoID,
+      Body: '',
+      IsFromMe: true,
+      TimestampMS: aheadClockStartTS + 10_500,
+      Status: 'SENT',
+      MediaID: 'e2e-ahead-clock-video-b',
+      MimeType: 'video/webm',
+    });
+    if (includeEchoA) {
+      messages.push({
+        MessageID: 'e2e-ahead-clock-echo-a',
+        ConversationID: rachelConvoID,
+        Body: '',
+        IsFromMe: true,
+        TimestampMS: mediaSendStartedTS - 1000,
+        Status: 'SENT',
+        MediaID: 'e2e-ahead-clock-echo-a',
+        MimeType: 'video/webm',
+      });
+    }
+    messages.sort((a, b) => Number(b.TimestampMS || 0) - Number(a.TimestampMS || 0));
+    // Serve newest 100 rows (all stamped after A's acceptance time, omitting A's tmp_ row).
+    const newestPage = includeEchoA
+      ? [
+          ...messages.slice(0, 99),
+          messages.find(m => m.MessageID === 'e2e-ahead-clock-echo-a'),
+        ].filter(Boolean)
+      : messages.slice(0, 100);
+    await route.fulfill({ response, json: newestPage });
+  });
+  await page.route(/\/api\/media\/(e2e-ahead-clock-(video-b|echo-a)|tmp_)/, fulfillVideo);
+
+  try {
+    await page.reload();
+    await openConversation(page, 'Rachel Green');
+    await page.evaluate(() => {
+      window.localStorage.setItem('e2e_offline', '1');
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    await page.locator('#file-input').setInputFiles({
+      name: 'ahead-clock-a.webm',
+      mimeType: 'video/webm',
+      buffer: sampleWebM320x240,
+    });
+    await page.locator('#send-btn').click();
+    const tmpMsg = page.locator('#messages-area .msg[data-msg-id^="tmp_"]').last();
+    const tmpVideo = tmpMsg.locator('.msg-media video');
+    await expect(tmpVideo).toBeVisible();
+    const tmpID = await tmpMsg.getAttribute('data-msg-id');
+    expect(tmpID).toMatch(/^tmp_/);
+    targetTmpID = tmpID;
+    await expect.poll(() => tmpVideo.evaluate(el => el.videoWidth)).toBe(320);
+
+    const box = await tmpVideo.boundingBox();
+    await tmpVideo.click({
+      position: { x: Math.round(box.width / 2), y: Math.round(box.height / 2) },
+    });
+    const overlay = page.locator('.msg-image-fullscreen');
+    await expect(overlay).toBeVisible();
+    const fsVideo = overlay.locator('video');
+    await expect.poll(() => fsVideo.evaluate(el => el.readyState >= 1)).toBe(true);
+    await fsVideo.evaluate(el => {
+      el.pause();
+      el.currentTime = 0.25;
+    });
+
+    // Go online: /api/send-media starts, and the first post-acceptance refresh will serve
+    // 100 ahead-clock rows with B alone and without A's tmp_ row.
+    await page.evaluate(() => {
+      window.localStorage.removeItem('e2e_offline');
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => mediaSendStartedTS).toBeGreaterThan(0);
+
+    aheadClockStartTS = Date.now() + 60_000;
+    serveAheadClockB = true;
+    const postAcceptanceRefresh = page.waitForResponse(resp =>
+      resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
+      && resp.status() === 200,
+    );
+    releaseMediaSend();
+    await postAcceptanceRefresh;
+
+    const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-video-b"] .msg-media video');
+    await expect(videoB).toBeVisible({ timeout: 10_000 });
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    // Second post-acceptance refresh while tmp_A still exists on the server keeps tmp_A.
+    const secondRefresh = page.waitForResponse(resp =>
+      resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
+      && resp.status() === 200,
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await secondRefresh;
+    await expect.poll(() => placeholderChecked).toBe(true);
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    // Once the server deletes tmp_A on echo, deleted-placeholder check drops tmp_A and B still stays untouched.
+    tmpDeletedOnServer = true;
+    includeEchoA = true;
+    const echoRefresh = page.waitForResponse(resp =>
+      resp.url().includes(`/api/conversations/${encodeURIComponent(rachelConvoID)}/messages?limit=`)
+      && resp.status() === 200,
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await echoRefresh;
+    await expect(page.locator('#messages-area .msg[data-msg-id="e2e-ahead-clock-echo-a"]')).toBeVisible({ timeout: 10_000 });
+    expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
+
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    expect(await videoB.evaluate(el => el.currentTime)).toBe(0);
+  } finally {
+    if (releaseMediaSend) releaseMediaSend();
     await page.evaluate(() => {
       window.localStorage.removeItem('e2e_offline');
       window.dispatchEvent(new Event('online'));
