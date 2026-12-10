@@ -1016,7 +1016,9 @@ func TestRepairDoesNotMergeAPhoneAttachmentOfAnotherKind(t *testing.T) {
 // phone, at least 2 s apart, as echoScenario does for texts. A send's echo is
 // received 0.2-0.8 s after its confirm, or (outran) that long before it with
 // a DELIVERED re-delivery after; a caption's echo follows its image's by
-// 30-230 ms. Captions and texts share their words, so a caption must be told
+// 30-230 ms. An outran captioned image's echo leads its confirm by at least
+// its caption's gap plus 50 ms, so the caption's echo also comes before the
+// confirm. Captions and texts share their words, so a caption must be told
 // from a text by timing alone. A sent caption may be typed with whitespace
 // around it, which its echo lacks.
 type mediaEchoScenario struct {
@@ -1106,9 +1108,18 @@ func runMediaEchoScenario(t *testing.T, scenario mediaEchoScenario, viaRepair bo
 		case !event.fromApp:
 			echoes(i, event, complete, at)
 		case event.outran:
-			h.clock.Set(at.Add(-event.lag - 300*time.Millisecond))
+			// The echo leads the confirm by lag, as in echoScenario. The
+			// repair measures echoes from the confirm and prefers a lag near
+			// +0.5 s, so it picks a matching phone message 2 s after the
+			// confirm over an echo more than 1 s early, and the scenario puts
+			// two messages as little as 2 s apart.
+			lead := event.lag
+			if event.image && event.body != "" {
+				lead = max(lead, event.gap+50*time.Millisecond)
+			}
+			h.clock.Set(at.Add(-lead - 100*time.Millisecond))
 			sends[i] = enqueue(i, event)
-			echoes(i, event, complete, at.Add(-event.lag-250*time.Millisecond))
+			echoes(i, event, complete, at.Add(-lead))
 			h.clock.Set(at)
 			h.confirm(t, sends[i].OutboxID)
 			echoes(i, event, delivered, at.Add(event.lag))
@@ -1134,6 +1145,10 @@ func runMediaEchoScenario(t *testing.T, scenario mediaEchoScenario, viaRepair bo
 //   - every sent image shows the original it sent, and no caption once the
 //     caption's echo is in, and
 //   - every message is one row: one per text or image, one per caption.
+//
+// It uses a fixed seed, so quick.Check draws the same inputs on every
+// run. To sweep other seeds, set OPENMESSAGE_PROPERTY_SEED and
+// OPENMESSAGE_PROPERTY_CASES.
 func TestUncorrelatedEchoPairsImagesAndCaptionsProperty(t *testing.T) {
 	property := func(scenario mediaEchoScenario) bool {
 		for _, viaRepair := range []bool{false, true} {
@@ -1172,7 +1187,49 @@ func TestUncorrelatedEchoPairsImagesAndCaptionsProperty(t *testing.T) {
 		}
 		return true
 	}
-	if err := quick.Check(property, &quick.Config{MaxCount: 25}); err != nil {
+	if err := quick.Check(property, repairPropertyConfig(t, 25, 25)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Go Race drew this input on 2026-12-10 (PR #329, run 48497166408,
+// case #25). The user sent an image from OpenMessage, and its echo came
+// before the send's confirm. Two seconds after that confirm, the user sent
+// an image from the phone. At the time, the scenario put an outran echo
+// lag + 250 ms before the confirm, here 1.027 s. The repair measures both
+// echoes from the confirm. The send's own echo, 1.027 s early, sat 1.527 s
+// from +0.5 s, and the phone's image, 2 s late, sat 1.5 s from it, so the
+// repair bound the send to the phone's image, merged that image away and
+// left the send's own echo as a second copy. With a text, the repair bound
+// the send to a phone text with the same words.
+func TestUncorrelatedEchoOutranSendThenPhoneMessagePairsWithItsOwnEcho(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []mediaEchoEvent
+	}{
+		{name: "image", events: []mediaEchoEvent{
+			{fromApp: true, image: true, outran: true, at: 3 * time.Second, lag: 777 * time.Millisecond, gap: 207 * time.Millisecond},
+			{fromApp: false, image: true, at: 5 * time.Second, lag: 467 * time.Millisecond, gap: 197 * time.Millisecond},
+		}},
+		{name: "text", events: []mediaEchoEvent{
+			{fromApp: true, outran: true, body: "ok", at: 3 * time.Second, lag: 777 * time.Millisecond, gap: 207 * time.Millisecond},
+			{fromApp: false, body: "ok", at: 5 * time.Second, lag: 467 * time.Millisecond, gap: 197 * time.Millisecond},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, viaRepair := range []bool{false, true} {
+				t.Run(fmt.Sprintf("viaRepair=%v", viaRepair), func(t *testing.T) {
+					h, sends := runMediaEchoScenario(t, mediaEchoScenario{events: tc.events}, viaRepair)
+					h.assertBound(t, sends[0], mediaEchoRemoteID(0, false))
+					if tc.events[0].image {
+						assertShowsSentImage(t, h, sends[0].LocalMessageID, "")
+						assertShowsPhoneAttachment(t, h, mediaEchoRemoteID(1, false))
+					}
+					if got := h.countV2Messages(t); got != 2 {
+						t.Fatalf("messages = %d (%v), want the send and the phone's message", got, h.remoteIDs(t))
+					}
+				})
+			}
+		})
 	}
 }
