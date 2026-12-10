@@ -11160,6 +11160,8 @@ body::after {
       attempts: Number(raw.attempts || 0),
       next_attempt_at: Number(raw.next_attempt_at || 0),
       last_error: lastError,
+      paired_media_id: String(raw.paired_media_id || ''),
+      missing_attachment_data: !!raw.missing_attachment_data,
     };
   }
 
@@ -11361,7 +11363,9 @@ body::after {
       req.onerror = () => reject(req.error || new Error('read pending attachment'));
     });
     if (!blob) {
-      throw new Error('Attachment data is no longer available.');
+      const err = new Error('Attachment data is no longer available.');
+      err.code = 'MISSING_ATTACHMENT_DATA';
+      throw err;
     }
     rememberPendingSendObjectURL(item.id, blob);
     if (typeof File === 'function' && !(blob instanceof File)) {
@@ -11640,11 +11644,22 @@ body::after {
   }
 
   function queuedSendCanFlush(item) {
-    return item
-      && item.status === 'pending'
-      && !item.wait_for_reconnect
-      && Number(item.next_attempt_at || 0) <= Date.now()
-      && platformReadyForQueuedSend(item.platform);
+    if (
+      !item
+      || item.status !== 'pending'
+      || item.wait_for_reconnect
+      || Number(item.next_attempt_at || 0) > Date.now()
+      || !platformReadyForQueuedSend(item.platform)
+    ) {
+      return false;
+    }
+    if (item.paired_media_id) {
+      const pairedMedia = findQueuedSend(item.paired_media_id);
+      if (pairedMedia && (pairedMedia.status === 'pending' || pairedMedia.status === 'sending' || pairedMedia.missing_attachment_data)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function resetQueuedSendsWaitingForReconnect(platform) {
@@ -11697,6 +11712,17 @@ body::after {
       return 'Message queued. Re-pair Google Messages to send it.';
     }
     return `Message queued. It will send when ${label} reconnects.`;
+  }
+
+  function findWaitingQueuedSend(queuedItems) {
+    return (Array.isArray(queuedItems) ? queuedItems : [])
+      .map(item => findQueuedSend(item && item.id))
+      .find(item => (
+        item
+        && item.status === 'pending'
+        && !queuedSendCanFlush(item)
+        && !(Number(item.next_attempt_at || 0) > Date.now())
+      )) || null;
   }
 
   const QUEUED_TRANSIENT_MAX_ATTEMPTS = 6;
@@ -11814,8 +11840,9 @@ body::after {
           sentConvoIDs.add(item.conversation_id);
           sentAny = true;
         } catch (err) {
+          const missingAttachmentData = !!(err && err.code === 'MISSING_ATTACHMENT_DATA');
           const attempts = Number(item.attempts || 0) + 1;
-          const retryable = queuedSendErrorIsRetryable(err);
+          const retryable = !missingAttachmentData && queuedSendErrorIsRetryable(err);
           const requiresReconnect = retryable && (queuedSendErrorRequiresReconnect(err) || !platformReadyForQueuedSend(item.platform));
           const canTimedRetry = retryable && !requiresReconnect && attempts <= QUEUED_TRANSIENT_MAX_ATTEMPTS;
           const delayMs = canTimedRetry ? Math.min(60000, 2000 * Math.pow(2, Math.min(attempts - 1, 5))) : 0;
@@ -11831,7 +11858,20 @@ body::after {
             wait_for_reconnect: requiresReconnect,
             next_attempt_at: canTimedRetry ? Date.now() + delayMs : 0,
             last_error: message,
+            missing_attachment_data: missingAttachmentData,
           });
+          if (missingAttachmentData) {
+            pendingSendQueue
+              .filter(candidate => candidate.status === 'pending' && candidate.paired_media_id === item.id)
+              .forEach(candidate => {
+                updateQueuedSend(candidate.id, {
+                  status: 'failed',
+                  wait_for_reconnect: false,
+                  next_attempt_at: 0,
+                  last_error: message,
+                });
+              });
+          }
           if (!keepPending && activeConvoId === item.conversation_id) {
             showThreadFeedback(message, 'send');
           }
@@ -11888,6 +11928,8 @@ body::after {
       wait_for_reconnect: false,
       next_attempt_at: 0,
       last_error: '',
+      paired_media_id: '',
+      missing_attachment_data: false,
     }) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
@@ -12394,7 +12436,7 @@ body::after {
   let lastRenderedWindowStart = 0;
   let lastRenderedWindowEnd = 0;
 
-  function resetLoadedThreadState({ preserveThreadSearch = false, preserveDraftEdits = false } = {}) {
+  function resetLoadedThreadState({ preserveThreadSearch = false, preserveDraftEdits = false, preserveDrafts = false } = {}) {
     activeThreadToken += 1;
     threadJumpSeq += 1;
     centeredMutationRefreshGen += 1;
@@ -12450,7 +12492,9 @@ body::after {
       threadViewportResizeObserver.disconnect();
     }
     loadedMessages = [];
-    loadedDrafts = [];
+    if (!preserveDrafts) {
+      loadedDrafts = [];
+    }
     if (!preserveDraftEdits) {
       draftEdits = new Map();
     }
@@ -12869,10 +12913,12 @@ body::after {
     threadRenderWindowStart = maxThreadRenderWindowStart();
   }
 
-  function ensureThreadRenderWindowCentersIndex(idx) {
+  function ensureThreadRenderWindowCentersIndex(idx, { preferCurrentSlice = false } = {}) {
     if (idx < 0 || loadedMessages.length <= THREAD_RENDER_WINDOW_SIZE) return false;
     const windowStart = threadRenderWindowStart;
-    const windowEnd = lastRenderedWindowEnd || Math.min(loadedMessages.length, windowStart + THREAD_RENDER_WINDOW_SIZE);
+    const windowEnd = preferCurrentSlice
+      ? Math.min(loadedMessages.length, windowStart + THREAD_RENDER_WINDOW_SIZE)
+      : (lastRenderedWindowEnd || Math.min(loadedMessages.length, windowStart + THREAD_RENDER_WINDOW_SIZE));
     const edgeMargin = 20;
     const outsideWindow = idx < windowStart || idx >= windowEnd;
     const needsEarlier = idx - windowStart < edgeMargin && windowStart > 0;
@@ -14069,16 +14115,22 @@ body::after {
     observeThreadViewportResize();
 
     if (preserveAnchor && restoreThreadViewportAnchor(preserveAnchor)) {
-      syncThreadBottomFollowState();
+      if (threadShouldFollowBottom) {
+        syncThreadBottomFollowState();
+      }
     } else if (older) {
       $messagesArea.scrollTop = $messagesArea.scrollHeight - previousScrollHeight + previousScrollTop;
-      syncThreadBottomFollowState();
+      if (threadShouldFollowBottom) {
+        syncThreadBottomFollowState();
+      }
     } else if (stickToBottom) {
       scrollThreadToBottom(true);
       scheduleThreadBottomScroll(true);
     } else {
       $messagesArea.scrollTop = previousScrollTop;
-      syncThreadBottomFollowState();
+      if (threadShouldFollowBottom) {
+        syncThreadBottomFollowState();
+      }
     }
   }
 
@@ -14454,6 +14506,11 @@ body::after {
             if (targetIdx >= 0 && (targetIdx < threadRenderWindowStart || targetIdx >= windowEnd)) {
               threadRenderWindowStart = clampThreadRenderWindowStart(targetIdx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2));
             }
+          } else if (olderPostJumpAnchor && olderPostJumpAnchor.messageID) {
+            const anchorIdx = loadedMessages.findIndex(m => messageIDString(m) === olderPostJumpAnchor.messageID);
+            if (anchorIdx >= 0) {
+              ensureThreadRenderWindowCentersIndex(anchorIdx, { preferCurrentSlice: true });
+            }
           }
         } else if (olderMsgs.length > 0) {
           threadRenderWindowStart = clampThreadRenderWindowStart(
@@ -14662,7 +14719,7 @@ body::after {
       captureDraftEdits();
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
-      resetLoadedThreadState({ preserveDraftEdits: true });
+      resetLoadedThreadState({ preserveDraftEdits: true, preserveDrafts: true });
       loadScheduledMessages(activeConvoId);
       await loadMessages(activeConvoId, { reset: true, forceBottom: true });
     }
@@ -14849,6 +14906,12 @@ body::after {
     if (msgGen && msgGen !== centeredMessageMutationGen && !appliedMessages) return;
     const jumpAnchored = hasActiveThreadJumpAnchor();
     const previousAnchor = jumpAnchored ? null : captureThreadViewportAnchor();
+    if (!jumpAnchored && previousAnchor && previousAnchor.messageID) {
+      const anchorIdx = loadedMessages.findIndex(m => messageIDString(m) === previousAnchor.messageID);
+      if (anchorIdx >= 0) {
+        ensureThreadRenderWindowCentersIndex(anchorIdx, { preferCurrentSlice: true });
+      }
+    }
     renderLoadedMessages({
       previousScrollTop: $messagesArea ? $messagesArea.scrollTop : 0,
       previousScrollHeight: $messagesArea ? $messagesArea.scrollHeight : 0,
@@ -14864,7 +14927,7 @@ body::after {
     const targetID = String(messageID || '');
     if (!activeConvoId || !targetID) return;
     captureDraftEdits();
-    resetLoadedThreadState({ preserveThreadSearch: true, preserveDraftEdits: true });
+    resetLoadedThreadState({ preserveThreadSearch: true, preserveDraftEdits: true, preserveDrafts: true });
     threadSearchMode = 'centered';
     threadSearchAnchorMessageID = targetID;
     threadShouldFollowBottom = false;
@@ -15210,21 +15273,21 @@ body::after {
           type: 'text',
           body: text,
           reply_to_id: replyToID,
+          paired_media_id: hasMedia ? pendingEntries[0].item.id : '',
           timestamp_ms: Date.now() + (pendingEntries.length ? 1 : 0),
           status: 'pending',
         };
         pendingEntries.push({ item: textItem });
       }
-      let waitingItem = null;
       if (pendingEntries.length) {
         queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
-        waitingItem = queuedItems.find(item => !queuedSendCanFlush(item)) || null;
         await finalizeQueuedSendBatch(sendConvoId);
       }
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      if (waitingItem) {
+      const waitingItem = findWaitingQueuedSend(queuedItems);
+      if (waitingItem && activeConvoId === sendConvoId) {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
     } catch (err) {
@@ -17080,12 +17143,12 @@ body::after {
 	        pendingEntries.push({ item: textItem });
 	      }
 	      queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
-	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item)) || null;
 	      await finalizeQueuedSendBatch(sendConvoId);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
-	      if (waitingItem) {
+	      const waitingItem = findWaitingQueuedSend(queuedItems);
+	      if (waitingItem && activeConvoId === sendConvoId) {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }
 
