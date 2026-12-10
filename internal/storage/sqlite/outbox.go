@@ -605,10 +605,14 @@ func (r *OutboxRepository) enqueue(
 		// The SendAgain link is part of an intent's identity: reusing one
 		// idempotency key against two different predecessors (whose payloads may
 		// hash identically) must conflict loudly, not silently return the first
-		// successor.
+		// successor. When the key and predecessor both match (e.g. across an
+		// upgrade that changed SendAgain's payload hash input), return the
+		// existing successor without failing on a hash mismatch.
+		sameSendAgain := strings.TrimSpace(item.SendAgainOfOutboxID) != "" &&
+			sameSendAgainLink(row.SendAgainOfOutboxID, item.SendAgainOfOutboxID)
 		if err == nil && (row.Operation != item.Operation ||
 			row.ConversationID != item.ConversationID ||
-			row.PayloadHash != item.PayloadHash ||
+			(!sameSendAgain && row.PayloadHash != item.PayloadHash) ||
 			!sameSendAgainLink(row.SendAgainOfOutboxID, item.SendAgainOfOutboxID)) {
 			return OutboxItem{}, "", fmt.Errorf(
 				"enqueue outbox item %q for account %q and idempotency key %q: %w",

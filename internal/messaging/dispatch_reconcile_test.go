@@ -255,6 +255,45 @@ func TestObserveTransportEchoNoOpsNeverCreateOrCorrupt(t *testing.T) {
 			t.Fatalf("canceled message remote ID = %q, want placeholder %q", got, item.TransportRequestID)
 		}
 	})
+
+	t.Run("failed echo status does not confirm uncertain send", func(t *testing.T) {
+		clock := newManualClock(messagingTestTime)
+		store := openMessagingTestStore(t, clock.Now())
+		sender := &scriptedTextSender{steps: []sendStep{{result: bridge.SendResult{}}}}
+		registry := newScriptedRegistry("reconcile-failed-echo", sender)
+		registry.setAvailable(true)
+		service := newMessagingTestService(t, store, registry, clock)
+		submission := mustSendText(t, service, SendTextCommand{
+			CommonCommand: testCommonCommand("key-reconcile-failed-echo"),
+			Body:          "timed out then failed on phone",
+		})
+		item := mustOutboxItem(t, service, submission.OutboxID)
+		if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+			t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+		}
+		if got := mustDelivery(t, service, submission.OutboxID).State; got != OutboxUncertain {
+			t.Fatalf("delivery before failed echo = %q, want uncertain", got)
+		}
+
+		outcome, err := service.ObserveTransportEcho(context.Background(), TransportEcho{
+			AccountID:          item.AccountID,
+			TransportRequestID: item.TransportRequestID,
+			RemoteMessageID:    "remote-failed-echo",
+			Status:             "OUTGOING_FAILED_GENERIC",
+		})
+		if err != nil {
+			t.Fatalf("ObserveTransportEcho(failed): %v", err)
+		}
+		if outcome != EchoNoop {
+			t.Fatalf("ObserveTransportEcho(failed) outcome = %q, want %q", outcome, EchoNoop)
+		}
+		if got := mustDelivery(t, service, submission.OutboxID); got.State != OutboxUncertain || got.RemoteMessageID != "" {
+			t.Fatalf("delivery after failed echo = %+v, want uncertain with empty RemoteMessageID", got)
+		}
+		if got := mustReconcileMessage(t, service, submission.LocalMessageID).RemoteMessageID; got != item.TransportRequestID {
+			t.Fatalf("message remote ID after failed echo = %q, want placeholder %q", got, item.TransportRequestID)
+		}
+	})
 }
 
 func TestObserveTransportEchoDuringDispatchingDefersToLeaseOwner(t *testing.T) {

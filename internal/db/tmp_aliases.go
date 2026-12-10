@@ -1375,6 +1375,15 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 						return GoogleV2ProjectionResult{}, merr
 					}
 				}
+				if unarchive {
+					suppress, serr := shouldSuppressUnarchiveForStoredEchoTx(tx, m, resultRemoteID)
+					if serr != nil {
+						return GoogleV2ProjectionResult{}, serr
+					}
+					if suppress {
+						unarchive = false
+					}
+				}
 				convChanged, err := applyOutgoingConversationActivityTx(tx, m, unarchive)
 				if err != nil {
 					return GoogleV2ProjectionResult{}, err
@@ -1405,6 +1414,15 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 			if bareRequestID != "" && bareRequestID != echoedID && containsString(deletedIDs, bareRequestID) {
 				if merr := migrateMessageReferencesTx(tx, bareRequestID, echoedID); merr != nil {
 					return GoogleV2ProjectionResult{}, merr
+				}
+			}
+			if unarchive {
+				suppress, serr := shouldSuppressUnarchiveForStoredEchoTx(tx, m, echoedID)
+				if serr != nil {
+					return GoogleV2ProjectionResult{}, serr
+				}
+				if suppress {
+					unarchive = false
 				}
 			}
 			convChanged, err := applyOutgoingConversationActivityTx(tx, m, unarchive)
@@ -1459,6 +1477,25 @@ func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resu
 		NotifyEvents:          true,
 		DeletedPlaceholderIDs: deletedIDs,
 	}, nil
+}
+
+func shouldSuppressUnarchiveForStoredEchoTx(tx *sql.Tx, m *Message, echoID string) (bool, error) {
+	echoMsg, err := loadMessageByIDTx(tx, echoID)
+	if err != nil || echoMsg == nil {
+		return false, err
+	}
+	plat := strings.TrimSpace(echoMsg.SourcePlatform)
+	if echoMsg.ConversationID != m.ConversationID || !echoMsg.IsFromMe || (plat != "" && plat != "sms") {
+		return false, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(echoMsg.Status), "OUTGOING_FAILED") {
+		return true, nil
+	}
+	conv, err := getConversationTx(tx, m.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	return lockedByFolderLock(conv, echoMsg.TimestampMS, echoMsg.TimestampUS), nil
 }
 
 func (s *Store) resolveOutOfOrderGoogleEchoTx(tx *sql.Tx, m *Message, wireTmpID string) (string, bool, error) {
@@ -2052,7 +2089,7 @@ func (s *Store) PlanTmpPlaceholderRepair(includeSendWindow bool) ([]HistoricalTm
 			PlaceholderID:  p.tmpID,
 			CanonicalID:    p.canonID,
 			TimestampMS:    p.tmpTS,
-			TimestampUS:    p.tmpUS,
+			TimestampUS:    effectiveTimestampUS(p.tmpTS, p.tmpUS),
 			Kind:           p.kind,
 		})
 	}
