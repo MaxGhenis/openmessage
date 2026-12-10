@@ -158,18 +158,46 @@ func sendMediaToConversationHandler(a *app.App, v2Options ...*V2Dependencies) se
 				}
 				return errorResult(fmt.Sprintf("upload media: %v", err)), nil
 			}
-			gmConv, err := getGoogleConversation(a, conversationID)
+			fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
+				return getGoogleConversation(a, id)
+			}
+			meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)
 				}
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
-			myParticipantID, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-				payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, myParticipantID, simPayload, wireTmpID)
-				return sendGoogleMediaMessage(a, payload)
-			})
+			attempt := func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatchResult, error) {
+				d, r, sendErr := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+					payload := app.BuildSendMediaPayloadWithTmpID(conversationID, media, m.ParticipantID, m.SIMPayload, wireTmpID)
+					return sendGoogleMediaMessage(a, payload)
+				})
+				return app.GoogleSendDispatchResult{Dispatch: d, Response: r}, sendErr
+			}
+			initialRes, err := attempt(meta)
+			finalRes, err, aborted := app.RetryOnStaleGoogleMeta(
+				ctx,
+				a.GoogleConversationCache(),
+				conversationID,
+				meta,
+				initialRes,
+				err,
+				fetch,
+				func(r app.GoogleSendDispatchResult) bool {
+					return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+				},
+				nil,
+				attempt,
+				app.IsGoogleAuthExpiredError,
+			)
+			if aborted {
+				if !a.HandleGoogleAuthExpiredError(err) {
+					a.RecordGoogleSendError(err)
+				}
+				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
+			}
+			dispatch, resp := finalRes.Dispatch, finalRes.Response
 			if err != nil {
 				if !a.HandleGoogleAuthExpiredError(err) {
 					a.RecordGoogleSendError(err)

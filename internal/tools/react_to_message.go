@@ -103,14 +103,38 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil
 			}
 		case "", "sms":
-			gmConv, err := getGoogleReactionConversation(a, conversationID)
+			fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
+				return getGoogleReactionConversation(a, id)
+			}
+			meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
 			if err != nil {
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
-			_, simPayload := app.ExtractSIMAndParticipant(gmConv)
-			payload := app.BuildReactionPayload(messageID, emoji, action, simPayload)
-			resp, err := sendGoogleReaction(a, payload)
+			attempt := func(m app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
+				payload := app.BuildReactionPayload(messageID, emoji, action, m.SIMPayload)
+				return sendGoogleReaction(a, payload)
+			}
+			resp, err := attempt(meta)
+			resp, err, aborted := app.RetryOnStaleGoogleMeta(
+				ctx,
+				a.GoogleConversationCache(),
+				conversationID,
+				meta,
+				resp,
+				err,
+				fetch,
+				func(r *gmproto.SendReactionResponse) bool {
+					return !r.GetSuccess()
+				},
+				nil,
+				attempt,
+				app.IsGoogleAuthExpiredError,
+			)
+			if aborted {
+				a.HandleGoogleAuthExpiredError(err)
+				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
+			}
 			if err != nil {
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("failed to send reaction: %v", err)), nil

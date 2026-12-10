@@ -46,9 +46,12 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:           a.OnTypingChange,
-		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
+		OnTypingChange:               a.OnTypingChange,
+		OnGoogleAvatarCandidates:     a.QueueGoogleAvatarCandidates,
+		OnGoogleSessionReset:         a.InvalidateGoogleConversationCache,
+		OnGoogleConversationSnapshot: a.HandleGoogleConversationSnapshot,
 		OnRealtimeGapRecovered: func(reason string) {
+			a.InvalidateGoogleConversationCache()
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: generation.PhoneResponding,
@@ -61,6 +64,7 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 	a.EventHandler = generation.Handler
 	a.googleGeneration = generation
 	a.Connected.Store(false)
+	a.googleConvCache.InvalidateAll()
 	a.clientMu.Unlock()
 	return generation
 }
@@ -114,6 +118,7 @@ func (g *GoogleGeneration) ConnectionLost() {
 	}
 	a := g.app
 	a.Connected.Store(false)
+	a.InvalidateGoogleConversationCache()
 	a.setGoogleLastError("Google Messages connection lost; reconnecting…")
 	a.emitStatusChange(false)
 	a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
@@ -125,6 +130,7 @@ func (g *GoogleGeneration) AuthExpired(err error) {
 	}
 	a := g.app
 	a.Connected.Store(false)
+	a.InvalidateGoogleConversationCache()
 	a.googleAuthExpired.Store(true)
 	a.setGoogleLastError(googleAuthExpiredStatusMessage)
 	a.emitStatusChange(false)
@@ -143,6 +149,7 @@ func (g *GoogleGeneration) SessionInvalid() {
 		a.EventHandler = nil
 	}
 	a.clientMu.Unlock()
+	a.InvalidateGoogleConversationCache()
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 	}
@@ -157,6 +164,7 @@ func (g *GoogleGeneration) SyncInterrupted() {
 	}
 	a := g.app
 	a.Connected.Store(false)
+	a.InvalidateGoogleConversationCache()
 	a.setGoogleLastError("Google Messages sync interrupted; reconnecting…")
 	a.emitStatusChange(false)
 }
@@ -181,7 +189,10 @@ func (g *GoogleGeneration) Release() {
 		released = true
 	}
 	a.clientMu.Unlock()
-	if released && a.Connected.Swap(false) {
-		a.emitStatusChange(false)
+	if released {
+		a.InvalidateGoogleConversationCache()
+		if a.Connected.Swap(false) {
+			a.emitStatusChange(false)
+		}
 	}
 }

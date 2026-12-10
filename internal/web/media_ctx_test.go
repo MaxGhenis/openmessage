@@ -644,6 +644,15 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 		t.Fatalf("/api/send with internal/draft/ key: status = %d (%s), want 400", rec.Code, rec.Body.String())
 	}
 
+	// 2. Failure during SIM lookup leaves zero durable claim so retry succeeds.
+	failNextLookup.Store(true)
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("lookup-fail draft send: status = %d, want 502", rec.Code)
+	}
+	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusOK {
+		t.Fatalf("retry after lookup failure: status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
 	// 1b. Caller using "draft:<id>" on /api/send does not collide with /api/drafts/send.
 	if rec := post("/api/send", `{"conversation_id":"conv-draft-r4","message":"unrelated","idempotency_key":"draft:draft-isolated"}`); rec.Code != http.StatusOK {
 		t.Fatalf("/api/send with draft:<id> key: status = %d (%s), want 200", rec.Code, rec.Body.String())
@@ -652,8 +661,8 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 	if recDraft.Code != http.StatusOK {
 		t.Fatalf("/api/drafts/send after /api/send(draft:<id>): status = %d (%s), want 200", recDraft.Code, recDraft.Body.String())
 	}
-	if got := sendCount.Load(); got != 2 {
-		t.Fatalf("SEND_MESSAGE count after isolated draft send = %d, want 2", got)
+	if got := sendCount.Load(); got != 3 {
+		t.Fatalf("SEND_MESSAGE count after isolated draft send = %d, want 3", got)
 	}
 	if d, err := store.GetDraft("draft-isolated"); err != nil || d != nil {
 		t.Fatalf("draft-isolated still exists after send: draft=%v err=%v", d, err)
@@ -675,15 +684,6 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 	}
 	if !foundTmp {
 		t.Fatal("missing recorded outgoing message for draft-isolated")
-	}
-
-	// 2. Failure during SIM lookup leaves zero durable claim so retry succeeds.
-	failNextLookup.Store(true)
-	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusBadGateway {
-		t.Fatalf("lookup-fail draft send: status = %d, want 502", rec.Code)
-	}
-	if rec := post("/api/drafts/send", `{"draft_id":"draft-lookup-fail","body":"body-draft-lookup-fail"}`); rec.Code != http.StatusOK {
-		t.Fatalf("retry after lookup failure: status = %d (%s), want 200", rec.Code, rec.Body.String())
 	}
 
 	// 4. Confirmed phone rejection releases the draft claim so retry succeeds.

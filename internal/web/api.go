@@ -125,6 +125,7 @@ type APIOptions struct {
 	Reads                               readsource.ReadSource
 	V2Primary                           bool
 	Client                              func() *client.Client
+	GoogleConvCache                     *app.GoogleConversationCache
 	Events                              *EventBroker
 	EventHeartbeat                      time.Duration
 	IdentityName                        string
@@ -253,6 +254,62 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return opts.Client()
 		}
 		return cli
+	}
+	convCache := opts.GoogleConvCache
+	ownsConvCache := convCache == nil
+	if ownsConvCache {
+		convCache = app.NewGoogleConversationCache()
+	}
+	var convCacheClientMu sync.Mutex
+	var convCacheClient *client.Client
+	activeConvCache := func(c *client.Client) *app.GoogleConversationCache {
+		if !ownsConvCache {
+			return convCache
+		}
+		convCacheClientMu.Lock()
+		if convCacheClient != c {
+			convCache.InvalidateAll()
+			convCacheClient = c
+		}
+		convCacheClientMu.Unlock()
+		return convCache
+	}
+	resolveGoogleConv := func(ctx context.Context, c *client.Client, convID string) (app.GoogleConversationSendMeta, error) {
+		return activeConvCache(c).ResolveWith(ctx, convID, func(fetchCtx context.Context, id string) (*gmproto.Conversation, error) {
+			return c.GM.GetConversation(fetchCtx, id)
+		})
+	}
+	retryGoogleWebSend := func(
+		ctx context.Context,
+		c *client.Client,
+		convID string,
+		meta app.GoogleConversationSendMeta,
+		dispatch app.GoogleSendDispatch,
+		resp *gmproto.SendMessageResponse,
+		sendErr error,
+		attempt func(app.GoogleConversationSendMeta) (app.GoogleSendDispatch, *gmproto.SendMessageResponse, error),
+	) (app.GoogleSendDispatch, *gmproto.SendMessageResponse, error, bool) {
+		res, finalErr, aborted := app.RetryOnStaleGoogleMeta(
+			ctx,
+			activeConvCache(c),
+			convID,
+			meta,
+			app.GoogleSendDispatchResult{Dispatch: dispatch, Response: resp},
+			sendErr,
+			func(fetchCtx context.Context, id string) (*gmproto.Conversation, error) {
+				return c.GM.GetConversation(fetchCtx, id)
+			},
+			func(r app.GoogleSendDispatchResult) bool {
+				return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+			},
+			nil,
+			func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatchResult, error) {
+				d, r, err := attempt(m)
+				return app.GoogleSendDispatchResult{Dispatch: d, Response: r}, err
+			},
+			app.IsGoogleAuthExpiredError,
+		)
+		return res.Dispatch, res.Response, finalErr, aborted
 	}
 	currentConnected := func() bool {
 		connected := getClient() != nil
@@ -845,7 +902,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		conv, err := cli.GM.GetConversation(ctx, convID)
+		meta, err := resolveGoogleConv(ctx, cli, convID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -854,8 +911,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
-
-		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		logger.Info().
 			Str("conv_id", convID).
@@ -872,12 +927,29 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Finish a committed send under a bounded detached context so a client
 		// disconnect after Google's relay accepts the POST does not abort
 		// recording the outgoing message or finalizing the idempotency claim.
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, convID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-			payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, wireTmpID)
-			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
-			defer cancelSend()
-			return cli.GM.SendMessage(sendCtx, payload)
-		})
+		attemptMedia := func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+			return app.DispatchGoogleWithTmpAlias(store, logger, convID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendMediaPayloadWithTmpID(convID, media, m.ParticipantID, m.SIMPayload, wireTmpID)
+				sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+				defer cancelSend()
+				return cli.GM.SendMessage(sendCtx, payload)
+			})
+		}
+		dispatch, resp, err := attemptMedia(meta)
+		dispatch, resp, err, refreshAborted := retryGoogleWebSend(ctx, cli, convID, meta, dispatch, resp, err, attemptMedia)
+		if refreshAborted {
+			if markGoogleAuthExpired(err) {
+				releaseIdempotentSend(idempotencyKey)
+			} else if errors.Is(err, context.Canceled) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "request canceled before send", 499)
+				return
+			} else {
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			return
+		}
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
 				releaseIdempotentSend(idempotencyKey)
@@ -1934,8 +2006,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, app.ErrNotConnected, 503)
 			return
 		}
-		// Fetch conversation to get SIM and participant info
-		conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID)
+		// Fetch conversation to get SIM and participant info (using warm cache when available)
+		meta, err := resolveGoogleConv(r.Context(), cli, req.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -1945,12 +2017,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
-
 		logger.Info().
 			Str("conv_id", req.ConversationID).
-			Str("participant_id", myParticipantID).
-			Bool("has_sim", simPayload != nil).
+			Str("participant_id", meta.ParticipantID).
+			Bool("has_sim", meta.SIMPayload != nil).
+			Bool("cached_meta", meta.FromCache).
 			Msg("Sending message")
 
 		if err := r.Context().Err(); err != nil {
@@ -1958,12 +2029,29 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before send", 499)
 			return
 		}
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, req.ConversationID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-			payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, wireTmpID)
-			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
-			defer cancelSend()
-			return cli.GM.SendMessage(sendCtx, payload)
-		})
+		attemptText := func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+			return app.DispatchGoogleWithTmpAlias(store, logger, req.ConversationID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, m.ParticipantID, m.SIMPayload, wireTmpID)
+				sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+				defer cancelSend()
+				return cli.GM.SendMessage(sendCtx, payload)
+			})
+		}
+		dispatch, resp, err := attemptText(meta)
+		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, req.ConversationID, meta, dispatch, resp, err, attemptText)
+		if refreshAborted {
+			if markGoogleAuthExpired(err) {
+				releaseIdempotentSend(idempotencyKey)
+			} else if errors.Is(err, context.Canceled) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "request canceled before send", 499)
+				return
+			} else {
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			return
+		}
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
 				releaseIdempotentSend(idempotencyKey)
@@ -2388,14 +2476,16 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 
-		// Get SIM payload from conversation
-		var sim *gmproto.SIMPayload
+		// Get SIM payload from conversation (using warm cache when available)
+		var meta app.GoogleConversationSendMeta
 		if req.ConversationID != "" {
-			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
-				_, sim = app.ExtractSIMAndParticipant(conv)
-			} else if markGoogleAuthExpired(err) {
-				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
-				return
+			var err error
+			if meta, err = resolveGoogleConv(r.Context(), cli, req.ConversationID); err != nil {
+				if markGoogleAuthExpired(err) {
+					httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+					return
+				}
+				meta = app.GoogleConversationSendMeta{}
 			}
 		}
 
@@ -2403,10 +2493,41 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before reaction", 499)
 			return
 		}
-		payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, sim)
-		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
-		defer cancelSend()
-		resp, err := cli.GM.SendReaction(sendCtx, payload)
+		attemptReaction := func(m app.GoogleConversationSendMeta) (*gmproto.SendReactionResponse, error) {
+			payload := app.BuildReactionPayload(req.MessageID, req.Emoji, req.Action, m.SIMPayload)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.GM.SendReaction(sendCtx, payload)
+		}
+		resp, err := attemptReaction(meta)
+		if req.ConversationID != "" {
+			var aborted bool
+			resp, err, aborted = app.RetryOnStaleGoogleMeta(
+				r.Context(),
+				activeConvCache(cli),
+				req.ConversationID,
+				meta,
+				resp,
+				err,
+				func(fetchCtx context.Context, id string) (*gmproto.Conversation, error) {
+					return cli.GM.GetConversation(fetchCtx, id)
+				},
+				func(r *gmproto.SendReactionResponse) bool {
+					return !r.GetSuccess()
+				},
+				nil,
+				attemptReaction,
+				markGoogleAuthExpired,
+			)
+			if aborted {
+				if errors.Is(err, context.Canceled) {
+					httpError(w, "request canceled before reaction", 499)
+					return
+				}
+				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+				return
+			}
+		}
 		if err != nil {
 			markGoogleAuthExpired(err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
@@ -2728,6 +2849,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, fmt.Sprintf("Google Messages returned no conversation ID (status: %s)", convResp.GetStatus().String()), 502)
 			return
 		}
+		activeConvCache(cli).Seed(conv)
 		name := rawRecipient
 		seedParticipants := make([]v2wire.ParticipantSeed, 0, len(conv.GetParticipants()))
 		hasProviderPeer := false
@@ -3006,7 +3128,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Perform read-only SIM lookup before taking the durable draft claim so
 		// a daemon exit during lookup cannot leave a stranded "sending" claim
 		// returning 409 indefinitely.
-		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
+		meta, err := resolveGoogleConv(r.Context(), cli, draft.ConversationID)
 		if err != nil {
 			if !markGoogleAuthExpired(err) {
 				recordGoogleSendError(err)
@@ -3014,8 +3136,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 			return
 		}
-
-		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
 		// Use a stable tmp_-prefixed message ID independent of the internal
 		// claim namespace ("internal/draft/...", which caller-supplied
@@ -3025,6 +3145,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
+			Bool("cached_meta", meta.FromCache).
 			Msg("Sending draft message")
 
 		if err := r.Context().Err(); err != nil {
@@ -3043,12 +3164,29 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Finish a committed draft send under a bounded detached context so a
 		// browser disconnect after relay acceptance still deletes the draft and
 		// records the outgoing message instead of leaving the draft retryable.
-		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, draft.ConversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, wireTmpID)
-			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
-			defer cancelSend()
-			return cli.GM.SendMessage(sendCtx, payload)
-		})
+		attemptDraft := func(m app.GoogleConversationSendMeta) (app.GoogleSendDispatch, *gmproto.SendMessageResponse, error) {
+			return app.DispatchGoogleWithTmpAlias(store, logger, draft.ConversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+				payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", m.ParticipantID, m.SIMPayload, wireTmpID)
+				sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+				defer cancelSend()
+				return cli.GM.SendMessage(sendCtx, payload)
+			})
+		}
+		dispatch, resp, err := attemptDraft(meta)
+		dispatch, resp, err, refreshAborted := retryGoogleWebSend(r.Context(), cli, draft.ConversationID, meta, dispatch, resp, err, attemptDraft)
+		if refreshAborted {
+			if markGoogleAuthExpired(err) {
+				releaseIdempotentSend(draftSendKey)
+			} else if errors.Is(err, context.Canceled) {
+				releaseIdempotentSend(draftSendKey)
+				httpError(w, "request canceled before send", 499)
+				return
+			} else {
+				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
+			}
+			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
+			return
+		}
 		if err != nil {
 			if app.IsGooglePreDispatchError(err) {
 				releaseIdempotentSend(draftSendKey)
@@ -3571,6 +3709,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "unpair: "+err.Error(), 500)
 				return
 			}
+		}
+		if ownsConvCache {
+			convCache.InvalidateAll()
 		}
 		publishStatus(false)
 		writeJSON(w, map[string]string{"status": "ok"})

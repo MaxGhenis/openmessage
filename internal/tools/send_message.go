@@ -198,6 +198,7 @@ func sendMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.ToolHan
 			if conv == nil || strings.TrimSpace(conv.GetConversationID()) == "" {
 				return errorResult("no conversation ID returned by Google Messages"), nil
 			}
+			a.SeedGoogleConversation(conv)
 			if v2 != nil {
 				targetID := conv.GetConversationID()
 				if v2.V2Primary {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -48,21 +49,19 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 		}
 		return conv, msg, nil
 	case "sms":
-		gmConv, err := getGoogleConversationForSend(a, conversationID)
-		if err != nil {
-			if !a.HandleGoogleAuthExpiredError(err) {
-				a.RecordGoogleSendError(err)
+		dispatch, resp, err, lookupErr := a.sendGooglePayloadWithCachedMeta(
+			context.Background(),
+			conversationID,
+			func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest {
+				return BuildSendPayloadWithTmpID(conversationID, body, "", participantID, sim, wireTmpID)
+			},
+		)
+		if lookupErr != nil {
+			if !a.HandleGoogleAuthExpiredError(lookupErr) {
+				a.RecordGoogleSendError(lookupErr)
 			}
-			return conv, nil, fmt.Errorf("get Google conversation: %w", err)
+			return conv, nil, fmt.Errorf("get Google conversation: %w", lookupErr)
 		}
-		if gmConv == nil {
-			return conv, nil, fmt.Errorf("get Google conversation: no conversation returned")
-		}
-		myParticipantID, simPayload := ExtractSIMAndParticipant(gmConv)
-		dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
-			payload := BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, wireTmpID)
-			return sendGoogleTextPayload(a, payload)
-		})
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
@@ -98,6 +97,52 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 	default:
 		return conv, nil, fmt.Errorf("sending is not supported for platform %s via OpenMessage yet", conv.SourcePlatform)
 	}
+}
+
+func (a *App) sendGooglePayloadWithCachedMeta(
+	ctx context.Context,
+	conversationID string,
+	buildPayload func(participantID string, sim *gmproto.SIMPayload, wireTmpID string) *gmproto.SendMessageRequest,
+) (GoogleSendDispatch, *gmproto.SendMessageResponse, error, error) {
+	fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
+		return getGoogleConversationForSend(a, id)
+	}
+	meta, err := a.ResolveGoogleConversationWith(ctx, conversationID, fetch)
+	if err != nil {
+		return GoogleSendDispatch{}, nil, nil, err
+	}
+	if meta.Conversation == nil {
+		return GoogleSendDispatch{}, nil, nil, fmt.Errorf("no conversation returned")
+	}
+	attempt := func(m GoogleConversationSendMeta) (GoogleSendDispatchResult, error) {
+		dispatch, resp, sendErr := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := buildPayload(m.ParticipantID, m.SIMPayload, wireTmpID)
+			return sendGoogleTextPayload(a, payload)
+		})
+		return GoogleSendDispatchResult{Dispatch: dispatch, Response: resp}, sendErr
+	}
+	res, sendErr := attempt(meta)
+	finalRes, finalErr, aborted := RetryOnStaleGoogleMeta(
+		ctx,
+		a.GoogleConversationCache(),
+		conversationID,
+		meta,
+		res,
+		sendErr,
+		fetch,
+		func(r GoogleSendDispatchResult) bool {
+			return r.Response != nil && r.Response.GetStatus() != gmproto.SendMessageResponse_SUCCESS
+		},
+		nil,
+		attempt,
+		func(refreshErr error) bool {
+			return IsGoogleAuthExpiredError(refreshErr) || isGoogleAuthInvalid(refreshErr)
+		},
+	)
+	if aborted {
+		return GoogleSendDispatch{}, nil, nil, finalErr
+	}
+	return finalRes.Dispatch, finalRes.Response, finalErr, nil
 }
 
 // GoogleSendRejectedMessage builds the user-facing error for a non-SUCCESS

@@ -1,0 +1,369 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/maxghenis/openmessage/internal/client"
+	"github.com/maxghenis/openmessage/internal/db"
+)
+
+func testGMConversation(convID, participantID string, simNumber int32, isRCS bool) *gmproto.Conversation {
+	convType := gmproto.ConversationType_SMS
+	if isRCS {
+		convType = gmproto.ConversationType_RCS
+	}
+	return &gmproto.Conversation{
+		ConversationID: convID,
+		Type:           convType,
+		Participants: []*gmproto.Participant{
+			{
+				ID:         &gmproto.SmallInfo{Number: participantID},
+				IsMe:       true,
+				SimPayload: &gmproto.SIMPayload{Two: 1, SIMNumber: simNumber},
+			},
+			{
+				ID: &gmproto.SmallInfo{Number: "+15559990000"},
+			},
+		},
+	}
+}
+
+func TestGoogleConversationCacheHitMissTTLAndEviction(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cache := &GoogleConversationCache{
+		ttl:        30 * time.Second,
+		maxEntries: 2,
+		now:        func() time.Time { return now },
+	}
+
+	var fetches int
+	fetch := func(_ context.Context, id string) (*gmproto.Conversation, error) {
+		fetches++
+		return testGMConversation(id, "+15550001111", 1, true), nil
+	}
+
+	// Cold miss populates cache.
+	meta1, err := cache.ResolveWith(context.Background(), "conv-1", fetch)
+	if err != nil {
+		t.Fatalf("ResolveWith(conv-1) cold: %v", err)
+	}
+	if meta1.FromCache || fetches != 1 || meta1.ParticipantID != "+15550001111" || meta1.SIMPayload.GetSIMNumber() != 1 || !meta1.IsRCS {
+		t.Fatalf("cold meta = %+v, fetches = %d", meta1, fetches)
+	}
+
+	// Warm hit skips fetch and returns isolated clone.
+	meta2, err := cache.ResolveWith(context.Background(), "conv-1", fetch)
+	if err != nil {
+		t.Fatalf("ResolveWith(conv-1) warm: %v", err)
+	}
+	if !meta2.FromCache || fetches != 1 || meta2.SIMPayload.GetSIMNumber() != 1 {
+		t.Fatalf("warm meta = %+v, fetches = %d", meta2, fetches)
+	}
+	meta2.SIMPayload.SIMNumber = 99
+	meta3, ok := cache.Lookup("conv-1")
+	if !ok || meta3.SIMPayload.GetSIMNumber() != 1 {
+		t.Fatalf("mutating returned SIMPayload corrupted cache: ok=%v sim=%v", ok, meta3.SIMPayload)
+	}
+
+	// TTL expiration triggers re-fetch.
+	now = now.Add(30 * time.Second)
+	meta4, err := cache.ResolveWith(context.Background(), "conv-1", fetch)
+	if err != nil {
+		t.Fatalf("ResolveWith(conv-1) after TTL: %v", err)
+	}
+	if meta4.FromCache || fetches != 2 {
+		t.Fatalf("expected re-fetch after TTL: fromCache=%v fetches=%d", meta4.FromCache, fetches)
+	}
+
+	// Capacity eviction drops oldest entry when maxEntries is reached.
+	now = now.Add(time.Second)
+	if _, err := cache.ResolveWith(context.Background(), "conv-2", fetch); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	if _, err := cache.ResolveWith(context.Background(), "conv-3", fetch); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.Lookup("conv-1"); ok {
+		t.Fatal("expected conv-1 (oldest) to be evicted when maxEntries=2")
+	}
+	if _, ok := cache.Lookup("conv-2"); !ok {
+		t.Fatal("expected conv-2 to remain cached")
+	}
+	if _, ok := cache.Lookup("conv-3"); !ok {
+		t.Fatal("expected conv-3 to remain cached")
+	}
+}
+
+func TestGoogleConversationCacheSeedAndSnapshotRules(t *testing.T) {
+	cache := NewGoogleConversationCache()
+
+	// Seed stores valid metadata and ignores partial snapshots without evicting.
+	cache.Seed(testGMConversation("conv-1", "+15550001111", 1, false))
+	cache.Seed(&gmproto.Conversation{ConversationID: "conv-1"})
+	if meta, ok := cache.Lookup("conv-1"); !ok || meta.ParticipantID != "+15550001111" {
+		t.Fatalf("Seed partial should not evict existing entry: ok=%v meta=%+v", ok, meta)
+	}
+
+	// HandleSnapshot (live DataEvent) updates valid snapshots and invalidates on partial ones.
+	cache.HandleSnapshot(testGMConversation("conv-1", "+15550001111", 2, true))
+	if meta, ok := cache.Lookup("conv-1"); !ok || meta.SIMPayload.GetSIMNumber() != 2 || !meta.IsRCS {
+		t.Fatalf("HandleSnapshot update failed: ok=%v meta=%+v", ok, meta)
+	}
+	cache.HandleSnapshot(&gmproto.Conversation{ConversationID: "conv-1"})
+	if _, ok := cache.Lookup("conv-1"); ok {
+		t.Fatal("HandleSnapshot without routing metadata must invalidate existing entry")
+	}
+}
+
+func TestGoogleConversationCacheVersionFenceBlocksStaleInflightStore(t *testing.T) {
+	cache := NewGoogleConversationCache()
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = cache.ResolveWith(context.Background(), "conv-race", func(context.Context, string) (*gmproto.Conversation, error) {
+			close(inFetch)
+			<-releaseFetch
+			return testGMConversation("conv-race", "+15550001111", 1, false), nil
+		})
+	}()
+
+	<-inFetch
+	cache.InvalidateAll()
+	close(releaseFetch)
+	wg.Wait()
+
+	if _, ok := cache.Lookup("conv-race"); ok {
+		t.Fatal("pre-invalidation in-flight lookup must not populate cache after InvalidateAll")
+	}
+}
+
+func TestAppGoogleConversationCacheInvalidationLifecycle(t *testing.T) {
+	a := testSendApp(t)
+	seed := func() {
+		a.SeedGoogleConversation(testGMConversation("conv-1", "+15550001111", 1, false))
+		if _, ok := a.GoogleConversationCache().Lookup("conv-1"); !ok {
+			t.Fatal("expected conv-1 to be cached")
+		}
+	}
+
+	seed()
+	a.setClient(&client.Client{})
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("setClient must invalidate cache")
+	}
+
+	seed()
+	gen := a.BeginGoogleGeneration(&client.Client{})
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("BeginGoogleGeneration must invalidate cache")
+	}
+
+	seed()
+	gen.ConnectionLost()
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("ConnectionLost must invalidate cache")
+	}
+
+	seed()
+	gen.Release()
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("Release must invalidate cache")
+	}
+
+	seed()
+	a.RecordGoogleSendError(&libgm.ResponsePayloadError{Action: gmproto.ActionType_GET_CONVERSATION, AccountSwitch: true})
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("AccountSwitch error must invalidate cache")
+	}
+
+	seed()
+	a.HandleGoogleAuthExpiredError(errors.New("HTTP 401: session_cookie_invalid"))
+	if _, ok := a.GoogleConversationCache().Lookup("conv-1"); ok {
+		t.Fatal("HandleGoogleAuthExpiredError must invalidate cache")
+	}
+}
+
+func TestAppSendTextWarmCacheAndStaleSIMFallback(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "sms-warm-1",
+		Name:           "Taylor",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	var lookupCalls atomic.Int32
+	var sendCalls atomic.Int32
+	var currentSIM atomic.Int32
+	currentSIM.Store(1)
+
+	origGet := getGoogleConversationForSend
+	origSend := sendGoogleTextPayload
+	getGoogleConversationForSend = func(_ *App, conversationID string) (*gmproto.Conversation, error) {
+		lookupCalls.Add(1)
+		return testGMConversation(conversationID, "+15550001111", currentSIM.Load(), false), nil
+	}
+	sendGoogleTextPayload = func(_ *App, payload *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		sendCalls.Add(1)
+		if payload.GetSIMPayload().GetSIMNumber() != currentSIM.Load() {
+			return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_2}, nil
+		}
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	}
+	t.Cleanup(func() {
+		getGoogleConversationForSend = origGet
+		sendGoogleTextPayload = origSend
+	})
+
+	// 1. Cold send fetches once.
+	if _, _, err := a.SendTextToConversation("sms-warm-1", "first"); err != nil {
+		t.Fatalf("first SendTextToConversation: %v", err)
+	}
+	if lookupCalls.Load() != 1 || sendCalls.Load() != 1 {
+		t.Fatalf("after first send: lookups=%d sends=%d, want 1 and 1", lookupCalls.Load(), sendCalls.Load())
+	}
+
+	// 2. Warm send skips lookup.
+	if _, _, err := a.SendTextToConversation("sms-warm-1", "second"); err != nil {
+		t.Fatalf("second SendTextToConversation: %v", err)
+	}
+	if lookupCalls.Load() != 1 || sendCalls.Load() != 2 {
+		t.Fatalf("after warm send: lookups=%d sends=%d, want 1 and 2", lookupCalls.Load(), sendCalls.Load())
+	}
+
+	// 3. Scheduler send reuses the same warm cache.
+	if _, err := a.sendSMSText("sms-warm-1", "scheduled", ""); err != nil {
+		t.Fatalf("sendSMSText: %v", err)
+	}
+	if lookupCalls.Load() != 1 || sendCalls.Load() != 3 {
+		t.Fatalf("after scheduler send: lookups=%d sends=%d, want 1 and 3", lookupCalls.Load(), sendCalls.Load())
+	}
+
+	// 4. Phone switches SIM: cached send rejects, refreshes once, and retries once with SIM 2.
+	currentSIM.Store(2)
+	if _, _, err := a.SendTextToConversation("sms-warm-1", "after sim switch"); err != nil {
+		t.Fatalf("SendTextToConversation after SIM switch: %v", err)
+	}
+	if lookupCalls.Load() != 2 || sendCalls.Load() != 5 {
+		t.Fatalf("after stale-SIM fallback: lookups=%d sends=%d, want 2 and 5", lookupCalls.Load(), sendCalls.Load())
+	}
+	if a.googleSendFailures.Load() != 0 {
+		t.Fatalf("googleSendFailures = %d, want 0 after successful fallback retry", a.googleSendFailures.Load())
+	}
+
+	// 5. Next send uses refreshed SIM 2 from cache without lookup.
+	if _, _, err := a.SendTextToConversation("sms-warm-1", "now warm on sim 2"); err != nil {
+		t.Fatalf("SendTextToConversation on refreshed cache: %v", err)
+	}
+	if lookupCalls.Load() != 2 || sendCalls.Load() != 6 {
+		t.Fatalf("after refreshed warm send: lookups=%d sends=%d, want 2 and 6", lookupCalls.Load(), sendCalls.Load())
+	}
+}
+
+func TestAppUnchangedSIMRejectionDoesNotRetryDuplicateSend(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "sms-reject-1",
+		Name:           "Taylor",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.SeedGoogleConversation(testGMConversation("sms-reject-1", "+15550001111", 1, false))
+
+	var lookupCalls, sendCalls int
+	origGet := getGoogleConversationForSend
+	origSend := sendGoogleTextPayload
+	getGoogleConversationForSend = func(_ *App, conversationID string) (*gmproto.Conversation, error) {
+		lookupCalls++
+		return testGMConversation(conversationID, "+15550001111", 1, false), nil
+	}
+	sendGoogleTextPayload = func(_ *App, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		sendCalls++
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_FAILURE_3}, nil
+	}
+	t.Cleanup(func() {
+		getGoogleConversationForSend = origGet
+		sendGoogleTextPayload = origSend
+	})
+
+	if _, _, err := a.SendTextToConversation("sms-reject-1", "fail"); err == nil {
+		t.Fatal("expected rejection error")
+	}
+	if lookupCalls != 1 || sendCalls != 1 {
+		t.Fatalf("lookups=%d sends=%d, want 1 refresh lookup and 1 send (no duplicate retry)", lookupCalls, sendCalls)
+	}
+	if _, ok := a.GoogleConversationCache().Lookup("sms-reject-1"); ok {
+		t.Fatal("rejected conversation must not stay cached")
+	}
+}
+
+func TestEventHandlerAndBackfillSeedGoogleConvCache(t *testing.T) {
+	a := testSendApp(t)
+	gen := a.BeginGoogleGeneration(&client.Client{Logger: zerolog.Nop()})
+	defer gen.Release()
+
+	// ClientReady seeds cache and resets old entries.
+	a.SeedGoogleConversation(testGMConversation("old-conv", "+15550001111", 1, false))
+	gen.Handler.Handle(&events.ClientReady{
+		SessionID: "sess-1",
+		Conversations: []*gmproto.Conversation{
+			testGMConversation("ready-conv", "+15550002222", 2, true),
+		},
+	})
+	if _, ok := a.GoogleConversationCache().Lookup("old-conv"); ok {
+		t.Fatal("ClientReady should clear pre-ready cache entries")
+	}
+	if meta, ok := a.GoogleConversationCache().Lookup("ready-conv"); !ok || !proto.Equal(meta.SIMPayload, &gmproto.SIMPayload{Two: 1, SIMNumber: 2}) {
+		t.Fatalf("ClientReady did not seed ready-conv: ok=%v meta=%+v", ok, meta)
+	}
+
+	// DataEvent conversation update refreshes cache.
+	gen.Handler.Handle(testGMConversation("ready-conv", "+15550002222", 3, false))
+	if meta, ok := a.GoogleConversationCache().Lookup("ready-conv"); !ok || meta.SIMPayload.GetSIMNumber() != 3 || meta.IsRCS {
+		t.Fatalf("DataEvent did not update ready-conv: ok=%v meta=%+v", ok, meta)
+	}
+}
+
+func TestGoogleConversationCacheConcurrentAccess(t *testing.T) {
+	cache := NewGoogleConversationCache()
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				convID := "conv-concurrent"
+				if i%5 == 0 {
+					cache.Invalidate(convID)
+				}
+				if i%17 == 0 {
+					cache.InvalidateAll()
+				}
+				_, _ = cache.ResolveWith(context.Background(), convID, func(_ context.Context, cid string) (*gmproto.Conversation, error) {
+					return testGMConversation(cid, "+15550001111", int32(id%2+1), i%2 == 0), nil
+				})
+				cache.Seed(testGMConversation(convID, "+15550001111", int32(id%2+1), true))
+				_, _ = cache.Lookup(convID)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
