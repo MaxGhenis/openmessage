@@ -44,8 +44,11 @@ type Projector struct {
 }
 
 type projectorCursor struct {
-	updatedAtMS   int64
-	processedRows map[projectorRowKey]struct{}
+	updatedAtMS        int64
+	processedRows      map[projectorRowKey]struct{}
+	startupLookbackIDs map[string]struct{}
+	startupCutoffMS    int64
+	startupScanPending bool
 }
 
 type projectorRowKey struct {
@@ -55,9 +58,17 @@ type projectorRowKey struct {
 
 func newProjectorCursor(updatedAtMS int64) projectorCursor {
 	return projectorCursor{
-		updatedAtMS:   updatedAtMS,
-		processedRows: make(map[projectorRowKey]struct{}),
+		updatedAtMS:        updatedAtMS,
+		processedRows:      make(map[projectorRowKey]struct{}),
+		startupLookbackIDs: make(map[string]struct{}),
 	}
+}
+
+func newStartupProjectorCursor(updatedAtMS, startupCutoffMS int64) projectorCursor {
+	cursor := newProjectorCursor(updatedAtMS)
+	cursor.startupCutoffMS = startupCutoffMS
+	cursor.startupScanPending = true
+	return cursor
 }
 
 // Run scans immediately, then wakes on service state transitions with a
@@ -96,7 +107,14 @@ func (p *Projector) Run(ctx context.Context) error {
 		}
 		p.Logger.Warn().Err(err).Msg("V2 legacy bare projection startup repair had errors")
 	}
-	cursor := newProjectorCursor(now().Add(-projectorReplayWindow).UnixMilli())
+	startupAt := now()
+	cursor := newStartupProjectorCursor(startupAt.Add(-projectorReplayWindow).UnixMilli(), startupAt.UnixMilli())
+	if err := p.projectConfirmedSinceWithMode(ctx, &cursor, true); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		p.Logger.Error().Err(err).Msg("V2 legacy visibility projection failed")
+	}
 	ticker := time.NewTicker(projectorFallbackInterval)
 	defer ticker.Stop()
 
@@ -104,7 +122,7 @@ func (p *Projector) Run(ctx context.Context) error {
 		// Capture the broadcast channel before scanning so a change concurrent
 		// with the query remains observable after the scan finishes.
 		changes := p.Service.Changes()
-		if err := p.projectConfirmedSince(ctx, &cursor); err != nil {
+		if err := p.projectConfirmedSinceWithMode(ctx, &cursor, cursor.startupScanPending); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
@@ -158,7 +176,7 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 		if row.Kind != sqlite.OutboxKindText && row.Kind != sqlite.OutboxKindMedia {
 			continue
 		}
-		if err := p.projectMessageRow(ctx, repository, row); err != nil {
+		if err := p.projectMessageRow(ctx, repository, row, false); err != nil {
 			repairErr = errors.Join(repairErr, err)
 		}
 	}
@@ -166,6 +184,10 @@ func (p *Projector) RepairLegacyBareProjections(ctx context.Context) error {
 }
 
 func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projectorCursor) error {
+	return p.projectConfirmedSinceWithMode(ctx, cursor, false)
+}
+
+func (p *Projector) projectConfirmedSinceWithMode(ctx context.Context, cursor *projectorCursor, startupLookback bool) error {
 	if cursor == nil {
 		return errors.New("project confirmed sends: cursor is nil")
 	}
@@ -173,6 +195,7 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 	if err != nil {
 		return err
 	}
+	cursor.startupScanPending = false
 	repository, err := sqlite.NewMessageRepository(p.V2Store, time.Now)
 	if err != nil {
 		return fmt.Errorf("project confirmed sends: create message repository: %w", err)
@@ -187,6 +210,17 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 		if row.UpdatedAtMS > maxSeenMS {
 			maxSeenMS = row.UpdatedAtMS
 		}
+		hasConfirmedAt := row.ConfirmedAtMS != nil && *row.ConfirmedAtMS > 0
+		confirmedAtMS := row.EffectiveConfirmedAtMS()
+		isStartupRow := !hasConfirmedAt ||
+			(cursor.startupCutoffMS > 0 && confirmedAtMS > 0 && confirmedAtMS <= cursor.startupCutoffMS) ||
+			(startupLookback && cursor.startupCutoffMS == 0)
+		if isStartupRow {
+			if cursor.startupLookbackIDs == nil {
+				cursor.startupLookbackIDs = make(map[string]struct{})
+			}
+			cursor.startupLookbackIDs[row.OutboxID] = struct{}{}
+		}
 		if cursor.alreadyProcessed(row) {
 			continue
 		}
@@ -196,9 +230,11 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 			cursor.markProcessed(row)
 			continue
 		}
+		_, fromStartupLookback := cursor.startupLookbackIDs[row.OutboxID]
+		allowUnarchive := !isStartupRow && !fromStartupLookback
 		switch row.Kind {
 		case sqlite.OutboxKindText, sqlite.OutboxKindMedia:
-			if err := p.projectMessageRow(ctx, repository, row); err != nil {
+			if err := p.projectMessageRow(ctx, repository, row, allowUnarchive); err != nil {
 				batchErr = errors.Join(batchErr, err)
 				if !hasFailure || row.UpdatedAtMS < earliestFailedMS {
 					earliestFailedMS = row.UpdatedAtMS
@@ -211,6 +247,9 @@ func (p *Projector) projectConfirmedSince(ctx context.Context, cursor *projector
 			// Wave-3 visibility bridge.
 		}
 		cursor.markProcessed(row)
+		if !startupLookback {
+			delete(cursor.startupLookbackIDs, row.OutboxID)
+		}
 	}
 	if hasFailure {
 		// Keep the inclusive query watermark at the oldest failed row so it is
@@ -259,6 +298,7 @@ func (p *Projector) projectMessageRow(
 	ctx context.Context,
 	repository *sqlite.MessageRepository,
 	row sqlite.PendingRow,
+	allowUnarchive bool,
 ) error {
 	if row.LocalMessageID == nil || strings.TrimSpace(*row.LocalMessageID) == "" {
 		return fmt.Errorf("project confirmed outbox item %q: local message id is missing", row.OutboxID)
@@ -289,19 +329,23 @@ func (p *Projector) projectMessageRow(
 		legacyMessage.MimeType = attachment.MIME
 	}
 
+	sendWallTS := max(row.CreatedAtMS, row.ScheduledForMS)
+	if sendWallTS <= 0 {
+		sendWallTS = row.UpdatedAtMS
+	}
 	if row.AccountID == googleAccountID && legacyMessage.Status == "OUTGOING_SENDING" {
 		remoteID := ""
 		if row.ResultRemoteID != nil {
 			remoteID = strings.TrimSpace(*row.ResultRemoteID)
 		}
-		res, err := p.Legacy.ProjectGoogleV2OutgoingMessage(legacyMessage, row.TransportRequestID, remoteID)
+		res, err := p.Legacy.ProjectGoogleV2OutgoingMessageAt(legacyMessage, row.TransportRequestID, remoteID, row.OutboxID, sendWallTS, allowUnarchive)
 		if err != nil {
 			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 		}
 		if !res.NotifyEvents {
 			return nil
 		}
-	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
+	} else if err := p.Legacy.RecordProjectedOutgoingMessageAt(legacyMessage, row.OutboxID, sendWallTS, allowUnarchive); err != nil {
 		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
 	}
 	if p.Events != nil {
@@ -319,7 +363,7 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Messag
 	projected := &db.Message{
 		ConversationID: row.ConversationID,
 		Body:           message.Body,
-		TimestampMS:    row.UpdatedAtMS,
+		TimestampMS:    row.EffectiveConfirmedAtMS(),
 		IsFromMe:       true,
 		Edited:         message.State == sqlite.MessageStateEdited,
 		ReplyToID:      legacyReplyID(row.AccountID, message.ReplyToRemoteID),

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,125 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
+
+func TestSignalLegacyIncomingRedeliveryAndRapidLinkedDeviceSameBodySync(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	account := "+15551230000"
+	peer := "+15551234567"
+	convID := "signal:" + peer
+	bridge := &Bridge{
+		store:     store,
+		logger:    zerolog.Nop(),
+		configDir: t.TempDir(),
+	}
+
+	// 1) Pre-v0.2.9 legacy incoming row with body-dependent hash + archive -> redelivery must not unarchive or bump unread.
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID,
+		Name:           "Peer",
+		LastMessageTS:  1700000000000,
+		UnreadCount:    0,
+		SourcePlatform: "signal",
+		Tab:            db.TabArchive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:legacy-in-body-hash",
+		ConversationID: convID,
+		SenderName:     "Peer",
+		SenderNumber:   peer,
+		Body:           "legacy hello",
+		TimestampMS:    1700000000000,
+		Status:         "received",
+		IsFromMe:       false,
+		SourcePlatform: "signal",
+		SourceID:       "legacy-in-body-hash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	incomingPayload := `{"account":"+15551230000","envelope":{"source":"+15551234567","sourceName":"Peer","timestamp":1700000000000,"dataMessage":{"timestamp":1700000000000,"message":"legacy hello"}}}`
+	if err := bridge.handleReceiveOutput(account, []byte(incomingPayload+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(legacy incoming): %v", err)
+	}
+	if got, _ := store.GetConversation(convID); got.Tab != db.TabArchive || got.UnreadCount != 0 {
+		t.Fatalf("legacy incoming redelivery mutated conv = %+v, want TabArchive UnreadCount=0", got)
+	}
+
+	// 2) Linked-device SentMessage "ok" at t1, archive, then second identical "ok" at t1+2s (<15s) MUST unarchive.
+	sent1 := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceName":"Me","timestamp":1700000001000,"syncMessage":{"sentMessage":{"destination":"+15551234567","timestamp":1700000001000,"message":"ok"}}}}`
+	if err := bridge.handleReceiveOutput(account, []byte(sent1+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(sent1): %v", err)
+	}
+	if err := store.SetConversationTab(convID, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	sent2 := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceName":"Me","timestamp":1700000003000,"syncMessage":{"sentMessage":{"destination":"+15551234567","timestamp":1700000003000,"message":"ok"}}}}`
+	if err := bridge.handleReceiveOutput(account, []byte(sent2+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(sent2): %v", err)
+	}
+	if got, _ := store.GetConversation(convID); got.Tab != db.TabInbox {
+		t.Fatalf("second rapid linked-device 'ok' tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+	msgs, err := store.GetMessagesByConversation(convID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okCount := 0
+	for _, m := range msgs {
+		if m.Body == "ok" && m.IsFromMe {
+			okCount++
+		}
+	}
+	if okCount != 2 {
+		t.Fatalf("expected 2 separate outgoing 'ok' rows, got %d", okCount)
+	}
+
+	// 3) Re-delivery of sent2 after user re-archives stays archived.
+	if err := store.SetConversationTab(convID, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := bridge.handleReceiveOutput(account, []byte(sent2+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(sent2 replay): %v", err)
+	}
+	if got, _ := store.GetConversation(convID); got.Tab != db.TabArchive {
+		t.Fatalf("sent2 replay tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 4) Pre-v0.2.9 legacy outgoing row at ts5 matched deterministically -> replay after archive stays archived.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:legacy-out-hash",
+		ConversationID: convID,
+		SenderName:     "Me",
+		SenderNumber:   account,
+		Body:           "legacy out",
+		TimestampMS:    1700000005000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "legacy-out-hash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateConversationTimestamp(convID, 1700000005000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetConversationTab(convID, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	sentLegacy := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceName":"Me","timestamp":1700000005000,"syncMessage":{"sentMessage":{"destination":"+15551234567","timestamp":1700000005000,"message":"legacy out"}}}}`
+	if err := bridge.handleReceiveOutput(account, []byte(sentLegacy+"\n")); err != nil {
+		t.Fatalf("handleReceiveOutput(sentLegacy): %v", err)
+	}
+	if got, _ := store.GetConversation(convID); got.Tab != db.TabArchive {
+		t.Fatalf("legacy outgoing replay tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+}
 
 func TestQRCodeRendersDataURL(t *testing.T) {
 	bridge := &Bridge{
@@ -3137,8 +3257,8 @@ func TestHandleReceiveOutputDedupesMatchingLocalOutgoingSignalMessage(t *testing
 		IsFromMe:       true,
 		SourcePlatform: "signal",
 	}
-	if err := store.UpsertMessage(local); err != nil {
-		t.Fatalf("UpsertMessage(): %v", err)
+	if err := store.RecordOutgoingMessage(local, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(): %v", err)
 	}
 
 	bridge := &Bridge{
@@ -3211,8 +3331,8 @@ func TestMatchLocalOutgoingMessageWarnsOnDedupMiss(t *testing.T) {
 					IsFromMe:       true,
 					SourcePlatform: "signal",
 				}
-				if err := store.UpsertMessage(local); err != nil {
-					t.Fatalf("UpsertMessage(): %v", err)
+				if err := store.RecordOutgoingMessage(local, ""); err != nil {
+					t.Fatalf("RecordOutgoingMessage(): %v", err)
 				}
 			}
 
@@ -3370,4 +3490,213 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met before timeout")
+}
+
+func TestSignalIncomingAndSentSyncUnarchiveBehavior(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	customTab, err := store.CreateTab("Friends")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	bridge := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	seed := func(peer, tab string) string {
+		convID := "signal:" + peer
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           peer,
+			LastMessageTS:  1000,
+			SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("seed conv %s: %v", convID, err)
+		}
+		if err := store.SetConversationTab(convID, tab); err != nil {
+			t.Fatalf("set tab %s: %v", convID, err)
+		}
+		return convID
+	}
+
+	// 1) Live incoming Signal message unarchives archive tab.
+	cIn := seed("+15550000011", db.TabArchive)
+	inPayload := `{"account":"+15551230000","envelope":{"source":"+15550000011","sourceNumber":"+15550000011","timestamp":2000,"dataMessage":{"timestamp":2000,"message":"ping"}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(inPayload+"\n")); err != nil {
+		t.Fatalf("incoming handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cIn); got.Tab != db.TabInbox {
+		t.Fatalf("incoming tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// 2) Outgoing sent-sync from another device unarchives archive tab.
+	cSent := seed("+15550000012", db.TabArchive)
+	sentPayload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":2000,"syncMessage":{"sentMessage":{"destinationNumber":"+15550000012","timestamp":2000,"message":"from phone"}}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(sentPayload+"\n")); err != nil {
+		t.Fatalf("sent sync handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cSent); got.Tab != db.TabInbox {
+		t.Fatalf("sent sync tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// 3) Reaction must not unarchive.
+	cReact := seed("+15550000013", db.TabArchive)
+	reactPayload := `{"account":"+15551230000","envelope":{"source":"+15550000013","sourceNumber":"+15550000013","timestamp":2000,"dataMessage":{"timestamp":2000,"reaction":{"emoji":"👍","targetAuthorNumber":"+15551230000","targetSentTimestamp":1000}}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(reactPayload+"\n")); err != nil {
+		t.Fatalf("reaction handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cReact); got.Tab != db.TabArchive {
+		t.Fatalf("reaction tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 4) Echo of local OpenMessage send archived before sync must not re-unarchive.
+	cEcho := seed("+15550000014", db.TabInbox)
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID:      localOutgoingMessageID(cEcho, 2000, "from web"),
+		ConversationID: cEcho,
+		Body:           "from web",
+		TimestampMS:    2000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage: %v", err)
+	}
+	if err := store.SetConversationTab(cEcho, db.TabArchive); err != nil {
+		t.Fatalf("archive after send: %v", err)
+	}
+	echoPayload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":2001,"syncMessage":{"sentMessage":{"destinationNumber":"+15550000014","timestamp":2001,"message":"from web"}}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(echoPayload+"\n")); err != nil {
+		t.Fatalf("echo handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cEcho); got.Tab != db.TabArchive {
+		t.Fatalf("echo tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 5) Non-conversational Signal placeholders (delete, expiration update, pin, group update, unknown) must not unarchive.
+	cCtrl := seed("+15550000016", db.TabArchive)
+	for _, payload := range []string{
+		`{"account":"+15551230000","envelope":{"source":"+15550000016","sourceNumber":"+15550000016","timestamp":2001,"dataMessage":{"timestamp":2001,"remoteDelete":{"timestamp":1000}}}}`,
+		`{"account":"+15551230000","envelope":{"source":"+15550000016","sourceNumber":"+15550000016","timestamp":2002,"dataMessage":{"timestamp":2002,"isExpirationUpdate":true}}}`,
+		`{"account":"+15551230000","envelope":{"source":"+15550000016","sourceNumber":"+15550000016","timestamp":2003,"dataMessage":{"timestamp":2003,"pinMessage":{"targetSentTimestamp":1000}}}}`,
+		`{"account":"+15551230000","envelope":{"source":"+15550000016","sourceNumber":"+15550000016","timestamp":2004,"dataMessage":{"timestamp":2004,"groupInfo":{"groupId":"grp-1","type":"UPDATE"}}}}`,
+		`{"account":"+15551230000","envelope":{"source":"+15550000016","sourceNumber":"+15550000016","timestamp":2005,"dataMessage":{"timestamp":2005}}}`,
+	} {
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(payload+"\n")); err != nil {
+			t.Fatalf("control handleReceiveOutput: %v", err)
+		}
+	}
+	if got, _ := store.GetConversation(cCtrl); got.Tab != db.TabArchive {
+		t.Fatalf("control placeholder tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 6) Older out-of-order / synced Signal message (< prior LastMessageTS) must not unarchive.
+	cStale := seed("+15550000017", db.TabArchive)
+	stalePayload := `{"account":"+15551230000","envelope":{"source":"+15550000017","sourceNumber":"+15550000017","timestamp":500,"dataMessage":{"timestamp":500,"message":"old replay"}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(stalePayload+"\n")); err != nil {
+		t.Fatalf("stale handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cStale); got.Tab != db.TabArchive {
+		t.Fatalf("stale replay tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 7) Delayed original message superseding synthesized missing-edit placeholder must not re-unarchive.
+	cMissingEdit := "signal:+15550000018"
+	if _, err := bridge.processReceiveLine("+15551230000", []byte(`{"account":"+15551230000","envelope":{"source":"+15550000018","sourceNumber":"+15550000018","timestamp":2000,"editMessage":{"targetSentTimestamp":2000,"dataMessage":{"timestamp":2000,"message":"edited before arrival"}}}}`), false); err != nil {
+		t.Fatalf("missing-edit processReceiveLine: %v", err)
+	}
+	if err := store.SetConversationTab(cMissingEdit, db.TabArchive); err != nil {
+		t.Fatalf("archive cMissingEdit: %v", err)
+	}
+	if _, err := bridge.processReceiveLine("+15551230000", []byte(`{"account":"+15551230000","envelope":{"source":"+15550000018","sourceNumber":"+15550000018","timestamp":2000,"dataMessage":{"timestamp":2000,"message":"original delayed"}}}`), false); err != nil {
+		t.Fatalf("delayed original processReceiveLine: %v", err)
+	}
+	if got, _ := store.GetConversation(cMissingEdit); got.Tab != db.TabArchive {
+		t.Fatalf("missing-edit supersession tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// 8) Custom tab stays untouched.
+	cCustom := seed("+15550000015", customTab.TabID)
+	customPayload := `{"account":"+15551230000","envelope":{"source":"+15550000015","sourceNumber":"+15550000015","timestamp":2000,"dataMessage":{"timestamp":2000,"message":"ping"}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(customPayload+"\n")); err != nil {
+		t.Fatalf("custom handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cCustom); got.Tab != customTab.TabID {
+		t.Fatalf("custom tab = %q, want %q", got.Tab, customTab.TabID)
+	}
+
+	// 9) Pre-upgrade linked-device / Signal Desktop local: rows must NOT fuzzy-match
+	//    a distinct same-body linked-device send within 15s, and keep TabInbox.
+	cDesktop := seed("+15550000019", db.TabArchive)
+	desktopLocalID := localOutgoingMessageID(cDesktop, 10000, "on my way")
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      desktopLocalID,
+		ConversationID: cDesktop,
+		Body:           "on my way",
+		TimestampMS:    10000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       strings.TrimPrefix(desktopLocalID, "signal:"),
+	}); err != nil {
+		t.Fatalf("seed Signal Desktop row: %v", err)
+	}
+	linkedPayload := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":12000,"syncMessage":{"sentMessage":{"destinationNumber":"+15550000019","timestamp":12000,"message":"on my way"}}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(linkedPayload+"\n")); err != nil {
+		t.Fatalf("linked-device handleReceiveOutput: %v", err)
+	}
+	if got, _ := store.GetConversation(cDesktop); got.Tab != db.TabInbox {
+		t.Fatalf("linked-device same-body send folded into Desktop row: tab=%q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// 10) Synced local OpenMessage row retains local: SourceID for v2 migration and
+	//     exact redelivery match still works past >25 newer messages without duplicating.
+	cPast25 := seed("+15550000020", db.TabInbox)
+	omLocalID := localOutgoingMessageID(cPast25, 20000, "local om msg")
+	omLocalSource := strings.TrimPrefix(omLocalID, "signal:")
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID:      omLocalID,
+		ConversationID: cPast25,
+		Body:           "local om msg",
+		TimestampMS:    20000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       omLocalSource,
+	}, ""); err != nil {
+		t.Fatalf("seed local om send: %v", err)
+	}
+	echo1 := `{"account":"+15551230000","envelope":{"source":"+15551230000","sourceNumber":"+15551230000","timestamp":20500,"syncMessage":{"sentMessage":{"destinationNumber":"+15550000020","timestamp":20500,"message":"local om msg"}}}}`
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(echo1+"\n")); err != nil {
+		t.Fatalf("first sync echo: %v", err)
+	}
+	syncedRow, err := store.GetMessageByID(omLocalID)
+	if err != nil || syncedRow == nil || syncedRow.SourceID != omLocalSource || syncedRow.PendingOutgoingSync {
+		t.Fatalf("synced local row = %+v (err=%v), want SourceID=%q and PendingOutgoingSync=false", syncedRow, err, omLocalSource)
+	}
+	for i := 1; i <= 30; i++ {
+		ts := int64(21000 + i)
+		p := `{"account":"+15551230000","envelope":{"source":"+15550000020","sourceNumber":"+15550000020","timestamp":` + strconv.FormatInt(ts, 10) + `,"dataMessage":{"timestamp":` + strconv.FormatInt(ts, 10) + `,"message":"chatter"}}}`
+		if err := bridge.handleReceiveOutput("+15551230000", []byte(p+"\n")); err != nil {
+			t.Fatalf("chatter %d: %v", i, err)
+		}
+	}
+	if err := store.SetConversationTab(cPast25, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	if err := bridge.handleReceiveOutput("+15551230000", []byte(echo1+"\n")); err != nil {
+		t.Fatalf("late echo redelivery (>25 msgs later): %v", err)
+	}
+	if got, _ := store.GetConversation(cPast25); got.Tab != db.TabArchive {
+		t.Fatalf("late echo redelivery unarchived thread: tab=%q", got.Tab)
+	}
 }

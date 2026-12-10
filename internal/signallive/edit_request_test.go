@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,44 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	}
 	if _, err := bridge.EditMessage(convoID, "signal:999", "nope"); !errors.Is(err, ErrEditTargetNotFound) {
 		t.Fatalf("missing err = %v, want ErrEditTargetNotFound", err)
+	}
+
+	// Second synced message in the same millisecond stored under signal:synced:... resolves via signal_synced_messages.
+	syncedID := "signal:" + signalSyncedSourceID(convoID, recentTS)
+	if err := store.InTx(func(tx *db.StoreTx) error {
+		if err := tx.UpsertMessage(&db.Message{
+			MessageID:      syncedID,
+			ConversationID: convoID,
+			Body:           "synced collision",
+			TimestampMS:    recentTS,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       strings.TrimPrefix(syncedID, "signal:"),
+		}); err != nil {
+			return err
+		}
+		return tx.RecordSignalSyncedMessage(convoID, recentTS, syncedID)
+	}); err != nil {
+		t.Fatalf("seed synced collision message: %v", err)
+	}
+	capturedMethod = ""
+	capturedParams = nil
+	updatedSynced, err := bridge.EditMessage(convoID, syncedID, "after synced")
+	if err != nil {
+		t.Fatalf("EditMessage(synced fallback) error = %v", err)
+	}
+	if updatedSynced.Body != "after synced" || !updatedSynced.Edited {
+		t.Fatalf("updated synced message = %+v", updatedSynced)
+	}
+	wantSyncedParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after synced",
+		"editTimestamp": recentTS,
+		"groupId":       "group-123",
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantSyncedParams) {
+		t.Fatalf("synced fallback edit daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantSyncedParams)
 	}
 }
 

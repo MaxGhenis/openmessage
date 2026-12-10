@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1286,5 +1287,149 @@ func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
 	}
 	if byBody["ambiguous sending"] != legacydb.OutgoingSendStatusSending {
 		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
+	}
+}
+
+func TestTransformUsesSignalSyncedTimestampWhenLocalRowWasSynced(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	localTS := fixtureBaseMS + 100
+	syncedTS := fixtureBaseMS + 6000
+	localMsgID := "signal:local:synced-hash-1"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: "signal:+16505550100",
+		Name:           "Signal Peer",
+		SourcePlatform: "signal",
+		Participants:   `[{"name":"Signal Peer","number":"+16505550100"}]`,
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID:      localMsgID,
+		ConversationID: "signal:+16505550100",
+		SenderName:     "Me",
+		Body:           "outgoing local message",
+		TimestampMS:    localTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "local:synced-hash-1",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID:      "signal:local:unsynced-hash-2",
+		ConversationID: "signal:+16505550100",
+		SenderName:     "Me",
+		Body:           "unsynced local message",
+		TimestampMS:    localTS + 200,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "local:unsynced-hash-2",
+	}))
+	mustNoError(t, store.InTx(func(tx *legacydb.StoreTx) error {
+		return tx.RecordSignalSyncedMessage("signal:+16505550100", syncedTS, localMsgID)
+	}))
+	mustNoError(t, store.Close())
+
+	stagedPath := filepath.Join(root, "store.sqlite3.tmp")
+	report, err := Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   stagedPath,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+	if !report.OK {
+		t.Fatalf("report.OK = false, report = %+v", report)
+	}
+
+	target := openReadOnlyTestDB(t, stagedPath)
+	var gotRemote string
+	var gotOccurred int64
+	mustNoError(t, target.QueryRow(
+		`SELECT remote_message_id, occurred_at_ms FROM messages WHERE body = 'outgoing local message'`,
+	).Scan(&gotRemote, &gotOccurred))
+	if want := strconv.FormatInt(syncedTS, 10); gotRemote != want || gotOccurred != localTS {
+		t.Fatalf("synced migrated row = (remote=%q occurred=%d), want (remote=%q occurred=%d)", gotRemote, gotOccurred, want, localTS)
+	}
+
+	var gotUnsyncedRemote string
+	mustNoError(t, target.QueryRow(
+		`SELECT remote_message_id FROM messages WHERE body = 'unsynced local message'`,
+	).Scan(&gotUnsyncedRemote))
+	if gotUnsyncedRemote != "local:unsynced-hash-2" {
+		t.Fatalf("unsynced migrated remote = %q, want local:unsynced-hash-2", gotUnsyncedRemote)
+	}
+}
+
+func TestTransformZeroTimestampSignalRowDoesNotBlockSyncedTimestamp(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	localTS := fixtureBaseMS + 100
+	const syncedTS = int64(20500)
+	const localMsgID = "signal:local:synced-hash-20500"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: "signal:+16505550100",
+		Name:           "Signal Peer",
+		SourcePlatform: "signal",
+		Participants:   `[{"name":"Signal Peer","number":"+16505550100"}]`,
+	}))
+	// Invalid zero-timestamp Signal row claiming source_id "20500" must be dropped
+	// before claiming remote IDs for valid synced rows.
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID:      "signal:20500",
+		ConversationID: "signal:+16505550100",
+		SenderName:     "Peer",
+		Body:           "stale zero timestamp row",
+		TimestampMS:    0,
+		Status:         "received",
+		SourcePlatform: "signal",
+		SourceID:       "20500",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID:      localMsgID,
+		ConversationID: "signal:+16505550100",
+		SenderName:     "Me",
+		Body:           "valid local synced message",
+		TimestampMS:    localTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "local:synced-hash-20500",
+	}))
+	mustNoError(t, store.InTx(func(tx *legacydb.StoreTx) error {
+		return tx.RecordSignalSyncedMessage("signal:+16505550100", syncedTS, localMsgID)
+	}))
+	mustNoError(t, store.Close())
+
+	stagedPath := filepath.Join(root, "store.sqlite3.tmp")
+	report, err := Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   stagedPath,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+	if !report.OK || report.Dropped.NonPositiveTimestampMessages != 1 {
+		t.Fatalf("report = %+v, want OK=true and NonPositiveTimestampMessages=1", report)
+	}
+
+	target := openReadOnlyTestDB(t, stagedPath)
+	var gotRemote string
+	mustNoError(t, target.QueryRow(
+		`SELECT remote_message_id FROM messages WHERE body = 'valid local synced message'`,
+	).Scan(&gotRemote))
+	if want := strconv.FormatInt(syncedTS, 10); gotRemote != want {
+		t.Fatalf("migrated remote_message_id = %q, want %q", gotRemote, want)
 	}
 }

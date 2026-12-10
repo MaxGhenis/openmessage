@@ -8105,8 +8105,11 @@ body::after {
     if (platform === 'signal') {
       const sourceID = String(message.source_id || message.SourceID || '').trim();
       const msgTS = msgID.startsWith('signal:') ? msgID.slice('signal:'.length) : msgID;
-      const isSignalTimestamp = value => /^[1-9]\d*$/.test(value);
-      if (!isSignalTimestamp(msgTS) && !isSignalTimestamp(sourceID)) {
+      const isEditableSignalID = value => (
+        /^[1-9]\d*$/.test(value)
+        || (value.startsWith('synced:') && value.length > 'synced:'.length)
+      );
+      if (!isEditableSignalID(msgTS) && !isEditableSignalID(sourceID)) {
         return false;
       }
     }

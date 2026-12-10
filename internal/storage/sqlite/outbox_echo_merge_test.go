@@ -1463,3 +1463,59 @@ func recordEchoMergeWriteCoverage(coverage map[string]int, scenario echoMergeWri
 		coverage["delta: writes after the merge"]++
 	}
 }
+
+func TestOutboxRepointRewritesStaleReplyToRemoteID(t *testing.T) {
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	seedEchoMergeGraph(t, store)
+	ctx := context.Background()
+
+	parent := outboxTestItem("parent-before-id")
+	mustEnqueueOutgoingOutbox(t, repository, parent, "parent text")
+	repoint := echoMergePaths()[0].prepare(t, repository, clock.Now(), parent, echoMergeRealID)
+
+	reply := outboxTestItem("reply-while-pending")
+	replyMsg := outboxTestOutgoingMessage(reply, "reply text")
+	pendingParentID := parent.TransportRequestID
+	replyMsg.ReplyToRemoteID = &pendingParentID
+	if _, _, err := repository.EnqueueOutgoingMessage(ctx, reply, replyMsg); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(reply): %v", err)
+	}
+
+	clock.Set(echoMergeRepointMS)
+	if err := repoint(); err != nil {
+		t.Fatalf("Confirm(parent): %v", err)
+	}
+
+	msgRepo := mustMessageRepository(t, store, echoMergeRepointMS)
+	gotReply, err := msgRepo.GetMessage(ctx, reply.LocalMessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(reply): %v", err)
+	}
+	if gotReply.ReplyToRemoteID == nil || *gotReply.ReplyToRemoteID != echoMergeRealID {
+		t.Fatalf("reply ReplyToRemoteID = %v, want %q", gotReply.ReplyToRemoteID, echoMergeRealID)
+	}
+
+	// Replaying an incoming echo of the reply with the real parent ID succeeds without conflict.
+	echoInbox := messageTestInbox("inbox-reply-echo", "account-a", "event-reply-echo", []byte("reply echo"))
+	if _, err := msgRepo.AppendInbox(ctx, echoInbox); err != nil {
+		t.Fatalf("AppendInbox(): %v", err)
+	}
+	realParentID := echoMergeRealID
+	if err := msgRepo.ProjectMessage(ctx, MessageProjection{
+		InboxID: echoInbox.InboxID,
+		Message: Message{
+			MessageID:       "msg-reply-echo-discarded",
+			ConversationID:  reply.ConversationID,
+			AccountID:       reply.AccountID,
+			RemoteMessageID: reply.TransportRequestID,
+			Direction:       MessageDirectionOutgoing,
+			Body:            "reply text",
+			ReplyToRemoteID: &realParentID,
+			State:           MessageStateActive,
+			OccurredAtMS:    outboxTestTimeMS,
+		},
+	}); err != nil {
+		t.Fatalf("ProjectMessage(reply echo): %v", err)
+	}
+}

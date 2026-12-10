@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -585,5 +587,472 @@ func TestGetMessagesNoFilters(t *testing.T) {
 	}
 	if len(msgs) != 3 {
 		t.Errorf("expected 3, got %d", len(msgs))
+	}
+}
+
+func TestMigrateFromPrePR329Schema(t *testing.T) {
+	t.Run("upgrades pre-PR329 schema without no-such-column errors", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "legacy-main.db")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		_, err = raw.Exec(`
+			CREATE TABLE conversations (
+				conversation_id TEXT PRIMARY KEY,
+				name TEXT NOT NULL DEFAULT '',
+				is_group INTEGER NOT NULL DEFAULT 0,
+				participants TEXT NOT NULL DEFAULT '[]',
+				last_message_ts INTEGER NOT NULL DEFAULT 0,
+				unread_count INTEGER NOT NULL DEFAULT 0,
+				notification_mode TEXT NOT NULL DEFAULT 'all',
+				tab TEXT NOT NULL DEFAULT '',
+				source_platform TEXT NOT NULL DEFAULT 'sms',
+				display_protocol TEXT NOT NULL DEFAULT '',
+				is_favorite INTEGER NOT NULL DEFAULT 0
+			);
+			CREATE TABLE messages (
+				message_id TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL DEFAULT '',
+				sender_name TEXT NOT NULL DEFAULT '',
+				sender_number TEXT NOT NULL DEFAULT '',
+				body TEXT NOT NULL DEFAULT '',
+				timestamp_ms INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL DEFAULT '',
+				is_from_me INTEGER NOT NULL DEFAULT 0,
+				mentions_me INTEGER NOT NULL DEFAULT 0,
+				media_id TEXT NOT NULL DEFAULT '',
+				mime_type TEXT NOT NULL DEFAULT '',
+				decryption_key TEXT NOT NULL DEFAULT '',
+				reactions TEXT NOT NULL DEFAULT '',
+				reply_to_id TEXT NOT NULL DEFAULT '',
+				source_platform TEXT NOT NULL DEFAULT 'sms',
+				source_id TEXT NOT NULL DEFAULT '',
+				transcript TEXT NOT NULL DEFAULT '',
+				transcribed_at INTEGER NOT NULL DEFAULT 0,
+				transcript_model TEXT NOT NULL DEFAULT ''
+			);
+			INSERT INTO conversations (conversation_id, name, last_message_ts, tab, source_platform)
+			VALUES ('arch-main', 'Archived Main', 1234, 'archive', 'sms'),
+			       ('inbox-main', 'Inbox Main', 2000, '', 'whatsapp');
+			INSERT INTO messages (message_id, conversation_id, body, timestamp_ms, source_platform, source_id)
+			VALUES ('whatsapp:lit-1', 'inbox-main', '[Photo]', 2000, 'whatsapp', 'lit-1');
+		`)
+		if err != nil {
+			t.Fatalf("seed legacy main schema: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("close raw db: %v", err)
+		}
+
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(pre-PR329 db): %v", err)
+		}
+		defer store.Close()
+
+		arch, err := store.GetConversation("arch-main")
+		if err != nil {
+			t.Fatalf("GetConversation(arch-main): %v", err)
+		}
+		if arch.ArchivedTS != 1234 || arch.ArchivedUS != 1234999 || arch.LastMessageUS != 1234000 {
+			t.Fatalf("arch-main = %+v, want ArchivedTS=1234 ArchivedUS=1234999 LastMessageUS=1234000", arch)
+		}
+		inbox, err := store.GetConversation("inbox-main")
+		if err != nil {
+			t.Fatalf("GetConversation(inbox-main): %v", err)
+		}
+		if inbox.LastMessageUS != 2000000 || inbox.ArchivedUS != 0 {
+			t.Fatalf("inbox-main = %+v, want LastMessageUS=2000000 ArchivedUS=0", inbox)
+		}
+		msg, err := store.GetMessageByID("whatsapp:lit-1")
+		if err != nil || msg == nil {
+			t.Fatalf("GetMessageByID(whatsapp:lit-1) = %+v, %v", msg, err)
+		}
+		if msg.MediaPlaceholder || msg.LiteralText {
+			t.Fatalf("pre-upgrade literal [Photo] flags = placeholder:%v literal:%v, want both false", msg.MediaPlaceholder, msg.LiteralText)
+		}
+	})
+
+	t.Run("upgrades intermediate schema having archived_ts but lacking archived_us and last_message_us", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "intermediate.db")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		_, err = raw.Exec(`
+			CREATE TABLE conversations (
+				conversation_id TEXT PRIMARY KEY,
+				name TEXT NOT NULL DEFAULT '',
+				is_group INTEGER NOT NULL DEFAULT 0,
+				participants TEXT NOT NULL DEFAULT '[]',
+				last_message_ts INTEGER NOT NULL DEFAULT 0,
+				unread_count INTEGER NOT NULL DEFAULT 0,
+				notification_mode TEXT NOT NULL DEFAULT 'all',
+				tab TEXT NOT NULL DEFAULT '',
+				archived_ts INTEGER NOT NULL DEFAULT 0
+			);
+			CREATE TABLE messages (
+				message_id TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL DEFAULT '',
+				sender_name TEXT NOT NULL DEFAULT '',
+				sender_number TEXT NOT NULL DEFAULT '',
+				body TEXT NOT NULL DEFAULT '',
+				timestamp_ms INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL DEFAULT '',
+				is_from_me INTEGER NOT NULL DEFAULT 0
+			);
+			INSERT INTO conversations (conversation_id, name, last_message_ts, tab, archived_ts)
+			VALUES ('arch-int', 'Intermediate', 950, 'archive', 900);
+		`)
+		if err != nil {
+			t.Fatalf("seed intermediate schema: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("close raw db: %v", err)
+		}
+
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(intermediate db): %v", err)
+		}
+		defer store.Close()
+
+		arch, err := store.GetConversation("arch-int")
+		if err != nil {
+			t.Fatalf("GetConversation(arch-int): %v", err)
+		}
+		if arch.ArchivedTS != 900 || arch.ArchivedUS != 900999 || arch.LastMessageUS != 950000 {
+			t.Fatalf("arch-int = %+v, want ArchivedTS=900 ArchivedUS=900999 LastMessageUS=950000", arch)
+		}
+	})
+
+	t.Run("snapshot-only archive keeps archived thread closed across sub-ms reconcile after upgrade", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "snap-only.db")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		_, err = raw.Exec(`
+			CREATE TABLE conversations (
+				conversation_id TEXT PRIMARY KEY,
+				name TEXT NOT NULL DEFAULT '',
+				is_group INTEGER NOT NULL DEFAULT 0,
+				participants TEXT NOT NULL DEFAULT '[]',
+				last_message_ts INTEGER NOT NULL DEFAULT 0,
+				unread_count INTEGER NOT NULL DEFAULT 0,
+				notification_mode TEXT NOT NULL DEFAULT 'all',
+				tab TEXT NOT NULL DEFAULT ''
+			);
+			CREATE TABLE messages (
+				message_id TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL DEFAULT '',
+				sender_name TEXT NOT NULL DEFAULT '',
+				sender_number TEXT NOT NULL DEFAULT '',
+				body TEXT NOT NULL DEFAULT '',
+				timestamp_ms INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL DEFAULT '',
+				is_from_me INTEGER NOT NULL DEFAULT 0
+			);
+			INSERT INTO conversations (conversation_id, name, last_message_ts, tab)
+			VALUES ('snap-arch', 'Snapshot Only', 200, 'archive');
+		`)
+		if err != nil {
+			t.Fatalf("seed snapshot-only db: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("close raw db: %v", err)
+		}
+
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		defer store.Close()
+
+		// First post-upgrade reconcile sees the real message timestamp 200999us;
+		// because backfilled archived_us rounded up to end of ms 200 (200999),
+		// it must stay archived (AllowUnarchive still checks > baselineUS).
+		unarchived, err := store.StoreMessageWithOptions(&Message{
+			MessageID:      "reconciled-200999",
+			ConversationID: "snap-arch",
+			Body:           "archived message",
+			TimestampMS:    200,
+			TimestampUS:    200999,
+		}, MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+		if err != nil {
+			t.Fatalf("StoreMessageWithOptions(200999us): %v", err)
+		}
+		got, err := store.GetConversation("snap-arch")
+		if err != nil {
+			t.Fatalf("GetConversation(): %v", err)
+		}
+		if unarchived || got.Tab != TabArchive || got.ArchivedUS != 200999 {
+			t.Fatalf("after 200999us reconcile = (%v, %+v), want false and TabArchive with ArchivedUS=200999", unarchived, got)
+		}
+		// Strictly newer millisecond still unarchives cleanly.
+		unarchived, err = store.StoreMessageWithOptions(&Message{
+			MessageID:      "reconciled-201000",
+			ConversationID: "snap-arch",
+			Body:           "new reply",
+			TimestampMS:    201,
+			TimestampUS:    201000,
+		}, MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+		if err != nil {
+			t.Fatalf("StoreMessageWithOptions(201000us): %v", err)
+		}
+		got, err = store.GetConversation("snap-arch")
+		if err != nil {
+			t.Fatalf("GetConversation(201000us): %v", err)
+		}
+		if !unarchived || got.Tab != TabInbox {
+			t.Fatalf("after 201000us reconcile = (%v, %+v), want true and TabInbox", unarchived, got)
+		}
+	})
+
+	t.Run("distinct live ms-only message sharing backfilled +999ms baseline runs tie guard and unarchives", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "ms-tie.db")
+		raw, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		_, err = raw.Exec(`
+			CREATE TABLE conversations (
+				conversation_id TEXT PRIMARY KEY,
+				name TEXT NOT NULL DEFAULT '',
+				is_group INTEGER NOT NULL DEFAULT 0,
+				participants TEXT NOT NULL DEFAULT '[]',
+				last_message_ts INTEGER NOT NULL DEFAULT 0,
+				unread_count INTEGER NOT NULL DEFAULT 0,
+				notification_mode TEXT NOT NULL DEFAULT 'all',
+				tab TEXT NOT NULL DEFAULT '',
+				archived_ts INTEGER NOT NULL DEFAULT 0
+			);
+			CREATE TABLE messages (
+				message_id TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL DEFAULT '',
+				sender_name TEXT NOT NULL DEFAULT '',
+				sender_number TEXT NOT NULL DEFAULT '',
+				body TEXT NOT NULL DEFAULT '',
+				timestamp_ms INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL DEFAULT '',
+				is_from_me INTEGER NOT NULL DEFAULT 0
+			);
+			INSERT INTO conversations (conversation_id, name, last_message_ts, tab, archived_ts)
+			VALUES ('wa-ms-tie', 'WhatsApp Tie', 200, 'archive', 200);
+			INSERT INTO messages (message_id, conversation_id, body, timestamp_ms, status, is_from_me)
+			VALUES ('whatsapp:existing-200', 'wa-ms-tie', 'first', 200, 'delivered', 0);
+		`)
+		if err != nil {
+			t.Fatalf("seed ms-tie db: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("close raw db: %v", err)
+		}
+
+		store, err := New(dbPath)
+		if err != nil {
+			t.Fatalf("New(): %v", err)
+		}
+		defer store.Close()
+
+		// Backfilled ArchivedUS is 200999; a distinct ms-only live message
+		// (TimestampUS=0, TimestampMS=200) must still run the equal-ms tie guard
+		// and unarchive because whatsapp:existing-200 already exists at ms 200.
+		unarchived, err := store.StoreMessageWithOptions(&Message{
+			MessageID:      "whatsapp:distinct-200",
+			ConversationID: "wa-ms-tie",
+			Body:           "second message same ms",
+			TimestampMS:    200,
+		}, MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+		if err != nil {
+			t.Fatalf("StoreMessageWithOptions(distinct ms-only): %v", err)
+		}
+		got, err := store.GetConversation("wa-ms-tie")
+		if err != nil {
+			t.Fatalf("GetConversation(): %v", err)
+		}
+		if !unarchived || got.Tab != TabInbox {
+			t.Fatalf("after distinct ms-only live message = (%v, %+v), want true and TabInbox", unarchived, got)
+		}
+	})
+}
+
+func TestFindSignalOutgoingExactScopedToConversation(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatalf("New(:memory:): %v", err)
+	}
+	defer store.Close()
+
+	const ts = int64(1700000005000)
+	const tsID = "signal:1700000005000"
+	if err := store.UpsertMessage(&Message{
+		MessageID:      tsID,
+		ConversationID: "signal:+15550000001",
+		Body:           "conv 1 send",
+		TimestampMS:    ts,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000005000",
+	}); err != nil {
+		t.Fatalf("seed conv 1 message: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "signal:local:conv1-synced",
+		ConversationID: "signal:+15550000001",
+		Body:           "conv 1 local synced",
+		TimestampMS:    ts - 10,
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "local:conv1-synced",
+	}); err != nil {
+		t.Fatalf("seed conv 1 local synced message: %v", err)
+	}
+	if err := store.InTx(func(tx *StoreTx) error {
+		return tx.RecordSignalSyncedMessage("signal:+15550000002", ts, "signal:local:conv1-synced")
+	}); err != nil {
+		t.Fatalf("RecordSignalSyncedMessage: %v", err)
+	}
+
+	got, err := store.FindSignalOutgoingExact("signal:+15550000002", ts, tsID, "signal:local:conv2", "", "")
+	if err != nil {
+		t.Fatalf("FindSignalOutgoingExact(conv 2): %v", err)
+	}
+	if got != nil {
+		t.Fatalf("cross-conversation match returned %+v, want nil", got)
+	}
+
+	gotSame, err := store.FindSignalOutgoingExact("signal:+15550000001", ts, tsID, "", "", "")
+	if err != nil || gotSame == nil || gotSame.MessageID != tsID {
+		t.Fatalf("same-conversation match = (%+v, %v), want %s", gotSame, err, tsID)
+	}
+}
+
+func TestFindUnresolvedWhatsAppPlaceholderMergeRules(t *testing.T) {
+	store, err := New(":memory:")
+	if err != nil {
+		t.Fatalf("New(:memory:): %v", err)
+	}
+	defer store.Close()
+
+	// Post-upgrade literal "[Photo]" text is explicitly marked LiteralText=true,
+	// so it never merges with arriving real media and still allows unarchive.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "wa-postupgrade-lit",
+		Name:           "Literal Text",
+		LastMessageTS:  100,
+		Tab:            TabArchive,
+		ArchivedTS:     100,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(literal): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "whatsapp:postupgrade-lit",
+		ConversationID: "wa-postupgrade-lit",
+		Body:           "[Photo]",
+		TimestampMS:    200,
+		SenderNumber:   "+15551112222",
+		SourcePlatform: "whatsapp",
+		SourceID:       "postupgrade-lit",
+		LiteralText:    true,
+	}); err != nil {
+		t.Fatalf("seed literal [Photo]: %v", err)
+	}
+	if alias, err := store.FindUnresolvedWhatsAppPlaceholderAlias("wa-postupgrade-lit", 200, "[Photo]", "real-media-id"); err != nil || alias != nil {
+		t.Fatalf("LiteralText=true [Photo] matched alias = (%+v, %v), want nil", alias, err)
+	}
+	unarchived, err := store.StoreMessageWithOptions(&Message{
+		MessageID:      "whatsapp:real-media-id",
+		ConversationID: "wa-postupgrade-lit",
+		Body:           "[Photo]",
+		TimestampMS:    200,
+		SenderNumber:   "+15551112222",
+		SourcePlatform: "whatsapp",
+		SourceID:       "real-media-id",
+		MediaID:        "wa:abc",
+	}, MessageStoreOptions{AllowUnarchive: true, AdvanceRecency: true})
+	if err != nil {
+		t.Fatalf("StoreMessageWithOptions: %v", err)
+	}
+	if !unarchived {
+		t.Fatal("real media arrival must unarchive conversation when only LiteralText row exists")
+	}
+	if preserved, err := store.GetMessageByID("whatsapp:postupgrade-lit"); err != nil || preserved == nil {
+		t.Fatalf("post-upgrade literal [Photo] row was lost: %+v, %v", preserved, err)
+	}
+
+	// Pre-upgrade unmarked placeholder (MediaPlaceholder=false, LiteralText=false)
+	// with empty mime/decryption/transcript/reactions merges cleanly by body+ts+sender.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "wa-preupgrade-unmarked",
+		Name:           "Unmarked Placeholder",
+		LastMessageTS:  100,
+		Tab:            TabArchive,
+		ArchivedTS:     100,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(unmarked): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "whatsapp:preupgrade-placeholder",
+		ConversationID: "wa-preupgrade-unmarked",
+		Body:           "[Photo]",
+		TimestampMS:    200,
+		SenderNumber:   "+15551112222",
+		SourcePlatform: "whatsapp",
+		SourceID:       "preupgrade-placeholder",
+	}); err != nil {
+		t.Fatalf("seed unmarked placeholder: %v", err)
+	}
+	var unmarkedAlias *Message
+	if err := store.InTx(func(tx *StoreTx) error {
+		var findErr error
+		unmarkedAlias, findErr = tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-preupgrade-unmarked",
+			TimestampMS:    200,
+			Body:           "[Photo]",
+			SourceID:       "hydrated-media-id",
+			SenderNumber:   "+15551112222",
+			MediaID:        "wa:hydrated",
+		})
+		return findErr
+	}); err != nil {
+		t.Fatalf("FindUnresolvedWhatsAppPlaceholderAliasForMessage(unmarked): %v", err)
+	}
+	if unmarkedAlias == nil || unmarkedAlias.MessageID != "whatsapp:preupgrade-placeholder" {
+		t.Fatalf("unmarked placeholder alias = %+v, want whatsapp:preupgrade-placeholder", unmarkedAlias)
+	}
+
+	// Explicit MediaPlaceholder=true wins over an unmarked row at the same timestamp.
+	if err := store.UpsertMessage(&Message{
+		MessageID:        "whatsapp:marked-placeholder",
+		ConversationID:   "wa-preupgrade-unmarked",
+		Body:             "[Photo]",
+		TimestampMS:      200,
+		SenderNumber:     "+15551112222",
+		SourcePlatform:   "whatsapp",
+		SourceID:         "marked-placeholder",
+		MediaPlaceholder: true,
+	}); err != nil {
+		t.Fatalf("seed marked placeholder: %v", err)
+	}
+	if err := store.InTx(func(tx *StoreTx) error {
+		var findErr error
+		unmarkedAlias, findErr = tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-preupgrade-unmarked",
+			TimestampMS:    200,
+			Body:           "[Photo]",
+			SourceID:       "hydrated-media-id",
+			SenderNumber:   "+15551112222",
+			MediaID:        "wa:hydrated",
+		})
+		return findErr
+	}); err != nil {
+		t.Fatalf("FindUnresolvedWhatsAppPlaceholderAliasForMessage(marked wins): %v", err)
+	}
+	if unmarkedAlias == nil || unmarkedAlias.MessageID != "whatsapp:marked-placeholder" {
+		t.Fatalf("marked placeholder priority = %+v, want whatsapp:marked-placeholder", unmarkedAlias)
 	}
 }

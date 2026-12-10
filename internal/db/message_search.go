@@ -337,7 +337,7 @@ func (s *Store) searchMessagesIndexedByTrigram(query, trigram string, f SearchFi
 		CROSS JOIN messages m ON m.rowid = f.msg_rowid
 		WHERE ` + strings.Join(append([]string{"m.body LIKE ?"}, conditions...), " AND ") + `
 		UNION ALL
-		SELECT 1 AS dirty, '', '', '', '', '', 0, '', 0, 0, '', '', '', '', '', '', '', '', 0, '', 0
+		SELECT 1 AS dirty, ` + messageSentinelColumns + `
 		WHERE NOT EXISTS (SELECT 1 FROM search_index_state WHERE id = 1 AND version = ? AND dirty = 0)
 	)
 	ORDER BY dirty DESC, timestamp_ms DESC, message_id DESC
@@ -364,13 +364,7 @@ func scanMessagesWithDirtySentinel(rows interface {
 	for rows.Next() {
 		var dirty int
 		m := &Message{}
-		if err := rows.Scan(
-			&dirty,
-			&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body,
-			&m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID,
-			&m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID,
-			&m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited,
-		); err != nil {
+		if err := rows.Scan(append([]any{&dirty}, messageScanDest(m)...)...); err != nil {
 			return nil, err
 		}
 		if dirty != 0 {

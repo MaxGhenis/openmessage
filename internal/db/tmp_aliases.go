@@ -121,6 +121,7 @@ type GoogleReconcileResult struct {
 	MatchedFallback       bool
 	RecordedEarlyAlias    bool
 	RestoredPlaceholderID string
+	Unarchived            bool
 }
 
 // GoogleV2ProjectionResult summarizes an atomic V2 Google outbox projection
@@ -1022,6 +1023,15 @@ func (s *Store) ResolveAndDeleteTmpPlaceholder(wireTmpID, canonicalMessageID str
 // conversation recency, and reconciles any matching Google tmp_ placeholder
 // within the same SQLite transaction.
 func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, advanceRecency bool) (*GoogleReconcileResult, error) {
+	return s.StoreGoogleMessageAndReconcileWithOptions(m, wireTmpID, MessageStoreOptions{
+		AdvanceRecency: advanceRecency,
+	})
+}
+
+// StoreGoogleMessageAndReconcileWithOptions atomically upserts m using opts,
+// reconciles any matching Google tmp_ placeholder within the same SQLite
+// transaction, and records whether an archived conversation was unarchived.
+func (s *Store) StoreGoogleMessageAndReconcileWithOptions(m *Message, wireTmpID string, opts MessageStoreOptions) (*GoogleReconcileResult, error) {
 	res := &GoogleReconcileResult{}
 	if m == nil {
 		return res, nil
@@ -1036,7 +1046,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	wireTmpID = strings.TrimSpace(wireTmpID)
 	checkReconcile := m.IsFromMe && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_")
 	var beforeMsg *Message
-	if checkReconcile && (wireTmpID == "" || wireTmpID == m.MessageID) {
+	if opts.AllowUnarchive || (checkReconcile && (wireTmpID == "" || wireTmpID == m.MessageID)) {
 		beforeMsg, err = loadMessageByIDTx(tx, m.MessageID)
 		if err != nil {
 			return nil, err
@@ -1047,7 +1057,7 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 	if err != nil {
 		return nil, err
 	}
-	if advanceRecency {
+	if opts.AdvanceRecency {
 		if err := advanceConversationRecencyTx(tx, m); err != nil {
 			return nil, err
 		}
@@ -1055,98 +1065,126 @@ func (s *Store) StoreGoogleMessageAndReconcile(m *Message, wireTmpID string, adv
 
 	nowMS := time.Now().UnixMilli()
 	if checkReconcile {
-		if wireTmpID != "" && wireTmpID != m.MessageID {
-			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, true)
-			if rerr != nil {
-				return nil, rerr
-			}
-			res.DeletedPlaceholderIDs = deletedIDs
-			res.MatchedAlias = aliasMatched && claimed
-			res.RestoredPlaceholderID = restoredID
-			if !aliasMatched && len(deletedIDs) == 0 && claimed {
-				res.RecordedEarlyAlias = true
-			}
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return res, nil
+		if err := s.reconcileGoogleMessageTx(tx, m, wireTmpID, state, beforeMsg, nowMS, res); err != nil {
+			return nil, err
 		}
+	}
 
-		// Untagged arrival: check authoritative V2 expected_remote_id within the same conversation before heuristic fallback.
-		var expectedWireID string
-		qrows, err := tx.Query(`
-			SELECT a.wire_tmp_id, a.conversation_id, COALESCE(p.conversation_id, '')
-			FROM outgoing_tmp_aliases a
-			LEFT JOIN messages p ON p.message_id = a.local_message_id
-			WHERE a.expected_remote_id = ? AND a.echoed_message_id = ''
-			ORDER BY a.created_at ASC, a.rowid ASC
-		`, m.MessageID)
+	matchedLocalPlaceholder := len(res.DeletedPlaceholderIDs) > 0 || res.MatchedAlias || res.MatchedFallback
+	shouldUnarchive := false
+	if !(m.IsFromMe && matchedLocalPlaceholder) {
+		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, m, opts, beforeMsg, wireTmpID, GoogleV2PlaceholderID(wireTmpID))
 		if err != nil {
 			return nil, err
 		}
-		for qrows.Next() {
-			var wireID, aliasConv, placeholderConv string
-			if serr := qrows.Scan(&wireID, &aliasConv, &placeholderConv); serr != nil {
-				qrows.Close()
-				return nil, serr
-			}
-			if expectedAliasMatchesConversation(aliasConv, placeholderConv, m.ConversationID) {
-				expectedWireID = wireID
-				break
-			}
+	}
+	if err := recordQualifyingActivityTx(tx, m, opts); err != nil {
+		return nil, err
+	}
+	if shouldUnarchive {
+		unarchived, err := unarchiveConversationResultWith(tx, m.ConversationID)
+		if err != nil {
+			return nil, err
 		}
-		if rerr := qrows.Err(); rerr != nil {
-			qrows.Close()
-			return nil, rerr
-		}
-		qrows.Close()
-		if expectedWireID != "" {
-			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
-			if rerr != nil {
-				return nil, rerr
-			}
-			res.DeletedPlaceholderIDs = deletedIDs
-			res.MatchedAlias = aliasMatched && claimed
-			res.RestoredPlaceholderID = restoredID
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return res, nil
-		}
-
-		mergedMsg, merr := loadMessageByIDTx(tx, m.MessageID)
-		if merr != nil {
-			return nil, merr
-		}
-		if mergedMsg == nil {
-			mergedMsg = m
-		}
-		shouldTryFallback := state.NewlyReconcilable
-		if !shouldTryFallback && tmpMatchFieldsChanged(beforeMsg, mergedMsg) {
-			claimed, cerr := hasEchoedAliasForCanonicalTx(tx, mergedMsg.MessageID)
-			if cerr != nil {
-				return nil, cerr
-			}
-			if !claimed && isConfirmedGoogleOutgoingStatus(mergedMsg.Status) && hasMatchableTmpContent(mergedMsg.Body, mergedMsg.MimeType) {
-				shouldTryFallback = true
-			}
-		}
-		if shouldTryFallback {
-			deletedID, ferr := s.matchUnpairedTmpPlaceholderTx(tx, mergedMsg, state.IngestSeq, nowMS)
-			if ferr != nil {
-				return nil, ferr
-			}
-			if deletedID != "" {
-				res.MatchedFallback = true
-				res.DeletedPlaceholderIDs = []string{deletedID}
-			}
-		}
+		res.Unarchived = unarchived
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (s *Store) reconcileGoogleMessageTx(
+	tx *sql.Tx,
+	m *Message,
+	wireTmpID string,
+	state messageUpsertState,
+	beforeMsg *Message,
+	nowMS int64,
+	res *GoogleReconcileResult,
+) error {
+	if wireTmpID != "" && wireTmpID != m.MessageID {
+		deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, true)
+		if rerr != nil {
+			return rerr
+		}
+		res.DeletedPlaceholderIDs = deletedIDs
+		res.MatchedAlias = aliasMatched && claimed
+		res.RestoredPlaceholderID = restoredID
+		if !aliasMatched && len(deletedIDs) == 0 && claimed {
+			res.RecordedEarlyAlias = true
+		}
+		return nil
+	}
+
+	// Untagged arrival: check authoritative V2 expected_remote_id within the same conversation before heuristic fallback.
+	var expectedWireID string
+	qrows, err := tx.Query(`
+		SELECT a.wire_tmp_id, a.conversation_id, COALESCE(p.conversation_id, '')
+		FROM outgoing_tmp_aliases a
+		LEFT JOIN messages p ON p.message_id = a.local_message_id
+		WHERE a.expected_remote_id = ? AND a.echoed_message_id = ''
+		ORDER BY a.created_at ASC, a.rowid ASC
+	`, m.MessageID)
+	if err != nil {
+		return err
+	}
+	for qrows.Next() {
+		var wireID, aliasConv, placeholderConv string
+		if serr := qrows.Scan(&wireID, &aliasConv, &placeholderConv); serr != nil {
+			qrows.Close()
+			return serr
+		}
+		if expectedAliasMatchesConversation(aliasConv, placeholderConv, m.ConversationID) {
+			expectedWireID = wireID
+			break
+		}
+	}
+	if rerr := qrows.Err(); rerr != nil {
+		qrows.Close()
+		return rerr
+	}
+	qrows.Close()
+	if expectedWireID != "" {
+		deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
+		if rerr != nil {
+			return rerr
+		}
+		res.DeletedPlaceholderIDs = deletedIDs
+		res.MatchedAlias = aliasMatched && claimed
+		res.RestoredPlaceholderID = restoredID
+		return nil
+	}
+
+	mergedMsg, merr := loadMessageByIDTx(tx, m.MessageID)
+	if merr != nil {
+		return merr
+	}
+	if mergedMsg == nil {
+		mergedMsg = m
+	}
+	shouldTryFallback := state.NewlyReconcilable
+	if !shouldTryFallback && tmpMatchFieldsChanged(beforeMsg, mergedMsg) {
+		claimed, cerr := hasEchoedAliasForCanonicalTx(tx, mergedMsg.MessageID)
+		if cerr != nil {
+			return cerr
+		}
+		if !claimed && isConfirmedGoogleOutgoingStatus(mergedMsg.Status) && hasMatchableTmpContent(mergedMsg.Body, mergedMsg.MimeType) {
+			shouldTryFallback = true
+		}
+	}
+	if shouldTryFallback {
+		deletedID, ferr := s.matchUnpairedTmpPlaceholderTx(tx, mergedMsg, state.IngestSeq, nowMS)
+		if ferr != nil {
+			return ferr
+		}
+		if deletedID != "" {
+			res.MatchedFallback = true
+			res.DeletedPlaceholderIDs = []string{deletedID}
+		}
+	}
+	return nil
 }
 
 func loadMessageByIDTx(tx *sql.Tx, messageID string) (*Message, error) {
@@ -1232,6 +1270,13 @@ func (st messageSlotState) ownedByGoogleConversation(conversationID string) bool
 // outbox item into the legacy Store while reconciling pre-upgrade bare
 // TransportRequestID placeholders and existing ResultRemoteID canonical echoes.
 func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, resultRemoteID string) (GoogleV2ProjectionResult, error) {
+	return s.ProjectGoogleV2OutgoingMessageAt(m, bareRequestID, resultRemoteID, "", 0, true)
+}
+
+// ProjectGoogleV2OutgoingMessageAt atomically projects a confirmed Google V2
+// outbox item into the legacy Store while preserving v2_projected_outbox
+// idempotency and ArchivedWallTS/allowUnarchive unarchive guards.
+func (s *Store) ProjectGoogleV2OutgoingMessageAt(m *Message, bareRequestID, resultRemoteID, outboxID string, sendWallTS int64, allowUnarchive bool) (GoogleV2ProjectionResult, error) {
 	if m == nil {
 		return GoogleV2ProjectionResult{}, errors.New("project google v2 outgoing message: nil message")
 	}
@@ -1246,6 +1291,11 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 		return GoogleV2ProjectionResult{}, err
 	}
 	defer tx.Rollback()
+
+	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, prefixedID, bareRequestID, resultRemoteID)
+	if err != nil {
+		return GoogleV2ProjectionResult{}, err
+	}
 
 	prefixedSlot, err := loadMessageSlotStateTx(tx, prefixedID)
 	if err != nil {
@@ -1325,7 +1375,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 						return GoogleV2ProjectionResult{}, merr
 					}
 				}
-				if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+				if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 					return GoogleV2ProjectionResult{}, err
 				}
 				if err := tx.Commit(); err != nil {
@@ -1356,7 +1406,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 					return GoogleV2ProjectionResult{}, merr
 				}
 			}
-			if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+			if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 				return GoogleV2ProjectionResult{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -1396,7 +1446,7 @@ func (s *Store) ProjectGoogleV2OutgoingMessage(m *Message, bareRequestID, result
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
-	if err := bumpConversationTimestampExec(tx, m.ConversationID, m.TimestampMS); err != nil {
+	if err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
 		return GoogleV2ProjectionResult{}, err
 	}
 	if err := tx.Commit(); err != nil {

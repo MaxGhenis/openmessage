@@ -26,6 +26,108 @@ import (
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
 )
 
+func TestHandleMessagePreservesPassiveLIDArchiveAndCaptionedPhotoDoesNotMatchTextAlias(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	lid := watypes.NewJID("134149377675278", watypes.HiddenUserServer)
+	pn := watypes.NewJID("14695550142", watypes.DefaultUserServer)
+	bridge := &Bridge{
+		store:  store,
+		logger: zerolog.Nop(),
+		client: &whatsmeow.Client{
+			Store: &wastore.Device{
+				LIDs: &testLIDStore{
+					NoopStore: wastore.NoopStore{},
+					lidToPN:   map[string]watypes.JID{lid.String(): pn},
+				},
+			},
+		},
+	}
+
+	// Archived primary PN thread + passive newer Inbox LID thread: normalization/history merge preserves TabArchive.
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "whatsapp:" + pn.String(),
+		Name:           "Bob",
+		LastMessageTS:  1000,
+		Tab:            db.TabArchive,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "whatsapp:" + lid.String(),
+		Name:           "Bob LID",
+		LastMessageTS:  2000,
+		Tab:            db.TabInbox,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bridge.handleMessageWithoutIngress(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: lid, Sender: lid},
+			ID:            "hist-lid-1",
+			Timestamp:     time.UnixMilli(3000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("history sync")},
+	})
+	if got, _ := store.GetConversation("whatsapp:" + pn.String()); got.Tab != db.TabArchive {
+		t.Fatalf("after passive LID history merge tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Captioned photo sharing body & timestamp with an existing text message must NOT delete text or suppress unarchive.
+	chat := watypes.NewJID("15551112222", watypes.DefaultUserServer)
+	convID := "whatsapp:" + chat.String()
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID,
+		Name:           "Alice",
+		LastMessageTS:  5000,
+		Tab:            db.TabArchive,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:text-same-body",
+		ConversationID: convID,
+		SenderNumber:   "+15551112222",
+		Body:           "Same text",
+		TimestampMS:    6000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "text-same-body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: chat, Sender: chat},
+			ID:            "photo-same-caption",
+			Timestamp:     time.UnixMilli(6000),
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:    strPtr("Same text"),
+				Mimetype:   strPtr("image/jpeg"),
+				DirectPath: strPtr("/v/t62.7118-24/photo"),
+				MediaKey:   []byte{1, 2, 3, 4},
+			},
+		},
+	})
+	if textMsg, _ := store.GetMessageByID("whatsapp:text-same-body"); textMsg == nil {
+		t.Fatal("existing plain text message with matching caption was wrongly deleted")
+	}
+	if photoMsg, _ := store.GetMessageByID("whatsapp:photo-same-caption"); photoMsg == nil || photoMsg.MediaID == "" {
+		t.Fatalf("expected captioned photo stored, got %+v", photoMsg)
+	}
+	if got, _ := store.GetConversation(convID); got.Tab != db.TabInbox {
+		t.Fatalf("after captioned photo at new ts tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+}
+
 func TestExtractMessageBody(t *testing.T) {
 	t.Run("conversation text", func(t *testing.T) {
 		msg := &waE2E.Message{Conversation: strPtr("hello")}
@@ -1340,15 +1442,16 @@ func TestHandleMessageDeletesMatchingPlaceholderAliasWhenMediaArrives(t *testing
 	defer store.Close()
 
 	if err := store.UpsertMessage(&db.Message{
-		MessageID:      "whatsapp:old-placeholder",
-		ConversationID: "whatsapp:15551234567@s.whatsapp.net",
-		SenderName:     "Jenn",
-		SenderNumber:   "+15551234567",
-		Body:           "[Audio]",
-		TimestampMS:    1774986930000,
-		Status:         "delivered",
-		SourcePlatform: "whatsapp",
-		SourceID:       "old-placeholder",
+		MessageID:        "whatsapp:old-placeholder",
+		ConversationID:   "whatsapp:15551234567@s.whatsapp.net",
+		SenderName:       "Jenn",
+		SenderNumber:     "+15551234567",
+		Body:             "[Audio]",
+		TimestampMS:      1774986930000,
+		Status:           "delivered",
+		SourcePlatform:   "whatsapp",
+		SourceID:         "old-placeholder",
+		MediaPlaceholder: true,
 	}); err != nil {
 		t.Fatalf("UpsertMessage(): %v", err)
 	}
@@ -2793,4 +2896,287 @@ func uint64Ptr(value uint64) *uint64 {
 
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+func TestHandleMessageUnarchivesLiveOnly(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	customTab, err := store.CreateTab("Work")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	makeEvt := func(phone, id, text string, ts int64) *waevents.Message {
+		return &waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{
+					Chat:     watypes.NewJID(phone, watypes.DefaultUserServer),
+					Sender:   watypes.NewJID(phone, watypes.DefaultUserServer),
+					IsFromMe: false,
+				},
+				ID:        id,
+				PushName:  "Peer",
+				Timestamp: time.UnixMilli(ts),
+			},
+			Message: &waE2E.Message{Conversation: strPtr(text)},
+		}
+	}
+
+	bridge := &Bridge{store: store, client: &whatsmeow.Client{}, logger: zerolog.Nop()}
+
+	seed := func(phone, tab string) string {
+		convID := "whatsapp:" + phone + "@s.whatsapp.net"
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           phone,
+			LastMessageTS:  1000,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("seed conv: %v", err)
+		}
+		if err := store.SetConversationTab(convID, tab); err != nil {
+			t.Fatalf("set tab: %v", err)
+		}
+		return convID
+	}
+
+	// History sync must not unarchive.
+	histConv := seed("15550000001", db.TabArchive)
+	bridge.handleMessageWithoutIngress(makeEvt("15550000001", "hist-1", "old msg", 2000))
+	if got, _ := store.GetConversation(histConv); got.Tab != db.TabArchive {
+		t.Fatalf("history sync tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Re-delivering an already-stored message must not unarchive.
+	redeliverConv := seed("15550000002", db.TabArchive)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:dup-1",
+		ConversationID: redeliverConv,
+		Body:           "already stored",
+		TimestampMS:    1000,
+		SourcePlatform: "whatsapp",
+		SourceID:       "dup-1",
+	}); err != nil {
+		t.Fatalf("seed msg: %v", err)
+	}
+	bridge.handleMessage(makeEvt("15550000002", "dup-1", "already stored", 2000))
+	if got, _ := store.GetConversation(redeliverConv); got.Tab != db.TabArchive {
+		t.Fatalf("redeliver tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Reaction must not unarchive.
+	reactConv := seed("15550000003", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000003", watypes.DefaultUserServer),
+			},
+			ID:        "react-1",
+			Timestamp: time.UnixMilli(2000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{ID: strPtr("missing")},
+				Text: strPtr("👍"),
+			},
+		},
+	})
+	if got, _ := store.GetConversation(reactConv); got.Tab != db.TabArchive {
+		t.Fatalf("reaction tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Live new message unarchives archive tab, leaves custom tab untouched.
+	liveConv := seed("15550000004", db.TabArchive)
+	bridge.handleMessage(makeEvt("15550000004", "live-1", "hello now", 2000))
+	if got, _ := store.GetConversation(liveConv); got.Tab != db.TabInbox {
+		t.Fatalf("live message tab = %q, want %q", got.Tab, db.TabInbox)
+	}
+
+	// Older out-of-order live message (< prior LastMessageTS) must not unarchive.
+	staleLiveConv := seed("15550000006", db.TabArchive)
+	bridge.handleMessage(makeEvt("15550000006", "stale-live-1", "older frame", 500))
+	if got, _ := store.GetConversation(staleLiveConv); got.Tab != db.TabArchive {
+		t.Fatalf("stale live message tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Control notifications (pin/keep in chat) must not unarchive.
+	pinConv := seed("15550000007", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000007", watypes.DefaultUserServer),
+			},
+			ID:        "pin-1",
+			Timestamp: time.UnixMilli(2000),
+		},
+		Message: &waE2E.Message{
+			PinInChatMessage: &waE2E.PinInChatMessage{
+				Key: &waCommon.MessageKey{ID: strPtr("target-1")},
+			},
+		},
+	})
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat: watypes.NewJID("15550000007", watypes.DefaultUserServer),
+			},
+			ID:        "keep-1",
+			Timestamp: time.UnixMilli(2100),
+		},
+		Message: &waE2E.Message{
+			KeepInChatMessage: &waE2E.KeepInChatMessage{
+				Key: &waCommon.MessageKey{ID: strPtr("target-1")},
+			},
+		},
+	})
+	if got, _ := store.GetConversation(pinConv); got.Tab != db.TabArchive {
+		t.Fatalf("pin/keep control notification tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	customConv := seed("15550000005", customTab.TabID)
+	bridge.handleMessage(makeEvt("15550000005", "live-2", "hello custom", 2000))
+	if got, _ := store.GetConversation(customConv); got.Tab != customTab.TabID {
+		t.Fatalf("custom tab = %q, want %q", got.Tab, customTab.TabID)
+	}
+
+	// Poll vote notifications must not unarchive and pin/keep/poll-vote must not advance qualifying_activity_ts.
+	ctrlConv := seed("15550000008", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: watypes.NewJID("15550000008", watypes.DefaultUserServer)},
+			ID:            "poll-vote-1",
+			Timestamp:     time.UnixMilli(2100),
+		},
+		Message: &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}},
+	})
+	if got, _ := store.GetConversation(ctrlConv); got.Tab != db.TabArchive || got.QualifyingActivityTS != 0 {
+		t.Fatalf("poll vote mutated archive/qualifying: %+v", got)
+	}
+	if got, _ := store.GetConversation(pinConv); got.QualifyingActivityTS != 0 {
+		t.Fatalf("pin/keep control notification advanced qualifying_activity_ts: %+v", got)
+	}
+
+	// Literal "[Photo]" plain text in the same second as a distinct uncaptioned photo
+	// must NOT be deleted and must NOT suppress unarchiving when the photo arrives.
+	photoConv := seed("15550000009", db.TabArchive)
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat:   watypes.NewJID("15550000009", watypes.DefaultUserServer),
+				Sender: watypes.NewJID("15550000009", watypes.DefaultUserServer),
+			},
+			ID:        "lit-photo-text",
+			Timestamp: time.UnixMilli(2500),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("[Photo]")},
+	})
+	if err := store.SetConversationTab(photoConv, db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	bridge.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{
+				Chat:   watypes.NewJID("15550000009", watypes.DefaultUserServer),
+				Sender: watypes.NewJID("15550000009", watypes.DefaultUserServer),
+			},
+			ID:        "real-uncaptioned-photo",
+			Timestamp: time.UnixMilli(2500), // same WhatsApp second!
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				URL:        strPtr("https://cdn.example.test/photo.jpg"),
+				DirectPath: strPtr("/mms/image/1"),
+				Mimetype:   strPtr("image/jpeg"),
+			},
+		},
+	})
+	if lit, _ := store.GetMessageByID("whatsapp:lit-photo-text"); lit == nil {
+		t.Fatal("literal [Photo] text message was deleted as a placeholder")
+	}
+	if got, _ := store.GetConversation(photoConv); got.Tab != db.TabInbox {
+		t.Fatalf("distinct uncaptioned photo in same second failed to unarchive: tab=%q", got.Tab)
+	}
+}
+
+func TestHandleMessageLIDAliasMergeRollsBackAtomicallyOnTxFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(path)
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	rawSQL, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer rawSQL.Close()
+
+	lid := watypes.NewJID("134149377675280", watypes.HiddenUserServer)
+	pn := watypes.NewJID("15551230099", watypes.DefaultUserServer)
+	lidConv := waConversationID(lid)
+	pnConv := waConversationID(pn)
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: lidConv,
+		Name:           "Alias",
+		LastMessageTS:  1000,
+		Tab:            db.TabArchive,
+		KeepArchived:   true,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	own := watypes.NewJID("15550000000", watypes.DefaultUserServer)
+	bridge := &Bridge{
+		store: store,
+		client: &whatsmeow.Client{Store: &wastore.Device{
+			ID: &own,
+			LIDs: &testLIDStore{
+				NoopStore: wastore.NoopStore{},
+				lidToPN:   map[string]watypes.JID{lid.String(): pn},
+			},
+		}},
+	}
+
+	// Inject a failure during message INSERT inside InTx: both alias merge and message insert must roll back, and handleMessage must return false.
+	if _, err := rawSQL.Exec(`CREATE TRIGGER fail_tx_after_merge BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'fail after merge'); END`); err != nil {
+		t.Fatal(err)
+	}
+	evt := &waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: lid, Sender: lid},
+			ID:            "atomic-lid-msg",
+			Timestamp:     time.UnixMilli(2000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("hi")},
+	}
+	if bridge.handleMessage(evt) {
+		t.Fatal("handleMessage acked delivery after transaction failure")
+	}
+	if _, err := rawSQL.Exec(`DROP TRIGGER fail_tx_after_merge`); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := store.FindConversation(lidConv); got == nil {
+		t.Fatal("LID conversation disappeared outside rolled-back transaction")
+	}
+	if got, _ := store.FindConversation(pnConv); got != nil {
+		t.Fatalf("PN conversation persisted despite rollback: %+v", got)
+	}
+
+	// Now retry cleanly: alias merges inside the same tx, preserving KeepArchived + TabArchive!
+	if !bridge.handleMessage(evt) {
+		t.Fatal("retry handleMessage failed")
+	}
+	if got, _ := store.FindConversation(lidConv); got != nil {
+		t.Fatalf("LID alias not merged: %+v", got)
+	}
+	if got, _ := store.FindConversation(pnConv); got == nil || !got.KeepArchived || got.Tab != db.TabArchive {
+		t.Fatalf("merged canonical conversation did not preserve KeepArchived/TabArchive: %+v", got)
+	}
 }

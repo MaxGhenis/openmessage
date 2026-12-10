@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1200,4 +1201,237 @@ func migratedSignalMessageKeys(
 		t.Fatalf("query migrated Signal message: %v", err)
 	}
 	return remoteMessageID, messageID
+}
+
+func TestSignalSyncedMigrationConvergesWithLiveDecoder(t *testing.T) {
+	const (
+		remoteConversationID = "signal:+16505550100"
+		localTS              = int64(1_700_000_000_100)
+		syncedTS             = int64(1_700_000_006_000)
+		legacyMessageID      = "signal:local:bodyhash-not-v2-alias"
+	)
+	root := t.TempDir()
+	legacyPath := filepath.Join(root, "legacy.sqlite3")
+	legacy, err := legacydb.New(legacyPath)
+	if err != nil {
+		t.Fatalf("legacydb.New(): %v", err)
+	}
+	if err := legacy.UpsertConversation(&legacydb.Conversation{
+		ConversationID: remoteConversationID,
+		Name:           "Signal fixture",
+		Participants:   `[]`,
+		LastMessageTS:  syncedTS,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("UpsertConversation(): %v", err)
+	}
+	if err := legacy.UpsertMessage(&legacydb.Message{
+		MessageID:      legacyMessageID,
+		ConversationID: remoteConversationID,
+		SenderName:     "Me",
+		Body:           "synced local seed",
+		TimestampMS:    localTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		ReplyToID:      "signal:migrated-quoted-target",
+		SourcePlatform: "signal",
+		SourceID:       "local:bodyhash-not-v2-alias",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(): %v", err)
+	}
+	if err := legacy.InTx(func(tx *legacydb.StoreTx) error {
+		return tx.RecordSignalSyncedMessage(remoteConversationID, syncedTS, legacyMessageID)
+	}); err != nil {
+		t.Fatalf("RecordSignalSyncedMessage(): %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("legacy.Close(): %v", err)
+	}
+
+	stagedPath := filepath.Join(root, "staged.sqlite3")
+	report, err := migration.Transform(context.Background(), migration.Options{
+		SourcePath:      legacyPath,
+		TempStorePath:   stagedPath,
+		TempBlobPath:    filepath.Join(root, "staged-blobs"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	if err != nil {
+		t.Fatalf("migration.Transform(): %v (report=%+v)", err, report)
+	}
+	if !report.OK || report.SignalLocalRows != 1 {
+		t.Fatalf("migration report = %+v, want one Signal local row", report)
+	}
+
+	store, err := sqlite.Open(stagedPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(staged): %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close staged store: %v", err)
+		}
+	})
+	conversation, err := store.GetConversationByRemote(signalDecoderAccountID, remoteConversationID)
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(migrated): %v", err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return signalDecoderReceivedAt })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(): %v", err)
+	}
+	migratedRemoteID, migratedMessageID := migratedSignalMessageKeys(t, stagedPath, conversation.ConversationID)
+	wantRemoteID := strconv.FormatInt(syncedTS, 10)
+	if migratedRemoteID != wantRemoteID {
+		t.Fatalf("migration remote_message_id = %q, want %q", migratedRemoteID, wantRemoteID)
+	}
+
+	harness := newSignalWorkerHarnessForStore(t, stagedPath, store, messages)
+	harness.start(t)
+	line := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationNumber":"+16505550100","message":"synced live decoder replay"}}}}`)
+	if err := harness.sink.AppendIngress(context.Background(), mustBuildSignalRecord(t, line)); err != nil {
+		t.Fatalf("AppendIngress(live replay): %v", err)
+	}
+	waitSignalCondition(t, "synced Signal migration convergence", func() bool {
+		message, err := messages.GetMessageByRemote(
+			context.Background(),
+			signalDecoderAccountID,
+			conversation.ConversationID,
+			wantRemoteID,
+		)
+		return err == nil && message.Body == "synced live decoder replay"
+	})
+
+	message, err := messages.GetMessageByRemote(
+		context.Background(),
+		signalDecoderAccountID,
+		conversation.ConversationID,
+		wantRemoteID,
+	)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(synced): %v", err)
+	}
+	if message.MessageID != migratedMessageID {
+		t.Fatalf("message PK = %q, want migration output PK %q", message.MessageID, migratedMessageID)
+	}
+	if message.ReplyToRemoteID == nil || *message.ReplyToRemoteID != "migrated-quoted-target" {
+		t.Fatalf("message ReplyToRemoteID = %v, want preserved migrated-quoted-target", message.ReplyToRemoteID)
+	}
+	if got := countSignalRows(t, stagedPath, "messages"); got != 1 {
+		t.Fatalf("migrated store message rows = %d, want 1 (no duplicate)", got)
+	}
+}
+
+func TestSignalDecoderExtractsQuoteReplyToRemoteID(t *testing.T) {
+	const (
+		directConversation = "signal:+15551234567"
+		quoteTS            = int64(1_700_000_000_555)
+		msgTS              = int64(1_700_000_006_000)
+	)
+	decoder := &SignalDecoder{}
+	cases := []struct {
+		name            string
+		line            string
+		wantReplyRemote string
+	}{
+		{
+			name:            "sent message quoting peer",
+			line:            `{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationNumber":"+15551234567","message":"reply to peer","quote":{"timestamp":1700000000555,"author":"+15551234567","text":"orig"}}}}}`,
+			wantReplyRemote: v2keys.SignalIncomingSourceID(directConversation, "+15551234567", quoteTS),
+		},
+		{
+			name:            "sent message quoting self",
+			line:            `{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"destinationNumber":"+15551234567","message":"reply to self","quote":{"timestamp":1700000000555,"author":"+15551230000","text":"mine"}}}}}`,
+			wantReplyRemote: strconv.FormatInt(quoteTS, 10),
+		},
+		{
+			name:            "data message quoting self",
+			line:            `{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","timestamp":1700000006000,"dataMessage":{"timestamp":1700000006000,"message":"peer replies","quote":{"timestamp":1700000000555,"author":"+15551230000","text":"mine"}}}}`,
+			wantReplyRemote: strconv.FormatInt(quoteTS, 10),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			record, ephemeral, err := BuildSignalIngress(
+				signalDecoderAccountID,
+				1,
+				signalSelf,
+				[]byte(tc.line),
+				"",
+				"",
+				signalDecoderReceivedAt,
+			)
+			if err != nil || ephemeral != nil || record == nil {
+				t.Fatalf("BuildSignalIngress() = (%v, %+v, %v)", record, ephemeral, err)
+			}
+			got, err := decoder.Decode(context.Background(), *record)
+			if err != nil || len(got) != 1 || got[0].Message == nil {
+				t.Fatalf("Decode() = (%+v, %v), want 1 message", got, err)
+			}
+			if got[0].Message.ReplyToRemoteID != tc.wantReplyRemote {
+				t.Fatalf("ReplyToRemoteID = %q, want %q", got[0].Message.ReplyToRemoteID, tc.wantReplyRemote)
+			}
+			if got[0].Message.OccurredAt != time.UnixMilli(msgTS) {
+				t.Fatalf("OccurredAt = %v, want %v", got[0].Message.OccurredAt, time.UnixMilli(msgTS))
+			}
+		})
+	}
+
+	// Group message quoting a member identified only by ACI must use the
+	// capture-time resolved quote author so ReplyToRemoteID matches the stored
+	// quoted message's RemoteMessageID.
+	const (
+		groupID        = "cXVvdGUtZ3JvdXA="
+		groupConv      = "signal-group:" + groupID
+		quotedACI      = "9f4b50e3-ebf2-413c-a856-161756a6161a"
+		quotedResolved = "+15557654321"
+	)
+	groupLine := `{"account":"+15551230000","envelope":{"sourceNumber":"+15551230000","timestamp":1700000006000,"syncMessage":{"sentMessage":{"timestamp":1700000006000,"groupInfo":{"groupId":"` + groupID + `"},"message":"group reply","quote":{"timestamp":1700000000555,"author":"` + quotedACI + `","authorAci":"` + quotedACI + `","text":"orig"}}}}}`
+	record, ephemeral, err := BuildSignalIngressWithOptions(
+		signalDecoderAccountID,
+		1,
+		signalSelf,
+		[]byte(groupLine),
+		"",
+		"",
+		SignalIngressOptions{ResolvedQuoteAuthor: quotedResolved},
+		signalDecoderReceivedAt,
+	)
+	if err != nil || ephemeral != nil || record == nil {
+		t.Fatalf("BuildSignalIngressWithOptions() = (%v, %+v, %v)", record, ephemeral, err)
+	}
+	got, err := decoder.Decode(context.Background(), *record)
+	if err != nil || len(got) != 1 || got[0].Message == nil {
+		t.Fatalf("Decode(group ACI quote) = (%+v, %v)", got, err)
+	}
+	wantGroupReplyRemote := v2keys.SignalIncomingSourceID(groupConv, quotedResolved, quoteTS)
+	if got[0].Message.ReplyToRemoteID != wantGroupReplyRemote {
+		t.Fatalf("group ReplyToRemoteID = %q, want %q", got[0].Message.ReplyToRemoteID, wantGroupReplyRemote)
+	}
+
+	// Direct 1:1 message quoting the peer by ACI without explicit ResolvedQuoteAuthor
+	// falls back to the envelope's resolved peer address.
+	dmLine := `{"account":"+15551230000","envelope":{"sourceServiceId":"` + quotedACI + `","timestamp":1700000006000,"dataMessage":{"timestamp":1700000006000,"message":"dm reply","quote":{"timestamp":1700000000555,"authorAci":"` + quotedACI + `","text":"orig"}}}}`
+	dmRecord, dmEphemeral, err := BuildSignalIngress(
+		signalDecoderAccountID,
+		1,
+		signalSelf,
+		[]byte(dmLine),
+		quotedResolved,
+		"",
+		signalDecoderReceivedAt,
+	)
+	if err != nil || dmEphemeral != nil || dmRecord == nil {
+		t.Fatalf("BuildSignalIngress(dm ACI quote) = (%v, %+v, %v)", dmRecord, dmEphemeral, err)
+	}
+	dmGot, err := decoder.Decode(context.Background(), *dmRecord)
+	if err != nil || len(dmGot) != 1 || dmGot[0].Message == nil {
+		t.Fatalf("Decode(dm ACI quote) = (%+v, %v)", dmGot, err)
+	}
+	wantDMReplyRemote := v2keys.SignalIncomingSourceID("signal:"+quotedResolved, quotedResolved, quoteTS)
+	if dmGot[0].Message.ReplyToRemoteID != wantDMReplyRemote {
+		t.Fatalf("DM ReplyToRemoteID = %q, want %q", dmGot[0].Message.ReplyToRemoteID, wantDMReplyRemote)
+	}
 }

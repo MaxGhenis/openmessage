@@ -94,6 +94,16 @@ type OutboxItem struct {
 	NextAttemptAtMS     *int64
 	CreatedAtMS         int64
 	UpdatedAtMS         int64
+	ConfirmedAtMS       *int64
+}
+
+// EffectiveConfirmedAtMS returns the immutable confirmation timestamp when set,
+// falling back to UpdatedAtMS for rows populated outside confirmation writes.
+func (i OutboxItem) EffectiveConfirmedAtMS() int64 {
+	if i.ConfirmedAtMS != nil && *i.ConfirmedAtMS > 0 {
+		return *i.ConfirmedAtMS
+	}
+	return i.UpdatedAtMS
 }
 
 // ListPendingParams scopes a deterministic outbox-tray read. Empty account and
@@ -2641,12 +2651,15 @@ func (r *OutboxRepository) repointLocalMessage(
 	// from the outbox row's. If the local row is gone there is nothing to
 	// repoint, and an echo row already holding realID is then the only copy
 	// of the sent message, so it stays.
-	var localConversationID string
+	var (
+		localConversationID string
+		previousRemoteID    string
+	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT conversation_id
+		SELECT conversation_id, remote_message_id
 		FROM messages
 		WHERE message_id = ? AND account_id = ?
-	`, localMessageID, accountID).Scan(&localConversationID)
+	`, localMessageID, accountID).Scan(&localConversationID, &previousRemoteID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -2701,6 +2714,21 @@ func (r *OutboxRepository) repointLocalMessage(
 	`, realID, nowMS, localMessageID); err != nil {
 		return fmt.Errorf(
 			"repoint local message %q: update remote ID: %w",
+			localMessageID,
+			mapConstraintError(err),
+		)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE messages
+		SET reply_to_remote_id = ?,
+			updated_at_ms = MAX(updated_at_ms, ?)
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND reply_to_remote_id IN (?, ?)
+		  AND reply_to_remote_id <> ?
+	`, realID, nowMS, accountID, localConversationID, previousRemoteID, transportRequestID, realID); err != nil {
+		return fmt.Errorf(
+			"repoint local message %q: rewrite reply targets: %w",
 			localMessageID,
 			mapConstraintError(err),
 		)
@@ -3287,7 +3315,8 @@ const outboxColumns = `
 	scheduled_for_ms,
 	next_attempt_at_ms,
 	created_at_ms,
-	updated_at_ms`
+	updated_at_ms,
+	confirmed_at_ms`
 
 func prefixedOutboxColumns(alias string) string {
 	columns := strings.TrimSpace(outboxColumns)
@@ -3321,6 +3350,7 @@ func scanPendingRow(row rowScanner) (PendingRow, error) {
 		&pending.NextAttemptAtMS,
 		&pending.CreatedAtMS,
 		&pending.UpdatedAtMS,
+		&pending.ConfirmedAtMS,
 		&pending.Body,
 		&pending.MediaFile,
 		&pending.MediaMIME,
@@ -3367,6 +3397,7 @@ func scanCarryableIntent(row rowScanner) (CarryableIntent, error) {
 		&intent.NextAttemptAtMS,
 		&intent.CreatedAtMS,
 		&intent.UpdatedAtMS,
+		&intent.ConfirmedAtMS,
 		&remoteConversationID,
 		&messageID,
 		&body,
@@ -3421,6 +3452,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		&item.NextAttemptAtMS,
 		&item.CreatedAtMS,
 		&item.UpdatedAtMS,
+		&item.ConfirmedAtMS,
 	)
 	return item, err
 }

@@ -60,23 +60,28 @@ const emptyStubSQLPredicate = `
 // inflating. Conversations whose last_message_ts sits above the deleted stubs
 // (e.g. legitimately ahead from metadata) are left alone. Returns the count.
 func (s *Store) RepairEmptyStubMessages() (int, error) {
-	// Affected conversations and the newest stub timestamp in each, BEFORE delete.
-	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
+	// Affected conversations and the newest stub timestamps in each, BEFORE delete.
+	const msgEffUS = `CASE WHEN timestamp_us > 0 THEN timestamp_us ELSE timestamp_ms * 1000 END`
+	rows, err := s.db.Query(`SELECT conversation_id, MAX(timestamp_ms), MAX(` + msgEffUS + `) FROM messages WHERE ` + emptyStubSQLPredicate + ` GROUP BY conversation_id`)
 	if err != nil {
 		return 0, err
 	}
-	maxStubTS := map[string]int64{}
+	type stubWatermark struct {
+		ts int64
+		us int64
+	}
+	maxStub := map[string]stubWatermark{}
 	for rows.Next() {
 		var conv string
-		var ts int64
-		if err := rows.Scan(&conv, &ts); err != nil {
+		var wm stubWatermark
+		if err := rows.Scan(&conv, &wm.ts, &wm.us); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		maxStubTS[conv] = ts
+		maxStub[conv] = wm
 	}
 	rows.Close()
-	if len(maxStubTS) == 0 {
+	if len(maxStub) == 0 {
 		return 0, nil
 	}
 
@@ -90,8 +95,18 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxStubTS); err != nil {
-		return 0, err
+	// Recompute recency (both ms and us) only where a stub was at/above the current recency.
+	for conv, wm := range maxStub {
+		if _, err := tx.Exec(`
+			UPDATE conversations
+			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0),
+				last_message_us = COALESCE((SELECT MAX(`+msgEffUS+`) FROM messages WHERE conversation_id = ?), 0)
+			WHERE conversation_id = ?
+				AND last_message_ts <= ?
+				AND (last_message_us = 0 OR last_message_us <= ?)
+		`, conv, conv, conv, wm.ts, wm.us); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err

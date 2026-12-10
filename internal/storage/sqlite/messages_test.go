@@ -1358,3 +1358,104 @@ func assertInboxUnprocessed(t *testing.T, store *Store, inboxID string) {
 func pointer(value string) *string {
 	return &value
 }
+
+func TestProjectAndImportMessagePreserveReplyToRemoteIDOnNilUpsert(t *testing.T) {
+	clock := newMessageTestClock(messageTestTimeMS)
+	store, repository := openMessageTestRepository(t, clock.Now)
+	seedMessageProjectionGraph(t, store)
+
+	imported := messageTestMessage("message-migrated-signal", "conversation-a", "account-a", "1700000006000", nil)
+	imported.Direction = "outgoing"
+	imported.Body = "migrated reply"
+	imported.ReplyToRemoteID = pointer("migrated-quoted-target")
+	if err := repository.ImportMessage(context.Background(), MessageProjection{Message: imported}); err != nil {
+		t.Fatalf("ImportMessage(): %v", err)
+	}
+
+	nilReplayInbox := messageTestInbox("inbox-nil-reply", "account-a", "event-nil-reply", []byte("synced replay"))
+	if _, err := repository.AppendInbox(context.Background(), nilReplayInbox); err != nil {
+		t.Fatalf("AppendInbox(nil replay): %v", err)
+	}
+	replayWithoutQuote := imported
+	replayWithoutQuote.MessageID = "message-replay-discarded"
+	replayWithoutQuote.Body = "synced replay body"
+	replayWithoutQuote.ReplyToRemoteID = nil
+	clock.Set(messageTestTimeMS + 100)
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: nilReplayInbox.InboxID,
+		Message: replayWithoutQuote,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(nil reply): %v", err)
+	}
+
+	got, err := repository.GetMessage(context.Background(), imported.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage() after nil reply upsert: %v", err)
+	}
+	if got.Body != "synced replay body" {
+		t.Fatalf("body = %q, want synced replay body", got.Body)
+	}
+	if got.ReplyToRemoteID == nil || *got.ReplyToRemoteID != "migrated-quoted-target" {
+		t.Fatalf("reply_to_remote_id = %v, want preserved migrated-quoted-target", got.ReplyToRemoteID)
+	}
+
+	// Replaying the same processed inbox record must stay idempotent even when
+	// existing carries the preserved reply target and candidate has nil.
+	clock.Set(messageTestTimeMS + 200)
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: nilReplayInbox.InboxID,
+		Message: replayWithoutQuote,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(processed replay with preserved reply): %v", err)
+	}
+
+	explicitInbox := messageTestInbox("inbox-explicit-reply", "account-a", "event-explicit-reply", []byte("explicit"))
+	if _, err := repository.AppendInbox(context.Background(), explicitInbox); err != nil {
+		t.Fatalf("AppendInbox(explicit reply): %v", err)
+	}
+	explicitUpdate := imported
+	explicitUpdate.ReplyToRemoteID = pointer("different-replay-quoted-target")
+	clock.Set(messageTestTimeMS + 300)
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: explicitInbox.InboxID,
+		Message: explicitUpdate,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(different replay reply): %v", err)
+	}
+	got, err = repository.GetMessage(context.Background(), imported.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage() after different replay reply: %v", err)
+	}
+	if got.ReplyToRemoteID == nil || *got.ReplyToRemoteID != "migrated-quoted-target" {
+		t.Fatalf("stored reply_to_remote_id = %v, want preserved migrated-quoted-target", got.ReplyToRemoteID)
+	}
+
+	// When the stored row has NULL reply_to_remote_id, an incoming reply link fills it in.
+	unlinked := messageTestMessage("message-unlinked", "conversation-a", "account-a", "1700000007000", nil)
+	unlinked.Direction = "outgoing"
+	unlinked.Body = "unlinked message"
+	unlinked.ReplyToRemoteID = nil
+	if err := repository.ImportMessage(context.Background(), MessageProjection{Message: unlinked}); err != nil {
+		t.Fatalf("ImportMessage(unlinked): %v", err)
+	}
+	fillInbox := messageTestInbox("inbox-fill-reply", "account-a", "event-fill-reply", []byte("fill"))
+	if _, err := repository.AppendInbox(context.Background(), fillInbox); err != nil {
+		t.Fatalf("AppendInbox(fill reply): %v", err)
+	}
+	fillUpdate := unlinked
+	fillUpdate.ReplyToRemoteID = pointer("filled-quoted-target")
+	clock.Set(messageTestTimeMS + 400)
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: fillInbox.InboxID,
+		Message: fillUpdate,
+	}); err != nil {
+		t.Fatalf("ProjectMessage(fill reply): %v", err)
+	}
+	got, err = repository.GetMessage(context.Background(), unlinked.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(unlinked) after fill: %v", err)
+	}
+	if got.ReplyToRemoteID == nil || *got.ReplyToRemoteID != "filled-quoted-target" {
+		t.Fatalf("filled reply_to_remote_id = %v, want filled-quoted-target", got.ReplyToRemoteID)
+	}
+}

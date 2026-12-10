@@ -34,6 +34,8 @@ type Store struct {
 	messageCountMu     sync.Mutex
 	messageCount       int
 	messageCountReadAt time.Time
+
+	now func() time.Time
 }
 
 // SetLogger sets where the store reports errors it recovers from. Call it
@@ -42,44 +44,77 @@ func (s *Store) SetLogger(logger zerolog.Logger) {
 	s.logger = logger
 }
 
+// SetNow overrides the wall clock used when recording archive timestamps.
+func (s *Store) SetNow(now func() time.Time) {
+	if s != nil {
+		s.now = now
+	}
+}
+
+// NowMS returns the current store wall-clock timestamp in Unix milliseconds.
+func (s *Store) NowMS() int64 {
+	return s.nowMS()
+}
+
+func (s *Store) nowMS() int64 {
+	if s != nil && s.now != nil {
+		return s.now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
+}
+
 type Conversation struct {
-	ConversationID     string
-	Name               string
-	IsGroup            bool
-	Participants       string // JSON array
-	LastMessageTS      int64
-	UnreadCount        int
-	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
-	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
-	LastMessagePreview string `json:"last_message_preview,omitempty"`
-	UnifiedID          string `json:"unified_id,omitempty"`
-	UnifiedName        string `json:"unified_name,omitempty"`
-	IsFavorite         bool   `json:"is_favorite,omitempty"`
-	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
-	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	ConversationID       string
+	Name                 string
+	IsGroup              bool
+	Participants         string // JSON array
+	LastMessageTS        int64
+	LastMessageUS        int64 `json:"-"` // microsecond-precision latest message timestamp when available
+	UnreadCount          int
+	SourcePlatform       string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
+	DisplayProtocol      string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
+	LastMessagePreview   string `json:"last_message_preview,omitempty"`
+	UnifiedID            string `json:"unified_id,omitempty"`
+	UnifiedName          string `json:"unified_name,omitempty"`
+	IsFavorite           bool   `json:"is_favorite,omitempty"`
+	NotificationMode     string `json:"notification_mode,omitempty"` // all, mentions, muted
+	Tab                  string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	KeepArchived         bool   `json:"-"`                           // remote KEEP_ARCHIVED/SPAM/BLOCKED/TRASH lock suppresses passive auto-unarchive
+	RestrictedFolder     bool   `json:"-"`                           // remote SPAM/BLOCKED/TRASH/DELETED/CROSS_COUNTRY lock also suppresses outgoing unarchive
+	FolderLockUS         int64  `json:"-"`                           // snapshot microsecond timestamp when keep_archived/restricted_folder lock was set
+	ArchivedTS           int64  `json:"-"`                           // watermark timestamp when conversation was archived/inserted in archive
+	QualifyingActivityTS int64  `json:"-"`                           // latest timestamp of qualifying non-stub incoming/outgoing message activity
+	ArchivedUS           int64  `json:"-"`                           // microsecond-precision archive watermark when available
+	QualifyingActivityUS int64  `json:"-"`                           // microsecond-precision qualifying message activity watermark
+	ArchivedWallTS       int64  `json:"-"`                           // wall-clock timestamp when the user last archived this conversation
+	FolderStatusKnown    bool   `json:"-"`                           // snapshot carries an explicit remote ConversationStatus (not UNKNOWN)
 }
 
 type Message struct {
-	MessageID       string
-	ConversationID  string
-	SenderName      string
-	SenderNumber    string
-	Body            string
-	TimestampMS     int64
-	Status          string
-	IsFromMe        bool
-	MentionsMe      bool   `json:"mentions_me,omitempty"`
-	MediaID         string `json:",omitempty"`
-	MimeType        string `json:",omitempty"`
-	DecryptionKey   string `json:"-"`          // hex-encoded, never exposed in API
-	Reactions       string `json:",omitempty"` // JSON array of {emoji, count}
-	ReplyToID       string `json:",omitempty"`
-	SourcePlatform  string `json:"source_platform,omitempty"` // sms, gchat, imessage, whatsapp, signal, telegram
-	SourceID        string `json:"source_id,omitempty"`       // platform-specific original ID for dedup
-	Transcript      string `json:"transcript,omitempty"`
-	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
-	TranscriptModel string `json:"transcript_model,omitempty"`
-	Edited          bool   `json:"edited,omitempty"`
+	MessageID           string
+	ConversationID      string
+	SenderName          string
+	SenderNumber        string
+	Body                string
+	TimestampMS         int64
+	TimestampUS         int64 `json:"-"` // microsecond precision when provided by transport (e.g. Google Messages)
+	Status              string
+	IsFromMe            bool
+	MentionsMe          bool   `json:"mentions_me,omitempty"`
+	MediaID             string `json:",omitempty"`
+	MimeType            string `json:",omitempty"`
+	DecryptionKey       string `json:"-"`          // hex-encoded, never exposed in API
+	Reactions           string `json:",omitempty"` // JSON array of {emoji, count}
+	ReplyToID           string `json:",omitempty"`
+	SourcePlatform      string `json:"source_platform,omitempty"` // sms, gchat, imessage, whatsapp, signal, telegram
+	SourceID            string `json:"source_id,omitempty"`       // platform-specific original ID for dedup
+	Transcript          string `json:"transcript,omitempty"`
+	TranscribedAtMS     int64  `json:"transcribed_at_ms,omitempty"`
+	TranscriptModel     string `json:"transcript_model,omitempty"`
+	Edited              bool   `json:"edited,omitempty"`
+	MediaPlaceholder    bool   `json:"-"` // true when row is an unresolved synthetic media placeholder (never literal user text)
+	LiteralText         bool   `json:"-"` // true when row originated as plain conversational text (never an unresolved media placeholder)
+	PendingOutgoingSync bool   `json:"-"` // true only for unresolved OpenMessage Signal local sends awaiting echo sync
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
 	// download attempt found its platform client has no copy. Empty when it
@@ -545,10 +580,31 @@ func (s *Store) migrate() error {
 		is_group INTEGER NOT NULL DEFAULT 0,
 		participants TEXT NOT NULL DEFAULT '[]',
 		last_message_ts INTEGER NOT NULL DEFAULT 0,
+		last_message_us INTEGER NOT NULL DEFAULT 0,
 		unread_count INTEGER NOT NULL DEFAULT 0,
 		notification_mode TEXT NOT NULL DEFAULT 'all',
-		tab TEXT NOT NULL DEFAULT ''
+		tab TEXT NOT NULL DEFAULT '',
+		keep_archived INTEGER NOT NULL DEFAULT 0,
+		restricted_folder INTEGER NOT NULL DEFAULT 0,
+		folder_lock_us INTEGER NOT NULL DEFAULT 0,
+		archived_ts INTEGER NOT NULL DEFAULT 0,
+		qualifying_activity_ts INTEGER NOT NULL DEFAULT 0,
+		archived_us INTEGER NOT NULL DEFAULT 0,
+		qualifying_activity_us INTEGER NOT NULL DEFAULT 0,
+		archived_wall_ts INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS v2_projected_outbox (
+		outbox_id TEXT PRIMARY KEY
+	);
+
+	CREATE TABLE IF NOT EXISTS signal_synced_messages (
+		conversation_id TEXT NOT NULL,
+		timestamp_ms INTEGER NOT NULL,
+		message_id TEXT NOT NULL,
+		PRIMARY KEY (conversation_id, timestamp_ms)
+	);
+	CREATE INDEX IF NOT EXISTS idx_signal_synced_messages_id ON signal_synced_messages(message_id);
 
 	CREATE TABLE IF NOT EXISTS tabs (
 		tab_id TEXT PRIMARY KEY,
@@ -572,7 +628,11 @@ func (s *Store) migrate() error {
 		decryption_key TEXT NOT NULL DEFAULT '',
 		reactions TEXT NOT NULL DEFAULT '',
 		reply_to_id TEXT NOT NULL DEFAULT '',
-		edited INTEGER NOT NULL DEFAULT 0
+		edited INTEGER NOT NULL DEFAULT 0,
+		timestamp_us INTEGER NOT NULL DEFAULT 0,
+		media_placeholder INTEGER NOT NULL DEFAULT 0,
+		literal_text INTEGER NOT NULL DEFAULT 0,
+		pending_outgoing_sync INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS db_sequences (
@@ -644,47 +704,124 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	// Migrate existing DBs: add columns if missing (ignore errors if they already exist)
-	for _, col := range []string{
-		"ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE messages ADD COLUMN media_id TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN decryption_key TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''",
-		// Multi-source support
-		"ALTER TABLE messages ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
-		"ALTER TABLE messages ADD COLUMN source_id TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN transcript TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
-		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
-		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
-		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
-		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
-	} {
-		s.db.Exec(col) // ignore "duplicate column" errors
+	// Migrate existing DBs: check column presence and apply additive migrations + backfills transactionally.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	if hadAliasesTable {
-		for _, col := range []string{
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN expected_remote_id TEXT NOT NULL DEFAULT ''",
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''",
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN match_kind TEXT NOT NULL DEFAULT ''",
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN provisional_msg_json TEXT NOT NULL DEFAULT ''",
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0",
-			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN matched_at INTEGER NOT NULL DEFAULT 0",
-		} {
-			s.db.Exec(col) // ignore "duplicate column" errors
+	defer tx.Rollback()
+	migrations := []struct {
+		table string
+		name  string
+		ddl   string
+	}{
+		{"messages", "mentions_me", "ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "media_id", "ALTER TABLE messages ADD COLUMN media_id TEXT NOT NULL DEFAULT ''"},
+		{"messages", "mime_type", "ALTER TABLE messages ADD COLUMN mime_type TEXT NOT NULL DEFAULT ''"},
+		{"messages", "decryption_key", "ALTER TABLE messages ADD COLUMN decryption_key TEXT NOT NULL DEFAULT ''"},
+		{"messages", "reactions", "ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''"},
+		{"messages", "reply_to_id", "ALTER TABLE messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''"},
+		{"messages", "source_platform", "ALTER TABLE messages ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'"},
+		{"messages", "source_id", "ALTER TABLE messages ADD COLUMN source_id TEXT NOT NULL DEFAULT ''"},
+		{"messages", "transcript", "ALTER TABLE messages ADD COLUMN transcript TEXT NOT NULL DEFAULT ''"},
+		{"messages", "transcribed_at", "ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "transcript_model", "ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''"},
+		{"messages", "edited", "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "timestamp_us", "ALTER TABLE messages ADD COLUMN timestamp_us INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "media_placeholder", "ALTER TABLE messages ADD COLUMN media_placeholder INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "literal_text", "ALTER TABLE messages ADD COLUMN literal_text INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "pending_outgoing_sync", "ALTER TABLE messages ADD COLUMN pending_outgoing_sync INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "source_platform", "ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'"},
+		{"conversations", "display_protocol", "ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''"},
+		{"conversations", "notification_mode", "ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'"},
+		{"conversations", "is_favorite", "ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "tab", "ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''"},
+		{"conversations", "subject_state", "ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''"},
+		{"conversations", "keep_archived", "ALTER TABLE conversations ADD COLUMN keep_archived INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "restricted_folder", "ALTER TABLE conversations ADD COLUMN restricted_folder INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "folder_lock_us", "ALTER TABLE conversations ADD COLUMN folder_lock_us INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "last_message_us", "ALTER TABLE conversations ADD COLUMN last_message_us INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "archived_ts", "ALTER TABLE conversations ADD COLUMN archived_ts INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "qualifying_activity_ts", "ALTER TABLE conversations ADD COLUMN qualifying_activity_ts INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "archived_us", "ALTER TABLE conversations ADD COLUMN archived_us INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "qualifying_activity_us", "ALTER TABLE conversations ADD COLUMN qualifying_activity_us INTEGER NOT NULL DEFAULT 0"},
+		{"conversations", "archived_wall_ts", "ALTER TABLE conversations ADD COLUMN archived_wall_ts INTEGER NOT NULL DEFAULT 0"},
+	}
+	// Phase 1: add all missing columns before running any cross-column backfills.
+	addedCols := make(map[string]bool, len(migrations))
+	for _, mcol := range migrations {
+		added, err := addColumnIfMissingTx(tx, mcol.table, mcol.name, mcol.ddl)
+		if err != nil {
+			return fmt.Errorf("migrate %s.%s: %w", mcol.table, mcol.name, err)
+		}
+		addedCols[mcol.table+"."+mcol.name] = added
+	}
+	// Phase 2: backfill derived watermarks once every target column exists.
+	if addedCols["conversations.last_message_us"] {
+		if _, err := tx.Exec(`UPDATE conversations SET last_message_us = last_message_ts * 1000 WHERE last_message_ts > 0 AND last_message_us = 0`); err != nil {
+			return fmt.Errorf("backfill conversations.last_message_us: %w", err)
 		}
 	}
-	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
+	if addedCols["conversations.folder_lock_us"] {
+		if _, err := tx.Exec(`UPDATE conversations SET folder_lock_us = MAX(last_message_us, last_message_ts * 1000) WHERE folder_lock_us = 0 AND (keep_archived = 1 OR restricted_folder = 1) AND (last_message_us > 0 OR last_message_ts > 0)`); err != nil {
+			return fmt.Errorf("backfill conversations.folder_lock_us: %w", err)
+		}
+	}
+	if addedCols["conversations.archived_ts"] {
+		if _, err := tx.Exec(`UPDATE conversations SET archived_ts = last_message_ts WHERE tab = ? AND archived_ts = 0 AND last_message_ts > 0`, TabArchive); err != nil {
+			return fmt.Errorf("backfill conversations.archived_ts: %w", err)
+		}
+	}
+	if addedCols["conversations.archived_us"] || addedCols["conversations.archived_ts"] {
+		if _, err := tx.Exec(`
+			UPDATE conversations
+			SET archived_us = CASE
+				WHEN archived_ts > 0 THEN CASE
+					WHEN archived_ts = last_message_ts AND last_message_us > archived_ts * 1000 + 999 THEN last_message_us
+					ELSE archived_ts * 1000 + 999
+				END
+				WHEN tab = ? AND last_message_ts > 0 THEN CASE
+					WHEN last_message_us > last_message_ts * 1000 + 999 THEN last_message_us
+					ELSE last_message_ts * 1000 + 999
+				END
+				WHEN tab = ? THEN last_message_us
+				ELSE 0
+			END
+			WHERE archived_us = 0 AND (archived_ts > 0 OR (tab = ? AND (last_message_us > 0 OR last_message_ts > 0)))
+		`, TabArchive, TabArchive, TabArchive); err != nil {
+			return fmt.Errorf("backfill conversations.archived_us: %w", err)
+		}
+	}
+	if addedCols["conversations.qualifying_activity_us"] {
+		if _, err := tx.Exec(`UPDATE conversations SET qualifying_activity_us = qualifying_activity_ts * 1000 WHERE qualifying_activity_ts > 0 AND qualifying_activity_us = 0`); err != nil {
+			return fmt.Errorf("backfill conversations.qualifying_activity_us: %w", err)
+		}
+	}
+	if hadAliasesTable {
+		for _, mcol := range []struct {
+			name string
+			ddl  string
+		}{
+			{"expected_remote_id", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN expected_remote_id TEXT NOT NULL DEFAULT ''"},
+			{"conversation_id", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"},
+			{"match_kind", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN match_kind TEXT NOT NULL DEFAULT ''"},
+			{"provisional_msg_json", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN provisional_msg_json TEXT NOT NULL DEFAULT ''"},
+			{"after_seq", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0"},
+			{"matched_at", "ALTER TABLE outgoing_tmp_aliases ADD COLUMN matched_at INTEGER NOT NULL DEFAULT 0"},
+		} {
+			if _, err := addColumnIfMissingTx(tx, "outgoing_tmp_aliases", mcol.name, mcol.ddl); err != nil {
+				return fmt.Errorf("migrate outgoing_tmp_aliases.%s: %w", mcol.name, err)
+			}
+		}
+	}
+	if _, err := tx.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
 	}
-	if _, err := s.db.Exec(`UPDATE conversations SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
+	if _, err := tx.Exec(`UPDATE conversations SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank conversation source platform: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit legacy schema migrations: %w", err)
 	}
 
 	// Unified contacts table
@@ -1138,4 +1275,18 @@ func isRecoverableFTSError(err error) bool {
 		strings.Contains(msg, "vtable constructor failed") ||
 		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
+}
+
+func addColumnIfMissingTx(tx *sql.Tx, table, column, ddl string) (bool, error) {
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&count); err != nil {
+		return false, err
+	}
+	if count > 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(ddl); err != nil {
+		return false, err
+	}
+	return true, nil
 }

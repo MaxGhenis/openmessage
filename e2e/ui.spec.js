@@ -8499,6 +8499,54 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
   await compose.press('Escape');
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
+
+  // 7. Signal synced: fallback IDs expose the edit action while local: IDs stay non-editable.
+  const syncedMsgBody = `Signal synced fallback ${Date.now()}`;
+  const localMsgBody = `Signal local unsynced ${Date.now()}`;
+  const fallbackTS = Date.now();
+  await page.route('**/messages?limit=*', async route => {
+    const resp = await route.fetch();
+    const list = await resp.json();
+    const base = Array.isArray(list) ? list : [];
+    await route.fulfill({
+      response: resp,
+      json: [
+        ...base,
+        {
+          MessageID: 'signal:local:unsynced1',
+          ConversationID: 'signal:b2b98e48-2222-4000-a000-000000000002',
+          SenderName: 'Me',
+          Body: localMsgBody,
+          TimestampMS: fallbackTS - 1000,
+          Status: 'sent',
+          IsFromMe: true,
+          SourcePlatform: 'signal',
+          SourceID: 'local:unsynced1',
+        },
+        {
+          MessageID: 'signal:synced:abcdef1234',
+          ConversationID: 'signal:b2b98e48-2222-4000-a000-000000000002',
+          SenderName: 'Me',
+          Body: syncedMsgBody,
+          TimestampMS: fallbackTS,
+          Status: 'sent',
+          IsFromMe: true,
+          SourcePlatform: 'signal',
+          SourceID: 'synced:abcdef1234',
+        },
+      ],
+    });
+  });
+  await openConversation(page, 'Priya Shah');
+  const localEl = page.locator('#messages-area .msg.sent').filter({ hasText: localMsgBody });
+  const syncedEl = page.locator('#messages-area .msg.sent').filter({ hasText: syncedMsgBody });
+  await expect(localEl).toBeVisible();
+  await expect(syncedEl).toBeVisible();
+  await localEl.hover();
+  await expect(localEl.locator('.action-edit')).toBeHidden();
+  await syncedEl.hover();
+  await expect(syncedEl.locator('.action-edit')).toBeVisible();
+  await page.unroute('**/messages?limit=*');
 });
 
 test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on latest refresh', async ({ page, request }) => {

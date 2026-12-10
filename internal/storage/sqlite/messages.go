@@ -866,7 +866,7 @@ func (r *MessageRepository) upsertMessage(
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
 			body = excluded.body,
-			reply_to_remote_id = excluded.reply_to_remote_id,
+			reply_to_remote_id = COALESCE(messages.reply_to_remote_id, excluded.reply_to_remote_id),
 			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
 			occurred_at_ms = excluded.occurred_at_ms,
@@ -876,7 +876,7 @@ func (r *MessageRepository) upsertMessage(
 			messages.sender_identity_id IS NOT excluded.sender_identity_id
 			OR messages.direction IS NOT excluded.direction
 			OR messages.body IS NOT excluded.body
-			OR messages.reply_to_remote_id IS NOT excluded.reply_to_remote_id
+			OR (messages.reply_to_remote_id IS NULL AND excluded.reply_to_remote_id IS NOT NULL)
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
@@ -1071,7 +1071,7 @@ func sameProjectedMessage(existing Message, candidate Message) bool {
 	return optionalStringEqual(existing.SenderIdentityID, candidate.SenderIdentityID) &&
 		existing.Direction == candidate.Direction &&
 		existing.Body == candidate.Body &&
-		optionalStringEqual(existing.ReplyToRemoteID, candidate.ReplyToRemoteID) &&
+		(existing.ReplyToRemoteID != nil || candidate.ReplyToRemoteID == nil) &&
 		optionalStringEqual(nullableTrimmedString(existing.LegacySendStatus), nullableTrimmedString(candidate.LegacySendStatus)) &&
 		existing.State == candidate.State &&
 		existing.OccurredAtMS == candidate.OccurredAtMS
