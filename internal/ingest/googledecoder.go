@@ -392,6 +392,7 @@ func (d *GoogleDecoder) decodeMessage(
 			ClientRequestID:      clientRequestID,
 			Sender:               sender,
 			Direction:            direction,
+			Status:               client.MessageStatusString(message),
 			Body:                 body,
 			Attachments:          attachments,
 			ReplyToRemoteID:      replyToRemoteID,

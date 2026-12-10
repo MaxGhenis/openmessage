@@ -526,3 +526,210 @@ func drainSendAgainWake(service *MessageService) {
 	default:
 	}
 }
+
+type sendAgainHookMessages struct {
+	messageRepository
+	onGetMessageByRemote func(remoteID string)
+}
+
+func (m *sendAgainHookMessages) GetMessageByRemote(ctx context.Context, accountID, conversationID, remoteID string) (sqlite.Message, error) {
+	msg, err := m.messageRepository.GetMessageByRemote(ctx, accountID, conversationID, remoteID)
+	if err == nil && m.onGetMessageByRemote != nil {
+		m.onGetMessageByRemote(remoteID)
+	}
+	return msg, err
+}
+
+func TestSendAgainResolvesParentRemoteIDInTransactionAndDeduplicatesRetryAfterParentEcho(t *testing.T) {
+	for _, isMedia := range []bool{false, true} {
+		name := "text"
+		if isMedia {
+			name = "media"
+		}
+		t.Run(name, func(t *testing.T) {
+			clock := newManualClock(messagingTestTime)
+			store := openMessagingTestStore(t, clock.Now())
+			blobs, _ := newMessagingTestBlobStore(t)
+			textSender := &scriptedTextSender{steps: []sendStep{
+				{err: bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_text",
+					Fingerprint: "lost-parent-ack",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       errors.New("timeout"),
+				}},
+				{err: bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_text",
+					Fingerprint: "lost-reply-ack",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       errors.New("timeout"),
+				}},
+			}}
+			mediaSender := &scriptedMediaSender{steps: []sendStep{
+				{err: bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_media",
+					Fingerprint: "lost-media-reply-ack",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       errors.New("timeout"),
+				}},
+			}}
+			registry := newScriptedRegistry("send-again-parent-echo", textSender)
+			registry.setMediaSender(mediaSender)
+			registry.setAvailable(true)
+			service := newMessagingTestServiceWithBlobs(t, store, registry, blobs, clock)
+
+			parent := mustSendText(t, service, SendTextCommand{
+				CommonCommand: testCommonCommand("key-parent-uncertain"),
+				Body:          "parent text",
+			})
+			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("DispatchDue(parent) = %d, %v; want 1, nil", processed, err)
+			}
+			parentItem := mustOutboxItem(t, service, parent.OutboxID)
+
+			var child Submission
+			if isMedia {
+				child = mustSendMedia(t, service, SendMediaCommand{
+					CommonCommand:    testCommonCommand("key-child-uncertain"),
+					Content:          bytes.NewReader([]byte("bytes")),
+					Filename:         "pic.png",
+					MIME:             "image/png",
+					Caption:          "child media",
+					ReplyToMessageID: parent.LocalMessageID,
+				})
+			} else {
+				child = mustSendText(t, service, SendTextCommand{
+					CommonCommand:    testCommonCommand("key-child-uncertain"),
+					Body:             "child text",
+					ReplyToMessageID: parent.LocalMessageID,
+				})
+			}
+			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("DispatchDue(child) = %d, %v; want 1, nil", processed, err)
+			}
+			clock.Advance(time.Second)
+
+			// Simulate the parent echo arriving right after SendAgain's replyTarget lookup
+			// resolves the stale transport request ID and before EnqueueOutgoing* starts its transaction.
+			const realParentRemoteID = "real-parent-remote-id"
+			realMessages := service.messages
+			echoed := false
+			service.messages = &sendAgainHookMessages{
+				messageRepository: realMessages,
+				onGetMessageByRemote: func(remoteID string) {
+					if echoed || remoteID != parentItem.TransportRequestID {
+						return
+					}
+					echoed = true
+					if _, err := service.ObserveTransportEcho(context.Background(), TransportEcho{
+						AccountID:          "account-1",
+						TransportRequestID: parentItem.TransportRequestID,
+						RemoteMessageID:    realParentRemoteID,
+					}); err != nil {
+						t.Fatalf("ObserveTransportEcho(parent): %v", err)
+					}
+				},
+			}
+
+			const resendKey = "key-send-again-retry-after-parent-echo"
+			resent, err := service.SendAgain(context.Background(), child.OutboxID, resendKey)
+			if err != nil {
+				t.Fatalf("SendAgain(first): %v", err)
+			}
+			service.messages = realMessages
+			if !echoed {
+				t.Fatalf("expected replyTarget lookup hook to fire ObserveTransportEcho(parent)")
+			}
+
+			resentMsg, err := service.messages.GetMessage(context.Background(), resent.LocalMessageID)
+			if err != nil {
+				t.Fatalf("GetMessage(resent): %v", err)
+			}
+			if resentMsg.ReplyToRemoteID == nil || *resentMsg.ReplyToRemoteID != realParentRemoteID {
+				t.Fatalf("resent ReplyToRemoteID = %v, want %q", resentMsg.ReplyToRemoteID, realParentRemoteID)
+			}
+
+			// Retrying SendAgain with the same idempotency key after the parent echo updated
+			// the predecessor's reply_to_remote_id must deduplicate instead of conflicting.
+			retry, err := service.SendAgain(context.Background(), child.OutboxID, resendKey)
+			if err != nil {
+				t.Fatalf("SendAgain(retry after parent echo): %v", err)
+			}
+			assertDeduplicatedSubmission(t, resent, retry)
+		})
+	}
+}
+
+func TestSendAgainUpgradeCompatibilitySameKeyAndPredecessorIgnoresLegacyPayloadHash(t *testing.T) {
+	for _, isMedia := range []bool{false, true} {
+		name := "text"
+		if isMedia {
+			name = "media"
+		}
+		t.Run(name, func(t *testing.T) {
+			clock := newManualClock(messagingTestTime)
+			store, raw := openReconcileTestStore(t, clock.Now())
+			blobs, _ := newMessagingTestBlobStore(t)
+			textSender := &scriptedTextSender{steps: []sendStep{
+				{err: bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_text",
+					Fingerprint: "lost-text-ack",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       errors.New("timeout"),
+				}},
+			}}
+			mediaSender := &scriptedMediaSender{steps: []sendStep{
+				{err: bridge.OpError{
+					Class:       bridge.FailureTransient,
+					Operation:   "send_media",
+					Fingerprint: "lost-media-ack",
+					Dispatch:    bridge.DispatchUncertain,
+					Cause:       errors.New("timeout"),
+				}},
+			}}
+			registry := newScriptedRegistry("send-again-upgrade-compat", textSender)
+			registry.setMediaSender(mediaSender)
+			registry.setAvailable(true)
+			service := newMessagingTestServiceWithBlobs(t, store, registry, blobs, clock)
+
+			var pred Submission
+			if isMedia {
+				pred = mustSendMedia(t, service, SendMediaCommand{
+					CommonCommand: testCommonCommand("key-upgrade-media"),
+					Content:       bytes.NewReader([]byte("bytes")),
+					Filename:      "pic.png",
+					MIME:          "image/png",
+					Caption:       "upgrade media",
+				})
+			} else {
+				pred = mustSendText(t, service, SendTextCommand{
+					CommonCommand: testCommonCommand("key-upgrade-text"),
+					Body:          "upgrade text",
+				})
+			}
+			if processed, err := service.DispatchDue(context.Background(), 1); err != nil || processed != 1 {
+				t.Fatalf("DispatchDue() = %d, %v; want 1, nil", processed, err)
+			}
+
+			const resendKey = "key-send-again-upgrade-retry"
+			resent, err := service.SendAgain(context.Background(), pred.OutboxID, resendKey)
+			if err != nil {
+				t.Fatalf("SendAgain(initial): %v", err)
+			}
+			// Simulate the successor having been enqueued on main with main's hash input
+			// (body + reply_to_remote_id) before restarting into this version.
+			mustReconcileExecOne(t, raw, `
+				UPDATE outbox SET payload_hash = 'legacy-main-payload-hash' WHERE outbox_id = ?
+			`, resent.OutboxID)
+
+			retry, err := service.SendAgain(context.Background(), pred.OutboxID, resendKey)
+			if err != nil {
+				t.Fatalf("SendAgain(retry after upgrade): %v", err)
+			}
+			assertDeduplicatedSubmission(t, resent, retry)
+		})
+	}
+}

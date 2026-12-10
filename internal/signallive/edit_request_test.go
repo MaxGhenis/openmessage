@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,6 +96,14 @@ func TestSendEditRequestRunsSignalCLIWithEditTimestamp(t *testing.T) {
 	}
 	if called {
 		t.Fatal("signal-cli was called when quote resolution failed")
+	}
+
+	// Cross-conversation quote target (e.g. same-millisecond send in chat A when editing chat B) must not match.
+	if _, err := bridge.SendEditRequest("signal:+15559998888", "1700000000222", "new", ReplyTarget{RemoteID: "1700000000100"}); !errors.Is(err, ErrReplyTargetNotFound) {
+		t.Fatalf("SendEditRequest(cross-conversation quote) err = %v, want ErrReplyTargetNotFound", err)
+	}
+	if called {
+		t.Fatal("signal-cli was called for cross-conversation quote target")
 	}
 }
 
@@ -196,6 +205,128 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	}
 	if _, err := bridge.EditMessage(convoID, "signal:999", "nope"); !errors.Is(err, ErrEditTargetNotFound) {
 		t.Fatalf("missing err = %v, want ErrEditTargetNotFound", err)
+	}
+
+	// Second synced message in the same millisecond stored under signal:synced:... resolves via signal_synced_messages.
+	syncedID := "signal:" + signalSyncedSourceID(convoID, recentTS)
+	if err := store.InTx(func(tx *db.StoreTx) error {
+		if err := tx.UpsertMessage(&db.Message{
+			MessageID:      syncedID,
+			ConversationID: convoID,
+			Body:           "synced collision",
+			TimestampMS:    recentTS,
+			Status:         "sent",
+			IsFromMe:       true,
+			SourcePlatform: "signal",
+			SourceID:       strings.TrimPrefix(syncedID, "signal:"),
+		}); err != nil {
+			return err
+		}
+		return tx.RecordSignalSyncedMessage(convoID, recentTS, syncedID)
+	}); err != nil {
+		t.Fatalf("seed synced collision message: %v", err)
+	}
+	capturedMethod = ""
+	capturedParams = nil
+	updatedSynced, err := bridge.EditMessage(convoID, syncedID, "after synced")
+	if err != nil {
+		t.Fatalf("EditMessage(synced fallback) error = %v", err)
+	}
+	if updatedSynced.Body != "after synced" || !updatedSynced.Edited {
+		t.Fatalf("updated synced message = %+v", updatedSynced)
+	}
+	wantSyncedParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after synced",
+		"editTimestamp": recentTS,
+		"groupId":       "group-123",
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantSyncedParams) {
+		t.Fatalf("synced fallback edit daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantSyncedParams)
+	}
+
+	// Legacy Signal reply whose ReplyToID matches no stored message falls back to editing without quote.
+	missingQuoteReplyID := "signal:1700092800099"
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      missingQuoteReplyID,
+		ConversationID: convoID,
+		SenderNumber:   "+15551230000",
+		Body:           "reply with unresolvable quote",
+		TimestampMS:    recentTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		ReplyToID:      "signal:missing-parent-aci-hash",
+		SourcePlatform: "signal",
+		SourceID:       "1700092800099",
+	}); err != nil {
+		t.Fatalf("seed reply with missing quote target: %v", err)
+	}
+	capturedMethod = ""
+	capturedParams = nil
+	updatedMissingQuote, err := bridge.EditMessage(convoID, missingQuoteReplyID, "after unresolvable quote")
+	if err != nil {
+		t.Fatalf("EditMessage(missing quote fallback) error = %v", err)
+	}
+	if updatedMissingQuote.Body != "after unresolvable quote" || !updatedMissingQuote.Edited {
+		t.Fatalf("updated missing-quote message = %+v", updatedMissingQuote)
+	}
+	wantMissingQuoteParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after unresolvable quote",
+		"editTimestamp": int64(1700092800099),
+		"groupId":       "group-123",
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantMissingQuoteParams) {
+		t.Fatalf("missing-quote fallback daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantMissingQuoteParams)
+	}
+
+	// Cross-conversation quote target (chat A owns signal:T, chat B edits a reply whose ReplyToID is signal:T)
+	// must also fall back to editing without quote rather than quoting chat A's message.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700092800050",
+		ConversationID: "signal:+15559998888",
+		SenderNumber:   "+15551230000",
+		Body:           "chat A secret message",
+		TimestampMS:    1700092800050,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700092800050",
+	}); err != nil {
+		t.Fatalf("seed chat A message: %v", err)
+	}
+	crossChatReplyID := "signal:1700092800150"
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      crossChatReplyID,
+		ConversationID: convoID,
+		SenderNumber:   "+15551230000",
+		Body:           "chat B reply with colliding timestamp",
+		TimestampMS:    recentTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		ReplyToID:      "signal:1700092800050",
+		SourcePlatform: "signal",
+		SourceID:       "1700092800150",
+	}); err != nil {
+		t.Fatalf("seed chat B reply: %v", err)
+	}
+	capturedMethod = ""
+	capturedParams = nil
+	updatedCrossChat, err := bridge.EditMessage(convoID, crossChatReplyID, "after cross-chat fallback")
+	if err != nil {
+		t.Fatalf("EditMessage(cross-chat quote fallback) error = %v", err)
+	}
+	if updatedCrossChat.Body != "after cross-chat fallback" || !updatedCrossChat.Edited {
+		t.Fatalf("updated cross-chat message = %+v", updatedCrossChat)
+	}
+	wantCrossChatParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after cross-chat fallback",
+		"editTimestamp": int64(1700092800150),
+		"groupId":       "group-123",
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantCrossChatParams) {
+		t.Fatalf("cross-chat fallback daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantCrossChatParams)
 	}
 }
 

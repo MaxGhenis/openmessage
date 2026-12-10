@@ -2320,3 +2320,505 @@ func TestTmpAliasRound7Fixes(t *testing.T) {
 		t.Fatal("competing wire placeholder tmp_r7_conflict must not be deleted")
 	}
 }
+
+func TestStartupRepairRecomputesLastMessageUSForSpamSnapshot(t *testing.T) {
+	t1 := int64(1_700_000_001_000)
+	t2 := int64(1_700_000_002_000)
+	t3 := int64(1_700_000_003_000)
+	t3US := t3*1000 + 456
+
+	runCase := func(t *testing.T, name string, trigger func(t *testing.T, store *Store, convID string)) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t)
+			defer store.Close()
+
+			convID := "conv-spam-" + name
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID: convID,
+				Name:           convID,
+				LastMessageTS:  t3,
+				LastMessageUS:  t3US,
+				SourcePlatform: "sms",
+				Tab:            TabInbox,
+			}); err != nil {
+				t.Fatalf("UpsertConversation: %v", err)
+			}
+			if err := store.UpsertMessage(&Message{
+				MessageID:      "canon-" + name,
+				ConversationID: convID,
+				Body:           "real msg",
+				IsFromMe:       true,
+				Status:         "OUTGOING_DELIVERED",
+				TimestampMS:    t1,
+				TimestampUS:    t1 * 1000,
+				SourcePlatform: "sms",
+			}); err != nil {
+				t.Fatalf("UpsertMessage(canon): %v", err)
+			}
+
+			trigger(t, store, convID)
+
+			conv, err := store.GetConversation(convID)
+			if err != nil {
+				t.Fatalf("GetConversation(after repair): %v", err)
+			}
+			if conv.LastMessageTS != t1 || conv.LastMessageUS != t1*1000 {
+				t.Fatalf("after repair recency = (%d ms, %d us), want (%d ms, %d us)", conv.LastMessageTS, conv.LastMessageUS, t1, t1*1000)
+			}
+
+			if err := store.ApplyConversationSnapshot(&Conversation{
+				ConversationID:    convID,
+				Name:              convID,
+				LastMessageTS:     t2,
+				LastMessageUS:     t2 * 1000,
+				SourcePlatform:    "sms",
+				Tab:               TabArchive,
+				KeepArchived:      true,
+				RestrictedFolder:  true,
+				FolderStatusKnown: true,
+			}); err != nil {
+				t.Fatalf("ApplyConversationSnapshot(spam): %v", err)
+			}
+			afterSpam, err := store.GetConversation(convID)
+			if err != nil {
+				t.Fatalf("GetConversation(after spam): %v", err)
+			}
+			if afterSpam.Tab != TabArchive || !afterSpam.RestrictedFolder || afterSpam.FolderLockUS != t2*1000 {
+				t.Fatalf("after spam snapshot = %+v, want archived+restricted with FolderLockUS=%d", afterSpam, t2*1000)
+			}
+		})
+	}
+
+	runCase(t, "ApplyTmpPlaceholderRepair", func(t *testing.T, store *Store, convID string) {
+		phID := "tmp_apply_" + convID
+		if err := store.UpsertMessage(&Message{
+			MessageID:      phID,
+			ConversationID: convID,
+			Body:           "real msg",
+			IsFromMe:       true,
+			Status:         "OUTGOING_SENDING",
+			TimestampMS:    t3,
+			TimestampUS:    t3US,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`
+			INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+			VALUES ('wire-apply', ?, ?, ?, -1, ?)
+		`, phID, "canon-ApplyTmpPlaceholderRepair", convID, t3); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := store.PlanTmpPlaceholderRepair(false)
+		if err != nil || len(plan) != 1 {
+			t.Fatalf("PlanTmpPlaceholderRepair = %+v, %v", plan, err)
+		}
+		if removed, err := store.ApplyTmpPlaceholderRepair(plan); err != nil || removed != 1 {
+			t.Fatalf("ApplyTmpPlaceholderRepair = (%d, %v), want (1, nil)", removed, err)
+		}
+	})
+
+	runCase(t, "RepairExpectedRemoteAliases", func(t *testing.T, store *Store, convID string) {
+		phID := "tmp_exp_" + convID
+		if err := store.UpsertMessage(&Message{
+			MessageID:      phID,
+			ConversationID: convID,
+			Body:           "real msg",
+			IsFromMe:       true,
+			Status:         "OUTGOING_SENDING",
+			TimestampMS:    t3,
+			TimestampUS:    t3US,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`
+			INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+			VALUES ('wire-exp', ?, ?, ?, -1, ?)
+		`, phID, "canon-RepairExpectedRemoteAliases", convID, t3); err != nil {
+			t.Fatal(err)
+		}
+		if removed, err := store.RepairOrphanTmpMessages(); err != nil || removed != 1 {
+			t.Fatalf("RepairOrphanTmpMessages(expected) = (%d, %v), want (1, nil)", removed, err)
+		}
+	})
+
+	runCase(t, "RepairOrphanWatermarkedAlias", func(t *testing.T, store *Store, convID string) {
+		phID := "tmp_wm_" + convID
+		if err := store.UpsertMessage(&Message{
+			MessageID:      phID,
+			ConversationID: convID,
+			Body:           "real msg",
+			IsFromMe:       true,
+			Status:         "OUTGOING_SENDING",
+			TimestampMS:    t3,
+			TimestampUS:    t3US,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`
+			INSERT OR REPLACE INTO message_ingest_seq (message_id, ingest_seq) VALUES (?, 10)
+		`, "canon-RepairOrphanWatermarkedAlias"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`
+			INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+			VALUES ('wire-wm', ?, '', ?, 1, ?)
+		`, phID, convID, t3); err != nil {
+			t.Fatal(err)
+		}
+		if removed, err := store.RepairOrphanTmpMessages(); err != nil || removed != 1 {
+			t.Fatalf("RepairOrphanTmpMessages(watermarked) = (%d, %v), want (1, nil)", removed, err)
+		}
+	})
+}
+
+func TestProjectGoogleV2OutgoingMessageAtNotifiesEventsOnKeepArchivedUnarchiveEchoFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resultRemoteID string
+		preClaimAlias  bool
+	}{
+		{name: "resultRemoteID_claimed", resultRemoteID: "canon-echo-first-1", preClaimAlias: false},
+		{name: "outOfOrder_echo_resolved", resultRemoteID: "", preClaimAlias: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			defer store.Close()
+
+			const convID = "conv-echo-first-notify"
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID:    convID,
+				Name:              "Archived",
+				LastMessageTS:     1000,
+				LastMessageUS:     1_000_000,
+				SourcePlatform:    "sms",
+				Tab:               TabArchive,
+				KeepArchived:      true,
+				FolderLockUS:      1_000_000,
+				ArchivedTS:        1000,
+				ArchivedUS:        1_000_000,
+				FolderStatusKnown: true,
+			}); err != nil {
+				t.Fatalf("UpsertConversation: %v", err)
+			}
+
+			// Phone echo arrives before v2 projector runs (via StoreGoogleMessageAndReconcileWithOptions
+			// on a KEEP_ARCHIVED thread, leaving tab=archive and keep_archived=1 with QualifyingActivityUS updated).
+			echoID := "canon-echo-first-" + tc.name
+			if tc.resultRemoteID != "" {
+				echoID = tc.resultRemoteID
+			}
+			if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+				MessageID:      echoID,
+				ConversationID: convID,
+				Body:           "echo arrived first",
+				IsFromMe:       true,
+				Status:         "OUTGOING_DELIVERED",
+				TimestampMS:    2000,
+				TimestampUS:    2_000_500,
+				SourcePlatform: "sms",
+			}, "", MessageStoreOptions{
+				AdvanceRecency: true,
+				AllowUnarchive: true,
+			}); err != nil {
+				t.Fatalf("StoreGoogleMessageAndReconcileWithOptions(echo): %v", err)
+			}
+			const reqID = "v2-req-echo-first"
+			prefixedID := GoogleV2PlaceholderID(reqID)
+			if tc.preClaimAlias {
+				if _, err := store.db.Exec(`
+					INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, after_seq, created_at, matched_at)
+					VALUES (?, ?, ?, ?, ?, -1, 2000, 2000)
+				`, reqID, prefixedID, echoID, convID, tmpMatchExact); err != nil {
+					t.Fatalf("seed echoed alias: %v", err)
+				}
+			}
+
+			res, err := store.ProjectGoogleV2OutgoingMessageAt(&Message{
+				MessageID:      prefixedID,
+				ConversationID: convID,
+				Body:           "echo arrived first",
+				IsFromMe:       true,
+				Status:         "OUTGOING_SENDING",
+				TimestampMS:    2000,
+				SourcePlatform: "sms",
+			}, reqID, tc.resultRemoteID, "outbox-echo-first", 2000, true)
+			if err != nil {
+				t.Fatalf("ProjectGoogleV2OutgoingMessageAt: %v", err)
+			}
+			if !res.NotifyEvents {
+				t.Fatalf("NotifyEvents = false, want true when unarchiving/clearing KEEP_ARCHIVED lock (res=%+v)", res)
+			}
+			if len(res.DeletedPlaceholderIDs) != 0 || res.RestoredPlaceholderID != "" {
+				t.Fatalf("expected no placeholder deletes/restores on echo-first path, got %+v", res)
+			}
+			conv, err := store.GetConversation(convID)
+			if err != nil {
+				t.Fatalf("GetConversation: %v", err)
+			}
+			if conv.Tab != TabInbox || conv.KeepArchived || conv.FolderLockUS != 0 {
+				t.Fatalf("conversation = %+v, want Inbox with KeepArchived=false and FolderLockUS=0", conv)
+			}
+		})
+	}
+}
+
+func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		storeEcho      bool
+		resultRemoteID string
+		preClaimAlias  bool
+		projTS         int64
+	}{
+		{
+			name:           "stored_echo_locked_after_timeout_even_when_proj_ts_newer",
+			storeEcho:      true,
+			resultRemoteID: "canon-locked-after-send",
+			projTS:         5000,
+		},
+		{
+			name:           "projection_before_echo_same_ms_as_lock",
+			storeEcho:      false,
+			resultRemoteID: "canon-locked-before-echo",
+			projTS:         2000,
+		},
+		{
+			name:          "outOfOrder_stored_echo_locked",
+			storeEcho:     true,
+			preClaimAlias: true,
+			projTS:        5000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			defer store.Close()
+
+			const convID = "conv-locked-after-send"
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID: convID,
+				Name:           "Inbox",
+				LastMessageTS:  1000,
+				LastMessageUS:  1_000_000,
+				SourcePlatform: "sms",
+				Tab:            TabInbox,
+			}); err != nil {
+				t.Fatalf("UpsertConversation: %v", err)
+			}
+
+			echoID := "canon-locked-" + tc.name
+			if tc.resultRemoteID != "" {
+				echoID = tc.resultRemoteID
+			}
+			if tc.storeEcho {
+				if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+					MessageID:      echoID,
+					ConversationID: convID,
+					Body:           "delivered by phone",
+					IsFromMe:       true,
+					Status:         "OUTGOING_DELIVERED",
+					TimestampMS:    2000,
+					TimestampUS:    2_000_500,
+					SourcePlatform: "sms",
+				}, "", MessageStoreOptions{
+					AdvanceRecency: true,
+					AllowUnarchive: true,
+				}); err != nil {
+					t.Fatalf("StoreGoogleMessageAndReconcileWithOptions: %v", err)
+				}
+			}
+
+			if err := store.ApplyConversationSnapshot(&Conversation{
+				ConversationID:    convID,
+				Name:              "Locked on phone",
+				LastMessageTS:     2000,
+				LastMessageUS:     2_000_500,
+				SourcePlatform:    "sms",
+				Tab:               TabArchive,
+				KeepArchived:      true,
+				FolderStatusKnown: true,
+			}); err != nil {
+				t.Fatalf("ApplyConversationSnapshot(KEEP_ARCHIVED): %v", err)
+			}
+
+			const reqID = "v2-req-locked"
+			prefixedID := GoogleV2PlaceholderID(reqID)
+			if tc.preClaimAlias {
+				if _, err := store.db.Exec(`
+					INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, after_seq, created_at, matched_at)
+					VALUES (?, ?, ?, ?, ?, -1, 2000, 2000)
+				`, reqID, prefixedID, echoID, convID, tmpMatchExact); err != nil {
+					t.Fatalf("seed alias: %v", err)
+				}
+			}
+
+			res, err := store.ProjectGoogleV2OutgoingMessageAt(&Message{
+				MessageID:      prefixedID,
+				ConversationID: convID,
+				Body:           "delivered by phone",
+				IsFromMe:       true,
+				Status:         "OUTGOING_SENDING",
+				TimestampMS:    tc.projTS,
+				SourcePlatform: "sms",
+			}, reqID, tc.resultRemoteID, "outbox-locked-"+tc.name, 2000, true)
+			if err != nil {
+				t.Fatalf("ProjectGoogleV2OutgoingMessageAt: %v", err)
+			}
+			if res.NotifyEvents != !tc.storeEcho {
+				t.Fatalf("NotifyEvents = %v, want %v (res=%+v)", res.NotifyEvents, !tc.storeEcho, res)
+			}
+			conv, err := store.GetConversation(convID)
+			if err != nil {
+				t.Fatalf("GetConversation: %v", err)
+			}
+			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 2_000_500 {
+				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=2000500", conv)
+			}
+		})
+	}
+}
+
+func TestProjectGoogleV2OutgoingMessageAtFailedStoredEchoPreservesKeepArchived(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		resultRemoteID string
+		preClaimAlias  bool
+	}{
+		{name: "resultRemoteID_failed", resultRemoteID: "canon-failed-1"},
+		{name: "outOfOrder_failed", preClaimAlias: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t)
+			defer store.Close()
+
+			const convID = "conv-failed-echo"
+			if err := store.UpsertConversation(&Conversation{
+				ConversationID:    convID,
+				Name:              "KeepArchived",
+				LastMessageTS:     1000,
+				LastMessageUS:     1_000_000,
+				SourcePlatform:    "sms",
+				Tab:               TabArchive,
+				KeepArchived:      true,
+				FolderLockUS:      1_000_000,
+				ArchivedTS:        1000,
+				ArchivedUS:        1_000_000,
+				FolderStatusKnown: true,
+			}); err != nil {
+				t.Fatalf("UpsertConversation: %v", err)
+			}
+
+			echoID := "canon-failed-" + tc.name
+			if tc.resultRemoteID != "" {
+				echoID = tc.resultRemoteID
+			}
+			if _, err := store.StoreGoogleMessageAndReconcileWithOptions(&Message{
+				MessageID:      echoID,
+				ConversationID: convID,
+				Body:           "failed on phone",
+				IsFromMe:       true,
+				Status:         "OUTGOING_FAILED_GENERIC",
+				TimestampMS:    2000,
+				TimestampUS:    2_000_500,
+				SourcePlatform: "sms",
+			}, "", MessageStoreOptions{
+				AdvanceRecency: true,
+				AllowUnarchive: true,
+			}); err != nil {
+				t.Fatalf("StoreGoogleMessageAndReconcileWithOptions: %v", err)
+			}
+
+			const reqID = "v2-req-failed"
+			prefixedID := GoogleV2PlaceholderID(reqID)
+			if tc.preClaimAlias {
+				if _, err := store.db.Exec(`
+					INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, echoed_message_id, conversation_id, match_kind, after_seq, created_at, matched_at)
+					VALUES (?, ?, ?, ?, ?, -1, 2000, 2000)
+				`, reqID, prefixedID, echoID, convID, tmpMatchExact); err != nil {
+					t.Fatalf("seed alias: %v", err)
+				}
+			}
+
+			res, err := store.ProjectGoogleV2OutgoingMessageAt(&Message{
+				MessageID:      prefixedID,
+				ConversationID: convID,
+				Body:           "failed on phone",
+				IsFromMe:       true,
+				Status:         "OUTGOING_SENDING",
+				TimestampMS:    2000,
+				SourcePlatform: "sms",
+			}, reqID, tc.resultRemoteID, "outbox-failed-"+tc.name, 2000, true)
+			if err != nil {
+				t.Fatalf("ProjectGoogleV2OutgoingMessageAt: %v", err)
+			}
+			if res.NotifyEvents {
+				t.Fatalf("NotifyEvents = true, want false on failed stored echo (res=%+v)", res)
+			}
+			conv, err := store.GetConversation(convID)
+			if err != nil {
+				t.Fatalf("GetConversation: %v", err)
+			}
+			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 1_000_000 {
+				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=1000000", conv)
+			}
+		})
+	}
+}
+
+func TestPlanTmpPlaceholderRepairFillsTimestampUSForMillisecondOnlyOrphan(t *testing.T) {
+	store := newTestStore(t)
+	defer store.Close()
+
+	const convID = "conv-ms-only-repair"
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: convID,
+		Name:           "Repair",
+		LastMessageTS:  1000,
+		LastMessageUS:  1_000_000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "tmp_ms_orphan",
+		ConversationID: convID,
+		Body:           "ms only body",
+		IsFromMe:       true,
+		Status:         "OUTGOING_SENDING",
+		TimestampMS:    2000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(tmp): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "canon-ms-orphan",
+		ConversationID: convID,
+		Body:           "ms only body",
+		IsFromMe:       true,
+		Status:         "OUTGOING_DELIVERED",
+		TimestampMS:    2000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("UpsertMessage(canon): %v", err)
+	}
+	if _, err := store.db.Exec(`INSERT OR REPLACE INTO message_ingest_seq (message_id, ingest_seq) VALUES ('canon-ms-orphan', 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`
+		INSERT INTO outgoing_tmp_aliases (wire_tmp_id, local_message_id, expected_remote_id, conversation_id, after_seq, created_at)
+		VALUES ('wire-ms-orphan', 'tmp_ms_orphan', '', ?, 1, 2000)
+	`, convID); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := store.PlanTmpPlaceholderRepair(false)
+	if err != nil {
+		t.Fatalf("PlanTmpPlaceholderRepair: %v", err)
+	}
+	if len(plan) != 1 || plan[0].TimestampMS != 2000 || plan[0].TimestampUS != 2_000_000 {
+		t.Fatalf("plan = %+v, want 1 item with TimestampMS=2000 TimestampUS=2000000", plan)
+	}
+}

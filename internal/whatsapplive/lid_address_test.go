@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	wastore "go.mau.fi/whatsmeow/store"
 	watypes "go.mau.fi/whatsmeow/types"
@@ -319,5 +321,385 @@ func TestLegacySendReactionNamesAStoredLIDSenderByItsLID(t *testing.T) {
 	}
 	if got := reaction.GetKey().GetParticipant(); got != lidAddressTestLID+"@lid" {
 		t.Fatalf("participant = %q, want the stored LID", got)
+	}
+}
+
+func TestLIDReactionsEditsAndRevokesMergeAliasConversation(t *testing.T) {
+	lid := watypes.NewJID(lidAddressTestLID, watypes.HiddenUserServer)
+	phone := watypes.NewJID(lidAddressTestPhone, watypes.DefaultUserServer)
+	lidConvID := waConversationID(lid)
+	canonicalConvID := waConversationID(phone)
+
+	seedAliasMessage := func(t *testing.T, msgID string) (*Bridge, *db.Store) {
+		t.Helper()
+		bridge, store := lidAddressTestStoreBridge(t, lidAddressLIDs{lidAddressTestLID: lidAddressTestPhone})
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: lidConvID,
+			Name:           "Ana",
+			LastMessageTS:  1000,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("seed LID conversation: %v", err)
+		}
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "whatsapp:" + msgID,
+			ConversationID: lidConvID,
+			SenderName:     "Ana",
+			SenderNumber:   "+" + lidAddressTestPhone,
+			Body:           "original body",
+			TimestampMS:    1000,
+			SourcePlatform: "whatsapp",
+			SourceID:       msgID,
+		}); err != nil {
+			t.Fatalf("seed LID message: %v", err)
+		}
+		return bridge, store
+	}
+
+	t.Run("reaction merges mapped LID thread", func(t *testing.T) {
+		bridge, store := seedAliasMessage(t, "react-target")
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: lid, Sender: lid},
+				ID:            "react-evt",
+				Timestamp:     time.UnixMilli(2000),
+			},
+			Message: &waE2E.Message{
+				ReactionMessage: &waE2E.ReactionMessage{
+					Key:  &waCommon.MessageKey{ID: strPtr("react-target")},
+					Text: strPtr("👍"),
+				},
+			},
+		})
+		if alias, err := store.GetConversation(lidConvID); err == nil && alias != nil {
+			t.Fatalf("LID alias conversation survived reaction: %+v", alias)
+		}
+		msg, err := store.GetMessageByID("whatsapp:react-target")
+		if err != nil || msg == nil {
+			t.Fatalf("GetMessageByID: %+v, %v", msg, err)
+		}
+		if msg.ConversationID != canonicalConvID || !strings.Contains(msg.Reactions, "👍") {
+			t.Fatalf("after LID reaction msg = %+v, want canonical %s and reaction", msg, canonicalConvID)
+		}
+	})
+
+	t.Run("edit merges mapped LID thread", func(t *testing.T) {
+		bridge, store := seedAliasMessage(t, "edit-target")
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: lid, Sender: lid},
+				ID:            "edit-evt",
+				Timestamp:     time.UnixMilli(2000),
+			},
+			Message: &waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+					Key:           &waCommon.MessageKey{ID: strPtr("edit-target")},
+					EditedMessage: &waE2E.Message{Conversation: strPtr("edited body")},
+				},
+			},
+		})
+		if alias, err := store.GetConversation(lidConvID); err == nil && alias != nil {
+			t.Fatalf("LID alias conversation survived edit: %+v", alias)
+		}
+		msg, err := store.GetMessageByID("whatsapp:edit-target")
+		if err != nil || msg == nil {
+			t.Fatalf("GetMessageByID: %+v, %v", msg, err)
+		}
+		if msg.ConversationID != canonicalConvID || msg.Body != "edited body" {
+			t.Fatalf("after LID edit msg = %+v, want canonical %s and edited body", msg, canonicalConvID)
+		}
+	})
+
+	t.Run("revoke merges mapped LID thread", func(t *testing.T) {
+		bridge, store := seedAliasMessage(t, "revoke-target")
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: lid, Sender: lid},
+				ID:            "revoke-evt",
+				Timestamp:     time.UnixMilli(2000),
+			},
+			Message: &waE2E.Message{
+				ProtocolMessage: &waE2E.ProtocolMessage{
+					Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+					Key:  &waCommon.MessageKey{ID: strPtr("revoke-target")},
+				},
+			},
+		})
+		if alias, err := store.GetConversation(lidConvID); err == nil && alias != nil {
+			t.Fatalf("LID alias conversation survived revoke: %+v", alias)
+		}
+		if msg, err := store.GetMessageByID("whatsapp:revoke-target"); err != nil || msg != nil {
+			t.Fatalf("revoked message still present: %+v, %v", msg, err)
+		}
+	})
+}
+
+func TestWhatsAppPollVoteAndPreUpgradeLiteralPhotoUnarchiveBehavior(t *testing.T) {
+	t.Run("poll vote does not advance LastMessageTS or suppress earlier unarchive on zero watermark", func(t *testing.T) {
+		bridge, store := lidAddressTestStoreBridge(t, nil)
+		peer := watypes.NewJID("15551230001", watypes.DefaultUserServer)
+		convID := waConversationID(peer)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Poll Thread",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		// Ensure zero archive watermark to exercise baselineUS == 0 fallback.
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "poll-vote-1",
+				Timestamp:     time.UnixMilli(500),
+			},
+			Message: &waE2E.Message{PollUpdateMessage: &waE2E.PollUpdateMessage{}},
+		})
+		convo, err := store.GetConversation(convID)
+		if err != nil {
+			t.Fatalf("GetConversation: %v", err)
+		}
+		if convo.Tab != db.TabArchive || convo.LastMessageTS != 100 {
+			t.Fatalf("after poll vote convo = %+v, want TabArchive and LastMessageTS=100", convo)
+		}
+
+		// Real message at t=450 (earlier than poll vote) still unarchives cleanly.
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "real-msg-450",
+				Timestamp:     time.UnixMilli(450),
+			},
+			Message: &waE2E.Message{Conversation: strPtr("real reply")},
+		})
+		convo, err = store.GetConversation(convID)
+		if err != nil {
+			t.Fatalf("GetConversation(after real): %v", err)
+		}
+		if convo.Tab != db.TabInbox || convo.LastMessageTS != 450 {
+			t.Fatalf("after real message convo = %+v, want TabInbox and LastMessageTS=450", convo)
+		}
+	})
+
+	t.Run("post-upgrade literal [Photo] text survives real image arrival and unarchives", func(t *testing.T) {
+		bridge, store := lidAddressTestStoreBridge(t, nil)
+		peer := watypes.NewJID("15551230002", watypes.DefaultUserServer)
+		convID := waConversationID(peer)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Literal Photo",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+			ArchivedTS:     100,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "whatsapp:postupgrade-lit-photo",
+			ConversationID: convID,
+			SenderName:     "Peer",
+			SenderNumber:   "+" + peer.User,
+			Body:           "[Photo]",
+			TimestampMS:    200,
+			SourcePlatform: "whatsapp",
+			SourceID:       "postupgrade-lit-photo",
+			LiteralText:    true,
+		}); err != nil {
+			t.Fatalf("UpsertMessage: %v", err)
+		}
+
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "real-image-200",
+				Timestamp:     time.UnixMilli(200),
+			},
+			Message: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Mimetype:      strPtr("image/jpeg"),
+					URL:           strPtr("https://cdn.example.test/image"),
+					DirectPath:    strPtr("/mms/image"),
+					MediaKey:      []byte{0x01, 0x02},
+					FileEncSHA256: []byte{0x03, 0x04},
+					FileSHA256:    []byte{0x05, 0x06},
+					FileLength:    uint64Ptr(9),
+				},
+			},
+		})
+		if preserved, err := store.GetMessageByID("whatsapp:postupgrade-lit-photo"); err != nil || preserved == nil {
+			t.Fatalf("post-upgrade literal [Photo] deleted: %+v, %v", preserved, err)
+		}
+		if convo, err := store.GetConversation(convID); err != nil || convo.Tab != db.TabInbox {
+			t.Fatalf("after real image convo = %+v, %v; want TabInbox", convo, err)
+		}
+	})
+
+	t.Run("seeded unmarked pre-upgrade placeholder merges without duplicate or reopening archive", func(t *testing.T) {
+		bridge, store := lidAddressTestStoreBridge(t, nil)
+		peer := watypes.NewJID("15551230003", watypes.DefaultUserServer)
+		convID := waConversationID(peer)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Legacy Placeholder",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+			ArchivedTS:     100,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		// Seed unmarked pre-upgrade placeholder (MediaPlaceholder=false, LiteralText=false).
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "whatsapp:legacy-unmarked-placeholder",
+			ConversationID: convID,
+			SenderName:     "Peer",
+			SenderNumber:   "+" + peer.User,
+			Body:           "[Photo]",
+			TimestampMS:    200,
+			SourcePlatform: "whatsapp",
+			SourceID:       "legacy-unmarked-placeholder",
+		}); err != nil {
+			t.Fatalf("UpsertMessage: %v", err)
+		}
+
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "hydrated-image-200",
+				Timestamp:     time.UnixMilli(200),
+			},
+			Message: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Mimetype:      strPtr("image/jpeg"),
+					URL:           strPtr("https://cdn.example.test/image"),
+					DirectPath:    strPtr("/mms/image"),
+					MediaKey:      []byte{0x01, 0x02},
+					FileEncSHA256: []byte{0x03, 0x04},
+					FileSHA256:    []byte{0x05, 0x06},
+					FileLength:    uint64Ptr(9),
+				},
+			},
+		})
+		if oldPlaceholder, err := store.GetMessageByID("whatsapp:legacy-unmarked-placeholder"); err != nil || oldPlaceholder != nil {
+			t.Fatalf("unmarked placeholder still present: %+v, err=%v", oldPlaceholder, err)
+		}
+		if hydrated, err := store.GetMessageByID("whatsapp:hydrated-image-200"); err != nil || hydrated == nil || hydrated.MediaID == "" {
+			t.Fatalf("hydrated media row = %+v, err=%v; want stored media", hydrated, err)
+		}
+		if convo, err := store.GetConversation(convID); err != nil || convo.Tab != db.TabArchive {
+			t.Fatalf("after hydrated placeholder convo = %+v, err=%v; want TabArchive", convo, err)
+		}
+	})
+	t.Run("pre-upgrade unmarked literal [Photo] text without LiteralText marker is merged and suppresses unarchive (pins main trade-off)", func(t *testing.T) {
+		bridge, store := lidAddressTestStoreBridge(t, nil)
+		peer := watypes.NewJID("15551230004", watypes.DefaultUserServer)
+		convID := waConversationID(peer)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Pre-Upgrade Unmarked Literal Text",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+			ArchivedTS:     100,
+			SourcePlatform: "whatsapp",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		// Pre-upgrade rows have identical DB columns whether they came from literal
+		// "[Photo]" text or an unavailable media placeholder (MediaPlaceholder=false,
+		// LiteralText=false). Pinning main's unmarked-alias trade-off: a captionless
+		// same-ms/same-sender image deletes the unmarked row and keeps it archived.
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "whatsapp:preupgrade-literal-no-flag",
+			ConversationID: convID,
+			SenderName:     "Peer",
+			SenderNumber:   "+" + peer.User,
+			Body:           "[Photo]",
+			TimestampMS:    200,
+			Status:         "delivered",
+			SourcePlatform: "whatsapp",
+			SourceID:       "preupgrade-literal-no-flag",
+		}); err != nil {
+			t.Fatalf("UpsertMessage: %v", err)
+		}
+
+		bridge.handleMessage(&waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+				ID:            "captionless-image-200",
+				Timestamp:     time.UnixMilli(200),
+			},
+			Message: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Mimetype:      strPtr("image/jpeg"),
+					URL:           strPtr("https://cdn.example.test/image"),
+					DirectPath:    strPtr("/mms/image"),
+					MediaKey:      []byte{0x01, 0x02},
+					FileEncSHA256: []byte{0x03, 0x04},
+					FileSHA256:    []byte{0x05, 0x06},
+					FileLength:    uint64Ptr(9),
+				},
+			},
+		})
+		if oldLit, err := store.GetMessageByID("whatsapp:preupgrade-literal-no-flag"); err != nil || oldLit != nil {
+			t.Fatalf("unmarked pre-upgrade literal row still present: %+v, err=%v", oldLit, err)
+		}
+		if img, err := store.GetMessageByID("whatsapp:captionless-image-200"); err != nil || img == nil || img.MediaID == "" {
+			t.Fatalf("captionless image row = %+v, err=%v; want stored media", img, err)
+		}
+		if convo, err := store.GetConversation(convID); err != nil || convo.Tab != db.TabArchive {
+			t.Fatalf("after unmarked same-ms image convo = %+v, err=%v; want TabArchive", convo, err)
+		}
+	})
+}
+
+func TestHandleMessageAndUpsertGroupConversationWithIngressPreservesRecency(t *testing.T) {
+	const msgTSMS = int64(1700000000000)
+	group := watypes.NewJID("120363099988877766", watypes.GroupServer)
+	peer := watypes.NewJID("15551239999", watypes.DefaultUserServer)
+	convID := waConversationID(group)
+
+	for iter := 0; iter < 8; iter++ {
+		bridge, store := lidAddressTestStoreBridge(t, nil)
+		id := watypes.MessageID("group-race-" + string(rune('a'+iter)))
+		evt := &waevents.Message{
+			Info: watypes.MessageInfo{
+				MessageSource: watypes.MessageSource{Chat: group, Sender: peer, IsGroup: true},
+				ID:            id,
+				PushName:      "Peer",
+				Timestamp:     time.UnixMilli(msgTSMS),
+			},
+			Message: &waE2E.Message{Conversation: strPtr("hello group")},
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			bridge.handleMessage(evt)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, _ = bridge.upsertGroupConversationWithIngress(group, "Weekend Plans", groupUpsertOptions{
+				subjectMode:     subjectModeHistory,
+				createIfMissing: true,
+			}, 0)
+		}()
+		close(start)
+		wg.Wait()
+
+		convo, err := store.GetConversation(convID)
+		if err != nil || convo == nil {
+			t.Fatalf("iter %d GetConversation(): (%+v, %v)", iter, convo, err)
+		}
+		if convo.LastMessageTS != msgTSMS || convo.LastMessageUS != msgTSMS*1000 {
+			t.Fatalf("iter %d lost recency after concurrent group upsert: LastMessageTS=%d LastMessageUS=%d, want %d/%d", iter, convo.LastMessageTS, convo.LastMessageUS, msgTSMS, msgTSMS*1000)
+		}
 	}
 }

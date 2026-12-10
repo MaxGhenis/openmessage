@@ -166,12 +166,17 @@ func (s *Store) RepairLegacyArtifacts() (LegacyRepairReport, error) {
 		if _, err := tx.Exec(`
 			UPDATE conversations
 			SET last_message_ts = COALESCE((
-				SELECT MAX(timestamp_ms)
-				FROM messages
-				WHERE conversation_id = ?
-			), 0)
+					SELECT MAX(timestamp_ms)
+					FROM messages
+					WHERE conversation_id = ?
+				), 0),
+				last_message_us = COALESCE((
+					SELECT MAX(CASE WHEN timestamp_us > 0 THEN timestamp_us ELSE timestamp_ms * 1000 END)
+					FROM messages
+					WHERE conversation_id = ?
+				), 0)
 			WHERE conversation_id = ?
-		`, conversationID, conversationID); err != nil {
+		`, conversationID, conversationID, conversationID); err != nil {
 			return report, err
 		}
 	}

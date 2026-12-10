@@ -396,3 +396,73 @@ func drainQuoteDiffWorker(t *testing.T, worker *ingest.Worker, messages *sqlite.
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestSignalCaptureResolvesQuoteAuthorForReplyRefAndEdit(t *testing.T) {
+	restore := signallive.SetSignalRPCForTest(func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("signal daemon is not available in this test")
+	})
+	t.Cleanup(restore)
+
+	contacts := map[string]string{quoteDiffKnownACI: quoteDiffKnownE164}
+	dir := t.TempDir()
+	legacy := openQuoteDiffLegacy(t, filepath.Join(dir, "legacy.sqlite3"))
+	emptyLegacy := openQuoteDiffLegacy(t, filepath.Join(dir, "empty-legacy.sqlite3"))
+	v2Store, messages, sink, worker := openQuoteDiffV2(t, filepath.Join(dir, "v2.sqlite3"))
+
+	quotedTS := int64(1_700_000_000_123)
+	replyTS := int64(1_700_000_005_000)
+	quotedLine := []byte(`{"account":"` + quoteDiffAccount + `","envelope":{"sourceServiceId":"` + quoteDiffKnownACI + `","sourceName":"Known ACI","timestamp":1700000000123,"dataMessage":{"timestamp":1700000000123,"groupInfo":{"groupId":"` + quoteDiffGroupID + `","type":"DELIVER"},"message":"quoted original"}}}`)
+	replyLine := []byte(`{"account":"` + quoteDiffAccount + `","envelope":{"sourceNumber":"` + quoteDiffAccount + `","timestamp":1700000005000,"syncMessage":{"sentMessage":{"timestamp":1700000005000,"groupInfo":{"groupId":"` + quoteDiffGroupID + `","type":"DELIVER"},"message":"my reply","quote":{"timestamp":1700000000123,"author":"` + quoteDiffKnownACI + `","authorAci":"` + quoteDiffKnownACI + `","text":"quoted original"}}}}}`)
+
+	for i, item := range []struct {
+		line []byte
+		ts   int64
+	}{
+		{quotedLine, quotedTS},
+		{replyLine, replyTS},
+	} {
+		captured, processed, err := signallive.CaptureAndProcessReceiveLineForTest(
+			legacy, t.TempDir(), contacts, quoteDiffAccount, item.line,
+		)
+		if err != nil || !processed {
+			t.Fatalf("capture[%d] = (%v, %v)", i, processed, err)
+		}
+		record, ephemeral, err := ingest.BuildSignalIngressWithOptions(
+			quoteDiffAccountID, 1, captured.Account, captured.Line,
+			captured.ResolvedSource, captured.ResolvedDestination,
+			ingest.SignalIngressOptions{ResolvedQuoteAuthor: captured.ResolvedQuoteAuthor},
+			time.UnixMilli(item.ts),
+		)
+		if err != nil || record == nil || ephemeral != nil {
+			t.Fatalf("BuildSignalIngressWithOptions[%d] = (%v, %v, %v)", i, record, ephemeral, err)
+		}
+		if err := sink.AppendIngress(context.Background(), *record); err != nil {
+			t.Fatalf("AppendIngress[%d]: %v", i, err)
+		}
+	}
+	drainQuoteDiffWorker(t, worker, messages)
+
+	v2Conv, err := v2Store.GetConversationByRemote(quoteDiffAccountID, "signal-group:"+quoteDiffGroupID)
+	if err != nil {
+		t.Fatalf("GetConversationByRemote(): %v", err)
+	}
+	replyMsg, err := messages.GetMessageByRemote(context.Background(), quoteDiffAccountID, v2Conv.ConversationID, "1700000005000")
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(reply): %v", err)
+	}
+	ref, err := messaging.ResolveReplyRef(context.Background(), v2Store, replyMsg)
+	if err != nil {
+		t.Fatalf("ResolveReplyRef(): %v", err)
+	}
+	if ref == nil || ref.SentAt.IsZero() {
+		t.Fatalf("ResolveReplyRef() = %+v, want described quote ref (SentAt != 0)", ref)
+	}
+	args, err := signallive.ReplyQuoteArgsForTest(emptyLegacy, contacts, quoteDiffAccount, signaladapter.ReplyTarget(ref))
+	if err != nil {
+		t.Fatalf("ReplyQuoteArgsForTest(): %v", err)
+	}
+	wantArgs := []string{"--quote-timestamp", "1700000000123", "--quote-author", quoteDiffKnownE164, "--quote-message", "quoted original"}
+	if !slices.Equal(args, wantArgs) {
+		t.Fatalf("quote args = %q, want %q", args, wantArgs)
+	}
+}

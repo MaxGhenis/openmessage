@@ -17,6 +17,149 @@ import (
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
+func TestSnapshotAndLiveUnarchiveEdgeCases(t *testing.T) {
+	// Verify BuildConversationSnapshot FolderStatusKnown & RestrictedFolder classification.
+	snapUnknown, _ := BuildConversationSnapshot(&gmproto.Conversation{
+		ConversationID:       "c-unknown",
+		Status:               gmproto.ConversationStatus_UNKNOWN_CONVERSATION_STATUS,
+		LastMessageTimestamp: 100 * 1000,
+	}, "live")
+	if snapUnknown.FolderStatusKnown {
+		t.Fatalf("expected UNKNOWN status snapshot FolderStatusKnown=false")
+	}
+	snapKeep, _ := BuildConversationSnapshot(&gmproto.Conversation{
+		ConversationID:       "c-keep",
+		Status:               gmproto.ConversationStatus_KEEP_ARCHIVED,
+		LastMessageTimestamp: 100 * 1000,
+	}, "live")
+	if !snapKeep.FolderStatusKnown || !snapKeep.KeepArchived || snapKeep.RestrictedFolder {
+		t.Fatalf("KEEP_ARCHIVED snapshot = %+v, want FolderStatusKnown=true KeepArchived=true RestrictedFolder=false", snapKeep)
+	}
+	snapSpam, _ := BuildConversationSnapshot(&gmproto.Conversation{
+		ConversationID:       "c-spam",
+		Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+		LastMessageTimestamp: 100 * 1000,
+	}, "live")
+	if !snapSpam.FolderStatusKnown || !snapSpam.KeepArchived || !snapSpam.RestrictedFolder {
+		t.Fatalf("SPAM_FOLDER snapshot = %+v, want FolderStatusKnown=true KeepArchived=true RestrictedFolder=true", snapSpam)
+	}
+
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Stale and UNKNOWN status snapshots must preserve Spam/RestrictedFolder lock.
+	handler.handleConversation(&gmproto.Conversation{
+		ConversationID:       "spam-live",
+		Name:                 "Spam",
+		Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+		LastMessageTimestamp: 200 * 1000,
+	})
+	handler.handleConversation(&gmproto.Conversation{
+		ConversationID:       "spam-live",
+		Name:                 "Spam",
+		Status:               gmproto.ConversationStatus_ACTIVE,
+		LastMessageTimestamp: 150 * 1000, // stale
+	})
+	handler.handleConversation(&gmproto.Conversation{
+		ConversationID:       "spam-live",
+		Name:                 "Spam",
+		Status:               gmproto.ConversationStatus_UNKNOWN_CONVERSATION_STATUS,
+		LastMessageTimestamp: 300 * 1000, // status omitted
+	})
+	if got, _ := store.GetConversation("spam-live"); !got.RestrictedFolder || !got.KeepArchived || got.Tab != db.TabArchive {
+		t.Fatalf("spam-live after stale/unknown ACTIVE = %+v", got)
+	}
+
+	// Frame 1 "Image from phone" (Type=3) keeps archived; Frame 2 hydrated MMS unarchives; unresolved tapback keeps archived.
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "mms-arch",
+		Name:           "Archived",
+		LastMessageTS:  100,
+		Tab:            db.TabArchive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler.handleMessage(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "mms-pending-1",
+			ConversationID: "mms-arch",
+			Timestamp:      200 * 1000,
+			Type:           3,
+			SenderParticipant: &gmproto.Participant{
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551112222"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "Image from phone"},
+				},
+			}},
+		},
+	})
+	if got, _ := store.GetConversation("mms-arch"); got.Tab != db.TabArchive || got.QualifyingActivityTS != 0 {
+		t.Fatalf("after Frame 1 Image from phone = %+v, want TabArchive QualifyingActivityTS=0", got)
+	}
+	handler.handleMessage(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "mms-pending-1",
+			ConversationID: "mms-arch",
+			Timestamp:      200 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551112222"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MediaID:  "media-1",
+						MimeType: "image/jpeg",
+					},
+				},
+			}},
+		},
+	})
+	if got, _ := store.GetConversation("mms-arch"); got.Tab != db.TabInbox || got.QualifyingActivityTS != 200 {
+		t.Fatalf("after Frame 2 hydration = %+v, want TabInbox QualifyingActivityTS=200", got)
+	}
+
+	if err := store.SetConversationTab("mms-arch", db.TabArchive); err != nil {
+		t.Fatal(err)
+	}
+	handler.handleMessage(&libgm.WrappedMessage{
+		IsOld: false,
+		Message: &gmproto.Message{
+			MessageID:      "tap-unresolved-live",
+			ConversationID: "mms-arch",
+			Timestamp:      300 * 1000,
+			SenderParticipant: &gmproto.Participant{
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551112222"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: `Loved "nonexistent target"`},
+				},
+			}},
+		},
+	})
+	if got, _ := store.GetConversation("mms-arch"); got.Tab != db.TabArchive || got.QualifyingActivityTS != 200 {
+		t.Fatalf("after unresolved live tapback = %+v, want TabArchive QualifyingActivityTS=200", got)
+	}
+	if tapMsg, _ := store.GetMessageByID("tap-unresolved-live"); tapMsg == nil {
+		t.Fatal("expected unresolved live tapback stored as fallback message")
+	}
+}
+
 func TestHandleMessage_RemovesOnlyMatchingTmpPlaceholder(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {
@@ -556,6 +699,377 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	}
 	if !got.typing {
 		t.Fatal("typing = false, want true")
+	}
+}
+
+func TestHandleMessageAndConversationUnarchiveBehavior(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	customTab, err := store.CreateTab("Keep")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	handler := &EventHandler{Store: store, Logger: zerolog.Nop()}
+
+	seedArchived := func(convID, msgID string, ts int64) {
+		t.Helper()
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           convID,
+			LastMessageTS:  ts,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed conv %s: %v", convID, err)
+		}
+		if msgID != "" {
+			if err := store.UpsertMessage(&db.Message{
+				MessageID:      msgID,
+				ConversationID: convID,
+				Body:           "seed",
+				TimestampMS:    ts,
+				Status:         "OUTGOING_SENDING",
+				IsFromMe:       true,
+			}); err != nil {
+				t.Fatalf("seed msg %s: %v", msgID, err)
+			}
+		}
+		if err := store.SetConversationTab(convID, db.TabArchive); err != nil {
+			t.Fatalf("archive %s: %v", convID, err)
+		}
+	}
+
+	incomingGM := func(msgID, convID, body string, tsMS int64) *gmproto.Message {
+		return &gmproto.Message{
+			MessageID:      msgID,
+			ConversationID: convID,
+			Timestamp:      tsMS * 1000,
+			SenderParticipant: &gmproto.Participant{
+				IsMe:     false,
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: body},
+				},
+			}},
+		}
+	}
+
+	t.Run("old replay, status update, empty stub, tapback, and tmp echo keep archived", func(t *testing.T) {
+		seedArchived("c-stay", "tmp_local_1", 1000)
+
+		// 1) IsOld replay
+		handler.Handle(&libgm.WrappedMessage{
+			IsOld:   true,
+			Message: incomingGM("m-old", "c-stay", "old replay", 2000),
+		})
+		// 2) Empty stub
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "m-stub",
+				ConversationID: "c-stay",
+				Timestamp:      2000 * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			},
+		})
+		// 3) Tapback reaction
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-tapback", "c-stay", `Loved "seed"`, 2000),
+		})
+		// 4) Echo of local tmp_ send
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "m-echo",
+				TmpID:          "tmp_local_1",
+				ConversationID: "c-stay",
+				Timestamp:      2000 * 1000,
+				SenderParticipant: &gmproto.Participant{
+					IsMe: true,
+				},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: "seed"},
+					},
+				}},
+			},
+		})
+		// 5) Status update on existing message
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "m-echo",
+				ConversationID: "c-stay",
+				Timestamp:      2000 * 1000,
+				SenderParticipant: &gmproto.Participant{
+					IsMe: true,
+				},
+				MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DELIVERED},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: "seed"},
+					},
+				}},
+			},
+		})
+		// 6) Non-conversational TOMBSTONE and deleted message frames keep archived.
+		for _, tc := range []struct {
+			id     string
+			status gmproto.MessageStatusType
+			body   string
+		}{
+			{"m-tombstone", gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT, "Switched to SMS/MMS"},
+			{"m-tombstone-prefixed", gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PARTICIPANT_REMOVED_FROM_GROUP, "Participant removed"},
+			{"m-deleted", gmproto.MessageStatusType_MESSAGE_DELETED, "Deleted message"},
+			{"m-incoming-deleted", gmproto.MessageStatusType_INCOMING_DELETED, "Deleted incoming message"},
+			{"m-outgoing-deleted", gmproto.MessageStatusType_OUTGOING_DELETED, "Deleted outgoing message"},
+		} {
+			m := incomingGM(tc.id, "c-stay", tc.body, 2500)
+			m.MessageStatus = &gmproto.MessageStatus{Status: tc.status}
+			handler.Handle(&libgm.WrappedMessage{Message: m})
+		}
+		// 7) Remote KEEP_ARCHIVED / ARCHIVED conversation snapshot
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-stay",
+			Name:                 "c-stay",
+			LastMessageTimestamp: 3000 * 1000,
+			Status:               gmproto.ConversationStatus_KEEP_ARCHIVED,
+		})
+		// 7) Locally archived ACTIVE conversation receiving snapshot alone (or tapback/stub) stays archived.
+		seedArchived("c-local-active", "", 1000)
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-local-active",
+			Name:                 "c-local-active",
+			LastMessageTimestamp: 3000 * 1000,
+			Status:               gmproto.ConversationStatus_ACTIVE,
+		})
+
+		got, err := store.GetConversation("c-stay")
+		if err != nil {
+			t.Fatalf("get c-stay: %v", err)
+		}
+		if got.Tab != db.TabArchive {
+			t.Fatalf("c-stay tab = %q, want %q", got.Tab, db.TabArchive)
+		}
+		if localGot, err := store.GetConversation("c-local-active"); err != nil || localGot.Tab != db.TabArchive {
+			t.Fatalf("c-local-active tab = %q (err=%v), want %q", localGot.Tab, err, db.TabArchive)
+		}
+	})
+
+	t.Run("SPAM_FOLDER and KEEP_ARCHIVED suppress unarchive in both event orders", func(t *testing.T) {
+		// Order A: Conversation snapshot inserts directly as SPAM_FOLDER, then live message arrives.
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-spam-first",
+			Name:                 "Spammer",
+			LastMessageTimestamp: 1000 * 1000,
+			Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+		})
+		if got, err := store.GetConversation("c-spam-first"); err != nil || got.Tab != db.TabArchive || !got.KeepArchived {
+			t.Fatalf("inserted spam conv = %+v, err=%v; want TabArchive keep=true", got, err)
+		}
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-spam-1", "c-spam-first", "Free prize", 2000),
+		})
+		if got, _ := store.GetConversation("c-spam-first"); got.Tab != db.TabArchive {
+			t.Fatalf("spam message unarchived c-spam-first: tab = %q", got.Tab)
+		}
+
+		// Order B: Pre-archived thread gets live message before KEEP_ARCHIVED / SPAM_FOLDER snapshot.
+		seedArchived("c-spam-race", "", 1000)
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-spam-2", "c-spam-race", "Spam arrives first", 2000),
+		})
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-spam-race",
+			Name:                 "Spammer 2",
+			LastMessageTimestamp: 2000 * 1000,
+			Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+		})
+		if got, _ := store.GetConversation("c-spam-race"); got.Tab != db.TabArchive || !got.KeepArchived {
+			t.Fatalf("out-of-order spam conv = %+v, want TabArchive keep=true", got)
+		}
+	})
+
+	t.Run("two-phase Google media placeholder keeps archived on Frame 1 and unarchives on Frame 2", func(t *testing.T) {
+		seedArchived("c-media-2phase", "", 1000)
+
+		// Frame 1: contentless INCOMING_AUTO_DOWNLOADING placeholder.
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "m-mms-1",
+				ConversationID: "c-media-2phase",
+				Timestamp:      2000 * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_AUTO_DOWNLOADING},
+				SenderParticipant: &gmproto.Participant{
+					FullName: "Alice",
+					ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+				},
+			},
+		})
+		if got, _ := store.GetConversation("c-media-2phase"); got.Tab != db.TabArchive {
+			t.Fatalf("frame 1 pending placeholder tab = %q, want %q", got.Tab, db.TabArchive)
+		}
+
+		// Frame 2: same MessageID arrives hydrated with media.
+		handler.Handle(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "m-mms-1",
+				ConversationID: "c-media-2phase",
+				Timestamp:      2000 * 1000,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+				SenderParticipant: &gmproto.Participant{
+					FullName: "Alice",
+					ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+				},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MediaContent{
+						MediaContent: &gmproto.MediaContent{
+							MediaID:       "mms-media-1",
+							MimeType:      "image/jpeg",
+							DecryptionKey: []byte{0x01, 0x02},
+						},
+					},
+				}},
+			},
+		})
+		if got, _ := store.GetConversation("c-media-2phase"); got.Tab != db.TabInbox {
+			t.Fatalf("frame 2 hydrated media tab = %q, want %q", got.Tab, db.TabInbox)
+		}
+	})
+
+	t.Run("live incoming message unarchives even when snapshot ran first", func(t *testing.T) {
+		seedArchived("c-unarch-snap-first", "", 1000)
+
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-unarch-snap-first",
+			Name:                 "75226",
+			LastMessageTimestamp: 2000 * 1000,
+			Unread:               true,
+			Status:               gmproto.ConversationStatus_ACTIVE,
+		})
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-otp", "c-unarch-snap-first", "Your code is 840711", 2000),
+		})
+		got, err := store.GetConversation("c-unarch-snap-first")
+		if err != nil {
+			t.Fatalf("get conv: %v", err)
+		}
+		if got.Tab != db.TabInbox {
+			t.Fatalf("tab = %q, want %q", got.Tab, db.TabInbox)
+		}
+	})
+
+	t.Run("live incoming message without snapshot unarchives", func(t *testing.T) {
+		seedArchived("c-unarch-msg-only", "", 1000)
+
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-live", "c-unarch-msg-only", "New SMS", 2000),
+		})
+		got, err := store.GetConversation("c-unarch-msg-only")
+		if err != nil {
+			t.Fatalf("get conv: %v", err)
+		}
+		if got.Tab != db.TabInbox {
+			t.Fatalf("tab = %q, want %q", got.Tab, db.TabInbox)
+		}
+	})
+
+	t.Run("live incoming message preserves custom tabs", func(t *testing.T) {
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-custom",
+			Name:           "Custom",
+			LastMessageTS:  1000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("seed c-custom: %v", err)
+		}
+		if err := store.SetConversationTab("c-custom", customTab.TabID); err != nil {
+			t.Fatalf("set custom tab: %v", err)
+		}
+		handler.Handle(&gmproto.Conversation{
+			ConversationID:       "c-custom",
+			Name:                 "Custom",
+			LastMessageTimestamp: 2000 * 1000,
+			Unread:               true,
+			Status:               gmproto.ConversationStatus_ACTIVE,
+		})
+		handler.Handle(&libgm.WrappedMessage{
+			Message: incomingGM("m-custom", "c-custom", "Hello", 2000),
+		})
+		got, err := store.GetConversation("c-custom")
+		if err != nil {
+			t.Fatalf("get c-custom: %v", err)
+		}
+		if got.Tab != customTab.TabID {
+			t.Fatalf("custom tab = %q, want %q", got.Tab, customTab.TabID)
+		}
+	})
+}
+
+func TestColdGoogleSnapshotPreservesMicrosecondWatermark(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	incomingUS := func(id, convID, body string, tsUS int64) *gmproto.Message {
+		return &gmproto.Message{
+			MessageID:      id,
+			ConversationID: convID,
+			Timestamp:      tsUS,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			SenderParticipant: &gmproto.Participant{
+				FullName: "Alice",
+				ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: body},
+				},
+			}},
+		}
+	}
+
+	// Cold snapshot at 200500us (200ms + 500us) in archive before messages are fetched.
+	handler.Handle(&gmproto.Conversation{
+		ConversationID:       "cold-us",
+		Name:                 "Cold Microsecond",
+		LastMessageTimestamp: 200500,
+		Status:               gmproto.ConversationStatus_ARCHIVED,
+	})
+	convo, err := store.GetConversation("cold-us")
+	if err != nil {
+		t.Fatalf("GetConversation(cold-us): %v", err)
+	}
+	if convo.Tab != db.TabArchive || convo.LastMessageTS != 200 || convo.LastMessageUS != 200500 || convo.ArchivedUS != 200500 {
+		t.Fatalf("cold-us = %+v, want TabArchive LastMessageTS=200 LastMessageUS=200500 ArchivedUS=200500", convo)
+	}
+
+	// Earlier message within the same millisecond (200100us < 200500us) must stay archived even on IsOld=false.
+	handler.Handle(&libgm.WrappedMessage{
+		IsOld:   false,
+		Message: incomingUS("m-200100", "cold-us", "older same ms", 200100),
+	})
+	if got, _ := store.GetConversation("cold-us"); got.Tab != db.TabArchive {
+		t.Fatalf("after older same-ms message tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+
+	// Newer message within the same millisecond (200900us > 200500us) must unarchive.
+	handler.Handle(&libgm.WrappedMessage{
+		IsOld:   false,
+		Message: incomingUS("m-200900", "cold-us", "newer same ms", 200900),
+	})
+	if got, _ := store.GetConversation("cold-us"); got.Tab != db.TabInbox || got.QualifyingActivityUS != 200900 || got.LastMessageUS != 200900 {
+		t.Fatalf("after newer same-ms message convo = %+v, want TabInbox QualifyingActivityUS=200900 LastMessageUS=200900", got)
 	}
 }
 

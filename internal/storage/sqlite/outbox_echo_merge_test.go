@@ -13,6 +13,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -1461,5 +1462,111 @@ func recordEchoMergeWriteCoverage(coverage map[string]int, scenario echoMergeWri
 	}
 	if len(scenario.After) > 0 {
 		coverage["delta: writes after the merge"]++
+	}
+}
+
+func TestOutboxRepointRewritesStaleReplyToRemoteID(t *testing.T) {
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, repository := openOutboxTestRepository(t, clock.Now)
+	seedEchoMergeGraph(t, store)
+	ctx := context.Background()
+
+	parent := outboxTestItem("parent-before-id")
+	mustEnqueueOutgoingOutbox(t, repository, parent, "parent text")
+	repoint := echoMergePaths()[0].prepare(t, repository, clock.Now(), parent, echoMergeRealID)
+
+	reply := outboxTestItem("reply-while-pending")
+	replyMsg := outboxTestOutgoingMessage(reply, "reply text")
+	pendingParentID := parent.TransportRequestID
+	replyMsg.ReplyToRemoteID = &pendingParentID
+	if _, _, err := repository.EnqueueOutgoingMessage(ctx, reply, replyMsg); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(reply): %v", err)
+	}
+
+	clock.Set(echoMergeRepointMS)
+	if err := repoint(); err != nil {
+		t.Fatalf("Confirm(parent): %v", err)
+	}
+
+	msgRepo := mustMessageRepository(t, store, echoMergeRepointMS)
+	gotReply, err := msgRepo.GetMessage(ctx, reply.LocalMessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(reply): %v", err)
+	}
+	if gotReply.ReplyToRemoteID == nil || *gotReply.ReplyToRemoteID != echoMergeRealID {
+		t.Fatalf("reply ReplyToRemoteID = %v, want %q", gotReply.ReplyToRemoteID, echoMergeRealID)
+	}
+
+	// Replaying a processed inbox row (and a second inbox row) with the real parent ID succeeds without conflict.
+	realParentID := echoMergeRealID
+	for i := 1; i <= 2; i++ {
+		echoInbox := messageTestInbox(
+			fmt.Sprintf("inbox-reply-echo-%d", i),
+			"account-a",
+			fmt.Sprintf("event-reply-echo-%d", i),
+			[]byte(fmt.Sprintf("reply echo %d", i)),
+		)
+		if _, err := msgRepo.AppendInbox(ctx, echoInbox); err != nil {
+			t.Fatalf("AppendInbox(%d): %v", i, err)
+		}
+		projection := MessageProjection{
+			InboxID: echoInbox.InboxID,
+			Message: Message{
+				MessageID:       fmt.Sprintf("msg-reply-echo-discarded-%d", i),
+				ConversationID:  reply.ConversationID,
+				AccountID:       reply.AccountID,
+				RemoteMessageID: reply.TransportRequestID,
+				Direction:       MessageDirectionOutgoing,
+				Body:            "reply text",
+				ReplyToRemoteID: &realParentID,
+				State:           MessageStateActive,
+				OccurredAtMS:    outboxTestTimeMS,
+			},
+		}
+		if err := msgRepo.ProjectMessage(ctx, projection); err != nil {
+			t.Fatalf("ProjectMessage(reply echo %d): %v", i, err)
+		}
+		if i == 1 {
+			if err := msgRepo.ProjectMessage(ctx, projection); err != nil {
+				t.Fatalf("ProjectMessage(replay processed inbox %d): %v", i, err)
+			}
+		}
+	}
+	gotReplyAfterEcho, err := msgRepo.GetMessage(ctx, reply.LocalMessageID)
+	if err != nil || gotReplyAfterEcho.ReplyToRemoteID == nil || *gotReplyAfterEcho.ReplyToRemoteID != echoMergeRealID {
+		t.Fatalf("reply after repeated echo = %+v (err=%v), want ReplyToRemoteID=%q", gotReplyAfterEcho, err, echoMergeRealID)
+	}
+}
+
+func TestEnqueueOutgoingMessageResolvesParentRemoteIDInTransaction(t *testing.T) {
+	ctx := context.Background()
+	clock := newOutboxTestClock(outboxTestTimeMS)
+	store, outbox := openOutboxTestRepository(t, clock.Now)
+	seedEchoMergeGraph(t, store)
+
+	parent := outboxTestItem("parent-race")
+	mustEnqueueOutgoingOutbox(t, outbox, parent, "parent")
+	repoint := echoMergePaths()[0].prepare(t, outbox, clock.Now(), parent, echoMergeRealID)
+	clock.Set(echoMergeRepointMS)
+	if err := repoint(); err != nil {
+		t.Fatalf("Confirm(parent): %v", err)
+	}
+
+	reply := outboxTestItem("reply-race")
+	reply.ReplyToMessageID = parent.LocalMessageID
+	replyMsg := outboxTestOutgoingMessage(reply, "reply")
+	staleRequestID := parent.TransportRequestID
+	replyMsg.ReplyToRemoteID = &staleRequestID
+	if _, _, err := outbox.EnqueueOutgoingMessage(ctx, reply, replyMsg); err != nil {
+		t.Fatalf("EnqueueOutgoingMessage(reply): %v", err)
+	}
+
+	msgRepo := mustMessageRepository(t, store, echoMergeRepointMS)
+	storedReply, err := msgRepo.GetMessage(ctx, reply.LocalMessageID)
+	if err != nil {
+		t.Fatalf("GetMessage(reply): %v", err)
+	}
+	if storedReply.ReplyToRemoteID == nil || *storedReply.ReplyToRemoteID != echoMergeRealID {
+		t.Fatalf("storedReply.ReplyToRemoteID = %v, want %q", storedReply.ReplyToRemoteID, echoMergeRealID)
 	}
 }

@@ -451,4 +451,30 @@ func TestLegacyFailureOnAnUncommittedDeliveryIsRetriedAndNotAcknowledged(t *test
 			t.Fatalf("legacy store after the redelivery = %+v, %v; want the failed write retried", stored, err)
 		}
 	})
+
+	t.Run("legacy-only and non-durable failed writes are nacked", func(t *testing.T) {
+		for _, withNonDurableObserver := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "messages.db")
+			store, err := db.New(path)
+			if err != nil {
+				t.Fatalf("db.New(): %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+			if err != nil {
+				t.Fatalf("open raw store: %v", err)
+			}
+			t.Cleanup(func() { _ = raw.Close() })
+			if _, err := raw.Exec(`CREATE TRIGGER fail_msg_nack BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'injected write failure'); END`); err != nil {
+				t.Fatalf("create trigger: %v", err)
+			}
+			bridge := &Bridge{store: store}
+			if withNonDurableObserver {
+				bridge.ObserveIngress(func(IngressFrame) error { return nil }, false)
+			}
+			if bridge.handleClientEvent(nil, 0, event) {
+				t.Fatalf("withNonDurableObserver=%v: handleClientEvent acked message despite failed legacy write", withNonDurableObserver)
+			}
+		}
+	})
 }

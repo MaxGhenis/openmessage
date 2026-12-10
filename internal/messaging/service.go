@@ -236,6 +236,7 @@ func (s *MessageService) SendText(
 		Operation:          textOperation,
 		LocalMessageID:     localMessageID,
 		TransportRequestID: requestID,
+		ReplyToMessageID:   cmd.ReplyToMessageID,
 		ScheduledFor:       scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
@@ -363,6 +364,7 @@ func (s *MessageService) SendMedia(
 		Operation:          mediaOperation,
 		LocalMessageID:     localMessageID,
 		TransportRequestID: requestID,
+		ReplyToMessageID:   cmd.ReplyToMessageID,
 		ScheduledFor:       scheduledFor,
 	}, sqlite.Message{
 		MessageID:       localMessageID,
@@ -866,14 +868,29 @@ func (s *MessageService) SendAgain(
 		State:           sqlite.MessageStateActive,
 		OccurredAtMS:    now.UnixMilli(),
 	}
-	replyToRemoteID := stringValue(message.ReplyToRemoteID)
+	if replyRemoteID := stringValue(message.ReplyToRemoteID); replyRemoteID != "" {
+		replyTarget, found, err := s.replyTarget(ctx, sqlite.OutboxItem{
+			AccountID:      item.AccountID,
+			ConversationID: item.ConversationID,
+		}, replyRemoteID)
+		if err != nil {
+			return Submission{}, fmt.Errorf("send again: read reply target: %w", err)
+		}
+		if found {
+			newItem.ReplyToMessageID = replyTarget.MessageID
+			resolvedRemoteID := replyTarget.RemoteMessageID
+			newMessage.ReplyToRemoteID = &resolvedRemoteID
+		}
+	}
 
 	var resent sqlite.OutboxItem
 	var disposition sqlite.EnqueueDisposition
 	switch item.Kind {
 	case sqlite.OutboxKindText:
 		newItem.Operation = textOperation
-		newItem.PayloadHash, err = textPayloadHash(message.Body, replyToRemoteID)
+		// Hash the immutable predecessor outbox ID rather than the mutable
+		// reply_to_remote_id so a same-key retry after a parent echo never conflicts.
+		newItem.PayloadHash, err = textPayloadHash(message.Body, item.OutboxID)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send again: hash text payload: %w", err)
 		}
@@ -890,7 +907,7 @@ func (s *MessageService) SendAgain(
 			attachment.MIME,
 			attachment.Filename,
 			message.Body,
-			replyToRemoteID,
+			item.OutboxID,
 		)
 		if err != nil {
 			return Submission{}, fmt.Errorf("send again: hash media payload: %w", err)
@@ -945,6 +962,9 @@ func (s *MessageService) ObserveTransportEcho(
 		if strings.TrimSpace(check.value) == "" {
 			return "", fmt.Errorf("%w: %s is empty", ErrInvalidCommand, check.name)
 		}
+	}
+	if bridge.IsFailedSendStatus(echo.Status) {
+		return EchoNoop, nil
 	}
 
 	req := sqlite.ReconcileRequest{
@@ -1392,6 +1412,9 @@ func isDisplacedRemoteConversationID(remoteID string) bool {
 func mapEnqueueError(op string, err error) error {
 	if errors.Is(err, sqlite.ErrDisplacedConversation) {
 		return fmt.Errorf("%w: %s: %w", ErrInvalidState, op, err)
+	}
+	if errors.Is(err, sqlite.ErrInvalidMessage) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidCommand, op, err)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }

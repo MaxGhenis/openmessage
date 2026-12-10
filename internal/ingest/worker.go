@@ -1948,7 +1948,7 @@ func (w *Worker) observeUncorrelatedEcho(
 	receivedAt time.Time,
 ) {
 	media := len(event.Attachments) > 0
-	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") {
+	if platform != bridge.PlatformGoogle || media == (strings.TrimSpace(event.Body) != "") || bridge.IsFailedSendStatus(event.Status) {
 		return
 	}
 	observer, ok := w.echoes.(UncorrelatedEchoObserver)
@@ -2016,6 +2016,7 @@ func (w *Worker) messageProjection(
 			AccountID:          accountID,
 			TransportRequestID: event.ClientRequestID,
 			RemoteMessageID:    remoteMessageID,
+			Status:             event.Status,
 		})
 		switch {
 		case err != nil:

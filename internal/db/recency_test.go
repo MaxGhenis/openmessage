@@ -122,3 +122,106 @@ func TestRepairContentlessRecency(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairContentlessRecencyResetsLastMessageUS(t *testing.T) {
+	store := newTestStore(t)
+	// Seed thread whose last_message_ts and last_message_us are held up by a
+	// contentless stub at t=500ms (500500us) above real content at t=100ms (100250us).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "spam-repair",
+		LastMessageTS:  500,
+		LastMessageUS:  500500,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-real",
+		ConversationID: "spam-repair",
+		Body:           "real message",
+		TimestampMS:    100,
+		TimestampUS:    100250,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(real): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-stub",
+		ConversationID: "spam-repair",
+		Body:           "",
+		TimestampMS:    500,
+		TimestampUS:    500500,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(stub): %v", err)
+	}
+
+	repaired, err := store.RepairContentlessRecency()
+	if err != nil || repaired != 1 {
+		t.Fatalf("RepairContentlessRecency() = (%d, %v), want (1, nil)", repaired, err)
+	}
+	got, err := store.GetConversation("spam-repair")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.LastMessageTS != 100 || got.LastMessageUS != 100250 {
+		t.Fatalf("after repair = %+v, want LastMessageTS=100 LastMessageUS=100250", got)
+	}
+
+	// A SPAM_FOLDER snapshot between repaired (100250us) and old (500500us) must
+	// not be skipped as stale.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-repair",
+		LastMessageTS:     200,
+		LastMessageUS:     200100,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("ApplyConversationSnapshot(SPAM_FOLDER): %v", err)
+	}
+	got, err = store.GetConversation("spam-repair")
+	if err != nil {
+		t.Fatalf("GetConversation(after spam snapshot): %v", err)
+	}
+	if got.Tab != TabArchive || !got.RestrictedFolder || !got.KeepArchived || got.LastMessageTS != 200 || got.LastMessageUS != 200100 {
+		t.Fatalf("after SPAM_FOLDER snapshot = %+v, want archived restricted folder at 200/200100", got)
+	}
+
+	// Same-ms sub-ms contentless tie: content at 100/100100, contentless at 100/100900.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "subms-tie",
+		LastMessageTS:  100,
+		LastMessageUS:  100900,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(subms-tie): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "subms-real",
+		ConversationID: "subms-tie",
+		Body:           "real",
+		TimestampMS:    100,
+		TimestampUS:    100100,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(subms-real): %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "subms-stub",
+		ConversationID: "subms-tie",
+		Body:           "",
+		TimestampMS:    100,
+		TimestampUS:    100900,
+	}); err != nil {
+		t.Fatalf("UpsertMessage(subms-stub): %v", err)
+	}
+	if repaired, err = store.RepairContentlessRecency(); err != nil || repaired != 1 {
+		t.Fatalf("RepairContentlessRecency(subms-tie) = (%d, %v), want (1, nil)", repaired, err)
+	}
+	submsGot, err := store.GetConversation("subms-tie")
+	if err != nil {
+		t.Fatalf("GetConversation(subms-tie): %v", err)
+	}
+	if submsGot.LastMessageUS != 100100 {
+		t.Fatalf("subms-tie LastMessageUS = %d, want 100100", submsGot.LastMessageUS)
+	}
+}

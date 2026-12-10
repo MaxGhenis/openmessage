@@ -10,7 +10,32 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, timestamp_us, media_placeholder, literal_text, pending_outgoing_sync`
+
+// messageSentinelColumns supplies typed placeholder literals matching messageColumns
+// for UNION ALL sentinel queries (kept in lockstep with messageScanDest).
+const messageSentinelColumns = `'', '', '', '', '', 0, '', 0, 0, '', '', '', '', '', '', '', '', 0, '', 0, 0, 0, 0, 0`
+
+func messageScanDest(m *Message) []any {
+	return []any{
+		&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body,
+		&m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID,
+		&m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID,
+		&m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel,
+		&m.Edited, &m.TimestampUS, &m.MediaPlaceholder, &m.LiteralText, &m.PendingOutgoingSync,
+	}
+}
+
+// MessageStoreOptions controls optional unarchive and recency behaviors when
+// persisting a message inside StoreMessageWithOptions.
+type MessageStoreOptions struct {
+	AllowUnarchive          bool
+	AdvanceRecency          bool
+	IgnoreExistingID        string
+	DisallowSameTSUnarchive bool  // When true, exact-timestamp ties against a non-zero watermark never unarchive.
+	MaxTieArchivedWallTS    int64 // When positive (backfill/reconcile), suppress equal-timestamp ties if user archived at or after this wall-clock time (or after recorded qualifying activity).
+	SkipQualifyingActivity  bool  // When true (e.g. WhatsApp pin/keep/poll-vote control frames), do not advance qualifying activity watermarks or unarchive.
+}
 
 var ErrMessageNotFound = errors.New("message not found")
 
@@ -76,6 +101,283 @@ func shouldTrackIngestSeq(m *Message) bool {
 	}
 	plat := strings.TrimSpace(m.SourcePlatform)
 	return plat == "" || plat == "sms"
+}
+
+// StoreMessageAndMaybeUnarchive atomically upserts m, updates the FTS index,
+// optionally advances conversation recency when m carries content, and—when
+// allowUnarchive is true and the stored message transitions from absent or
+// contentless to content-bearing (without matching ignoreExistingID)—moves
+// an archived conversation (keep_archived == 0) back to Recent (TabInbox).
+type sqlQuerier interface {
+	sqlRowQuerier
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+// StoreTx exposes store operations within a single SQLite transaction so
+// multi-step message and conversation updates commit atomically.
+type StoreTx struct {
+	s  *Store
+	tx *sql.Tx
+}
+
+// InTx runs fn within a single database transaction, rolling back on error or
+// panic and committing otherwise.
+func (s *Store) InTx(fn func(*StoreTx) error) error {
+	if fn == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(&StoreTx{s: s, tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (t *StoreTx) FindConversation(id string) (*Conversation, error) {
+	return getConversationTx(t.tx, id)
+}
+
+func (t *StoreTx) UpsertConversation(c *Conversation) error {
+	return upsertConversationTx(t.tx, c)
+}
+
+func (t *StoreTx) GetMessageByID(messageID string) (*Message, error) {
+	return getMessageByIDWith(t.tx, messageID)
+}
+
+func (t *StoreTx) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
+	return getMessagesByConversationWith(t.tx, conversationID, limit)
+}
+
+func (t *StoreTx) GetMessagesByConversationAtTimestamp(conversationID string, timestampMS int64, limit int) ([]*Message, error) {
+	return getMessagesByConversationAtTimestampWith(t.tx, conversationID, timestampMS, limit)
+}
+
+func (t *StoreTx) FindUnresolvedWhatsAppPlaceholderAliasForMessage(m *Message) (*Message, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return findUnresolvedWhatsAppPlaceholderAliasWith(t.tx, m.ConversationID, m.TimestampMS, m.Body, m.SourceID, true, m.IsFromMe, m.SenderNumber)
+}
+
+func (t *StoreTx) DeleteMessageByID(messageID string) error {
+	_, err := t.s.deleteMessages(t.tx, `message_id = ?`, messageID)
+	return err
+}
+
+func (t *StoreTx) UpsertMessage(m *Message) error {
+	return t.s.upsertMessageAndIndexTx(t.tx, m)
+}
+
+func (t *StoreTx) UnarchiveConversation(id string) (bool, error) {
+	return unarchiveConversationResultWith(t.tx, id)
+}
+
+func (t *StoreTx) UpdateMessageReactions(messageID, reactions string) error {
+	return updateMessageReactionsWith(t.tx, messageID, reactions)
+}
+
+func (t *StoreTx) StoreMessageAndMaybeUnarchive(m *Message, allowUnarchive, advanceRecency bool, ignoreExistingID string) (bool, error) {
+	return storeMessageAtomicTx(t.s, t.tx, m, MessageStoreOptions{
+		AllowUnarchive:   allowUnarchive,
+		AdvanceRecency:   advanceRecency,
+		IgnoreExistingID: ignoreExistingID,
+	})
+}
+
+// StoreMessageWithOptions atomically persists m inside t using opts.
+func (t *StoreTx) StoreMessageWithOptions(m *Message, opts MessageStoreOptions) (bool, error) {
+	return storeMessageAtomicTx(t.s, t.tx, m, opts)
+}
+
+// StoreMessageWithOptions atomically persists m using opts in one transaction.
+func (s *Store) StoreMessageWithOptions(m *Message, opts MessageStoreOptions) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	var unarchived bool
+	err := s.InTx(func(t *StoreTx) error {
+		var err error
+		unarchived, err = storeMessageAtomicTx(s, t.tx, m, opts)
+		return err
+	})
+	return unarchived, err
+}
+
+// It reports whether an archived conversation was unarchived.
+func (s *Store) StoreMessageAndMaybeUnarchive(m *Message, allowUnarchive, advanceRecency bool, ignoreExistingID string) (bool, error) {
+	return s.StoreMessageWithOptions(m, MessageStoreOptions{
+		AllowUnarchive:   allowUnarchive,
+		AdvanceRecency:   advanceRecency,
+		IgnoreExistingID: ignoreExistingID,
+	})
+}
+
+func effectiveTimestampUS(ms, us int64) int64 {
+	if us > 0 {
+		return us
+	}
+	return ms * 1000
+}
+
+func shouldUnarchiveOnMessageTx(tx *sql.Tx, m *Message, opts MessageStoreOptions, existingMsg *Message, extraIgnoreIDs ...string) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	qualifyingIncoming := !opts.SkipQualifyingActivity && MessageHasQualifyingContent(m)
+	allowUnarchive := opts.AllowUnarchive && !opts.SkipQualifyingActivity
+	if !allowUnarchive || !qualifyingIncoming {
+		return false, nil
+	}
+	hydratingPendingExisting := existingMsg != nil && !MessageHasQualifyingContent(existingMsg)
+	if existingMsg != nil && !hydratingPendingExisting {
+		return false, nil
+	}
+	if m.IsFromMe {
+		for _, id := range append([]string{opts.IgnoreExistingID}, extraIgnoreIDs...) {
+			id = strings.TrimSpace(id)
+			if id == "" || id == m.MessageID {
+				continue
+			}
+			tmpMsg, err := getMessageByIDWith(tx, id)
+			if err != nil {
+				return false, err
+			}
+			if tmpMsg != nil {
+				return false, nil
+			}
+		}
+	}
+	conv, err := getConversationTx(tx, m.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	if conv == nil ||
+		conv.Tab != TabArchive ||
+		conv.KeepArchived ||
+		conv.RestrictedFolder ||
+		strings.EqualFold(strings.TrimSpace(conv.NotificationMode), NotificationModeMuted) {
+		return false, nil
+	}
+	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	baselineUS := max(conv.ArchivedUS, conv.ArchivedTS*1000, conv.QualifyingActivityUS, conv.QualifyingActivityTS*1000)
+	convLastUS := max(conv.LastMessageUS, conv.LastMessageTS*1000)
+	// When pre-upgrade archived_us backfill rounded up to *1000+999,
+	// a distinct ms-only live message (TimestampUS == 0) in that
+	// millisecond shares the baseline millisecond and should run the
+	// equal-timestamp tie guard rather than falling below baselineUS.
+	msTieWithoutUS := m.TimestampUS <= 0 && m.TimestampMS > 0 && baselineUS > 0 && baselineUS/1000 == m.TimestampMS
+	switch {
+	case baselineUS == 0:
+		return msgUS >= convLastUS, nil
+	case msgUS > baselineUS:
+		return true, nil
+	case msgUS == baselineUS || msTieWithoutUS:
+		if hydratingPendingExisting {
+			return true, nil
+		}
+		if !opts.DisallowSameTSUnarchive &&
+			(opts.MaxTieArchivedWallTS == 0 ||
+				(conv.ArchivedWallTS < opts.MaxTieArchivedWallTS &&
+					(conv.ArchivedWallTS == 0 || conv.QualifyingActivityUS < baselineUS))) {
+			return hasOtherQualifyingStoredMessageAtTx(tx, m.ConversationID, m.TimestampMS, msgUS, m.MessageID, opts.IgnoreExistingID, msTieWithoutUS)
+		}
+	}
+	return false, nil
+}
+
+func recordQualifyingActivityTx(tx *sql.Tx, m *Message, opts MessageStoreOptions) error {
+	if m == nil {
+		return nil
+	}
+	qualifyingIncoming := !opts.SkipQualifyingActivity && MessageHasQualifyingContent(m)
+	allowUnarchive := opts.AllowUnarchive && !opts.SkipQualifyingActivity
+	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	if (opts.AdvanceRecency || allowUnarchive) && qualifyingIncoming && msgUS > 0 {
+		if _, err := tx.Exec(
+			`UPDATE conversations SET qualifying_activity_ts = CASE WHEN qualifying_activity_ts < ? THEN ? ELSE qualifying_activity_ts END, qualifying_activity_us = CASE WHEN qualifying_activity_us < ? THEN ? ELSE qualifying_activity_us END WHERE conversation_id = ?`,
+			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.ConversationID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func storeMessageAtomicTx(s *Store, tx *sql.Tx, m *Message, opts MessageStoreOptions) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+
+	qualifyingIncoming := !opts.SkipQualifyingActivity && MessageHasQualifyingContent(m)
+	allowUnarchive := opts.AllowUnarchive && !opts.SkipQualifyingActivity
+	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	shouldUnarchive := false
+	if allowUnarchive && qualifyingIncoming {
+		existingMsg, err := getMessageByIDWith(tx, m.MessageID)
+		if err != nil {
+			return false, err
+		}
+		shouldUnarchive, err = shouldUnarchiveOnMessageTx(tx, m, opts, existingMsg)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return false, err
+	}
+	if opts.AdvanceRecency && MessageHasContent(m) {
+		if err := bumpConversationTimestampUSWith(tx, m.ConversationID, m.TimestampMS, msgUS); err != nil {
+			return false, err
+		}
+	}
+	if err := recordQualifyingActivityTx(tx, m, opts); err != nil {
+		return false, err
+	}
+	unarchived := false
+	if shouldUnarchive {
+		var err error
+		unarchived, err = unarchiveConversationResultWith(tx, m.ConversationID)
+		if err != nil {
+			return false, err
+		}
+	}
+	return unarchived, nil
+}
+
+func hasOtherQualifyingStoredMessageAtTx(q sqlQuerier, conversationID string, timestampMS, targetUS int64, excludeID, ignoreID string, matchMillisecond bool) (bool, error) {
+	rows, err := q.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ? AND timestamp_ms = ? AND message_id <> ?
+		ORDER BY message_id ASC
+	`, conversationID, timestampMS, excludeID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return false, err
+	}
+	ignoreID = strings.TrimSpace(ignoreID)
+	for _, msg := range msgs {
+		if ignoreID != "" && msg.MessageID == ignoreID {
+			continue
+		}
+		if !matchMillisecond && effectiveTimestampUS(msg.TimestampMS, msg.TimestampUS) != targetUS {
+			continue
+		}
+		if MessageHasQualifyingContent(msg) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // upsertMessageAndIndexTx stores m and brings the search index in line with
@@ -200,8 +502,8 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited, timestamp_us, media_placeholder, literal_text, pending_outgoing_sync)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -218,8 +520,12 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
-			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
+			timestamp_us=CASE WHEN excluded.timestamp_us > 0 THEN excluded.timestamp_us ELSE messages.timestamp_us END,
+			media_placeholder=CASE WHEN excluded.media_id != '' THEN 0 ELSE excluded.media_placeholder END,
+			literal_text=CASE WHEN excluded.media_id != '' THEN 0 ELSE excluded.literal_text END,
+			pending_outgoing_sync=excluded.pending_outgoing_sync
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.TimestampUS, m.MediaPlaceholder, m.LiteralText, m.PendingOutgoingSync)
 	if err != nil {
 		return err
 	}
@@ -252,9 +558,13 @@ func DisplayProtocolFromStatus(status string) string {
 // an empty value (to survive status-only re-deliveries) — which would
 // otherwise make reaction removal impossible. Reactions are not part of the
 // FTS body, so no search-index sync is needed.
-func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
-	_, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
+func updateMessageReactionsWith(exec sqlExecer, messageID, reactions string) error {
+	_, err := exec.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID)
 	return err
+}
+
+func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
+	return updateMessageReactionsWith(s.db, messageID, reactions)
 }
 
 // EditMessage updates an existing message's body, marks it edited, and keeps
@@ -395,7 +705,7 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 					return "", err
 				}
 			}
-			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+			if _, err := applyOutgoingConversationActivityTx(tx, m, true); err != nil {
 				return "", err
 			}
 			if deleteDraftID != "" {
@@ -410,21 +720,175 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return "", err
+	outgoing := m
+	if strings.EqualFold(strings.TrimSpace(m.SourcePlatform), "signal") && strings.HasPrefix(m.MessageID, "signal:local:") {
+		copied := *m
+		copied.PendingOutgoingSync = true
+		outgoing = &copied
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	unarchive := !strings.HasPrefix(strings.TrimSpace(outgoing.Status), "OUTGOING_FAILED")
+	if err := s.recordOutgoingMessageTx(tx, outgoing, deleteDraftID, unarchive); err != nil {
 		return "", err
-	}
-	if deleteDraftID != "" {
-		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
-			return "", err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return m.MessageID, nil
+}
+
+// RecordProjectedOutgoingMessage projects a confirmed v2 outbox message into
+// the legacy store. It records outboxID so startup/window replays within the
+// projector lookback never re-unarchive a conversation after the user archives it.
+func (s *Store) RecordProjectedOutgoingMessage(m *Message, outboxID string, allowUnarchive bool) error {
+	return s.RecordProjectedOutgoingMessageAt(m, outboxID, 0, allowUnarchive)
+}
+
+// RecordProjectedOutgoingMessageAt projects a confirmed v2 outbox message into
+// the legacy store while comparing the send's creation/schedule host timestamp
+// sendWallTS (when positive) against conv.ArchivedWallTS so archiving after a
+// send was created or scheduled suppresses unarchive even before prior messages
+// projected.
+func (s *Store) RecordProjectedOutgoingMessageAt(m *Message, outboxID string, sendWallTS int64, allowUnarchive bool) error {
+	if m == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	unarchive, err := computeProjectedOutgoingUnarchiveTx(tx, m, outboxID, sendWallTS, allowUnarchive, m.MessageID)
+	if err != nil {
+		return err
+	}
+
+	if err := s.recordOutgoingMessageTx(tx, m, "", unarchive); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string, sendWallTS int64, allowUnarchive bool, candidateIDs ...string) (bool, error) {
+	firstProjection := true
+	if trimmedID := strings.TrimSpace(outboxID); trimmedID != "" {
+		res, err := tx.Exec(`INSERT OR IGNORE INTO v2_projected_outbox (outbox_id) VALUES (?)`, trimmedID)
+		if err != nil {
+			return false, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		firstProjection = affected > 0
+	}
+	if !allowUnarchive || !firstProjection || strings.HasPrefix(strings.TrimSpace(m.Status), "OUTGOING_FAILED") {
+		return false, nil
+	}
+	for _, id := range candidateIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		var existingConvID string
+		err := tx.QueryRow(`SELECT conversation_id FROM messages WHERE message_id = ?`, id).Scan(&existingConvID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if err == nil && existingConvID == m.ConversationID {
+			return false, nil
+		}
+	}
+	conv, err := getConversationTx(tx, m.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	if conv == nil {
+		return true, nil
+	}
+	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	archivedUS := max(conv.ArchivedUS, conv.ArchivedTS*1000)
+	qualifyingUS := max(conv.QualifyingActivityUS, conv.QualifyingActivityTS*1000)
+	beforeBaseline := msgUS < archivedUS || msgUS < qualifyingUS
+	if m.TimestampUS <= 0 && m.TimestampMS > 0 {
+		beforeBaseline = m.TimestampMS < archivedUS/1000 || m.TimestampMS < qualifyingUS/1000
+	}
+	if m.TimestampMS < conv.LastMessageTS ||
+		beforeBaseline ||
+		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
+		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func lockedByFolderLock(conv *Conversation, tsMS, tsUS int64) bool {
+	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || conv.FolderLockUS <= 0 {
+		return false
+	}
+	if tsUS <= 0 && tsMS > 0 {
+		return tsMS <= conv.FolderLockUS/1000
+	}
+	return effectiveTimestampUS(tsMS, tsUS) <= conv.FolderLockUS
+}
+
+func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	msgUS := effectiveTimestampUS(m.TimestampMS, m.TimestampUS)
+	if unarchive {
+		var folderChanged bool
+		if err := tx.QueryRow(
+			`SELECT EXISTS(
+				SELECT 1 FROM conversations
+				WHERE conversation_id = ?
+				  AND restricted_folder = 0
+				  AND (tab = ? OR (tab IN (?, ?) AND (keep_archived != 0 OR folder_lock_us != 0)))
+			)`,
+			m.ConversationID, TabArchive, TabArchive, TabInbox,
+		).Scan(&folderChanged); err != nil {
+			return false, err
+		}
+		_, err := tx.Exec(
+			`UPDATE conversations
+			 SET last_message_ts = CASE WHEN last_message_ts < ? THEN ? ELSE last_message_ts END,
+			     last_message_us = CASE WHEN last_message_us < ? THEN ? ELSE last_message_us END,
+			     qualifying_activity_ts = CASE WHEN qualifying_activity_ts < ? THEN ? ELSE qualifying_activity_ts END,
+			     qualifying_activity_us = CASE WHEN qualifying_activity_us < ? THEN ? ELSE qualifying_activity_us END,
+			     tab = CASE WHEN tab = ? AND restricted_folder = 0 THEN ? ELSE tab END,
+			     keep_archived = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE keep_archived END,
+			     folder_lock_us = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_us END
+			 WHERE conversation_id = ?`,
+			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, m.ConversationID,
+		)
+		return folderChanged && err == nil, err
+	}
+	_, err := tx.Exec(
+		`UPDATE conversations
+		 SET last_message_ts = CASE WHEN last_message_ts < ? THEN ? ELSE last_message_ts END,
+		     last_message_us = CASE WHEN last_message_us < ? THEN ? ELSE last_message_us END,
+		     qualifying_activity_ts = CASE WHEN qualifying_activity_ts < ? THEN ? ELSE qualifying_activity_ts END,
+		     qualifying_activity_us = CASE WHEN qualifying_activity_us < ? THEN ? ELSE qualifying_activity_us END
+		 WHERE conversation_id = ?`,
+		m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.ConversationID,
+	)
+	return false, err
+}
+
+func (s *Store) recordOutgoingMessageTx(tx *sql.Tx, m *Message, deleteDraftID string, unarchive bool) error {
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	if _, err := applyOutgoingConversationActivityTx(tx, m, unarchive); err != nil {
+		return err
+	}
+	if deleteDraftID != "" {
+		if _, err := tx.Exec(`DELETE FROM drafts WHERE draft_id = ?`, deleteDraftID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func messageSearchBodyAndRowIDTx(tx *sql.Tx, messageID string) (int64, string, error) {
@@ -471,7 +935,11 @@ func storedMessageStateTx(tx *sql.Tx, messageID string) (body, mime, status stri
 }
 
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
-	rows, err := s.db.Query(`
+	return getMessagesByConversationWith(s.db, conversationID, limit)
+}
+
+func getMessagesByConversationWith(q sqlQuerier, conversationID string, limit int) ([]*Message, error) {
+	rows, err := q.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
@@ -605,12 +1073,17 @@ func ParseDayBound(s string, endOfDay bool) (int64, error) {
 	return 0, fmt.Errorf("invalid date %q (use YYYY-MM-DD)", s)
 }
 
-func (s *Store) GetMessageByID(messageID string) (*Message, error) {
-	row := s.db.QueryRow(`
+type sqlRowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func getMessageByIDWith(q sqlRowQuerier, messageID string) (*Message, error) {
+	row := q.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
-	m, err := scanMessageRow(row)
+	m := &Message{}
+	err := row.Scan(messageScanDest(m)...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -620,11 +1093,19 @@ func (s *Store) GetMessageByID(messageID string) (*Message, error) {
 	return m, nil
 }
 
+func (s *Store) GetMessageByID(messageID string) (*Message, error) {
+	return getMessageByIDWith(s.db, messageID)
+}
+
 func (s *Store) GetMessagesByConversationAtTimestamp(conversationID string, timestampMS int64, limit int) ([]*Message, error) {
+	return getMessagesByConversationAtTimestampWith(s.db, conversationID, timestampMS, limit)
+}
+
+func getMessagesByConversationAtTimestampWith(q sqlQuerier, conversationID string, timestampMS int64, limit int) ([]*Message, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.Query(`
+	rows, err := q.Query(`
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ? AND timestamp_ms = ?
@@ -742,9 +1223,65 @@ func (s *Store) ListLegacyWhatsAppMediaPlaceholders(limit int) ([]*Message, erro
 	return scanMessages(rows)
 }
 
+// IsWhatsAppPlaceholderBody reports whether body is one of WhatsApp live's
+// synthetic unresolved media placeholder strings.
+func IsWhatsAppPlaceholderBody(body string) bool {
+	switch strings.TrimSpace(body) {
+	case "[Photo]", "[Video]", "[Audio]", "[Voice note]", "[Sticker]", "[Document]", "[Media]", "[Attachment]":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeWhatsAppPlaceholderSender(sender string) string {
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		return ""
+	}
+	if at := strings.IndexByte(sender, '@'); at >= 0 {
+		sender = sender[:at]
+	}
+	if colon := strings.IndexByte(sender, ':'); colon >= 0 {
+		sender = sender[:colon]
+	}
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		return ""
+	}
+	var digits strings.Builder
+	allPhoneChars := true
+	for _, r := range sender {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == '+' || r == '-' || r == ' ' || r == '(' || r == ')' || r == '.':
+		default:
+			allPhoneChars = false
+		}
+	}
+	if allPhoneChars && digits.Len() > 0 {
+		return digits.String()
+	}
+	return strings.ToLower(sender)
+}
+
 func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, timestampMS int64, body, sourceID string) (*Message, error) {
-	rows, err := s.db.Query(`
-		SELECT `+messageColumns+`
+	return findUnresolvedWhatsAppPlaceholderAliasWith(s.db, conversationID, timestampMS, body, sourceID, false, false, "")
+}
+
+func findUnresolvedWhatsAppPlaceholderAliasWith(q sqlQuerier, conversationID string, timestampMS int64, body, sourceID string, filterSender, isFromMe bool, senderNumber string) (*Message, error) {
+	trimmedBody := strings.TrimSpace(body)
+	if !IsWhatsAppPlaceholderBody(trimmedBody) {
+		return nil, nil
+	}
+	normalizedSender := normalizeWhatsAppPlaceholderSender(senderNumber)
+	if filterSender && !isFromMe && normalizedSender == "" {
+		return nil, nil
+	}
+
+	query := `
+		SELECT ` + messageColumns + `
 		FROM messages
 		WHERE source_platform = 'whatsapp'
 			AND conversation_id = ?
@@ -752,9 +1289,9 @@ func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, ti
 			AND body = ?
 			AND IFNULL(media_id, '') = ''
 			AND IFNULL(source_id, '') <> ?
-		ORDER BY message_id ASC
-		LIMIT 2
-	`, conversationID, timestampMS, strings.TrimSpace(body), strings.TrimSpace(sourceID))
+		ORDER BY media_placeholder DESC, message_id ASC
+	`
+	rows, err := q.Query(query, conversationID, timestampMS, trimmedBody, strings.TrimSpace(sourceID))
 	if err != nil {
 		return nil, err
 	}
@@ -763,10 +1300,58 @@ func (s *Store) FindUnresolvedWhatsAppPlaceholderAlias(conversationID string, ti
 	if err != nil {
 		return nil, err
 	}
-	if len(messages) != 1 {
+	// Count main's full candidate set before applying reaction, literal,
+	// marked, or sender filters so pre-upgrade unmarked multi-sender buckets
+	// never narrow down to a single row and delete a real text message.
+	totalMainCandidates := len(messages)
+	matchesSender := func(candidate *Message) bool {
+		if !filterSender {
+			return true
+		}
+		if candidate.IsFromMe != isFromMe {
+			return false
+		}
+		candidateSender := normalizeWhatsAppPlaceholderSender(candidate.SenderNumber)
+		if !isFromMe {
+			return candidateSender == normalizedSender
+		}
+		return normalizedSender == "" || candidateSender == "" || candidateSender == normalizedSender
+	}
+	isEligibleBase := func(candidate *Message) bool {
+		return !candidate.LiteralText && strings.TrimSpace(candidate.Reactions) == ""
+	}
+	isEligibleUnmarked := func(candidate *Message) bool {
+		return isEligibleBase(candidate) &&
+			strings.TrimSpace(candidate.MimeType) == "" &&
+			strings.TrimSpace(candidate.DecryptionKey) == "" &&
+			strings.TrimSpace(candidate.Transcript) == ""
+	}
+
+	var markedMatchedAll []*Message
+	var markedMatchedEligible []*Message
+	for _, candidate := range messages {
+		if candidate == nil || !candidate.MediaPlaceholder || !matchesSender(candidate) {
+			continue
+		}
+		markedMatchedAll = append(markedMatchedAll, candidate)
+		if isEligibleBase(candidate) {
+			markedMatchedEligible = append(markedMatchedEligible, candidate)
+		}
+	}
+	if len(markedMatchedAll) > 0 {
+		if len(markedMatchedAll) == 1 && len(markedMatchedEligible) == 1 {
+			return markedMatchedEligible[0], nil
+		}
 		return nil, nil
 	}
-	return messages[0], nil
+	if totalMainCandidates != 1 {
+		return nil, nil
+	}
+	candidate := messages[0]
+	if candidate != nil && !candidate.MediaPlaceholder && matchesSender(candidate) && isEligibleUnmarked(candidate) {
+		return candidate, nil
+	}
+	return nil, nil
 }
 
 // GetMessagesByConversations returns messages from multiple conversations,
@@ -1129,7 +1714,7 @@ func scanMessageRow(row interface {
 	Scan(...any) error
 }) (*Message, error) {
 	m := &Message{}
-	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.TimestampUS, &m.MediaPlaceholder, &m.LiteralText, &m.PendingOutgoingSync); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -1142,8 +1727,8 @@ func scanMessages(rows interface {
 }) ([]*Message, error) {
 	var msgs []*Message
 	for rows.Next() {
-		m, err := scanMessageRow(rows)
-		if err != nil {
+		m := &Message{}
+		if err := rows.Scan(messageScanDest(m)...); err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, m)
@@ -1260,6 +1845,9 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 			return nil, err
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM signal_synced_messages WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
 	wasClean := false
 	if s.ftsEnabled {
 		var err error
@@ -1287,4 +1875,151 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 		}
 	}
 	return res, nil
+}
+
+// RecordSignalSyncedMessage records an exact Signal transport timestamp mapping
+// for messageID without mutating messages.source_id.
+func (t *StoreTx) RecordSignalSyncedMessage(conversationID string, timestampMS int64, messageID string) error {
+	if strings.TrimSpace(conversationID) == "" || timestampMS <= 0 || strings.TrimSpace(messageID) == "" {
+		return nil
+	}
+	_, err := t.tx.Exec(
+		`INSERT OR REPLACE INTO signal_synced_messages (conversation_id, timestamp_ms, message_id) VALUES (?, ?, ?)`,
+		conversationID, timestampMS, messageID,
+	)
+	return err
+}
+
+// FindSignalSyncedTimestamp returns the transport timestamp recorded in
+// signal_synced_messages for messageID in conversationID.
+func (s *Store) FindSignalSyncedTimestamp(conversationID, messageID string) (int64, bool, error) {
+	if strings.TrimSpace(conversationID) == "" || strings.TrimSpace(messageID) == "" {
+		return 0, false, nil
+	}
+	var timestampMS int64
+	err := s.db.QueryRow(
+		`SELECT timestamp_ms FROM signal_synced_messages WHERE conversation_id = ? AND message_id = ? LIMIT 1`,
+		conversationID, messageID,
+	).Scan(&timestampMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return timestampMS, timestampMS > 0, nil
+}
+
+func (s *Store) FindSignalOutgoingExact(conversationID string, timestampMS int64, timestampID, exactLocalID, syncedSourceID, missingEditPrefix string) (*Message, error) {
+	return findSignalOutgoingExactWith(s.db, conversationID, timestampMS, timestampID, exactLocalID, syncedSourceID, missingEditPrefix)
+}
+
+func (t *StoreTx) FindSignalOutgoingExact(conversationID string, timestampMS int64, timestampID, exactLocalID, syncedSourceID, missingEditPrefix string) (*Message, error) {
+	return findSignalOutgoingExactWith(t.tx, conversationID, timestampMS, timestampID, exactLocalID, syncedSourceID, missingEditPrefix)
+}
+
+func findSignalOutgoingExactWith(q sqlQuerier, conversationID string, timestampMS int64, timestampID, exactLocalID, syncedSourceID, missingEditPrefix string) (*Message, error) {
+	for _, candidateID := range []string{timestampID, exactLocalID} {
+		if strings.TrimSpace(candidateID) == "" {
+			continue
+		}
+		msg, err := getMessageByIDWith(q, candidateID)
+		if err != nil {
+			return nil, err
+		}
+		if msg != nil && msg.ConversationID == conversationID && msg.IsFromMe && msg.SourcePlatform == "signal" &&
+			(missingEditPrefix == "" || !strings.HasPrefix(strings.TrimSpace(msg.SourceID), missingEditPrefix)) {
+			return msg, nil
+		}
+	}
+	if timestampMS > 0 {
+		var syncedMessageID string
+		err := q.QueryRow(`
+			SELECT message_id FROM signal_synced_messages
+			WHERE conversation_id = ? AND timestamp_ms = ?
+		`, conversationID, timestampMS).Scan(&syncedMessageID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if syncedMessageID != "" {
+			msg, err := getMessageByIDWith(q, syncedMessageID)
+			if err != nil {
+				return nil, err
+			}
+			if msg != nil && msg.ConversationID == conversationID && msg.IsFromMe && msg.SourcePlatform == "signal" &&
+				(missingEditPrefix == "" || !strings.HasPrefix(strings.TrimSpace(msg.SourceID), missingEditPrefix)) {
+				return msg, nil
+			}
+		}
+	}
+	if strings.TrimSpace(syncedSourceID) != "" {
+		rows, err := q.Query(`
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE source_platform = 'signal' AND source_id = ? AND conversation_id = ? AND is_from_me = 1
+			LIMIT 1
+		`, syncedSourceID, conversationID)
+		if err != nil {
+			return nil, err
+		}
+		msgs, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(msgs) > 0 && (missingEditPrefix == "" || !strings.HasPrefix(strings.TrimSpace(msgs[0].SourceID), missingEditPrefix)) {
+			return msgs[0], nil
+		}
+	}
+	if timestampMS > 0 {
+		rows, err := q.Query(`
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE conversation_id = ? AND source_platform = 'signal' AND is_from_me = 1 AND timestamp_ms = ?
+				AND message_id NOT LIKE 'signal:local:%' AND IFNULL(source_id, '') NOT LIKE ?
+			ORDER BY message_id ASC
+			LIMIT 1
+		`, conversationID, timestampMS, missingEditPrefix+"%")
+		if err != nil {
+			return nil, err
+		}
+		msgs, scanErr := scanMessages(rows)
+		rows.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if len(msgs) > 0 {
+			return msgs[0], nil
+		}
+	}
+	return nil, nil
+}
+
+func (s *Store) ListPendingSignalOutgoingMessages(conversationID string, minTS, maxTS int64, missingEditPrefix, syncedPrefix string) ([]*Message, error) {
+	return listPendingSignalOutgoingMessagesWith(s.db, conversationID, minTS, maxTS, missingEditPrefix, syncedPrefix)
+}
+
+func (t *StoreTx) ListPendingSignalOutgoingMessages(conversationID string, minTS, maxTS int64, missingEditPrefix, syncedPrefix string) ([]*Message, error) {
+	return listPendingSignalOutgoingMessagesWith(t.tx, conversationID, minTS, maxTS, missingEditPrefix, syncedPrefix)
+}
+
+func listPendingSignalOutgoingMessagesWith(q sqlQuerier, conversationID string, minTS, maxTS int64, missingEditPrefix, syncedPrefix string) ([]*Message, error) {
+	rows, err := q.Query(`
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE conversation_id = ?
+			AND source_platform = 'signal'
+			AND is_from_me = 1
+			AND pending_outgoing_sync = 1
+			AND message_id LIKE 'signal:local:%'
+			AND IFNULL(source_id, '') NOT LIKE ?
+			AND IFNULL(source_id, '') NOT LIKE ?
+			AND timestamp_ms BETWEEN ? AND ?
+		ORDER BY timestamp_ms DESC, message_id DESC
+	`, conversationID, missingEditPrefix+"%", syncedPrefix+"%", minTS, maxTS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
 }

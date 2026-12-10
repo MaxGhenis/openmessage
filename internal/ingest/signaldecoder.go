@@ -26,11 +26,18 @@ type signalJSONRPCFrame struct {
 	Line                json.RawMessage `json:"line"`
 	ResolvedSource      string          `json:"resolved_source"`
 	ResolvedDestination string          `json:"resolved_destination"`
-	// AttachmentErrors maps an attachment id in Line to the download failure
-	// signal-cli logged for it while printing Line. Absent from frames whose
-	// attachments all downloaded and from every frame captured before it
-	// existed.
+	ResolvedQuoteAuthor string          `json:"resolved_quote_author,omitempty"`
+	// AttachmentErrors maps an attachment id in Line to the failure signal-cli
+	// logged for it while printing Line. Absent from frames whose attachments all
+	// downloaded and from every frame captured before it existed.
 	AttachmentErrors map[string]string `json:"attachment_errors,omitempty"`
+}
+
+// SignalIngressOptions carries optional capture-time metadata that enriches a
+// Signal ingress frame while keeping frames without it byte-identical.
+type SignalIngressOptions struct {
+	AttachmentErrors    map[string]string
+	ResolvedQuoteAuthor string
 }
 
 type signalDownloadOpaqueV1 struct {
@@ -90,6 +97,30 @@ func BuildSignalIngressWithAttachmentErrors(
 	attachmentErrors map[string]string,
 	receivedAt time.Time,
 ) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
+	return BuildSignalIngressWithOptions(
+		accountID,
+		generation,
+		signalAccount,
+		line,
+		resolvedSource,
+		resolvedDestination,
+		SignalIngressOptions{AttachmentErrors: attachmentErrors},
+		receivedAt,
+	)
+}
+
+// BuildSignalIngressWithOptions is BuildSignalIngress with optional
+// capture-time metadata (attachment download errors and resolved quote author).
+func BuildSignalIngressWithOptions(
+	accountID string,
+	generation bridge.Generation,
+	signalAccount string,
+	line []byte,
+	resolvedSource string,
+	resolvedDestination string,
+	opts SignalIngressOptions,
+	receivedAt time.Time,
+) (*bridge.RawIngressRecord, *bridge.EphemeralEvent, error) {
 	resolvedAccount, env, err := signallive.ParseReceiveEnvelope(signalAccount, line)
 	if err != nil {
 		return nil, nil, fmt.Errorf("classify Signal ingress: %w", err)
@@ -124,7 +155,8 @@ func BuildSignalIngressWithAttachmentErrors(
 		line,
 		resolvedSource,
 		resolvedDestination,
-		attachmentErrors,
+		opts.ResolvedQuoteAuthor,
+		opts.AttachmentErrors,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -151,6 +183,7 @@ func marshalSignalJSONRPCFrame(
 	line []byte,
 	resolvedSource string,
 	resolvedDestination string,
+	resolvedQuoteAuthor string,
 	attachmentErrors map[string]string,
 ) ([]byte, error) {
 	if !json.Valid(line) {
@@ -177,6 +210,14 @@ func marshalSignalJSONRPCFrame(
 	payload = append(payload, encodedSource...)
 	payload = append(payload, `,"resolved_destination":`...)
 	payload = append(payload, encodedDestination...)
+	if quoteAuthor := strings.TrimSpace(resolvedQuoteAuthor); quoteAuthor != "" {
+		encodedQuoteAuthor, err := json.Marshal(quoteAuthor)
+		if err != nil {
+			return nil, fmt.Errorf("encode Signal ingress resolved quote author: %w", err)
+		}
+		payload = append(payload, `,"resolved_quote_author":`...)
+		payload = append(payload, encodedQuoteAuthor...)
+	}
 	if len(attachmentErrors) > 0 {
 		// Only frames that carry failures change shape; every other frame
 		// stays byte-identical to the frames captured before this field.
@@ -270,7 +311,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.DataMessage != nil {
-		event, err := decodeSignalData(account, &env, source, frame.AttachmentErrors)
+		event, err := decodeSignalData(account, &env, source, frame.ResolvedQuoteAuthor, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -279,7 +320,7 @@ func (d *SignalDecoder) Decode(
 		}
 	}
 	if env.SyncMessage != nil && env.SyncMessage.SentMessage != nil {
-		event, err := decodeSignalSent(account, &env, destination, frame.AttachmentErrors)
+		event, err := decodeSignalSent(account, &env, destination, frame.ResolvedQuoteAuthor, frame.AttachmentErrors)
 		if err != nil {
 			return nil, err
 		}
@@ -294,6 +335,7 @@ func decodeSignalData(
 	account string,
 	env *signallive.Envelope,
 	source string,
+	resolvedQuoteAuthor string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	message := env.DataMessage
@@ -327,6 +369,17 @@ func decodeSignalData(
 	if err != nil {
 		return nil, err
 	}
+	quoteAuthor := resolveDirectQuotePeerFallback(
+		account,
+		groupID,
+		source,
+		resolvedQuoteAuthor,
+		message.Quote,
+		env.Source,
+		env.SourceNumber,
+		env.SourceServiceID,
+		env.SourceUUID,
+	)
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
@@ -336,10 +389,11 @@ func decodeSignalData(
 				Raw:  source,
 				Name: strings.TrimSpace(env.SourceName),
 			},
-			Direction:   "incoming",
-			Body:        message.DisplayBody(),
-			Attachments: attachments,
-			OccurredAt:  time.UnixMilli(timestamp),
+			Direction:       "incoming",
+			Body:            message.DisplayBody(),
+			ReplyToRemoteID: signalQuoteReplyRemoteID(account, conversationID, message.Quote, quoteAuthor),
+			Attachments:     attachments,
+			OccurredAt:      time.UnixMilli(timestamp),
 		},
 	}, nil
 }
@@ -389,6 +443,7 @@ func decodeSignalSent(
 	account string,
 	env *signallive.Envelope,
 	target string,
+	resolvedQuoteAuthor string,
 	attachmentErrors map[string]string,
 ) (*bridge.Event, error) {
 	sent := env.SyncMessage.SentMessage
@@ -425,6 +480,18 @@ func decodeSignalSent(
 	if err != nil {
 		return nil, err
 	}
+	quoteAuthor := resolveDirectQuotePeerFallback(
+		account,
+		groupID,
+		target,
+		resolvedQuoteAuthor,
+		sent.Quote,
+		sent.Destination,
+		sent.DestinationNumber,
+		sent.DestinationE164,
+		sent.DestinationServiceID,
+		sent.DestinationUUID,
+	)
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
@@ -433,10 +500,62 @@ func decodeSignalSent(
 			Sender:               bridge.IdentityRef{Raw: account, IsSelf: true},
 			Direction:            "outgoing",
 			Body:                 sent.DisplayBody(),
+			ReplyToRemoteID:      signalQuoteReplyRemoteID(account, conversationID, sent.Quote, quoteAuthor),
 			Attachments:          attachments,
 			OccurredAt:           time.UnixMilli(timestamp),
 		},
 	}, nil
+}
+
+func resolveDirectQuotePeerFallback(
+	account string,
+	groupID string,
+	resolvedPeer string,
+	resolvedQuoteAuthor string,
+	quote *signallive.QuotedMessage,
+	rawPeerAddresses ...string,
+) string {
+	if resolved := strings.TrimSpace(resolvedQuoteAuthor); resolved != "" {
+		return resolved
+	}
+	if strings.TrimSpace(groupID) != "" || strings.TrimSpace(resolvedPeer) == "" || quote == nil {
+		return ""
+	}
+	for _, rawQuoteAuthor := range []string{quote.Author, quote.AuthorACI} {
+		rawQuoteAuthor = strings.TrimSpace(rawQuoteAuthor)
+		if rawQuoteAuthor == "" || signallive.AddressesMatch(rawQuoteAuthor, account) {
+			continue
+		}
+		for _, peerAddr := range rawPeerAddresses {
+			if signallive.AddressesMatch(rawQuoteAuthor, peerAddr) {
+				return resolvedPeer
+			}
+		}
+	}
+	return ""
+}
+
+func signalQuoteReplyRemoteID(
+	account string,
+	conversationID string,
+	quote *signallive.QuotedMessage,
+	resolvedQuoteAuthor string,
+) string {
+	if quote == nil || quote.Timestamp <= 0 {
+		return ""
+	}
+	rawAuthor := strings.TrimSpace(quote.Author)
+	if rawAuthor == "" {
+		rawAuthor = strings.TrimSpace(quote.AuthorACI)
+	}
+	author := resolvedSignalAddress(resolvedQuoteAuthor, rawAuthor)
+	if author == "" {
+		return ""
+	}
+	if signallive.AddressesMatch(author, account) {
+		return strconv.FormatInt(quote.Timestamp, 10)
+	}
+	return v2keys.SignalIncomingSourceID(conversationID, author, quote.Timestamp)
 }
 
 func decodeSignalReaction(

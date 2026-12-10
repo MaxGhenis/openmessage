@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1134,6 +1135,10 @@ func identityID(key identityKey) string {
 }
 
 func deriveRemoteMessageID(message legacyMessage) string {
+	if message.SyncedTimestampMS > 0 &&
+		(message.SourceID == "" || strings.HasPrefix(message.SourceID, "local:") || strings.HasPrefix(message.SourceID, "synced:")) {
+		return strconv.FormatInt(message.SyncedTimestampMS, 10)
+	}
 	if message.SourceID != "" {
 		return message.SourceID
 	}

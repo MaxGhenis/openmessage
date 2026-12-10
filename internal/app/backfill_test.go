@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,145 @@ import (
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
+
+func TestRecentReconcileConcurrentArchiveRetryAndTapbackBackfill(t *testing.T) {
+	t.Run("concurrent live newer message and re-archive during in-flight reconcile suppresses gap unarchive", func(t *testing.T) {
+		convRace := makeConv("c-race", "Race")
+		convRace.LastMessageTimestamp = 200 * 1000
+		convRace.Status = gmproto.ConversationStatus_ACTIVE
+
+		var a *App
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convRace}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-race": {{makeMsg("m-gap", "c-race", "gap msg", 150)}},
+			},
+		}
+		mock.afterFetchMessages = func(convID string, pageIdx int) {
+			if convID != "c-race" || pageIdx != 0 {
+				return
+			}
+			// While FetchMessages was in flight, live sync delivers a newer message at 300
+			// and the user immediately re-archives the thread.
+			if _, err := a.Store.StoreMessageAndMaybeUnarchive(&db.Message{
+				MessageID:      "m-live-300",
+				ConversationID: "c-race",
+				Body:           "live newer",
+				TimestampMS:    300,
+				Status:         "INCOMING_COMPLETE",
+			}, true, true, ""); err != nil {
+				t.Fatalf("inject live 300: %v", err)
+			}
+			if err := a.Store.SetConversationTab("c-race", db.TabArchive); err != nil {
+				t.Fatalf("re-archive during reconcile: %v", err)
+			}
+		}
+
+		a = newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-race",
+			Name:           "Race",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		a.reconcileRecentConversations("concurrent_race")
+
+		if gapMsg, err := a.Store.GetMessageByID("m-gap"); err != nil || gapMsg == nil {
+			t.Fatalf("expected m-gap stored, got %+v (err=%v)", gapMsg, err)
+		}
+		if got, _ := a.Store.GetConversation("c-race"); got.Tab != db.TabArchive || got.QualifyingActivityTS != 300 || got.ArchivedTS != 300 {
+			t.Fatalf("c-race = %+v, want TabArchive with ArchivedTS=300 QualifyingActivityTS=300", got)
+		}
+	})
+
+	t.Run("failed FetchMessages after snapshot bump retries and unarchives cleanly", func(t *testing.T) {
+		convRetry := makeConv("c-retry", "Retry")
+		convRetry.LastMessageTimestamp = 200 * 1000
+		convRetry.Status = gmproto.ConversationStatus_ACTIVE
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convRetry}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-retry": {{makeMsg("m-retry-new", "c-retry", "arrived during outage", 200)}},
+			},
+			fetchMsgErrors: map[string]error{
+				"c-retry": fmt.Errorf("transient fetch error"),
+			},
+		}
+		a := newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-retry",
+			Name:           "Retry",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pass 1: storeConversation bumps last_message_ts=200, then FetchMessages fails.
+		a.reconcileRecentConversations("pass1_fail")
+		if got, _ := a.Store.GetConversation("c-retry"); got.Tab != db.TabArchive || got.LastMessageTS != 200 || got.ArchivedTS != 100 {
+			t.Fatalf("after Pass 1 c-retry = %+v, want TabArchive LastMessageTS=200 ArchivedTS=100", got)
+		}
+
+		// Pass 2: transient error clears, retry sees m-retry-new (200 > ArchivedTS 100) and unarchives.
+		delete(mock.fetchMsgErrors, "c-retry")
+		a.reconcileRecentConversations("pass2_retry")
+		if got, _ := a.Store.GetConversation("c-retry"); got.Tab != db.TabInbox || got.QualifyingActivityTS != 200 {
+			t.Fatalf("after Pass 2 c-retry = %+v, want TabInbox QualifyingActivityTS=200", got)
+		}
+	})
+
+	t.Run("deep backfill never applies or resurrects tapback reactions", func(t *testing.T) {
+		convArch := makeConv("c-hist-tap", "HistTap")
+		convArch.LastMessageTimestamp = 500 * 1000
+		convArch.Status = gmproto.ConversationStatus_ARCHIVED
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_ARCHIVE: {{convArch}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-hist-tap": {{makeMsg("old-tap-msg", "c-hist-tap", `Loved "hello"`, 200)}},
+			},
+		}
+		a := newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-hist-tap",
+			Name:           "HistTap",
+			LastMessageTS:  500,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Store.UpsertMessage(&db.Message{
+			MessageID:      "target-1",
+			ConversationID: "c-hist-tap",
+			Body:           "hello",
+			TimestampMS:    100,
+			Status:         "INCOMING_COMPLETE",
+			Reactions:      "",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		a.DeepBackfill()
+
+		if target, err := a.Store.GetMessageByID("target-1"); err != nil || target == nil || target.Reactions != "" {
+			t.Fatalf("DeepBackfill mutated target reactions: got %+v (err=%v)", target, err)
+		}
+		if got, _ := a.Store.GetConversation("c-hist-tap"); got.Tab != db.TabArchive {
+			t.Fatalf("c-hist-tap tab = %q, want %q", got.Tab, db.TabArchive)
+		}
+	})
+}
 
 // mockGMClient implements GMClient for testing.
 type mockGMClient struct {
@@ -2101,4 +2241,361 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 			t.Fatalf("iter %d: pending %s falsely deleted (row=%+v err=%v)", i, tmpID, row, err)
 		}
 	}
+}
+
+func TestRecentReconcileUnarchivesOnNewMessage_DeepBackfillDoesNot(t *testing.T) {
+	t.Run("recent reconcile unarchives on newer message and 0ms tie, but not cold snapshot or tapback", func(t *testing.T) {
+		c1 := makeConv("c1", "Alice")
+		c1.LastMessageTimestamp = 200 * 1000
+		c1.Status = gmproto.ConversationStatus_ACTIVE
+		c2 := makeConv("c2", "Bob")
+		c2.LastMessageTimestamp = 100 * 1000
+		c2.Status = gmproto.ConversationStatus_ACTIVE
+		cCold := makeConv("c-cold", "Cold")
+		cCold.LastMessageTimestamp = 100 * 1000
+		cCold.Status = gmproto.ConversationStatus_ACTIVE
+		cTap := makeConv("c-tap", "Tapback")
+		cTap.LastMessageTimestamp = 200 * 1000
+		cTap.Status = gmproto.ConversationStatus_ACTIVE
+		cStub := makeConv("c-stub", "Stub")
+		cStub.LastMessageTimestamp = 200 * 1000
+		cStub.Status = gmproto.ConversationStatus_ACTIVE
+		cTomb := makeConv("c-tomb", "Tombstone")
+		cTomb.LastMessageTimestamp = 200 * 1000
+		cTomb.Status = gmproto.ConversationStatus_ACTIVE
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{c1, c2, cCold, cTap, cStub, cTomb}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c1":     {{makeMsg("m-new", "c1", "gap message", 200)}},
+				"c2":     {{makeMsg("m-tie", "c2", "same ms message", 100)}},
+				"c-cold": {{makeMsg("m-cold", "c-cold", "already known snapshot msg", 100)}},
+				"c-tap":  {{makeMsg("m-tap", "c-tap", `Loved "seed"`, 200)}},
+				"c-stub": {{&gmproto.Message{
+					MessageID:      "m-stub",
+					ConversationID: "c-stub",
+					Timestamp:      200 * 1000,
+					MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+				}}},
+				"c-tomb": {{&gmproto.Message{
+					MessageID:      "m-tomb",
+					ConversationID: "c-tomb",
+					Timestamp:      200 * 1000,
+					MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT},
+					MessageInfo: []*gmproto.MessageInfo{{
+						Data: &gmproto.MessageInfo_MessageContent{
+							MessageContent: &gmproto.MessageContent{Content: "Switched to text"},
+						},
+					}},
+				}}},
+			},
+		}
+		a := newTestApp(t, mock)
+		for _, id := range []string{"c1", "c2", "c-cold", "c-tap", "c-stub", "c-tomb"} {
+			if err := a.Store.UpsertConversation(&db.Conversation{
+				ConversationID: id,
+				Name:           id,
+				LastMessageTS:  100,
+				Tab:            db.TabArchive,
+			}); err != nil {
+				t.Fatalf("seed %s: %v", id, err)
+			}
+		}
+		// Seed a prior local message on c2 (proving a genuine 0ms tie with localLatestTS > 0)
+		// and on c-tap (target of the tapback reaction), while leaving c-cold without local rows.
+		for _, msg := range []*db.Message{
+			{MessageID: "seed-c2", ConversationID: "c2", Body: "seed", TimestampMS: 100, Status: "INCOMING_COMPLETE"},
+			{MessageID: "seed-tap", ConversationID: "c-tap", Body: "seed", TimestampMS: 100, Status: "INCOMING_COMPLETE"},
+		} {
+			if err := a.Store.UpsertMessage(msg); err != nil {
+				t.Fatalf("seed msg %s: %v", msg.MessageID, err)
+			}
+		}
+
+		a.reconcileRecentConversations("listen_recovered")
+
+		for _, tc := range []struct {
+			id      string
+			wantTab string
+		}{
+			{"c1", db.TabInbox},
+			{"c2", db.TabInbox},
+			{"c-cold", db.TabArchive},
+			{"c-tap", db.TabArchive},
+			{"c-stub", db.TabArchive},
+			{"c-tomb", db.TabArchive},
+		} {
+			got, err := a.Store.GetConversation(tc.id)
+			if err != nil {
+				t.Fatalf("get %s: %v", tc.id, err)
+			}
+			if got.Tab != tc.wantTab {
+				t.Fatalf("%s tab = %q, want %q", tc.id, got.Tab, tc.wantTab)
+			}
+		}
+		if tapMsg, err := a.Store.GetMessageByID("m-tap"); err != nil || tapMsg == nil {
+			t.Fatalf("expected backfill tapback stored as fallback message, got %+v (err=%v)", tapMsg, err)
+		}
+		if seedTap, err := a.Store.GetMessageByID("seed-tap"); err != nil || seedTap == nil || seedTap.Reactions != "" {
+			t.Fatalf("expected backfill not to mutate seed reactions via ApplyTapback, got %+v (err=%v)", seedTap, err)
+		}
+	})
+
+	t.Run("deep backfill and shallow backfill keep locally archived ACTIVE threads archived", func(t *testing.T) {
+		archConv := makeConv("c-arch", "Archived")
+		archConv.LastMessageTimestamp = 500 * 1000
+		archConv.Status = gmproto.ConversationStatus_ARCHIVED
+		localArchActive := makeConv("c-local-arch", "LocallyArchived")
+		localArchActive.LastMessageTimestamp = 500 * 1000
+		localArchActive.Status = gmproto.ConversationStatus_ACTIVE
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX:   {{localArchActive}},
+				gmproto.ListConversationsRequest_ARCHIVE: {{archConv}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-arch":       {{makeMsg("m-old", "c-arch", "archived msg", 500)}},
+				"c-local-arch": {{makeMsg("m-hist", "c-local-arch", "old msg ahead of repaired ts", 500)}},
+			},
+		}
+		a := newTestApp(t, mock)
+		for _, id := range []string{"c-arch", "c-local-arch"} {
+			if err := a.Store.UpsertConversation(&db.Conversation{
+				ConversationID: id,
+				Name:           id,
+				LastMessageTS:  100,
+				Tab:            db.TabArchive,
+			}); err != nil {
+				t.Fatalf("seed %s: %v", id, err)
+			}
+		}
+
+		if err := a.Backfill(); err != nil {
+			t.Fatalf("Backfill(): %v", err)
+		}
+		a.DeepBackfill()
+
+		for _, id := range []string{"c-arch", "c-local-arch"} {
+			got, err := a.Store.GetConversation(id)
+			if err != nil {
+				t.Fatalf("get %s: %v", id, err)
+			}
+			if got.Tab != db.TabArchive {
+				t.Fatalf("%s tab after backfills = %q, want %q", id, got.Tab, db.TabArchive)
+			}
+		}
+	})
+
+	t.Run("refreshPendingMediaMessageAttempt unarchives when pending attachment hydrates", func(t *testing.T) {
+		hydratedMsg := &gmproto.Message{
+			MessageID:      "m-pending-1",
+			ConversationID: "c-pending",
+			Timestamp:      200 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MediaContent{
+					MediaContent: &gmproto.MediaContent{
+						MediaID:       "hydrated-media",
+						MimeType:      "image/png",
+						DecryptionKey: []byte{0x01},
+					},
+				},
+			}},
+		}
+		mock := &mockGMClient{
+			messages: map[string][][]*gmproto.Message{
+				"c-pending": {{hydratedMsg}},
+			},
+		}
+		a := newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-pending",
+			Name:           "Pending",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatalf("seed conv: %v", err)
+		}
+		if err := a.Store.UpsertMessage(&db.Message{
+			MessageID:      "m-pending-1",
+			ConversationID: "c-pending",
+			TimestampMS:    200,
+			Status:         "INCOMING_DOWNLOADING",
+		}); err != nil {
+			t.Fatalf("seed pending msg: %v", err)
+		}
+
+		refreshed, resolved := a.refreshPendingMediaMessageAttempt("c-pending", "m-pending-1")
+		if !refreshed || !resolved {
+			t.Fatalf("refreshPendingMediaMessageAttempt = (%v, %v), want (true, true)", refreshed, resolved)
+		}
+		if got, _ := a.Store.GetConversation("c-pending"); got.Tab != db.TabInbox || got.LastMessageTS != 200 {
+			t.Fatalf("hydrated pending media conv = %+v, want TabInbox LastMessageTS=200", got)
+		}
+	})
+}
+
+type raceHookHistory struct {
+	onAppendMessage func()
+}
+
+func (h *raceHookHistory) AppendHistoryConversation(context.Context, *gmproto.Conversation) error {
+	return nil
+}
+
+func (h *raceHookHistory) AppendHistoryMessage(context.Context, string, *gmproto.Conversation, *gmproto.Message) error {
+	if h.onAppendMessage != nil {
+		h.onAppendMessage()
+	}
+	return nil
+}
+
+func TestPendingMediaRefreshDoesNotReUnarchiveAfterConcurrentHydrateAndArchive(t *testing.T) {
+	hydratedMsg := &gmproto.Message{
+		MessageID:      "m-pending-race",
+		ConversationID: "c-pending-race",
+		Timestamp:      200 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MediaContent{
+				MediaContent: &gmproto.MediaContent{
+					MediaID:       "hydrated-media-race",
+					MimeType:      "image/png",
+					DecryptionKey: []byte{0x01},
+				},
+			},
+		}},
+	}
+	mock := &mockGMClient{
+		messages: map[string][][]*gmproto.Message{
+			"c-pending-race": {{hydratedMsg}},
+		},
+	}
+	a := newTestApp(t, mock)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-pending-race",
+		Name:           "PendingRace",
+		LastMessageTS:  100,
+		Tab:            db.TabArchive,
+	}); err != nil {
+		t.Fatalf("seed conv: %v", err)
+	}
+	if err := a.Store.UpsertMessage(&db.Message{
+		MessageID:      "m-pending-race",
+		ConversationID: "c-pending-race",
+		TimestampMS:    200,
+		Status:         "INCOMING_AUTO_DOWNLOADING",
+	}); err != nil {
+		t.Fatalf("seed pending msg: %v", err)
+	}
+
+	handler := &client.EventHandler{Store: a.Store, Logger: zerolog.Nop()}
+	a.gmHistory = &raceHookHistory{
+		onAppendMessage: func() {
+			// Concurrent live Frame 2 arrives and hydrates the message, unarchiving the thread,
+			// and the user archives it before refreshPendingMediaMessageAttempt writes to legacy DB.
+			handler.Handle(&libgm.WrappedMessage{Message: hydratedMsg})
+			if err := a.Store.SetConversationTab("c-pending-race", db.TabArchive); err != nil {
+				t.Errorf("SetConversationTab(TabArchive): %v", err)
+			}
+		},
+	}
+
+	refreshed, resolved := a.refreshPendingMediaMessageAttempt("c-pending-race", "m-pending-race")
+	if !refreshed || !resolved {
+		t.Fatalf("refreshPendingMediaMessageAttempt = (%v, %v), want (true, true)", refreshed, resolved)
+	}
+	if got, _ := a.Store.GetConversation("c-pending-race"); got.Tab != db.TabArchive {
+		t.Fatalf("concurrent live hydrate + user archive was overwritten by refreshPendingMediaMessageAttempt: tab = %q, want %q", got.Tab, db.TabArchive)
+	}
+}
+
+func TestRecentReconcileSameMillisecondMicrosecondAndArchiveRaceGuards(t *testing.T) {
+	t.Run("sub-millisecond older fetched message does not undo archive after newer live message", func(t *testing.T) {
+		conv := makeConv("c-subms", "SubMS")
+		conv.LastMessageTimestamp = 200*1000 + 999
+		conv.Status = gmproto.ConversationStatus_ACTIVE
+
+		olderSameMS := makeMsg("m-older-subms", "c-subms", "older 200001us", 200)
+		olderSameMS.Timestamp = 200*1000 + 1
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{conv}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-subms": {{olderSameMS}},
+			},
+		}
+		a := newTestApp(t, mock)
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-subms",
+			Name:           "SubMS",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		handler := &client.EventHandler{Store: a.Store, Logger: zerolog.Nop()}
+		newerLive := makeMsg("m-newer-live", "c-subms", "newer 200999us", 200)
+		newerLive.Timestamp = 200*1000 + 999
+		handler.Handle(&libgm.WrappedMessage{Message: newerLive})
+		if err := a.Store.SetConversationTab("c-subms", db.TabArchive); err != nil {
+			t.Fatal(err)
+		}
+
+		a.reconcileRecentConversations("subms_guard")
+
+		if got, _ := a.Store.GetConversation("c-subms"); got.Tab != db.TabArchive {
+			t.Fatalf("older sub-ms backfill message reopened thread: tab = %q, want %q", got.Tab, db.TabArchive)
+		}
+	})
+
+	t.Run("exact microsecond live plus manual archive during fetch suppresses backfill tie", func(t *testing.T) {
+		conv := makeConv("c-eq-us", "EqUS")
+		conv.LastMessageTimestamp = 200 * 1000
+		conv.Status = gmproto.ConversationStatus_ACTIVE
+
+		var a *App
+		clock := time.UnixMilli(1_900_000_000_000)
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{conv}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-eq-us": {{makeMsg("m-older-same-us", "c-eq-us", "fetched same us", 200)}},
+			},
+		}
+		mock.afterFetchMessages = func(convID string, pageIdx int) {
+			if convID != "c-eq-us" || pageIdx != 0 {
+				return
+			}
+			handler := &client.EventHandler{Store: a.Store, Logger: zerolog.Nop()}
+			handler.Handle(&libgm.WrappedMessage{Message: makeMsg("m-live-same-us", "c-eq-us", "live same us", 200)})
+			clock = clock.Add(5 * time.Millisecond)
+			if err := a.Store.SetConversationTab("c-eq-us", db.TabArchive); err != nil {
+				t.Errorf("SetConversationTab: %v", err)
+			}
+		}
+
+		a = newTestApp(t, mock)
+		a.Store.SetNow(func() time.Time { return clock })
+		if err := a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-eq-us",
+			Name:           "EqUS",
+			LastMessageTS:  100,
+			Tab:            db.TabArchive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		a.reconcileRecentConversations("eq_us_race")
+
+		if got, _ := a.Store.GetConversation("c-eq-us"); got.Tab != db.TabArchive {
+			t.Fatalf("concurrent exact-us archive was undone by backfill tie: tab = %q, want %q", got.Tab, db.TabArchive)
+		}
+	})
 }

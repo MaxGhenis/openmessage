@@ -515,6 +515,135 @@ func TestMergeConversationIDs(t *testing.T) {
 	}
 }
 
+func TestMergeConversationIDsPreservesTabAndKeepArchived(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("VIP")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+
+	// 1) target == nil preserves source TabArchive and KeepArchived.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "src-nil",
+		LastMessageTS:  5000,
+		Tab:            TabArchive,
+		KeepArchived:   true,
+	}); err != nil {
+		t.Fatalf("seed src-nil: %v", err)
+	}
+	if err := store.MergeConversationIDs("src-nil", "dst-nil"); err != nil {
+		t.Fatalf("merge nil target: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-nil"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("dst-nil = %+v, want TabArchive keep=true", got)
+	}
+
+	// 2) target in TabInbox (older TS) + source in TabArchive (newer TS) -> preserves TabArchive.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-arch", LastMessageTS: 5000, Tab: TabArchive},
+		{ConversationID: "dst-inbox-old", LastMessageTS: 1000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-arch", "dst-inbox-old"); err != nil {
+		t.Fatalf("merge src-arch -> dst-inbox-old: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-inbox-old"); got.Tab != TabArchive {
+		t.Fatalf("dst-inbox-old tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 3) target in TabInbox + source in custom tab -> preserves custom tab.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-custom", LastMessageTS: 1000, Tab: customTab.TabID},
+		{ConversationID: "dst-inbox-new", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-custom", "dst-inbox-new"); err != nil {
+		t.Fatalf("merge src-custom -> dst-inbox-new: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-inbox-new"); got.Tab != customTab.TabID {
+		t.Fatalf("dst-inbox-new tab = %q, want %q", got.Tab, customTab.TabID)
+	}
+
+	// 4) target in TabInbox + source KeepArchived -> preserves TabArchive and KeepArchived.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-keep", LastMessageTS: 1000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "dst-keep", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-keep", "dst-keep"); err != nil {
+		t.Fatalf("merge src-keep -> dst-keep: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-keep"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("dst-keep = %+v, want TabArchive keep=true", got)
+	}
+
+	// 5) target in TabInbox (newer TS) + source in TabArchive (older TS, not KeepArchived) -> preserves TabArchive so merging archived LID/alias never unarchives.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-old-arch", LastMessageTS: 1000, Tab: TabArchive},
+		{ConversationID: "dst-newer-inbox", LastMessageTS: 5000, Tab: TabInbox},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-old-arch", "dst-newer-inbox"); err != nil {
+		t.Fatalf("merge src-old-arch -> dst-newer-inbox: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-newer-inbox"); got.Tab != TabArchive {
+		t.Fatalf("dst-newer-inbox tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 6) target in TabArchive (older TS) + source in TabInbox (newer TS, passive @lid) -> preserves TabArchive.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-newer-inbox", LastMessageTS: 5000, Tab: TabInbox},
+		{ConversationID: "dst-older-arch", LastMessageTS: 1000, Tab: TabArchive},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-newer-inbox", "dst-older-arch"); err != nil {
+		t.Fatalf("merge src-newer-inbox -> dst-older-arch: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-older-arch"); got.Tab != TabArchive {
+		t.Fatalf("dst-older-arch tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// 7) target in custom tab + source KeepArchived -> preserves custom tab and records KeepArchived.
+	for _, c := range []*Conversation{
+		{ConversationID: "src-keep-custom", LastMessageTS: 5000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "dst-custom", LastMessageTS: 1000, Tab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(c); err != nil {
+			t.Fatalf("seed %s: %v", c.ConversationID, err)
+		}
+	}
+	if err := store.MergeConversationIDs("src-keep-custom", "dst-custom"); err != nil {
+		t.Fatalf("merge src-keep-custom -> dst-custom: %v", err)
+	}
+	if got, _ := store.GetConversation("dst-custom"); got.Tab != customTab.TabID || !got.KeepArchived {
+		t.Fatalf("dst-custom = %+v, want customTab keep=true", got)
+	}
+
+	// FindConversation returns (nil, nil) on missing row and the row when present.
+	if missing, err := store.FindConversation("does-not-exist"); err != nil || missing != nil {
+		t.Fatalf("FindConversation(missing) = (%+v, %v), want (nil, nil)", missing, err)
+	}
+	if present, err := store.FindConversation("dst-custom"); err != nil || present == nil {
+		t.Fatalf("FindConversation(dst-custom) = (%+v, %v), want non-nil row", present, err)
+	}
+}
+
 func TestDeleteConversationRemovesConversationMessagesAndDrafts(t *testing.T) {
 	store := newTestStore(t)
 
@@ -852,5 +981,535 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 	state, err := store.GetConversationSubjectState("whatsapp:120363000000000001@g.us")
 	if err != nil || state != "cleared" {
 		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
+	}
+}
+
+func TestUnarchiveConversationAndSnapshotBehavior(t *testing.T) {
+	store := newTestStore(t)
+
+	customTab, err := store.CreateTab("Follow up")
+	if err != nil {
+		t.Fatalf("CreateTab: %v", err)
+	}
+	// UpsertConversation must persist Tab and KeepArchived directly on initial INSERT.
+	for _, seed := range []*Conversation{
+		{ConversationID: "arch", Name: "Archived", LastMessageTS: 5000, Tab: TabArchive},
+		{ConversationID: "keep", Name: "Spam", LastMessageTS: 5000, Tab: TabArchive, KeepArchived: true},
+		{ConversationID: "custom", Name: "Custom", LastMessageTS: 5000, Tab: customTab.TabID},
+	} {
+		if err := store.UpsertConversation(seed); err != nil {
+			t.Fatalf("UpsertConversation(%s): %v", seed.ConversationID, err)
+		}
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive || got.KeepArchived {
+		t.Fatalf("inserted arch = %+v, want TabArchive keep=false", got)
+	}
+	if got, _ := store.GetConversation("keep"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("inserted keep = %+v, want TabArchive keep=true", got)
+	}
+
+	// ApplyConversationSnapshot must never unarchive a locally archived thread solely
+	// from snapshotTS > existing.LastMessageTS.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "arch",
+		Name:           "Archived",
+		LastMessageTS:  6000,
+		UnreadCount:    1,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("newer active snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive {
+		t.Fatalf("newer active snapshot unarchived arch: tab = %q, want %q", got.Tab, TabArchive)
+	}
+
+	// UnarchiveConversation moves TabArchive -> TabInbox when KeepArchived is false,
+	// leaves KeepArchived conversations archived, and preserves custom tabs.
+	if err := store.UnarchiveConversation("keep"); err != nil {
+		t.Fatalf("UnarchiveConversation(keep): %v", err)
+	}
+	if got, _ := store.GetConversation("keep"); got.Tab != TabArchive {
+		t.Fatalf("UnarchiveConversation unlocked keep-archived thread: tab = %q", got.Tab)
+	}
+	if err := store.UnarchiveConversation("arch"); err != nil {
+		t.Fatalf("UnarchiveConversation(arch): %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabInbox {
+		t.Fatalf("UnarchiveConversation(arch) tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// Transitioning KeepArchived false -> true moves TabInbox -> TabArchive (and updates lock),
+	// while preserving manual local unarchive on subsequent snapshots where KeepArchived stays true.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "arch",
+		Name:              "Archived",
+		LastMessageTS:     6500,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("transition to keep_archived: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabArchive || !got.KeepArchived {
+		t.Fatalf("transition to keep_archived = %+v, want TabArchive keep=true", got)
+	}
+	if err := store.SetConversationTab("arch", TabInbox); err != nil {
+		t.Fatalf("manual local unarchive: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "arch",
+		Name:              "Archived",
+		LastMessageTS:     6600,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("repeat keep_archived snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.Tab != TabInbox || !got.KeepArchived {
+		t.Fatalf("repeat keep_archived hijacked manual unarchive: %+v", got)
+	}
+	// Stale snapshot (LastMessageTS < existing 6600) must not clear KeepArchived.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "arch",
+		Name:              "Archived",
+		LastMessageTS:     6550,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("stale ACTIVE snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); !got.KeepArchived || got.LastMessageTS != 6600 {
+		t.Fatalf("stale ACTIVE snapshot mutated lock/ts: %+v", got)
+	}
+	// Status-omitted (UNKNOWN_CONVERSATION_STATUS -> FolderStatusKnown=false) newer snapshot must not clear KeepArchived.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "arch",
+		Name:              "Archived",
+		LastMessageTS:     6650,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		FolderStatusKnown: false,
+	}); err != nil {
+		t.Fatalf("unknown-status snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); !got.KeepArchived {
+		t.Fatalf("unknown-status snapshot cleared KeepArchived: %+v", got)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "arch",
+		Name:              "Archived",
+		LastMessageTS:     6700,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("clear keep_archived: %v", err)
+	}
+	if got, _ := store.GetConversation("arch"); got.KeepArchived {
+		t.Fatalf("expected KeepArchived cleared after ACTIVE snapshot, got %+v", got)
+	}
+
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "custom",
+		Name:              "Custom",
+		LastMessageTS:     7000,
+		UnreadCount:       1,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("newer custom-tab snapshot: %v", err)
+	}
+	if err := store.UnarchiveConversation("custom"); err != nil {
+		t.Fatalf("UnarchiveConversation(custom): %v", err)
+	}
+	if got, _ := store.GetConversation("custom"); got.Tab != customTab.TabID {
+		t.Fatalf("custom tab modified = %q, want %q", got.Tab, customTab.TabID)
+	}
+}
+
+func TestUnarchiveGuardsMutedRestrictedAndMigrationArchivedTS(t *testing.T) {
+	store := newTestStore(t)
+
+	// Muted archived thread: passive UnarchiveConversation and StoreMessageAndMaybeUnarchive
+	// must keep it archived, while explicit RecordOutgoingMessage unarchives it.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:   "muted-arch",
+		Name:             "Muted",
+		LastMessageTS:    100,
+		NotificationMode: NotificationModeMuted,
+		Tab:              TabArchive,
+	}); err != nil {
+		t.Fatalf("seed muted-arch: %v", err)
+	}
+	if err := store.UnarchiveConversation("muted-arch"); err != nil {
+		t.Fatalf("UnarchiveConversation(muted): %v", err)
+	}
+	if got, _ := store.GetConversation("muted-arch"); got.Tab != TabArchive {
+		t.Fatalf("muted thread unarchived passively: tab = %q", got.Tab)
+	}
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "muted-in-1",
+		ConversationID: "muted-arch",
+		Body:           "ping",
+		TimestampMS:    200,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("StoreMessageAndMaybeUnarchive(muted) = (%v, %v), want (false, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("muted-arch"); got.Tab != TabArchive || got.LastMessageTS != 200 || got.QualifyingActivityTS != 200 {
+		t.Fatalf("muted thread after incoming = %+v, want TabArchive ts=200", got)
+	}
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "muted-out-1",
+		ConversationID: "muted-arch",
+		Body:           "reply",
+		IsFromMe:       true,
+		TimestampMS:    300,
+		Status:         "OUTGOING_SENDING",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage(muted): %v", err)
+	}
+	if got, _ := store.GetConversation("muted-arch"); got.Tab != TabInbox {
+		t.Fatalf("muted thread after explicit outgoing = %q, want TabInbox", got.Tab)
+	}
+
+	// SetConversationsTab to TabArchive latches archived_ts = max(last_message_ts, qualifying_activity_ts).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "batch-arch",
+		Name:           "Batch",
+		LastMessageTS:  450,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("seed batch-arch: %v", err)
+	}
+	if err := store.SetConversationsTab([]string{"batch-arch"}, TabArchive); err != nil {
+		t.Fatalf("SetConversationsTab: %v", err)
+	}
+	if got, _ := store.GetConversation("batch-arch"); got.Tab != TabArchive || got.ArchivedTS != 450 {
+		t.Fatalf("batch-arch = %+v, want TabArchive ArchivedTS=450", got)
+	}
+
+	// RestrictedFolder lock survives stale/status-omitted ACTIVE snapshots and preserves on merge.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-conv",
+		Name:              "Spam",
+		LastMessageTS:     500,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed spam-conv: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-conv",
+		Name:              "Spam",
+		LastMessageTS:     400, // stale
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("stale ACTIVE on spam: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-conv",
+		Name:              "Spam",
+		LastMessageTS:     600,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: false, // status omitted
+	}); err != nil {
+		t.Fatalf("unknown status on spam: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-conv"); !got.RestrictedFolder || !got.KeepArchived || got.Tab != TabArchive {
+		t.Fatalf("spam-conv = %+v, want locked RestrictedFolder", got)
+	}
+
+	// DB migration initializes archived_ts for pre-existing archived rows once on upgrade.
+	path := t.TempDir() + "/legacy.db"
+	rawDB, err := New(path)
+	if err != nil {
+		t.Fatalf("New(legacy): %v", err)
+	}
+	if _, err := rawDB.db.Exec(`INSERT INTO conversations (conversation_id, name, last_message_ts, tab) VALUES ('pre-arch', 'Legacy', 900, 'archive')`); err != nil {
+		t.Fatalf("insert pre-arch: %v", err)
+	}
+	// Simulate pre-upgrade schema by dropping archived_ts via SQLite if possible, or reset and verify New() migration.
+	if _, err := rawDB.db.Exec(`ALTER TABLE conversations DROP COLUMN archived_ts`); err != nil {
+		rawDB.Close()
+		t.Fatalf("drop archived_ts for migration test: %v", err)
+	}
+	rawDB.Close()
+
+	reopened, err := New(path)
+	if err != nil {
+		t.Fatalf("reopen migrated db: %v", err)
+	}
+	defer reopened.Close()
+	if got, err := reopened.GetConversation("pre-arch"); err != nil || got.ArchivedTS != 900 || got.ArchivedUS != 900*1000+999 {
+		t.Fatalf("migrated pre-arch = %+v (err=%v), want ArchivedTS=900 ArchivedUS=900999", got, err)
+	}
+
+	// DB migration backfills folder_lock_us for pre-existing locked conversations.
+	lockPath := t.TempDir() + "/legacy_folder_lock.db"
+	lockDB, err := New(lockPath)
+	if err != nil {
+		t.Fatalf("New(legacy_folder_lock): %v", err)
+	}
+	if _, err := lockDB.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, last_message_ts, last_message_us, tab, keep_archived, restricted_folder)
+		VALUES
+			('pre-spam', 'Spam', 900, 900250, 'archive', 1, 1),
+			('pre-keep', 'Keep', 800, 0, 'archive', 1, 0),
+			('pre-open', 'Open', 700, 700500, 'archive', 0, 0)
+	`); err != nil {
+		lockDB.Close()
+		t.Fatalf("insert pre-upgrade folder lock rows: %v", err)
+	}
+	if _, err := lockDB.db.Exec(`ALTER TABLE conversations DROP COLUMN folder_lock_us`); err != nil {
+		lockDB.Close()
+		t.Fatalf("drop folder_lock_us for migration test: %v", err)
+	}
+	lockDB.Close()
+
+	reopenedLockDB, err := New(lockPath)
+	if err != nil {
+		t.Fatalf("reopen migrated folder_lock_us db: %v", err)
+	}
+	defer reopenedLockDB.Close()
+	if got, err := reopenedLockDB.GetConversation("pre-spam"); err != nil || got.FolderLockUS != 900250 {
+		t.Fatalf("migrated pre-spam = %+v (err=%v), want FolderLockUS=900250", got, err)
+	}
+	if got, err := reopenedLockDB.GetConversation("pre-keep"); err != nil || got.FolderLockUS != 800*1000 {
+		t.Fatalf("migrated pre-keep = %+v (err=%v), want FolderLockUS=800000", got, err)
+	}
+	if got, err := reopenedLockDB.GetConversation("pre-open"); err != nil || got.FolderLockUS != 0 {
+		t.Fatalf("migrated pre-open = %+v (err=%v), want FolderLockUS=0", got, err)
+	}
+
+	// Equal-timestamp delayed ACTIVE snapshot must never clear existing Spam/Blocked
+	// or KeepArchived locks, while an equal-timestamp stricter lock still applies.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-eq",
+		Name:              "SpamEq",
+		LastMessageTS:     500,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed spam-eq: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-eq",
+		Name:              "SpamEq",
+		LastMessageTS:     500, // equal timestamp delayed ACTIVE
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("equal-ts ACTIVE on spam-eq: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-eq"); !got.RestrictedFolder || !got.KeepArchived || got.Tab != TabArchive {
+		t.Fatalf("equal-ts ACTIVE cleared RestrictedFolder lock: %+v", got)
+	}
+
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "inbox-eq",
+		Name:           "InboxEq",
+		LastMessageTS:  500,
+		Tab:            TabInbox,
+	}); err != nil {
+		t.Fatalf("seed inbox-eq: %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "inbox-eq",
+		Name:              "InboxEq",
+		LastMessageTS:     500, // equal-ts move into SPAM folder
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("equal-ts SPAM on inbox-eq: %v", err)
+	}
+	if got, _ := store.GetConversation("inbox-eq"); !got.RestrictedFolder || !got.KeepArchived || got.Tab != TabArchive {
+		t.Fatalf("equal-ts stricter SPAM snapshot not applied: %+v", got)
+	}
+}
+
+func TestApplyConversationSnapshotFolderLockTracksMoveOutOfSpam(t *testing.T) {
+	store := newTestStore(t)
+
+	// 1) Spam snapshot at T=1000 sets RestrictedFolder + KeepArchived and records FolderLockUS=1000*1000.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-unmark",
+		Name:              "Not Spam",
+		LastMessageTS:     1000,
+		LastMessageUS:     1000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed spam snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-unmark"); got.FolderLockUS != 1000*1000 || !got.RestrictedFolder || !got.KeepArchived {
+		t.Fatalf("after spam snapshot = %+v, want FolderLockUS=1000000 locked", got)
+	}
+
+	// 2) User marks thread Not Spam on phone with no new message: ACTIVE snapshot at T=1000 ties lock time.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-unmark",
+		Name:              "Not Spam",
+		LastMessageTS:     1000,
+		LastMessageUS:     1000 * 1000,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("equal-ts ACTIVE snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-unmark"); !got.RestrictedFolder || !got.KeepArchived || got.FolderLockUS != 1000*1000 {
+		t.Fatalf("equal-ts ACTIVE cleared lock unexpectedly: %+v", got)
+	}
+
+	// 3) Next live message arrives at T=2000 BEFORE its ACTIVE snapshot, advancing last_message_us to 2000*1000.
+	unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "msg-2000",
+		ConversationID: "spam-unmark",
+		Body:           "follow up",
+		TimestampMS:    2000,
+		TimestampUS:    2000 * 1000,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || unarchived {
+		t.Fatalf("msg-2000 unarchived = (%v, %v), want (false, nil)", unarchived, err)
+	}
+
+	// 4) Its ACTIVE snapshot arrives at T=2000 (tying last_message_us, but > FolderLockUS=1000*1000) -> clears lock!
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-unmark",
+		Name:              "Not Spam",
+		LastMessageTS:     2000,
+		LastMessageUS:     2000 * 1000,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("newer-than-lock ACTIVE snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-unmark"); got.RestrictedFolder || got.KeepArchived || got.FolderLockUS != 0 {
+		t.Fatalf("ACTIVE snapshot newer than lock did not clear lock: %+v", got)
+	}
+
+	// 5) Subsequent live message at T=3000 now unarchives normally.
+	unarchived, err = store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "msg-3000",
+		ConversationID: "spam-unmark",
+		Body:           "back in inbox",
+		TimestampMS:    3000,
+		TimestampUS:    3000 * 1000,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, "")
+	if err != nil || !unarchived {
+		t.Fatalf("msg-3000 unarchived = (%v, %v), want (true, nil)", unarchived, err)
+	}
+	if got, _ := store.GetConversation("spam-unmark"); got.Tab != TabInbox {
+		t.Fatalf("after msg-3000 tab = %q, want %q", got.Tab, TabInbox)
+	}
+
+	// 6) Re-lock at T=4000, then live messages arrive at T=5000 and T=6000 BEFORE the
+	// T=5000 ACTIVE snapshot arrives. Even though T=5000 < existing last_message_us (6000),
+	// it is > FolderLockUS (4000) and must clear the lock.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-unmark",
+		Name:              "Not Spam",
+		LastMessageTS:     4000,
+		LastMessageUS:     4000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("re-lock at 4000: %v", err)
+	}
+	for _, ts := range []int64{5000, 6000} {
+		unarchived, err := store.StoreMessageAndMaybeUnarchive(&Message{
+			MessageID:      fmt.Sprintf("msg-%d", ts),
+			ConversationID: "spam-unmark",
+			Body:           fmt.Sprintf("msg %d", ts),
+			TimestampMS:    ts,
+			TimestampUS:    ts * 1000,
+			Status:         "INCOMING_COMPLETE",
+		}, true, true, "")
+		if err != nil || unarchived {
+			t.Fatalf("msg-%d while locked = (%v, %v), want (false, nil)", ts, unarchived, err)
+		}
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "spam-unmark",
+		Name:              "Not Spam",
+		LastMessageTS:     5000, // trails existing last_message_us (6000), but > FolderLockUS (4000)
+		LastMessageUS:     5000 * 1000,
+		Tab:               TabInbox,
+		KeepArchived:      false,
+		RestrictedFolder:  false,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("late ACTIVE snapshot at 5000: %v", err)
+	}
+	if got, _ := store.GetConversation("spam-unmark"); got.RestrictedFolder || got.KeepArchived || got.FolderLockUS != 0 || got.LastMessageTS != 6000 {
+		t.Fatalf("late ACTIVE snapshot > lock did not clear lock (or regressed recency): %+v", got)
+	}
+
+	// 7) KEEP_ARCHIVED lock at T2, new message at T3, user moves to Inbox, then
+	// delayed T1 SPAM snapshot arrives (< FolderLockUS T2) -> must NOT restrict or re-archive.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "keep-then-old-spam",
+		Name:              "KeepThenOldSpam",
+		LastMessageTS:     2000,
+		LastMessageUS:     2000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed KEEP_ARCHIVED at T2: %v", err)
+	}
+	if _, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "msg-keep-t3",
+		ConversationID: "keep-then-old-spam",
+		Body:           "t3",
+		TimestampMS:    3000,
+		TimestampUS:    3000 * 1000,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, ""); err != nil {
+		t.Fatalf("store msg-keep-t3: %v", err)
+	}
+	if err := store.SetConversationTab("keep-then-old-spam", TabInbox); err != nil {
+		t.Fatalf("SetConversationTab(TabInbox): %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "keep-then-old-spam",
+		Name:              "KeepThenOldSpam",
+		LastMessageTS:     1000, // T1 < FolderLockUS (T2=2000)
+		LastMessageUS:     1000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("delayed T1 SPAM snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("keep-then-old-spam"); got.Tab != TabInbox || got.RestrictedFolder || got.FolderLockUS != 2000*1000 {
+		t.Fatalf("delayed T1 SPAM snapshot overrode T2 lock / moved Inbox to Archive: %+v", got)
 	}
 }

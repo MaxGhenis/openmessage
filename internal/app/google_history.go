@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+
+	"github.com/maxghenis/openmessage/internal/db"
 )
 
 var (
@@ -129,22 +131,49 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 // storeMessage offers the message to v2, together with the snapshot of the
 // conversation it was fetched from (nil when the catch-up fetched messages
 // without listing their conversation), and writes the legacy row. The order
-// and the closed rule are storeConversation's.
+// and the closed rule are storeConversation's. It reports whether a regular
+// message row was persisted to the legacy store (false when skipped as a stub,
+// consumed as a tapback reaction, or aborted by a closed catch-up generation).
 func (c *googleCatchUp) storeMessage(
 	conversationID string,
 	conversation *gmproto.Conversation,
 	message *gmproto.Message,
-) {
+) bool {
+	stored, _ := c.storeMessageWithUnarchive(conversationID, conversation, message, false, false, "")
+	return stored
+}
+
+func (c *googleCatchUp) storeMessageWithUnarchive(
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	allowUnarchive bool,
+	advanceRecency bool,
+	ignoreExistingID string,
+) (bool, bool) {
+	return c.storeMessageWithOptions(conversationID, conversation, message, db.MessageStoreOptions{
+		AllowUnarchive:   allowUnarchive,
+		AdvanceRecency:   advanceRecency,
+		IgnoreExistingID: ignoreExistingID,
+	})
+}
+
+func (c *googleCatchUp) storeMessageWithOptions(
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	opts db.MessageStoreOptions,
+) (bool, bool) {
 	if c.closed {
-		return
+		return false, false
 	}
 	if c.history != nil && message != nil {
 		c.record(c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message))
 		if c.closed {
-			return
+			return false, false
 		}
 	}
-	c.app.storeMessage(message)
+	return c.app.storeMessageWithOptions(message, opts)
 }
 
 func (c *googleCatchUp) record(err error) {
