@@ -158,7 +158,7 @@ func (b *Bridge) holdsLegacyReplyTarget(remoteID string) (bool, error) {
 	if b == nil || b.store == nil || !strings.HasPrefix(remoteID, "signal:") {
 		return false, nil
 	}
-	target, err := b.store.GetMessageByID(remoteID)
+	target, err := b.store.ResolveSignalMessageByID(remoteID)
 	if err != nil {
 		return false, fmt.Errorf("look up Signal reply target %q: %w", remoteID, err)
 	}

@@ -1381,9 +1381,8 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 			}
 			return strconv.FormatInt(targetTS, 10), true
 		},
-		SendEdit: func(target *db.Message, remoteID, body string) error {
-			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
-			return err
+		SendEditWithTimestamp: func(target *db.Message, remoteID, body string) (int64, error) {
+			return b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
 		},
 		OnMessagesChange:      onMessages,
 		OnConversationsChange: onConversations,
@@ -1685,7 +1684,7 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return errors.New("signal reaction emoji is required")
 	}
 
-	target, err := b.store.GetMessageByID(targetMessageID)
+	target, err := b.store.ResolveSignalMessageByID(targetMessageID)
 	if err != nil {
 		return fmt.Errorf("load Signal reaction target: %w", err)
 	}
@@ -3023,7 +3022,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 	if err := b.ensureSignalConversation(conversationID, source, groupID, groupTitle, firstNonEmpty(strings.TrimSpace(env.SourceName), source), env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account)
+	err := b.applySignalEdit(conversationID, env.EditMessage.TargetSentTimestamp, source, env.EditMessage.DataMessage, account, env.Timestamp)
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3191,7 +3190,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 	if err := b.ensureSignalConversation(conversationID, target, groupID, groupTitle, target, env.Timestamp, "signal", 0); err != nil {
 		return err
 	}
-	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account)
+	err := b.applySignalEdit(conversationID, sent.EditMessage.TargetSentTimestamp, b.resolveContactAddress(account), sent.EditMessage.DataMessage, account, firstNonZeroInt64(sent.Timestamp, env.Timestamp))
 	if err == nil || !errors.Is(err, errSignalEditTargetNotFound) || !synthesizeOnMissing {
 		return err
 	}
@@ -3250,7 +3249,7 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 	return b.store.UpsertConversation(convo)
 }
 
-func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string) error {
+func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, targetAuthor string, dataMessage *signalDataMessage, account string, envTimestamp int64) error {
 	if b == nil || b.store == nil || targetTimestamp == 0 || dataMessage == nil {
 		return nil
 	}
@@ -3269,7 +3268,7 @@ func (b *Bridge) applySignalEdit(conversationID string, targetTimestamp int64, t
 		ReplyToID:       signalQuoteReplyID(conversationID, dataMessage.Quote),
 		MediaID:         mediaID,
 		MimeType:        mimeType,
-		EditedAtMS:      firstNonZeroInt64(dataMessage.Timestamp, now().UnixMilli()),
+		EditedAtMS:      firstNonZeroInt64(dataMessage.Timestamp, envTimestamp, now().UnixMilli()),
 		WindowMS:        int64(reactionMatchWindow / time.Millisecond),
 		AddressesMatch: func(a, bAddr string) bool {
 			return addressesMatch(normalizeSignalAddress(a), normalizeSignalAddress(bAddr))
@@ -3884,102 +3883,7 @@ func jsonCandidateLines(raw []byte) [][]byte {
 }
 
 func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, error) {
-	reactions, err := parseStoredReactions(existingJSON)
-	if err != nil {
-		return "", false, err
-	}
-
-	actorID = strings.TrimSpace(actorID)
-	emoji = strings.TrimSpace(emoji)
-	changed := false
-
-	if actorID != "" {
-		for i := range reactions {
-			if idx := reactionActorIndex(reactions[i].Actors, actorID); idx >= 0 {
-				reactions[i].Actors = append(reactions[i].Actors[:idx], reactions[i].Actors[idx+1:]...)
-				if reactions[i].Count > 0 {
-					reactions[i].Count--
-				}
-				changed = true
-			}
-		}
-	}
-
-	if emoji != "" {
-		found := false
-		for i := range reactions {
-			if strings.TrimSpace(reactions[i].Emoji) != emoji {
-				continue
-			}
-			found = true
-			if actorID != "" && reactionActorIndex(reactions[i].Actors, actorID) < 0 {
-				reactions[i].Actors = append(reactions[i].Actors, actorID)
-			}
-			reactions[i].Emoji = emoji
-			reactions[i].Count++
-			changed = true
-			break
-		}
-		if !found {
-			entry := storedReaction{
-				Emoji: emoji,
-				Count: 1,
-			}
-			if actorID != "" {
-				entry.Actors = []string{actorID}
-			}
-			reactions = append(reactions, entry)
-			changed = true
-		}
-	}
-
-	compacted := make([]storedReaction, 0, len(reactions))
-	for _, reaction := range reactions {
-		reaction.Emoji = strings.TrimSpace(reaction.Emoji)
-		if reaction.Emoji == "" || reaction.Count <= 0 {
-			continue
-		}
-		compacted = append(compacted, reaction)
-	}
-	reactions = compacted
-
-	sort.Slice(reactions, func(i, j int) bool {
-		return reactions[i].Emoji < reactions[j].Emoji
-	})
-
-	if !changed {
-		return existingJSON, false, nil
-	}
-	if len(reactions) == 0 {
-		return "", true, nil
-	}
-
-	data, err := json.Marshal(reactions)
-	if err != nil {
-		return "", false, err
-	}
-	return string(data), true, nil
-}
-
-func parseStoredReactions(value string) ([]storedReaction, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil, nil
-	}
-	var reactions []storedReaction
-	if err := json.Unmarshal([]byte(value), &reactions); err != nil {
-		return nil, err
-	}
-	return reactions, nil
-}
-
-func reactionActorIndex(actors []string, actorID string) int {
-	for i, actor := range actors {
-		if actor == actorID {
-			return i
-		}
-	}
-	return -1
+	return db.UpdateSignalStoredReaction(existingJSON, actorID, emoji)
 }
 
 func parseSignalGroups(raw []byte) map[string]string {
@@ -4777,12 +4681,12 @@ func (b *Bridge) signalQuoteSpec(replyToID, account string) (signalQuoteSpec, er
 	if b == nil || b.store == nil {
 		return signalQuoteSpec{}, nil
 	}
-	target, err := b.store.GetMessageByID(replyToID)
+	target, err := b.store.ResolveSignalMessageByID(replyToID)
 	if err != nil {
 		return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
 	}
 	if target == nil && !strings.HasPrefix(replyToID, "signal:") {
-		target, err = b.store.GetMessageByID("signal:" + replyToID)
+		target, err = b.store.ResolveSignalMessageByID("signal:" + replyToID)
 		if err != nil {
 			return signalQuoteSpec{}, fmt.Errorf("load Signal reply target: %w", err)
 		}
@@ -5007,19 +4911,6 @@ func isSignalBodyPlaceholder(body, mediaID, mimeType string) bool {
 	default:
 		return false
 	}
-}
-
-func isSignalLaunchError(err error, output []byte) bool {
-	if err == nil {
-		return false
-	}
-	var execErr *exec.Error
-	if errors.As(err, &execErr) {
-		return true
-	}
-	var exitErr *exec.ExitError
-	var pathErr *os.PathError
-	return !errors.As(err, &exitErr) && errors.As(err, &pathErr) && len(bytes.TrimSpace(output)) == 0
 }
 
 func firstNonZeroInt64(values ...int64) int64 {

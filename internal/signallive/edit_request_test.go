@@ -317,3 +317,138 @@ func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {
 		t.Fatalf("self merged msg = %+v, err=%v; want self edited early / Edited=true", selfMerged, err)
 	}
 }
+
+func TestSignalEditTimestampAndFoldedReactionReplyResolution(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const convoID = "signal:+15551234567"
+	const msgTS = int64(1700100000000)
+	const signalEditTS = int64(1700100001000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: msgTS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	// Set local wall clock AHEAD of Signal's edit timestamp to prove EditMessage uses Signal's timestamp.
+	originalNow := now
+	defer func() { now = originalNow }()
+	now = func() time.Time { return time.UnixMilli(signalEditTS + 60_000) }
+
+	b := &Bridge{
+		account:   "+15551230000",
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+	}
+
+	// 1. Bridge.EditMessage stores Signal's returned timestamp, not local now().
+	canonTextID := "signal:1700100000000"
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID: canonTextID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+		Body: "before", TimestampMS: msgTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: "1700100000000",
+	}, ""); err != nil {
+		t.Fatalf("seed canonTextID: %v", err)
+	}
+
+	const photoTS = int64(1700100002000)
+	localPhotoID := "signal:local:legacyphoto123"
+	canonPhotoID := "signal:1700100002000"
+	if _, _, err := store.ReconcileSignalDesktopMessage(&db.Message{
+		MessageID: localPhotoID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+		Body: "[Photo]", TimestampMS: photoTS, Status: "sent", IsFromMe: true,
+		MediaID: "signallocal:legacy", SourcePlatform: "signal", SourceID: "local:legacyphoto123",
+	}, true, &db.SignalSyncState{SentAtVerified: true}, nil); err != nil {
+		t.Fatalf("seed localPhotoID: %v", err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: canonPhotoID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+		Body: "[Photo]", TimestampMS: photoTS, Status: "sent", IsFromMe: true,
+		MediaID: "v2blob:canon", SourcePlatform: "signal", SourceID: "1700100002000",
+	}); err != nil {
+		t.Fatalf("seed canonPhotoID: %v", err)
+	}
+
+	foldPhoto := func() {
+		desktopMsg := &db.Message{
+			MessageID: localPhotoID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15551230000",
+			Body: "[Photo]", TimestampMS: photoTS, Status: "sent", IsFromMe: true,
+			MediaID: "signallocal:legacy", SourcePlatform: "signal", SourceID: "local:legacyphoto123",
+		}
+		_, _, err := store.ReconcileSignalDesktopMessage(desktopMsg, true, &db.SignalSyncState{SentAtVerified: true}, func(existing, canonical *db.Message, _, _, state *db.SignalSyncState, _ func(string) bool) (bool, string, *db.SignalSyncState) {
+			desktopMsg.MessageID = canonical.MessageID
+			desktopMsg.SourceID = canonical.SourceID
+			desktopMsg.MediaID = canonical.MediaID
+			return true, existing.MessageID, state
+		})
+		if err != nil {
+			t.Fatalf("ReconcileSignalDesktopMessage(fold): %v", err)
+		}
+	}
+
+	foldTriggered := false
+	installDaemonCallForTest(b, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		switch method {
+		case "send":
+			return json.RawMessage(`{"timestamp":1700100001000,"results":[{"recipientAddress":{"number":"+15551234567"},"type":"SUCCESS"}]}`), nil
+		case "sendReaction":
+			if !foldTriggered {
+				foldTriggered = true
+				// Simulate a rescan folding localPhotoID -> canonPhotoID while sendReaction RPC is in flight.
+				foldPhoto()
+			}
+			return json.RawMessage(`{}`), nil
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	})
+
+	if _, err := b.EditMessage(convoID, canonTextID, "after"); err != nil {
+		t.Fatalf("EditMessage(): %v", err)
+	}
+	// Verify stored LiveEditedAtMS == signalEditTS (not now() +60s) via stale/replay ApplySignalEdit check:
+	// an edit at signalEditTS + 1 must advance, whereas local now() + 60s would have rejected it.
+	if _, err := store.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: msgTS, TargetAuthor: "+15551230000",
+		Body: "after-desktop", EditedAtMS: signalEditTS + 1, WindowMS: 1000,
+		AddressesMatch: func(a, b string) bool { return a == b },
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(signalEditTS+1): %v", err)
+	}
+	gotAfterEdit, _ := store.GetMessageByID(canonTextID)
+	if gotAfterEdit == nil || gotAfterEdit.Body != "after-desktop" {
+		t.Fatalf("body after signalEditTS+1 = %+v, want after-desktop (proving LiveEditedAtMS was Signal's timestamp, not local clock)", gotAfterEdit)
+	}
+
+	// 2. SendReaction while rescan folds localPhotoID -> canonPhotoID writes reaction to canonPhotoID.
+	if err := b.SendReaction(convoID, localPhotoID, "👍", "add"); err != nil {
+		t.Fatalf("SendReaction(during fold): %v", err)
+	}
+	// 3. Subsequent SendReaction referencing the now-deleted localPhotoID also resolves to canonPhotoID.
+	if err := b.SendReaction(convoID, localPhotoID, "❤️", "add"); err != nil {
+		t.Fatalf("SendReaction(after fold): %v", err)
+	}
+	canonPhoto, _ := store.GetMessageByID(canonPhotoID)
+	if canonPhoto == nil || canonPhoto.Reactions == "" {
+		t.Fatalf("canonical photo missing reactions after folded SendReaction: %+v", canonPhoto)
+	}
+
+	// 4. Reply opened on folded localPhotoID resolves quote spec to canonPhotoID instead of failing.
+	spec, err := b.signalQuoteSpec(localPhotoID, "+15551230000")
+	if err != nil {
+		t.Fatalf("signalQuoteSpec(folded): %v", err)
+	}
+	if spec.timestampMS != photoTS || spec.author != "+15551230000" {
+		t.Fatalf("signalQuoteSpec(folded) = %+v, want timestampMS=%d author=+15551230000", spec, photoTS)
+	}
+	held, err := b.holdsLegacyReplyTarget(localPhotoID)
+	if err != nil || !held {
+		t.Fatalf("holdsLegacyReplyTarget(folded) = (%v, %v), want (true, nil)", held, err)
+	}
+}

@@ -3119,5 +3119,136 @@ func TestSignalRound7Regressions(t *testing.T) {
 		if predicted != (keptWS == nil) || keptCanon == nil {
 			t.Fatalf("whitespace ID mismatch: predicted=%v keptWS=%+v keptCanon=%+v", predicted, keptWS, keptCanon)
 		}
+
+		// Form feeds and Unicode spaces must also be treated identically by both SQL cleanup and Go predictor.
+		for _, wsID := range []string{"\f\v", "\u00a0\u2003\u3000"} {
+			unicodeWSDup := &Message{
+				MessageID: wsID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "unicode ws", TimestampMS: ts2, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: wsID,
+			}
+			predUnicode, err := store.SignalDuplicateWouldBeDropped(unicodeWSDup)
+			if err != nil {
+				t.Fatalf("SignalDuplicateWouldBeDropped(%q): %v", wsID, err)
+			}
+			if predUnicode {
+				t.Fatalf("SignalDuplicateWouldBeDropped(%q) = true, want false", wsID)
+			}
+			if err := store.UpsertMessage(unicodeWSDup); err != nil {
+				t.Fatalf("seed unicodeWSDup: %v", err)
+			}
+			if err := store.dedupeSignalMessages(); err != nil {
+				t.Fatalf("dedupeSignalMessages(unicode): %v", err)
+			}
+			if gotWS, _ := store.GetMessageByID(wsID); gotWS == nil {
+				t.Fatalf("unicode whitespace message_id %q was unexpectedly deleted by dedupe", wsID)
+			}
+		}
+	})
+
+	t.Run("EditMessageWithTimestamp, ApplySignalEdit replay guard, v2-edited projection, and folded ID resolution", func(t *testing.T) {
+		store := newTestStore(t)
+
+		const conv = "signal:+15557770022"
+		const ts = int64(1700000640000)
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID: conv, Name: "Peer", LastMessageTS: ts, SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "A", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(A): %v", err)
+		}
+
+		// Store Signal's returned edit timestamp rather than local wall time, and skip repeat count bump on same body.
+		const editTS = ts + 1234
+		if err := store.EditMessageWithTimestamp(canonID, "B", editTS); err != nil {
+			t.Fatalf("EditMessageWithTimestamp(B): %v", err)
+		}
+		if err := store.EditMessageWithTimestamp(canonID, "B", editTS); err != nil {
+			t.Fatalf("EditMessageWithTimestamp(repeat B): %v", err)
+		}
+		// WAL replay of the same ApplySignalEdit must not bump edit_count.
+		if _, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID: conv, TargetTimestamp: ts, TargetAuthor: "+15550001111",
+			Body: "B", EditedAtMS: editTS, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(replay): %v", err)
+		}
+		// Stale out-of-order edit must be ignored.
+		if _, err := store.ApplySignalEdit(SignalEditParams{
+			ConversationID: conv, TargetTimestamp: ts, TargetAuthor: "+15550001111",
+			Body: "stale", EditedAtMS: editTS - 10, WindowMS: 1000,
+			AddressesMatch: func(a, b string) bool { return a == b },
+		}); err != nil {
+			t.Fatalf("ApplySignalEdit(stale): %v", err)
+		}
+
+		var editCount int
+		var liveEditedAtMS int64
+		if err := store.db.QueryRow(
+			`SELECT edit_count, live_edited_at_ms FROM signal_sync_state WHERE message_id = ?`,
+			canonID,
+		).Scan(&editCount, &liveEditedAtMS); err != nil || editCount != 1 || liveEditedAtMS != editTS {
+			t.Fatalf("sync state after repeat/replay = (count=%d, editedAt=%d), err=%v; want (1, %d)", editCount, liveEditedAtMS, err, editTS)
+		}
+
+		// v2-primary projector replay carrying Edited=true must advance legacy B -> C.
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: canonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C", TimestampMS: ts, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(v2 edit C): %v", err)
+		}
+		gotC, _ := store.GetMessageByID(canonID)
+		if gotC == nil || gotC.Body != "C" || !gotC.Edited {
+			t.Fatalf("after v2-edited projection = %+v, want body=C edited=true", gotC)
+		}
+
+		// Folded alias ID resolves for lookups and reaction updates while preserving canonical reactions.
+		const foldTS = ts + 5000
+		foldLocalID := signalLocalOutgoingMessageID(conv, foldTS)
+		foldCanonID := fmt.Sprintf("signal:%d", foldTS)
+		if _, _, err := store.ReconcileSignalDesktopMessage(&Message{
+			MessageID: foldLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: foldTS, Status: "sent", IsFromMe: true,
+			MediaID: "signallocal:abc", SourcePlatform: "signal", SourceID: strings.TrimPrefix(foldLocalID, "signal:"),
+		}, true, &SignalSyncState{SentAtVerified: true}, nil); err != nil {
+			t.Fatalf("seed foldLocalID: %v", err)
+		}
+		if err := store.RecordOutgoingMessage(&Message{
+			MessageID: foldCanonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: foldTS, Status: "sent", IsFromMe: true,
+			MediaID: "v2blob:xyz", Reactions: `[{"emoji":"❤️","count":1,"actors":["+15559990000"]}]`,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", foldTS),
+		}, ""); err != nil {
+			t.Fatalf("RecordOutgoingMessage(fold): %v", err)
+		}
+		resolved, err := store.ResolveSignalMessageByID(foldLocalID)
+		if err != nil || resolved == nil || resolved.MessageID != foldCanonID {
+			t.Fatalf("ResolveSignalMessageByID(%q) = %+v, %v; want %q", foldLocalID, resolved, err, foldCanonID)
+		}
+		if err := store.UpdateSignalMessageReactions(foldLocalID, `[{"emoji":"👍","count":1,"actors":["+15550001111"]}]`, "+15550001111", "👍", foldTS+100); err != nil {
+			t.Fatalf("UpdateSignalMessageReactions(folded): %v", err)
+		}
+		gotReacted, _ := store.GetMessageByID(foldCanonID)
+		if gotReacted == nil || !strings.Contains(gotReacted.Reactions, "❤️") || !strings.Contains(gotReacted.Reactions, "👍") {
+			t.Fatalf("canonical reactions after folded update = %+v, want both ❤️ and 👍", gotReacted)
+		}
+		// Deleting canonical cleans up folded alias mapping.
+		if err := store.DeleteMessageByID(foldCanonID); err != nil {
+			t.Fatalf("DeleteMessageByID: %v", err)
+		}
+		if afterDel, err := store.ResolveSignalMessageByID(foldLocalID); err != nil || afterDel != nil {
+			t.Fatalf("ResolveSignalMessageByID after canonical delete = %+v, %v; want nil", afterDel, err)
+		}
 	})
 }

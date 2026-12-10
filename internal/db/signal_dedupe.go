@@ -18,7 +18,9 @@ var ErrSignalEditTargetNotFound = errors.New("signal edit target not found")
 
 const signalVerifiedRankFilter = `
 		source_platform = 'signal'
-		AND trim(message_id, char(9,10,13,32)) != ''
+		-- Match Go's strings.TrimSpace / unicode.IsSpace so whitespace-only IDs
+		-- are skipped consistently by both SQL cleanup and SignalDuplicateWouldBeDropped.
+		AND trim(message_id, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) != ''
 		AND timestamp_ms > 0
 		AND source_id NOT LIKE 'received:%'
 		AND message_id NOT LIKE 'signal:received:%'
@@ -41,6 +43,10 @@ const signalVerifiedRankFilter = `
 const signalDuplicateRanks = `
 	SELECT
 		message_id,
+		FIRST_VALUE(message_id) OVER (
+			PARTITION BY conversation_id, sender_number, timestamp_ms
+			ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		) AS winner_id,
 		ROW_NUMBER() OVER (
 			PARTITION BY conversation_id, sender_number, timestamp_ms
 			ORDER BY (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
@@ -78,18 +84,24 @@ func (s *Store) dedupeSignalMessages() error {
 	// Resolve duplicate IDs once before deleting: deleteMessages deletes
 	// signal_sync_state before messages, which would otherwise drop verified
 	// signal:local: rows from signalVerifiedRankFilter before the messages delete runs.
-	rows, err := tx.Query(`SELECT message_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1`)
+	rows, err := tx.Query(`SELECT message_id, winner_id FROM (` + signalDuplicateRanks + `) WHERE rn > 1`)
 	if err != nil {
 		return err
 	}
+	type dupFold struct {
+		dupID    string
+		winnerID string
+	}
+	var duplicates []dupFold
 	var duplicateIDs []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, winnerID string
+		if err := rows.Scan(&id, &winnerID); err != nil {
 			rows.Close()
 			return err
 		}
 		if id != "" {
+			duplicates = append(duplicates, dupFold{dupID: id, winnerID: winnerID})
 			duplicateIDs = append(duplicateIDs, id)
 		}
 	}
@@ -98,6 +110,14 @@ func (s *Store) dedupeSignalMessages() error {
 		return err
 	}
 	rows.Close()
+
+	for _, pair := range duplicates {
+		if pair.winnerID != "" && pair.winnerID != pair.dupID {
+			if err := retargetSignalMessageReferencesTx(tx, pair.dupID, pair.winnerID); err != nil {
+				return err
+			}
+		}
+	}
 
 	const batchSize = 500
 	for start := 0; start < len(duplicateIDs); start += batchSize {
@@ -275,7 +295,7 @@ func preserveSignalCanonicalFieldsFromExisting(dst, existing *Message, existingS
 	if existing.Edited || hasEdits {
 		dst.Edited = true
 	}
-	if strings.TrimSpace(existing.Body) != "" && (strings.TrimSpace(dst.Body) == "" || hasEdits || (existing.Edited && !incomingEdited)) {
+	if strings.TrimSpace(existing.Body) != "" && (strings.TrimSpace(dst.Body) == "" || (!incomingEdited && (hasEdits || existing.Edited))) {
 		dst.Body = existing.Body
 	}
 	dst.ReplyToID = mergeSignalReplyTarget(dst.ReplyToID, existing.ReplyToID, hasMessage)
@@ -383,6 +403,105 @@ func EncodeSignalStoredReactions(byActor map[string]ActiveSignalActorReaction, u
 		return ""
 	}
 	return string(data)
+}
+
+// UpdateSignalStoredReaction applies or removes actorID's emoji reaction inside
+// a serialized messages.reactions JSON string, returning the updated JSON and
+// whether the payload changed.
+func UpdateSignalStoredReaction(existingJSON, actorID, emoji string) (string, bool, error) {
+	reactions, err := ParseSignalStoredReactions(existingJSON)
+	if err != nil {
+		return "", false, err
+	}
+
+	actorID = strings.TrimSpace(actorID)
+	emoji = strings.TrimSpace(emoji)
+	changed := false
+
+	if actorID != "" {
+		for i := range reactions {
+			removed := false
+			kept := reactions[i].Actors[:0]
+			for _, actor := range reactions[i].Actors {
+				if actor == actorID {
+					removed = true
+					continue
+				}
+				kept = append(kept, actor)
+			}
+			if removed {
+				reactions[i].Actors = kept
+				if reactions[i].Count > 0 {
+					reactions[i].Count--
+				}
+				changed = true
+			}
+		}
+	}
+
+	if emoji != "" {
+		found := false
+		for i := range reactions {
+			if strings.TrimSpace(reactions[i].Emoji) != emoji {
+				continue
+			}
+			found = true
+			if actorID != "" {
+				hasActor := false
+				for _, actor := range reactions[i].Actors {
+					if actor == actorID {
+						hasActor = true
+						break
+					}
+				}
+				if !hasActor {
+					reactions[i].Actors = append(reactions[i].Actors, actorID)
+				}
+			}
+			reactions[i].Emoji = emoji
+			reactions[i].Count++
+			changed = true
+			break
+		}
+		if !found {
+			entry := SignalStoredReaction{
+				Emoji: emoji,
+				Count: 1,
+			}
+			if actorID != "" {
+				entry.Actors = []string{actorID}
+			}
+			reactions = append(reactions, entry)
+			changed = true
+		}
+	}
+
+	compacted := make([]SignalStoredReaction, 0, len(reactions))
+	for _, reaction := range reactions {
+		reaction.Emoji = strings.TrimSpace(reaction.Emoji)
+		if reaction.Emoji == "" || reaction.Count <= 0 {
+			continue
+		}
+		compacted = append(compacted, reaction)
+	}
+	reactions = compacted
+
+	sort.Slice(reactions, func(i, j int) bool {
+		return reactions[i].Emoji < reactions[j].Emoji
+	})
+
+	if !changed {
+		return existingJSON, false, nil
+	}
+	if len(reactions) == 0 {
+		return "", true, nil
+	}
+
+	data, err := json.Marshal(reactions)
+	if err != nil {
+		return "", false, err
+	}
+	return string(data), true, nil
 }
 
 // MergeSignalReactionsJSONByActor combines aliasJSON reactions into canonJSON
@@ -709,7 +828,72 @@ func retargetSignalMessageReferencesTx(tx *sql.Tx, fromID, toID string) error {
 			return err
 		}
 	}
+	if err := recordSignalFoldedIDTx(tx, fromID, toID); err != nil {
+		return err
+	}
 	return nil
+}
+
+func recordSignalFoldedIDTx(tx *sql.Tx, fromID, toID string) error {
+	fromID = strings.TrimSpace(fromID)
+	toID = strings.TrimSpace(toID)
+	if fromID == "" || toID == "" || fromID == toID {
+		return nil
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO signal_folded_ids (old_id, canonical_id)
+		VALUES (?, ?)
+		ON CONFLICT(old_id) DO UPDATE SET canonical_id = excluded.canonical_id
+	`, fromID, toID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE signal_folded_ids SET canonical_id = ? WHERE canonical_id = ?`, toID, fromID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_folded_ids WHERE old_id = ?`, toID); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveSignalFoldedIDTx(q messageQueryRower, messageID string) (string, error) {
+	cur := strings.TrimSpace(messageID)
+	if cur == "" {
+		return "", nil
+	}
+	for range 8 {
+		var next string
+		err := q.QueryRow(`SELECT canonical_id FROM signal_folded_ids WHERE old_id = ?`, cur).Scan(&next)
+		if err == sql.ErrNoRows {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		next = strings.TrimSpace(next)
+		if next == "" || next == cur {
+			break
+		}
+		cur = next
+	}
+	if cur == strings.TrimSpace(messageID) {
+		return "", nil
+	}
+	return cur, nil
+}
+
+// ResolveSignalMessageByID looks up messageID directly, falling back to any
+// canonical row recorded when messageID was folded.
+func (s *Store) ResolveSignalMessageByID(messageID string) (*Message, error) {
+	msg, err := getMessageByIDQuery(s.db, messageID)
+	if err != nil || msg != nil {
+		return msg, err
+	}
+	resolvedID, err := resolveSignalFoldedIDTx(s.db, messageID)
+	if err != nil || resolvedID == "" {
+		return nil, err
+	}
+	return getMessageByIDQuery(s.db, resolvedID)
 }
 
 func signalLocalRowUnverifiedForFold(local *Message, localState *SignalSyncState) bool {
@@ -961,6 +1145,21 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 	if target == nil {
 		return nil, ErrSignalEditTargetNotFound
 	}
+	st, err := getSignalSyncStateTx(tx, target.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	sameBody := strings.TrimSpace(target.Body) == strings.TrimSpace(p.Body)
+	sameReply := strings.TrimSpace(p.ReplyToID) == "" || strings.TrimSpace(target.ReplyToID) == strings.TrimSpace(p.ReplyToID)
+	sameMedia := strings.TrimSpace(p.MediaID) == "" || strings.TrimSpace(target.MediaID) == strings.TrimSpace(p.MediaID)
+	if p.EditedAtMS > 0 && st.LiveEditedAtMS > 0 {
+		if p.EditedAtMS < st.LiveEditedAtMS {
+			return target, nil
+		}
+		if p.EditedAtMS == st.LiveEditedAtMS && target.Edited && sameBody && sameReply && sameMedia {
+			return target, nil
+		}
+	}
 
 	updated := *target
 	updated.Body = p.Body
@@ -976,11 +1175,10 @@ func (s *Store) ApplySignalEdit(p SignalEditParams) (*Message, error) {
 	if err := s.upsertMessageAndIndexTx(tx, &updated); err != nil {
 		return nil, err
 	}
-	st, err := getSignalSyncStateTx(tx, updated.MessageID)
-	if err != nil {
-		return nil, err
+	alreadyCounted := (target.Edited || st.EditCount > 0 || st.LiveEditedAtMS > 0) && sameBody && sameReply && sameMedia
+	if !alreadyCounted {
+		st.EditCount++
 	}
-	st.EditCount++
 	if p.EditedAtMS > st.LiveEditedAtMS {
 		st.LiveEditedAtMS = p.EditedAtMS
 	}
@@ -1045,14 +1243,25 @@ func (s *Store) UpsertSignalIncomingMessage(m *Message, bodySynthesized bool, de
 			return err
 		}
 	}
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+	existing, err := getMessageByIDQuery(tx, m.MessageID)
+	if err != nil {
 		return err
 	}
 	st, err := getSignalSyncStateTx(tx, m.MessageID)
 	if err != nil {
 		return err
 	}
-	if !keepPlaceholderBodyMeta || !st.BodySynthesizedKnown {
+	preservedExistingEdit := false
+	if existing != nil && (existing.Edited || st.EditCount > 0 || st.LiveEditedAtMS > 0) {
+		preserveSignalCanonicalFieldsFromExisting(m, existing, st, func(id string) bool {
+			return signalMessageExistsTx(tx, id)
+		})
+		preservedExistingEdit = true
+	}
+	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
+		return err
+	}
+	if !preservedExistingEdit && (!keepPlaceholderBodyMeta || !st.BodySynthesizedKnown) {
 		st.BodySynthesized = bodySynthesized
 		st.BodySynthesizedKnown = true
 	}
@@ -1102,9 +1311,9 @@ func (s *Store) UpdateSignalEditedMessageWithSynthesized(m *Message, editedAtMS 
 	return tx.Commit()
 }
 
-// UpdateSignalMessageReactions updates stored reactions for messageID and
-// records the acting user's live reaction state (or empty removal tombstone)
-// inside the same SQLite write transaction.
+// UpdateSignalMessageReactions updates stored reactions for messageID (or its
+// canonical row if folded) and records the acting user's live reaction state
+// (or empty removal tombstone) inside the same SQLite write transaction.
 func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, storedEmoji string, updatedAtMS int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1112,11 +1321,48 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, reactions, messageID); err != nil {
+	targetID := messageID
+	target, err := getMessageByIDQuery(tx, targetID)
+	if err != nil {
+		return err
+	}
+	folded := false
+	if target == nil {
+		resolvedID, err := resolveSignalFoldedIDTx(tx, targetID)
+		if err != nil {
+			return err
+		}
+		if resolvedID != "" && resolvedID != targetID {
+			target, err = getMessageByIDQuery(tx, resolvedID)
+			if err != nil {
+				return err
+			}
+			if target != nil {
+				targetID = target.MessageID
+				folded = true
+			}
+		}
+	}
+	if target == nil {
+		return ErrMessageNotFound
+	}
+	nextReactions := reactions
+	if folded {
+		computed, changed, err := UpdateSignalStoredReaction(target.Reactions, actorID, storedEmoji)
+		if err != nil {
+			return err
+		}
+		if changed {
+			nextReactions = computed
+		} else {
+			nextReactions = target.Reactions
+		}
+	}
+	if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, nextReactions, targetID); err != nil {
 		return err
 	}
 	if actorKey := NormalizeSignalReactionActorKey(actorID); actorKey != "" {
-		st, err := getSignalSyncStateTx(tx, messageID)
+		st, err := getSignalSyncStateTx(tx, targetID)
 		if err != nil {
 			return err
 		}
@@ -1137,6 +1383,20 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 // found, and inserts, updates, retargets references, or drops msg accordingly.
 func (s *Store) ReconcileSignalDesktopMessage(
 	msg *Message,
+	hasSentAt bool,
+	initialState *SignalSyncState,
+	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
+) (imported bool, updated bool, err error) {
+	return s.ReconcileSignalDesktopMessageWithMatchMedia(msg, "", hasSentAt, initialState, prepare)
+}
+
+// ReconcileSignalDesktopMessageWithMatchMedia behaves like
+// ReconcileSignalDesktopMessage while also matching pre-upgrade unverified
+// signal:local rows against matchMediaID when msg.MediaID is intentionally left
+// empty (e.g., encrypted Signal Desktop attachments).
+func (s *Store) ReconcileSignalDesktopMessageWithMatchMedia(
+	msg *Message,
+	matchMediaID string,
 	hasSentAt bool,
 	initialState *SignalSyncState,
 	prepare func(existing, canonical *Message, existingState, canonicalState, state *SignalSyncState, hasMessage func(string) bool) (persist bool, deleteID string, nextState *SignalSyncState),
@@ -1174,8 +1434,12 @@ func (s *Store) ReconcileSignalDesktopMessage(
 			return false, false, err
 		}
 		if !existingState.SentAtVerified {
-			sameDesktopAttachment := strings.HasPrefix(strings.TrimSpace(msg.MediaID), "signallocal:") &&
-				strings.TrimSpace(existing.MediaID) == strings.TrimSpace(msg.MediaID)
+			effectiveDesktopMedia := strings.TrimSpace(matchMediaID)
+			if effectiveDesktopMedia == "" {
+				effectiveDesktopMedia = strings.TrimSpace(msg.MediaID)
+			}
+			sameDesktopAttachment := strings.HasPrefix(effectiveDesktopMedia, "signallocal:") &&
+				strings.TrimSpace(existing.MediaID) == effectiveDesktopMedia
 			if canonical != nil {
 				if !sameDesktopAttachment {
 					// Never fold or delete an unverified legacy signal:local row when

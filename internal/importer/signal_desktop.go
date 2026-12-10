@@ -241,7 +241,7 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		if !ok {
 			continue
 		}
-		msg, bodySynthesized, desktopReactions, err := s.buildSignalDesktopMessage(supportDir, rawConvo, row, byServiceID, byE164)
+		msg, matchMediaRef, bodySynthesized, desktopReactions, err := s.buildSignalDesktopMessage(supportDir, rawConvo, row, byServiceID, byE164)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 			continue
@@ -255,15 +255,16 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			BodySynthesizedKnown: true,
 			Reactions:            desktopReactionStateMap(desktopReactions),
 		}
-		imported, updated, err := store.ReconcileSignalDesktopMessage(
+		imported, updated, err := store.ReconcileSignalDesktopMessageWithMatchMedia(
 			msg,
+			matchMediaRef,
 			row.SentAt > 0,
 			initialState,
 			func(existing, canonical *db.Message, existingState, canonicalState, state *db.SignalSyncState, hasMessage func(string) bool) (bool, string, *db.SignalSyncState) {
 				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
 					merged := *canonical
 					mergedState := cloneSignalSyncStateLocal(state, canonical.MessageID)
-					foldLocalSignalIntoCanonical(&merged, existing, canonicalState, existingState, mergedState, s.SignalConfigDir, hasMessage)
+					foldLocalSignalIntoCanonical(&merged, existing, canonicalState, existingState, mergedState, s.SignalConfigDir, row.AttachmentEncrypted, hasMessage)
 					_, nextState := mergeSignalDesktopMessage(&merged, msg, row.SentAt, row.EditHistoryJSON, bodySynthesized, desktopReactions, s.SignalConfigDir, mergedState, hasMessage)
 					return true, existing.MessageID, nextState
 				}
@@ -395,7 +396,7 @@ func existingSignalMediaNeedsRepair(mediaID, signalConfigDir string) bool {
 	return false
 }
 
-func foldLocalSignalIntoCanonical(canonical, local *db.Message, canonState, localState, mergedState *db.SignalSyncState, signalConfigDir string, hasMessage func(string) bool) {
+func foldLocalSignalIntoCanonical(canonical, local *db.Message, canonState, localState, mergedState *db.SignalSyncState, signalConfigDir string, attachmentEncrypted bool, hasMessage func(string) bool) {
 	if canonical == nil || local == nil {
 		return
 	}
@@ -435,7 +436,7 @@ func foldLocalSignalIntoCanonical(canonical, local *db.Message, canonState, loca
 			canonical.Status = local.Status
 		}
 	}
-	if existingSignalMediaNeedsRepair(canonical.MediaID, signalConfigDir) && !existingSignalMediaNeedsRepair(local.MediaID, signalConfigDir) {
+	if !attachmentEncrypted && existingSignalMediaNeedsRepair(canonical.MediaID, signalConfigDir) && !existingSignalMediaNeedsRepair(local.MediaID, signalConfigDir) {
 		canonical.MediaID = local.MediaID
 		canonical.MimeType = firstNonEmpty(local.MimeType, canonical.MimeType)
 		canonical.DecryptionKey = local.DecryptionKey
@@ -542,6 +543,7 @@ func mergeSignalDesktopMessage(
 		state.LiveEditedAtMS == 0 &&
 		(strings.TrimSpace(existing.MediaID) != "" || strings.TrimSpace(existing.MimeType) != "") &&
 		isSignalMediaPlaceholder(existing.Body)
+	preUpgradeEditedWithoutSyncState := existing.Edited && state.EditCount == 0 && state.LiveEditedAtMS == 0
 	if strings.TrimSpace(incoming.Body) == "" ||
 		(bodySynthesized && strings.TrimSpace(existing.Body) != "" && !existingIsPlaceholder) {
 		incoming.Body = existing.Body
@@ -549,7 +551,9 @@ func mergeSignalDesktopMessage(
 	} else if strings.TrimSpace(existing.Body) != "" &&
 		!existingIsPlaceholder &&
 		strings.TrimSpace(existing.Body) != strings.TrimSpace(incoming.Body) {
-		if desktopEditCount <= state.EditCount || !signalDesktopEditAdvancesPastLive(editEntries, existing.Body, state.LiveEditedAtMS, allowPreUpgradeEmptyOrigin) {
+		if preUpgradeEditedWithoutSyncState ||
+			desktopEditCount < state.EditCount ||
+			!signalDesktopEditAdvancesPastLive(editEntries, existing.Body, state.LiveEditedAtMS, allowPreUpgradeEmptyOrigin) {
 			incoming.Body = existing.Body
 			bodyFromExisting = true
 		} else {
@@ -583,9 +587,7 @@ func mergeSignalDesktopMessage(
 	if !bodyFromExisting && desktopEditCount > nextState.EditCount {
 		nextState.EditCount = desktopEditCount
 	}
-	if existing.Edited || (bodyReplacedByDesktop && desktopEditCount > 0) {
-		incoming.Edited = true
-	}
+	incoming.Edited = existing.Edited || (bodyReplacedByDesktop && desktopEditCount > 0)
 
 	if strings.TrimSpace(existing.Status) != "" && !strings.EqualFold(strings.TrimSpace(existing.Status), "sending") {
 		incoming.Status = existing.Status
@@ -773,14 +775,14 @@ func (s *SignalDesktop) buildSignalDesktopMessage(
 	rawConvo signalDesktopConversationRow,
 	row signalDesktopMessageRow,
 	byServiceID, byE164 map[string]signalDesktopIdentity,
-) (*db.Message, bool, []signalDesktopActorReaction, error) {
+) (*db.Message, string, bool, []signalDesktopActorReaction, error) {
 	conversationID := signalDesktopConversationID(rawConvo)
 	if conversationID == "" {
-		return nil, false, nil, nil
+		return nil, "", false, nil, nil
 	}
 	timestamp := signalDesktopMessageTimestamp(row)
 	if timestamp <= 0 {
-		return nil, false, nil, nil
+		return nil, "", false, nil, nil
 	}
 
 	isOutgoing := strings.EqualFold(strings.TrimSpace(row.Type), "outgoing")
@@ -819,7 +821,7 @@ func (s *SignalDesktop) buildSignalDesktopMessage(
 	replyToID := signalDesktopReplyToID(conversationID, row.QuoteJSON, byServiceID, byE164, myAddress)
 	reactionsJSON, actorReactions, err := signalDesktopStoredReactions(row.ReactionsJSON, byServiceID, byE164)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, "", false, nil, err
 	}
 
 	messageID, sourceID := signalDesktopMessageIDs(conversationID, senderAddress, timestamp, body, isOutgoing)
@@ -848,21 +850,26 @@ func (s *SignalDesktop) buildSignalDesktopMessage(
 		TimestampMS:    timestamp,
 		Status:         map[bool]string{true: "sent", false: "received"}[isOutgoing],
 		IsFromMe:       isOutgoing,
+		Edited:         len(parseSignalDesktopEditHistory(row.EditHistoryJSON)) > 0,
 		Reactions:      reactionsJSON,
 		ReplyToID:      replyToID,
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
 
-	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" && !row.AttachmentEncrypted {
+	var matchMediaRef string
+	if attachmentPath := strings.TrimSpace(row.AttachmentPath); attachmentPath != "" {
 		fullPath := filepath.Join(supportDir, "attachments.noindex", filepath.FromSlash(attachmentPath))
-		if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			msg.MediaID = encodeSignalDesktopLocalAttachment(fullPath)
-			msg.MimeType = strings.TrimSpace(row.ContentType)
+		matchMediaRef = encodeSignalDesktopLocalAttachment(fullPath)
+		if !row.AttachmentEncrypted {
+			if info, err := os.Stat(fullPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				msg.MediaID = matchMediaRef
+				msg.MimeType = strings.TrimSpace(row.ContentType)
+			}
 		}
 	}
 
-	return msg, bodySynthesized, actorReactions, nil
+	return msg, matchMediaRef, bodySynthesized, actorReactions, nil
 }
 
 func signalDesktopNodePath() (string, error) {

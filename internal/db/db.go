@@ -808,6 +808,11 @@ func (s *Store) migrate() error {
 	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN sent_at_verified INTEGER NOT NULL DEFAULT 0`)
 	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized INTEGER NOT NULL DEFAULT 0`)
 	s.db.Exec(`ALTER TABLE signal_sync_state ADD COLUMN body_synthesized_known INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS signal_folded_ids (
+		old_id TEXT PRIMARY KEY,
+		canonical_id TEXT NOT NULL
+	)`)
+	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_signal_folded_canonical ON signal_folded_ids(canonical_id)`)
 
 	if err := s.enableFTS(); err != nil {
 		return err

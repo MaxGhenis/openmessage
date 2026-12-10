@@ -2112,4 +2112,245 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("canonical caption after pre-upgrade fold + edit = %+v, want beach sunset", afterEdit)
 		}
 	})
+
+	t.Run("keeps pre-upgrade edited row without sync state when Desktop lags", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000700000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		// Seed a pre-upgrade row that was edited A -> B -> A (edited=true) with no signal_sync_state row.
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "A", TimestampMS: ts, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}); err != nil {
+			t.Fatalf("seed pre-upgrade edited row: %v", err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-lagging-b", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "B", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts-100),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "A" || !got.Edited {
+			t.Fatalf("pre-upgrade edited row after lagging Desktop import = %+v, want body=A edited=true", got)
+		}
+	})
+
+	t.Run("folds pre-upgrade encrypted Desktop photo copy into canonical row", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000710000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		const relAtt = "enc/photo.jpg"
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-enc", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "", SentAt: ts, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+			}},
+		})
+		encFile := filepath.Join(supportDir, "attachments.noindex", relAtt)
+		if err := os.MkdirAll(filepath.Dir(encFile), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(encFile, []byte("encrypted-bytes"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		localID, localSrc := signalDesktopMessageIDs(convoID, "+15550001111", ts, "", true)
+		canonID := fmt.Sprintf("signal:%d", ts)
+		for _, m := range []*db.Message{
+			{
+				MessageID: localID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MediaID: encodeSignalDesktopLocalAttachment(encFile), MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: localSrc,
+			},
+			{
+				MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-enc", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed %s: %v", m.MessageID, err)
+			}
+		}
+
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB = %+v, %v", res, err)
+		}
+
+		if gone, _ := store.GetMessageByID(localID); gone != nil {
+			t.Fatalf("encrypted pre-upgrade duplicate not folded: %+v", gone)
+		}
+		gotCanon, _ := store.GetMessageByID(canonID)
+		if gotCanon == nil || gotCanon.MediaID != "v2blob:canon-enc" {
+			t.Fatalf("canonical after encrypted fold = %+v, want MediaID=v2blob:canon-enc", gotCanon)
+		}
+	})
+
+	t.Run("Desktop-imported incoming edit survives late original and equal-count rescan restores it", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000720000)
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+
+		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-inc-edit", ConversationID: "priv-peer", Type: "incoming",
+				Source: "+15551234567", Body: "B", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts),
+			}},
+		})
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+		if res, err := imp.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(initial) = %+v, %v", res, err)
+		}
+
+		incID, incSrc := signalDesktopMessageIDs(convoID, "+15551234567", ts, "", false)
+		// Late original A arrives via bridge; must NOT overwrite Desktop-imported B.
+		if err := store.UpsertSignalIncomingMessage(&db.Message{
+			MessageID: incID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "A", TimestampMS: ts, Status: "received", SourcePlatform: "signal", SourceID: incSrc,
+		}, false, ""); err != nil {
+			t.Fatalf("UpsertSignalIncomingMessage(late A): %v", err)
+		}
+		got, _ := store.GetMessageByID(incID)
+		if got == nil || got.Body != "B" || !got.Edited {
+			t.Fatalf("after late original A = %+v, want body=B edited=true", got)
+		}
+
+		// Even if DB holds unedited A at equal edit_count=1, rescan restores B when history contains A.
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: incID, ConversationID: convoID, SenderName: "Peer", SenderNumber: "+15551234567",
+			Body: "A", TimestampMS: ts, Status: "received", Edited: false,
+			SourcePlatform: "signal", SourceID: incSrc,
+		}); err != nil {
+			t.Fatalf("overwrite with A: %v", err)
+		}
+		if res, err := imp.ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(rescan) = %+v, %v", res, err)
+		}
+		restored, _ := store.GetMessageByID(incID)
+		if restored == nil || restored.Body != "B" || !restored.Edited {
+			t.Fatalf("after equal-count rescan = %+v, want body=B restored", restored)
+		}
+	})
+
+	t.Run("Desktop-only edit C advances after web-UI edit B and intermediate Desktop import", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		const convoID = "signal:+15551234567"
+		const ts = int64(1700000730000)
+		const tsB = ts + 500
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+		canonID := fmt.Sprintf("signal:%d", ts)
+		if err := store.RecordOutgoingMessage(&db.Message{
+			MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "A", TimestampMS: ts, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+		}, ""); err != nil {
+			t.Fatalf("seed A: %v", err)
+		}
+
+		// Desktop imports B first (between send and web-UI EditMessage), then web-UI EditMessage runs with Signal's tsB.
+		supportDirB := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-b", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "B", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d}]`, ts),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirB, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(B) = %+v, %v", res, err)
+		}
+		if err := store.EditMessageWithTimestamp(canonID, "B", tsB); err != nil {
+			t.Fatalf("EditMessageWithTimestamp(B): %v", err)
+		}
+
+		// Now Desktop edits B -> C (bridge misses C); Desktop has 2 history entries [A@ts, B@tsB].
+		supportDirC := stubSignalDesktopExport(t, signalDesktopExport{
+			Conversations: []signalDesktopConversationRow{{
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+			}},
+			Messages: []signalDesktopMessageRow{{
+				ID: "desktop-c", ConversationID: "priv-peer", Type: "outgoing",
+				Body: "C", SentAt: ts,
+				EditHistoryJSON: fmt.Sprintf(`[{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, ts, tsB),
+			}},
+		})
+		if res, err := (&SignalDesktop{
+			SupportDir: supportDirC, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1,
+		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
+			t.Fatalf("ImportFromDB(C) = %+v, %v", res, err)
+		}
+		got, _ := store.GetMessageByID(canonID)
+		if got == nil || got.Body != "C" || !got.Edited {
+			t.Fatalf("after Desktop-only C = %+v, want body=C edited=true", got)
+		}
+	})
 }
