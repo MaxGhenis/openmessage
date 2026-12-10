@@ -200,6 +200,9 @@ func writeVideoCompatError(w http.ResponseWriter, err error) {
 	case errors.Is(err, media.ErrVideoTranscodeBusy), errors.Is(err, os.ErrNotExist):
 		w.Header().Set("Retry-After", "2")
 		httpError(w, media.ErrVideoTranscodeBusy.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, media.ErrInsufficientCacheSpace):
+		w.Header().Set("Retry-After", "2")
+		httpError(w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		httpError(w, err.Error(), http.StatusGatewayTimeout)
 	default:
@@ -516,8 +519,16 @@ func serveLegacyMediaWithCompat(
 			_ = res.File.Close()
 		}
 		if !res.TransientFallback {
-			if storeErr := compatCache.StoreLegacyRaw(sourceHash, data); storeErr == nil {
+			if holdPin, storeErr := compatCache.StoreLegacyRawPinned(sourceHash, data); storeErr == nil && holdPin != nil {
 				compatCache.StoreLegacyRef(refKey, compatMode, sourceHash, resolvedMIME, true)
+				return media.VideoCompatLegacyResolved{
+					Passthrough: true,
+					SourceHash:  sourceHash,
+					ETag:        sourceHash,
+					Size:        int64(len(data)),
+					MIME:        resolvedMIME,
+					HoldPin:     holdPin,
+				}, nil
 			}
 		}
 		return media.VideoCompatLegacyResolved{
@@ -556,6 +567,18 @@ func serveLegacyMediaWithCompat(
 	}
 
 	if !resolved.Passthrough {
+		if pinned, ok := resolved.CloneHoldPin(); ok && pinned != nil {
+			releaseResolved()
+			writeCompatPinnedFile(w, r, "private, max-age=86400", "", media.VideoCompatResult{
+				Passthrough: false,
+				SourceHash:  resolved.SourceHash,
+				File:        pinned,
+				ETag:        resolved.ETag,
+				Size:        resolved.Size,
+				MIME:        resolved.MIME,
+			})
+			return
+		}
 		if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
 			releaseResolved()
 			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
@@ -573,26 +596,41 @@ func serveLegacyMediaWithCompat(
 		writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
 		return
 	}
-	if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
+	if pinned, ok := resolved.CloneHoldPin(); ok && pinned != nil {
 		releaseResolved()
-		writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+		writeCompatPinnedFile(w, r, "private, max-age=86400", "", media.VideoCompatResult{
+			Passthrough: true,
+			SourceHash:  resolved.SourceHash,
+			File:        pinned,
+			ETag:        resolved.ETag,
+			Size:        resolved.Size,
+			MIME:        resolved.MIME,
+		})
 		return
 	}
-	if resolved.SourceHash != "" {
-		if pinned, ok := compatCache.OpenCachedOrig(resolved.SourceHash, resolved.MIME); ok && pinned.File != nil {
-			compatCache.StoreLegacyRef(refKey, compatMode, resolved.SourceHash, resolved.MIME, true)
+	if resolved.RawData != nil {
+		rawData := resolved.RawData
+		resolved.RawData = nil
+		releaseResolved()
+		writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", resolved.MIME)
+		return
+	}
+	if !resolved.TransientFallback {
+		if pinned, ok := compatCache.LookupLegacyRef(refKey, compatMode); ok && pinned.File != nil {
 			releaseResolved()
 			writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
 			return
 		}
+		if resolved.SourceHash != "" {
+			if pinned, ok := compatCache.OpenCachedOrig(resolved.SourceHash, resolved.MIME); ok && pinned.File != nil {
+				compatCache.StoreLegacyRef(refKey, compatMode, resolved.SourceHash, resolved.MIME, true)
+				releaseResolved()
+				writeCompatPinnedFile(w, r, "private, max-age=86400", "", pinned)
+				return
+			}
+		}
 	}
 	releaseResolved()
-	if resolved.RawData != nil {
-		rawData := resolved.RawData
-		resolved.RawData = nil
-		writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", resolved.MIME)
-		return
-	}
 	if compatMode == media.VideoCompatH264 {
 		writeVideoCompatError(w, media.ErrVideoTranscodeBusy)
 		return

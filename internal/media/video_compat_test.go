@@ -1024,7 +1024,7 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected temp file removed on reuse, statErr=%v", statErr)
 	}
 
-	// 4. Concurrent prune by entry count during publish hash detaches pin cleanly and publishes replacement.
+	// 4. Concurrent prune by entry count during publish hash skips the pinned file and preserves it for reuse.
 	evictPayload := []byte("evict-during-hash-payload-123456")
 	evictETag := HashBytesSHA256(evictPayload)
 	evictBase := evictETag + ".orig"
@@ -1037,21 +1037,23 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	var unlinkedDuringHook int64
+	var pinCountDuringHook int
 	publishPinHashHook = func() {
 		c.pruneMu.Lock()
 		c.pruneWithTargetLocked(dir, "", c.maxBytes, 0)
 		c.pruneMu.Unlock()
 		c.mu.RLock()
 		unlinkedDuringHook = c.unlinkedPinnedBytes
+		pinCountDuringHook = len(c.linkedPins[evictBase])
 		c.mu.RUnlock()
 	}
 	reusedEvicted, err := c.publishCacheTempFile(dir, tmpEvict, evictBase, evictETag, int64(len(evictPayload)), true)
 	publishPinHashHook = nil
-	if err != nil || reusedEvicted {
-		t.Fatalf("publishCacheTempFile(evicted mid-hash) = (%v, %v), want (false, nil)", reusedEvicted, err)
+	if err != nil || !reusedEvicted {
+		t.Fatalf("publishCacheTempFile(pinned during entry-count prune) = (%v, %v), want (true, nil)", reusedEvicted, err)
 	}
-	if unlinkedDuringHook < int64(len(evictPayload)) {
-		t.Fatalf("expected unlinkedPinnedBytes >= %d during mid-hash prune, got %d", len(evictPayload), unlinkedDuringHook)
+	if unlinkedDuringHook != 0 || pinCountDuringHook != 1 {
+		t.Fatalf("mid-hash entry-count prune state: unlinked=%d pins=%d, want (0, 1)", unlinkedDuringHook, pinCountDuringHook)
 	}
 	c.mu.RLock()
 	unlinkedAfterEvict := c.unlinkedPinnedBytes
@@ -1060,7 +1062,7 @@ func TestVideoCompatPublishSameFileAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected unlinkedPinnedBytes=0 after publishCacheTempFile returns, got %d", unlinkedAfterEvict)
 	}
 	if got, err := os.ReadFile(evictPath); err != nil || !bytes.Equal(got, evictPayload) {
-		t.Fatalf("expected published replacement at %s, err=%v", evictPath, err)
+		t.Fatalf("expected preserved entry at %s, err=%v", evictPath, err)
 	}
 
 	// 5. StoreLegacyRaw verifies hash on existing same-size .orig and replaces corrupt bytes.
@@ -1185,6 +1187,7 @@ func TestDoLegacyRefHoldPinReleaseAndCancel(t *testing.T) {
 	// 1. All waiters cancelling mid-flight closes HoldPin automatically when fn completes.
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
+	pinnedInWorker := make(chan struct{})
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
@@ -1192,6 +1195,7 @@ func TestDoLegacyRefHoldPinReleaseAndCancel(t *testing.T) {
 			close(entered)
 			<-proceed
 			pin, storeErr := c.StoreLegacyRawPinned(hash, payload)
+			close(pinnedInWorker)
 			if storeErr != nil {
 				return VideoCompatLegacyResolved{}, storeErr
 			}
@@ -1215,12 +1219,16 @@ func TestDoLegacyRefHoldPinReleaseAndCancel(t *testing.T) {
 		t.Fatalf("cancelled DoLegacyRef err = %v, want context.Canceled", err)
 	}
 	close(proceed)
+	<-pinnedInWorker
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
+		c.refMu.Lock()
+		flightsLeft := len(c.refFlights)
+		c.refMu.Unlock()
 		c.mu.RLock()
 		pinsLeft := len(c.linkedPins[origBase])
 		c.mu.RUnlock()
-		if pinsLeft == 0 {
+		if flightsLeft == 0 && pinsLeft == 0 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -1262,5 +1270,111 @@ func TestDoLegacyRefHoldPinReleaseAndCancel(t *testing.T) {
 	c.mu.RUnlock()
 	if pinsAfterRel != 0 {
 		t.Fatalf("expected 0 pins after release(), got %d", pinsAfterRel)
+	}
+}
+
+func TestRound8CacheHardening(t *testing.T) {
+	// 1. StoreLegacyRawStreamPinned checks volume free-space margin before and during stream copy.
+	spaceDir := filepath.Join(t.TempDir(), "stream-space")
+	sc := NewVideoCompatCache(spaceDir)
+	sc.SetFreeSpaceCheckForTest(100, func(string) (uint64, error) { return 90, nil })
+	if _, _, p, err := sc.StoreLegacyRawStreamPinned(context.Background(), []byte("prefix"), nil); !errors.Is(err, ErrInsufficientCacheSpace) || p != nil {
+		t.Fatalf("pre-stream low space = (%v, %v), want ErrInsufficientCacheSpace", p, err)
+	}
+	sc.mu.RLock()
+	if sc.reservedStagingBytes != 0 {
+		t.Fatalf("reservedStagingBytes after pre-stream fail = %d, want 0", sc.reservedStagingBytes)
+	}
+	sc.mu.RUnlock()
+
+	var calls atomic.Int32
+	sc.SetFreeSpaceCheckForTest(100, func(string) (uint64, error) {
+		if calls.Add(1) <= 2 {
+			return 200, nil // enough for prefix (10B) + margin (100B)
+		}
+		return 110, nil // 110 < 100 + 32B chunk
+	})
+	if _, _, p, err := sc.StoreLegacyRawStreamPinned(context.Background(), bytes.Repeat([]byte("A"), 10), bytes.NewReader(bytes.Repeat([]byte("B"), 32))); !errors.Is(err, ErrInsufficientCacheSpace) || p != nil {
+		t.Fatalf("mid-stream low space = (%v, %v), want ErrInsufficientCacheSpace", p, err)
+	}
+	sc.mu.RLock()
+	if sc.reservedStagingBytes != 0 {
+		t.Fatalf("reservedStagingBytes after mid-stream fail = %d, want 0", sc.reservedStagingBytes)
+	}
+	sc.mu.RUnlock()
+	if entries, err := os.ReadDir(spaceDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected no temp/cache files after low-space abort, entries=%v err=%v", entries, err)
+	}
+
+	// 2. Entry-count prune skips pinned files and Clone keeps independent seek offsets even after unlink.
+	pruneDir := filepath.Join(t.TempDir(), "entry-prune")
+	pc := NewVideoCompatCache(pruneDir)
+	pc.maxEntries = 1
+	pc.maxBytes = 10 << 20
+
+	heldPayload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	heldHash := HashBytesSHA256(heldPayload)
+	heldBase, _ := pc.origFileName(heldHash)
+	heldPin, err := pc.StoreLegacyRawPinned(heldHash, heldPayload)
+	if err != nil || heldPin == nil {
+		t.Fatalf("StoreLegacyRawPinned = (%v, %v)", heldPin, err)
+	}
+	// Backdate held file so it sorts ahead of newer unpinned file in pruneWithTargetLocked.
+	oldTime := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(filepath.Join(pruneDir, heldBase), oldTime, oldTime)
+
+	idlePayload := []byte("idle-unpinned-file-bytes")
+	idleHash := HashBytesSHA256(idlePayload)
+	idleBase, _ := pc.origFileName(idleHash)
+	if err := pc.StoreLegacyRaw(idleHash, idlePayload); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(filepath.Join(pruneDir, idleBase), oldTime.Add(time.Minute), oldTime.Add(time.Minute))
+
+	newerPayload := []byte("newer-unpinned-file-bytes")
+	newerHash := HashBytesSHA256(newerPayload)
+	newerBase, _ := pc.origFileName(newerHash)
+	if err := pc.StoreLegacyRaw(newerHash, newerPayload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(pruneDir, heldBase)); err != nil {
+		t.Fatalf("expected pinned %s to survive entry-count prune, stat err=%v", heldBase, err)
+	}
+	if _, err := os.Stat(filepath.Join(pruneDir, idleBase)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unpinned %s to be evicted for maxEntries=1, stat err=%v", idleBase, err)
+	}
+	if _, err := os.Stat(filepath.Join(pruneDir, newerBase)); err != nil {
+		t.Fatalf("expected newest keepBase %s to remain, stat err=%v", newerBase, err)
+	}
+
+	// Clone gives independent seek offsets and keeps unlinked descriptor valid until all clones close.
+	cloneA, okA := heldPin.Clone()
+	cloneB, okB := heldPin.Clone()
+	if !okA || !okB || cloneA == nil || cloneB == nil {
+		t.Fatalf("Clone = (%v, %v), (%v, %v)", cloneA, okA, cloneB, okB)
+	}
+	_ = os.Remove(filepath.Join(pruneDir, heldBase))
+	_ = heldPin.Close()
+	if _, err := cloneA.Seek(10, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cloneB.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	bufB := make([]byte, 5)
+	if _, err := io.ReadFull(cloneB, bufB); err != nil || string(bufB) != "01234" {
+		t.Fatalf("cloneB read = %q, err=%v", bufB, err)
+	}
+	bufA := make([]byte, 5)
+	if _, err := io.ReadFull(cloneA, bufA); err != nil || string(bufA) != "abcde" {
+		t.Fatalf("cloneA read = %q, err=%v", bufA, err)
+	}
+	_ = cloneA.Close()
+	_ = cloneB.Close()
+	pc.mu.RLock()
+	pinsLeft := len(pc.linkedPins[heldBase])
+	pc.mu.RUnlock()
+	if pinsLeft != 0 {
+		t.Fatalf("expected 0 pins after closing all clones, got %d", pinsLeft)
 	}
 }
