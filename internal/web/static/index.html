@@ -6498,6 +6498,12 @@ body::after {
   let placeholderVerifyRetryFailures = 0;
   let pendingPlaceholderRetryIDs = new Set();
   let confirmedDeletedTempMessageIDs = new Set();
+  const confirmedDeletedSeqByID = new Map();
+  let lastSeenInServerFetchSeq = new Map();
+  let prunedTempSeqByID = new Map();
+  let threadTimelineSeq = 0;
+  let threadInvalidationSeq = 0;
+  let threadMessagesInvalidated = false;
   let placeholderCheckSeq = 0;
   let placeholderCheckState = new Map();
   let outboxRefreshNeedSeq = 0;
@@ -12252,6 +12258,11 @@ body::after {
     placeholderVerifyRetryFailures = 0;
     pendingPlaceholderRetryIDs = new Set();
     confirmedDeletedTempMessageIDs = new Set();
+    confirmedDeletedSeqByID.clear();
+    lastSeenInServerFetchSeq = new Map();
+    prunedTempSeqByID = new Map();
+    threadMessagesInvalidated = false;
+    threadInvalidationSeq += 1;
     placeholderCheckState = new Map();
     scheduledMessagesRefreshFailures = 0;
     if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
@@ -12501,8 +12512,36 @@ body::after {
     if (!message || message._pendingSend) return false;
     const id = messageIDString(message);
     if (id.startsWith('tmp_')) return true;
-    if (state.v2Primary === true) return false;
-    return !!message.IsFromMe && String(message.Status || '').toUpperCase() === 'OUTGOING_SENDING';
+    const platform = String(message.SourcePlatform || 'sms').toLowerCase();
+    const status = String(message.Status || '').toUpperCase();
+    if (state.v2Primary === true) {
+      return !!message.IsFromMe &&
+        (platform === '' || platform === 'sms') &&
+        status === 'OUTGOING_SENDING';
+    }
+    return !!message.IsFromMe && status === 'OUTGOING_SENDING';
+  }
+
+  function latestMessagesPageChanged(prevMsgs, nextMsgs) {
+    if (!Array.isArray(prevMsgs) || !Array.isArray(nextMsgs)) return true;
+    if (prevMsgs.length !== nextMsgs.length) return true;
+    for (let i = 0; i < nextMsgs.length; i += 1) {
+      const a = prevMsgs[i];
+      const b = nextMsgs[i];
+      if (!a || !b) return true;
+      if (messageIDString(a) !== messageIDString(b)) return true;
+      if (String(a.Status || '') !== String(b.Status || '')) return true;
+      if (Number(a.TimestampMS || 0) !== Number(b.TimestampMS || 0)) return true;
+      if (String(a.Body || '') !== String(b.Body || '')) return true;
+      if (Boolean(a.IsFromMe) !== Boolean(b.IsFromMe)) return true;
+      if (Boolean(a.Edited) !== Boolean(b.Edited)) return true;
+      if (String(a.MediaID || '') !== String(b.MediaID || '')) return true;
+      if (String(a.ReplyToID || '') !== String(b.ReplyToID || '')) return true;
+      const aReacts = Array.isArray(a.Reactions) ? a.Reactions.length : 0;
+      const bReacts = Array.isArray(b.Reactions) ? b.Reactions.length : 0;
+      if (aReacts !== bReacts) return true;
+    }
+    return false;
   }
 
   function mergeOlderMessages(olderMsgs, existingMsgs, olderIsFresher) {
@@ -13615,7 +13654,30 @@ body::after {
     scheduleThreadDateDividerRefresh();
   }
 
-  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true } = {}) {
+  function markTempPlaceholderPruned(id, seq) {
+    if (!id) return;
+    prunedTempMessageIDs.add(id);
+    if (seq > 0) {
+      prunedTempSeqByID.set(id, Math.max(prunedTempSeqByID.get(id) || 0, seq));
+    }
+  }
+
+  function unmarkRestoredTempPlaceholder(id, seenSeq) {
+    if (!id) return;
+    lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, seenSeq));
+    const deletedSeq = confirmedDeletedSeqByID.get(id) || 0;
+    if (confirmedDeletedTempMessageIDs.has(id) && seenSeq > deletedSeq) {
+      confirmedDeletedTempMessageIDs.delete(id);
+      confirmedDeletedSeqByID.delete(id);
+    }
+    const prunedSeq = prunedTempSeqByID.get(id) || 0;
+    if (prunedTempMessageIDs.has(id) && seenSeq > prunedSeq) {
+      prunedTempMessageIDs.delete(id);
+      prunedTempSeqByID.delete(id);
+    }
+  }
+
+  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true, restoreBaselineSeq = 0 } = {}) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
     const failedIDs = new Set();
@@ -13624,39 +13686,60 @@ body::after {
     }
     const checkSeq = ++placeholderCheckSeq;
     const isSameThread = () => activeConvoId === convoId && activeThreadToken === threadToken;
-    await Promise.all(candidates.map(async candidate => {
-      const id = messageIDString(candidate);
-      if (!id) return;
-      if (isSameThread() && confirmedDeletedTempMessageIDs.has(id)) {
-        deletedIDs.add(id);
-        return;
-      }
-      try {
-        const exists = await messageExistsOnServer(convoId, id);
-        if (!isSameThread()) return;
-        if (!exists) {
+    const PLACEHOLDER_VERIFY_BATCH_SIZE = 4;
+    for (let i = 0; i < candidates.length; i += PLACEHOLDER_VERIFY_BATCH_SIZE) {
+      if (!isSameThread() || isStaleRequest()) break;
+      const batchTimelineSeq = ++threadTimelineSeq;
+      const batch = candidates.slice(i, i + PLACEHOLDER_VERIFY_BATCH_SIZE);
+      await Promise.all(batch.map(async candidate => {
+        const id = messageIDString(candidate);
+        if (!id) return;
+        if (isSameThread() && confirmedDeletedTempMessageIDs.has(id) && restoreBaselineSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
           deletedIDs.add(id);
-          confirmedDeletedTempMessageIDs.add(id);
-          prunedTempMessageIDs.add(id);
-          verifiedOlderTempMessageIDs.delete(id);
-          pendingPlaceholderRetryIDs.delete(id);
-          placeholderCheckState.set(id, checkSeq);
-        } else if (!confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
-          placeholderCheckState.set(id, checkSeq);
-          verifiedIDs.add(id);
-          verifiedOlderTempMessageIDs.add(id);
-          pendingPlaceholderRetryIDs.delete(id);
+          return;
         }
-      } catch (err) {
-        if (isSameThread() && !confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
-          placeholderCheckState.set(id, checkSeq);
-          verifiedOlderTempMessageIDs.delete(id);
-          failedIDs.add(id);
+        try {
+          const exists = await messageExistsOnServer(convoId, id);
+          if (!isSameThread()) return;
+          if (!exists) {
+            // Keep real 404s even if an unrelated latest fetch committed mid-probe;
+            // only drop the 404 when a strictly fresher server response actually saw id.
+            if (batchTimelineSeq < (lastSeenInServerFetchSeq.get(id) || 0)) return;
+            // Stamp the 404 with the batch's dispatch seq (not arrival seq) so a
+            // server fetch dispatched after this probe still overrides it.
+            const deletedSeq = Math.max(confirmedDeletedSeqByID.get(id) || 0, batchTimelineSeq);
+            deletedIDs.add(id);
+            confirmedDeletedTempMessageIDs.add(id);
+            confirmedDeletedSeqByID.set(id, deletedSeq);
+            markTempPlaceholderPruned(id, deletedSeq);
+            verifiedOlderTempMessageIDs.delete(id);
+            pendingPlaceholderRetryIDs.delete(id);
+            placeholderCheckState.set(id, checkSeq);
+          } else if (
+            (!confirmedDeletedTempMessageIDs.has(id) || restoreBaselineSeq > (confirmedDeletedSeqByID.get(id) || 0))
+            && checkSeq >= (placeholderCheckState.get(id) || 0)
+          ) {
+            placeholderCheckState.set(id, checkSeq);
+            verifiedIDs.add(id);
+            if (!confirmedDeletedTempMessageIDs.has(id)) {
+              verifiedOlderTempMessageIDs.add(id);
+            }
+            pendingPlaceholderRetryIDs.delete(id);
+          }
+        } catch (err) {
+          if (isSameThread() && !confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+            placeholderCheckState.set(id, checkSeq);
+            verifiedOlderTempMessageIDs.delete(id);
+            failedIDs.add(id);
+          }
+          console.warn('Placeholder verification failed:', err);
         }
-        console.warn('Placeholder verification failed:', err);
-      }
-    }));
+      }));
+    }
     const stale = isStaleRequest();
+    const stillConfirmedDeletedIDs = isSameThread()
+      ? new Set(Array.from(deletedIDs).filter(id => confirmedDeletedTempMessageIDs.has(id)))
+      : new Set();
     const currentFailedIDs = new Set();
     if (isSameThread()) {
       failedIDs.forEach(id => {
@@ -13664,14 +13747,20 @@ body::after {
           currentFailedIDs.add(id);
         }
       });
-      if (stale && deletedIDs.size > 0) {
-        pruneConfirmedDeletedFromLoadedThread(deletedIDs);
+      if (stale && stillConfirmedDeletedIDs.size > 0) {
+        pruneConfirmedDeletedFromLoadedThread(stillConfirmedDeletedIDs);
       }
       if (autoRetry && currentFailedIDs.size > 0) {
         schedulePlaceholderVerificationRetry(convoId, threadToken, currentFailedIDs);
       }
     }
-    return { deletedIDs, verifiedIDs, failedIDs: currentFailedIDs, failedCount: currentFailedIDs.size, stale };
+    return {
+      deletedIDs: stillConfirmedDeletedIDs,
+      verifiedIDs,
+      failedIDs: currentFailedIDs,
+      failedCount: currentFailedIDs.size,
+      stale,
+    };
   }
 
   function schedulePlaceholderVerificationRetry(convoId, threadToken, candidateIDs) {
@@ -13761,6 +13850,8 @@ body::after {
     const draftsOutcome = { failed: false };
     try {
       if (reset) {
+        const latestRequestSeq = ++threadTimelineSeq;
+        const startInvalidationSeq = threadInvalidationSeq;
         const msgs = await fetchJSON(
           `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
@@ -13769,6 +13860,21 @@ body::after {
         if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
+        msgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) {
+            lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, latestRequestSeq));
+          }
+        });
+        for (const [deletedID, deletedSeq] of Array.from(confirmedDeletedSeqByID.entries())) {
+          if (latestRequestSeq > deletedSeq) {
+            confirmedDeletedTempMessageIDs.delete(deletedID);
+            confirmedDeletedSeqByID.delete(deletedID);
+          }
+        }
+        if (threadInvalidationSeq === startInvalidationSeq) {
+          threadMessagesInvalidated = false;
+        }
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
@@ -13778,14 +13884,26 @@ body::after {
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
         verifiedOlderTempMessageIDs = new Set();
         prunedTempMessageIDs = new Set();
+        prunedTempSeqByID = new Map();
         activeThreadHasCommitted = true;
         activeThreadCommittedGeneration = fetchGeneration;
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       } else if (older) {
+        const olderRequestSeq = ++threadTimelineSeq;
         const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
         if (isStaleRequest()) return;
-        const filteredOlderMsgs = olderMsgs.filter(m => !prunedTempMessageIDs.has(messageIDString(m)));
+        const filteredOlderMsgs = olderMsgs.filter(m => {
+          const id = messageIDString(m);
+          if (!id) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          if (prunedTempMessageIDs.has(id) && olderRequestSeq <= (prunedTempSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
         const latestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const olderTempCandidates = filteredOlderMsgs.filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
@@ -13794,16 +13912,45 @@ body::after {
         });
         const {
           deletedIDs: deletedOlderIDs,
+          verifiedIDs: verifiedOlderIDs,
           stale: olderCheckStale,
-        } = await partitionDeletedServerPlaceholders(convoId, threadToken, olderTempCandidates, isStaleRequest);
+        } = await partitionDeletedServerPlaceholders(
+          convoId,
+          threadToken,
+          olderTempCandidates,
+          isStaleRequest,
+          { restoreBaselineSeq: olderRequestSeq },
+        );
         if (olderCheckStale) return;
+        const effectiveDeletedOlderIDs = new Set(
+          Array.from(deletedOlderIDs).filter(id =>
+            confirmedDeletedTempMessageIDs.has(id)
+            && (lastSeenInServerFetchSeq.get(id) || 0) <= olderRequestSeq
+          )
+        );
         const survivingOlderMsgs = filteredOlderMsgs.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
+        survivingOlderMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (!id) return;
+          unmarkRestoredTempPlaceholder(id, olderRequestSeq);
+          if (verifiedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id)) {
+            verifiedOlderTempMessageIDs.add(id);
+          }
         });
         const survivingLoadedMsgs = loadedMessages.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && (lastSeenInServerFetchSeq.get(id) || 0) <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
         });
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
         let mergedOlder = mergeOlderMessages(survivingOlderMsgs, survivingLoadedMsgs, olderIsFresher);
@@ -13818,12 +13965,20 @@ body::after {
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
+        const latestRequestSeq = ++threadTimelineSeq;
+        const startInvalidationSeq = threadInvalidationSeq;
+        const wasThreadInvalidated = threadMessagesInvalidated;
         const latestMsgs = await fetchJSON(
           `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}`,
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS }
         );
         latestMsgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
+
+        const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
+        if (wasThreadInvalidated || latestPageChanged) {
+          verifiedOlderTempMessageIDs = new Set();
+        }
 
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
@@ -13847,29 +14002,46 @@ body::after {
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
-            pruneConfirmedDeletedFromLoadedThread(deletedBoundaryIDs);
+            const stillDeletedBoundaryIDs = new Set(
+              Array.from(deletedBoundaryIDs).filter(id => confirmedDeletedTempMessageIDs.has(id))
+            );
+            if (stillDeletedBoundaryIDs.size > 0) {
+              pruneConfirmedDeletedFromLoadedThread(stillDeletedBoundaryIDs);
+            }
           }
           return;
         }
 
+        latestMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) {
+            unmarkRestoredTempPlaceholder(id, latestRequestSeq);
+          }
+        });
+        if (threadInvalidationSeq === startInvalidationSeq) {
+          threadMessagesInvalidated = false;
+        }
         const hadCommitted = activeThreadHasCommitted;
         clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
         // Prune against the raw latestMsgs page so filtering a confirmed-deleted
         // row out of a full 100-row page does not drop valid older placeholders.
+        // Recheck live confirmedDeletedTempMessageIDs at commit instead of the
+        // pre-drafts deletedBoundaryIDs snapshot so an older-page restore during
+        // fetchDrafts survives.
         const prunedBase = pruneMissingLatestTempMessages(loadedMessages, latestMsgs)
-          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)) && !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+          .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
         loadedMessages.forEach(m => {
           if (isTemporaryOutgoingMessage(m)) {
             const id = messageIDString(m);
             if (!keptIDs.has(id)) {
-              prunedTempMessageIDs.add(id);
+              markTempPlaceholderPruned(id, latestRequestSeq);
             }
           }
         });
         displayLatestMsgs.forEach(m => {
-          prunedTempMessageIDs.delete(messageIDString(m));
+          unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
@@ -17651,10 +17823,15 @@ body::after {
     source.addEventListener('messages', (evt) => {
       markHealthy();
       const payload = parseStreamEvent(evt.data);
+      const eventConvoId = payload.conversation_id || '';
+      if (!eventConvoId || eventConvoId === activeConvoId) {
+        threadInvalidationSeq += 1;
+        threadMessagesInvalidated = true;
+      }
       scheduleConversationsRefresh();
-      scheduleThreadRefresh(payload.conversation_id || '');
+      scheduleThreadRefresh(eventConvoId);
       scheduleOutboxRefresh();
-      maybeNotifyIncomingMessage(payload.conversation_id || '');
+      maybeNotifyIncomingMessage(eventConvoId);
     });
     source.addEventListener('drafts', (evt) => {
       markHealthy();

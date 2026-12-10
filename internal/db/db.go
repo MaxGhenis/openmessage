@@ -534,6 +534,10 @@ INSERT OR IGNORE INTO drafts VALUES('draft1','conv3','Count me in for Saturday! 
 }
 
 func (s *Store) migrate() error {
+	var hadAliasesTable bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_tmp_aliases')`).Scan(&hadAliasesTable); err != nil {
+		return fmt.Errorf("check outgoing_tmp_aliases table: %w", err)
+	}
 	schema := `
 	CREATE TABLE IF NOT EXISTS conversations (
 		conversation_id TEXT PRIMARY KEY,
@@ -570,6 +574,17 @@ func (s *Store) migrate() error {
 		reply_to_id TEXT NOT NULL DEFAULT '',
 		edited INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS db_sequences (
+		name TEXT PRIMARY KEY,
+		next_value INTEGER NOT NULL DEFAULT 0
+	);
+
+	CREATE TABLE IF NOT EXISTS message_ingest_seq (
+		message_id TEXT PRIMARY KEY,
+		ingest_seq INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX IF NOT EXISTS idx_message_ingest_seq_seq ON message_ingest_seq(ingest_seq);
 
 	CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conversation_id, timestamp_ms);
 	CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp_ms DESC);
@@ -612,6 +627,19 @@ func (s *Store) migrate() error {
 		created_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	);
+
+	CREATE TABLE IF NOT EXISTS outgoing_tmp_aliases (
+		wire_tmp_id TEXT PRIMARY KEY,
+		local_message_id TEXT NOT NULL,
+		echoed_message_id TEXT NOT NULL DEFAULT '',
+		expected_remote_id TEXT NOT NULL DEFAULT '',
+		conversation_id TEXT NOT NULL DEFAULT '',
+		match_kind TEXT NOT NULL DEFAULT '',
+		provisional_msg_json TEXT NOT NULL DEFAULT '',
+		after_seq INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0,
+		matched_at INTEGER NOT NULL DEFAULT 0
+	);
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -640,6 +668,18 @@ func (s *Store) migrate() error {
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
 	}
+	if hadAliasesTable {
+		for _, col := range []string{
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN expected_remote_id TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN match_kind TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN provisional_msg_json TEXT NOT NULL DEFAULT ''",
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN matched_at INTEGER NOT NULL DEFAULT 0",
+		} {
+			s.db.Exec(col) // ignore "duplicate column" errors
+		}
+	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {
 		return fmt.Errorf("normalize blank message source platform: %w", err)
 	}
@@ -661,6 +701,43 @@ func (s *Store) migrate() error {
 	// Signal message.
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_signal_identity ON messages(conversation_id, sender_number, timestamp_ms) WHERE source_platform = 'signal' AND timestamp_ms > 0`)
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_outgoing_send_keys_updated ON outgoing_send_keys(updated_at)`)
+	if hadAliasesTable {
+		var echoedIdxSQL string
+		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outgoing_tmp_aliases_echoed'`).Scan(&echoedIdxSQL); err == nil {
+			if !strings.Contains(strings.ToUpper(echoedIdxSQL), "UNIQUE") {
+				if _, err := s.db.Exec(`
+					DELETE FROM outgoing_tmp_aliases
+					WHERE echoed_message_id != ''
+					  AND wire_tmp_id NOT IN (
+						SELECT (
+							SELECT b.wire_tmp_id
+							FROM outgoing_tmp_aliases b
+							WHERE b.echoed_message_id = a.echoed_message_id
+							ORDER BY CASE WHEN b.match_kind = 'exact' THEN 0 ELSE 1 END,
+							         b.matched_at DESC, b.created_at DESC, b.rowid DESC
+							LIMIT 1
+						)
+						FROM outgoing_tmp_aliases a
+						WHERE a.echoed_message_id != ''
+						GROUP BY a.echoed_message_id
+					)
+				`); err != nil {
+					return err
+				}
+				if _, err := s.db.Exec(`DROP INDEX IF EXISTS idx_outgoing_tmp_aliases_echoed`); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if _, err := s.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_local ON outgoing_tmp_aliases(local_message_id);
+		CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_created ON outgoing_tmp_aliases(created_at);
+		CREATE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_expected ON outgoing_tmp_aliases(expected_remote_id) WHERE expected_remote_id != '';
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_outgoing_tmp_aliases_echoed ON outgoing_tmp_aliases(echoed_message_id) WHERE echoed_message_id != '';
+	`); err != nil {
+		return err
+	}
 
 	// Index for platform-filtered conversation queries
 	s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_conversations_platform ON conversations(source_platform)`)

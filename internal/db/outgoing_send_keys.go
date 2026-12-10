@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -62,11 +63,30 @@ func (s *Store) GetOutgoingSendKey(key string) (*OutgoingSendKey, error) {
 }
 
 func (s *Store) CompleteOutgoingSendKey(key, messageID, status string) error {
+	nowMS := time.Now().UnixMilli()
+	if status != OutgoingSendStatusFailed && strings.HasPrefix(strings.TrimSpace(messageID), "tmp_") {
+		_, err := s.db.Exec(`
+			UPDATE outgoing_send_keys
+			SET message_id = COALESCE((
+				SELECT echoed_message_id
+				FROM outgoing_tmp_aliases
+				WHERE local_message_id = ?
+					AND echoed_message_id != ''
+					AND match_kind = 'exact'
+				ORDER BY matched_at DESC, created_at DESC, rowid DESC
+				LIMIT 1
+			), ?),
+			status = ?,
+			updated_at = ?
+			WHERE idempotency_key = ?
+		`, strings.TrimSpace(messageID), messageID, status, nowMS, key)
+		return err
+	}
 	_, err := s.db.Exec(`
 		UPDATE outgoing_send_keys
 		SET message_id = ?, status = ?, updated_at = ?
 		WHERE idempotency_key = ?
-	`, messageID, status, time.Now().UnixMilli(), key)
+	`, messageID, status, nowMS, key)
 	return err
 }
 

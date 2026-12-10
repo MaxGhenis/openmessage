@@ -1,6 +1,9 @@
 package db
 
-import "strings"
+import (
+	"database/sql"
+	"strings"
+)
 
 // pendingStatusMarkers indicate a message whose content may still arrive (media
 // downloading, message sending, etc.). An empty body for one of these is a
@@ -87,19 +90,27 @@ func (s *Store) RepairEmptyStubMessages() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Recompute recency only where a stub was at/above the current recency.
-	for conv, stubTS := range maxStubTS {
-		if _, err := tx.Exec(`
-			UPDATE conversations
-			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0)
-			WHERE conversation_id = ? AND last_message_ts <= ?
-		`, conv, conv, stubTS); err != nil {
-			return 0, err
-		}
+	if err := recomputeConversationLastMessageTSIfAtMostTx(tx, maxStubTS); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+// recomputeConversationLastMessageTSIfAtMostTx refreshes last_message_ts for
+// each conversation whose stored timestamp sat at or below maxRemovedTS.
+func recomputeConversationLastMessageTSIfAtMostTx(tx *sql.Tx, maxRemovedTSByConv map[string]int64) error {
+	for conv, maxRemovedTS := range maxRemovedTSByConv {
+		if _, err := tx.Exec(`
+			UPDATE conversations
+			SET last_message_ts = COALESCE((SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?), 0)
+			WHERE conversation_id = ? AND last_message_ts <= ?
+		`, conv, conv, maxRemovedTS); err != nil {
+			return err
+		}
+	}
+	return nil
 }
