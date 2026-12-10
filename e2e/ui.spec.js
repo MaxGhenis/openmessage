@@ -9992,3 +9992,31 @@ test('retries strict compat=h264 GET once after initial HEAD 200 before failing'
   expect(compatHeadCount).toBe(2);
   expect(compatGetCount).toBe(2);
 });
+
+test('keyboard PageUp then End restores thread bottom-follow when compose box grows', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const messagesArea = page.locator('#messages-area');
+  const lastMsg = messagesArea.locator('.msg').last();
+  await expect(lastMsg).toBeVisible();
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  await messagesArea.focus();
+  await page.keyboard.press('PageUp');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeGreaterThan(80);
+
+  await page.keyboard.press('End');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  const compose = page.locator('#compose-input');
+  await compose.click();
+  await compose.fill('line 1\nline 2\nline 3\nline 4\nline 5\nline 6');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(32);
+
+  const lastMsgVisibleAtBottom = await lastMsg.evaluate((el) => {
+    const area = document.getElementById('messages-area');
+    const areaRect = area.getBoundingClientRect();
+    const msgRect = el.getBoundingClientRect();
+    return msgRect.bottom <= areaRect.bottom + 2 && msgRect.top >= areaRect.top - 2;
+  });
+  expect(lastMsgVisibleAtBottom).toBe(true);
+});

@@ -37,9 +37,12 @@ func generateTestWebVideo(t *testing.T, args ...string) []byte {
 	if err != nil || !strings.Contains(string(encoders), "libx264") {
 		t.Skip("libx264 not available")
 	}
-	for _, a := range args {
-		if a == "libx265" && !strings.Contains(string(encoders), "libx265") {
-			t.Skip("libx265 not available")
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c:v" && i+1 < len(args) {
+			enc := args[i+1]
+			if !strings.Contains(string(encoders), enc) {
+				t.Skipf("%s not available", enc)
+			}
 		}
 	}
 	outPath := filepath.Join(t.TempDir(), "clip.mp4")
@@ -1133,37 +1136,216 @@ func TestRound7ReviewHardening(t *testing.T) {
 		t.Fatalf("passthrough download=1 Content-Disposition = %q, want attachment; filename=\"screen.webm\"", cd)
 	}
 
-	// End-to-end serveV2DescriptorWithCompat for outbox screen.webm with compat=h264&download=1.
-	hevcWebm := generateTestWebVideo(t,
+	// End-to-end /api/v1/outbox/{id}/media route for outbox screen.webm with compat=h264&download=1.
+	webmClip := generateTestWebVideo(t,
 		"-f", "lavfi", "-i", "testsrc=size=160x90:rate=15:duration=1",
 		"-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p",
 		"-f", "webm",
 	)
-	recV2 := httptest.NewRecorder()
-	reqV2, _ := http.NewRequest(http.MethodGet, "/api/v1/media/outbox-webm?compat=h264&download=1", nil)
-	v2Err := serveV2DescriptorWithCompat(recV2, reqV2, media.NewVideoCompatCache(filepath.Join(t.TempDir(), "v2-dl")),
-		func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(hevcWebm)), nil
-		},
-		media.Descriptor{
-			Ref:         blob.BlobRef{Hash: media.HashBytesSHA256(hevcWebm)},
-			MIME:        "video/webm",
-			Size:        int64(len(hevcWebm)),
-			Filename:    "screen.webm",
-			Disposition: media.DispositionInline,
-		},
-	)
-	if v2Err != nil {
-		t.Fatalf("serveV2DescriptorWithCompat error: %v", v2Err)
+	v2Root := t.TempDir()
+	v2Store, err := sqlite.Open(filepath.Join(v2Root, "v2.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = v2Store.Close() })
+	ctx := context.Background()
+	nowMS := time.Now().UnixMilli()
+	if err := v2Store.UpsertAccount(sqlite.Account{
+		AccountID: "signal-primary", BridgeKey: "signal_cli", DisplayName: "Signal",
+		Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}", CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2Store.UpsertConversation(sqlite.Conversation{
+		ConversationID: "v2-outbox-conv", AccountID: "signal-primary",
+		RemoteConversationID: "signal:outbox-webm", Kind: sqlite.ConversationKindDirect,
+		Title: "Outbox", NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v2Blobs, err := blob.New(filepath.Join(v2Root, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	webmRef, err := v2Blobs.Put(ctx, bytes.NewReader(webmClip), "video/webm", int64(len(webmClip)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outboxRepo, err := sqlite.NewOutboxRepository(v2Store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := outboxRepo.EnqueueOutgoingMediaMessage(
+		ctx,
+		sqlite.NewOutboxItem{
+			OutboxID:           "outbox-webm-1",
+			AccountID:          "signal-primary",
+			ConversationID:     "v2-outbox-conv",
+			Kind:               sqlite.OutboxKindMedia,
+			IdempotencyKey:     "idem-outbox-webm-1",
+			PayloadHash:        webmRef.Hash,
+			Operation:          "send_media",
+			LocalMessageID:     "outbox-webm-msg",
+			TransportRequestID: "req-outbox-webm-1",
+			ScheduledForMS:     nowMS,
+		},
+		sqlite.Message{
+			MessageID:       "outbox-webm-msg",
+			ConversationID:  "v2-outbox-conv",
+			AccountID:       "signal-primary",
+			RemoteMessageID: "remote-outbox-webm",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    nowMS,
+		},
+		sqlite.OutboxAttachment{
+			BlobHash:  webmRef.Hash,
+			SizeBytes: webmRef.Size,
+			MIME:      "video/webm",
+			Filename:  "screen.webm",
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	legacyDL, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacyDL.Close() })
+	dlHandler := APIHandlerWithOptions(legacyDL, nil, zerolog.Nop(), nil, APIOptions{
+		V2Primary:           true,
+		MediaCompatCacheDir: filepath.Join(v2Root, "video-compat"),
+		V2:                  &V2Options{V2Store: v2Store, Blobs: v2Blobs},
+	})
+	recV2 := serveMediaRequest(dlHandler, http.MethodGet, "/api/v1/outbox/outbox-webm-1/media?compat=h264&download=1", nil, nil)
 	if recV2.Code != http.StatusOK {
-		t.Fatalf("serveV2DescriptorWithCompat status = %d, want 200 (body=%s)", recV2.Code, recV2.Body.String())
+		t.Fatalf("GET /api/v1/outbox/outbox-webm-1/media status = %d, want 200 (body=%s)", recV2.Code, recV2.Body.String())
 	}
 	if ct := recV2.Header().Get("Content-Type"); ct != "video/mp4" {
-		t.Fatalf("serveV2DescriptorWithCompat Content-Type = %q, want video/mp4", ct)
+		t.Fatalf("outbox route Content-Type = %q, want video/mp4", ct)
 	}
 	if cd := recV2.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, `attachment; filename="screen.mp4"`) {
-		t.Fatalf("serveV2DescriptorWithCompat Content-Disposition = %q, want attachment; filename=\"screen.mp4\"", cd)
+		t.Fatalf("outbox route Content-Disposition = %q, want attachment; filename=\"screen.mp4\"", cd)
+	}
+}
+
+func TestRound8ReviewHardening(t *testing.T) {
+	// 1. P2: StoreLegacyRawStreamPinned low-space failure surfaces HTTP 503 with Retry-After: 2.
+	spaceDir := filepath.Join(t.TempDir(), "stream-space")
+	spaceCache := media.NewVideoCompatCache(spaceDir)
+	spaceCache.SetMaxInputBytesForTest(64)
+	spaceCache.SetFreeSpaceCheckForTest(100, func(string) (uint64, error) { return 80, nil })
+	rec503 := httptest.NewRecorder()
+	req503, _ := http.NewRequest(http.MethodGet, "/api/media/m-space-503?compat=auto", nil)
+	serveLegacyMediaWithCompat(rec503, req503, spaceCache, &db.Message{
+		MessageID: "m-space-503",
+		MediaID:   "gm-space-503",
+		MimeType:  "video/mp4",
+	}, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		return legacyMediaFetchResult{
+			data:           []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"),
+			oversizeStream: io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("S"), 128))),
+			mimeType:       "video/mp4",
+		}, nil
+	}, nil)
+	if rec503.Code != http.StatusServiceUnavailable || rec503.Header().Get("Retry-After") != "2" {
+		t.Fatalf("low-space stream cache = status %d Retry-After=%q, want 503 Retry-After=2 (%s)",
+			rec503.Code, rec503.Header().Get("Retry-After"), rec503.Body.String())
+	}
+
+	// 2. P2: Unlinking held .orig between publish and handler serve still serves from HoldPin clone without re-fetching.
+	rawClip := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("M"), 64)...)
+	rawHash := media.HashBytesSHA256(rawClip)
+	unlinkDir := filepath.Join(t.TempDir(), "unlink-held")
+	unlinkCache := media.NewVideoCompatCache(unlinkDir)
+	unlinkCache.SetMaxInputBytesForTest(64) // > maxInput passthrough via StoreLegacyRawPinned
+	if err := os.MkdirAll(unlinkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origPath := filepath.Join(unlinkDir, rawHash+".orig")
+	if err := os.WriteFile(origPath, rawClip, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { beforeLegacyRefServeHook = nil })
+	beforeLegacyRefServeHook = func() {
+		_ = os.Remove(origPath)
+	}
+	var unlinkFetchCalls atomic.Int32
+	recUnlink := httptest.NewRecorder()
+	reqUnlink, _ := http.NewRequest(http.MethodGet, "/api/media/m-unlink-held?compat=auto", nil)
+	serveLegacyMediaWithCompat(recUnlink, reqUnlink, unlinkCache, &db.Message{
+		MessageID:      "m-unlink-held",
+		MediaID:        "signalatt:unlink-held",
+		SourcePlatform: "signal",
+		MimeType:       "video/mp4",
+	}, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		if unlinkFetchCalls.Add(1) > 1 {
+			return legacyMediaFetchResult{}, errors.New("signal daemon failed on second RPC")
+		}
+		return legacyMediaFetchResult{data: rawClip, mimeType: "video/mp4"}, nil
+	}, nil)
+	beforeLegacyRefServeHook = nil
+	if recUnlink.Code != http.StatusOK || !bytes.Equal(recUnlink.Body.Bytes(), rawClip) {
+		t.Fatalf("unlinked HoldPin serve = status %d len=%d (body=%q), want 200 len=%d",
+			recUnlink.Code, recUnlink.Body.Len(), recUnlink.Body.String(), len(rawClip))
+	}
+	if unlinkFetchCalls.Load() != 1 {
+		t.Fatalf("unlinked HoldPin fetchCalls = %d, want 1", unlinkFetchCalls.Load())
+	}
+
+	// 3. P2: Transient fallback serves fresh RawData rather than same-size corrupt .orig and skips StoreLegacyRef.
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=96x64:rate=15:duration=0.3",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-f", "mp4",
+	)
+	hevcHash := media.HashBytesSHA256(hevcMP4)
+	tfDir := filepath.Join(t.TempDir(), "transient-corrupt")
+	tfCache := media.NewVideoCompatCache(tfDir)
+	if err := os.MkdirAll(tfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	corruptBytes := bytes.Repeat([]byte("Z"), len(hevcMP4))
+	if err := os.WriteFile(filepath.Join(tfDir, hevcHash+".orig"), corruptBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tfMsg := &db.Message{
+		MessageID:      "m-transient-corrupt",
+		MediaID:        "wa:transient-corrupt",
+		SourcePlatform: "whatsapp",
+		MimeType:       "video/mp4",
+	}
+	tfRefKey := legacyCompatRefKey(tfMsg)
+
+	// Force transient transcoder unavailability while serving compat=auto.
+	origPATH := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	recTF := httptest.NewRecorder()
+	reqTF, _ := http.NewRequest(http.MethodGet, "/api/media/m-transient-corrupt?compat=auto", nil)
+	serveLegacyMediaWithCompat(recTF, reqTF, tfCache, tfMsg, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		return legacyMediaFetchResult{data: hevcMP4, mimeType: "video/mp4"}, nil
+	}, nil)
+	if recTF.Code != http.StatusOK || !bytes.Equal(recTF.Body.Bytes(), hevcMP4) {
+		t.Fatalf("transient fallback serve = status %d len=%d (corrupt=%v), want 200 fresh bytes",
+			recTF.Code, recTF.Body.Len(), bytes.Equal(recTF.Body.Bytes(), corruptBytes))
+	}
+	if _, hit := tfCache.LookupLegacyRef(tfRefKey, media.VideoCompatAuto); hit {
+		t.Fatalf("expected StoreLegacyRef skipped after transient fallback")
+	}
+
+	// Restore PATH: next request must transcode fresh bytes instead of serving corrupt .orig.
+	t.Setenv("PATH", origPATH)
+	recRecovered := httptest.NewRecorder()
+	reqRecovered, _ := http.NewRequest(http.MethodGet, "/api/media/m-transient-corrupt?compat=auto", nil)
+	serveLegacyMediaWithCompat(recRecovered, reqRecovered, tfCache, tfMsg, func(ctx context.Context, maxBytes int64, allowOversize bool) (legacyMediaFetchResult, error) {
+		return legacyMediaFetchResult{data: hevcMP4, mimeType: "video/mp4"}, nil
+	}, nil)
+	if recRecovered.Code != http.StatusOK || bytes.Equal(recRecovered.Body.Bytes(), corruptBytes) || bytes.Equal(recRecovered.Body.Bytes(), hevcMP4) {
+		t.Fatalf("recovered request = status %d len=%d (corrupt=%v raw=%v), want transcoded H.264",
+			recRecovered.Code, recRecovered.Body.Len(),
+			bytes.Equal(recRecovered.Body.Bytes(), corruptBytes),
+			bytes.Equal(recRecovered.Body.Bytes(), hevcMP4))
 	}
 }
 

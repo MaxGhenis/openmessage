@@ -14686,7 +14686,7 @@ body::after {
 
   $messagesArea.addEventListener('scroll', () => {
     const curScrollTop = $messagesArea.scrollTop;
-    if (!shouldIgnoreThreadScrollSync() && (hasThreadUserScrollIntent() || (curScrollTop < lastObservedThreadScrollTop && !isThreadNearBottom()))) {
+    if (!shouldIgnoreThreadScrollSync() && (hasThreadUserScrollIntent() || isThreadNearBottom() || curScrollTop < lastObservedThreadScrollTop)) {
       syncThreadBottomFollowState();
     }
     lastObservedThreadScrollTop = curScrollTop;

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,8 @@ var (
 	ErrVideoTranscodeFailed = errors.New("video transcode failed")
 	// ErrVideoTranscodeBusy indicates transcode or legacy download capacity is saturated.
 	ErrVideoTranscodeBusy = errors.New("video transcoder queue is busy")
+	// ErrInsufficientCacheSpace indicates the cache volume lacks the required free-space margin.
+	ErrInsufficientCacheSpace = errors.New("insufficient storage space in video compatibility cache")
 )
 
 const (
@@ -71,6 +74,7 @@ const (
 	defaultVideoCompatMaxRefs      = 512
 	defaultVideoCompatMaxPass      = 1024
 	defaultMaxOutputBytes          = 128 << 20
+	defaultMinCacheFreeBytes       = 256 << 20
 	maxConcurrentVideoTranscodes   = 2
 	maxQueuedVideoJobs             = 8
 	maxConcurrentLegacyFetches     = 4
@@ -154,24 +158,95 @@ type VideoStreamInfo struct {
 	Demuxer          string
 }
 
+type sharedPinnedHandle struct {
+	file    *os.File
+	size    int64
+	onClose func()
+	refs    atomic.Int32
+}
+
 // PinnedMediaFile wraps an open cache file descriptor and keeps unlinked cache
 // bytes accounted against the cache disk budget until Close is called.
 type PinnedMediaFile struct {
 	*os.File
+	shared    *sharedPinnedHandle
+	reader    io.ReadSeeker
 	closeOnce sync.Once
 	onClose   func()
 }
 
-// Close closes the underlying file descriptor and releases its cache pin reservation.
+// Read reads from an independent SectionReader view when present so cloned
+// handles never contend on the underlying kernel file offset.
+func (p *PinnedMediaFile) Read(b []byte) (int, error) {
+	if p == nil {
+		return 0, os.ErrInvalid
+	}
+	if p.reader != nil {
+		return p.reader.Read(b)
+	}
+	if p.File == nil {
+		return 0, os.ErrInvalid
+	}
+	return p.File.Read(b)
+}
+
+// Seek updates the independent SectionReader offset when present.
+func (p *PinnedMediaFile) Seek(offset int64, whence int) (int64, error) {
+	if p == nil {
+		return 0, os.ErrInvalid
+	}
+	if p.reader != nil {
+		return p.reader.Seek(offset, whence)
+	}
+	if p.File == nil {
+		return 0, os.ErrInvalid
+	}
+	return p.File.Seek(offset, whence)
+}
+
+// Clone returns an independent readable/seekable handle sharing the same open
+// pinned cache descriptor without reopening by path.
+func (p *PinnedMediaFile) Clone() (*PinnedMediaFile, bool) {
+	if p == nil || p.shared == nil || p.shared.file == nil {
+		return nil, false
+	}
+	for {
+		cur := p.shared.refs.Load()
+		if cur <= 0 {
+			return nil, false
+		}
+		if p.shared.refs.CompareAndSwap(cur, cur+1) {
+			return &PinnedMediaFile{
+				File:   p.shared.file,
+				shared: p.shared,
+				reader: io.NewSectionReader(p.shared.file, 0, p.shared.size),
+			}, true
+		}
+	}
+}
+
+// Close closes the underlying file descriptor and releases its cache pin
+// reservation once the final shared handle closes.
 func (p *PinnedMediaFile) Close() error {
 	if p == nil {
 		return nil
 	}
 	var err error
-	if p.File != nil {
-		err = p.File.Close()
-	}
 	p.closeOnce.Do(func() {
+		if p.shared != nil {
+			if p.shared.refs.Add(-1) == 0 {
+				if p.shared.file != nil {
+					err = p.shared.file.Close()
+				}
+				if p.shared.onClose != nil {
+					p.shared.onClose()
+				}
+			}
+			return
+		}
+		if p.File != nil {
+			err = p.File.Close()
+		}
 		if p.onClose != nil {
 			p.onClose()
 		}
@@ -202,6 +277,19 @@ type VideoCompatLegacyResolved struct {
 	RawData           []byte
 	MIME              string
 	HoldPin           *PinnedMediaFile
+	cloneHoldPin      func() (*PinnedMediaFile, bool)
+}
+
+// CloneHoldPin returns an independent pinned handle duplicated from the
+// in-flight worker's held descriptor without reopening by path.
+func (r VideoCompatLegacyResolved) CloneHoldPin() (*PinnedMediaFile, bool) {
+	if r.cloneHoldPin != nil {
+		return r.cloneHoldPin()
+	}
+	if r.HoldPin != nil {
+		return r.HoldPin.Clone()
+	}
+	return nil, false
 }
 
 type videoCompatRefEntry struct {
@@ -236,8 +324,10 @@ type VideoCompatCache struct {
 	dir            string
 	maxBytes       int64
 	maxEntries     int
-	maxInputBytes  int64
-	maxOutputBytes int64
+	maxInputBytes    int64
+	maxOutputBytes   int64
+	minFreeBytes     int64
+	availableSpaceFn func(string) (uint64, error)
 
 	initOnce  sync.Once
 	initErr   error
@@ -279,9 +369,11 @@ func NewVideoCompatCache(dir string) *VideoCompatCache {
 		dir:            strings.TrimSpace(dir),
 		maxBytes:       defaultVideoCompatMaxBytes,
 		maxEntries:     defaultVideoCompatMaxEntries,
-		maxInputBytes:  maxIn,
-		maxOutputBytes: maxOut,
-		sem:            make(chan struct{}, maxConcurrentVideoTranscodes),
+		maxInputBytes:    maxIn,
+		maxOutputBytes:   maxOut,
+		minFreeBytes:     defaultMinCacheFreeBytes,
+		availableSpaceFn: cacheAvailableBytes,
+		sem:              make(chan struct{}, maxConcurrentVideoTranscodes),
 		fetchSem:       make(chan struct{}, maxConcurrentLegacyFetches),
 		respSem:        make(chan struct{}, maxConcurrentBufferedResponses),
 		passthrough:    make(map[string]struct{}),
@@ -321,6 +413,37 @@ func (c *VideoCompatCache) SetMaxCacheBytesForTest(n int64) {
 	if c != nil && n > 0 {
 		c.maxBytes = n
 	}
+}
+
+// SetFreeSpaceCheckForTest overrides the cache volume free-space margin and
+// stat function in unit tests.
+func (c *VideoCompatCache) SetFreeSpaceCheckForTest(minFree int64, fn func(string) (uint64, error)) {
+	if c == nil {
+		return
+	}
+	c.minFreeBytes = minFree
+	if fn != nil {
+		c.availableSpaceFn = fn
+	}
+}
+
+func (c *VideoCompatCache) hasCacheFreeMargin(dir string, pendingWrite int64) bool {
+	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
+		return true
+	}
+	avail, err := c.availableSpaceFn(dir)
+	if err != nil {
+		return true
+	}
+	margin := uint64(c.minFreeBytes)
+	if pendingWrite > 0 {
+		need := uint64(pendingWrite)
+		if margin > math.MaxUint64-need {
+			return false
+		}
+		margin += need
+	}
+	return avail >= margin
 }
 
 // HasVideoTranscoder reports whether ffmpeg with libx264 encoding is available.
@@ -1258,11 +1381,18 @@ func (c *VideoCompatCache) pinFileIfSameFile(cacheDir, baseName string, f *os.Fi
 	byName[pinID] = pin
 	c.mu.Unlock()
 
-	return &PinnedMediaFile{
-		File: f,
+	shared := &sharedPinnedHandle{
+		file: f,
+		size: openInfo.Size(),
 		onClose: func() {
 			c.releasePin(pin)
 		},
+	}
+	shared.refs.Store(1)
+	return &PinnedMediaFile{
+		File:   f,
+		shared: shared,
+		reader: io.NewSectionReader(f, 0, openInfo.Size()),
 	}, true
 }
 
@@ -1729,6 +1859,9 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	if err := ensureReserved(int64(len(prefix))); err != nil {
 		return "", 0, nil, err
 	}
+	if !c.hasCacheFreeMargin(cacheDir, int64(len(prefix))) {
+		return "", 0, nil, ErrInsufficientCacheSpace
+	}
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-orig-*.tmp")
 	if err != nil {
@@ -1741,6 +1874,10 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	h := sha256.New()
 	mw := io.MultiWriter(tmpOut, h)
 	if len(prefix) > 0 {
+		if !c.hasCacheFreeMargin(cacheDir, int64(len(prefix))) {
+			_ = tmpOut.Close()
+			return "", 0, nil, ErrInsufficientCacheSpace
+		}
 		n, wErr := mw.Write(prefix)
 		totalSize += int64(n)
 		if wErr != nil {
@@ -1768,6 +1905,10 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 				if resErr := ensureReserved(totalSize + int64(nr)); resErr != nil {
 					_ = tmpOut.Close()
 					return "", 0, nil, resErr
+				}
+				if !c.hasCacheFreeMargin(cacheDir, int64(nr)) {
+					_ = tmpOut.Close()
+					return "", 0, nil, ErrInsufficientCacheSpace
 				}
 				nw, wErr := mw.Write(buf[:nr])
 				totalSize += int64(nw)
@@ -1948,6 +2089,14 @@ func (c *VideoCompatCache) DoLegacyRef(
 		var releaseOnce sync.Once
 		res := flight.res
 		res.HoldPin = nil
+		res.cloneHoldPin = func() (*PinnedMediaFile, bool) {
+			c.refMu.Lock()
+			defer c.refMu.Unlock()
+			if flight.res.HoldPin == nil {
+				return nil, false
+			}
+			return flight.res.HoldPin.Clone()
+		}
 		return res, func() { releaseOnce.Do(releaseWaiter) }, nil
 	}
 }
@@ -2609,12 +2758,11 @@ func (c *VideoCompatCache) pruneWithTargetLocked(cacheDir, keepBase string, maxD
 		if f.name == keepBase {
 			continue
 		}
-		// Removing an open pinned file shifts its size into unlinkedPinnedBytes, so
-		// it cannot reduce total disk usage (only entry count). Recheck pins under
-		// c.mu atomically with os.Remove so a concurrent publisher pin is never unlinked
-		// while over disk budget.
-		allowPinned := totalDisk <= maxDiskBytes
-		removed, skippedPinned := c.removeCacheEntryWithPinCheck(cacheDir, f.name, f.size, allowPinned)
+		// Skip pinned files during prune (both for disk budget and entry count) so
+		// active HTTP transfers and in-flight HoldPin descriptors remain accessible.
+		// Recheck pins under c.mu atomically with os.Remove so a concurrent
+		// publisher pin is never unlinked.
+		removed, skippedPinned := c.removeCacheEntryWithPinCheck(cacheDir, f.name, f.size, false)
 		if removed {
 			totalDisk -= f.size
 			remaining--
