@@ -53,11 +53,13 @@ var (
 		cmd.WaitDelay = 500 * time.Millisecond
 		return cmd.Output()
 	}
-	signalDesktopNodePathFn    = signalDesktopNodePath
-	signalDesktopAddonPathFn   = signalDesktopAddonPath
-	signalDesktopSQLKeyFn      = signalDesktopSQLKey
-	writeSignalDesktopHelperFn = writeSignalDesktopHelper
-	tempDirAvailableBytesFn    = tempDirAvailableBytes
+	signalDesktopNodePathFn     = signalDesktopNodePath
+	signalDesktopAddonPathFn    = signalDesktopAddonPath
+	signalDesktopSQLKeyFn       = signalDesktopSQLKey
+	writeSignalDesktopHelperFn  = writeSignalDesktopHelper
+	tempDirAvailableBytesFn     = tempDirAvailableBytes
+	signalDesktopExportDBStatFn = os.Stat
+	signalDesktopWriteStepHook  func(phase string)
 )
 
 //go:embed signal_desktop_export.cjs
@@ -68,6 +70,7 @@ const (
 	signalDesktopHelperTimeout     = 30 * time.Second
 	signalSnapshotFreeSpaceReserve = 64 << 20
 	signalSnapshotTempPrefix       = "openmessage-signal-db-"
+	signalSnapshotMarkerFile       = ".openmessage-signal-snapshot"
 	signalAttachmentPrefix         = "signallocal:"
 )
 
@@ -76,6 +79,7 @@ const (
 // cannot clobber newer reactions or double-spend temp disk space.
 var (
 	signalDesktopImportLock  = make(chan struct{}, 1)
+	signalSnapshotTempLock   = make(chan struct{}, 1)
 	activeSignalSnapshotDirs sync.Map
 	signalProcessAliveFn     = platformProcessAlive
 )
@@ -231,6 +235,10 @@ func sweepSignalDesktopSnapshotDirs(tmpRoot string) int {
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !isOwnedTempDir(info) {
 			continue
 		}
+		markerInfo, err := os.Lstat(filepath.Join(path, signalSnapshotMarkerFile))
+		if err != nil || !markerInfo.Mode().IsRegular() || !isOwnedTempDir(markerInfo) {
+			continue
+		}
 		if pid != os.Getpid() && signalProcessAliveFn(pid) {
 			continue
 		}
@@ -371,6 +379,12 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	var missingAttachments []string
 	missingSeen := map[string]struct{}{}
 	for rawConvoID := range referenced {
+		if signalDesktopWriteStepHook != nil {
+			signalDesktopWriteStepHook("conversation")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rawConvo := byConversation[rawConvoID]
 		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestByConversation[rawConvoID], byServiceID, byE164)
 		if !ok {
@@ -386,6 +400,12 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	}
 
 	for _, row := range exported.Messages {
+		if signalDesktopWriteStepHook != nil {
+			signalDesktopWriteStepHook("message")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rawConvo, ok := byConversation[strings.TrimSpace(row.ConversationID)]
 		if !ok {
 			continue
@@ -424,7 +444,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		} else {
 			result.MessagesDuplicate++
 		}
-		if missingAttachment != "" && (existing == nil || !signalStoredMediaExists(existing.MediaID)) {
+		if shouldWatchMissingSignalAttachment(existing, missingAttachment) {
 			if _, seen := missingSeen[missingAttachment]; !seen {
 				missingSeen[missingAttachment] = struct{}{}
 				missingAttachments = append(missingAttachments, missingAttachment)
@@ -435,6 +455,9 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.SkipUnchanged && len(result.Errors) == 0 {
 		s.mu.Lock()
 		s.lastSync = &signalDesktopSyncState{
@@ -521,12 +544,14 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(ctx context.Context, explic
 			return "", nil, nil, err
 		}
 		dbPath := filepath.Join(dir, "sql", "db.sqlite")
-		if _, statErr := os.Stat(dbPath); statErr != nil {
+		if _, statErr := signalDesktopExportDBStatFn(dbPath); statErr != nil {
 			if !allowProfileFallback {
 				return "", nil, nil, fmt.Errorf("Signal Desktop database not found at %s", dbPath)
 			}
-			exportFailed := !errors.Is(statErr, os.ErrNotExist)
-			checks = append(checks, statSignalProfileStatCheck(dir, exportFailed))
+			// Mark any discovered candidate whose database disappeared or failed
+			// stat mid-poll as failed so full polls still retry if it returns
+			// right before the fallback fingerprint check.
+			checks = append(checks, statSignalProfileStatCheck(dir, true))
 			continue
 		}
 		exported, check, err := s.exportDesktopArchiveWithMeta(ctx, dir, dbPath, sinceMS)
@@ -1286,11 +1311,24 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 	if err := ctx.Err(); err != nil {
 		return "", zeroMetas, nil, err
 	}
+	select {
+	case signalSnapshotTempLock <- struct{}{}:
+		defer func() { <-signalSnapshotTempLock }()
+	case <-ctx.Done():
+		return "", zeroMetas, nil, ctx.Err()
+	}
+	tmpRoot := os.TempDir()
+	tempLock, err := acquireSignalTempSnapshotLock(ctx, tmpRoot)
+	if err != nil {
+		return "", zeroMetas, nil, err
+	}
+	if tempLock != nil {
+		defer tempLock.Close()
+	}
 	before, err := statSnapshotSet(dbPath)
 	if err != nil {
 		return "", zeroMetas, nil, fmt.Errorf("stat Signal DB: %w", err)
 	}
-	tmpRoot := os.TempDir()
 	copyLimit, err := resolveSnapshotCopyLimit(tmpRoot, before)
 	if err != nil {
 		return "", zeroMetas, nil, err
@@ -1299,6 +1337,10 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 	tmpDir, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("%s%d-*", signalSnapshotTempPrefix, os.Getpid()))
 	if err != nil {
 		return "", zeroMetas, nil, fmt.Errorf("create temp Signal DB dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, signalSnapshotMarkerFile), []byte("signal-snapshot\n"), 0o600); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", zeroMetas, nil, fmt.Errorf("create temp Signal DB marker: %w", err)
 	}
 	activeSignalSnapshotDirs.Store(tmpDir, struct{}{})
 	cleanup := func() {
@@ -2148,6 +2190,26 @@ func encodeSignalDesktopLocalAttachment(path string) string {
 	return signalAttachmentPrefix + base64.RawURLEncoding.EncodeToString([]byte(path))
 }
 
+func decodeSignalDesktopLocalAttachment(mediaID string) (string, bool) {
+	mediaID = strings.TrimSpace(mediaID)
+	if !strings.HasPrefix(mediaID, signalAttachmentPrefix) {
+		return "", false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(mediaID, signalAttachmentPrefix))
+	if raw == "" {
+		return "", false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", false
+	}
+	localPath := strings.TrimSpace(string(decoded))
+	if localPath == "" {
+		return "", false
+	}
+	return localPath, true
+}
+
 func signalStoredMediaExists(mediaID string) bool {
 	mediaID = strings.TrimSpace(mediaID)
 	if mediaID == "" {
@@ -2156,20 +2218,26 @@ func signalStoredMediaExists(mediaID string) bool {
 	if !strings.HasPrefix(mediaID, signalAttachmentPrefix) {
 		return true
 	}
-	raw := strings.TrimSpace(strings.TrimPrefix(mediaID, signalAttachmentPrefix))
-	if raw == "" {
-		return false
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return false
-	}
-	localPath := strings.TrimSpace(string(decoded))
-	if localPath == "" {
+	localPath, ok := decodeSignalDesktopLocalAttachment(mediaID)
+	if !ok {
 		return false
 	}
 	info, err := os.Stat(localPath)
 	return err == nil && !info.IsDir()
+}
+
+func shouldWatchMissingSignalAttachment(existing *db.Message, missingAttachment string) bool {
+	if missingAttachment == "" {
+		return false
+	}
+	if existing == nil || !signalStoredMediaExists(existing.MediaID) {
+		return true
+	}
+	storedPath, ok := decodeSignalDesktopLocalAttachment(existing.MediaID)
+	if !ok {
+		return false
+	}
+	return filepath.Clean(storedPath) != filepath.Clean(missingAttachment)
 }
 
 var errSignalImportLockBusy = errors.New("signal import lock busy")
@@ -2199,14 +2267,32 @@ func signalImportLockPath(store *db.Store) string {
 	return filepath.Join(filepath.Dir(dbFile), ".signal-desktop-import.lock")
 }
 
+func signalTempSnapshotLockPath(tmpRoot string) string {
+	tmpRoot = strings.TrimSpace(tmpRoot)
+	if tmpRoot == "" {
+		return ""
+	}
+	if uid := os.Getuid(); uid >= 0 {
+		return filepath.Join(tmpRoot, fmt.Sprintf(".openmessage-signal-snapshot-%d.lock", uid))
+	}
+	return filepath.Join(tmpRoot, ".openmessage-signal-snapshot.lock")
+}
+
 func acquireSignalImportFileLock(ctx context.Context, store *db.Store) (io.Closer, error) {
-	lockPath := signalImportLockPath(store)
+	return acquireSignalLockFile(ctx, signalImportLockPath(store), "Signal import")
+}
+
+func acquireSignalTempSnapshotLock(ctx context.Context, tmpRoot string) (io.Closer, error) {
+	return acquireSignalLockFile(ctx, signalTempSnapshotLockPath(tmpRoot), "Signal temp snapshot")
+}
+
+func acquireSignalLockFile(ctx context.Context, lockPath, label string) (io.Closer, error) {
 	if lockPath == "" {
 		return nil, nil
 	}
 	f, err := openSignalImportLockFile(lockPath)
 	if err != nil {
-		return nil, fmt.Errorf("open Signal import lock %s: %w", lockPath, err)
+		return nil, fmt.Errorf("open %s lock %s: %w", label, lockPath, err)
 	}
 	if f == nil {
 		return nil, nil
@@ -2218,7 +2304,7 @@ func acquireSignalImportFileLock(ctx context.Context, store *db.Store) (io.Close
 		}
 		if !errors.Is(err, errSignalImportLockBusy) {
 			_ = f.Close()
-			return nil, fmt.Errorf("lock Signal import %s: %w", lockPath, err)
+			return nil, fmt.Errorf("lock %s %s: %w", label, lockPath, err)
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
 		select {

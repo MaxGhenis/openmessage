@@ -129,6 +129,8 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		afterStop := context.AfterFunc(ctx, stop)
+		defer afterStop()
 		result, err := imp.ImportFromDBContext(ctx, a.Store)
 		if err != nil {
 			return fmt.Errorf("import signal desktop: %w", err)
