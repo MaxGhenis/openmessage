@@ -11322,6 +11322,9 @@ body::after {
       const tx = db.transaction(PENDING_SENDS_DB_STORE, 'readwrite');
       tx.objectStore(PENDING_SENDS_DB_STORE).put(file, id);
       await idbTransactionDone(tx);
+      if (!findQueuedSend(id)) {
+        await deletePendingSendFileRecord(id);
+      }
     } catch (err) {
       console.warn('Pending attachment will retry only while this page stays open:', err);
     }
@@ -11596,20 +11599,19 @@ body::after {
     if (pendingSendQueue.length + prepared.length > PENDING_SEND_MAX_ITEMS) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    const storedFileIDs = [];
-    try {
-      for (const entry of prepared) {
-        if (entry.file) {
-          await storePendingSendFile(entry.normalized.id, entry.file);
-          storedFileIDs.push(entry.normalized.id);
-        }
+    prepared.forEach(entry => {
+      if (entry.file) {
+        pendingSendFiles.set(entry.normalized.id, entry.file);
+        rememberPendingSendObjectURL(entry.normalized.id, entry.file);
       }
-    } catch (err) {
-      await Promise.all(storedFileIDs.map(id => deletePendingSendFile(id).catch(() => {})));
-      throw err;
-    }
-    prepared.forEach(entry => pendingSendQueue.push(entry.normalized));
+      pendingSendQueue.push(entry.normalized);
+    });
     saveQueuedSends();
+    for (const entry of prepared) {
+      if (entry.file) {
+        await storePendingSendFile(entry.normalized.id, entry.file);
+      }
+    }
     const convoIDs = Array.from(new Set(prepared.map(entry => entry.normalized.conversation_id).filter(Boolean)));
     const activeConvoIncluded = !!(activeConvoId && convoIDs.includes(activeConvoId));
     if (activeConvoIncluded && threadSearchMode !== 'centered') {
@@ -11622,11 +11624,6 @@ body::after {
       await restoreCenteredThreadAfterSend(activeConvoId);
     }
     return prepared.map(entry => entry.normalized);
-  }
-
-  async function enqueueQueuedSend(item, file = null, { restoreCentered = true, scheduleFlush = true } = {}) {
-    const [normalized] = await enqueueQueuedSendBatch([{ item, file }], { restoreCentered, scheduleFlush });
-    return normalized;
   }
 
   function queuedSendCapacityAvailable(additionalItems = 1) {
@@ -12365,6 +12362,7 @@ body::after {
   let loadedMessages = [];
   let loadedDrafts = [];
   let draftEdits = new Map();
+  const sendingDraftIDs = new Set();
   let oldestLoadedTS = 0;
   let newestLoadedTS = 0;
   let oldestLoadedID = '';
@@ -13764,18 +13762,22 @@ body::after {
   function buildThreadDraftNode(draft, canSendActiveRoute, draftTextareasToAutosize) {
     const draftEl = document.createElement('div');
     draftEl.className = 'draft-banner';
-    draftEl.dataset.draftId = String(draft.DraftID || '');
+    const draftId = String(draft.DraftID || '');
+    const isSendingDraft = sendingDraftIDs.has(draftId);
+    const sendDisabledAttr = !canSendActiveRoute
+      ? `disabled title="${escapeHtml(routeUnavailableMessage('send drafts', activeConversation))}"`
+      : (isSendingDraft ? 'disabled' : '');
+    draftEl.dataset.draftId = draftId;
     draftEl.innerHTML = `
       <div class="draft-label">AI Draft</div>
       <textarea class="draft-text" rows="2"></textarea>
       <div class="draft-actions">
         <button class="draft-discard-btn">Discard</button>
-        <button class="draft-send-btn" ${canSendActiveRoute ? '' : `disabled title="${escapeHtml(routeUnavailableMessage('send drafts', activeConversation))}"`}>Send</button>
+        <button class="draft-send-btn" ${sendDisabledAttr}>Send</button>
       </div>
     `;
     // Draft ids come from MCP callers; handlers capture the id, like the
     // message actions above.
-    const draftId = String(draft.DraftID || '');
     draftEl.querySelector('.draft-discard-btn').addEventListener('click', () => discardDraft(draftId));
     const sendBtn = draftEl.querySelector('.draft-send-btn');
     sendBtn.addEventListener('click', () => sendDraft(draftId, sendBtn));
@@ -13829,6 +13831,7 @@ body::after {
         key,
         draftDisplayBody(draft),
         canSendActiveRoute ? 'sendable' : 'read-only',
+        sendingDraftIDs.has(draftId) ? 'sending' : 'idle',
         canSendActiveRoute ? '' : routeUnavailableMessage('send drafts', activeConversation),
       ].join('::');
       items.push({
@@ -14348,8 +14351,10 @@ body::after {
         }
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
-        loadedDrafts = drafts;
-        syncDraftEditCache(drafts);
+        if (!draftsOutcome.failed) {
+          loadedDrafts = drafts;
+          syncDraftEditCache(drafts);
+        }
         hasOlderMessages = msgs.length === MESSAGE_PAGE_SIZE;
         lastLatestThreadMessages = msgs.slice();
         latestKnownTempMessageIDs = new Set(msgs.filter(isTemporaryOutgoingMessage).map(messageIDString));
@@ -14540,8 +14545,10 @@ body::after {
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
         loadedMessages = mergeQueuedSends(mergeMessages(prunedBase, displayLatestMsgs), convoId);
-        loadedDrafts = drafts;
-        syncDraftEditCache(drafts);
+        if (!draftsOutcome.failed) {
+          loadedDrafts = drafts;
+          syncDraftEditCache(drafts);
+        }
         if (!hadCommitted || pendingInitialThreadLoad) {
           hasOlderMessages = latestMsgs.length === MESSAGE_PAGE_SIZE;
         }
@@ -14800,7 +14807,23 @@ body::after {
         const msgs = await fetchJSON(messagesAroundURL(convoId, pivotMsgID, 60, 60));
         if (!isSameCenteredThread() || msgGen !== centeredMessageMutationGen) return;
         if (Array.isArray(msgs) && msgs.length) {
+          const previousWindowFirstID = loadedMessages[threadRenderWindowStart]
+            ? messageIDString(loadedMessages[threadRenderWindowStart])
+            : '';
           loadedMessages = mergeMessages(loadedMessages, msgs);
+          if (previousWindowFirstID) {
+            const shiftedFirstIdx = loadedMessages.findIndex(m => messageIDString(m) === previousWindowFirstID);
+            if (shiftedFirstIdx >= 0) {
+              threadRenderWindowStart = clampThreadRenderWindowStart(shiftedFirstIdx);
+            }
+          }
+          if (hasActiveThreadJumpAnchor()) {
+            const targetIdx = loadedMessages.findIndex(m => messageIDString(m) === String(threadJumpAnchor.messageID));
+            const windowEnd = Math.min(loadedMessages.length, threadRenderWindowStart + THREAD_RENDER_WINDOW_SIZE);
+            if (targetIdx >= 0 && (targetIdx < threadRenderWindowStart || targetIdx >= windowEnd)) {
+              threadRenderWindowStart = clampThreadRenderWindowStart(targetIdx - Math.floor(THREAD_RENDER_WINDOW_SIZE / 2));
+            }
+          }
           updateLoadedMessageBounds();
           rememberKnownMessages(loadedMessages);
           appliedMessages = true;
@@ -14853,10 +14876,13 @@ body::after {
       const msgs = await fetchJSON(messagesAroundURL(activeConvoId, targetID, 60, 60));
       if (threadToken !== activeThreadToken) return;
       loadedMessages = Array.isArray(msgs) ? msgs : [];
-      const drafts = await fetchDrafts(activeConvoId, threadToken);
+      const draftsOutcome = { failed: false };
+      const drafts = await fetchDrafts(activeConvoId, threadToken, null, draftsOutcome);
       if (threadToken !== activeThreadToken) return;
-      loadedDrafts = drafts;
-      syncDraftEditCache(loadedDrafts);
+      if (!draftsOutcome.failed) {
+        loadedDrafts = drafts;
+        syncDraftEditCache(loadedDrafts);
+      }
       hasOlderMessages = loadedMessages.length > 0;
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
@@ -14987,21 +15013,41 @@ body::after {
       showThreadFeedback(routeUnavailableMessage('send drafts', activeConversation));
       return;
     }
+    const draftKey = String(draftId || '');
+    if (!draftKey || sendingDraftIDs.has(draftKey)) return;
     const banner = btn.closest('.draft-banner');
     const msgText = banner.querySelector('.draft-text').value.trim();
     if (!msgText) return;
+    sendingDraftIDs.add(draftKey);
     btn.disabled = true;
     clearThreadFeedback();
     try {
       await postJSON('/api/drafts/send', {draft_id: draftId, body: msgText});
-      draftEdits.delete(String(draftId));
-      loadedDrafts = loadedDrafts.filter(d => String(d.DraftID || '') !== String(draftId));
+      draftEdits.delete(draftKey);
+      loadedDrafts = loadedDrafts.filter(d => String(d.DraftID || '') !== draftKey);
       banner.remove();
+      if ($messagesArea) {
+        $messagesArea.querySelectorAll('.draft-banner').forEach(el => {
+          if (String(el.dataset.draftId || '') === draftKey) el.remove();
+        });
+      }
       await refreshActiveThreadAfterMutation(activeConvoId, { draftOnly: true });
     } catch (e) {
-      btn.disabled = false;
+      sendingDraftIDs.delete(draftKey);
+      const canSendNow = conversationSupportsOutbound(activeConversation);
+      btn.disabled = !canSendNow;
+      if ($messagesArea) {
+        $messagesArea.querySelectorAll('.draft-banner').forEach(el => {
+          if (String(el.dataset.draftId || '') === draftKey) {
+            const sendBtn = el.querySelector('.draft-send-btn');
+            if (sendBtn) sendBtn.disabled = !canSendNow;
+          }
+        });
+      }
       showThreadFeedback(e.message || 'Failed to send draft', 'send');
       console.error('Failed to send draft:', e);
+    } finally {
+      sendingDraftIDs.delete(draftKey);
     }
   }
 
@@ -15169,14 +15215,15 @@ body::after {
         };
         pendingEntries.push({ item: textItem });
       }
+      let waitingItem = null;
       if (pendingEntries.length) {
         queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
+        waitingItem = queuedItems.find(item => !queuedSendCanFlush(item)) || null;
         await finalizeQueuedSendBatch(sendConvoId);
       }
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
       }
-      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
       if (waitingItem) {
         showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
       }
@@ -17033,11 +17080,11 @@ body::after {
 	        pendingEntries.push({ item: textItem });
 	      }
 	      queuedItems.push(...await enqueueQueuedSendBatch(pendingEntries, { restoreCentered: false, scheduleFlush: false }));
+	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item)) || null;
 	      await finalizeQueuedSendBatch(sendConvoId);
 	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
 	        hideScheduleCustom();
 	      }
-	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
 	      if (waitingItem) {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }

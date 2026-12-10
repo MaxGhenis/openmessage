@@ -9925,15 +9925,40 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
   let reactionOneHeld = false;
   let aroundOneFulfilled = false;
   let releaseReactionOneRefresh = () => {};
+  let holdNextDrafts = false;
+  let draftsHeld = false;
+  let draftsFulfilled = false;
+  let releaseHeldDrafts = () => {};
 
   try {
     await page.route(
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
-      route => route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(currentDrafts),
-      }),
+      async route => {
+        try {
+          const snapshot = JSON.stringify(currentDrafts);
+          if (holdNextDrafts) {
+            holdNextDrafts = false;
+            draftsHeld = true;
+            await new Promise(resolve => {
+              releaseHeldDrafts = resolve;
+            });
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: snapshot,
+            });
+            draftsFulfilled = true;
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: snapshot,
+          });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
     );
 
     await page.route(
@@ -10072,6 +10097,33 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
     await expect(preservedDraftTextarea).toHaveValue(editedDraftBody);
     await expect(searchInput).toHaveValue('Paged message 040');
 
+    // Overlapping drafts fetch where the earlier response arrives stale after a newer draft appears.
+    holdNextDrafts = true;
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="❤️"]').click();
+    await expect.poll(() => draftsHeld).toBe(true);
+
+    currentDrafts = [
+      ...currentDrafts,
+      {
+        DraftID: 'draft-latest',
+        ConversationID: pagedConversationID,
+        Body: 'Latest draft after stale drafts fetch',
+        CreatedAt: Date.now() + 2,
+      },
+    ];
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect(page.locator('.draft-banner[data-draft-id="draft-latest"]')).toBeVisible();
+
+    releaseHeldDrafts();
+    await expect.poll(() => draftsFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-latest"]')).toBeVisible();
+    await expect(preservedDraftTextarea).toHaveValue(editedDraftBody);
+
     const pngAttachment = {
       name: 'centered-photo.png',
       mimeType: 'image/png',
@@ -10119,12 +10171,19 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
     await expectThreadNearBottom(page);
 
     // Online media+text send while centered persists both parts atomically, restores latest once, and preserves unsaved draft edits.
+    const persistedImages = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]');
+    const imgCountBeforeOnline = await persistedImages.count();
     await searchInput.fill('Paged message 040');
     await searchInput.press('Enter');
     await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
 
     const onlineCenteredReply = `Online centered batch ${Date.now()}`;
-    await page.locator('#file-input').setInputFiles(pngAttachment);
+    const onlinePngAttachment = {
+      name: 'centered-photo-online.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(6, 6, 220, 80, 40),
+    };
+    await page.locator('#file-input').setInputFiles(onlinePngAttachment);
     await expect(page.locator('#attach-preview')).toHaveClass(/active/);
     await page.locator('#compose-input').fill(onlineCenteredReply);
     await page.locator('#compose-input').press('Enter');
@@ -10132,14 +10191,17 @@ test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, gu
       .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
       .toBe(0);
     await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued/i);
     const onlinePersistedText = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"])').filter({ hasText: onlineCenteredReply }).last();
     await expect(onlinePersistedText).toBeVisible();
-    await expect(page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]').last()).toBeVisible();
+    await expect(persistedImages).toHaveCount(imgCountBeforeOnline + 1);
+    await expect(persistedImages.last()).toBeVisible();
     await expect(page.locator('#messages-area .msg .msg-status.status-failed')).toHaveCount(0);
     await expect(page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text')).toHaveValue(editedDraftBody);
     await expectThreadNearBottom(page);
   } finally {
     releaseReactionOneRefresh();
+    releaseHeldDrafts();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
@@ -10186,6 +10248,8 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           nearTopTargetID = String(msgs[msgs.length - 2].MessageID || '');
           msgs[0] = {
             ...msgs[0],
+            MediaID: '',
+            MimeType: '',
             ReplyToID: nearTopTargetID,
             Body: Array.from({ length: 6 }, (_, idx) => `Tall trailing line ${idx + 1}`).join('\n'),
           };
@@ -10242,6 +10306,8 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     expect(beforeDistanceFromBottom).toBeGreaterThan(2);
     expect(beforeDistanceFromBottom).toBeLessThan(72);
 
+    // Wait past the 3s jump anchor so releasing the held poll exercises jumpOccurredSinceStart directly.
+    await page.waitForTimeout(3100);
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await page.waitForTimeout(250);
@@ -10326,6 +10392,201 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
   } finally {
     releaseHeldPoll();
     releaseHeldOlder();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('preserves draft edits on drafts failure, saves queue before IDB write, disables in-flight draft send, and pins centered reaction window', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let currentDrafts = [{
+    DraftID: 'draft-centered-guard',
+    ConversationID: pagedConversationID,
+    Body: 'Initial guard draft body',
+    CreatedAt: Date.now(),
+  }];
+  let failDraftsResponses = 0;
+  let holdSendDraft = false;
+  let sendDraftHeld = false;
+  let sendDraftFulfilled = false;
+  let releaseSendDraft = () => {};
+  let holdAroundRefresh = false;
+  let aroundRefreshHeld = false;
+  let aroundRefreshFulfilled = false;
+  let releaseAroundRefresh = () => {};
+
+  try {
+    await page.route(
+      url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
+      route => {
+        if (failDraftsResponses > 0) {
+          failDraftsResponses -= 1;
+          return route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'drafts unavailable' }),
+          });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(currentDrafts),
+        });
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/drafts/send',
+      async route => {
+        try {
+          if (!holdSendDraft) {
+            await route.continue();
+            return;
+          }
+          holdSendDraft = false;
+          sendDraftHeld = true;
+          await new Promise(resolve => {
+            releaseSendDraft = resolve;
+          });
+          currentDrafts = currentDrafts.filter(d => d.DraftID !== 'draft-centered-guard');
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ status: 'sent', message_id: `sent-draft-${Date.now()}` }),
+          });
+          sendDraftFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          if (!holdAroundRefresh) {
+            await route.continue();
+            return;
+          }
+          holdAroundRefresh = false;
+          const response = await route.fetch();
+          const msgs = await response.json();
+          aroundRefreshHeld = true;
+          await new Promise(resolve => {
+            releaseAroundRefresh = resolve;
+          });
+          await route.fulfill({ response, json: msgs });
+          aroundRefreshFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // 1. Centered reaction near top while scrolled near the end pins the render window instead of jumping back.
+    const searchInput = page.locator('#thread-search-input');
+    await searchInput.fill('Paged message 085');
+    await searchInput.press('Enter');
+    const msg045 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 045' }).first();
+    const msg145 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 145' }).first();
+    await expect(msg045).toBeVisible();
+    await expect(msg145).toBeVisible();
+    const id145 = await msg145.getAttribute('data-msg-id');
+
+    holdAroundRefresh = true;
+    await msg045.hover();
+    await msg045.locator('.action-react').click();
+    await msg045.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect.poll(() => aroundRefreshHeld).toBe(true);
+
+    await msg145.scrollIntoViewIfNeeded();
+    const beforePinAlignment = await measureMessageViewportAlignment(page, id145);
+    expect(beforePinAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+
+    releaseAroundRefresh();
+    await expect.poll(() => aroundRefreshFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(msg145).toBeVisible();
+    const afterPinAlignment = await measureMessageViewportAlignment(page, id145);
+    expect(afterPinAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(Math.abs(afterPinAlignment.centerOffsetPx - beforePinAlignment.centerOffsetPx)).toBeLessThanOrEqual(4);
+    const pinStats = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    expect(pinStats.windowStart).toBeGreaterThan(0);
+
+    // 2. Drafts fetch failure during centered restore preserves unsaved AI-draft edits until retry succeeds.
+    const draftTextarea = page.locator('.draft-banner[data-draft-id="draft-centered-guard"] .draft-text');
+    const editedGuardBody = `Edited guard draft ${Date.now()}`;
+    await draftTextarea.fill(editedGuardBody);
+    failDraftsResponses = 1;
+    await page.locator('#compose-input').fill(`Centered restore during drafts outage ${Date.now()}`);
+    await page.locator('#compose-input').press('Enter');
+    await expect(searchInput).toHaveValue('');
+    await expect(draftTextarea).toBeVisible({ timeout: 10000 });
+    await expect(draftTextarea).toHaveValue(editedGuardBody);
+
+    // 3. In-flight AI draft Send stays disabled across centered-send redraw until /api/drafts/send completes.
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+    const draftBanner = page.locator('.draft-banner[data-draft-id="draft-centered-guard"]');
+    const draftSendBtn = draftBanner.locator('.draft-send-btn');
+    await expect(draftSendBtn).toBeEnabled();
+
+    holdSendDraft = true;
+    await draftSendBtn.click();
+    await expect.poll(() => sendDraftHeld).toBe(true);
+    await expect(draftSendBtn).toBeDisabled();
+
+    await page.locator('#compose-input').fill(`Composer during in-flight draft ${Date.now()}`);
+    await page.locator('#compose-input').press('Enter');
+    await expect(searchInput).toHaveValue('');
+    await expect(draftBanner).toBeVisible();
+    await expect(draftBanner.locator('.draft-send-btn')).toBeDisabled();
+
+    releaseSendDraft();
+    await expect.poll(() => sendDraftFulfilled).toBe(true);
+    await expect(draftBanner).toHaveCount(0);
+
+    // 4. Reloading while IndexedDB attachment write is still pending preserves the queued entry in localStorage.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+      Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+        configurable: true,
+        get() { return null; },
+        set() {},
+      });
+    });
+    const reloadCaption = `Reload during IDB write ${Date.now()}`;
+    await page.locator('#file-input').setInputFiles({
+      name: 'reload-pending.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 30, 180, 90),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(reloadCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media') && queue.some(item => item.body === caption);
+      }, reloadCaption))
+      .toBe(true);
+
+    await page.reload();
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media') && queue.some(item => item.body === caption);
+      }, reloadCaption))
+      .toBe(true);
+    await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+  } finally {
+    releaseSendDraft();
+    releaseAroundRefresh();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
