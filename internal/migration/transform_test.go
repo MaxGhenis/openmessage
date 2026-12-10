@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 14 || len(report.Target.MigrationChecksums) != 14 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 14 with 14 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -1161,6 +1161,87 @@ func TestTransformToleratesMalformedSignalMedia(t *testing.T) {
 	}
 }
 
+func TestTransformPreservesLegacyReceiptStatusAndSentSourcePrefix(t *testing.T) {
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "legacy.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+	const convID = "signal:+16505550177"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Peer", LastMessageTS: 1700000103000,
+		SourcePlatform: "signal", Participants: `[{"name":"Peer","number":"+16505550177"}]`,
+	}))
+	for _, m := range []*legacydb.Message{
+		{
+			MessageID: "signal:1700000101000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "deliv", TimestampMS: 1700000101000, Status: "delivered", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000101000",
+		},
+		{
+			MessageID: "signal:local:reconciled-sent", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "read local", TimestampMS: 1700000102000, Status: "read", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "sent:1700000102000",
+		},
+		{
+			MessageID: "signal:1700000103000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "plain sent", TimestampMS: 1700000103000, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000103000",
+		},
+		{
+			MessageID: "signal:1700000104000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "failed send", TimestampMS: 1700000104000, Status: "OUTGOING_FAILED", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000104000",
+		},
+		{
+			MessageID: "signal:1700000105000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "sending send", TimestampMS: 1700000105000, Status: "OUTGOING_SENDING", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000105000",
+		},
+		{
+			MessageID: "signal:1700000106000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "queued send", TimestampMS: 1700000106000, Status: "QUEUED", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000106000",
+		},
+		{
+			MessageID: "signal:1700000107000", ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "canceled send", TimestampMS: 1700000107000, Status: "CANCELED", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700000107000",
+		},
+	} {
+		mustNoError(t, store.UpsertMessage(m))
+	}
+	mustNoError(t, store.Close())
+
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   filepath.Join(root, "store.sqlite3.tmp"),
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	target := openReadOnlyTestDB(t, filepath.Join(root, "store.sqlite3.tmp"))
+	check := func(remoteID, wantReceipt string) {
+		t.Helper()
+		var got string
+		if err := target.QueryRow(`SELECT receipt_status FROM messages WHERE remote_message_id = ?`, remoteID).Scan(&got); err != nil {
+			t.Fatalf("query migrated remote_id=%s: %v", remoteID, err)
+		}
+		if got != wantReceipt {
+			t.Fatalf("migrated %s receipt_status = %q, want %q", remoteID, got, wantReceipt)
+		}
+	}
+	check("1700000101000", "delivered")
+	check("1700000102000", "read")
+	check("1700000103000", "")
+	check("1700000104000", "failed")
+	check("1700000105000", "")
+	check("1700000106000", "")
+	check("1700000107000", "failed")
+}
+
 func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testing.T) {
 	t.Parallel()
 
@@ -1188,7 +1269,6 @@ func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testi
 		Check:           true,
 	})
 	mustNoError(t, err)
-
 	v2, err := sqlite.Open(staged)
 	mustNoError(t, err)
 	defer v2.Close()

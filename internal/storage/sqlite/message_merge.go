@@ -236,6 +236,25 @@ func mergeDuplicateRows(
 				  )
 			`,
 		},
+		{
+			name: "preserve monotonic receipt status",
+			query: `
+				UPDATE messages
+				SET receipt_status = COALESCE(
+					(SELECT receipt_status FROM messages AS duplicate WHERE message_id = :duplicate_id),
+					''
+				),
+				    updated_at_ms = MAX(updated_at_ms, :now_ms)
+				WHERE message_id = :survivor_id
+				  AND receipt_status != 'failed'
+				  AND (
+					((SELECT receipt_status FROM messages AS duplicate WHERE message_id = :duplicate_id) = 'read'
+					 AND receipt_status != 'read')
+					OR ((SELECT receipt_status FROM messages AS duplicate WHERE message_id = :duplicate_id) = 'delivered'
+					 AND receipt_status = '')
+				  )
+			`,
+		},
 	}
 	for _, step := range steps {
 		if _, err := tx.ExecContext(ctx, step.query, arguments...); err != nil {

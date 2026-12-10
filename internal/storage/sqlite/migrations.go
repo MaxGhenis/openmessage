@@ -76,6 +76,9 @@ var migration0012SQL string
 //go:embed migrations/0013_edit_window_and_migrated_status.sql
 var migration0013SQL string
 
+//go:embed migrations/0014_message_receipt_status.sql
+var migration0014SQL string
+
 var embeddedMigrations = []migration{
 	newMigration(1, "storage_shell", migration0001SQL, newStorageShellArguments),
 	newMigration(2, "identity_graph", migration0002SQL, nil),
@@ -90,6 +93,7 @@ var embeddedMigrations = []migration{
 	newMigration(11, "read_path_indexes", migration0011SQL, nil),
 	newMigration(12, "outbox_caption_echo", migration0012SQL, nil),
 	newMigration(13, "edit_window_and_migrated_status", migration0013SQL, nil),
+	newMigration(14, "message_receipt_status", migration0014SQL, nil),
 }
 
 func newMigration(

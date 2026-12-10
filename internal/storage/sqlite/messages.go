@@ -54,6 +54,7 @@ type Message struct {
 	ReplyToRemoteID  *string
 	LegacySendStatus *string
 	State            MessageState
+	ReceiptStatus    string
 	OccurredAtMS     int64
 	CreatedAtMS      int64
 	UpdatedAtMS      int64
@@ -628,10 +629,11 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			reply_to_remote_id,
 			legacy_send_status,
 			state,
+			receipt_status,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -644,6 +646,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
+		storedReceiptStatus(message.ReceiptStatus),
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
@@ -858,10 +861,11 @@ func (r *MessageRepository) upsertMessage(
 			reply_to_remote_id,
 			legacy_send_status,
 			state,
+			receipt_status,
 			occurred_at_ms,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
@@ -869,6 +873,13 @@ func (r *MessageRepository) upsertMessage(
 			reply_to_remote_id = excluded.reply_to_remote_id,
 			legacy_send_status = excluded.legacy_send_status,
 			state = excluded.state,
+			receipt_status = CASE
+				WHEN messages.receipt_status = 'failed' THEN 'failed'
+				WHEN excluded.receipt_status = 'failed' THEN 'failed'
+				WHEN excluded.receipt_status = 'read' THEN 'read'
+				WHEN excluded.receipt_status = 'delivered' AND messages.receipt_status = '' THEN 'delivered'
+				ELSE messages.receipt_status
+			END,
 			occurred_at_ms = excluded.occurred_at_ms,
 			updated_at_ms = MAX(messages.updated_at_ms, excluded.updated_at_ms)
 		WHERE (messages.state != 'edited' OR excluded.state != 'active')
@@ -880,6 +891,9 @@ func (r *MessageRepository) upsertMessage(
 			OR messages.legacy_send_status IS NOT excluded.legacy_send_status
 			OR messages.state IS NOT excluded.state
 			OR messages.occurred_at_ms IS NOT excluded.occurred_at_ms
+			OR (messages.receipt_status != 'failed' AND excluded.receipt_status = 'failed')
+			OR (messages.receipt_status != 'failed' AND excluded.receipt_status = 'read' AND messages.receipt_status != 'read')
+			OR (messages.receipt_status = '' AND excluded.receipt_status = 'delivered')
 		  )
 	`,
 		message.MessageID,
@@ -892,6 +906,7 @@ func (r *MessageRepository) upsertMessage(
 		message.ReplyToRemoteID,
 		nullableTrimmedString(message.LegacySendStatus),
 		message.State,
+		storedReceiptStatus(message.ReceiptStatus),
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
@@ -1027,6 +1042,7 @@ const messageColumns = `
 	reply_to_remote_id,
 	legacy_send_status,
 	state,
+	receipt_status,
 	occurred_at_ms,
 	created_at_ms,
 	updated_at_ms`
@@ -1042,6 +1058,7 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.reply_to_remote_id,
 	` + alias + `.legacy_send_status,
 	` + alias + `.state,
+	` + alias + `.receipt_status,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
 	` + alias + `.updated_at_ms`
@@ -1060,11 +1077,212 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.ReplyToRemoteID,
 		&message.LegacySendStatus,
 		&message.State,
+		&message.ReceiptStatus,
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
 		&message.UpdatedAtMS,
 	)
 	return message, err
+}
+
+func storedReceiptStatus(status string) string {
+	if strings.EqualFold(strings.TrimSpace(status), "failed") {
+		return "failed"
+	}
+	normalized, ok := NormalizeReceiptStatus(status)
+	if !ok {
+		return ""
+	}
+	return normalized
+}
+
+// NormalizeReceiptStatus canonicalizes a persisted delivery/read receipt value
+// ("delivered" or "read") and reports whether it is recognized.
+func NormalizeReceiptStatus(status string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "delivered":
+		return "delivered", true
+	case "read":
+		return "read", true
+	default:
+		return "", false
+	}
+}
+
+// ShouldUpgradeReceiptStatus reports whether next strictly advances current
+// in the monotonic receipt hierarchy ("" < "delivered" < "read").
+func ShouldUpgradeReceiptStatus(current, next string) bool {
+	nextNorm, ok := NormalizeReceiptStatus(next)
+	if !ok {
+		return false
+	}
+	curNorm, _ := NormalizeReceiptStatus(current)
+	return curNorm != "read" && (nextNorm == "read" || (nextNorm == "delivered" && curNorm == ""))
+}
+
+// FindOutgoingMessagesByRemoteIDs returns outgoing messages in accountID whose
+// remote_message_id matches any non-empty value in remoteIDs.
+func (r *MessageRepository) FindOutgoingMessagesByRemoteIDs(
+	ctx context.Context,
+	accountID string,
+	remoteIDs []string,
+) ([]Message, error) {
+	if r == nil || r.store == nil || r.store.db == nil {
+		return nil, nil
+	}
+	return findOutgoingMessagesByRemoteIDsTx(ctx, r.store.db, accountID, remoteIDs)
+}
+
+func findOutgoingMessagesByRemoteIDsTx(
+	ctx context.Context,
+	q sqlQueryExecutor,
+	accountID string,
+	remoteIDs []string,
+) ([]Message, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || len(remoteIDs) == 0 {
+		return nil, nil
+	}
+	unique := make([]string, 0, len(remoteIDs))
+	seen := make(map[string]struct{}, len(remoteIDs))
+	for _, id := range remoteIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		unique = append(unique, trimmed)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(unique)), ",")
+	args := make([]any, 0, 1+len(unique))
+	args = append(args, accountID)
+	for _, id := range unique {
+		args = append(args, id)
+	}
+	rows, err := q.QueryContext(ctx, `
+		SELECT `+messageColumns+`
+		FROM messages
+		WHERE account_id = ?
+		  AND direction = 'outgoing'
+		  AND remote_message_id IN (`+placeholders+`)
+		ORDER BY occurred_at_ms ASC, message_id ASC
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
+	}
+	messages, err := collectRows(rows, scanMessage)
+	if err != nil {
+		return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
+	}
+	return messages, nil
+}
+
+// UpgradeOutgoingReceiptStatusByMessageID monotonically upgrades receipt_status
+// for an outgoing message that is not backed by an in-flight or terminally
+// failed outbox row. Returns true when the row changed.
+func (r *MessageRepository) UpgradeOutgoingReceiptStatusByMessageID(
+	ctx context.Context,
+	messageID string,
+	nextStatus string,
+) (bool, error) {
+	if r == nil || r.store == nil || r.store.db == nil {
+		return false, nil
+	}
+	return upgradeOutgoingReceiptStatusByMessageIDTx(ctx, r.store.db, messageID, nextStatus)
+}
+
+func upgradeOutgoingReceiptStatusByMessageIDTx(
+	ctx context.Context,
+	exec sqlQueryExecutor,
+	messageID string,
+	nextStatus string,
+) (bool, error) {
+	messageID = strings.TrimSpace(messageID)
+	normalized, ok := NormalizeReceiptStatus(nextStatus)
+	if messageID == "" || !ok {
+		return false, nil
+	}
+	var allowedCurrent string
+	if normalized == "read" {
+		allowedCurrent = "receipt_status IN ('', 'delivered')"
+	} else {
+		allowedCurrent = "receipt_status = ''"
+	}
+	result, err := exec.ExecContext(ctx, `
+		UPDATE messages
+		SET receipt_status = ?
+		WHERE message_id = ?
+		  AND direction = 'outgoing'
+		  AND `+allowedCurrent+`
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM outbox AS o
+			WHERE o.account_id = messages.account_id
+			  AND o.local_message_id = messages.message_id
+			  AND o.state IN ('queued', 'dispatching', 'not_dispatched', 'uncertain', 'rejected', 'canceled')
+		  )
+	`, normalized, messageID)
+	if err != nil {
+		return false, fmt.Errorf("upgrade receipt status for %q: %w", messageID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("upgrade receipt status rows for %q: %w", messageID, err)
+	}
+	return affected > 0, nil
+}
+
+// MarkOutgoingReadBefore monotonically upgrades confirmed or historical outgoing
+// messages in conversationID whose numeric remote protocol timestamp is <=
+// beforeTimestampMS to "read". Non-numeric remote IDs (local:/request aliases)
+// are excluded so unconfirmed fallback clocks never bulk-mark messages read.
+func (r *MessageRepository) MarkOutgoingReadBefore(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	beforeTimestampMS int64,
+) (int64, error) {
+	accountID = strings.TrimSpace(accountID)
+	conversationID = strings.TrimSpace(conversationID)
+	if accountID == "" || conversationID == "" || beforeTimestampMS <= 0 {
+		return 0, nil
+	}
+	const protocolSentTSExpr = `CASE
+		WHEN remote_message_id != '' AND remote_message_id NOT GLOB '*[^0-9]*' AND CAST(remote_message_id AS INTEGER) > 0
+			THEN CAST(remote_message_id AS INTEGER)
+		ELSE 0
+	END`
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET receipt_status = 'read'
+		WHERE account_id = ?
+		  AND conversation_id = ?
+		  AND direction = 'outgoing'
+		  AND receipt_status IN ('', 'delivered')
+		  AND (`+protocolSentTSExpr+`) > 0
+		  AND (`+protocolSentTSExpr+`) <= ?
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM outbox AS o
+			WHERE o.account_id = messages.account_id
+			  AND o.local_message_id = messages.message_id
+			  AND o.state IN ('queued', 'dispatching', 'not_dispatched', 'uncertain', 'rejected', 'canceled')
+		  )
+	`, accountID, conversationID, beforeTimestampMS)
+	if err != nil {
+		return 0, fmt.Errorf("mark outgoing read before %d for %q: %w", beforeTimestampMS, conversationID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("mark outgoing read before rows for %q: %w", conversationID, err)
+	}
+	return affected, nil
 }
 
 func sameProjectedMessage(existing Message, candidate Message) bool {

@@ -32,6 +32,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const (
@@ -472,6 +473,7 @@ type Bridge struct {
 	receiveCancel  context.CancelFunc
 	receiveToken   uint64
 	groupNames     map[string]string
+	groupMembers   map[string][]string
 	contactByACI   map[string]string
 	groupsLoaded   bool
 	contactsLoaded bool
@@ -481,8 +483,15 @@ type Bridge struct {
 		importedConversations int
 		importedMessages      int
 	}
-	lastReceiveRecoveryAt int64
-	lastTmpSweep          time.Time
+	lastReceiveRecoveryAt    int64
+	lastTmpSweep             time.Time
+	pendingReceipts          map[int64][]pendingSignalReceipt
+	pendingReceiptOrder      []int64
+	pendingAsyncRefresh      map[int64]struct{}
+	groupSendRecipients      map[int64][]string
+	groupSendOrder           []int64
+	outgoingObserverAttached bool
+	closed                   bool
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
@@ -521,16 +530,17 @@ type signalReceiveResult struct {
 }
 
 type signalEnvelope struct {
-	Source          string               `json:"source"`
-	SourceName      string               `json:"sourceName"`
-	SourceNumber    string               `json:"sourceNumber"`
-	SourceUUID      string               `json:"sourceUuid"`
-	SourceServiceID string               `json:"sourceServiceId"`
-	Timestamp       int64                `json:"timestamp"`
-	DataMessage     *signalDataMessage   `json:"dataMessage"`
-	EditMessage     *signalEditMessage   `json:"editMessage"`
-	SyncMessage     *signalSyncMessage   `json:"syncMessage"`
-	TypingMessage   *signalTypingMessage `json:"typingMessage"`
+	Source          string                `json:"source"`
+	SourceName      string                `json:"sourceName"`
+	SourceNumber    string                `json:"sourceNumber"`
+	SourceUUID      string                `json:"sourceUuid"`
+	SourceServiceID string                `json:"sourceServiceId"`
+	Timestamp       int64                 `json:"timestamp"`
+	DataMessage     *signalDataMessage    `json:"dataMessage"`
+	EditMessage     *signalEditMessage    `json:"editMessage"`
+	SyncMessage     *signalSyncMessage    `json:"syncMessage"`
+	TypingMessage   *signalTypingMessage  `json:"typingMessage"`
+	ReceiptMessage  *signalReceiptMessage `json:"receiptMessage"`
 }
 
 type signalSyncMessage struct {
@@ -639,10 +649,48 @@ type signalReaction struct {
 }
 
 type signalQuotedMessage struct {
-	Timestamp int64  `json:"timestamp"`
-	Author    string `json:"author"`
-	AuthorACI string `json:"authorAci"`
-	Text      string `json:"text"`
+	ID              int64  `json:"id"`
+	Timestamp       int64  `json:"timestamp"`
+	Author          string `json:"author"`
+	AuthorNumber    string `json:"authorNumber"`
+	AuthorUUID      string `json:"authorUuid"`
+	AuthorACI       string `json:"authorAci"`
+	AuthorServiceID string `json:"authorServiceId"`
+	Text            string `json:"text"`
+}
+
+func (q *signalQuotedMessage) targetTimestamp() int64 {
+	if q == nil {
+		return 0
+	}
+	if q.ID > 0 {
+		return q.ID
+	}
+	return q.Timestamp
+}
+
+func (q *signalQuotedMessage) TargetTimestamp() int64 {
+	return q.targetTimestamp()
+}
+
+func (q *signalQuotedMessage) authorCandidates() []string {
+	if q == nil {
+		return nil
+	}
+	out := make([]string, 0, 5)
+	for _, raw := range []string{q.AuthorNumber, q.AuthorACI, q.AuthorServiceID, q.AuthorUUID, q.Author} {
+		if trimmed := normalizeSignalAddress(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// AuthorCandidates returns normalized non-empty quote author identifiers,
+// preferring E.164 authorNumber over UUID/ACI identifiers so peer quote IDs
+// match stored E.164 incoming message hashes.
+func (q *signalQuotedMessage) AuthorCandidates() []string {
+	return q.authorCandidates()
 }
 
 type signalTypingMessage struct {
@@ -795,10 +843,12 @@ func New(configDir string, store *db.Store, logger zerolog.Logger, callbacks Cal
 		configDir:    configDir,
 		callbacks:    callbacks,
 		groupNames:   map[string]string{},
+		groupMembers: map[string][]string{},
 		contactByACI: map[string]string{},
 	}
 	bridge.account = bridge.firstStoredAccount()
 	bridge.lastTmpSweep = now()
+	bridge.ensureOutgoingObserver()
 	bridge.goTracked(func() { sweepSignalTmpRoot(logger, signalRunTmpMaxAge) })
 	if bridge.account != "" {
 		// Only a paired install can have produced libsignal litter, so the
@@ -987,7 +1037,12 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	b.hadIngressObserver = b.ingressObserver != nil
 	b.walRetained.Store(false)
 	clear(b.groupNames)
+	clear(b.groupMembers)
 	clear(b.contactByACI)
+	b.pendingReceipts = nil
+	b.pendingReceiptOrder = nil
+	b.groupSendRecipients = nil
+	b.groupSendOrder = nil
 	b.groupsLoaded = false
 	b.contactsLoaded = false
 	b.historySync = struct {
@@ -1130,16 +1185,33 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 		return nil, errors.New("signal message body is required")
 	}
 
-	account, timestampMS, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
+	account, timestampMS, parseFailedAfterSend, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
+	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
 	if err != nil {
-		return nil, err
+		if !parseFailedAfterSend {
+			return nil, err
+		}
+		b.logger.Warn().Err(err).Str("conversation_id", conversationID).Msg("Signal text send succeeded without parseable JSON timestamp; falling back to local placeholder ID")
+		fallbackTS := now().UnixMilli()
+		localID := localOutgoingMessageID(conversationID, fallbackTS, body)
+		return &db.Message{
+			MessageID:      localID,
+			ConversationID: conversationID,
+			SenderName:     senderName,
+			SenderNumber:   account,
+			Body:           body,
+			TimestampMS:    fallbackTS,
+			Status:         "sent",
+			IsFromMe:       true,
+			ReplyToID:      strings.TrimSpace(replyToID),
+			SourcePlatform: "signal",
+			SourceID:       "local-pending:" + strings.TrimPrefix(localID, "signal:local:"),
+		}, nil
 	}
 
 	remoteID := strconv.FormatInt(timestampMS, 10)
-	messageID := "signal:" + remoteID
-	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
 	msg := &db.Message{
-		MessageID:      messageID,
+		MessageID:      "signal:" + remoteID,
 		ConversationID: conversationID,
 		SenderName:     senderName,
 		SenderNumber:   account,
@@ -1151,6 +1223,7 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 		SourcePlatform: "signal",
 		SourceID:       remoteID,
 	}
+	b.applyPendingReceiptsToMessage(msg)
 	return msg, nil
 }
 
@@ -1160,35 +1233,39 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 // metadata until reconciliation can make uncertain retries safe. A zero reply
 // sends no quote.
 func (b *Bridge) SendTextRequest(conversationID, body string, reply ReplyTarget) (timestampMS int64, err error) {
-	_, timestampMS, err = b.sendTextRequestWithAccount(conversationID, body, reply)
+	_, timestampMS, _, err = b.sendTextRequestWithAccount(conversationID, body, reply)
 	return timestampMS, err
 }
 
-func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, err error) {
+func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, parseFailedAfterSend bool, err error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return "", 0, errors.New("signal message body is required")
+		return "", 0, false, errors.New("signal message body is required")
 	}
 
 	account, err = b.usableAccount()
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	target, isGroup, err := parseConversationTarget(conversationID)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 
 	params := map[string]any{"account": account, "message": body}
 	quoteSpec, err := b.replyQuoteSpec(reply, account)
 	if err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	applyQuoteRPCParams(params, quoteSpec)
 	signalRecipientParams(params, target, isGroup)
 
-	timestampMS, err = b.callDaemonSend("send Signal message", "parse Signal text send result", params)
-	return account, timestampMS, err
+	timestampMS, recipients, parseFailedAfterSend, err := b.callDaemonSendDetailed("send Signal message", "parse Signal text send result", params)
+	if err != nil {
+		return account, 0, parseFailedAfterSend, err
+	}
+	b.recordSendResultRoster(timestampMS, isGroup, target, conversationID, account, recipients)
+	return account, timestampMS, false, nil
 }
 
 var errSignalDaemonNotRunning = errors.New("signal daemon is not running")
@@ -1239,40 +1316,52 @@ func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) err
 }
 
 func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (int64, error) {
+	timestampMS, _, _, err := b.callDaemonSendDetailed(sendOp, parseOp, params)
+	return timestampMS, err
+}
+
+func (b *Bridge) callDaemonSendDetailed(sendOp, parseOp string, params map[string]any) (int64, []string, bool, error) {
 	result, errData, commandErr, timedOut := b.callDaemon(sendTimeout, "send", params)
 	if errors.Is(commandErr, errSignalDaemonNotRunning) || isDaemonPreWriteError(commandErr) {
-		return 0, commandNotDispatchedError(sendOp, commandErr, errData)
+		return 0, nil, false, commandNotDispatchedError(sendOp, commandErr, errData)
 	}
 	output := []byte(result)
 	if commandErr != nil {
 		output = errData
 	}
-	return classifySignalSendResult(sendOp, parseOp, output, commandErr, timedOut)
+	return b.classifySignalSendResultDetails(sendOp, parseOp, output, commandErr, timedOut)
 }
 
 func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, error) {
-	timestampMS, resultErr := parseSignalSendResult(output)
+	var b *Bridge
+	timestampMS, _, _, err := b.classifySignalSendResultDetails(sendOp, parseOp, output, commandErr, timedOut)
+	return timestampMS, err
+}
+
+func (b *Bridge) classifySignalSendResultDetails(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, []string, bool, error) {
+	timestampMS, recipients, resultErr := b.parseSignalSendResultDetails(output)
 	if commandErr != nil {
 		if isDaemonPreWriteError(commandErr) ||
 			(!timedOut && (signalSendConfirmedNotDispatched(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
-			return 0, commandNotDispatchedError(
+			return 0, nil, false, commandNotDispatchedError(
 				sendOp,
 				errors.Join(commandErr, resultErr),
 				output,
 			)
 		}
-		return 0, commandError(sendOp, commandErr, output)
+		return 0, nil, false, commandError(sendOp, commandErr, output)
 	}
 	if resultErr != nil {
 		if signalSendConfirmedNotDispatched(resultErr) {
-			return 0, commandNotDispatchedError(sendOp, resultErr, output)
+			return 0, nil, false, commandNotDispatchedError(sendOp, resultErr, output)
 		}
 		var partial *signalSendRecipientResultsError
 		if !errors.As(resultErr, &partial) || partial.allRecipientsFailed || timestampMS <= 0 {
-			return 0, commandError(parseOp, resultErr, output)
+			parseFailed := !errors.As(resultErr, &partial) || timestampMS <= 0
+			return 0, nil, parseFailed, commandError(parseOp, resultErr, output)
 		}
 	}
-	return timestampMS, nil
+	return timestampMS, recipients, false, nil
 }
 
 // SendEditRequest edits an existing Signal message via the Signal daemon
@@ -1392,6 +1481,7 @@ func (b *Bridge) SendMedia(conversationID string, data []byte, filename, mime, c
 		MimeType:       strings.TrimSpace(mime),
 		MediaID:        encodeSignalLocalAttachmentRef(result.attachmentPath),
 	}
+	b.applyPendingReceiptsToMessage(msg)
 	return msg, nil
 }
 
@@ -1476,10 +1566,11 @@ func (b *Bridge) sendMediaRequest(
 	applyQuoteRPCParams(params, quoteSpec)
 	signalRecipientParams(params, target, isGroup)
 
-	timestampMS, err := b.callDaemonSend("send Signal media", "parse Signal media send result", params)
+	timestampMS, recipients, _, err := b.callDaemonSendDetailed("send Signal media", "parse Signal media send result", params)
 	if err != nil {
 		return result, err
 	}
+	b.recordSendResultRoster(timestampMS, isGroup, target, conversationID, account, recipients)
 	result = signalMediaRequestResult{
 		account:        account,
 		timestampMS:    timestampMS,
@@ -1497,38 +1588,38 @@ type signalSendResult struct {
 	} `json:"results"`
 }
 
-// parseSignalSendResult decodes signal-cli's --output=json send result
-// from CombinedOutput. The buffer can carry stderr noise (signal-cli WARN
-// lines, JVM notes) around the JSON object on a fully successful send, so a
-// whole-buffer decode falls back to a per-line scan for the object carrying a
-// timestamp — the same noise-tolerant convention parseSignalAccounts uses.
-// On mixed per-recipient results the timestamp is returned ALONGSIDE the
-// recipient-results error so callers can honor signal-cli's own exit-0
-// semantics (>=1 success means the message went out).
-func parseSignalSendResult(output []byte) (int64, error) {
+func (b *Bridge) parseSignalSendResultDetails(output []byte) (int64, []string, error) {
 	result, decodeErr := decodeSignalSendJSON(output)
 	if decodeErr != nil {
-		return 0, decodeErr
+		return 0, nil, decodeErr
 	}
 	if result.Timestamp <= 0 {
-		return 0, errors.New("Signal media send result has no valid timestamp")
+		return 0, nil, errors.New("Signal media send result has no valid timestamp")
 	}
 	if len(result.Results) == 0 {
-		return 0, errors.New("Signal media send result has no recipient results")
+		return 0, nil, errors.New("Signal media send result has no recipient results")
 	}
 
 	successCount := 0
 	hasNetworkFailure := false
+	var recipients []string
 	failures := make([]string, 0, len(result.Results))
 	for index, recipient := range result.Results {
 		address := bytes.TrimSpace(recipient.RecipientAddress)
 		if len(address) == 0 || bytes.Equal(address, []byte("null")) {
-			return 0, fmt.Errorf("Signal media recipient result %d has no address", index)
+			return 0, nil, fmt.Errorf("Signal media recipient result %d has no address", index)
 		}
+		addrStr, aciPair := b.parseSignalSendRecipientAddress(address)
 		resultType := strings.TrimSpace(recipient.Type)
 		switch resultType {
 		case "SUCCESS":
 			successCount++
+			if addrStr != "" {
+				recipients = append(recipients, addrStr)
+			}
+			for _, alias := range aciPair {
+				recipients = append(recipients, alias)
+			}
 		case "NETWORK_FAILURE":
 			hasNetworkFailure = true
 			failures = append(failures, fmt.Sprintf("recipient %d: %s", index, resultType))
@@ -1539,17 +1630,23 @@ func parseSignalSendResult(output []byte) (int64, error) {
 			if resultType == "" {
 				resultType = "missing result type"
 			}
-			return 0, fmt.Errorf("Signal media recipient result %d has unknown type %s", index, resultType)
+			return 0, nil, fmt.Errorf("Signal media recipient result %d has unknown type %s", index, resultType)
 		}
 	}
 	if len(failures) > 0 {
-		return result.Timestamp, &signalSendRecipientResultsError{
+		return result.Timestamp, recipients, &signalSendRecipientResultsError{
 			failures:            failures,
 			allRecipientsFailed: successCount == 0,
 			hasAmbiguousFailure: hasNetworkFailure,
 		}
 	}
-	return result.Timestamp, nil
+	return result.Timestamp, recipients, nil
+}
+
+func parseSignalSendResult(output []byte) (int64, error) {
+	var b *Bridge
+	ts, _, err := b.parseSignalSendResultDetails(output)
+	return ts, err
 }
 
 func decodeSignalSendJSON(output []byte) (signalSendResult, error) {
@@ -1725,6 +1822,17 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 }
 
 func (b *Bridge) Close() error {
+	if b.store != nil {
+		b.store.SetSignalOutgoingObserver(nil)
+	}
+	b.mu.Lock()
+	b.closed = true
+	b.pendingReceipts = nil
+	b.pendingReceiptOrder = nil
+	b.pendingAsyncRefresh = nil
+	b.groupSendRecipients = nil
+	b.groupSendOrder = nil
+	b.mu.Unlock()
 	b.cancelBackgroundWork(false)
 	b.wg.Wait()
 
@@ -2543,6 +2651,14 @@ func (b *Bridge) processReceiveLineWithFailures(
 	if env.TypingMessage != nil {
 		b.handleTypingMessage(payloadAccount, &env)
 	}
+	if env.ReceiptMessage != nil {
+		if err := b.handleReceiptMessage(payloadAccount, &env); err != nil {
+			if allowRecovery {
+				b.recordReceiveRecoveryIssue(payloadAccount, line, "handle_receipt_message_failed", err)
+			}
+			return false, fmt.Errorf("apply Signal receipt: %w", err)
+		}
+	}
 	if env.EditMessage != nil {
 		if err := b.handleEditMessage(payloadAccount, &env, !allowRecovery); err != nil {
 			if allowRecovery {
@@ -2584,7 +2700,7 @@ func ParseReceiveEnvelope(fallbackAccount string, line []byte) (string, Envelope
 		if payloadAccount == "" {
 			payloadAccount = strings.TrimSpace(payload.Result.Account)
 		}
-		if env.Timestamp == 0 && env.Source == "" && env.SourceNumber == "" && env.SourceUUID == "" && env.SourceServiceID == "" && env.DataMessage == nil && env.EditMessage == nil && env.SyncMessage == nil && env.TypingMessage == nil {
+		if env.Timestamp == 0 && env.Source == "" && env.SourceNumber == "" && env.SourceUUID == "" && env.SourceServiceID == "" && env.DataMessage == nil && env.EditMessage == nil && env.SyncMessage == nil && env.TypingMessage == nil && env.ReceiptMessage == nil {
 			env = payload.Result.Envelope
 		}
 	}
@@ -2864,11 +2980,15 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 	}
 
 	conversationID := signalConversationID(source, groupID)
+	isFromMe := source != "" && addressesMatch(source, account)
 	if env.DataMessage.Reaction != nil {
-		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, b.resolveContactAddress(signalReactionActorID(env)), account)
+		actorID := b.resolveContactAddress(signalReactionActorID(env))
+		if isFromMe && !addressesMatch(actorID, account) {
+			actorID = account
+		}
+		return b.applyReactionToConversation(conversationID, env.DataMessage.Reaction, actorID, account)
 	}
 
-	isFromMe := source != "" && addressesMatch(source, account)
 	if isFromMe {
 		return nil
 	}
@@ -2906,23 +3026,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 			convo.UnreadCount = existing.UnreadCount + 1
 		}
 	}
-	if convo.IsGroup {
-		if groupTitle != "" {
-			convo.Name = groupTitle
-		} else if convo.Name == "" {
-			convo.Name = "Signal Group"
-		}
-	} else {
-		if convo.Name == "" {
-			convo.Name = source
-		}
-		if participants, err := marshalParticipants([]participantJSON{{
-			Name:   firstNonEmpty(name, source),
-			Number: source,
-		}}); err == nil {
-			convo.Participants = participants
-		}
-	}
+	b.populateSignalGroupConversation(convo, groupID, groupTitle, name, source)
 	if err := b.store.UpsertConversation(convo); err != nil {
 		return err
 	}
@@ -2937,7 +3041,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		Status:         "received",
 		IsFromMe:       false,
 		MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
-		ReplyToID:      signalQuoteReplyID(conversationID, env.DataMessage.Quote),
+		ReplyToID:      b.resolveSignalQuoteReplyID(conversationID, account, env.DataMessage.Quote),
 		SourcePlatform: "signal",
 		SourceID:       sourceID,
 	}
@@ -2957,6 +3061,9 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		}
 	}
 	b.recordHistorySyncProgress(existing == nil, existingMsg == nil)
+	if env.DataMessage.isConversationalReply() {
+		b.markIncomingSignalReplyRead(conversationID, account, timestamp, env.DataMessage.Quote)
+	}
 	if existingMsg == nil && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
 	}
@@ -3004,7 +3111,7 @@ func (b *Bridge) handleEditMessage(account string, env *signalEnvelope, synthesi
 		SenderName:     firstNonEmpty(strings.TrimSpace(env.SourceName), source),
 		SenderNumber:   source,
 		Body:           env.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      signalQuoteReplyID(conversationID, env.EditMessage.DataMessage.Quote),
+		ReplyToID:      b.resolveSignalQuoteReplyID(conversationID, account, env.EditMessage.DataMessage.Quote),
 		DataMessage:    env.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       false,
@@ -3055,14 +3162,77 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		messageID = "signal:" + strconv.FormatInt(timestamp, 10)
 	}
 	messageTimestamp := timestamp
-	replyToID := signalQuoteReplyID(conversationID, sent.Quote)
-	if existingMsg != nil {
+	sourceID := strings.TrimPrefix(messageID, "signal:")
+	replyToID := b.resolveSignalQuoteReplyID(conversationID, account, sent.Quote)
+	if timestamp > 0 {
+		// Keep canonical "signal:<ts>" / "<ts>" when inserting fresh rows (unless
+		// another conversation already owns that millisecond), and reconcile
+		// matching "signal:local:..." placeholders with the deterministic
+		// SignalLocalAlias marker instead of "sent:<ts>" so every confirmed send
+		// stays findable by receipts without breaking v2 identity uniqueness.
+		tsStr := strconv.FormatInt(timestamp, 10)
+		canonicalID := "signal:" + tsStr
+		if existingMsg == nil {
+			collision := false
+			if holder, err := b.store.GetMessageByID(canonicalID); err == nil && holder != nil && holder.ConversationID != conversationID {
+				collision = true
+			}
+			if !collision {
+				if holder, err := b.store.GetMessageByPlatformSourceID("signal", tsStr); err == nil && holder != nil && holder.ConversationID != conversationID {
+					collision = true
+				}
+			}
+			if collision {
+				alias := v2keys.SignalLocalAlias(conversationID, timestamp)
+				messageID = "signal:" + alias
+				sourceID = alias
+			} else {
+				messageID = canonicalID
+				sourceID = tsStr
+			}
+		} else if strings.HasPrefix(existingMsg.MessageID, "signal:local:") {
+			messageID = existingMsg.MessageID
+			messageTimestamp = timestamp
+			if replyToID == "" {
+				replyToID = existingMsg.ReplyToID
+			}
+			alias := v2keys.SignalLocalAlias(conversationID, timestamp)
+			if holder, err := b.store.GetMessageByPlatformSourceID("signal", alias); err == nil && (holder == nil || holder.MessageID == existingMsg.MessageID) {
+				sourceID = alias
+			} else if existingSource := strings.TrimSpace(existingMsg.SourceID); existingSource != "" && existingSource != tsStr && !strings.HasPrefix(existingSource, "sent:") {
+				sourceID = existingSource
+			} else {
+				sourceID = strings.TrimPrefix(existingMsg.MessageID, "signal:")
+			}
+		} else {
+			messageID = existingMsg.MessageID
+			if existingMsg.TimestampMS > 0 {
+				messageTimestamp = existingMsg.TimestampMS
+			}
+			if replyToID == "" {
+				replyToID = existingMsg.ReplyToID
+			}
+			if existingSource := strings.TrimSpace(existingMsg.SourceID); existingSource != "" {
+				sourceID = existingSource
+			} else {
+				sourceID = strings.TrimPrefix(existingMsg.MessageID, "signal:")
+			}
+			if existingMsg.MessageID == canonicalID {
+				sourceID = tsStr
+			}
+		}
+	} else if existingMsg != nil {
 		messageID = existingMsg.MessageID
 		if existingMsg.TimestampMS > 0 {
 			messageTimestamp = existingMsg.TimestampMS
 		}
 		if replyToID == "" {
 			replyToID = existingMsg.ReplyToID
+		}
+		if existingSource := strings.TrimSpace(existingMsg.SourceID); existingSource != "" {
+			sourceID = existingSource
+		} else {
+			sourceID = strings.TrimPrefix(existingMsg.MessageID, "signal:")
 		}
 	}
 
@@ -3082,23 +3252,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		convo.IsGroup = groupID != ""
 		convo.SourcePlatform = "signal"
 	}
-	if convo.IsGroup {
-		if groupTitle != "" {
-			convo.Name = groupTitle
-		} else if convo.Name == "" {
-			convo.Name = "Signal Group"
-		}
-	} else {
-		if convo.Name == "" {
-			convo.Name = target
-		}
-		if participants, err := marshalParticipants([]participantJSON{{
-			Name:   firstNonEmpty(convo.Name, target),
-			Number: target,
-		}}); err == nil {
-			convo.Participants = participants
-		}
-	}
+	b.populateSignalGroupConversation(convo, groupID, groupTitle, target, target)
 	if err := b.store.UpsertConversation(convo); err != nil {
 		return err
 	}
@@ -3115,7 +3269,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		IsFromMe:       true,
 		ReplyToID:      replyToID,
 		SourcePlatform: "signal",
-		SourceID:       strings.TrimPrefix(messageID, "signal:"),
+		SourceID:       sourceID,
 	}
 	if len(sent.Attachments) > 0 {
 		if existingMsg != nil {
@@ -3178,7 +3332,7 @@ func (b *Bridge) handleSentEditMessage(account string, env *signalEnvelope, synt
 		SenderName:     firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me"),
 		SenderNumber:   account,
 		Body:           sent.EditMessage.DataMessage.displayBody(),
-		ReplyToID:      signalQuoteReplyID(conversationID, sent.EditMessage.DataMessage.Quote),
+		ReplyToID:      b.resolveSignalQuoteReplyID(conversationID, account, sent.EditMessage.DataMessage.Quote),
 		DataMessage:    sent.EditMessage.DataMessage,
 		Account:        account,
 		IsFromMe:       true,
@@ -3207,23 +3361,7 @@ func (b *Bridge) ensureSignalConversation(conversationID, target, groupID, group
 		convo.SourcePlatform = platform
 		convo.UnreadCount = maxInt(0, existing.UnreadCount+unreadDelta)
 	}
-	if convo.IsGroup {
-		if groupTitle != "" {
-			convo.Name = groupTitle
-		} else if convo.Name == "" {
-			convo.Name = "Signal Group"
-		}
-	} else {
-		if convo.Name == "" {
-			convo.Name = target
-		}
-		if participants, err := marshalParticipants([]participantJSON{{
-			Name:   firstNonEmpty(convo.Name, fallbackName, target),
-			Number: target,
-		}}); err == nil {
-			convo.Participants = participants
-		}
-	}
+	b.populateSignalGroupConversation(convo, groupID, groupTitle, fallbackName, target)
 	return b.store.UpsertConversation(convo)
 }
 
@@ -3387,6 +3525,7 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if targetMessage == nil {
 		return nil
 	}
+	statusChanged := b.markIncomingReactionRead(targetMessage, reaction, actorID, account)
 
 	action := ""
 	if reaction.IsRemove {
@@ -3397,6 +3536,9 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 		return err
 	}
 	if !changed {
+		if statusChanged && b.callbacks.OnMessagesChange != nil {
+			b.callbacks.OnMessagesChange(targetMessage.ConversationID)
+		}
 		return nil
 	}
 	targetMessage.Reactions = nextReactions
@@ -3413,6 +3555,22 @@ func (b *Bridge) findReactionTarget(conversationID string, reaction *signalReact
 	targetTimestamp := signalReactionTargetTimestamp(reaction)
 	if reaction == nil || targetTimestamp == 0 {
 		return nil, nil
+	}
+	// When the reaction explicitly targets one of our own outgoing messages,
+	// resolve via canonical wire timestamp first so v2wire-projected rows whose
+	// TimestampMS holds outbox UpdatedAtMS still receive reactions and read updates.
+	if b != nil && b.store != nil && b.addressesMatchAccount(account, signalReactionExplicitTargetAuthors(reaction)...) {
+		if candidates, err := b.store.GetOutgoingMessagesByPlatformAtTimestamp("signal", targetTimestamp); err == nil {
+			var scoped []*db.Message
+			for _, cand := range candidates {
+				if cand != nil && cand.ConversationID == conversationID {
+					scoped = append(scoped, cand)
+				}
+			}
+			if len(scoped) == 1 {
+				return scoped[0], nil
+			}
+		}
 	}
 	targetAuthor := b.resolveContactAddress(signalReactionTargetAuthor(reaction, account))
 	return b.findTimestampTarget(conversationID, targetTimestamp, targetAuthor)
@@ -3614,13 +3772,23 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 		b.logger.Debug().Err(cmdErr).Msg("Failed to refresh Signal groups")
 		return cmdErr
 	}
-	groups := parseSignalGroups(output)
+	groups := b.parseSignalGroupDetails(output)
+	byID := make(map[string]signalGroupMetadata, len(groups))
 	b.mu.Lock()
 	if b.groupNames == nil {
 		b.groupNames = map[string]string{}
 	}
-	for id, name := range groups {
-		b.groupNames[id] = name
+	if b.groupMembers == nil {
+		b.groupMembers = map[string][]string{}
+	}
+	for _, g := range groups {
+		byID[g.ID] = g
+		if g.Name != "" {
+			b.groupNames[g.ID] = g.Name
+		}
+		if g.HasMembers {
+			b.groupMembers[g.ID] = append([]string(nil), g.Members...)
+		}
 	}
 	b.groupsLoaded = true
 	b.mu.Unlock()
@@ -3642,12 +3810,25 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 			continue
 		}
 		groupID := strings.TrimPrefix(convo.ConversationID, "signal-group:")
-		name := strings.TrimSpace(groups[groupID])
-		if name == "" || name == strings.TrimSpace(convo.Name) {
+		meta, ok := byID[groupID]
+		if !ok {
 			continue
 		}
 		updated := *convo
-		updated.Name = name
+		needsUpdate := false
+		if meta.Name != "" && meta.Name != strings.TrimSpace(convo.Name) {
+			updated.Name = meta.Name
+			needsUpdate = true
+		}
+		if meta.HasMembers {
+			if participantsJSON, ok := b.marshalGroupParticipants(meta.Members, account); ok && participantsJSON != strings.TrimSpace(convo.Participants) {
+				updated.Participants = participantsJSON
+				needsUpdate = true
+			}
+		}
+		if !needsUpdate {
+			continue
+		}
 		if err := b.store.UpsertConversation(&updated); err != nil {
 			continue
 		}
@@ -3660,6 +3841,10 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 }
 
 func (b *Bridge) resolveContactAddress(value string) string {
+	return b.resolveContactAddressRefreshing(value, func() { b.refreshContacts("") })
+}
+
+func (b *Bridge) resolveContactAddressRefreshing(value string, refresh func()) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
 		return ""
@@ -3668,15 +3853,17 @@ func (b *Bridge) resolveContactAddress(value string) string {
 		return value
 	}
 	b.mu.RLock()
-	resolved := normalizeSignalAddress(b.contactByACI[value])
+	resolved := b.lookupContactByACILocked(value)
 	b.mu.RUnlock()
 	if resolved != "" {
 		return resolved
 	}
-	b.refreshContacts("")
+	if refresh != nil {
+		refresh()
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if resolved = normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
+	if resolved = b.lookupContactByACILocked(value); resolved != "" {
 		return resolved
 	}
 	return value
@@ -3695,9 +3882,23 @@ func (b *Bridge) resolveContactAddressAtCapture(value string) string {
 		return value
 	}
 	b.mu.RLock()
-	resolved := normalizeSignalAddress(b.contactByACI[value])
+	resolved := b.lookupContactByACILocked(value)
 	b.mu.RUnlock()
 	return resolved
+}
+
+func (b *Bridge) lookupContactByACILocked(value string) string {
+	if resolved := normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
+		return resolved
+	}
+	for key, number := range b.contactByACI {
+		if strings.EqualFold(normalizeSignalAddress(key), value) {
+			if resolved := normalizeSignalAddress(number); resolved != "" {
+				return resolved
+			}
+		}
+	}
+	return ""
 }
 
 func (b *Bridge) refreshContacts(account string) {
@@ -3986,17 +4187,281 @@ func parseSignalGroups(raw []byte) map[string]string {
 	return groups
 }
 
+type signalGroupMetadata struct {
+	ID         string
+	Name       string
+	Members    []string
+	HasMembers bool
+}
+
+func (b *Bridge) parseSignalGroupDetails(raw []byte) []signalGroupMetadata {
+	type rawSignalGroupDetail struct {
+		ID       string            `json:"id"`
+		Name     string            `json:"name"`
+		Active   *bool             `json:"active"`
+		IsMember *bool             `json:"isMember"`
+		Members  []json.RawMessage `json:"members"`
+	}
+	var parsed []rawSignalGroupDetail
+	trimmed := bytes.TrimSpace(raw)
+	ok := json.Unmarshal(trimmed, &parsed) == nil
+	if !ok && len(trimmed) > 0 {
+		// Fall back past any leading non-JSON warning/log lines to the first JSON array.
+		lines := strings.Split(string(trimmed), "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(strings.TrimSpace(line), "[") {
+				candidate := strings.Join(lines[i:], "\n")
+				var decoded []rawSignalGroupDetail
+				if json.NewDecoder(strings.NewReader(candidate)).Decode(&decoded) == nil {
+					parsed = decoded
+					ok = true
+					break
+				}
+			}
+		}
+	}
+	if ok {
+		out := make([]signalGroupMetadata, 0, len(parsed))
+		for _, g := range parsed {
+			id := strings.TrimSpace(g.ID)
+			if id == "" {
+				continue
+			}
+			meta := signalGroupMetadata{
+				ID:   id,
+				Name: strings.TrimSpace(g.Name),
+			}
+			if g.Members != nil {
+				meta.HasMembers = true
+				if (g.IsMember == nil || *g.IsMember) && (g.Active == nil || *g.Active) {
+					seen := map[string]struct{}{}
+					for _, rawMember := range g.Members {
+						primary, aliases := b.parseSignalSendRecipientAddress(rawMember)
+						for _, candidate := range append([]string{primary}, aliases...) {
+							candidate = normalizeSignalAddress(candidate)
+							if candidate == "" {
+								continue
+							}
+							key := strings.ToLower(candidate)
+							if _, exists := seen[key]; exists {
+								continue
+							}
+							seen[key] = struct{}{}
+							meta.Members = append(meta.Members, candidate)
+						}
+					}
+				}
+			}
+			out = append(out, meta)
+		}
+		return out
+	}
+	names := parseSignalGroups(raw)
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]signalGroupMetadata, 0, len(names))
+	for id, name := range names {
+		out = append(out, signalGroupMetadata{ID: id, Name: name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (b *Bridge) parseSignalSendRecipientAddress(raw json.RawMessage) (string, []string) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return "", nil
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return normalizeSignalAddress(asString), nil
+	}
+	var obj struct {
+		Number    string `json:"number"`
+		UUID      string `json:"uuid"`
+		ACI       string `json:"aci"`
+		ServiceID string `json:"serviceId"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", nil
+	}
+	num := normalizeSignalAddress(obj.Number)
+	var aliases []string
+	for _, rawID := range []string{obj.ACI, obj.UUID, obj.ServiceID} {
+		id := normalizeSignalAddress(rawID)
+		if id == "" {
+			continue
+		}
+		aliases = appendUniqueString(aliases, id)
+		if b != nil && num != "" {
+			b.mu.Lock()
+			if !b.closed {
+				if b.contactByACI == nil {
+					b.contactByACI = map[string]string{}
+				}
+				b.contactByACI[id] = num
+			}
+			b.mu.Unlock()
+		}
+	}
+	primary := num
+	if primary == "" && len(aliases) > 0 {
+		primary = aliases[0]
+		aliases = aliases[1:]
+	}
+	return primary, aliases
+}
+
+func appendUniqueString(items []string, value string) []string {
+	value = normalizeSignalAddress(value)
+	if value == "" {
+		return items
+	}
+	for _, existing := range items {
+		if strings.EqualFold(existing, value) {
+			return items
+		}
+	}
+	return append(items, value)
+}
+
+func (b *Bridge) recordSendResultRoster(timestampMS int64, isGroup bool, groupID, conversationID, account string, recipients []string) {
+	if b == nil || !isGroup || groupID == "" || timestampMS <= 0 || len(recipients) == 0 {
+		return
+	}
+	var normalized []string
+	for _, addr := range recipients {
+		addr = normalizeSignalAddress(addr)
+		if addr != "" {
+			normalized = appendUniqueString(normalized, addr)
+		}
+	}
+	if len(normalized) == 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	if b.groupSendRecipients == nil {
+		b.groupSendRecipients = map[int64][]string{}
+	}
+	if _, exists := b.groupSendRecipients[timestampMS]; !exists {
+		for len(b.groupSendOrder) >= maxPendingSignalReceipts {
+			evict := b.groupSendOrder[0]
+			b.groupSendOrder = b.groupSendOrder[1:]
+			delete(b.groupSendRecipients, evict)
+		}
+		b.groupSendOrder = append(b.groupSendOrder, timestampMS)
+	}
+	b.groupSendRecipients[timestampMS] = append([]string(nil), normalized...)
+	if isGroup && groupID != "" {
+		if b.groupMembers == nil {
+			b.groupMembers = map[string][]string{}
+		}
+		if len(b.groupMembers[groupID]) == 0 {
+			b.groupMembers[groupID] = append([]string(nil), normalized...)
+		}
+	}
+	b.mu.Unlock()
+
+	if isGroup && groupID != "" && b.store != nil {
+		if convo, err := b.store.GetConversation(conversationID); err == nil && convo != nil && convo.IsGroup {
+			if raw := strings.TrimSpace(convo.Participants); raw == "" || raw == "[]" {
+				if participantsJSON, ok := b.marshalGroupParticipants(normalized, account); ok {
+					updated := *convo
+					updated.Participants = participantsJSON
+					_ = b.store.UpsertConversation(&updated)
+				}
+			}
+		}
+	}
+}
+
+func (b *Bridge) marshalGroupParticipants(members []string, account string) (string, bool) {
+	seen := map[string]struct{}{}
+	participants := make([]participantJSON, 0, len(members))
+	for _, member := range members {
+		addr := normalizeSignalAddress(member)
+		if addr == "" {
+			continue
+		}
+		if resolved := b.resolveContactAddressAtCapture(addr); resolved != "" {
+			addr = resolved
+		}
+		key := strings.ToLower(addr)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		participants = append(participants, participantJSON{
+			Name:   addr,
+			Number: addr,
+			IsMe:   addressesMatch(addr, account),
+		})
+	}
+	encoded, err := marshalParticipants(participants)
+	if err != nil {
+		return "", false
+	}
+	return encoded, true
+}
+
+func (b *Bridge) populateSignalGroupConversation(convo *db.Conversation, groupID, groupTitle, fallbackName, target string) {
+	if convo == nil {
+		return
+	}
+	if convo.IsGroup {
+		if groupTitle != "" {
+			convo.Name = groupTitle
+		} else if convo.Name == "" {
+			convo.Name = "Signal Group"
+		}
+		if raw := strings.TrimSpace(convo.Participants); (raw == "" || raw == "[]") && groupID != "" && b != nil {
+			b.mu.RLock()
+			members := append([]string(nil), b.groupMembers[groupID]...)
+			account := b.account
+			b.mu.RUnlock()
+			if len(members) > 0 {
+				if participantsJSON, ok := b.marshalGroupParticipants(members, account); ok {
+					convo.Participants = participantsJSON
+				}
+			}
+		}
+		return
+	}
+	if convo.Name == "" {
+		convo.Name = target
+	}
+	if participants, err := marshalParticipants([]participantJSON{{
+		Name:   firstNonEmpty(convo.Name, fallbackName, target),
+		Number: target,
+	}}); err == nil {
+		convo.Participants = participants
+	}
+}
+
 func parseSignalContacts(raw []byte) map[string]string {
 	contacts := map[string]string{}
 	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("[")) {
 		var items []struct {
-			Number string `json:"number"`
-			UUID   string `json:"uuid"`
+			Number    string `json:"number"`
+			UUID      string `json:"uuid"`
+			ACI       string `json:"aci"`
+			ServiceID string `json:"serviceId"`
 		}
 		if json.Unmarshal(trimmed, &items) == nil {
 			for _, item := range items {
-				if aci, number := normalizeSignalAddress(item.UUID), normalizeSignalAddress(item.Number); aci != "" && number != "" {
-					contacts[aci] = number
+				number := normalizeSignalAddress(item.Number)
+				if number == "" {
+					continue
+				}
+				for _, rawID := range []string{item.ACI, item.ServiceID, item.UUID} {
+					if aci := normalizeSignalAddress(rawID); aci != "" {
+						contacts[aci] = number
+					}
 				}
 			}
 			return contacts
@@ -4119,22 +4584,36 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	if b == nil || b.store == nil {
 		return nil
 	}
+	tsStr := ""
+	canonicalID := ""
+	alias := ""
+	if timestamp > 0 {
+		tsStr = strconv.FormatInt(timestamp, 10)
+		canonicalID = "signal:" + tsStr
+		alias = v2keys.SignalLocalAlias(conversationID, timestamp)
+		if msg, err := b.store.GetMessageByID(canonicalID); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
+			return msg
+		}
+		if msg, err := b.store.GetMessageByPlatformSourceID("signal", tsStr); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
+			return msg
+		}
+		if msg, err := b.store.GetMessageByPlatformSourceID("signal", alias); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
+			return msg
+		}
+	}
 	msgs, err := b.store.GetMessagesByConversation(conversationID, 25)
 	if err != nil {
 		return nil
 	}
-	// Exact identity first: web-sent media rows persist the transport timestamp
-	// as their MessageID ("signal:<ts>"), and a SentMessage sync transcript
-	// carries that same sender timestamp — a deterministic match, stronger than
-	// the body+drift heuristic below and immune to caption/placeholder drift.
-	// Without this, every web-sent media message duplicates on history sync.
-	timestampID := "signal:" + strconv.FormatInt(timestamp, 10)
-	for _, msg := range msgs {
-		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
-			continue
-		}
-		if msg.MessageID == timestampID {
-			return msg
+	// Exact identity first across recent rows as well.
+	if canonicalID != "" {
+		for _, msg := range msgs {
+			if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
+				continue
+			}
+			if msg.MessageID == canonicalID || strings.TrimSpace(msg.SourceID) == tsStr || (alias != "" && strings.TrimSpace(msg.SourceID) == alias) {
+				return msg
+			}
 		}
 	}
 	body = strings.TrimSpace(body)
@@ -4143,11 +4622,21 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	}
 	var nearestDriftMS int64 = -1
 	bodyMismatchSample := ""
+	var matched []*db.Message
 	for _, msg := range msgs {
 		if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
 			continue
 		}
 		if !strings.HasPrefix(msg.MessageID, "signal:local:") {
+			continue
+		}
+		src := strings.TrimSpace(msg.SourceID)
+		if isAllASCIIUintDigits(src) ||
+			strings.HasPrefix(src, "sent:") ||
+			strings.HasPrefix(src, "received:") ||
+			(msg.TimestampMS > 0 && src == v2keys.SignalLocalAlias(msg.ConversationID, msg.TimestampMS)) {
+			// Already reconciled or imported with a deterministic timestamp identity;
+			// never reuse it for another send with the same body inside the drift window.
 			continue
 		}
 		trimmed := strings.TrimSpace(msg.Body)
@@ -4164,7 +4653,18 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			}
 			continue
 		}
-		return msg
+		matched = append(matched, msg)
+	}
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	if len(matched) > 1 {
+		b.logger.Warn().
+			Str("conversation", conversationID).
+			Int64("incoming_ts_ms", timestamp).
+			Int("candidates", len(matched)).
+			Msg("Ambiguous unresolved Signal outgoing placeholders; skipping fuzzy merge")
+		return nil
 	}
 	if nearestDriftMS > 0 || bodyMismatchSample != "" {
 		b.logger.Warn().
@@ -4185,15 +4685,64 @@ func truncateForLog(s string, n int) string {
 	return s[:n] + "…"
 }
 
-func signalQuoteReplyID(conversationID string, quote *signalQuotedMessage) string {
-	if quote == nil || quote.Timestamp == 0 {
+func (b *Bridge) resolveSignalQuoteReplyID(conversationID, account string, quote *signalQuotedMessage) string {
+	quoteTS := quote.targetTimestamp()
+	if quote == nil || quoteTS <= 0 {
 		return ""
 	}
-	author := normalizeSignalAddress(firstNonEmpty(quote.AuthorACI, quote.Author))
+	if b != nil && b.quoteTargetsSelf(conversationID, account, quote) {
+		if b.store != nil {
+			if candidates, err := b.store.GetOutgoingMessagesByPlatformAtTimestamp("signal", quoteTS); err == nil {
+				var scoped []*db.Message
+				for _, cand := range candidates {
+					if cand != nil && cand.ConversationID == conversationID {
+						scoped = append(scoped, cand)
+					}
+				}
+				if len(scoped) == 1 {
+					return scoped[0].MessageID
+				}
+			}
+		}
+		return "signal:" + strconv.FormatInt(quoteTS, 10)
+	}
+	if b != nil {
+		return b.signalQuoteReplyIDWithContacts(conversationID, quote)
+	}
+	return signalQuoteReplyID(conversationID, quote)
+}
+
+func (b *Bridge) signalQuoteReplyIDWithContacts(conversationID string, quote *signalQuotedMessage) string {
+	quoteTS := quote.targetTimestamp()
+	if quote == nil || quoteTS == 0 {
+		return ""
+	}
+	author := firstNonEmpty(quote.authorCandidates()...)
+	if author != "" && b != nil && !strings.HasPrefix(author, "+") {
+		if resolved := b.resolveContactAddress(author); resolved != "" {
+			author = resolved
+		}
+	}
+	if author == "" && strings.HasPrefix(conversationID, "signal:") {
+		author = normalizeSignalAddress(strings.TrimPrefix(conversationID, "signal:"))
+	}
 	if author == "" {
 		author = "unknown"
 	}
-	sourceID := signalIncomingSourceID(conversationID, author, quote.Timestamp, strings.TrimSpace(quote.Text))
+	sourceID := signalIncomingSourceID(conversationID, author, quoteTS, strings.TrimSpace(quote.Text))
+	return "signal:" + sourceID
+}
+
+func signalQuoteReplyID(conversationID string, quote *signalQuotedMessage) string {
+	quoteTS := quote.targetTimestamp()
+	if quote == nil || quoteTS == 0 {
+		return ""
+	}
+	author := firstNonEmpty(quote.authorCandidates()...)
+	if author == "" {
+		author = "unknown"
+	}
+	sourceID := signalIncomingSourceID(conversationID, author, quoteTS, strings.TrimSpace(quote.Text))
 	return "signal:" + sourceID
 }
 
@@ -4224,11 +4773,11 @@ func signalReactionActorID(env *signalEnvelope) string {
 	return signalEnvelopeSource(env)
 }
 
-func signalReactionTargetAuthor(reaction *signalReaction, account string) string {
+func signalReactionExplicitTargetAuthors(reaction *signalReaction) []string {
 	if reaction == nil {
-		return ""
+		return nil
 	}
-	return firstNonEmpty(
+	candidates := []string{
 		reaction.Target.AuthorNumber,
 		reaction.Target.AuthorACI,
 		reaction.Target.AuthorServiceID,
@@ -4239,8 +4788,21 @@ func signalReactionTargetAuthor(reaction *signalReaction, account string) string
 		reaction.TargetAuthorServiceID,
 		reaction.TargetAuthorUUID,
 		reaction.TargetAuthor,
-		account,
-	)
+	}
+	out := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func signalReactionTargetAuthor(reaction *signalReaction, account string) string {
+	if reaction == nil {
+		return ""
+	}
+	return firstNonEmpty(append(signalReactionExplicitTargetAuthors(reaction), account)...)
 }
 
 // ReactionTargetAuthor applies the retained nested/legacy reaction target

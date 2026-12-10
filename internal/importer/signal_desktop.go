@@ -226,15 +226,21 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
-			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
-			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
+		if msg.IsFromMe && row.SentAt > 0 {
+			tsStr := strconv.FormatInt(row.SentAt, 10)
+			canon, _ := store.GetMessageByPlatformSourceID("signal", tsStr)
+			if canon == nil {
+				canon, _ = store.GetMessageByID("signal:" + tsStr)
+			}
+			if canon != nil && canon.MessageID != msg.MessageID &&
 				canon.ConversationID == msg.ConversationID &&
 				canon.SourcePlatform == "signal" &&
 				canon.IsFromMe {
-				existing = canon
 				msg.MessageID = canon.MessageID
-				msg.SourceID = canon.SourceID
+				if strings.TrimSpace(canon.SourceID) != "" {
+					msg.SourceID = canon.SourceID
+				}
+				existing = canon
 			}
 		}
 		if existing == nil {
@@ -437,6 +443,10 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		// as it was, so a re-import rewrites the row an earlier import stored
 		// under the unmarked hash instead of adding a second one.
 		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
+	} else if isOutgoing && row.SentAt <= 0 {
+		// Outgoing Desktop rows missing sent_at lack an authentic wire timestamp;
+		// mark with received: so reply-read inference never promotes them.
+		sourceID = "received:" + strings.TrimPrefix(sourceID, "local:")
 	}
 	msg := &db.Message{
 		MessageID:      messageID,

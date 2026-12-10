@@ -97,13 +97,18 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 				if err := store.Close(); err != nil {
 					t.Fatal(err)
 				}
-				// Undo the v13 edit-window/migrated-status, v12 caption-echo, and
-				// v11 index migrations so this store can be upgraded from v10.
+				// Undo the v14 receipt-status, v13 edit-window/migrated-status,
+				// v12 caption-echo, and v11 index migrations so this store can be
+				// upgraded from v10.
 				database, err := sql.Open("sqlite", storePath)
 				if err != nil {
 					t.Fatal(err)
 				}
 				_, err = database.Exec(`
+					DROP INDEX pending_peer_receipts_created_idx;
+					DROP TABLE pending_peer_receipts;
+					DROP INDEX messages_account_remote_outgoing_idx;
+					ALTER TABLE messages DROP COLUMN receipt_status;
 					ALTER TABLE outbox DROP COLUMN confirmed_at_ms;
 					ALTER TABLE messages DROP COLUMN legacy_send_status;
 					DROP INDEX outbox_caption_remote_idx;

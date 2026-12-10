@@ -85,6 +85,7 @@ func TestOpenInitializesBlankDatabase(t *testing.T) {
 		"outbox_attachments",
 		"outbox_reactions",
 		"outbox_read_receipts",
+		"pending_peer_receipts",
 		"people",
 		"person_identities",
 		"reaction_snapshot_fences",

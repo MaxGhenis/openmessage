@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
@@ -230,6 +231,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}()
 
 	w.drain(ctx)
+	w.drainPendingPeerReceipts(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -378,6 +380,22 @@ func (w *Worker) drainWithError(ctx context.Context) error {
 		return ctx.Err()
 	}
 	return nil
+}
+
+func (w *Worker) drainPendingPeerReceipts(ctx context.Context) {
+	if w == nil || w.messages == nil {
+		return
+	}
+	applied, err := w.messages.DrainPendingPeerReceipts(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Warn().Err(err).Msg("Failed to drain pending peer receipts on startup")
+		}
+		return
+	}
+	if applied > 0 {
+		w.signalChange()
+	}
 }
 
 func rawIngressRecord(record sqlite.InboxRecord) bridge.RawIngressRecord {
@@ -805,6 +823,30 @@ func (w *Worker) applyEvents(
 		); err != nil {
 			return false, err
 		}
+		if !history && platform == bridge.PlatformSignal {
+			effective, err := w.messages.GetMessageByRemote(
+				ctx,
+				projection.Message.AccountID,
+				projection.Message.ConversationID,
+				projection.Message.RemoteMessageID,
+			)
+			if err != nil {
+				return false, err
+			}
+			inferred, err := w.applySignalMessageReceiptEffects(
+				ctx,
+				accountID,
+				platform,
+				effective,
+				*event.Message,
+			)
+			if err != nil {
+				return false, err
+			}
+			if inferred {
+				changed = true
+			}
+		}
 		if platform == bridge.PlatformGoogle {
 			key := reactionRemoteTargetKey(
 				platform,
@@ -961,6 +1003,22 @@ func (w *Worker) applyEvents(
 			if err != nil {
 				return changed, err
 			}
+			if platform == bridge.PlatformSignal &&
+				!reaction.Actor.IsSelf &&
+				reaction.Action != bridge.ReactionRemove &&
+				target.Direction == sqlite.MessageDirectionOutgoing {
+				upgraded, err := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
+					ctx,
+					target.MessageID,
+					"read",
+				)
+				if err != nil {
+					return changed, err
+				}
+				if upgraded {
+					changed = true
+				}
+			}
 			if !applied {
 				continue
 			}
@@ -979,7 +1037,16 @@ func (w *Worker) applyEvents(
 			continue
 		}
 		if !event.Receipt.Actor.IsSelf {
-			w.counters.account(accountID).receiptsDropped.Add(1)
+			applied, matched, err := w.applyPeerReceipt(ctx, accountID, platform, *event.Receipt)
+			if err != nil {
+				return changed, err
+			}
+			if applied {
+				changed = true
+			}
+			if !matched {
+				w.counters.account(accountID).receiptsDropped.Add(1)
+			}
 			continue
 		}
 		// Only read-class self receipts advance the read cursor. A delivered
@@ -1010,6 +1077,420 @@ func (w *Worker) applyEvents(
 		}
 	}
 	return changed, nil
+}
+
+func (w *Worker) applyPeerReceipt(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	receipt bridge.ReceiptEvent,
+) (applied bool, matched bool, err error) {
+	nextStatus, ok := sqlite.NormalizeReceiptStatus(receipt.Status)
+	if !ok || len(receipt.RemoteMessageIDs) == 0 {
+		return false, false, nil
+	}
+	if platform != bridge.PlatformSignal && platform != bridge.PlatformWhatsApp {
+		return false, false, nil
+	}
+	if platform == bridge.PlatformWhatsApp {
+		conv, _, err := w.existingConversation(accountID, platform, receipt.RemoteConversationID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return false, false, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		candidates, err := w.messages.FindOutgoingMessagesByRemoteIDs(ctx, accountID, receipt.RemoteMessageIDs)
+		if err != nil {
+			return false, false, err
+		}
+		for _, msg := range candidates {
+			if msg.ConversationID != conv.ConversationID {
+				continue
+			}
+			matched = true
+			upgraded, err := w.messages.UpgradeOutgoingReceiptStatusByMessageID(ctx, msg.MessageID, nextStatus)
+			if err != nil {
+				return applied, matched, err
+			}
+			if upgraded {
+				applied = true
+			}
+		}
+		return applied, matched, nil
+	}
+
+	convCache := make(map[string]sqlite.Conversation)
+	resolveSignalTarget := func(trimmedID string) (candidates []sqlite.Message, verified []sqlite.Message, hasGroupCandidate bool, err error) {
+		candidates, err = w.store.FindOutgoingSignalCandidatesForRemoteID(ctx, accountID, trimmedID)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		for _, candidate := range candidates {
+			conv, ok := convCache[candidate.ConversationID]
+			if !ok {
+				loaded, convErr := w.store.GetConversation(candidate.ConversationID)
+				if convErr != nil {
+					if errors.Is(convErr, sqlite.ErrNotFound) {
+						continue
+					}
+					return nil, nil, false, convErr
+				}
+				conv = loaded
+				convCache[candidate.ConversationID] = conv
+			}
+			if conv.Kind == sqlite.ConversationKindGroup {
+				hasGroupCandidate = true
+			}
+			verifiedSender, verifyErr := w.store.VerifyReceiptSenderForConversation(
+				ctx,
+				accountID,
+				string(platform),
+				conv,
+				receipt.RemoteConversationID,
+				receipt.Actor.Raw,
+			)
+			if verifyErr != nil {
+				return nil, nil, false, verifyErr
+			}
+			if verifiedSender {
+				verified = append(verified, candidate)
+			}
+		}
+		return candidates, verified, hasGroupCandidate, nil
+	}
+
+	tryApplySignalTarget := func(trimmedID string) (didApply bool, didMatch bool, skipPending bool, err error) {
+		for attempt := 0; attempt < 2; attempt++ {
+			_, verified, hasGroupCandidate, resolveErr := resolveSignalTarget(trimmedID)
+			if resolveErr != nil {
+				return false, false, false, resolveErr
+			}
+			if len(verified) == 1 {
+				if attempt == 0 {
+					_ = w.faultAt("before_signal_receipt_upgrade")
+				}
+				upgraded, upgradeErr := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
+					ctx,
+					verified[0].MessageID,
+					nextStatus,
+				)
+				if upgradeErr != nil {
+					return false, true, true, upgradeErr
+				}
+				if upgraded {
+					return true, true, true, nil
+				}
+				if _, getErr := w.messages.GetMessage(ctx, verified[0].MessageID); errors.Is(getErr, sqlite.ErrNotFound) && attempt == 0 {
+					// Outbox.Confirm can merge and delete an echo row between
+					// resolveSignalTarget and UpgradeOutgoingReceiptStatusByMessageID;
+					// retry once against the surviving row.
+					continue
+				} else if getErr != nil && !errors.Is(getErr, sqlite.ErrNotFound) {
+					return false, true, true, getErr
+				}
+				return false, true, true, nil
+			}
+			if len(verified) > 1 {
+				return false, false, true, nil
+			}
+			// Skip pending persistence when an existing group candidate failed
+			// verification (rosterless group or unauthorized sender), while keeping
+			// buffering when every candidate sits in another peer's direct chat.
+			return false, false, hasGroupCandidate, nil
+		}
+		return false, false, false, nil
+	}
+
+	for _, rawID := range receipt.RemoteMessageIDs {
+		trimmedID := strings.TrimSpace(rawID)
+		if trimmedID == "" {
+			continue
+		}
+		didApply, didMatch, skipPending, err := tryApplySignalTarget(trimmedID)
+		if err != nil {
+			return applied, matched, err
+		}
+		if didMatch {
+			matched = true
+		}
+		if didApply {
+			applied = true
+		}
+		if didMatch || skipPending {
+			continue
+		}
+		if strings.TrimSpace(receipt.Actor.Raw) == "" {
+			continue
+		}
+		if saveErr := w.messages.SavePendingPeerReceipt(ctx, sqlite.PendingPeerReceipt{
+			AccountID:            accountID,
+			RemoteMessageID:      trimmedID,
+			ActorRaw:             receipt.Actor.Raw,
+			RemoteConversationID: receipt.RemoteConversationID,
+			ReceiptStatus:        nextStatus,
+		}); saveErr != nil {
+			return applied, matched, saveErr
+		}
+		// Re-check once after persisting in case Outbox.Confirm committed
+		// between our initial lookup and SavePendingPeerReceipt.
+		recheckApply, recheckMatch, _, recheckErr := tryApplySignalTarget(trimmedID)
+		if recheckErr != nil {
+			return applied, matched, recheckErr
+		}
+		if recheckMatch {
+			matched = true
+			if recheckApply {
+				applied = true
+			}
+			if delErr := w.messages.DeletePendingPeerReceipt(ctx, accountID, trimmedID, receipt.Actor.Raw); delErr != nil {
+				return applied, matched, delErr
+			}
+		}
+	}
+	return applied, matched, nil
+}
+
+func (w *Worker) applySignalMessageReceiptEffects(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	msg sqlite.Message,
+	event bridge.MessageEvent,
+) (bool, error) {
+	if msg.Direction == sqlite.MessageDirectionOutgoing {
+		return w.messages.ReconcilePendingPeerReceiptsForMessage(ctx, msg)
+	}
+	if event.Sender.IsSelf || !isSignalConversationalMessageEvent(msg, event) {
+		return false, nil
+	}
+
+	changed := false
+	quoteTargetsOther := false
+	replyID := strings.TrimSpace(event.ReplyToRemoteID)
+	if replyID == "" && msg.ReplyToRemoteID != nil {
+		replyID = strings.TrimSpace(*msg.ReplyToRemoteID)
+	}
+	if replyID != "" {
+		target, err := w.messages.GetMessageByRemote(ctx, accountID, msg.ConversationID, replyID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			if ts, parseErr := strconv.ParseInt(replyID, 10, 64); parseErr == nil && ts > 0 {
+				if conv, convErr := w.store.GetConversation(msg.ConversationID); convErr == nil {
+					target, err = w.messages.GetMessageByRemote(
+						ctx,
+						accountID,
+						msg.ConversationID,
+						v2keys.SignalLocalAlias(conv.RemoteConversationID, ts),
+					)
+				} else {
+					err = convErr
+				}
+			}
+		}
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+			return false, err
+		}
+		if err == nil {
+			if target.Direction == sqlite.MessageDirectionOutgoing {
+				upgraded, upgradeErr := w.messages.UpgradeOutgoingReceiptStatusByMessageID(
+					ctx,
+					target.MessageID,
+					"read",
+				)
+				if upgradeErr != nil {
+					return false, upgradeErr
+				}
+				if upgraded {
+					changed = true
+				}
+			} else {
+				quoteTargetsOther = true
+			}
+		} else if !isAllASCIIDigits(replyID) {
+			quoteTargetsOther = true
+		}
+	}
+
+	conv, err := w.store.GetConversation(msg.ConversationID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return changed, nil
+		}
+		return changed, err
+	}
+	if conv.Kind == sqlite.ConversationKindGroup {
+		return changed, nil
+	}
+	if !quoteTargetsOther && msg.OccurredAtMS > db.SignalReplyReadGraceMS {
+		affected, err := w.messages.MarkOutgoingReadBefore(
+			ctx,
+			accountID,
+			msg.ConversationID,
+			msg.OccurredAtMS-db.SignalReplyReadGraceMS,
+		)
+		if err != nil {
+			return changed, err
+		}
+		if affected > 0 {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func isSignalConversationalMessageEvent(msg sqlite.Message, event bridge.MessageEvent) bool {
+	if msg.State == sqlite.MessageStateDeleted {
+		return false
+	}
+	if len(event.Attachments) > 0 {
+		return true
+	}
+	return !db.IsSignalNonConversationalBody(event.Body)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Worker) resolveAuthorlessSignalQuoteReply(
+	ctx context.Context,
+	accountID string,
+	conversationID string,
+	remoteConversationID string,
+	quoteTS int64,
+) (string, error) {
+	if w == nil || w.messages == nil || quoteTS <= 0 || conversationID == "" || remoteConversationID == "" {
+		return "", nil
+	}
+
+	candidateRemoteIDs := make([]string, 0, 8)
+	seenRemoteIDs := make(map[string]struct{}, 8)
+	addCandidateRemoteID := func(remoteID string) {
+		remoteID = strings.TrimSpace(remoteID)
+		if remoteID == "" {
+			return
+		}
+		if _, ok := seenRemoteIDs[remoteID]; ok {
+			return
+		}
+		seenRemoteIDs[remoteID] = struct{}{}
+		candidateRemoteIDs = append(candidateRemoteIDs, remoteID)
+	}
+
+	// Outgoing Signal messages use the protocol timestamp string or deterministic local alias.
+	addCandidateRemoteID(strconv.FormatInt(quoteTS, 10))
+	addCandidateRemoteID(v2keys.SignalLocalAlias(remoteConversationID, quoteTS))
+
+	// Authorless incoming quotes in a 1:1 Signal thread must come from an active non-self peer
+	// identity (or a non-self identity linked to the same Person).
+	senderCandidates := make([]string, 0, 6)
+	seenSenders := make(map[string]struct{}, 6)
+	addSenderCandidate := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if _, ok := seenSenders[raw]; ok {
+			return
+		}
+		seenSenders[raw] = struct{}{}
+		senderCandidates = append(senderCandidates, raw)
+	}
+
+	if directAddr := strings.TrimPrefix(strings.TrimSpace(remoteConversationID), "signal:"); directAddr != "" && directAddr != remoteConversationID {
+		addSenderCandidate(directAddr)
+	}
+
+	if w.store != nil {
+		participants, err := w.store.ListParticipants(conversationID)
+		if err != nil {
+			return "", err
+		}
+		for _, participant := range participants {
+			if !participant.IsActive {
+				continue
+			}
+			identity, err := w.store.GetIdentity(participant.IdentityID)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			if identity.IsSelf {
+				continue
+			}
+			addSenderCandidate(identity.RawValue)
+			addSenderCandidate(identity.CanonicalValue)
+
+			person, err := w.store.GetPersonForIdentity(identity.IdentityID)
+			if errors.Is(err, sqlite.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			linked, err := w.store.ListPersonIdentities(person.PersonID)
+			if err != nil {
+				return "", err
+			}
+			for _, linkedID := range linked {
+				linkIdentity, err := w.store.GetIdentity(linkedID.IdentityID)
+				if errors.Is(err, sqlite.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return "", err
+				}
+				if linkIdentity.IsSelf {
+					continue
+				}
+				addSenderCandidate(linkIdentity.RawValue)
+				addSenderCandidate(linkIdentity.CanonicalValue)
+			}
+		}
+	}
+
+	for _, senderAddr := range senderCandidates {
+		addCandidateRemoteID(v2keys.SignalIncomingSourceID(remoteConversationID, senderAddr, quoteTS))
+		addCandidateRemoteID(v2keys.SignalIncomingSourceID("signal:"+senderAddr, senderAddr, quoteTS))
+		addCandidateRemoteID(v2keys.SignalIncomingSourceID(
+			v2keys.NormalizeRemoteConversationID(string(bridge.PlatformSignal), "signal:"+senderAddr),
+			senderAddr,
+			quoteTS,
+		))
+	}
+
+	matched := make([]string, 0, 2)
+	seenMatched := make(map[string]struct{}, 2)
+	for _, candidateID := range candidateRemoteIDs {
+		msg, err := w.messages.GetMessageByRemote(ctx, accountID, conversationID, candidateID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if msg.State == sqlite.MessageStateDeleted {
+			continue
+		}
+		if _, ok := seenMatched[msg.RemoteMessageID]; !ok {
+			seenMatched[msg.RemoteMessageID] = struct{}{}
+			matched = append(matched, msg.RemoteMessageID)
+		}
+	}
+	if len(matched) != 1 {
+		return "", nil
+	}
+	return matched[0], nil
 }
 
 func (w *Worker) refreshConversation(
@@ -2164,7 +2645,32 @@ func (w *Worker) messageProjection(
 
 	var replyToRemoteID *string
 	if reply := strings.TrimSpace(event.ReplyToRemoteID); reply != "" {
+		if platform == bridge.PlatformSignal && isAllASCIIDigits(reply) {
+			resolved, resolveErr := w.signalOutgoingRemoteID(
+				ctx, accountID, conversation.ConversationID, remoteConversationID, reply,
+			)
+			if resolveErr != nil {
+				return sqlite.MessageProjection{}, nil, resolveErr
+			}
+			if resolved != "" {
+				reply = resolved
+			}
+		}
 		replyToRemoteID = &reply
+	} else if platform == bridge.PlatformSignal && event.QuoteTimestampMS > 0 && conversation.Kind == sqlite.ConversationKindDirect {
+		resolved, resolveErr := w.resolveAuthorlessSignalQuoteReply(
+			ctx,
+			accountID,
+			conversation.ConversationID,
+			remoteConversationID,
+			event.QuoteTimestampMS,
+		)
+		if resolveErr != nil {
+			return sqlite.MessageProjection{}, nil, resolveErr
+		}
+		if resolved != "" {
+			replyToRemoteID = &resolved
+		}
 	}
 	attachments := make([]sqlite.MessageAttachment, 0, len(event.Attachments))
 	for index, attachment := range event.Attachments {
