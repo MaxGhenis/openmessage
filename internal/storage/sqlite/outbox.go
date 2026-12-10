@@ -2459,7 +2459,7 @@ func (r *OutboxRepository) reconcilePendingPeerReceiptsBestEffort(
 	if r == nil || r.store == nil || r.store.db == nil || strings.TrimSpace(localMessageID) == "" {
 		return
 	}
-	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(busyTimeoutMS)*time.Millisecond)
 	defer cancel()
 	if nowMS <= 0 {
 		var err error

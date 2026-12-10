@@ -1875,4 +1875,55 @@ func TestMessageReceiptStatusMigrationAndRepositoryMethods(t *testing.T) {
 			t.Fatalf("remaining pending rows = (%d, %v), want 0", remaining, err)
 		}
 	})
+
+	t.Run("startup DrainPendingPeerReceipts drains more than one batch cleanly", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-direct", "acct")
+		mustExec(t, store.db, `
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-batch', 'acct', 'phone', '+15552223333', '+15552223333', 'Peer Batch', 0, '{}', ?, ?);
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct', 'conv-direct', 'id-peer-batch', 'member', 'Peer Batch', 1);
+		`, messageTestTimeMS, messageTestTimeMS)
+
+		const total = drainPendingBatchSize + 45
+		for i := 0; i < total; i++ {
+			remoteID := fmt.Sprintf("1700009%06d", i)
+			if i%3 != 0 {
+				if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+					MessageID:       "m-batch-" + remoteID,
+					ConversationID:  "conv-direct",
+					AccountID:       "acct",
+					RemoteMessageID: remoteID,
+					Direction:       MessageDirectionOutgoing,
+					Body:            "msg " + remoteID,
+					State:           MessageStateActive,
+					OccurredAtMS:    1700009000000 + int64(i),
+				}}); err != nil {
+					t.Fatalf("ImportMessage(%d): %v", i, err)
+				}
+			}
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       "acct",
+				RemoteMessageID: remoteID,
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%d): %v", i, err)
+			}
+		}
+
+		applied, err := repo.DrainPendingPeerReceipts(ctx)
+		wantApplied := total - ((total + 2) / 3)
+		if err != nil || applied != wantApplied {
+			t.Fatalf("DrainPendingPeerReceipts = (%d, %v), want (%d, nil)", applied, err, wantApplied)
+		}
+		var remaining int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts`).Scan(&remaining); err != nil || remaining != total-wantApplied {
+			t.Fatalf("remaining pending rows = (%d, %v), want %d", remaining, err, total-wantApplied)
+		}
+	})
 }

@@ -613,13 +613,14 @@ func signalMessageProtocolTimestamp(msg *db.Message) (int64, bool) {
 			}
 		}
 	}
-	if strings.HasPrefix(sourceID, "local:") && msg.TimestampMS > 0 {
-		if convID := strings.TrimSpace(msg.ConversationID); convID != "" && sourceID == v2keys.SignalLocalAlias(convID, msg.TimestampMS) {
+	if strings.HasPrefix(sourceID, "sent-local:") && msg.TimestampMS > 0 {
+		if convID := strings.TrimSpace(msg.ConversationID); convID != "" && sourceID == v2keys.SignalSentLocalAlias(convID, msg.TimestampMS) {
 			return msg.TimestampMS, true
 		}
 	}
 	if msg.TimestampMS > 0 &&
 		!strings.HasPrefix(sourceID, "local:") &&
+		!strings.HasPrefix(sourceID, "sent-local:") &&
 		!strings.HasPrefix(sourceID, "received:") &&
 		!strings.HasPrefix(sourceID, signalMissingEditSourcePrefix) &&
 		!strings.HasPrefix(msgID, "signal:local:") &&

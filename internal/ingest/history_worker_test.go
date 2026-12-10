@@ -24,6 +24,7 @@ package ingest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -80,6 +81,26 @@ type hwtHarness struct {
 	echoes    *i01EchoRecorder
 	running   bool
 	stop      func()
+	inspect   *sql.DB
+}
+
+func (h *hwtHarness) inspector(t *testing.T) *sql.DB {
+	t.Helper()
+	if h.inspect == nil {
+		database := i01OpenInspector(t, h.path)
+		database.SetMaxOpenConns(1)
+		h.inspect = database
+	}
+	return h.inspect
+}
+
+func (h *hwtHarness) queryInt64(t *testing.T, query string, args ...any) int64 {
+	t.Helper()
+	var n int64
+	if err := h.inspector(t).QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatalf("queryInt64(%q): %v", query, err)
+	}
+	return n
 }
 
 // hwtRegistrations is the production Google decoder pair (cmd/v2stack.go):
@@ -114,10 +135,7 @@ func newHWTHarness(t *testing.T, run bool) *hwtHarness {
 func openHWTHarness(t *testing.T, dir string, run bool) *hwtHarness {
 	t.Helper()
 	path := filepath.Join(dir, "store.sqlite3")
-	store, err := sqlite.Open(path)
-	if err != nil {
-		t.Fatalf("sqlite.Open(): %v", err)
-	}
+	store := openCachedV2TestStore(t, path)
 	i01SeedAccount(t, store)
 	clock := &googleEchoClock{now: hwtStart}
 	messages, err := sqlite.NewMessageRepository(store, clock.Now)
@@ -178,6 +196,10 @@ func openHWTHarness(t *testing.T, dir string, run bool) *hwtHarness {
 				case <-time.After(5 * time.Second):
 					t.Error("Worker.Run() did not stop after cancellation")
 				}
+			}
+			if harness.inspect != nil {
+				_ = harness.inspect.Close()
+				harness.inspect = nil
 			}
 			if err := store.Close(); err != nil {
 				t.Errorf("close store: %v", err)
@@ -322,9 +344,7 @@ func (h *hwtHarness) peers(t *testing.T, conversationID string) []string {
 
 func (h *hwtHarness) exec(t *testing.T, query string, args ...any) {
 	t.Helper()
-	database := i01OpenInspector(t, h.path)
-	defer database.Close()
-	if _, err := database.Exec(query, args...); err != nil {
+	if _, err := h.inspector(t).Exec(query, args...); err != nil {
 		t.Fatalf("exec %q: %v", query, err)
 	}
 }
@@ -333,14 +353,14 @@ func (h *hwtHarness) exec(t *testing.T, query string, args ...any) {
 // before/after comparisons.
 func (h *hwtHarness) rows(t *testing.T, query string, args ...any) []string {
 	t.Helper()
-	_, dumps := hwtQueryRows(t, h.path, query, args...)
+	_, dumps := hwtQueryRowsDB(t, h.inspector(t), query, args...)
 	return dumps
 }
 
 // rowsByKey renders query's rows keyed by the first column.
 func (h *hwtHarness) rowsByKey(t *testing.T, query string, args ...any) map[string]string {
 	t.Helper()
-	keys, dumps := hwtQueryRows(t, h.path, query, args...)
+	keys, dumps := hwtQueryRowsDB(t, h.inspector(t), query, args...)
 	byKey := make(map[string]string, len(keys))
 	for index, key := range keys {
 		if _, duplicate := byKey[key]; duplicate {
@@ -351,10 +371,8 @@ func (h *hwtHarness) rowsByKey(t *testing.T, query string, args ...any) map[stri
 	return byKey
 }
 
-func hwtQueryRows(t *testing.T, path, query string, args ...any) (keys []string, dumps []string) {
+func hwtQueryRowsDB(t *testing.T, database *sql.DB, query string, args ...any) (keys []string, dumps []string) {
 	t.Helper()
-	database := i01OpenInspector(t, path)
-	defer database.Close()
 	rows, err := database.Query(query, args...)
 	if err != nil {
 		t.Fatalf("query %q: %v", query, err)
@@ -1425,8 +1443,8 @@ const (
 var (
 	hwtPropRosters     = [][]string{{hwtKarl, hwtShoshana}, {hwtShoshana, hwtAda}, {hwtKarl, hwtAda}}
 	hwtPropStaleRoster = []string{hwtAda, hwtBea}
-	hwtPropReactors = []string{hwtKarl, hwtShoshana, hwtAda}
-	hwtPropEmoji    = []string{"👍", "❤️", "😂"}
+	hwtPropReactors    = []string{hwtKarl, hwtShoshana, hwtAda}
+	hwtPropEmoji       = []string{"👍", "❤️", "😂"}
 )
 
 type hwtPropReaction struct{ Emoji, Actor string }
@@ -1817,7 +1835,7 @@ func hwtPropCheck(t *testing.T, u hwtPropUniverse) error {
 	for index, version := range expected {
 		message := u.Messages[index]
 		wire := u.Conversations[message.Conversation].Wire
-		if got := i01QueryInt64(t, h.path, `SELECT COUNT(*) FROM messages WHERE remote_message_id = ?`, message.ID); got != 1 {
+		if got := h.queryInt64(t, `SELECT COUNT(*) FROM messages WHERE remote_message_id = ?`, message.ID); got != 1 {
 			fail("rows for %s = %d, want 1", message.ID, got)
 			continue
 		}
@@ -1977,14 +1995,30 @@ func (h *hwtHarness) thread(t *testing.T, byWire map[string]string, wire string)
 // pre-existing row (I3), inserts each new insertable ID exactly once with its
 // first history version, and a repeated catch-up changes nothing (I2).
 func TestHistoryWorkerPropertyInsertOnlyAndIdempotent(t *testing.T) {
-	property := func(universe hwtPropUniverse) bool {
-		if err := hwtPropCheck(t, universe); err != nil {
-			t.Logf("counterexample %+v:\n%v", universe, err)
-			return false
+	rng := rand.New(rand.NewSource(20261008))
+	const total = 40
+	universes := make([]hwtPropUniverse, total)
+	typ := reflect.TypeOf(hwtPropUniverse{})
+	for i := range universes {
+		val, ok := quick.Value(typ, rng)
+		if !ok {
+			t.Fatal("quick.Value(hwtPropUniverse) failed")
 		}
-		return true
+		universes[i] = val.Interface().(hwtPropUniverse)
 	}
-	if err := quick.Check(property, &quick.Config{MaxCount: 40, Rand: rand.New(rand.NewSource(20261008))}); err != nil {
-		t.Fatal(err)
-	}
+	const shards = 4
+	t.Run("shards", func(t *testing.T) {
+		for shard := 0; shard < shards; shard++ {
+			shard := shard
+			t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
+				t.Parallel()
+				for i := shard; i < len(universes); i += shards {
+					universe := universes[i]
+					if err := hwtPropCheck(t, universe); err != nil {
+						t.Fatalf("case %d counterexample %+v:\n%v", i, universe, err)
+					}
+				}
+			})
+		}
+	})
 }

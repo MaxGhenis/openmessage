@@ -1185,31 +1185,13 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 		return nil, errors.New("signal message body is required")
 	}
 
-	account, timestampMS, parseFailedAfterSend, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
-	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
+	account, timestampMS, err := b.sendTextRequestWithAccount(conversationID, body, ReplyTarget{RemoteID: replyToID})
 	if err != nil {
-		if !parseFailedAfterSend {
-			return nil, err
-		}
-		b.logger.Warn().Err(err).Str("conversation_id", conversationID).Msg("Signal text send succeeded without parseable JSON timestamp; falling back to local placeholder ID")
-		fallbackTS := now().UnixMilli()
-		localID := localOutgoingMessageID(conversationID, fallbackTS, body)
-		return &db.Message{
-			MessageID:      localID,
-			ConversationID: conversationID,
-			SenderName:     senderName,
-			SenderNumber:   account,
-			Body:           body,
-			TimestampMS:    fallbackTS,
-			Status:         "sent",
-			IsFromMe:       true,
-			ReplyToID:      strings.TrimSpace(replyToID),
-			SourcePlatform: "signal",
-			SourceID:       "local-pending:" + strings.TrimPrefix(localID, "signal:local:"),
-		}, nil
+		return nil, err
 	}
 
 	remoteID := strconv.FormatInt(timestampMS, 10)
+	senderName := firstNonEmpty(os.Getenv("OPENMESSAGES_MY_NAME"), "Me")
 	msg := &db.Message{
 		MessageID:      "signal:" + remoteID,
 		ConversationID: conversationID,
@@ -1233,39 +1215,39 @@ func (b *Bridge) SendText(conversationID, body, replyToID string) (*db.Message, 
 // metadata until reconciliation can make uncertain retries safe. A zero reply
 // sends no quote.
 func (b *Bridge) SendTextRequest(conversationID, body string, reply ReplyTarget) (timestampMS int64, err error) {
-	_, timestampMS, _, err = b.sendTextRequestWithAccount(conversationID, body, reply)
+	_, timestampMS, err = b.sendTextRequestWithAccount(conversationID, body, reply)
 	return timestampMS, err
 }
 
-func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, parseFailedAfterSend bool, err error) {
+func (b *Bridge) sendTextRequestWithAccount(conversationID, body string, reply ReplyTarget) (account string, timestampMS int64, err error) {
 	body = strings.TrimSpace(body)
 	if body == "" {
-		return "", 0, false, errors.New("signal message body is required")
+		return "", 0, errors.New("signal message body is required")
 	}
 
 	account, err = b.usableAccount()
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, err
 	}
 	target, isGroup, err := parseConversationTarget(conversationID)
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, err
 	}
 
 	params := map[string]any{"account": account, "message": body}
 	quoteSpec, err := b.replyQuoteSpec(reply, account)
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, err
 	}
 	applyQuoteRPCParams(params, quoteSpec)
 	signalRecipientParams(params, target, isGroup)
 
-	timestampMS, recipients, parseFailedAfterSend, err := b.callDaemonSendDetailed("send Signal message", "parse Signal text send result", params)
+	timestampMS, recipients, err := b.callDaemonSendDetailed("send Signal message", "parse Signal text send result", params)
 	if err != nil {
-		return account, 0, parseFailedAfterSend, err
+		return account, 0, err
 	}
 	b.recordSendResultRoster(timestampMS, isGroup, target, conversationID, account, recipients)
-	return account, timestampMS, false, nil
+	return account, timestampMS, nil
 }
 
 var errSignalDaemonNotRunning = errors.New("signal daemon is not running")
@@ -1316,14 +1298,14 @@ func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) err
 }
 
 func (b *Bridge) callDaemonSend(sendOp, parseOp string, params map[string]any) (int64, error) {
-	timestampMS, _, _, err := b.callDaemonSendDetailed(sendOp, parseOp, params)
+	timestampMS, _, err := b.callDaemonSendDetailed(sendOp, parseOp, params)
 	return timestampMS, err
 }
 
-func (b *Bridge) callDaemonSendDetailed(sendOp, parseOp string, params map[string]any) (int64, []string, bool, error) {
+func (b *Bridge) callDaemonSendDetailed(sendOp, parseOp string, params map[string]any) (int64, []string, error) {
 	result, errData, commandErr, timedOut := b.callDaemon(sendTimeout, "send", params)
 	if errors.Is(commandErr, errSignalDaemonNotRunning) || isDaemonPreWriteError(commandErr) {
-		return 0, nil, false, commandNotDispatchedError(sendOp, commandErr, errData)
+		return 0, nil, commandNotDispatchedError(sendOp, commandErr, errData)
 	}
 	output := []byte(result)
 	if commandErr != nil {
@@ -1334,34 +1316,33 @@ func (b *Bridge) callDaemonSendDetailed(sendOp, parseOp string, params map[strin
 
 func classifySignalSendResult(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, error) {
 	var b *Bridge
-	timestampMS, _, _, err := b.classifySignalSendResultDetails(sendOp, parseOp, output, commandErr, timedOut)
+	timestampMS, _, err := b.classifySignalSendResultDetails(sendOp, parseOp, output, commandErr, timedOut)
 	return timestampMS, err
 }
 
-func (b *Bridge) classifySignalSendResultDetails(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, []string, bool, error) {
+func (b *Bridge) classifySignalSendResultDetails(sendOp, parseOp string, output []byte, commandErr error, timedOut bool) (int64, []string, error) {
 	timestampMS, recipients, resultErr := b.parseSignalSendResultDetails(output)
 	if commandErr != nil {
 		if isDaemonPreWriteError(commandErr) ||
 			(!timedOut && (signalSendConfirmedNotDispatched(resultErr) || isDaemonPreDispatchRPCError(commandErr))) {
-			return 0, nil, false, commandNotDispatchedError(
+			return 0, nil, commandNotDispatchedError(
 				sendOp,
 				errors.Join(commandErr, resultErr),
 				output,
 			)
 		}
-		return 0, nil, false, commandError(sendOp, commandErr, output)
+		return 0, nil, commandError(sendOp, commandErr, output)
 	}
 	if resultErr != nil {
 		if signalSendConfirmedNotDispatched(resultErr) {
-			return 0, nil, false, commandNotDispatchedError(sendOp, resultErr, output)
+			return 0, nil, commandNotDispatchedError(sendOp, resultErr, output)
 		}
 		var partial *signalSendRecipientResultsError
 		if !errors.As(resultErr, &partial) || partial.allRecipientsFailed || timestampMS <= 0 {
-			parseFailed := !errors.As(resultErr, &partial) || timestampMS <= 0
-			return 0, nil, parseFailed, commandError(parseOp, resultErr, output)
+			return 0, nil, commandError(parseOp, resultErr, output)
 		}
 	}
-	return timestampMS, recipients, false, nil
+	return timestampMS, recipients, nil
 }
 
 // SendEditRequest edits an existing Signal message via the Signal daemon
@@ -1566,7 +1547,7 @@ func (b *Bridge) sendMediaRequest(
 	applyQuoteRPCParams(params, quoteSpec)
 	signalRecipientParams(params, target, isGroup)
 
-	timestampMS, recipients, _, err := b.callDaemonSendDetailed("send Signal media", "parse Signal media send result", params)
+	timestampMS, recipients, err := b.callDaemonSendDetailed("send Signal media", "parse Signal media send result", params)
 	if err != nil {
 		return result, err
 	}
@@ -3183,9 +3164,8 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 				}
 			}
 			if collision {
-				alias := v2keys.SignalLocalAlias(conversationID, timestamp)
-				messageID = "signal:" + alias
-				sourceID = alias
+				messageID = "signal:" + v2keys.SignalLocalAlias(conversationID, timestamp)
+				sourceID = v2keys.SignalSentLocalAlias(conversationID, timestamp)
 			} else {
 				messageID = canonicalID
 				sourceID = tsStr
@@ -3196,10 +3176,10 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			if replyToID == "" {
 				replyToID = existingMsg.ReplyToID
 			}
-			alias := v2keys.SignalLocalAlias(conversationID, timestamp)
+			alias := v2keys.SignalSentLocalAlias(conversationID, timestamp)
 			if holder, err := b.store.GetMessageByPlatformSourceID("signal", alias); err == nil && (holder == nil || holder.MessageID == existingMsg.MessageID) {
 				sourceID = alias
-			} else if existingSource := strings.TrimSpace(existingMsg.SourceID); existingSource != "" && existingSource != tsStr && !strings.HasPrefix(existingSource, "sent:") {
+			} else if existingSource := strings.TrimSpace(existingMsg.SourceID); existingSource != "" && existingSource != tsStr && !strings.HasPrefix(existingSource, "sent:") && !strings.HasPrefix(existingSource, "sent-local:") {
 				sourceID = existingSource
 			} else {
 				sourceID = strings.TrimPrefix(existingMsg.MessageID, "signal:")
@@ -4587,17 +4567,22 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 	tsStr := ""
 	canonicalID := ""
 	alias := ""
+	sentAlias := ""
 	if timestamp > 0 {
 		tsStr = strconv.FormatInt(timestamp, 10)
 		canonicalID = "signal:" + tsStr
 		alias = v2keys.SignalLocalAlias(conversationID, timestamp)
+		sentAlias = v2keys.SignalSentLocalAlias(conversationID, timestamp)
 		if msg, err := b.store.GetMessageByID(canonicalID); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
 			return msg
 		}
 		if msg, err := b.store.GetMessageByPlatformSourceID("signal", tsStr); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
 			return msg
 		}
-		if msg, err := b.store.GetMessageByPlatformSourceID("signal", alias); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
+		if msg, err := b.store.GetMessageByPlatformSourceID("signal", sentAlias); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID {
+			return msg
+		}
+		if msg, err := b.store.GetMessageByPlatformSourceID("signal", alias); err == nil && msg != nil && msg.IsFromMe && msg.SourcePlatform == "signal" && msg.ConversationID == conversationID && (body == "" || strings.TrimSpace(msg.Body) == strings.TrimSpace(body)) {
 			return msg
 		}
 	}
@@ -4611,7 +4596,8 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 			if msg == nil || !msg.IsFromMe || msg.SourcePlatform != "signal" {
 				continue
 			}
-			if msg.MessageID == canonicalID || strings.TrimSpace(msg.SourceID) == tsStr || (alias != "" && strings.TrimSpace(msg.SourceID) == alias) {
+			src := strings.TrimSpace(msg.SourceID)
+			if msg.MessageID == canonicalID || src == tsStr || (sentAlias != "" && src == sentAlias) || (alias != "" && src == alias && (body == "" || strings.TrimSpace(msg.Body) == strings.TrimSpace(body))) {
 				return msg
 			}
 		}
@@ -4633,6 +4619,7 @@ func (b *Bridge) matchLocalOutgoingMessage(conversationID, body string, timestam
 		src := strings.TrimSpace(msg.SourceID)
 		if isAllASCIIUintDigits(src) ||
 			strings.HasPrefix(src, "sent:") ||
+			strings.HasPrefix(src, "sent-local:") ||
 			strings.HasPrefix(src, "received:") ||
 			(msg.TimestampMS > 0 && src == v2keys.SignalLocalAlias(msg.ConversationID, msg.TimestampMS)) {
 			// Already reconciled or imported with a deterministic timestamp identity;

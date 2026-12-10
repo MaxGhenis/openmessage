@@ -5,9 +5,12 @@ import (
 	"math/rand"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/quick"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // searchIndexEntries returns every (message_id, body) pair currently indexed
@@ -349,6 +352,134 @@ func TestSignalDuplicateWouldBeDroppedAgreesWithTheCleanup(t *testing.T) {
 		cases = 400
 	}
 	if err := quick.Check(property, &quick.Config{MaxCount: cases, Rand: rand.New(rand.NewSource(1103))}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSignalDuplicateWouldBeDroppedAgreesWithCleanupForMediaAndAliases(t *testing.T) {
+	store := newTestStore(t)
+	aliasConv := indexOpConvs[0]
+	const ts = int64(1000)
+	aliasIDs := []string{
+		"signal:1000",
+		"signal:" + v2keys.SignalLocalAlias(aliasConv, ts),
+		"signal:local:other",
+		"signal:local:zz",
+	}
+	aliasSources := []string{
+		"1000",
+		v2keys.SignalLocalAlias(aliasConv, ts),
+		v2keys.SignalSentLocalAlias(aliasConv, ts),
+		"sent:1000",
+		"received:other",
+		"",
+	}
+	aliasMedia := []string{"", "signallocal:photoA", "signalatt:photoB"}
+	type aliasOp struct {
+		ID, Src, Body, Media, React int
+		FromMe, Edited              bool
+	}
+	type aliasCase struct {
+		Stored    []aliasOp
+		Candidate aliasOp
+	}
+	build := func(op aliasOp, idOffset int) *Message {
+		id := aliasIDs[(op.ID+idOffset)%len(aliasIDs)]
+		src := aliasSources[op.Src%len(aliasSources)]
+		if strings.HasPrefix(id, "signal:local:") && src == "1000" {
+			src = v2keys.SignalLocalAlias(aliasConv, ts)
+		}
+		if op.FromMe && src == "received:other" {
+			src = ""
+		} else if !op.FromMe && (strings.HasPrefix(src, "sent:") || strings.HasPrefix(src, "sent-local:")) {
+			src = ""
+		}
+		return &Message{
+			MessageID:      id,
+			ConversationID: aliasConv,
+			SenderNumber:   indexOpSenders[op.ID%len(indexOpSenders)],
+			Body:           duplicateBodies[op.Body%len(duplicateBodies)],
+			MediaID:        aliasMedia[op.Media%len(aliasMedia)],
+			TimestampMS:    ts,
+			Reactions:      duplicateReactions[op.React%len(duplicateReactions)],
+			IsFromMe:       op.FromMe,
+			SourcePlatform: "signal",
+			SourceID:       src,
+			Edited:         op.Edited,
+		}
+	}
+	genOp := func(r *rand.Rand) aliasOp {
+		return aliasOp{
+			ID: r.Intn(len(aliasIDs)), Src: r.Intn(len(aliasSources)),
+			Body: r.Intn(len(duplicateBodies)), Media: r.Intn(len(aliasMedia)),
+			React: r.Intn(len(duplicateReactions)), FromMe: r.Intn(4) != 0, Edited: r.Intn(2) == 1,
+		}
+	}
+	property := func(seed int64) bool {
+		r := rand.New(rand.NewSource(seed))
+		c := aliasCase{Stored: make([]aliasOp, 1+r.Intn(5)), Candidate: genOp(r)}
+		for i := range c.Stored {
+			c.Stored[i] = genOp(r)
+		}
+		tx, err := store.db.Begin()
+		if err != nil {
+			t.Fatalf("Begin(): %v", err)
+		}
+		if _, err := store.deleteMessages(tx, "1 = 1"); err != nil {
+			tx.Rollback()
+			t.Fatalf("empty the store: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit(): %v", err)
+		}
+		usedSrc := map[string]string{}
+		for _, op := range c.Stored {
+			msg := build(op, 0)
+			if msg.SourceID != "" {
+				if prevID, ok := usedSrc[msg.SourceID]; ok && prevID != msg.MessageID {
+					msg.SourceID = ""
+				} else {
+					usedSrc[msg.SourceID] = msg.MessageID
+				}
+			}
+			if err := store.UpsertMessage(msg); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+		candidate := build(c.Candidate, 1)
+		if existing, err := store.GetMessageByID(candidate.MessageID); err != nil || existing != nil {
+			return true
+		}
+		if candidate.SourceID != "" {
+			if existingSrc, err := store.GetMessageByPlatformSourceID("signal", candidate.SourceID); err != nil || existingSrc != nil {
+				return true
+			}
+		}
+		predicted, err := store.SignalDuplicateWouldBeDropped(candidate)
+		if err != nil {
+			t.Fatalf("SignalDuplicateWouldBeDropped(): %v", err)
+		}
+		if err := store.UpsertMessage(candidate); err != nil {
+			t.Fatalf("UpsertMessage(candidate): %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(): %v", err)
+		}
+		kept, err := store.GetMessageByID(candidate.MessageID)
+		if err != nil {
+			t.Fatalf("GetMessageByID(candidate): %v", err)
+		}
+		if predicted != (kept == nil) {
+			t.Logf("seed %d candidate %+v: predicted dropped=%v, cleanup kept=%v", seed, candidate, predicted, kept != nil)
+			return false
+		}
+		return true
+	}
+	cases := 300
+	if raceDetectorEnabled {
+		cases = 80
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: cases, Rand: rand.New(rand.NewSource(1107))}); err != nil {
 		t.Fatal(err)
 	}
 }

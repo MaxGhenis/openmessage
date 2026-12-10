@@ -16,6 +16,7 @@ const (
 	pendingPeerReceiptTTLMS     = int64(24 * time.Hour / time.Millisecond)
 	maxPendingPeerReceipts      = 512
 	maxTotalPendingPeerReceipts = 4096
+	drainPendingBatchSize       = 256
 )
 
 // PendingPeerReceipt is an unmatched peer delivery/read receipt persisted so
@@ -211,63 +212,111 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 	if err != nil {
 		return 0, err
 	}
-	tx, err := r.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("drain pending peer receipts: begin transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := r.store.db.ExecContext(ctx, `
 		DELETE FROM pending_peer_receipts
 		WHERE created_at_ms < ?
 	`, nowMS-pendingPeerReceiptTTLMS); err != nil {
 		return 0, fmt.Errorf("prune expired pending peer receipts: %w", err)
 	}
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms
-		FROM pending_peer_receipts
-		ORDER BY created_at_ms ASC, updated_at_ms ASC, remote_message_id ASC
-		LIMIT ?
-	`, maxTotalPendingPeerReceipts)
-	if err != nil {
-		return 0, fmt.Errorf("list pending peer receipts for startup drain: %w", err)
-	}
-	pendingList, err := collectRows(rows, func(row rowScanner) (PendingPeerReceipt, error) {
-		var p PendingPeerReceipt
-		err := row.Scan(
-			&p.AccountID,
-			&p.RemoteMessageID,
-			&p.ActorRaw,
-			&p.RemoteConversationID,
-			&p.ReceiptStatus,
-			&p.CreatedAtMS,
-			&p.UpdatedAtMS,
-		)
-		return p, err
-	})
-	if err != nil {
-		return 0, fmt.Errorf("scan pending peer receipts for startup drain: %w", err)
-	}
-
 	applied := 0
-	for _, pending := range pendingList {
-		upgraded, _, drop, applyErr := applyPeerReceiptTx(ctx, tx, pending)
-		if applyErr != nil {
-			return applied, applyErr
+	scanned := 0
+	var (
+		hasCursor    bool
+		lastCreated  int64
+		lastUpdated  int64
+		lastRemoteID string
+		lastActorRaw string
+	)
+	for scanned < maxTotalPendingPeerReceipts {
+		limit := drainPendingBatchSize
+		if remaining := maxTotalPendingPeerReceipts - scanned; remaining < limit {
+			limit = remaining
 		}
-		if drop {
-			if err := deletePendingPeerReceiptExec(ctx, tx, pending.AccountID, pending.RemoteMessageID, pending.ActorRaw); err != nil {
-				return applied, err
+
+		tx, err := r.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return applied, fmt.Errorf("drain pending peer receipts: begin transaction: %w", err)
+		}
+
+		var rows *sql.Rows
+		if !hasCursor {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms
+				FROM pending_peer_receipts
+				ORDER BY created_at_ms ASC, updated_at_ms ASC, remote_message_id ASC, actor_raw ASC
+				LIMIT ?
+			`, limit)
+		} else {
+			rows, err = tx.QueryContext(ctx, `
+				SELECT account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms
+				FROM pending_peer_receipts
+				WHERE (created_at_ms > ?)
+				   OR (created_at_ms = ? AND updated_at_ms > ?)
+				   OR (created_at_ms = ? AND updated_at_ms = ? AND remote_message_id > ?)
+				   OR (created_at_ms = ? AND updated_at_ms = ? AND remote_message_id = ? AND actor_raw > ?)
+				ORDER BY created_at_ms ASC, updated_at_ms ASC, remote_message_id ASC, actor_raw ASC
+				LIMIT ?
+			`, lastCreated, lastCreated, lastUpdated, lastCreated, lastUpdated, lastRemoteID, lastCreated, lastUpdated, lastRemoteID, lastActorRaw, limit)
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return applied, fmt.Errorf("list pending peer receipts for startup drain: %w", err)
+		}
+		pendingList, err := collectRows(rows, func(row rowScanner) (PendingPeerReceipt, error) {
+			var p PendingPeerReceipt
+			err := row.Scan(
+				&p.AccountID,
+				&p.RemoteMessageID,
+				&p.ActorRaw,
+				&p.RemoteConversationID,
+				&p.ReceiptStatus,
+				&p.CreatedAtMS,
+				&p.UpdatedAtMS,
+			)
+			return p, err
+		})
+		if err != nil {
+			_ = tx.Rollback()
+			return applied, fmt.Errorf("scan pending peer receipts for startup drain: %w", err)
+		}
+		if len(pendingList) == 0 {
+			_ = tx.Rollback()
+			break
+		}
+
+		batchApplied := 0
+		for _, pending := range pendingList {
+			upgraded, _, drop, applyErr := applyPeerReceiptTx(ctx, tx, pending)
+			if applyErr != nil {
+				_ = tx.Rollback()
+				return applied, applyErr
+			}
+			if drop {
+				if err := deletePendingPeerReceiptExec(ctx, tx, pending.AccountID, pending.RemoteMessageID, pending.ActorRaw); err != nil {
+					_ = tx.Rollback()
+					return applied, err
+				}
+			}
+			if upgraded {
+				batchApplied++
 			}
 		}
-		if upgraded {
-			applied++
-		}
-	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("drain pending peer receipts: commit: %w", err)
+		if err := tx.Commit(); err != nil {
+			return applied, fmt.Errorf("drain pending peer receipts: commit: %w", err)
+		}
+		applied += batchApplied
+		scanned += len(pendingList)
+		last := pendingList[len(pendingList)-1]
+		hasCursor = true
+		lastCreated = last.CreatedAtMS
+		lastUpdated = last.UpdatedAtMS
+		lastRemoteID = last.RemoteMessageID
+		lastActorRaw = last.ActorRaw
+		if len(pendingList) < limit {
+			break
+		}
 	}
 	return applied, nil
 }

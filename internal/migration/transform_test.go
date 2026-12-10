@@ -1207,6 +1207,11 @@ func TestTransformPreservesLegacyReceiptStatusAndSentSourcePrefix(t *testing.T) 
 			Body: "canceled send", TimestampMS: 1700000107000, Status: "CANCELED", IsFromMe: true,
 			SourcePlatform: "signal", SourceID: "1700000107000",
 		},
+		{
+			MessageID: "signal:" + v2keys.SignalLocalAlias(convID, 1700000108000), ConversationID: convID, SenderNumber: "+16505550100",
+			Body: "sent-local confirmed", TimestampMS: 1700000108000, Status: "delivered", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: v2keys.SignalSentLocalAlias(convID, 1700000108000),
+		},
 	} {
 		mustNoError(t, store.UpsertMessage(m))
 	}
@@ -1240,6 +1245,7 @@ func TestTransformPreservesLegacyReceiptStatusAndSentSourcePrefix(t *testing.T) 
 	check("1700000105000", "")
 	check("1700000106000", "")
 	check("1700000107000", "failed")
+	check("1700000108000", "delivered")
 }
 
 func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testing.T) {

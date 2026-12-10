@@ -2,9 +2,11 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 const signalDedupeSenderExpr = `CASE WHEN is_from_me = 1 THEN '' ELSE sender_number END`
@@ -21,7 +23,7 @@ END`
 
 const signalDedupePriorityExpr = `CASE
 	WHEN is_from_me = 1 AND message_id = 'signal:' || CAST((` + signalDedupeWireTSExpr + `) AS TEXT) THEN 0
-	WHEN is_from_me = 1 AND (substr(message_id, 1, 13) = 'signal:local:' OR substr(source_id, 1, 6) = 'local:' OR substr(source_id, 1, 5) = 'sent:') THEN 2
+	WHEN is_from_me = 1 AND (substr(message_id, 1, 13) = 'signal:local:' OR substr(source_id, 1, 6) = 'local:' OR substr(source_id, 1, 5) = 'sent:' OR substr(source_id, 1, 11) = 'sent-local:') THEN 2
 	ELSE 1
 END`
 
@@ -344,12 +346,7 @@ func collectSignalDedupePreservations(tx *sql.Tx) (signalDedupePreservations, er
 			st.bestTranscribedAt = transcribedAt
 			st.bestTranscriptModel = transcriptModel
 		} else {
-			trimmedCandidateSource := strings.TrimSpace(sourceID)
-			isUnanchoredLocalAlias := key.fromMe &&
-				(strings.HasPrefix(msgID, "signal:local:") || strings.HasPrefix(trimmedCandidateSource, "local:")) &&
-				!isAllDigits(trimmedCandidateSource) &&
-				!(strings.HasPrefix(trimmedCandidateSource, "sent:") && isAllDigits(strings.TrimPrefix(trimmedCandidateSource, "sent:")))
-			if isUnanchoredLocalAlias && !signalLocalPromotionCompatible(body, mediaID, st.winnerBody, st.winnerMediaID) {
+			if isSignalUnanchoredLocalAlias(key.fromMe, msgID, sourceID, key.convID, key.ts) && !signalLocalPromotionCompatible(body, mediaID, st.winnerBody, st.winnerMediaID) {
 				// Leave incompatible pre-PR Desktop outgoing rows (keyed at received_at == ts)
 				// intact instead of folding or deleting them under another send at ts.
 				continue
@@ -492,6 +489,26 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+func isSignalUnanchoredLocalAlias(fromMe bool, msgID, sourceID, convID string, wireTS int64) bool {
+	if !fromMe {
+		return false
+	}
+	trimmed := strings.TrimSpace(sourceID)
+	if !strings.HasPrefix(msgID, "signal:local:") && !strings.HasPrefix(trimmed, "local:") {
+		return false
+	}
+	if isAllDigits(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "sent:") && isAllDigits(strings.TrimPrefix(trimmed, "sent:")) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "sent-local:") && convID != "" && trimmed == v2keys.SignalSentLocalAlias(convID, wireTS) {
+		return false
+	}
+	return true
+}
+
 func signalDedupeCandidateKeys(m *Message) (partSender string, wireTS int64, priority int) {
 	if m == nil {
 		return "", 0, 1
@@ -525,7 +542,7 @@ func signalDedupeCandidateKeys(m *Message) (partSender string, wireTS int64, pri
 	switch {
 	case m.IsFromMe && wireTS > 0 && m.MessageID == "signal:"+strconv.FormatInt(wireTS, 10):
 		priority = 0
-	case m.IsFromMe && (strings.HasPrefix(m.MessageID, "signal:local:") || strings.HasPrefix(m.SourceID, "local:") || strings.HasPrefix(m.SourceID, "sent:")):
+	case m.IsFromMe && (strings.HasPrefix(m.MessageID, "signal:local:") || strings.HasPrefix(m.SourceID, "local:") || strings.HasPrefix(m.SourceID, "sent:") || strings.HasPrefix(m.SourceID, "sent-local:")):
 		priority = 2
 	default:
 		priority = 1
@@ -554,44 +571,53 @@ func (s *Store) SignalDuplicateWouldBeDropped(m *Message) (bool, error) {
 	if m.Edited {
 		editedInt = 1
 	}
-	var dropped bool
+	var winnerBody, winnerMediaID string
 	err := s.db.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1 FROM messages
-			WHERE source_platform = 'signal'
-			  AND timestamp_ms > 0
-			  AND conversation_id = ?
-			  AND is_from_me = ?
-			  AND (`+signalDedupeSenderExpr+`) = ?
-			  AND (`+signalDedupeWireTSExpr+`) = ?
-			  AND message_id != ?
-			  AND (
-				(`+signalDedupePriorityExpr+`) < ?
-				OR (
-					(`+signalDedupePriorityExpr+`) = ?
-					AND (
-						(edited != 0) > ?
-						OR (
-							(edited != 0) = ?
-							AND (
-								length(reactions) > length(?)
-								OR (length(reactions) = length(?)
-									AND (length(body) > length(?)
-										OR (length(body) = length(?) AND message_id < ?)))
-							)
+		SELECT body, media_id FROM messages
+		WHERE source_platform = 'signal'
+		  AND timestamp_ms > 0
+		  AND conversation_id = ?
+		  AND is_from_me = ?
+		  AND (`+signalDedupeSenderExpr+`) = ?
+		  AND (`+signalDedupeWireTSExpr+`) = ?
+		  AND message_id != ?
+		  AND (
+			(`+signalDedupePriorityExpr+`) < ?
+			OR (
+				(`+signalDedupePriorityExpr+`) = ?
+				AND (
+					(edited != 0) > ?
+					OR (
+						(edited != 0) = ?
+						AND (
+							length(reactions) > length(?)
+							OR (length(reactions) = length(?)
+								AND (length(body) > length(?)
+									OR (length(body) = length(?) AND message_id < ?)))
 						)
 					)
 				)
-			  )
-		)`,
+			)
+		  )
+		ORDER BY (`+signalDedupePriorityExpr+`) ASC, (edited != 0) DESC, length(reactions) DESC, length(body) DESC, message_id ASC
+		LIMIT 1`,
 		m.ConversationID, m.IsFromMe, partSender, wireTS,
 		m.MessageID,
 		priority, priority,
 		editedInt, editedInt,
 		m.Reactions, m.Reactions,
 		m.Body, m.Body, m.MessageID,
-	).Scan(&dropped)
-	return dropped, err
+	).Scan(&winnerBody, &winnerMediaID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if isSignalUnanchoredLocalAlias(m.IsFromMe, m.MessageID, m.SourceID, m.ConversationID, wireTS) {
+		return signalLocalPromotionCompatible(m.Body, m.MediaID, winnerBody, winnerMediaID), nil
+	}
+	return true, nil
 }
 
 // SignalReplyReadGraceMS guards against simultaneous-send races or minor clock
@@ -631,6 +657,7 @@ const signalProtocolSentTSExpr = `CASE
 	WHEN source_id != '' AND source_id NOT GLOB '*[^0-9]*' AND CAST(source_id AS INTEGER) > 0 THEN CAST(source_id AS INTEGER)
 	WHEN substr(source_id, 1, 5) = 'sent:' AND substr(source_id, 6) != '' AND substr(source_id, 6) NOT GLOB '*[^0-9]*' AND CAST(substr(source_id, 6) AS INTEGER) > 0 THEN CAST(substr(source_id, 6) AS INTEGER)
 	WHEN substr(message_id, 1, 7) = 'signal:' AND substr(message_id, 8) != '' AND substr(message_id, 8) NOT GLOB '*[^0-9]*' AND CAST(substr(message_id, 8) AS INTEGER) > 0 THEN CAST(substr(message_id, 8) AS INTEGER)
+	WHEN substr(source_id, 1, 11) = 'sent-local:' AND timestamp_ms > 0 THEN timestamp_ms
 	WHEN substr(message_id, 1, 13) = 'signal:local:' OR substr(source_id, 1, 6) = 'local:'
 	  OR substr(source_id, 1, 9) = 'received:' OR substr(message_id, 1, 16) = 'signal:received:'
 	  OR substr(source_id, 1, 13) = 'missing-edit:' OR substr(message_id, 1, 20) = 'signal:missing-edit:'
@@ -688,86 +715,4 @@ func SignalStatusRank(status string) int {
 // ShouldUpgradeSignalStatus reports whether next strictly advances current.
 func ShouldUpgradeSignalStatus(current, next string) bool {
 	return SignalStatusRank(next) > SignalStatusRank(current)
-}
-
-// backfillSignalReadByReplies upgrades historical 1:1 outgoing Signal messages
-// to "read" once per database that contains Signal rows, when a later incoming
-// message from the recipient already exists.
-func (s *Store) backfillSignalReadByReplies() error {
-	if _, err := s.db.Exec(`
-		CREATE TABLE IF NOT EXISTS db_migrations (
-			name TEXT PRIMARY KEY,
-			applied_at INTEGER NOT NULL DEFAULT 0
-		)
-	`); err != nil {
-		return err
-	}
-	const migrationName = "signal_read_by_replies_v1"
-	var alreadyApplied bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM db_migrations WHERE name = ?)`, migrationName).Scan(&alreadyApplied); err != nil || alreadyApplied {
-		return err
-	}
-	var hasSignalRows bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE source_platform = 'signal' AND timestamp_ms > 0)`).Scan(&hasSignalRows); err != nil || !hasSignalRows {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	wasClean := false
-	if s.ftsEnabled {
-		wasClean, err = searchIndexClean(tx)
-		if err != nil {
-			return err
-		}
-	}
-	quotedBodies := make([]string, len(signalNonConversationalBodies))
-	for i, body := range signalNonConversationalBodies {
-		quotedBodies[i] = "'" + strings.ReplaceAll(body, "'", "''") + "'"
-	}
-	nonConversationalSQL := strings.Join(quotedBodies, ", ")
-	if _, err := tx.Exec(`
-		WITH latest_incoming AS (
-			SELECT conversation_id, MAX(timestamp_ms) AS max_ts
-			FROM messages
-			WHERE source_platform = 'signal'
-			  AND is_from_me = 0
-			  AND conversation_id >= 'signal:' AND conversation_id < 'signal;'
-			  AND timestamp_ms > 0
-			  AND length(source_id) = 40
-			  AND source_id NOT GLOB '*[^0-9a-f]*'
-			  AND message_id = 'signal:' || source_id
-			  AND TRIM(sender_number, `+signalStatusTrimChars+`) != ''
-			  AND LOWER(TRIM(sender_number, `+signalStatusTrimChars+`)) != 'unknown'
-			  AND TRIM(body, `+signalStatusTrimChars+`) != ''
-			  AND body NOT IN (`+nonConversationalSQL+`)
-			GROUP BY conversation_id
-		)
-		UPDATE messages
-		SET status = 'read'
-		WHERE source_platform = 'signal'
-		  AND is_from_me = 1
-		  AND conversation_id >= 'signal:' AND conversation_id < 'signal;'
-		  AND timestamp_ms > 0
-		  AND (`+signalConfirmedPreReadStatusPredicate("status")+`)
-		  AND (`+signalProtocolSentTSExpr+`) > 0
-		  AND EXISTS (
-			SELECT 1 FROM latest_incoming li
-			WHERE li.conversation_id = messages.conversation_id
-			  AND (`+signalProtocolSentTSExpr+`) <= li.max_ts - ?
-		  )
-	`, SignalReplyReadGraceMS); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO db_migrations (name, applied_at) VALUES (?, ?)`, migrationName, time.Now().UnixMilli()); err != nil {
-		return err
-	}
-	if wasClean {
-		if err := markSearchIndexCleanTx(tx); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }

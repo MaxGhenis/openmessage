@@ -84,10 +84,7 @@ func seedV2SignalPersonIdentity(
 }
 
 func TestWorkerSignalReceiptsAndReadInferenceV2Primary(t *testing.T) {
-	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-signal-receipts.sqlite3"))
-	if err != nil {
-		t.Fatalf("sqlite.Open(): %v", err)
-	}
+	store := openCachedV2TestStore(t, filepath.Join(t.TempDir(), "v2-signal-receipts.sqlite3"))
 	t.Cleanup(func() { _ = store.Close() })
 
 	const (
@@ -339,10 +336,7 @@ func TestWorkerSignalReceiptsAndReadInferenceV2Primary(t *testing.T) {
 
 func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "v2-signal-round4.sqlite3")
-	store, err := sqlite.Open(dbPath)
-	if err != nil {
-		t.Fatalf("sqlite.Open(): %v", err)
-	}
+	store := openCachedV2TestStore(t, dbPath)
 
 	const (
 		accountID      = "signal-primary"
@@ -445,7 +439,7 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 	msgs, outbox, worker, sink := openHarness(store)
 
 	// Seed an unconfirmed outbox item (simulating EchoExpected=false where receipt arrives before Confirm).
-	_, _, err = outbox.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+	_, _, err := outbox.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
 		OutboxID: "ob-early-sig", AccountID: accountID, ConversationID: directCID,
 		Kind: sqlite.OutboxKindText, IdempotencyKey: "idem-early-sig", PayloadHash: "hash-early-sig",
 		Operation: "send_text", LocalMessageID: "m-early-sig", TransportRequestID: "req-early-sig",
@@ -752,6 +746,42 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("m-grp-early receipt_status = (%+v, %v), want empty", grpRow, err)
 	}
 
+	// 7b. Post-save recheck deletes newly persisted pending receipt when Outbox.Confirm
+	// commits for a rosterless group between initial lookup and SavePendingPeerReceipt.
+	const grpRaceTS = "1700001051900"
+	_, _, err = outbox2.EnqueueOutgoingMessage(ctx, sqlite.NewOutboxItem{
+		OutboxID: "ob-grp-recheck", AccountID: accountID, ConversationID: groupEmptyCID,
+		Kind: sqlite.OutboxKindText, IdempotencyKey: "idem-grp-recheck", PayloadHash: "hash-grp-recheck",
+		Operation: "send_text", LocalMessageID: "m-grp-recheck", TransportRequestID: "req-grp-recheck",
+	}, sqlite.Message{
+		MessageID: "m-grp-recheck", ConversationID: groupEmptyCID, AccountID: accountID,
+		RemoteMessageID: "req-grp-recheck", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "recheck grp msg", State: sqlite.MessageStateActive, OccurredAtMS: 1700001051900,
+	})
+	if err != nil {
+		t.Fatalf("enqueue grp recheck: %v", err)
+	}
+	recheckLeases, err := outbox2.LeaseDue(ctx, sqlite.LeaseRequest{Owner: "t", Now: now(), Duration: time.Minute, Limit: 10})
+	if err != nil || len(recheckLeases) != 1 {
+		t.Fatalf("LeaseDue(grp recheck): (%+v, %v)", recheckLeases, err)
+	}
+	if err := outbox2.MarkTransportCalled(ctx, sqlite.Attempt{OutboxID: recheckLeases[0].OutboxID, LeaseToken: *recheckLeases[0].LeaseToken}); err != nil {
+		t.Fatalf("MarkTransportCalled(grp recheck): %v", err)
+	}
+	worker2.fault = func(point string) error {
+		if point == "before_signal_pending_recheck" {
+			return outbox2.Confirm(ctx, sqlite.Confirmation{
+				OutboxID: recheckLeases[0].OutboxID, LeaseToken: *recheckLeases[0].LeaseToken, ResultRemoteID: grpRaceTS,
+			})
+		}
+		return nil
+	}
+	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001051950,"receiptMessage":{"when":1700001051950,"isRead":true,"timestamps":[%s]}}}`, selfNum, peerNum, grpRaceTS))
+	worker2.fault = nil
+	if grpRecheckRow, err := msgs2.GetMessage(ctx, "m-grp-recheck"); err != nil || grpRecheckRow.ReceiptStatus != "" {
+		t.Fatalf("m-grp-recheck receipt_status = (%+v, %v), want empty", grpRecheckRow, err)
+	}
+
 	// 8. Worker.Run drains leftover pending_peer_receipts (e.g. from crash/timeout after Confirm commit).
 	if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
 		MessageID: "m-startup-worker", ConversationID: directCID, AccountID: accountID,
@@ -792,9 +822,12 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("sql.Open(dbPath) final: %v", err)
 	}
 	defer rawDB2.Close()
-	var leftGrp, leftStartup int
+	var leftGrp, leftGrpRecheck, leftStartup int
 	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, grpEarlyTS).Scan(&leftGrp); err != nil || leftGrp != 0 {
 		t.Fatalf("pending rows for dropped rosterless group = (%d, %v), want 0", leftGrp, err)
+	}
+	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, grpRaceTS).Scan(&leftGrpRecheck); err != nil || leftGrpRecheck != 0 {
+		t.Fatalf("pending rows for recheck-skipped rosterless group = (%d, %v), want 0", leftGrpRecheck, err)
 	}
 	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = '1700001052000'`).Scan(&leftStartup); err != nil || leftStartup != 0 {
 		t.Fatalf("pending rows for startup-drained receipt = (%d, %v), want 0", leftStartup, err)

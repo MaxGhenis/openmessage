@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1144,8 +1145,15 @@ func identityID(key identityKey) string {
 
 func deriveRemoteMessageID(message legacyMessage) string {
 	if message.SourceID != "" {
-		if normalizeLegacyPlatform(message.Platform) == "signal" && strings.HasPrefix(message.SourceID, "sent:") {
-			return strings.TrimPrefix(message.SourceID, "sent:")
+		if normalizeLegacyPlatform(message.Platform) == "signal" {
+			if strings.HasPrefix(message.SourceID, "sent:") {
+				return strings.TrimPrefix(message.SourceID, "sent:")
+			}
+			if strings.HasPrefix(message.SourceID, "sent-local:") &&
+				message.TimestampMS > 0 &&
+				message.SourceID == v2keys.SignalSentLocalAlias(message.ConversationID, message.TimestampMS) {
+				return strconv.FormatInt(message.TimestampMS, 10)
+			}
 		}
 		return message.SourceID
 	}

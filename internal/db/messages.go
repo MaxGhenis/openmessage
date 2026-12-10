@@ -293,17 +293,8 @@ func (s *Store) promoteSignalLocalMessageTx(tx *sql.Tx, oldMessageID string, nex
 // signalLocalPromotionCompatible avoids merging a canonical send into an older
 // pre-PR Signal Desktop outgoing row whose received_at happened to equal ts.
 func signalLocalPromotionCompatible(existingBody, existingMediaID, incomingBody, incomingMediaID string) bool {
-	eb := strings.TrimSpace(existingBody)
-	ib := strings.TrimSpace(incomingBody)
-	if eb != "" && ib != "" {
-		return eb == ib
-	}
-	em := strings.TrimSpace(existingMediaID)
-	im := strings.TrimSpace(incomingMediaID)
-	if eb == "" && ib == "" {
-		return (em == "" && im == "") || (em != "" && im != "")
-	}
-	return em != "" && im != ""
+	return strings.TrimSpace(existingMediaID) == strings.TrimSpace(incomingMediaID) &&
+		strings.TrimSpace(existingBody) == strings.TrimSpace(incomingBody)
 }
 
 type messageUpsertState struct {
@@ -334,6 +325,7 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 		if isAllDigits(suffix) && strings.TrimSpace(m.ConversationID) != "" {
 			if ts, parseErr := strconv.ParseInt(suffix, 10, 64); parseErr == nil && ts > 0 {
 				alias := v2keys.SignalLocalAlias(m.ConversationID, ts)
+				sentAlias := v2keys.SignalSentLocalAlias(m.ConversationID, ts)
 				var existingLocalID, existingSourceID, existingBody, existingMediaID string
 				err := tx.QueryRow(`
 					SELECT message_id, source_id, body, media_id
@@ -342,10 +334,10 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 					  AND source_platform = 'signal'
 					  AND is_from_me = 1
 					  AND substr(message_id, 1, 13) = 'signal:local:'
-					  AND source_id IN (?, ?, ?)
+					  AND source_id IN (?, ?, ?, ?)
 					ORDER BY message_id ASC
 					LIMIT 1
-				`, m.ConversationID, suffix, "sent:"+suffix, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID)
+				`, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
@@ -1056,6 +1048,7 @@ func (s *Store) GetOutgoingMessagesByPlatformAtTimestamp(sourcePlatform string, 
 			WHERE source_platform = ? AND is_from_me = 1 AND timestamp_ms = ? AND timestamp_ms > 0
 			  AND (source_id = '' OR source_id GLOB '*[^0-9]*')
 			  AND substr(source_id, 1, 6) != 'local:'
+			  AND substr(source_id, 1, 11) != 'sent-local:'
 			  AND substr(source_id, 1, 14) != 'local-pending:'
 			  AND substr(source_id, 1, 5) != 'sent:'
 			  AND substr(source_id, 1, 9) != 'received:'
@@ -1090,7 +1083,7 @@ func (s *Store) GetOutgoingMessagesByPlatformAtTimestamp(sourcePlatform string, 
 			SELECT ` + messageColumns + `
 			FROM messages
 			WHERE source_platform = 'signal' AND is_from_me = 1 AND timestamp_ms = ? AND timestamp_ms > 0
-			  AND substr(source_id, 1, 6) = 'local:'
+			  AND substr(source_id, 1, 11) = 'sent-local:'
 		`
 		args = append(args, timestampMS)
 	}
@@ -1113,8 +1106,8 @@ func (s *Store) GetOutgoingMessagesByPlatformAtTimestamp(sourcePlatform string, 
 			continue
 		}
 		src := strings.TrimSpace(msg.SourceID)
-		if strings.HasPrefix(src, "local:") {
-			if msg.MessageID != canonicalID && src != tsStr && src != sentAlias && src != v2keys.SignalLocalAlias(msg.ConversationID, timestampMS) {
+		if strings.HasPrefix(src, "sent-local:") {
+			if msg.MessageID != canonicalID && src != tsStr && src != sentAlias && src != v2keys.SignalSentLocalAlias(msg.ConversationID, timestampMS) {
 				continue
 			}
 		}

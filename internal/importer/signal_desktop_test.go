@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestSignalDesktopImportFromDB(t *testing.T) {
@@ -329,10 +330,11 @@ func TestSignalDesktopImportPreservesCanonicalReadStatusAndSourceID(t *testing.T
 	if canon.Status != "read" || canon.SourceID != "1700000090000" || !strings.Contains(canon.Reactions, "🔥") {
 		t.Fatalf("canonical after Desktop merge + reopen = %+v, want read/1700000090000/reactions", canon)
 	}
-	desktopOnlyID, wantLocalSourceID := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000095000, "desktop only msg", true)
+	desktopOnlyID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000095000, "desktop only msg", true)
+	wantLocalSourceID := v2keys.SignalSentLocalAlias("signal:+15551234567", 1700000095000)
 	desktopOnlyMsg, err := reopened.GetMessageByID(desktopOnlyID)
 	if err != nil || desktopOnlyMsg == nil || desktopOnlyMsg.SourceID != wantLocalSourceID {
-		t.Fatalf("desktop-only outgoing row = (%+v, %v), want non-squatting local source_id=%q", desktopOnlyMsg, err, wantLocalSourceID)
+		t.Fatalf("desktop-only outgoing row = (%+v, %v), want confirmed sent-local source_id=%q", desktopOnlyMsg, err, wantLocalSourceID)
 	}
 	// Before canonical send arrives, Desktop-only SentAt > 0 rows are matched
 	// by Signal timestamp receipt lookups.

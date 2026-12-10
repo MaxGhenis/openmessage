@@ -1149,7 +1149,7 @@ func TestSendTextJSONTimestampAndSentMessageReconciliationWithReceipts(t *testin
 	if processed, err := bridge.processReceiveLine("+15550000000", syncEcho, true); err != nil || !processed {
 		t.Fatalf("processReceiveLine(syncEcho) = (%v, %v)", processed, err)
 	}
-	wantAlias := v2keys.SignalLocalAlias("signal:+15553000002", 1700000302000)
+	wantAlias := v2keys.SignalSentLocalAlias("signal:+15553000002", 1700000302000)
 	if m, _ := store.GetMessageByID("signal:local:deadbeef"); m == nil || m.SourceID != wantAlias || m.TimestampMS != 1700000302000 {
 		t.Fatalf("reconciled local message = %+v, want SourceID=%s and TimestampMS=1700000302000", m, wantAlias)
 	}
@@ -1735,16 +1735,18 @@ func TestRound2PendingGroupCacheLookupRaceSentEchoQuoteAndSendFallback(t *testin
 			t.Fatalf("group message after send-result recipient receipt = %+v, want read", m)
 		}
 
-		// SendText when signal-cli exits 0 with non-JSON warns and falls back to signal:local:... cleanly.
-		installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-			return json.RawMessage("ok"), nil
-		})
-		fallback, err := bridge.SendText("signal:+15551110006", "delivered plain", "")
-		if err != nil {
-			t.Fatalf("SendText(exit 0 non-json): %v", err)
-		}
-		if !strings.HasPrefix(fallback.MessageID, "signal:local:") || !strings.Contains(logBuf.String(), "falling back to local placeholder ID") {
-			t.Fatalf("fallback = %+v, log = %q, want signal:local: fallback + warning", fallback, logBuf.String())
+		// SendText returns an error for invalid structured JSON daemon results instead of a fake sent placeholder.
+		for _, invalid := range []json.RawMessage{
+			json.RawMessage(`{"timestamp":1700000870000}`),
+			json.RawMessage(`"ok"`),
+		} {
+			installDaemonCallForTest(bridge, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				return invalid, nil
+			})
+			msg, err := bridge.SendText("signal:+15551110006", "delivered plain", "")
+			if err == nil || msg != nil {
+				t.Fatalf("SendText(%s) = (%+v, %v), want (nil, error)", string(invalid), msg, err)
+			}
 		}
 	})
 
@@ -2030,14 +2032,14 @@ func TestFuzzyMatchDoesNotReuseAlreadyReconciledOrDesktopOutgoingRow(t *testing.
 	const convID = "signal:+15557770001"
 	const firstTS = int64(1700003001000)
 	const secondTS = int64(1700003005000) // within 15s drift window
-	alias1 := v2keys.SignalLocalAlias(convID, firstTS)
+	alias1 := v2keys.SignalSentLocalAlias(convID, firstTS)
 	if err := store.UpsertConversation(&db.Conversation{
 		ConversationID: convID, Name: "Peer", LastMessageTS: firstTS, SourcePlatform: "signal",
 	}); err != nil {
 		t.Fatalf("seed conv: %v", err)
 	}
 	if err := store.UpsertMessage(&db.Message{
-		MessageID: "signal:" + alias1, ConversationID: convID, SenderNumber: "+15550000000",
+		MessageID: "signal:" + v2keys.SignalLocalAlias(convID, firstTS), ConversationID: convID, SenderNumber: "+15550000000",
 		Body: "same text", TimestampMS: firstTS, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: alias1,
 	}); err != nil {
@@ -2064,7 +2066,7 @@ func TestFuzzyMatchDoesNotReuseAlreadyReconciledOrDesktopOutgoingRow(t *testing.
 	if len(rows) != 3 {
 		t.Fatalf("got %d rows, want 3 distinct outgoing messages", len(rows))
 	}
-	firstRow, _ := store.GetMessageByID("signal:" + alias1)
+	firstRow, _ := store.GetMessageByID("signal:" + v2keys.SignalLocalAlias(convID, firstTS))
 	if firstRow == nil || firstRow.TimestampMS != firstTS {
 		t.Fatalf("first reconciled row was overwritten: %+v", firstRow)
 	}
@@ -2104,8 +2106,8 @@ func TestCrossConversationSameMillisecondEchoDoesNotHijackCanonicalMessage(t *te
 	if msgA == nil || msgA.ConversationID != convA || msgA.Body != "hello A" {
 		t.Fatalf("convA canonical row was hijacked: %+v", msgA)
 	}
-	aliasB := v2keys.SignalLocalAlias(convB, ts)
-	msgB, _ := store.GetMessageByID("signal:" + aliasB)
+	aliasB := v2keys.SignalSentLocalAlias(convB, ts)
+	msgB, _ := store.GetMessageByID("signal:" + v2keys.SignalLocalAlias(convB, ts))
 	if msgB == nil || msgB.ConversationID != convB || msgB.Body != "hello B" || msgB.SourceID != aliasB {
 		t.Fatalf("convB collision row = %+v, want alias=%s", msgB, aliasB)
 	}
@@ -2116,14 +2118,16 @@ func TestDesktopOnlyOutgoingRowMatchesReceiptsAndSentAtZeroExcluded(t *testing.T
 	const convID = "signal:+15559990001"
 	const confirmedTS = int64(1700005001000)
 	const unconfirmedTS = int64(1700005002000)
+	const legacyLocalTS = int64(1700005003000)
 	if err := store.UpsertConversation(&db.Conversation{
-		ConversationID: convID, Name: "Peer", LastMessageTS: unconfirmedTS, SourcePlatform: "signal",
+		ConversationID: convID, Name: "Peer", LastMessageTS: legacyLocalTS, SourcePlatform: "signal",
 	}); err != nil {
 		t.Fatalf("seed conv: %v", err)
 	}
-	confirmedAlias := v2keys.SignalLocalAlias(convID, confirmedTS)
+	confirmedLocalID := v2keys.SignalLocalAlias(convID, confirmedTS)
+	confirmedAlias := v2keys.SignalSentLocalAlias(convID, confirmedTS)
 	if err := store.UpsertMessage(&db.Message{
-		MessageID: "signal:" + confirmedAlias, ConversationID: convID, SenderNumber: "+15550000000",
+		MessageID: "signal:" + confirmedLocalID, ConversationID: convID, SenderNumber: "+15550000000",
 		Body: "sentAt > 0", TimestampMS: confirmedTS, Status: "sent", IsFromMe: true,
 		SourcePlatform: "signal", SourceID: confirmedAlias,
 	}); err != nil {
@@ -2137,17 +2141,37 @@ func TestDesktopOnlyOutgoingRowMatchesReceiptsAndSentAtZeroExcluded(t *testing.T
 	}); err != nil {
 		t.Fatalf("seed unconfirmed desktop msg: %v", err)
 	}
+	legacyLocalAlias := v2keys.SignalLocalAlias(convID, legacyLocalTS)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID: "signal:" + legacyLocalAlias, ConversationID: convID, SenderNumber: "+15550000000",
+		Body: "pre-PR desktop without sent_at", TimestampMS: legacyLocalTS, Status: "sent", IsFromMe: true,
+		SourcePlatform: "signal", SourceID: legacyLocalAlias,
+	}); err != nil {
+		t.Fatalf("seed legacy local desktop msg: %v", err)
+	}
 
 	bridge := &Bridge{account: "+15550000000", store: store, logger: zerolog.Nop()}
-	receipt := fmt.Appendf(nil, `{"account":"+15550000000","envelope":{"sourceNumber":"+15559990001","timestamp":1700005009000,"receiptMessage":{"when":1700005009000,"isRead":true,"timestamps":[%d,%d]}}}`, confirmedTS, unconfirmedTS)
+	receipt := fmt.Appendf(nil, `{"account":"+15550000000","envelope":{"sourceNumber":"+15559990001","timestamp":1700005009000,"receiptMessage":{"when":1700005009000,"isRead":true,"timestamps":[%d,%d,%d]}}}`, confirmedTS, unconfirmedTS, legacyLocalTS)
 	if processed, err := bridge.processReceiveLine("+15550000000", receipt, true); err != nil || !processed {
 		t.Fatalf("processReceiveLine = (%v, %v)", processed, err)
 	}
-	if m, _ := store.GetMessageByID("signal:" + confirmedAlias); m == nil || m.Status != "read" {
+	// Also verify reactions and quotes targeting legacyLocalTS do NOT mark pre-PR Desktop row read.
+	react := fmt.Appendf(nil, `{"account":"+15550000000","envelope":{"sourceNumber":"+15559990001","timestamp":1700005009100,"dataMessage":{"timestamp":1700005009100,"reaction":{"emoji":"👍","targetAuthorNumber":"+15550000000","targetSentTimestamp":%d}}}}`, legacyLocalTS)
+	if _, err := bridge.processReceiveLine("+15550000000", react, true); err != nil {
+		t.Fatalf("processReceiveLine(react): %v", err)
+	}
+	quote := fmt.Appendf(nil, `{"account":"+15550000000","envelope":{"sourceNumber":"+15559990001","timestamp":1700005009200,"dataMessage":{"timestamp":1700005009200,"message":"quoting missing msg","quote":{"id":%d,"authorNumber":"+15550000000","text":"other"}}}}`, legacyLocalTS)
+	if _, err := bridge.processReceiveLine("+15550000000", quote, true); err != nil {
+		t.Fatalf("processReceiveLine(quote): %v", err)
+	}
+	if m, _ := store.GetMessageByID("signal:" + confirmedLocalID); m == nil || m.Status != "read" {
 		t.Fatalf("Desktop SentAt>0 row = %+v, want read", m)
 	}
 	if m, _ := store.GetMessageByID("signal:" + unconfirmedAlias); m == nil || m.Status != "sent" {
 		t.Fatalf("Desktop SentAt<=0 received row = %+v, want sent", m)
+	}
+	if m, _ := store.GetMessageByID("signal:" + legacyLocalAlias); m == nil || m.Status != "sent" {
+		t.Fatalf("Pre-PR Desktop local: row = %+v, want sent (not read)", m)
 	}
 }
 
@@ -2178,8 +2202,8 @@ func TestSignalLocalAliasPendingReceiptDrain(t *testing.T) {
 	})
 
 	// SendText fallback wrote a signal:local: row; SyncMessage.SentMessage later
-	// updates SourceID to v2keys.SignalLocalAlias(convID, sentTS) while keeping signal:local:.
-	alias := v2keys.SignalLocalAlias(convID, sentTS)
+	// updates SourceID to v2keys.SignalSentLocalAlias(convID, sentTS) while keeping signal:local:.
+	alias := v2keys.SignalSentLocalAlias(convID, sentTS)
 	msg := &db.Message{
 		MessageID:      "signal:local:fallback-parse-err",
 		ConversationID: convID,

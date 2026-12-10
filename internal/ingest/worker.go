@@ -1234,7 +1234,8 @@ func (w *Worker) applyPeerReceipt(
 		}
 		// Re-check once after persisting in case Outbox.Confirm committed
 		// between our initial lookup and SavePendingPeerReceipt.
-		recheckApply, recheckMatch, _, recheckErr := tryApplySignalTarget(trimmedID)
+		_ = w.faultAt("before_signal_pending_recheck")
+		recheckApply, recheckMatch, recheckSkipPending, recheckErr := tryApplySignalTarget(trimmedID)
 		if recheckErr != nil {
 			return applied, matched, recheckErr
 		}
@@ -1243,6 +1244,8 @@ func (w *Worker) applyPeerReceipt(
 			if recheckApply {
 				applied = true
 			}
+		}
+		if recheckMatch || recheckSkipPending {
 			if delErr := w.messages.DeletePendingPeerReceipt(ctx, accountID, trimmedID, receipt.Actor.Raw); delErr != nil {
 				return applied, matched, delErr
 			}

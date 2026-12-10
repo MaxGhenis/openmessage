@@ -142,6 +142,10 @@ func TestSignalLocalAlias(t *testing.T) {
 	if got := SignalLocalAlias("signal:+16505550100", 1_700_000_006_000); got != want {
 		t.Fatalf("SignalLocalAlias() = %q, want %q", got, want)
 	}
+	const wantSent = "sent-local:053fa0da59a9c2dee79cc0a2b18e4599ad080bf8"
+	if got := SignalSentLocalAlias("signal:+16505550100", 1_700_000_006_000); got != wantSent {
+		t.Fatalf("SignalSentLocalAlias() = %q, want %q", got, wantSent)
+	}
 }
 
 func TestSignalReceivedSourceIDIsNotAnIncomingSourceID(t *testing.T) {

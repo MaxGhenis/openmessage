@@ -443,10 +443,17 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		// as it was, so a re-import rewrites the row an earlier import stored
 		// under the unmarked hash instead of adding a second one.
 		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
-	} else if isOutgoing && row.SentAt <= 0 {
-		// Outgoing Desktop rows missing sent_at lack an authentic wire timestamp;
-		// mark with received: so reply-read inference never promotes them.
-		sourceID = "received:" + strings.TrimPrefix(sourceID, "local:")
+	} else if isOutgoing {
+		if row.SentAt <= 0 {
+			// Outgoing Desktop rows missing sent_at lack an authentic wire timestamp;
+			// mark with received: so reply-read inference never promotes them.
+			sourceID = "received:" + strings.TrimPrefix(sourceID, "local:")
+		} else {
+			// Mark confirmed SentAt > 0 Desktop outgoing rows distinctly from
+			// older "local:" rows so receipt/reaction/quote matching only trusts
+			// rows whose wire send time this build proved.
+			sourceID = v2keys.SignalSentLocalAlias(conversationID, timestamp)
+		}
 	}
 	msg := &db.Message{
 		MessageID:      messageID,

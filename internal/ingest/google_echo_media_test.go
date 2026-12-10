@@ -113,10 +113,8 @@ func (h *googleEchoHarness) transportRequestID(t *testing.T, outboxID string) st
 // replyTo returns the remote ID of the message messageID quotes, or empty.
 func (h *googleEchoHarness) replyTo(t *testing.T, messageID string) string {
 	t.Helper()
-	inspection := openSQLiteInspector(t, h.storePath)
-	defer inspection.Close()
 	var reply sql.NullString
-	if err := inspection.QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, messageID).Scan(&reply); err != nil {
+	if err := h.inspector(t).QueryRow(`SELECT reply_to_remote_id FROM messages WHERE message_id = ?`, messageID).Scan(&reply); err != nil {
 		t.Fatalf("read the quote of %s: %v", messageID, err)
 	}
 	return reply.String
@@ -126,10 +124,8 @@ func (h *googleEchoHarness) replyTo(t *testing.T, messageID string) string {
 // empty.
 func (h *googleEchoHarness) captionEcho(t *testing.T, outboxID string) string {
 	t.Helper()
-	inspection := openSQLiteInspector(t, h.storePath)
-	defer inspection.Close()
 	var echo sql.NullString
-	if err := inspection.QueryRow(`SELECT caption_remote_id FROM outbox WHERE outbox_id = ?`, outboxID).Scan(&echo); err != nil {
+	if err := h.inspector(t).QueryRow(`SELECT caption_remote_id FROM outbox WHERE outbox_id = ?`, outboxID).Scan(&echo); err != nil {
 		t.Fatalf("read the caption echo of %s: %v", outboxID, err)
 	}
 	return echo.String
@@ -153,11 +149,7 @@ type shownMessage struct {
 
 func (h *googleEchoHarness) shown(t *testing.T, messageID string) shownMessage {
 	t.Helper()
-	inspection, err := sql.Open("sqlite", h.storePath)
-	if err != nil {
-		t.Fatalf("sql.Open(inspect): %v", err)
-	}
-	defer inspection.Close()
+	inspection := h.inspector(t)
 	var shown shownMessage
 	if err := inspection.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, messageID).Scan(&shown.body); err != nil {
 		t.Fatalf("read message %s: %v", messageID, err)
@@ -209,17 +201,7 @@ func assertShowsSentImage(t *testing.T, h *googleEchoHarness, messageID, caption
 // them: a message with no attachment.
 func (h *googleEchoHarness) dropSentAttachments(t *testing.T) {
 	t.Helper()
-	db, err := sql.Open("sqlite", h.storePath)
-	if err != nil {
-		t.Fatalf("sql.Open(): %v", err)
-	}
-	defer db.Close()
-	// One connection, so it waits for the harness's writers as the store's do.
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
-		t.Fatalf("set busy timeout: %v", err)
-	}
-	if _, err := db.Exec(`
+	if _, err := h.inspector(t).Exec(`
 		DELETE FROM message_attachments
 		WHERE message_id IN (SELECT local_message_id FROM outbox WHERE kind = 'media')
 	`); err != nil {
@@ -1150,46 +1132,58 @@ func runMediaEchoScenario(t *testing.T, scenario mediaEchoScenario, viaRepair bo
 // run. To sweep other seeds, set OPENMESSAGE_PROPERTY_SEED and
 // OPENMESSAGE_PROPERTY_CASES.
 func TestUncorrelatedEchoPairsImagesAndCaptionsProperty(t *testing.T) {
-	property := func(scenario mediaEchoScenario) bool {
-		for _, viaRepair := range []bool{false, true} {
-			h, sends := runMediaEchoScenario(t, scenario, viaRepair)
-			ids := h.remoteIDs(t)
-			want := len(scenario.events)
-			for i, event := range scenario.events {
-				if event.image && event.body != "" {
-					want++
-					caption := h.shown(t, h.messageWithRemoteID(t, mediaEchoRemoteID(i, true)))
-					if caption.body != event.body || len(caption.attachments) != 0 {
-						t.Logf("viaRepair=%v: caption %d shows %q %v (%+v)", viaRepair, i, caption.body, caption.attachments, scenario.events)
-						return false
-					}
-				}
-				send, ok := sends[i]
-				if !ok {
-					continue
-				}
-				if got := ids[send.LocalMessageID]; got != mediaEchoRemoteID(i, false) {
-					t.Logf("viaRepair=%v: send %d bound to %q, want its own echo %q (%+v)", viaRepair, i, got, mediaEchoRemoteID(i, false), scenario.events)
-					return false
-				}
-				if event.image {
-					shown := h.shown(t, send.LocalMessageID)
-					if shown.body != "" || len(shown.attachments) != 1 || shown.attachments[0] != "downloaded:"+sentImageHash() {
-						t.Logf("viaRepair=%v: sent image %d shows %q %v (%+v)", viaRepair, i, shown.body, shown.attachments, scenario.events)
-						return false
-					}
-				}
-			}
-			if len(ids) != want {
-				t.Logf("viaRepair=%v: rows = %d, want %d (%v; %+v)", viaRepair, len(ids), want, ids, scenario.events)
-				return false
-			}
+	cfg := repairPropertyConfig(t, 25, 25)
+	scenarios := make([]mediaEchoScenario, cfg.MaxCount)
+	typ := reflect.TypeOf(mediaEchoScenario{})
+	for i := range scenarios {
+		val, ok := quick.Value(typ, cfg.Rand)
+		if !ok {
+			t.Fatal("quick.Value(mediaEchoScenario) failed")
 		}
-		return true
+		scenarios[i] = val.Interface().(mediaEchoScenario)
 	}
-	if err := quick.Check(property, repairPropertyConfig(t, 25, 25)); err != nil {
-		t.Fatal(err)
-	}
+	const shards = 4
+	t.Run("shards", func(t *testing.T) {
+		for shard := 0; shard < shards; shard++ {
+			shard := shard
+			t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
+				t.Parallel()
+				for caseIdx := shard; caseIdx < len(scenarios); caseIdx += shards {
+					scenario := scenarios[caseIdx]
+					for _, viaRepair := range []bool{false, true} {
+						h, sends := runMediaEchoScenario(t, scenario, viaRepair)
+						ids := h.remoteIDs(t)
+						want := len(scenario.events)
+						for i, event := range scenario.events {
+							if event.image && event.body != "" {
+								want++
+								caption := h.shown(t, h.messageWithRemoteID(t, mediaEchoRemoteID(i, true)))
+								if caption.body != event.body || len(caption.attachments) != 0 {
+									t.Fatalf("case %d viaRepair=%v: caption %d shows %q %v (%+v)", caseIdx, viaRepair, i, caption.body, caption.attachments, scenario.events)
+								}
+							}
+							send, ok := sends[i]
+							if !ok {
+								continue
+							}
+							if got := ids[send.LocalMessageID]; got != mediaEchoRemoteID(i, false) {
+								t.Fatalf("case %d viaRepair=%v: send %d bound to %q, want its own echo %q (%+v)", caseIdx, viaRepair, i, got, mediaEchoRemoteID(i, false), scenario.events)
+							}
+							if event.image {
+								shown := h.shown(t, send.LocalMessageID)
+								if shown.body != "" || len(shown.attachments) != 1 || shown.attachments[0] != "downloaded:"+sentImageHash() {
+									t.Fatalf("case %d viaRepair=%v: sent image %d shows %q %v (%+v)", caseIdx, viaRepair, i, shown.body, shown.attachments, scenario.events)
+								}
+							}
+						}
+						if len(ids) != want {
+							t.Fatalf("case %d viaRepair=%v: rows = %d, want %d (%v; %+v)", caseIdx, viaRepair, len(ids), want, ids, scenario.events)
+						}
+					}
+				}
+			})
+		}
+	})
 }
 
 // Go Race drew this input on 2026-12-10 (PR #329, run 48497166408,

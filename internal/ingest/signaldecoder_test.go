@@ -955,10 +955,7 @@ type signalWorkerHarness struct {
 func newSignalWorkerHarness(t *testing.T, filename string) *signalWorkerHarness {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), filename)
-	store, err := sqlite.Open(path)
-	if err != nil {
-		t.Fatalf("sqlite.Open(): %v", err)
-	}
+	store := openCachedV2TestStore(t, path)
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("Store.Close(): %v", err)

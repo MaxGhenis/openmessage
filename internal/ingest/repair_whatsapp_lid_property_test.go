@@ -383,231 +383,257 @@ func readLIDPropertyState(h *lidRepairHarness) lidPropertyState {
 }
 
 func TestLIDRepairProperties(t *testing.T) {
-	// coverage counts what the scenarios exercised, so a generator that stops
-	// reaching a case shows up in -v output.
-	coverage := map[string]int{}
-	check := func(s lidPropertyScenario) bool {
-		h := newLIDRepairHarness(t)
-		seeded := seedLIDProperty(h, s)
-		oracle := newLIDPropertyOracle(s)
-		before := readLIDPropertyState(h)
+	config := repairPropertyConfig(t, 200, 40)
+	scenarios := make([]lidPropertyScenario, config.MaxCount)
+	typ := reflect.TypeOf(lidPropertyScenario{})
+	for i := range scenarios {
+		val, ok := quick.Value(typ, config.Rand)
+		if !ok {
+			t.Fatal("quick.Value(lidPropertyScenario) failed")
+		}
+		scenarios[i] = val.Interface().(lidPropertyScenario)
+	}
+	const shards = 4
+	shardCoverages := make([]map[string]int, shards)
+	t.Run("shards", func(t *testing.T) {
+		for shard := 0; shard < shards; shard++ {
+			shard := shard
+			t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
+				t.Parallel()
+				coverage := map[string]int{}
+				shardCoverages[shard] = coverage
+				check := func(s lidPropertyScenario) bool {
+					h := newLIDRepairHarness(t)
+					seeded := seedLIDProperty(h, s)
+					oracle := newLIDPropertyOracle(s)
+					before := readLIDPropertyState(h)
 
-		report := h.plan(s.evidence(false))
-		if again := h.plan(s.evidence(false)); !reflect.DeepEqual(report, again) {
-			t.Errorf("planning twice gave different reports:\n%+v\n%+v", report, again)
-			return false
-		}
-		if reordered := h.plan(s.evidence(true)); !reflect.DeepEqual(report, reordered) {
-			t.Errorf("evidence order changed the report:\n%+v\n%+v", report, reordered)
-			return false
-		}
-		h.apply(report)
-		after := readLIDPropertyState(h)
-		for _, candidate := range report.Candidates {
-			coverage[candidate.Verdict]++
-			if candidate.Verdict == lidVerdictRewrite {
-				coverage["rewrite to "+candidate.TargetKind]++
-				if candidate.TargetExists {
-					coverage["rewrite into an existing identity"]++
-				}
-			}
-		}
-		if len(after.Reactions) < len(before.Reactions) {
-			coverage["reaction collisions"]++
-		}
-		if len(after.Participants) < len(before.Participants) {
-			coverage["roster merges"]++
-		}
+					report := h.plan(s.evidence(false))
+					if again := h.plan(s.evidence(false)); !reflect.DeepEqual(report, again) {
+						t.Errorf("planning twice gave different reports:\n%+v\n%+v", report, again)
+						return false
+					}
+					if reordered := h.plan(s.evidence(true)); !reflect.DeepEqual(report, reordered) {
+						t.Errorf("evidence order changed the report:\n%+v\n%+v", report, reordered)
+						return false
+					}
+					h.apply(report)
+					after := readLIDPropertyState(h)
+					for _, candidate := range report.Candidates {
+						coverage[candidate.Verdict]++
+						if candidate.Verdict == lidVerdictRewrite {
+							coverage["rewrite to "+candidate.TargetKind]++
+							if candidate.TargetExists {
+								coverage["rewrite into an existing identity"]++
+							}
+						}
+					}
+					if len(after.Reactions) < len(before.Reactions) {
+						coverage["reaction collisions"]++
+					}
+					if len(after.Participants) < len(before.Participants) {
+						coverage["roster merges"]++
+					}
 
-		// The rewrite map: identity id -> the id it now is.
-		mapped := map[string]string{}
-		for _, rewrite := range report.Rewrites {
-			id := h.scalar(`SELECT identity_id FROM identities WHERE account_id = ? AND kind = ? AND canonical_value = ?`, lidRepairAccount, rewrite.ToKind, rewrite.ToCanonicalValue)
-			mapped[rewrite.FromIdentityID] = id
-		}
-		f := func(id string) string {
-			if target, ok := mapped[id]; ok {
-				return target
-			}
-			return id
-		}
-		targetSelf := func(digits string) bool {
-			kind, canonical := oracle.target(digits)
-			for _, other := range s.Identities {
-				if kind == other.Kind && other.Self && other.canonical() == canonical {
+					// The rewrite map: identity id -> the id it now is.
+					mapped := map[string]string{}
+					for _, rewrite := range report.Rewrites {
+						id := h.scalar(`SELECT identity_id FROM identities WHERE account_id = ? AND kind = ? AND canonical_value = ?`, lidRepairAccount, rewrite.ToKind, rewrite.ToCanonicalValue)
+						mapped[rewrite.FromIdentityID] = id
+					}
+					f := func(id string) string {
+						if target, ok := mapped[id]; ok {
+							return target
+						}
+						return id
+					}
+					targetSelf := func(digits string) bool {
+						kind, canonical := oracle.target(digits)
+						for _, other := range s.Identities {
+							if kind == other.Kind && other.Self && other.canonical() == canonical {
+								return true
+							}
+						}
+						return false
+					}
+
+					for _, id := range seeded.identityIDs {
+						identity := seeded.byID[id]
+						_, gone := mapped[id]
+						if identity.Kind != "e164" {
+							if gone {
+								t.Errorf("safety: LID identity %s was rewritten", identity.canonical())
+								return false
+							}
+							continue
+						}
+						allowed := oracle.lid[identity.Digits] && !oracle.phone[identity.Digits] && !identity.Self
+						if gone && !allowed {
+							t.Errorf("safety: +%s was rewritten (lid %v, phone %v, self %v)", identity.Digits,
+								oracle.lid[identity.Digits], oracle.phone[identity.Digits], identity.Self)
+							return false
+						}
+						if gone {
+							kind, canonical := oracle.target(identity.Digits)
+							if got := after.Identities[mapped[id]]; !strings.HasPrefix(got, kind+"|"+canonical+"|") {
+								t.Errorf("safety: +%s became %q, want %s %s", identity.Digits, got, kind, canonical)
+								return false
+							}
+							if _, still := after.Identities[id]; still {
+								t.Errorf("+%s was rewritten but survives", identity.Digits)
+								return false
+							}
+						} else if _, still := after.Identities[id]; !still {
+							t.Errorf("+%s was deleted without a rewrite", identity.Digits)
+							return false
+						}
+						if allowed && identity.Person < 0 && !targetSelf(identity.Digits) && !gone {
+							t.Errorf("liveness: +%s is a LID with nothing in the way but was not rewritten: %+v", identity.Digits, report.Candidates)
+							return false
+						}
+					}
+
+					// Untouched identities keep every field.
+					for id, row := range before.Identities {
+						if _, rewritten := mapped[id]; rewritten {
+							continue
+						}
+						isTarget := false
+						for _, target := range mapped {
+							isTarget = isTarget || target == id
+						}
+						if !isTarget && after.Identities[id] != row {
+							t.Errorf("identity %s changed from %q to %q without being rewritten or merged into", id, row, after.Identities[id])
+							return false
+						}
+					}
+
+					// Conservation.
+					if len(after.Senders) != len(before.Senders) {
+						t.Errorf("messages %d -> %d", len(before.Senders), len(after.Senders))
+						return false
+					}
+					for message, sender := range before.Senders {
+						if want := f(sender); after.Senders[message] != want {
+							t.Errorf("message %s sender %s -> %s, want %s", message, sender, after.Senders[message], want)
+							return false
+						}
+					}
+					wantRoster := map[[2]string]bool{}
+					for key := range before.Participants {
+						wantRoster[[2]string{key[0], f(key[1])}] = true
+					}
+					gotRoster := map[[2]string]bool{}
+					for key := range after.Participants {
+						gotRoster[key] = true
+					}
+					if !reflect.DeepEqual(wantRoster, gotRoster) {
+						t.Errorf("roster %v, want %v", gotRoster, wantRoster)
+						return false
+					}
+					type reactionPick struct {
+						occurred, seq string
+						emoji         map[string]bool
+					}
+					newest := map[[2]string]*reactionPick{}
+					for key, row := range before.Reactions {
+						fields := strings.Split(row, "|")
+						mappedKey := [2]string{key[0], f(key[1])}
+						pick := newest[mappedKey]
+						occurred, seq := fmt.Sprintf("%03s", fields[1]), fmt.Sprintf("%03s", fields[2])
+						switch {
+						case pick == nil || occurred+seq > pick.occurred+pick.seq:
+							newest[mappedKey] = &reactionPick{occurred: occurred, seq: seq, emoji: map[string]bool{fields[0]: true}}
+						case occurred+seq == pick.occurred+pick.seq:
+							pick.emoji[fields[0]] = true
+						}
+					}
+					if len(newest) != len(after.Reactions) {
+						t.Errorf("reactions %d after, want %d", len(after.Reactions), len(newest))
+						return false
+					}
+					for key, pick := range newest {
+						row, ok := after.Reactions[key]
+						if !ok {
+							t.Errorf("reaction %v lost", key)
+							return false
+						}
+						fields := strings.Split(row, "|")
+						if fmt.Sprintf("%03s", fields[1]) != pick.occurred || fmt.Sprintf("%03s", fields[2]) != pick.seq || !pick.emoji[fields[0]] || fields[3] != key[1] {
+							t.Errorf("reaction %v = %q, want the newest of %+v", key, row, pick)
+							return false
+						}
+					}
+					for id, link := range before.Links {
+						person := strings.Split(link, "|")[0]
+						if got := strings.Split(after.Links[f(id)], "|")[0]; got != person {
+							t.Errorf("identity %s linked to %s; its identity %s now links to %q", id, person, f(id), got)
+							return false
+						}
+					}
+					// No name that only repeats a rewritten LID's digits survives on the
+					// identity it became, its rows or its direct conversations.
+					for _, rewrite := range report.Rewrites {
+						digits := strings.TrimPrefix(rewrite.FromCanonicalValue, "+")
+						target := f(rewrite.FromIdentityID)
+						if name := strings.Split(after.Identities[target], "|")[3]; isRawUserName(name, digits) {
+							t.Errorf("identity %s keeps the raw name %q", target, name)
+							return false
+						}
+						for key, row := range after.Participants {
+							if key[1] != target {
+								continue
+							}
+							if name := strings.Split(row, "|")[1]; isRawUserName(name, digits) {
+								t.Errorf("participant %v keeps the raw name %q", key, name)
+								return false
+							}
+							if title := after.Titles[key[0]]; isRawUserName(title, digits) && lidPropertyDirect(s, key[0], h) {
+								t.Errorf("direct conversation %s keeps the raw title %q", key[0], title)
+								return false
+							}
+						}
+					}
+
+					// Idempotence.
+					second := h.plan(s.evidence(false))
+					if len(second.Rewrites) != 0 {
+						t.Errorf("second plan rewrites %+v", second.Rewrites)
+						return false
+					}
+					refused := func(r WhatsAppLIDRepairReport) []string {
+						var out []string
+						for _, candidate := range r.Candidates {
+							if candidate.Verdict != lidVerdictRewrite {
+								out = append(out, candidate.CanonicalValue+" "+candidate.Verdict)
+							}
+						}
+						return out
+					}
+					if !reflect.DeepEqual(refused(report), refused(second)) {
+						t.Errorf("refusals changed: %v -> %v", refused(report), refused(second))
+						return false
+					}
+					h.apply(report)
+					if again := readLIDPropertyState(h); !reflect.DeepEqual(after, again) {
+						t.Errorf("applying the plan again changed the store")
+						return false
+					}
 					return true
 				}
-			}
-			return false
-		}
-
-		for _, id := range seeded.identityIDs {
-			identity := seeded.byID[id]
-			_, gone := mapped[id]
-			if identity.Kind != "e164" {
-				if gone {
-					t.Errorf("safety: LID identity %s was rewritten", identity.canonical())
-					return false
+				for i := shard; i < len(scenarios); i += shards {
+					if !check(scenarios[i]) {
+						t.Fatalf("case %d failed", i)
+					}
 				}
-				continue
-			}
-			allowed := oracle.lid[identity.Digits] && !oracle.phone[identity.Digits] && !identity.Self
-			if gone && !allowed {
-				t.Errorf("safety: +%s was rewritten (lid %v, phone %v, self %v)", identity.Digits,
-					oracle.lid[identity.Digits], oracle.phone[identity.Digits], identity.Self)
-				return false
-			}
-			if gone {
-				kind, canonical := oracle.target(identity.Digits)
-				if got := after.Identities[mapped[id]]; !strings.HasPrefix(got, kind+"|"+canonical+"|") {
-					t.Errorf("safety: +%s became %q, want %s %s", identity.Digits, got, kind, canonical)
-					return false
-				}
-				if _, still := after.Identities[id]; still {
-					t.Errorf("+%s was rewritten but survives", identity.Digits)
-					return false
-				}
-			} else if _, still := after.Identities[id]; !still {
-				t.Errorf("+%s was deleted without a rewrite", identity.Digits)
-				return false
-			}
-			if allowed && identity.Person < 0 && !targetSelf(identity.Digits) && !gone {
-				t.Errorf("liveness: +%s is a LID with nothing in the way but was not rewritten: %+v", identity.Digits, report.Candidates)
-				return false
-			}
+			})
 		}
-
-		// Untouched identities keep every field.
-		for id, row := range before.Identities {
-			if _, rewritten := mapped[id]; rewritten {
-				continue
-			}
-			isTarget := false
-			for _, target := range mapped {
-				isTarget = isTarget || target == id
-			}
-			if !isTarget && after.Identities[id] != row {
-				t.Errorf("identity %s changed from %q to %q without being rewritten or merged into", id, row, after.Identities[id])
-				return false
-			}
+	})
+	coverage := map[string]int{}
+	for _, cov := range shardCoverages {
+		for k, v := range cov {
+			coverage[k] += v
 		}
-
-		// Conservation.
-		if len(after.Senders) != len(before.Senders) {
-			t.Errorf("messages %d -> %d", len(before.Senders), len(after.Senders))
-			return false
-		}
-		for message, sender := range before.Senders {
-			if want := f(sender); after.Senders[message] != want {
-				t.Errorf("message %s sender %s -> %s, want %s", message, sender, after.Senders[message], want)
-				return false
-			}
-		}
-		wantRoster := map[[2]string]bool{}
-		for key := range before.Participants {
-			wantRoster[[2]string{key[0], f(key[1])}] = true
-		}
-		gotRoster := map[[2]string]bool{}
-		for key := range after.Participants {
-			gotRoster[key] = true
-		}
-		if !reflect.DeepEqual(wantRoster, gotRoster) {
-			t.Errorf("roster %v, want %v", gotRoster, wantRoster)
-			return false
-		}
-		type reactionPick struct {
-			occurred, seq string
-			emoji         map[string]bool
-		}
-		newest := map[[2]string]*reactionPick{}
-		for key, row := range before.Reactions {
-			fields := strings.Split(row, "|")
-			mappedKey := [2]string{key[0], f(key[1])}
-			pick := newest[mappedKey]
-			occurred, seq := fmt.Sprintf("%03s", fields[1]), fmt.Sprintf("%03s", fields[2])
-			switch {
-			case pick == nil || occurred+seq > pick.occurred+pick.seq:
-				newest[mappedKey] = &reactionPick{occurred: occurred, seq: seq, emoji: map[string]bool{fields[0]: true}}
-			case occurred+seq == pick.occurred+pick.seq:
-				pick.emoji[fields[0]] = true
-			}
-		}
-		if len(newest) != len(after.Reactions) {
-			t.Errorf("reactions %d after, want %d", len(after.Reactions), len(newest))
-			return false
-		}
-		for key, pick := range newest {
-			row, ok := after.Reactions[key]
-			if !ok {
-				t.Errorf("reaction %v lost", key)
-				return false
-			}
-			fields := strings.Split(row, "|")
-			if fmt.Sprintf("%03s", fields[1]) != pick.occurred || fmt.Sprintf("%03s", fields[2]) != pick.seq || !pick.emoji[fields[0]] || fields[3] != key[1] {
-				t.Errorf("reaction %v = %q, want the newest of %+v", key, row, pick)
-				return false
-			}
-		}
-		for id, link := range before.Links {
-			person := strings.Split(link, "|")[0]
-			if got := strings.Split(after.Links[f(id)], "|")[0]; got != person {
-				t.Errorf("identity %s linked to %s; its identity %s now links to %q", id, person, f(id), got)
-				return false
-			}
-		}
-		// No name that only repeats a rewritten LID's digits survives on the
-		// identity it became, its rows or its direct conversations.
-		for _, rewrite := range report.Rewrites {
-			digits := strings.TrimPrefix(rewrite.FromCanonicalValue, "+")
-			target := f(rewrite.FromIdentityID)
-			if name := strings.Split(after.Identities[target], "|")[3]; isRawUserName(name, digits) {
-				t.Errorf("identity %s keeps the raw name %q", target, name)
-				return false
-			}
-			for key, row := range after.Participants {
-				if key[1] != target {
-					continue
-				}
-				if name := strings.Split(row, "|")[1]; isRawUserName(name, digits) {
-					t.Errorf("participant %v keeps the raw name %q", key, name)
-					return false
-				}
-				if title := after.Titles[key[0]]; isRawUserName(title, digits) && lidPropertyDirect(s, key[0], h) {
-					t.Errorf("direct conversation %s keeps the raw title %q", key[0], title)
-					return false
-				}
-			}
-		}
-
-		// Idempotence.
-		second := h.plan(s.evidence(false))
-		if len(second.Rewrites) != 0 {
-			t.Errorf("second plan rewrites %+v", second.Rewrites)
-			return false
-		}
-		refused := func(r WhatsAppLIDRepairReport) []string {
-			var out []string
-			for _, candidate := range r.Candidates {
-				if candidate.Verdict != lidVerdictRewrite {
-					out = append(out, candidate.CanonicalValue+" "+candidate.Verdict)
-				}
-			}
-			return out
-		}
-		if !reflect.DeepEqual(refused(report), refused(second)) {
-			t.Errorf("refusals changed: %v -> %v", refused(report), refused(second))
-			return false
-		}
-		h.apply(report)
-		if again := readLIDPropertyState(h); !reflect.DeepEqual(after, again) {
-			t.Errorf("applying the plan again changed the store")
-			return false
-		}
-		return true
-	}
-	config := repairPropertyConfig(t, 200, 40)
-	if err := quick.Check(check, config); err != nil {
-		t.Fatal(err)
 	}
 	t.Logf("coverage: %v", coverage)
 	if config.MaxCount < 200 {
