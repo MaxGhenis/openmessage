@@ -8122,6 +8122,7 @@ test('edits previous outgoing message with ArrowUp on supported platforms and ca
     await route.continue();
   });
   try {
+    await expect(page.locator('#schedule-btn')).toBeEnabled();
     await thirdEditedMsg.hover();
     await thirdEditedMsg.locator('.action-edit').click();
     await expect(page.locator('#edit-indicator')).toHaveClass(/show/);
