@@ -4279,3 +4279,103 @@ func TestPR328Round6ReviewFixesCoverage(t *testing.T) {
 		}
 	})
 }
+
+func TestErrNoDeadlineWriteSemHandoffAndAbortSafety(t *testing.T) {
+	t.Run("P2 non-typing timeout keeps writeSem until writeClosed is set so concurrent send fails pre-write", func(t *testing.T) {
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+
+		tr := &splitErrNoDeadlineTransport{r: stdoutR, w: stdinW}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+
+		// Send A blocks in Write because stdinR has no reader yet.
+		ctxA, cancelA := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancelA()
+		errACh := make(chan error, 1)
+		go func() {
+			_, err := rpc.Call(ctxA, "send", map[string]any{"message": "A"})
+			errACh <- err
+		}()
+
+		deadline := time.Now().Add(time.Second)
+		for len(rpc.writeSem) == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(rpc.writeSem) == 0 {
+			t.Fatal("send A never acquired writeSem")
+		}
+
+		// Send B waits on writeSem behind Send A.
+		errBCh := make(chan error, 1)
+		go func() {
+			_, err := rpc.Call(context.Background(), "send", map[string]any{"message": "B"})
+			errBCh <- err
+		}()
+		time.Sleep(10 * time.Millisecond)
+
+		// Drain stdinR right after Send A's deadline approaches so Send A's writer unblocks
+		// around the timeout decision; Send B must see writeClosed and fail pre-write.
+		time.Sleep(25 * time.Millisecond)
+		go func() {
+			_, _ = io.Copy(io.Discard, stdinR)
+		}()
+
+		errA := <-errACh
+		if errA == nil {
+			t.Fatal("expected send A to fail on timeout/abort")
+		}
+		errB := <-errBCh
+		if !isDaemonPreWriteError(errB) {
+			t.Fatalf("concurrent send B err = %v, want pre-write error (not maybe-sent)", errB)
+		}
+		if !rpc.writeClosed.Load() {
+			t.Fatal("expected writeClosed=true after non-typing abort")
+		}
+	})
+
+	t.Run("P2 handed-off typing write failure aborts stdin and releases writeSem", func(t *testing.T) {
+		stdoutR, stdoutW := io.Pipe()
+		stdinR, stdinW := io.Pipe()
+		t.Cleanup(func() {
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+
+		tr := &splitErrNoDeadlineTransport{r: stdoutR, w: stdinW}
+		rpc := newJSONRPCConn(tr, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		_, lateDone, err := rpc.CallTracked(ctx, "sendTyping", map[string]any{"account": "+15550001111"})
+		if !errors.Is(err, context.DeadlineExceeded) || lateDone == nil {
+			t.Fatalf("handed-off sendTyping = (lateDone=%v, err=%v), want (non-nil, DeadlineExceeded)", lateDone != nil, err)
+		}
+		if rpc.writeClosed.Load() {
+			t.Fatal("typing handoff unexpectedly closed stdin before write failed")
+		}
+
+		// Closing the pipe reader fails the handed-off write; stdin must be aborted and writeSem released.
+		_ = stdinR.Close()
+		select {
+		case <-lateDone:
+		case <-time.After(time.Second):
+			t.Fatal("lateDone never closed after handed-off write failed")
+		}
+		if !rpc.writeClosed.Load() {
+			t.Fatal("handed-off typing write failure did not abort stdin (writeClosed=false)")
+		}
+		if len(rpc.writeSem) != 0 {
+			t.Fatalf("writeSem len = %d after handed-off write failure, want 0", len(rpc.writeSem))
+		}
+	})
+}
