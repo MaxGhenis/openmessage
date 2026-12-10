@@ -370,10 +370,6 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 	if a == nil || a.poller == nil {
 		return signalNotConnectedError("mark_read")
 	}
-	status := a.poller.Status()
-	if !status.Connected || strings.TrimSpace(status.Account) == "" {
-		return signalNotConnectedError("mark_read")
-	}
 	if len(req.Messages) == 0 {
 		return bridge.OpError{
 			Class:       bridge.FailureTransient,
@@ -382,6 +378,19 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			Dispatch:    bridge.DispatchNotCalled,
 			Cause:       errors.New("Signal mark-read request has no messages"),
 		}
+	}
+	if !bridge.ReadReceiptProgressFromContext(ctx).BeginTracking() {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       context.DeadlineExceeded,
+		}
+	}
+	status := a.poller.Status()
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		return signalNotConnectedError("mark_read")
 	}
 
 	targets := make([]signallive.ReadReceiptTarget, 0, len(req.Messages))

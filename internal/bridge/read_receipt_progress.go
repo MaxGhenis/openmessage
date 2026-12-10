@@ -105,6 +105,16 @@ func (p *ReadReceiptProgress) BeginTracking() bool {
 	return true
 }
 
+// Tracked reports whether BeginTracking or batch tracking has started.
+func (p *ReadReceiptProgress) Tracked() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tracked
+}
+
 // MarkUnsupported records remote target IDs known to be permanently unsupported.
 func (p *ReadReceiptProgress) MarkUnsupported(ids []string) {
 	if p == nil || len(ids) == 0 {

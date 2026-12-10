@@ -111,12 +111,13 @@ type legacyParticipant struct {
 }
 
 type expectedMessage struct {
-	Legacy   legacyMessage
-	Platform string
-	Account  accountSpec
-	V2ID     string
-	RemoteID string
-	MediaID  string
+	Legacy          legacyMessage
+	Platform        string
+	Account         accountSpec
+	V2ID            string
+	RemoteID        string
+	MediaID         string
+	FromHistorySync bool
 }
 
 type reactionPlan struct {
@@ -794,9 +795,16 @@ func writeHistory(
 		)
 		collisionKey := conversation.Account.AccountID + "\x1f" + conversation.V2ID + "\x1f" + remoteID
 		collisionGroups[collisionKey] = append(collisionGroups[collisionKey], legacy.ID)
+		fromHistorySync := legacy.FromHistorySync
+		if !dataset.hasFromHistorySync && !legacy.IsFromMe {
+			if _, keepLive := preservedPreUpgradeUnread[legacy.ID]; !keepLive {
+				fromHistorySync = true
+			}
+		}
 		state.expectedHistory[messageID] = expectedMessage{
 			Legacy: legacy, Platform: conversation.Account.Platform, Account: conversation.Account,
 			V2ID: messageID, RemoteID: remoteID, MediaID: legacy.MediaID,
+			FromHistorySync: fromHistorySync,
 		}
 		if state.expectedHistoryByPlatform[conversation.Account.Platform] == nil {
 			state.expectedHistoryByPlatform[conversation.Account.Platform] = map[string]struct{}{}
@@ -829,12 +837,6 @@ func writeHistory(
 		direction := sqlite.MessageDirectionIncoming
 		if legacy.IsFromMe {
 			direction = sqlite.MessageDirectionOutgoing
-		}
-		fromHistorySync := legacy.FromHistorySync
-		if !dataset.hasFromHistorySync && !legacy.IsFromMe {
-			if _, keepLive := preservedPreUpgradeUnread[legacy.ID]; !keepLive {
-				fromHistorySync = true
-			}
 		}
 		msgState := sqlite.MessageStateActive
 		if legacy.Edited {
@@ -1035,18 +1037,22 @@ func writeReadCursors(
 	report *Report,
 ) error {
 	type messagePosition struct {
-		ID        string
-		At        int64
-		IngestSeq int64
+		ID              string
+		At              int64
+		IngestSeq       int64
+		IsFromMe        bool
+		FromHistorySync bool
 	}
 	byConversation := map[string][]messagePosition{}
 	for _, expected := range state.expectedHistory {
 		byConversation[expected.Legacy.ConversationID] = append(
 			byConversation[expected.Legacy.ConversationID],
 			messagePosition{
-				ID:        expected.V2ID,
-				At:        expected.Legacy.TimestampMS,
-				IngestSeq: expected.Legacy.IngestSeq,
+				ID:              expected.V2ID,
+				At:              expected.Legacy.TimestampMS,
+				IngestSeq:       expected.Legacy.IngestSeq,
+				IsFromMe:        expected.Legacy.IsFromMe,
+				FromHistorySync: expected.FromHistorySync,
 			},
 		)
 	}
@@ -1078,18 +1084,30 @@ func writeReadCursors(
 			report.Warnings = append(report.Warnings,
 				fmt.Sprintf("conversation %s had a negative unread_count; treated as zero", legacyID))
 		}
+		cursorIndex := -1
+		if unread == 0 {
+			if len(positions) > 0 {
+				cursorIndex = len(positions) - 1
+			}
+		} else {
+			remainingUnread := unread
+			for i := len(positions) - 1; i >= 0; i-- {
+				if positions[i].IsFromMe || positions[i].FromHistorySync {
+					continue
+				}
+				remainingUnread--
+				if remainingUnread == 0 {
+					cursorIndex = i - 1
+					break
+				}
+			}
+		}
 		var lastReadID *string
 		lastReadAt := int64(0)
-		index := int64(len(positions)) - unread - 1
-		if index >= 0 && index < int64(len(positions)) {
-			value := positions[index].ID
+		if cursorIndex >= 0 && cursorIndex < len(positions) {
+			value := positions[cursorIndex].ID
 			lastReadID = &value
-			lastReadAt = positions[index].At
-			messageIDs = append(messageIDs, value)
-		} else if !dataset.hasFromHistorySync && unread <= 0 && len(positions) > 0 {
-			value := positions[len(positions)-1].ID
-			lastReadID = &value
-			lastReadAt = positions[len(positions)-1].At
+			lastReadAt = positions[cursorIndex].At
 			messageIDs = append(messageIDs, value)
 		}
 		deviceID := v2keys.DeriveID(

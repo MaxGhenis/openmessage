@@ -3672,6 +3672,10 @@ func (b *Bridge) resolveContactAddress(value string) string {
 }
 
 func (b *Bridge) resolveContactAddressContext(ctx context.Context, value string) string {
+	return b.resolveContactAddressWithRefresh(ctx, value, true, nil)
+}
+
+func (b *Bridge) resolveContactAddressWithRefresh(ctx context.Context, value string, allowRefresh bool, onRefresh func()) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
 		return ""
@@ -3685,11 +3689,17 @@ func (b *Bridge) resolveContactAddressContext(ctx context.Context, value string)
 	if resolved != "" {
 		return resolved
 	}
+	if !allowRefresh {
+		return value
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
 		return value
+	}
+	if onRefresh != nil {
+		onRefresh()
 	}
 	_ = b.refreshContactsContext(ctx, "")
 	b.mu.RLock()

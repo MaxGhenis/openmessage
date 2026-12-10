@@ -2361,42 +2361,48 @@ const onePixelPNG = Buffer.from(
 // beside it carries state.neighbourBody, which a test changes to make the
 // thread render again without touching the image's own node.
 async function lateImageThread(page, state) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+    try {
+      const url = new URL(route.request().url());
+      const response = await route.fetch();
+      const messages = await response.json();
+      if (!Array.isArray(messages) || url.searchParams.has('before')) {
+        await route.fulfill({ response, json: messages });
+        return;
+      }
+      const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+      messages.unshift({
+        MessageID: 'e2e-late-image',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: '',
+        TimestampMS: timestampMS,
+        Status: '',
+        IsFromMe: false,
+        MediaID: 'v2msg:e2e-late-image:0',
+        MimeType: 'image/png',
+        source_platform: 'sms',
+        ...(state.version ? { media_version: state.version } : {}),
+      });
+      messages.unshift({
+        MessageID: 'e2e-late-image-neighbour',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: state.neighbourBody || 'Sent you a photo',
+        TimestampMS: timestampMS + 1,
+        Status: '',
+        IsFromMe: false,
+        source_platform: 'sms',
+      });
       await route.fulfill({ response, json: messages });
-      return;
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
     }
-    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
-    messages.unshift({
-      MessageID: 'e2e-late-image',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: '',
-      TimestampMS: timestampMS,
-      Status: '',
-      IsFromMe: false,
-      MediaID: 'v2msg:e2e-late-image:0',
-      MimeType: 'image/png',
-      source_platform: 'sms',
-      ...(state.version ? { media_version: state.version } : {}),
-    });
-    messages.unshift({
-      MessageID: 'e2e-late-image-neighbour',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: state.neighbourBody || 'Sent you a photo',
-      TimestampMS: timestampMS + 1,
-      Status: '',
-      IsFromMe: false,
-      source_platform: 'sms',
-    });
-    await route.fulfill({ response, json: messages });
   });
   const requests = [];
   await page.route(/\/api\/media\/e2e-late-image/, async route => {
@@ -2518,56 +2524,62 @@ function parseByteRange(rangeHeader, totalLength) {
 }
 
 async function lateVideoThread(page, state) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
-      await route.fulfill({ response, json: messages });
-      return;
-    }
-    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
-    const fillerCount = Number(state.offscreenFillerCount || 0);
-    for (let i = fillerCount; i >= 1; i--) {
+    try {
+      const url = new URL(route.request().url());
+      const response = await route.fetch();
+      const messages = await response.json();
+      if (!Array.isArray(messages) || url.searchParams.has('before')) {
+        await route.fulfill({ response, json: messages });
+        return;
+      }
+      const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+      const fillerCount = Number(state.offscreenFillerCount || 0);
+      for (let i = fillerCount; i >= 1; i--) {
+        messages.unshift({
+          MessageID: `e2e-late-video-filler-${i}`,
+          ConversationID: conversationID,
+          SenderName: 'Sarah Chen',
+          SenderNumber: '',
+          Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
+          TimestampMS: timestampMS + 1 + i,
+          Status: '',
+          IsFromMe: false,
+          source_platform: 'sms',
+        });
+      }
       messages.unshift({
-        MessageID: `e2e-late-video-filler-${i}`,
+        MessageID: 'e2e-late-video',
         ConversationID: conversationID,
         SenderName: 'Sarah Chen',
         SenderNumber: '',
-        Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
-        TimestampMS: timestampMS + 1 + i,
+        Body: '',
+        TimestampMS: timestampMS,
+        Status: '',
+        IsFromMe: false,
+        MediaID: 'v2msg:e2e-late-video:0',
+        MimeType: 'video/webm',
+        source_platform: 'sms',
+        ...(state.version ? { media_version: state.version } : {}),
+      });
+      messages.unshift({
+        MessageID: 'e2e-late-video-neighbour',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: state.neighbourBody || 'Sent you a clip',
+        TimestampMS: timestampMS + 1,
         Status: '',
         IsFromMe: false,
         source_platform: 'sms',
       });
+      await route.fulfill({ response, json: messages });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
     }
-    messages.unshift({
-      MessageID: 'e2e-late-video',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: '',
-      TimestampMS: timestampMS,
-      Status: '',
-      IsFromMe: false,
-      MediaID: 'v2msg:e2e-late-video:0',
-      MimeType: 'video/webm',
-      source_platform: 'sms',
-      ...(state.version ? { media_version: state.version } : {}),
-    });
-    messages.unshift({
-      MessageID: 'e2e-late-video-neighbour',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: state.neighbourBody || 'Sent you a clip',
-      TimestampMS: timestampMS + 1,
-      Status: '',
-      IsFromMe: false,
-      source_platform: 'sms',
-    });
-    await route.fulfill({ response, json: messages });
   });
   const requests = [];
   await page.route(/\/api\/media\/e2e-late-video/, async route => {
@@ -8972,7 +8984,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  let draftsFetchCount = 0;
+  let draftsHoldArmed = false;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8992,8 +9004,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
         try {
-          draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          if (draftsHoldArmed) {
+            draftsHoldArmed = false;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -9048,6 +9060,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
       if (phase === 'refresh1_seen_then_aborted') {
+        draftsHoldArmed = true;
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,

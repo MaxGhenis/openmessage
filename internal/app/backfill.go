@@ -442,6 +442,15 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 	}
 	windowed := stopBeforeMS > 0
+	classifyUnreadWindow := windowed && conv != nil && conv.GetUnread()
+	var (
+		localLatestTS    int64
+		localLatestID    string
+		unreadWindowMsgs []*gmproto.Message
+	)
+	if classifyUnreadWindow {
+		localLatestTS, localLatestID = a.localMessageBoundary(convID)
+	}
 	maxPages := deepBackfillMaxPages
 	if windowed {
 		maxPages = windowBackfillMaxPages
@@ -497,12 +506,16 @@ func (a *App) deepBackfillConversationWithTokenResult(
 
 		reachedBoundary := false
 		for _, msg := range oldestFirst(msgs) {
-			catchUp.storeMessage(convID, conv, msg)
-			if catchUp.closed {
-				// Refused: its generation ended, so it is in neither store.
-				return total, true, nil
+			if classifyUnreadWindow {
+				unreadWindowMsgs = append(unreadWindowMsgs, msg)
+			} else {
+				catchUp.storeMessage(convID, conv, msg)
+				if catchUp.closed {
+					// Refused: its generation ended, so it is in neither store.
+					return total, true, nil
+				}
+				total++
 			}
-			total++
 			// Only a real (positive) timestamp can place a message before the
 			// window; a message with no timestamp says nothing about where
 			// the page is.
@@ -547,6 +560,13 @@ func (a *App) deepBackfillConversationWithTokenResult(
 			Int("batch", len(msgs)).
 			Int("total_so_far", total).
 			Msg("Deep backfill: fetched message batch")
+	}
+
+	if classifyUnreadWindow && len(unreadWindowMsgs) > 0 {
+		total = a.storeCatchUpMessages(catchUp, conv, unreadWindowMsgs, localLatestTS, localLatestID)
+		if catchUp.closed {
+			return total, true, nil
+		}
 	}
 
 	if total > 0 {
@@ -1057,17 +1077,22 @@ func (a *App) storeCatchUpMessages(
 	msgs []*gmproto.Message,
 	localLatestTS int64,
 	localLatestID string,
-) {
+) int {
 	if len(msgs) == 0 {
-		return
+		return 0
 	}
 	ordered := oldestFirst(msgs)
 	convID := conv.GetConversationID()
 	if conv == nil || !conv.GetUnread() {
+		stored := 0
 		for _, msg := range ordered {
 			catchUp.storeMessage(convID, conv, msg)
+			if catchUp.closed {
+				return stored
+			}
+			stored++
 		}
-		return
+		return stored
 	}
 
 	lastOutIdx := -1
@@ -1154,10 +1179,16 @@ func (a *App) storeCatchUpMessages(
 		}
 	}
 
+	stored := 0
 	for i, msg := range ordered {
 		fromHistorySync := !markLive[i]
 		catchUp.storeMessageWithHistoryFlag(convID, conv, msg, fromHistorySync)
+		if catchUp.closed {
+			return stored
+		}
+		stored++
 	}
+	return stored
 }
 
 func (a *App) buildBackfillDBMessage(msg *gmproto.Message, fromHistorySync bool) *db.Message {

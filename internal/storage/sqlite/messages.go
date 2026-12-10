@@ -1067,6 +1067,32 @@ func (r *MessageRepository) InsertHistoricalMessage(
 	return true, nil
 }
 
+// PromoteHistoryMessageToLive clears from_history_sync on an existing history
+// row when catch-up explicitly classifies the message as an unread live arrival.
+func (r *MessageRepository) PromoteHistoryMessageToLive(
+	ctx context.Context,
+	messageID string,
+) (bool, error) {
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return false, nil
+	}
+	result, err := r.store.db.ExecContext(ctx, `
+		UPDATE messages
+		SET from_history_sync = 0
+		WHERE message_id = ?
+		  AND from_history_sync = 1
+	`, messageID)
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: %w", messageID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: read rows affected: %w", messageID, err)
+	}
+	return affected > 0, nil
+}
+
 // ProjectMessage atomically upserts a normalized message by remote ID and
 // marks its source inbox row processed. A replay of an already-processed inbox
 // row returns without writing either timestamp. A frame with no text leaves a

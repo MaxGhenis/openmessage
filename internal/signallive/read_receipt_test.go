@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -560,6 +561,79 @@ func TestSendReadReceiptRequestContextPreBatchTrackingAndSealedProgress(t *testi
 		}
 		if sendCalls != 0 {
 			t.Fatalf("sendCalls = %d, want 0 after progress was sealed", sendCalls)
+		}
+	})
+
+	t.Run("begins tracking before Status waits on recoveryMu", func(t *testing.T) {
+		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		b.recoveryMu.Lock()
+		progress := &bridge.ReadReceiptProgress{}
+		ctx, cancel := context.WithCancel(bridge.WithReadReceiptProgress(context.Background(), progress))
+		done := make(chan error, 1)
+		go func() {
+			done <- b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+				{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
+			})
+		}()
+
+		// Wait until BeginTracking has executed before Status blocks on recoveryMu.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !progress.Tracked() {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !progress.Tracked() {
+			t.Fatal("BeginTracking was not called before blocking on recoveryMu")
+		}
+		wrapped := progress.SealAndWrapError(context.DeadlineExceeded)
+		cancel()
+		b.recoveryMu.Unlock()
+		<-done
+
+		var partial *bridge.PartialReadReceiptError
+		if !errors.As(wrapped, &partial) || !partial.TrackedReadReceiptProgress() {
+			t.Fatalf("wrapped = %#v, want PartialReadReceiptError with TrackedReadReceiptProgress=true", wrapped)
+		}
+		if len(partial.UncertainReadTargetIDs()) != 0 || len(partial.DispatchedReadTargetIDs()) != 0 {
+			t.Fatalf("partial IDs = %+v, want empty", partial)
+		}
+	})
+
+	t.Run("refreshes contacts at most once across multiple ACI-only senders", func(t *testing.T) {
+		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		listCalls := 0
+		sendCalls := 0
+		installDaemonCallForTest(b, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			switch method {
+			case "listContacts":
+				listCalls++
+				return json.RawMessage("[]"), nil
+			case "sendReceipt":
+				sendCalls++
+				return json.RawMessage("{}"), nil
+			default:
+				return nil, nil
+			}
+		})
+
+		targets := make([]ReadReceiptTarget, 0, 15)
+		for i := 0; i < 15; i++ {
+			senderACI := fmt.Sprintf("b2b98e48-3333-4000-a000-%012d", i+1)
+			ts := int64(1700000000100 + i)
+			targets = append(targets, ReadReceiptTarget{
+				RemoteID: v2keys.SignalIncomingSourceID(groupConv, senderACI, ts),
+				AuthorID: senderACI,
+				SentAt:   time.UnixMilli(ts),
+			})
+		}
+
+		if err := b.SendReadReceiptRequestContext(context.Background(), groupConv, targets); err != nil {
+			t.Fatalf("SendReadReceiptRequestContext() = %v", err)
+		}
+		if listCalls != 1 {
+			t.Fatalf("listContacts calls = %d, want 1", listCalls)
+		}
+		if sendCalls != 15 {
+			t.Fatalf("sendReceipt calls = %d, want 15", sendCalls)
 		}
 	})
 }

@@ -1414,8 +1414,13 @@ func TestSignalPartialAndTimeoutBatchLeavesUntriedNotDispatched(t *testing.T) {
 			t.Fatalf("untried item B state = %s, want %s", got, OutboxNotDispatched)
 		}
 		hung.open()
-		if started := <-bStartedAfterSeal; started {
-			t.Fatal("BeginBatch(B) returned true after callTransport timeout sealed progress")
+		select {
+		case started := <-bStartedAfterSeal:
+			if started {
+				t.Fatal("BeginBatch(B) returned true after callTransport timeout sealed progress")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for BeginBatch(B) after callTransport timeout sealed progress")
 		}
 		waitForStillRunning(t, svc, 0)
 	})

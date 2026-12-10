@@ -998,17 +998,16 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 	smsDeviceID := v2keys.DeriveID(
 		"device", "google-primary", "google-primary\x1flocal",
 	)
-	smsLastReadMessageID := v2keys.DeriveID(
-		"message", "google-primary", "sms-conversation\x1fgoogle-server-1",
-	)
 	var lastRead sql.NullString
 	var lastReadAt int64
 	mustNoError(t, database.QueryRow(`
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, smsDeviceID, smsConversationID).Scan(&lastRead, &lastReadAt))
-	if !lastRead.Valid || lastRead.String != smsLastReadMessageID || lastReadAt != fixtureBaseMS+1_000 {
-		t.Errorf("SMS lossy read cursor = %+v at %d, want %s at %d", lastRead, lastReadAt, smsLastReadMessageID, fixtureBaseMS+1_000)
+	// google-server-2 is outgoing and google-server-1 is the 1 unread incoming
+	// row, so the cursor must sit before google-server-1 (NULL at 0).
+	if lastRead.Valid || lastReadAt != 0 {
+		t.Errorf("SMS lossy read cursor = %+v at %d, want NULL at 0", lastRead, lastReadAt)
 	}
 
 	aciConversation := "signal:" + fixtureSignalACI
@@ -1424,5 +1423,72 @@ func TestTransformWithIngestSeqPlacesReadCursorBeforeDelayedUnread(t *testing.T)
 	}
 	if rowIDs[delayedV2ID] <= cursor.LastReadRowID {
 		t.Fatalf("delayed rowid %d <= cursor LastReadRowID %d (v2 selector would skip delayed unread)", rowIDs[delayedV2ID], cursor.LastReadRowID)
+	}
+}
+
+func TestTransformPlacesReadCursorBeforeUnreadWhenHistoryStoredAfter(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	const convID = "signal:+16505550555"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "History After Unread", SourcePlatform: "signal", UnreadCount: 1,
+		Participants: `[{"name":"History After Unread","number":"+16505550555"}]`, LastMessageTS: fixtureBaseMS + 1_100,
+	}))
+	// Arrival order: A (reply, 1000) -> U (unread live, 1100) -> H (history, 900).
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:reply-1000", ConversationID: convID,
+		Body: "reply", TimestampMS: fixtureBaseMS + 1_000, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000001100", ConversationID: convID,
+		SenderNumber: "+16505550555", Body: "unread arrival",
+		TimestampMS: fixtureBaseMS + 1_100, SourcePlatform: "signal", FromHistorySync: false,
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000000900", ConversationID: convID,
+		SenderNumber: "+16505550555", Body: "backfilled history",
+		TimestampMS: fixtureBaseMS + 900, SourcePlatform: "signal", FromHistorySync: true,
+	}))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+
+	v2ConvID := v2keys.DeriveID("conversation", "signal-primary", convID)
+	v2DeviceID := v2keys.DeriveID("device", "signal-primary", "signal-primary\x1flocal")
+	replyV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1freply-1000")
+	unreadV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1f1700000001100")
+
+	cursor, err := v2.GetReadCursor(v2DeviceID, v2ConvID)
+	mustNoError(t, err)
+	if cursor.LastReadMessageID == nil || *cursor.LastReadMessageID != replyV2ID {
+		t.Fatalf("LastReadMessageID = %v, want %s (reply A, before unread U)", cursor.LastReadMessageID, replyV2ID)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	mustNoError(t, err)
+	rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{replyV2ID, unreadV2ID})
+	mustNoError(t, err)
+	if cursor.LastReadRowID != rowIDs[replyV2ID] {
+		t.Fatalf("LastReadRowID = %d, want %d", cursor.LastReadRowID, rowIDs[replyV2ID])
+	}
+	if rowIDs[unreadV2ID] <= cursor.LastReadRowID {
+		t.Fatalf("unread rowid %d <= cursor LastReadRowID %d (v2 selector would skip U)", rowIDs[unreadV2ID], cursor.LastReadRowID)
 	}
 }

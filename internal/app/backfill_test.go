@@ -2394,4 +2394,45 @@ func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("windowBackfill classifies delayed unread arrival before local reply as live", func(t *testing.T) {
+		convWin := makeConv("c-win-unread", "WinUnread")
+		convWin.Unread = true
+		convWin.LastMessageTimestamp = 1000 * 1000
+
+		mock := &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{convWin}},
+			},
+			messages: map[string][][]*gmproto.Message{
+				"c-win-unread": {{
+					makeOutgoingMsg("win-out-1000", "c-win-unread", "my reply", 1000),
+					makeMsg("win-in-900", "c-win-unread", "delayed unread", 900),
+				}},
+			},
+		}
+		a := newTestApp(t, mock)
+		_ = a.Store.UpsertConversation(&db.Conversation{
+			ConversationID: "c-win-unread", SourcePlatform: "sms", LastMessageTS: 1000,
+		})
+		if err := a.Store.UpsertMessage(&db.Message{
+			MessageID: "win-out-1000", ConversationID: "c-win-unread", IsFromMe: true,
+			Body: "my reply", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if !a.beginBackfill() {
+			t.Fatal("beginBackfill() returned false")
+		}
+		a.windowBackfill(time.UnixMilli(800))
+
+		got, err := a.Store.GetMessageByID("win-in-900")
+		if err != nil {
+			t.Fatalf("GetMessageByID(win-in-900): %v", err)
+		}
+		if got.FromHistorySync {
+			t.Fatal("win-in-900 FromHistorySync = true after windowBackfill, want false so MarkRead can acknowledge it")
+		}
+	})
 }

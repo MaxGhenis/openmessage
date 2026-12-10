@@ -312,3 +312,51 @@ func (p *fakeContextReadPoller) SendReadReceiptRequestContext(_ context.Context,
 	p.called = true
 	return p.ctxErr
 }
+
+type blockingStatusPoller struct {
+	fakePoller
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingStatusPoller) Status() signallive.StatusSnapshot {
+	close(p.entered)
+	<-p.release
+	return p.fakePoller.Status()
+}
+
+func TestMarkReadBeginsTrackingBeforeBlockingStatus(t *testing.T) {
+	p := &blockingStatusPoller{
+		fakePoller: fakePoller{
+			started: make(chan *fakePollerRun, 1),
+			status:  signallive.StatusSnapshot{Connected: true, Account: "+15550001111"},
+		},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	a := &Adapter{accountID: "signal-primary", poller: p}
+	progress := &bridge.ReadReceiptProgress{}
+	ctx, cancel := context.WithCancel(bridge.WithReadReceiptProgress(context.Background(), progress))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- a.MarkRead(ctx, bridge.ReadReceiptRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "signal:+15551234567"},
+			Messages:     []bridge.MessageRef{{RemoteID: "abc", AuthorID: "+15551234567", SentAt: time.UnixMilli(1000)}},
+		})
+	}()
+
+	<-p.entered
+	wrapped := progress.SealAndWrapError(context.DeadlineExceeded)
+	cancel()
+	close(p.release)
+	<-done
+
+	var partial *bridge.PartialReadReceiptError
+	if !errors.As(wrapped, &partial) || !partial.TrackedReadReceiptProgress() {
+		t.Fatalf("wrapped = %#v, want PartialReadReceiptError with TrackedReadReceiptProgress=true", wrapped)
+	}
+	if len(partial.UncertainReadTargetIDs()) != 0 || len(partial.DispatchedReadTargetIDs()) != 0 {
+		t.Fatalf("partial IDs = %+v, want none uncertain or dispatched before Status returns", partial)
+	}
+}

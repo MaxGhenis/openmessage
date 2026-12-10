@@ -1644,11 +1644,16 @@ func (w *Worker) historyMessage(
 	if message, ok := progress.insertedMessage(key); ok {
 		return message, true, nil
 	}
-	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
+	existing, found, err := w.findHistoryMessage(ctx, accountID, platform, event)
 	if err != nil {
 		return sqlite.Message{}, false, err
 	}
-	if exists {
+	if found {
+		if event.Live && !event.HistorySync && existing.FromHistorySync {
+			if _, err := w.messages.PromoteHistoryMessageToLive(ctx, existing.MessageID); err != nil {
+				return sqlite.Message{}, false, err
+			}
+		}
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1669,6 +1674,11 @@ func (w *Worker) historyMessage(
 		return sqlite.Message{}, false, err
 	}
 	if duplicateOf != nil {
+		if event.Live && !event.HistorySync && duplicateOf.FromHistorySync {
+			if _, err := w.messages.PromoteHistoryMessageToLive(ctx, duplicateOf.MessageID); err != nil {
+				return sqlite.Message{}, false, err
+			}
+		}
 		// History never refreshes an existing row, including its reactions;
 		// the stored copy stays as the live channel left it.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1679,6 +1689,15 @@ func (w *Worker) historyMessage(
 		return sqlite.Message{}, false, err
 	}
 	if !inserted {
+		if event.Live && !event.HistorySync {
+			if raced, racedFound, findErr := w.findHistoryMessage(ctx, accountID, platform, event); findErr != nil {
+				return sqlite.Message{}, false, findErr
+			} else if racedFound && raced.FromHistorySync {
+				if _, err := w.messages.PromoteHistoryMessageToLive(ctx, raced.MessageID); err != nil {
+					return sqlite.Message{}, false, err
+				}
+			}
+		}
 		// Another row already holds this message's primary or natural key
 		// (for example under a thread a repair moved it to).
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1722,43 +1741,43 @@ func (w *Worker) historyMessageConversation(
 	return conversation, remoteID, nil
 }
 
-// historyMessageExists reports whether v2 already holds the message a history
+// findHistoryMessage looks up whether v2 already holds the message a history
 // frame carries: under the message ID derived from its wire identity (wherever
 // a rebind or repair has since moved that row), or under its remote ID in the
 // thread its wire conversation ID is bound to (an outbox echo re-keys a local
 // send row to the remote ID while keeping its own message ID). A malformed
 // event reports false so messageProjection rejects it exactly as it would a
 // live frame.
-func (w *Worker) historyMessageExists(
+func (w *Worker) findHistoryMessage(
 	ctx context.Context,
 	accountID string,
 	platform bridge.Platform,
 	event bridge.MessageEvent,
-) (bool, error) {
+) (sqlite.Message, bool, error) {
 	remoteMessageID := strings.TrimSpace(event.RemoteMessageID)
 	remoteConversationID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if remoteMessageID == "" || strings.TrimSpace(remoteConversationID) == "" {
-		return false, nil
+		return sqlite.Message{}, false, nil
 	}
 	derivedID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
-	if _, err := w.messages.GetMessage(ctx, derivedID); err == nil {
-		return true, nil
+	if msg, err := w.messages.GetMessage(ctx, derivedID); err == nil {
+		return msg, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
 	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return false, nil
+		return sqlite.Message{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
-	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
-		return true, nil
+	if msg, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
+		return msg, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
-	return false, nil
+	return sqlite.Message{}, false, nil
 }
 
 func (w *Worker) resolveIdentity(

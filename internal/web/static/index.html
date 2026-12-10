@@ -12488,7 +12488,8 @@ body::after {
         }
       } else {
         const incomingKey = latestIncomingMessageKey(loadedMessages);
-        if (wantsReadOnOpen) {
+        const shouldReadNow = wantsReadOnOpen || state.v2Primary === true;
+        if (shouldReadNow) {
           if (!autoSelected) {
             markConversationRead(convo, incomingKey, { force: true });
           } else {
@@ -12497,6 +12498,8 @@ body::after {
           }
         } else if (state.v2Primary === null) {
           deferredMarkReadConvoIds.add(convo.ConversationID);
+        } else if (state.v2Primary === false) {
+          lastMarkedIncomingKeyByConvo.set(convo.ConversationID, incomingKey);
         }
       }
     }
@@ -19563,9 +19566,8 @@ body::after {
   startEventStream();
   loadTabs();
   loadQueuedSends();
-  checkStatus().finally(() => {
-    loadConversations();
-  });
+  loadConversations();
+  checkStatus();
   scheduleQueuedSendFlush(1000);
 
 })();

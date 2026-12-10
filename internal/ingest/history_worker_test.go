@@ -2020,3 +2020,46 @@ func TestHistoryWorkerPreservesLiveFlagOnCatchUpMessage(t *testing.T) {
 		t.Fatalf("read_cursors error = %v, want ErrNotFound (live catch-up message must not advance history cursor)", err)
 	}
 }
+
+func TestHistoryWorkerPromotesStoredHistoryRowOnlyWhenMarkedLive(t *testing.T) {
+	h := newHWTHarness(t, false)
+	conv := hwtConversation("c-promote", "Karl", false, hwtKarl)
+	h.liveConversation(t, conv)
+	h.pump(t)
+
+	delayed := hwtMessage{
+		id: "m-hist-then-live", conversation: "c-promote", from: hwtKarl, body: "delayed arrival", at: hwtStart.Add(900 * time.Millisecond),
+	}.proto()
+	histRec, err := GoogleHistoryMessageRecord(i01AccountID, hwtGeneration, "c-promote", conv, delayed, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.appendHistory(t, histRec)
+	h.pump(t)
+
+	if stored := h.message(t, "c-promote", "m-hist-then-live"); !stored.FromHistorySync {
+		t.Fatalf("initial history store FromHistorySync = false, want true")
+	}
+
+	// Re-fetching as ordinary history must keep FromHistorySync=true.
+	histRec2, err := GoogleHistoryMessageRecord(i01AccountID, hwtGeneration, "c-promote", conv, delayed, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.appendHistory(t, histRec2)
+	h.pump(t)
+	if stored := h.message(t, "c-promote", "m-hist-then-live"); !stored.FromHistorySync {
+		t.Fatalf("ordinary history refetch promoted FromHistorySync to false")
+	}
+
+	// Explicit live catch-up classification promotes the stored history row to FromHistorySync=false.
+	liveRec, err := GoogleHistoryLiveMessageRecord(i01AccountID, hwtGeneration, "c-promote", conv, delayed, h.tick())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.appendHistory(t, liveRec)
+	h.pump(t)
+	if stored := h.message(t, "c-promote", "m-hist-then-live"); stored.FromHistorySync {
+		t.Fatalf("after explicit live catch-up FromHistorySync = true, want false")
+	}
+}

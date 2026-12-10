@@ -201,17 +201,26 @@ func (b *Bridge) SendReadReceiptRequestContext(ctx context.Context, conversation
 	if len(targets) == 0 {
 		return errors.New("at least one Signal read receipt target is required")
 	}
+	progress := bridge.ReadReceiptProgressFromContext(ctx)
+	if !progress.BeginTracking() {
+		return commandNotDispatchedError("send Signal read receipt", context.DeadlineExceeded, nil)
+	}
 	status := b.Status()
 	account := strings.TrimSpace(status.Account)
 	if !status.Connected || account == "" {
 		return errors.New("signal live sync is not connected")
 	}
-	progress := bridge.ReadReceiptProgressFromContext(ctx)
-	if !progress.BeginTracking() {
-		return commandNotDispatchedError("send Signal read receipt", context.DeadlineExceeded, nil)
-	}
+	refreshedContacts := false
+	resolvedAuthors := make(map[string]string, len(targets))
 	batches, unsupported, unsupportedIDs := buildReadReceiptBatches(conversationID, targets, func(value string) string {
-		return b.resolveContactAddressContext(ctx, value)
+		if cached, ok := resolvedAuthors[value]; ok {
+			return cached
+		}
+		resolved := b.resolveContactAddressWithRefresh(ctx, value, !refreshedContacts, func() {
+			refreshedContacts = true
+		})
+		resolvedAuthors[value] = resolved
+		return resolved
 	})
 	if err := ctx.Err(); err != nil {
 		return commandNotDispatchedError("send Signal read receipt", err, nil)
