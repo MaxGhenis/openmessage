@@ -10211,6 +10211,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
   let olderRequests = 0;
   let nearTopTargetID = '';
   let holdNextPoll = false;
+  let applyPollUpdate = false;
   let pollHeld = false;
   let pollFulfilled = false;
   let releaseHeldPoll = () => {};
@@ -10253,14 +10254,24 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
             ReplyToID: nearTopTargetID,
             Body: Array.from({ length: 6 }, (_, idx) => `Tall trailing line ${idx + 1}`).join('\n'),
           };
+          msgs[2] = {
+            ...msgs[2],
+            MediaID: '',
+            MimeType: '',
+            Body: applyPollUpdate ? 'Polled row update' : 'Pre-poll stable row',
+          };
         }
         if (holdNextPoll) {
           holdNextPoll = false;
+          applyPollUpdate = true;
           pollHeld = true;
           await new Promise(resolve => {
             releaseHeldPoll = resolve;
           });
-          await route.fulfill({ response, json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs } });
+          const updatedMsgs = msgs.length >= 3
+            ? msgs.map((m, idx) => (idx === 2 ? { ...m, MediaID: '', MimeType: '', Body: 'Polled row update' } : m))
+            : msgs;
+          await route.fulfill({ response, json: Array.isArray(payload) ? updatedMsgs : { ...payload, messages: updatedMsgs } });
           pollFulfilled = true;
           return { handled: true };
         }
@@ -10314,9 +10325,19 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     await page.waitForTimeout(3100);
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Polled row update');
     await page.waitForTimeout(250);
     const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
     expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
+
+    // A routine poll started after the 3s jump anchor expires while still paused at <72px from bottom must not yank to bottom.
+    await Promise.all([
+      page.waitForResponse(resp => resp.url().includes(`/api/conversations/${encodeURIComponent(pagedConversationID)}/messages`) && !resp.url().includes('before=')),
+      page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0)),
+    ]);
+    await page.waitForTimeout(150);
+    const afterRoutinePoll = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(Math.abs(afterRoutinePoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
 
     // Delayed older fetch started before a jump must not clobber the post-jump render window or snap back to the pre-jump anchor.
     holdNextOlder = true;
@@ -10426,6 +10447,10 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
   let sendRequests = [];
   let nextSendStatus = 200;
   let nextSendError = '';
+  let holdNextSend = false;
+  let sendHeld = false;
+  let sendFulfilled = false;
+  let releaseHeldSend = () => {};
 
   try {
     await page.route(
@@ -10453,6 +10478,13 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
         try {
           const payload = route.request().postDataJSON?.() || {};
           sendRequests.push(payload);
+          if (holdNextSend) {
+            holdNextSend = false;
+            sendHeld = true;
+            await new Promise(resolve => {
+              releaseHeldSend = resolve;
+            });
+          }
           if (nextSendStatus !== 200) {
             const status = nextSendStatus;
             const error = nextSendError || 'Send failed';
@@ -10463,9 +10495,11 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
               contentType: 'application/json',
               body: JSON.stringify({ error }),
             });
+            sendFulfilled = true;
             return;
           }
           await route.continue();
+          sendFulfilled = true;
         } catch (err) {
           if (!isRouteTeardownError(page, err)) throw err;
         }
@@ -10599,6 +10633,9 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await draftTextarea.fill(editedGuardBody);
     failDrafts = true;
     draftsFailuresServed = 0;
+    holdNextSend = true;
+    sendHeld = false;
+    sendFulfilled = false;
     await page.locator('#compose-input').fill(`Centered restore during drafts outage ${Date.now()}`);
     await page.locator('#compose-input').press('Enter');
     await expect(searchInput).toHaveValue('');
@@ -10606,6 +10643,9 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await expect(draftTextarea).toBeVisible({ timeout: 10000 });
     await expect(draftTextarea).toHaveValue(editedGuardBody);
     failDrafts = false;
+    releaseHeldSend();
+    await expect.poll(() => sendFulfilled).toBe(true);
+    await expect(draftTextarea).toHaveValue(editedGuardBody);
 
     // 3. In-flight AI draft Send stays disabled across centered-send redraw until /api/drafts/send completes.
     await searchInput.fill('Paged message 040');
@@ -10671,10 +10711,11 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
 
     releaseRestoreLatest();
     await expect.poll(() => restoreLatestFulfilled).toBe(true);
+    const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
+    await expect(failedMidRestoreMsg).toBeVisible();
     await expect(searchInput).toHaveValue('');
     await expect(page.locator('#thread-feedback')).toContainText("This conversation can't send right now.");
     await expect(page.locator('#thread-feedback')).not.toContainText(/queued/i);
-    const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
     await failedMidRestoreMsg.hover();
     await failedMidRestoreMsg.locator('.action-retry-send').click();
     await expect
@@ -10742,7 +10783,107 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
       .toBe(true);
     expect(sendRequests.some(req => req && (req.message === reloadCaption || req.body === reloadCaption))).toBe(false);
     await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+
+    // 6. A second reload while flush is reading the interrupted photo marks missing_attachment_data and fails the paired text instead of sending alone.
+    await page.evaluate(() => {
+      sessionStorage.setItem('testForceOffline', '1');
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+      Object.defineProperty(IDBObjectStore.prototype, 'put', {
+        configurable: true,
+        value() { return {}; },
+      });
+      Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+        configurable: true,
+        get() { return null; },
+        set() {},
+      });
+    });
+    const secondReloadCaption = `Second reload during IDB read ${Date.now()}`;
+    await page.locator('#file-input').setInputFiles({
+      name: 'second-reload-pending.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 90, 60, 210),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(secondReloadCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media') && queue.some(item => item.body === caption);
+      }, secondReloadCaption))
+      .toBe(true);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media' && item.status === 'pending')
+          && queue.some(item => item.body === caption && item.status === 'pending');
+      }, secondReloadCaption))
+      .toBe(true);
+
+    // Come online with IDB get hanging so reload #2 hits while media status is 'sending'.
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testForceOffline');
+      Object.defineProperty(IDBObjectStore.prototype, 'get', {
+        configurable: true,
+        value() { return {}; },
+      });
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.type === 'media' && item.file_name === 'second-reload-pending.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'sending' && text && text.status === 'pending');
+      }, secondReloadCaption))
+      .toBe(true);
+
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.type === 'media' && item.file_name === 'second-reload-pending.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'failed' && media.missing_attachment_data === true && text && text.status === 'failed');
+      }, secondReloadCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === secondReloadCaption || req.body === secondReloadCaption))).toBe(false);
+    await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 7. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
+    await openConversation(page, 'Paged Thread');
+    const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
+    holdNextSend = true;
+    sendHeld = false;
+    sendFulfilled = false;
+    await page.locator('#file-input').setInputFiles({
+      name: 'connected-sms-photo.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 200, 120, 40),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(onlineNonCenteredCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect.poll(() => sendHeld).toBe(true);
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
+    releaseHeldSend();
+    await expect.poll(() => sendFulfilled).toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
   } finally {
+    releaseHeldSend();
     releaseSendDraft();
     releaseAroundRefresh();
     releaseRestoreLatest();

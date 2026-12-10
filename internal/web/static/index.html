@@ -6738,6 +6738,7 @@ body::after {
   let pendingSendQueue = [];
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
+  let pendingQueuedSendRepairPromise = Promise.resolve();
   let pendingSendsDBPromise = null;
   let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
@@ -11237,10 +11238,58 @@ body::after {
     }
   }
 
+  function failPairedQueuedTextForMissingMedia(mediaID, message = 'Attachment data is no longer available.') {
+    if (!mediaID) return;
+    pendingSendQueue
+      .filter(candidate => candidate.status === 'pending' && candidate.paired_media_id === mediaID)
+      .forEach(candidate => {
+        updateQueuedSend(candidate.id, {
+          status: 'failed',
+          wait_for_reconnect: false,
+          next_attempt_at: 0,
+          last_error: message,
+        });
+      });
+  }
+
+  async function repairInterruptedQueuedMedia(interruptedMediaIDs) {
+    for (const id of interruptedMediaIDs) {
+      const item = findQueuedSend(id);
+      if (!item || item.type !== 'media' || item.status !== 'failed' || item.missing_attachment_data) continue;
+      try {
+        await pendingSendFile(item);
+      } catch (err) {
+        if (err && err.code === 'MISSING_ATTACHMENT_DATA') {
+          const message = userFacingErrorMessage(err, 'send') || 'Attachment data is no longer available.';
+          updateQueuedSend(item.id, {
+            missing_attachment_data: true,
+            last_error: message,
+          });
+          failPairedQueuedTextForMissingMedia(item.id, message);
+        }
+      }
+    }
+  }
+
   function loadQueuedSends() {
+    const interruptedMediaIDs = [];
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        parsed.forEach(entry => {
+          if (
+            entry
+            && typeof entry === 'object'
+            && entry.type === 'media'
+            && String(entry.status || '').trim() === 'sending'
+            && !entry.missing_attachment_data
+          ) {
+            const id = String(entry.id || '').trim();
+            if (id) interruptedMediaIDs.push(id);
+          }
+        });
+      }
       pendingSendQueue = Array.isArray(parsed)
         ? parsed.map(normalizeQueuedSend).filter(Boolean)
         : [];
@@ -11248,6 +11297,11 @@ body::after {
       console.warn('Failed to load pending sends:', err);
       pendingSendQueue = [];
     }
+    pendingQueuedSendRepairPromise = interruptedMediaIDs.length
+      ? repairInterruptedQueuedMedia(interruptedMediaIDs).catch(err => {
+          console.warn('Failed to verify interrupted queued media:', err);
+        })
+      : Promise.resolve();
     pruneOrphanedPendingSendFiles().catch(() => {});
   }
 
@@ -11720,8 +11774,7 @@ body::after {
       .find(item => (
         item
         && item.status === 'pending'
-        && !queuedSendCanFlush(item)
-        && !(Number(item.next_attempt_at || 0) > Date.now())
+        && (item.wait_for_reconnect || !platformReadyForQueuedSend(item.platform))
       )) || null;
   }
 
@@ -11828,6 +11881,7 @@ body::after {
     const sentConvoIDs = new Set();
     const attemptedIDs = new Set();
     try {
+      await pendingQueuedSendRepairPromise;
       while (true) {
         const item = pendingSendQueue.find(candidate => !attemptedIDs.has(candidate.id) && queuedSendCanFlush(candidate));
         if (!item) break;
@@ -11861,16 +11915,7 @@ body::after {
             missing_attachment_data: missingAttachmentData,
           });
           if (missingAttachmentData) {
-            pendingSendQueue
-              .filter(candidate => candidate.status === 'pending' && candidate.paired_media_id === item.id)
-              .forEach(candidate => {
-                updateQueuedSend(candidate.id, {
-                  status: 'failed',
-                  wait_for_reconnect: false,
-                  next_attempt_at: 0,
-                  last_error: message,
-                });
-              });
+            failPairedQueuedTextForMissingMedia(item.id, message);
           }
           if (!keepPending && activeConvoId === item.conversation_id) {
             showThreadFeedback(message, 'send');
@@ -12420,6 +12465,8 @@ body::after {
   let lastLatestThreadMessages = [];
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
+  let threadFollowBottomPausedByJump = false;
+  let threadFollowBottomPausedAtTop = 0;
   let pendingBottomScrollFrame = 0;
   let threadContentResizeObserver = null;
   let threadViewportResizeObserver = null;
@@ -12506,6 +12553,8 @@ body::after {
     loadingOlderMessages = false;
     lastThreadSignature = '';
     threadShouldFollowBottom = true;
+    threadFollowBottomPausedByJump = false;
+    threadFollowBottomPausedAtTop = 0;
     threadIgnoreScrollSyncUntil = 0;
     threadScrollIntentUntil = 0;
     threadPointerScrollActive = false;
@@ -12551,6 +12600,7 @@ body::after {
 
   function holdThreadBottomFollow(ms = 180) {
     threadShouldFollowBottom = true;
+    threadFollowBottomPausedByJump = false;
     threadIgnoreScrollSyncUntil = Math.max(threadIgnoreScrollSyncUntil, performance.now() + ms);
   }
 
@@ -12559,6 +12609,7 @@ body::after {
   }
 
   function armThreadUserScrollIntent(ms = 400) {
+    threadFollowBottomPausedByJump = false;
     threadScrollIntentUntil = Math.max(threadScrollIntentUntil, performance.now() + ms);
   }
 
@@ -12754,6 +12805,9 @@ body::after {
       armProgrammaticInstantScroll(targetScrollTop);
       $messagesArea.scrollTop = targetScrollTop;
     }
+    if (threadFollowBottomPausedByJump) {
+      threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+    }
     threadJumpAnchor.expectedScrollTop = $messagesArea.scrollTop;
     return true;
   }
@@ -12764,12 +12818,14 @@ body::after {
     if (!el || !$messagesArea) return false;
     threadJumpSeq += 1;
     threadShouldFollowBottom = false;
+    threadFollowBottomPausedByJump = true;
     threadScrollIntentUntil = 0;
     threadPointerScrollActive = false;
     clearThreadProgrammaticScroll();
     clearThreadJumpAnchor();
     highlightThreadMessage(el);
     const targetScrollTop = centeredScrollTopForElement(el);
+    threadFollowBottomPausedAtTop = targetScrollTop !== null ? targetScrollTop : $messagesArea.scrollTop;
     if (targetScrollTop === null) {
       if (behavior === 'smooth') {
         armProgrammaticSmoothScroll(NaN);
@@ -12777,6 +12833,7 @@ body::after {
       } else {
         el.scrollIntoView({ behavior: 'auto', block: 'center' });
         armProgrammaticInstantScroll($messagesArea.scrollTop);
+        threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
       }
       if (settle) {
         armThreadJumpAnchor(id);
@@ -14115,11 +14172,17 @@ body::after {
     observeThreadViewportResize();
 
     if (preserveAnchor && restoreThreadViewportAnchor(preserveAnchor)) {
+      if (threadFollowBottomPausedByJump) {
+        threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+      }
       if (threadShouldFollowBottom) {
         syncThreadBottomFollowState();
       }
     } else if (older) {
       $messagesArea.scrollTop = $messagesArea.scrollHeight - previousScrollHeight + previousScrollTop;
+      if (threadFollowBottomPausedByJump) {
+        threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+      }
       if (threadShouldFollowBottom) {
         syncThreadBottomFollowState();
       }
@@ -14128,6 +14191,9 @@ body::after {
       scheduleThreadBottomScroll(true);
     } else {
       $messagesArea.scrollTop = previousScrollTop;
+      if (threadFollowBottomPausedByJump) {
+        threadFollowBottomPausedAtTop = $messagesArea.scrollTop;
+      }
       if (threadShouldFollowBottom) {
         syncThreadBottomFollowState();
       }
@@ -14356,7 +14422,7 @@ body::after {
     const startJumpSeq = threadJumpSeq;
     let olderJumpOccurred = false;
     let olderPostJumpAnchor = null;
-    const wasNearBottom = !older && threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor() && (threadShouldFollowBottom || isThreadNearBottom());
+    const wasNearBottom = !older && threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor() && (threadShouldFollowBottom || (!threadFollowBottomPausedByJump && isThreadNearBottom()));
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14983,7 +15049,19 @@ body::after {
   $messagesArea.addEventListener('scroll', (event) => {
     const programmaticActive = isProgrammaticThreadScrollActive(event);
     if (!programmaticActive && hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
+      threadFollowBottomPausedByJump = false;
       syncThreadBottomFollowState();
+    } else if (
+      threadFollowBottomPausedByJump
+      && !programmaticActive
+      && !hasActiveThreadJumpAnchor()
+      && threadSearchMode !== 'centered'
+      && !shouldIgnoreThreadScrollSync()
+      && threadDistanceFromBottom() <= 2
+      && Math.abs($messagesArea.scrollTop - threadFollowBottomPausedAtTop) > 2
+    ) {
+      threadFollowBottomPausedByJump = false;
+      threadShouldFollowBottom = true;
     }
     if (!activeConvoId || loadingOlderMessages) return;
     if (programmaticActive) {
