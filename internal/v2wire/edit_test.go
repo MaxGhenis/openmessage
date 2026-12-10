@@ -567,4 +567,94 @@ func TestEditMessageV2ConcurrencyAndFailureModes(t *testing.T) {
 			t.Fatalf("stored message after conflict = %+v, err=%v; want \"phone edit\"", got, err)
 		}
 	})
+
+	t.Run("signal edit falls back without quote when reply target matches no stored message", func(t *testing.T) {
+		store := openV2TestStore(t)
+		nowMS := time.Now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID:   "account-signal",
+			BridgeKey:   "signal",
+			DisplayName: "Signal",
+			Mode:        sqlite.AccountModeLive,
+			Enabled:     true,
+			ConfigJSON:  "{}",
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		if err := store.UpsertConversation(sqlite.Conversation{
+			ConversationID:       "conv-sig-group",
+			AccountID:            "account-signal",
+			RemoteConversationID: "signal-group:crew",
+			Kind:                 sqlite.ConversationKindGroup,
+			Title:                "Crew",
+			NotificationMode:     sqlite.NotificationModeAll,
+			MetadataJSON:         "{}",
+			CreatedAtMS:          nowMS,
+			UpdatedAtMS:          nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+		missingQuoteID := "sig-missing-aci-or-e164-hash"
+		projectV2TestMessage(t, store, sqlite.Message{
+			MessageID:       "msg-sig-reply",
+			ConversationID:  "conv-sig-group",
+			AccountID:       "account-signal",
+			RemoteMessageID: "1700000000900",
+			Direction:       sqlite.MessageDirectionOutgoing,
+			Body:            "before",
+			ReplyToRemoteID: &missingQuoteID,
+			State:           sqlite.MessageStateActive,
+			OccurredAtMS:    nowMS,
+		})
+
+		var requests []bridge.EditRequest
+		sender := &hookEditSender{
+			onSend: func(req bridge.EditRequest) {
+				requests = append(requests, req)
+			},
+		}
+		// Return signal_edit_reply_target_missing on the first call (with ReplyTo)
+		// and succeed on the second call (without ReplyTo).
+		adapter := &conditionalMissingQuoteEditSender{inner: sender}
+		deps := NativeDeps{
+			V2: store,
+			Registry: editTestRegistry{
+				caps:   map[string]bridge.CapabilitySet{"account-signal": {TextSend: true, EditMessage: true}},
+				sender: adapter,
+			},
+		}
+		res, err := EditMessageV2(context.Background(), deps, EditInput{
+			ConversationID: "conv-sig-group",
+			MessageID:      "msg-sig-reply",
+			Body:           "after",
+		})
+		if err != nil {
+			t.Fatalf("EditMessageV2(missing quote fallback) error = %v", err)
+		}
+		if res.Body != "after" || len(requests) != 2 || requests[0].ReplyTo == nil || requests[1].ReplyTo != nil {
+			t.Fatalf("requests = %+v, want 2 calls (with ReplyTo then nil ReplyTo)", requests)
+		}
+	})
+}
+
+type conditionalMissingQuoteEditSender struct {
+	inner *hookEditSender
+}
+
+func (c *conditionalMissingQuoteEditSender) EditMessage(ctx context.Context, req bridge.EditRequest) (bridge.SendResult, error) {
+	if c.inner.onSend != nil {
+		c.inner.onSend(req)
+	}
+	if req.ReplyTo != nil {
+		return bridge.SendResult{}, bridge.OpError{
+			Class:       bridge.FailureUnsupported,
+			Operation:   "edit_message",
+			Fingerprint: "signal_edit_reply_target_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("signal reply target not found"),
+		}
+	}
+	return bridge.SendResult{RemoteMessageID: req.Target.RemoteID}, nil
 }

@@ -236,6 +236,41 @@ func TestLegacySignalEditMessageEnforcesEligibilityAndWindow(t *testing.T) {
 	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantSyncedParams) {
 		t.Fatalf("synced fallback edit daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantSyncedParams)
 	}
+
+	// Legacy Signal reply whose ReplyToID matches no stored message falls back to editing without quote.
+	missingQuoteReplyID := "signal:1700092800099"
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      missingQuoteReplyID,
+		ConversationID: convoID,
+		SenderNumber:   "+15551230000",
+		Body:           "reply with unresolvable quote",
+		TimestampMS:    recentTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		ReplyToID:      "signal:missing-parent-aci-hash",
+		SourcePlatform: "signal",
+		SourceID:       "1700092800099",
+	}); err != nil {
+		t.Fatalf("seed reply with missing quote target: %v", err)
+	}
+	capturedMethod = ""
+	capturedParams = nil
+	updatedMissingQuote, err := bridge.EditMessage(convoID, missingQuoteReplyID, "after unresolvable quote")
+	if err != nil {
+		t.Fatalf("EditMessage(missing quote fallback) error = %v", err)
+	}
+	if updatedMissingQuote.Body != "after unresolvable quote" || !updatedMissingQuote.Edited {
+		t.Fatalf("updated missing-quote message = %+v", updatedMissingQuote)
+	}
+	wantMissingQuoteParams := map[string]any{
+		"account":       "+15551230000",
+		"message":       "after unresolvable quote",
+		"editTimestamp": int64(1700092800099),
+		"groupId":       "group-123",
+	}
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantMissingQuoteParams) {
+		t.Fatalf("missing-quote fallback daemon RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantMissingQuoteParams)
+	}
 }
 
 func TestSignalEditPreservationAcrossOutOfOrderAndLateEcho(t *testing.T) {

@@ -2257,6 +2257,51 @@ func TestQualifyingContentPlaceholderTapbackAndWhatsAppAliasGuards(t *testing.T)
 		t.Fatalf("InTx multi-sender unmarked check: %v", err)
 	}
 
+	// Pre-upgrade unmarked "[Photo]" from A + reacted/literal "[Photo]" from B at the
+	// same timestamp must also keep both rather than narrowing to A and deleting A's text.
+	for _, m := range []*Message{
+		{
+			MessageID:      "wa-pre-react-a",
+			ConversationID: "wa-conv-multi-reacted",
+			Body:           "[Photo]",
+			TimestampMS:    750,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-pre-react-a",
+		},
+		{
+			MessageID:      "wa-pre-react-b",
+			ConversationID: "wa-conv-multi-reacted",
+			Body:           "[Photo]",
+			TimestampMS:    750,
+			SenderNumber:   "+15559990000",
+			Reactions:      `[{"emoji":"👍","sender":"+15551112222"}]`,
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-pre-react-b",
+		},
+	} {
+		if err := store.UpsertMessage(m); err != nil {
+			t.Fatalf("seed %s: %v", m.MessageID, err)
+		}
+	}
+	if err := store.InTx(func(tx *StoreTx) error {
+		got, err := tx.FindUnresolvedWhatsAppPlaceholderAliasForMessage(&Message{
+			ConversationID: "wa-conv-multi-reacted",
+			Body:           "[Photo]",
+			TimestampMS:    750,
+			SenderNumber:   "+15551112222",
+			SourcePlatform: "whatsapp",
+			SourceID:       "src-real-react-a",
+			MediaID:        "wa-media-react-a",
+		})
+		if err != nil || got != nil {
+			t.Fatalf("multi-sender with reacted row matched alias: got=%+v err=%v", got, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("InTx multi-sender reacted check: %v", err)
+	}
+
 	// Native WhatsApp/Signal messages with literal tapback phrasing unarchive and are not treated as SMS tapbacks.
 	if err := store.UpsertConversation(&Conversation{
 		ConversationID: "wa-tapback-literal",

@@ -1353,6 +1353,9 @@ func (b *Bridge) EditMessage(conversationID, targetMessageID, newBody string) (*
 		},
 		SendEdit: func(target *db.Message, remoteID, body string) error {
 			_, err := b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{RemoteID: target.ReplyToID})
+			if errors.Is(err, ErrReplyTargetNotFound) {
+				_, err = b.SendEditRequest(target.ConversationID, remoteID, body, ReplyTarget{})
+			}
 			return err
 		},
 		OnMessagesChange:      onMessages,

@@ -1470,4 +1470,46 @@ func TestApplyConversationSnapshotFolderLockTracksMoveOutOfSpam(t *testing.T) {
 	if got, _ := store.GetConversation("spam-unmark"); got.RestrictedFolder || got.KeepArchived || got.FolderLockUS != 0 || got.LastMessageTS != 6000 {
 		t.Fatalf("late ACTIVE snapshot > lock did not clear lock (or regressed recency): %+v", got)
 	}
+
+	// 7) KEEP_ARCHIVED lock at T2, new message at T3, user moves to Inbox, then
+	// delayed T1 SPAM snapshot arrives (< FolderLockUS T2) -> must NOT restrict or re-archive.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "keep-then-old-spam",
+		Name:              "KeepThenOldSpam",
+		LastMessageTS:     2000,
+		LastMessageUS:     2000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("seed KEEP_ARCHIVED at T2: %v", err)
+	}
+	if _, err := store.StoreMessageAndMaybeUnarchive(&Message{
+		MessageID:      "msg-keep-t3",
+		ConversationID: "keep-then-old-spam",
+		Body:           "t3",
+		TimestampMS:    3000,
+		TimestampUS:    3000 * 1000,
+		Status:         "INCOMING_COMPLETE",
+	}, true, true, ""); err != nil {
+		t.Fatalf("store msg-keep-t3: %v", err)
+	}
+	if err := store.SetConversationTab("keep-then-old-spam", TabInbox); err != nil {
+		t.Fatalf("SetConversationTab(TabInbox): %v", err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "keep-then-old-spam",
+		Name:              "KeepThenOldSpam",
+		LastMessageTS:     1000, // T1 < FolderLockUS (T2=2000)
+		LastMessageUS:     1000 * 1000,
+		Tab:               TabArchive,
+		KeepArchived:      true,
+		RestrictedFolder:  true,
+		FolderStatusKnown: true,
+	}); err != nil {
+		t.Fatalf("delayed T1 SPAM snapshot: %v", err)
+	}
+	if got, _ := store.GetConversation("keep-then-old-spam"); got.Tab != TabInbox || got.RestrictedFolder || got.FolderLockUS != 2000*1000 {
+		t.Fatalf("delayed T1 SPAM snapshot overrode T2 lock / moved Inbox to Archive: %+v", got)
+	}
 }
