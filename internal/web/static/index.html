@@ -46,6 +46,9 @@
   --font-mono: 'Public Sans', -apple-system, sans-serif;
   --shadow-soft: 0 24px 48px rgba(0, 0, 0, 0.24);
   --shadow-glow: 0 0 40px rgba(92, 124, 255, 0.08);
+  color-scheme: dark;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.58);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.75);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -2887,6 +2890,9 @@ body::after {
     --shell-3: #f7f9fc;
     --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
     --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+    color-scheme: light;
+    --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
   .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
@@ -5182,6 +5188,60 @@ body::after {
   background: var(--bg-surface);
   border-color: var(--border-accent);
   box-shadow: none;
+}
+
+.compose-input::-webkit-scrollbar,
+.draft-text::-webkit-scrollbar,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.compose-input::-webkit-scrollbar-track,
+.draft-text::-webkit-scrollbar-track,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-track {
+  margin: 8px 0;
+}
+
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
+  margin: 4px 0;
+}
+
+.compose-input::-webkit-scrollbar-corner,
+.draft-text::-webkit-scrollbar-corner,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-thumb,
+.draft-text::-webkit-scrollbar-thumb,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+.compose-input::-webkit-scrollbar-thumb:hover,
+.draft-text::-webkit-scrollbar-thumb:hover,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+
+/* Keep scrollbar-width/color scoped to browsers without ::-webkit-scrollbar
+   because Chromium 121+ disables ::-webkit-scrollbar* when both are set. */
+@supports not selector(::-webkit-scrollbar) {
+  .compose-input,
+  .draft-text,
+  .emoji-full-panel .emoji-grid {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }
 
 .attach-btn,
@@ -12732,8 +12792,24 @@ body::after {
 
   function autosizeDraftTextarea(ta) {
     if (!ta) return;
+    // Keep #messages-area's vertical scrollbar intact while collapsing ta so the
+    // draft does not momentarily measure 4px wider than its post-resize width,
+    // and hold the banner height so collapsing ta does not clamp scrollTop.
+    const area = $messagesArea && $messagesArea.contains(ta) && $messagesArea.scrollHeight > $messagesArea.clientHeight
+      ? $messagesArea
+      : null;
+    const banner = area ? ta.closest('.draft-banner') : null;
+    const prevAreaOverflowY = area ? area.style.overflowY : '';
+    const prevBannerMinHeight = banner ? banner.style.minHeight : '';
+    const bannerHeight = banner ? banner.getBoundingClientRect().height : 0;
+    if (banner && bannerHeight > 0) banner.style.minHeight = bannerHeight + 'px';
+    if (area) area.style.overflowY = 'scroll';
+    ta.style.overflowY = 'hidden';
     ta.style.height = 'auto';
     ta.style.height = Math.max(42, ta.scrollHeight) + 'px';
+    ta.style.overflowY = '';
+    if (area) area.style.overflowY = prevAreaOverflowY;
+    if (banner) banner.style.minHeight = prevBannerMinHeight;
   }
 
   function threadDateBucket(timestampMS) {
@@ -14761,11 +14837,19 @@ body::after {
   function autoResize() {
     if (!$composeInput.value) {
       $composeInput.style.height = '';
+      $composeInput.style.overflowY = '';
     } else {
-      $composeInput.style.height = 'auto';
-      const computedMax = parseFloat(getComputedStyle($composeInput).maxHeight);
+      const cs = getComputedStyle($composeInput);
+      const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      const computedMax = parseFloat(cs.maxHeight);
       const maxInputHeight = Number.isFinite(computedMax) && computedMax > 0 ? computedMax : 160;
-      $composeInput.style.height = Math.min($composeInput.scrollHeight, maxInputHeight) + 'px';
+      // Hide overflow while measuring at height:auto so collapsing to rows="1"
+      // cannot trigger a temporary scrollbar and cause a premature line wrap.
+      $composeInput.style.overflowY = 'hidden';
+      $composeInput.style.height = 'auto';
+      const contentHeight = $composeInput.scrollHeight + borderY;
+      $composeInput.style.height = Math.min(contentHeight, maxInputHeight) + 'px';
+      $composeInput.style.overflowY = contentHeight > maxInputHeight ? 'auto' : 'hidden';
     }
     const hasText = !!$composeInput.value.trim();
     if (editingMsg) {
@@ -14792,6 +14876,70 @@ body::after {
       $scheduleBtn.disabled = !activeConversation || composeSendInFlight || (!canScheduleText && !canScheduleMedia);
     }
     refreshOpenComposePopoverBounds();
+  }
+
+  function createRafCoalescer(fn) {
+    let pendingFrame = 0;
+    return () => {
+      if (pendingFrame) return;
+      pendingFrame = requestAnimationFrame(() => {
+        pendingFrame = 0;
+        fn();
+      });
+    };
+  }
+
+  function observeWidthResize(el, onWidthChange, box = 'border-box', defer = true) {
+    if (typeof ResizeObserver !== 'function' || !el) return;
+    let lastWidth = 0;
+    const trigger = defer ? createRafCoalescer(onWidthChange) : onWidthChange;
+    const isContentBox = box === 'content-box';
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const boxSize = isContentBox ? entry.contentBoxSize?.[0]?.inlineSize : entry.borderBoxSize?.[0]?.inlineSize;
+      const fallback = isContentBox ? (entry.contentRect?.width ?? el.clientWidth) : el.offsetWidth;
+      const nextWidth = Math.round(typeof boxSize === 'number' ? boxSize : fallback);
+      if (nextWidth > 0 && nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        trigger();
+      }
+    });
+    observer.observe(el, { box });
+  }
+
+  function autosizeMountedDrafts() {
+    if (!$messagesArea) return;
+    const draftInputs = $messagesArea.querySelectorAll('textarea.draft-text');
+    if (!draftInputs.length) return;
+    const prevScrollTop = $messagesArea.scrollTop;
+    draftInputs.forEach(autosizeDraftTextarea);
+    const maxScroll = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
+    const targetScrollTop = Math.min(prevScrollTop, maxScroll);
+    // Avoid writing scrollTop unless clamping changed it by more than 1px (subpixel
+    // scroll clamping can differ slightly from rounded scrollHeight - clientHeight),
+    // since assigning scrollTop cancels in-progress smooth scrollIntoView animations.
+    if (Math.abs($messagesArea.scrollTop - targetScrollTop) > 1) {
+      $messagesArea.scrollTop = targetScrollTop;
+    }
+  }
+
+  const scheduleComposeResize = createRafCoalescer(() => {
+    if ($composeInput && $composeInput.value) autoResize();
+  });
+  const scheduleDraftResize = createRafCoalescer(autosizeMountedDrafts);
+
+  observeWidthResize($composeInput, () => {
+    if ($composeInput.value) scheduleComposeResize();
+  }, 'border-box', false);
+
+  observeWidthResize($messagesArea, scheduleDraftResize, 'content-box', false);
+
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(() => {
+      if ($composeInput && $composeInput.value) autoResize();
+      autosizeMountedDrafts();
+    });
   }
 
   if (typeof ResizeObserver === 'function' && $chatPane) {
@@ -14831,10 +14979,10 @@ body::after {
         }
       }
       if ((widthChanged || heightChanged) && $composeInput.value) {
-        autoResize();
+        scheduleComposeResize();
       }
       if (widthChanged && $messagesArea) {
-        $messagesArea.querySelectorAll('.draft-banner textarea').forEach(autosizeDraftTextarea);
+        scheduleDraftResize();
       }
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
         $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
