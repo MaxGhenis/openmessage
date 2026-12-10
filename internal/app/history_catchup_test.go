@@ -2548,3 +2548,199 @@ func sqliteV2Proto(store *sqlite.Store, remoteID string) (string, error) {
 	proto, _ := sqlite.ParseConversationDisplayProtocol(conv.MetadataJSON)
 	return proto, nil
 }
+
+type hookedAuthoritativeIngress struct {
+	*hcdIngress
+	beforeAppendReconciled func(convID string)
+}
+
+func (h *hookedAuthoritativeIngress) AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error {
+	if h.beforeAppendReconciled != nil {
+		h.beforeAppendReconciled(conversation.GetConversationID())
+	}
+	return h.hcdIngress.AppendReconciledConversation(ctx, conversation)
+}
+
+func TestReconcileTieDoesNotOverwriteLiveUpdateBetweenCheckAndWrite(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	const convID = "conv-tie-race"
+	const phone = "+15555550188"
+	baseSMS := &gmproto.Conversation{
+		ConversationID:       convID,
+		Name:                 "Peer Race",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer Race",
+			ID:              &gmproto.SmallInfo{Number: phone},
+			FormattedNumber: phone,
+		}},
+	}
+	liveRCS := &gmproto.Conversation{
+		ConversationID:       convID,
+		Name:                 "Peer Race",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants:         baseSMS.Participants,
+	}
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{baseSMS}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	baseIngress := &hcdIngress{sink: v2.sink}
+	var a *App
+	var liveDone chan struct{}
+	var liveHandler *client.EventHandler
+	triggered := false
+	ingress := &hookedAuthoritativeIngress{
+		hcdIngress: baseIngress,
+		beforeAppendReconciled: func(id string) {
+			if id != convID || triggered {
+				return
+			}
+			triggered = true
+			// Reconcile already passed its initial hasLiveConversationSince check and
+			// holds liveConvApplyMu; spawn a live RCS@5000 push concurrently without
+			// blocking inside the lock. It must run after reconcile's writes and win
+			// the equal-timestamp tie in both legacy and v2 (via rowid ordering).
+			go func() {
+				defer close(liveDone)
+				a.WithLiveConversationApply(func() {
+					liveHandler.RecordLiveConversations(liveRCS)
+					rec, recErr := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, liveRCS, time.UnixMilli(5000))
+					if recErr == nil {
+						_ = v2.sink.AppendIngress(context.Background(), rec)
+					}
+				})
+				liveHandler.Handle(liveRCS)
+			}()
+			time.Sleep(5 * time.Millisecond)
+		},
+	}
+	a, _, _ = hcdNewApp(t, mock, ingress)
+	if err := a.storeConversationWithAuthority(baseSMS, true); err != nil {
+		t.Fatal(err)
+	}
+	seedRec, err := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, baseSMS, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.sink.AppendIngress(context.Background(), seedRec); err != nil {
+		t.Fatal(err)
+	}
+	v2.drain(t)
+
+	liveHandler = &client.EventHandler{
+		Store:                     a.Store,
+		Logger:                    zerolog.Nop(),
+		OnLiveConversation:        a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
+	}
+	liveDone = make(chan struct{})
+
+	a.reconcileRecentConversations("listen_recovered")
+	<-liveDone
+	v2.drain(t)
+
+	legacyGot, err := a.Store.GetConversation(convID)
+	if err != nil || legacyGot.DisplayProtocol != "RCS" {
+		t.Fatalf("legacy conv-tie-race = (%+v, %v), want RCS", legacyGot, err)
+	}
+	v2Got, err := sqliteV2Proto(v2.store, convID)
+	if err != nil || v2Got != "RCS" {
+		t.Fatalf("v2 conv-tie-race = (%q, %v), want RCS", v2Got, err)
+	}
+}
+
+func TestReconcileStatusMessageDuringFetchDoesNotStripListingAuthority(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	const conv1 = "conv-first"
+	const conv2 = "conv-status-raced"
+	makeConv := func(id, phone string, typ gmproto.ConversationType) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       id,
+			Name:                 "Peer " + id,
+			Type:                 typ,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Peer " + id,
+				ID:              &gmproto.SmallInfo{Number: phone},
+				FormattedNumber: phone,
+			}},
+		}
+	}
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				makeConv(conv1, "+15555550191", gmproto.ConversationType_SMS),
+				makeConv(conv2, "+15555550192", gmproto.ConversationType_RCS),
+			}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			conv1: {{makeMsg("m-1", conv1, "hi", 4900)}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	ingress := &hcdIngress{sink: v2.sink}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+
+	for _, c := range []*gmproto.Conversation{
+		makeConv(conv1, "+15555550191", gmproto.ConversationType_SMS),
+		makeConv(conv2, "+15555550192", gmproto.ConversationType_SMS),
+	} {
+		if err := a.storeConversationWithAuthority(c, true); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, c, time.UnixMilli(5000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.sink.AppendIngress(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v2.drain(t)
+
+	liveHandler := &client.EventHandler{
+		Store:                     a.Store,
+		Logger:                    zerolog.Nop(),
+		OnLiveConversation:        a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
+	}
+	statusSent := false
+	mock.afterFetchMessages = func(id string, page int) {
+		if id == conv1 && page == 0 && !statusSent {
+			statusSent = true
+			// Deliver a status-only message (OUTGOING_DISPLAYED at 5000) for conv2
+			// while reconcile is fetching conv1's messages.
+			liveHandler.Handle(&libgm.WrappedMessage{
+				Message: &gmproto.Message{
+					MessageID:         "m-status-5000",
+					ConversationID:    conv2,
+					Timestamp:         5000 * 1000,
+					Type:              4,
+					MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+					SenderParticipant: &gmproto.Participant{IsMe: true},
+				},
+			})
+		}
+	}
+
+	a.reconcileRecentConversations("listen_recovered")
+	v2.drain(t)
+
+	legacyConv2, err := a.Store.GetConversation(conv2)
+	if err != nil || legacyConv2.DisplayProtocol != "RCS" {
+		t.Fatalf("legacy conv2 after status during fetch = (%+v, %v), want RCS", legacyConv2, err)
+	}
+	v2Conv2, err := sqliteV2Proto(v2.store, conv2)
+	if err != nil || v2Conv2 != "RCS" {
+		t.Fatalf("v2 conv2 after status during fetch = (%q, %v), want RCS", v2Conv2, err)
+	}
+}

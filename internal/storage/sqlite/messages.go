@@ -178,7 +178,7 @@ func (r *MessageRepository) AppendInbox(
 	return existingID, nil
 }
 
-// Unprocessed returns durable frames in receipt order. Multiple workers may
+// Unprocessed returns durable frames in append order. Multiple workers may
 // observe the same row; ProjectMessage provides the idempotent serialization
 // boundary.
 func (r *MessageRepository) Unprocessed(ctx context.Context) ([]InboxRecord, error) {
@@ -186,7 +186,7 @@ func (r *MessageRepository) Unprocessed(ctx context.Context) ([]InboxRecord, err
 		SELECT `+inboxColumns+`
 		FROM inbox
 		WHERE processed_at_ms IS NULL
-		ORDER BY received_at_ms, inbox_id
+		ORDER BY rowid
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list unprocessed inbox records: %w", err)
@@ -211,6 +211,55 @@ func (r *MessageRepository) MarkInboxProcessed(
 		return err
 	}
 	return markInboxProcessed(ctx, r.store.db, inboxID, accountID, nowMS)
+}
+
+// FindMessageConversationByRemoteID returns the single conversation holding
+// remoteMessageID under accountID, or ("", false, nil) if absent or ambiguous
+// across multiple threads.
+func (r *MessageRepository) FindMessageConversationByRemoteID(
+	ctx context.Context,
+	accountID string,
+	remoteMessageID string,
+) (string, bool, error) {
+	if r == nil || r.store == nil || r.store.db == nil {
+		return "", false, nil
+	}
+	accountID = strings.TrimSpace(accountID)
+	remoteMessageID = strings.TrimSpace(remoteMessageID)
+	if accountID == "" || remoteMessageID == "" {
+		return "", false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT DISTINCT conversation_id
+		FROM messages
+		WHERE account_id = ? AND remote_message_id = ?
+		LIMIT 2
+	`, accountID, remoteMessageID)
+	if err != nil {
+		return "", false, fmt.Errorf("find message conversation (%q, %q): %w", accountID, remoteMessageID, err)
+	}
+	defer rows.Close()
+
+	var convID string
+	count := 0
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return "", false, fmt.Errorf("scan message conversation (%q, %q): %w", accountID, remoteMessageID, err)
+		}
+		convID = id
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, fmt.Errorf("iterate message conversation (%q, %q): %w", accountID, remoteMessageID, err)
+	}
+	if count != 1 {
+		return "", false, nil
+	}
+	return convID, true, nil
 }
 
 type inboxProcessExecer interface {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2420,5 +2421,113 @@ func TestStartRecentReconcileRetriesQueuedRequestWhenPriorRunAborts(t *testing.T
 	}
 	if _, err := store.GetConversation("stale-gen1"); err == nil {
 		t.Fatal("aborted generation 1 conversation unexpectedly stored")
+	}
+}
+
+func TestStartRecentReconcileSkipsQueueWhenRunningForSameClient(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+
+	if !a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-started
+
+	// A second reconcile request on the same client (e.g. ListenRecovered
+	// firing right after supervisor_reconnected) must be skipped, not queued.
+	if a.StartRecentReconcile("listen_recovered") {
+		t.Fatal("second StartRecentReconcile() on same client = true, want false")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for reconcile to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
+	}
+}
+
+func TestRunRecentReconcileLoopPreservesPendingWhenAnotherStartWins(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Simulate an active StartRecentReconcile holding reconcileRunning=true and a
+	// queued reconcilePending=true while an older runRecentReconcileLoop exits
+	// after failing CompareAndSwap(false, true).
+	a.reconcileRunning.Store(true)
+	a.reconcilePending = true
+	a.reconcilePendingReason = "gen3_reconnect"
+
+	// Make reconcileRecentConversations exit immediately without a connected client,
+	// clearing reconcileRunning before runRecentReconcileLoop locks reconcileMu.
+	// Hold reconcileMu briefly via a goroutine or re-acquire reconcileRunning=true
+	// before runRecentReconcileLoop can CAS it.
+	a.reconcileMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		a.runRecentReconcileLoop("gen1")
+		close(done)
+	}()
+
+	// Wait for reconcileRecentConversations to clear reconcileRunning, then claim
+	// reconcileRunning=true and queue a pending request under reconcileMu before
+	// letting runRecentReconcileLoop check CompareAndSwap.
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			a.reconcileMu.Unlock()
+			t.Fatal("timed out waiting for reconcileRecentConversations to finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	a.reconcileRunning.Store(true)
+	a.reconcilePending = true
+	a.reconcilePendingReason = "gen3_reconnect"
+	a.reconcileMu.Unlock()
+
+	<-done
+
+	a.reconcileMu.Lock()
+	pending := a.reconcilePending
+	reason := a.reconcilePendingReason
+	a.reconcileMu.Unlock()
+	if !pending || reason != "gen3_reconnect" {
+		t.Fatalf("reconcilePending after lost CAS = (%v, %q), want (true, gen3_reconnect)", pending, reason)
 	}
 }

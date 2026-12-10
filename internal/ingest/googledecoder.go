@@ -346,7 +346,8 @@ func (d *GoogleDecoder) Decode(
 		if err != nil {
 			return nil, err
 		}
-		protocolEvent := googleMessageProtocolEvent(&message)
+		requireMessageThread := len(events) == 0 && !client.IsTombstoneStatus(client.MessageStatusString(&message))
+		protocolEvent := googleMessageProtocolEvent(&message, requireMessageThread)
 		if len(envelope.ConversationB64) == 0 {
 			if protocolEvent != nil {
 				events = append(events, *protocolEvent)
@@ -530,7 +531,7 @@ func googleConversationEventWithAuthority(conversation *gmproto.Conversation, au
 	}
 }
 
-func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
+func googleMessageProtocolEvent(message *gmproto.Message, requireMessageThread bool) *bridge.Event {
 	if message == nil {
 		return nil
 	}
@@ -567,6 +568,8 @@ func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
 			DisplayProtocolTS:            ts,
 			DisplayProtocolAuthoritative: false,
 			ProtocolSender:               protocolSender,
+			ProtocolRemoteMessageID:      googleMessageID(message),
+			RequireMessageThread:         requireMessageThread,
 		},
 	}
 }

@@ -428,6 +428,13 @@ func TestGoogleSupervisorReconnectObserverFiresOncePerGeneration(t *testing.T) {
 		Cause:       errors.New("eof"),
 	})
 	awaitGoogleSupervisorGenerationStateWithin(t, supervisor, bridge.StateOnline, 3, 2*time.Second)
+	gen3Deadline := time.Now().Add(2 * time.Second)
+	for reconnectCalls.Load() < 2 {
+		if time.Now().After(gen3Deadline) {
+			t.Fatalf("reconnect calls after generation 3 = %d, want 2", reconnectCalls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if got := reconnectCalls.Load(); got != 2 {
 		t.Fatalf("reconnect calls after generation 3 = %d, want 2", got)
 	}

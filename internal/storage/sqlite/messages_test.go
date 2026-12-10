@@ -1358,3 +1358,76 @@ func assertInboxUnprocessed(t *testing.T, store *Store, inboxID string) {
 func pointer(value string) *string {
 	return &value
 }
+
+func TestUnprocessedOrdersSameMillisecondByAppendOrder(t *testing.T) {
+	store, repository := openMessageTestRepository(
+		t,
+		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
+	)
+	seedMessageProjectionGraph(t, store)
+
+	// Intentionally use descending lexical inbox IDs within the same millisecond
+	// so only rowid/append-sequence ordering returns them in insert order.
+	insertOrder := []string{"inbox-z", "inbox-a", "inbox-m"}
+	for _, id := range insertOrder {
+		rec := messageTestInbox(id, "account-a", "", []byte(id))
+		if _, err := repository.AppendInbox(context.Background(), rec); err != nil {
+			t.Fatalf("AppendInbox(%q): %v", id, err)
+		}
+	}
+
+	records, err := repository.Unprocessed(context.Background())
+	if err != nil {
+		t.Fatalf("Unprocessed(): %v", err)
+	}
+	if len(records) != len(insertOrder) {
+		t.Fatalf("Unprocessed() len = %d, want %d", len(records), len(insertOrder))
+	}
+	for i, want := range insertOrder {
+		if records[i].InboxID != want {
+			t.Fatalf("Unprocessed()[%d] = %q, want %q", i, records[i].InboxID, want)
+		}
+	}
+}
+
+func TestFindMessageConversationByRemoteID(t *testing.T) {
+	store, repository := openMessageTestRepository(
+		t,
+		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
+	)
+	seedMessageProjectionGraph(t, store)
+	seedMessageConversation(t, store, "conversation-a2", "account-a")
+
+	if convID, found, err := repository.FindMessageConversationByRemoteID(context.Background(), "account-a", "missing"); err != nil || found || convID != "" {
+		t.Fatalf("missing remote = (%q, %v, %v), want (\"\", false, nil)", convID, found, err)
+	}
+
+	inbox1 := messageTestInbox("inbox-find-1", "account-a", "find-1", []byte("1"))
+	if _, err := repository.AppendInbox(context.Background(), inbox1); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: inbox1.InboxID,
+		Message: messageTestMessage("m-unique-1", "conversation-a", "account-a", "remote-unique-1", pointer("identity-a")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if convID, found, err := repository.FindMessageConversationByRemoteID(context.Background(), "account-a", "remote-unique-1"); err != nil || !found || convID != "conversation-a" {
+		t.Fatalf("unique remote = (%q, %v, %v), want (conversation-a, true, nil)", convID, found, err)
+	}
+
+	// Same remote_message_id stored in two conversations of the same account is ambiguous.
+	inbox2 := messageTestInbox("inbox-find-2", "account-a", "find-2", []byte("2"))
+	if _, err := repository.AppendInbox(context.Background(), inbox2); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ProjectMessage(context.Background(), MessageProjection{
+		InboxID: inbox2.InboxID,
+		Message: messageTestMessage("m-dup-2", "conversation-a2", "account-a", "remote-unique-1", pointer("identity-a")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if convID, found, err := repository.FindMessageConversationByRemoteID(context.Background(), "account-a", "remote-unique-1"); err != nil || found || convID != "" {
+		t.Fatalf("ambiguous remote = (%q, %v, %v), want (\"\", false, nil)", convID, found, err)
+	}
+}

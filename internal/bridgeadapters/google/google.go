@@ -630,13 +630,21 @@ func (r *run) handleEvent(evt any) {
 		})
 	}
 
-	// Bump the live conversation sequence before teeing so a concurrent
-	// reconcile cannot mark a stale listing authoritative over a live push that
-	// already reached the v2 inbox.
-	if r.generation != nil && r.generation.Handler != nil {
-		r.generation.Handler.RecordLiveConversations(evt)
+	// Bump the live conversation sequence and tee live conversation snapshots
+	// atomically with respect to reconcile's authoritative tie-breaking writes,
+	// so a live update arriving after reconcile's initial fetch cannot be
+	// overwritten by the older listing in either store.
+	recordLiveAndTee := func() {
+		if r.generation != nil && r.generation.Handler != nil {
+			r.generation.Handler.RecordLiveConversations(evt)
+		}
+		r.teeIngress(evt, eventAt)
 	}
-	r.teeIngress(evt, eventAt)
+	if r.adapter != nil && r.adapter.host != nil && isLiveConversationEvent(evt) {
+		r.adapter.host.WithLiveConversationApply(recordLiveAndTee)
+	} else {
+		recordLiveAndTee()
+	}
 	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {
 		if failure.Class == bridge.FailureCredentialsExpired ||
@@ -644,6 +652,15 @@ func (r *run) handleEvent(evt any) {
 			r.applyFailureStatus(failure)
 		}
 		r.requestFinish(failure)
+	}
+}
+
+func isLiveConversationEvent(rawEvt any) bool {
+	switch rawEvt.(type) {
+	case *gmproto.Conversation, *events.ClientReady:
+		return true
+	default:
+		return false
 	}
 }
 

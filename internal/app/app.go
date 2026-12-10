@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -164,6 +165,7 @@ type App struct {
 	reconcileMu               sync.Mutex
 	reconcilePending          bool
 	reconcilePendingReason    string
+	reconcileClientToken      any
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
 	avatarSyncWG              sync.WaitGroup
@@ -204,6 +206,7 @@ type App struct {
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
 	liveConvMu                sync.Mutex
+	liveConvApplyMu           sync.Mutex
 	liveConvSeq               atomic.Uint64
 	liveConvAt                map[string]uint64
 }
@@ -659,7 +662,8 @@ func (a *App) LoadAndConnect() error {
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
-		OnLiveConversation: a.recordLiveConversation,
+		OnLiveConversation:      a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
 			if !responding {
@@ -801,7 +805,16 @@ func (a *App) StartRecentReconcile(reason string) bool {
 		return false
 	}
 	a.reconcileMu.Lock()
+	if a.backfillRunning.Load() {
+		a.reconcileMu.Unlock()
+		return false
+	}
+	curToken := a.currentReconcileClientToken()
 	if !a.reconcileRunning.CompareAndSwap(false, true) {
+		if sameClientToken(curToken, a.reconcileClientToken) {
+			a.reconcileMu.Unlock()
+			return false
+		}
 		a.reconcilePending = true
 		a.reconcilePendingReason = reason
 		a.reconcileMu.Unlock()
@@ -809,6 +822,7 @@ func (a *App) StartRecentReconcile(reason string) bool {
 	}
 	a.reconcilePending = false
 	a.reconcilePendingReason = ""
+	a.reconcileClientToken = curToken
 	a.reconcileMu.Unlock()
 	go a.runRecentReconcileLoop(reason)
 	return true
@@ -817,21 +831,69 @@ func (a *App) StartRecentReconcile(reason string) bool {
 func (a *App) runRecentReconcileLoop(reason string) {
 	for {
 		a.reconcileRecentConversations(reason)
-		if a.backfillRunning.Load() {
+		a.reconcileMu.Lock()
+		if !a.reconcileRunning.CompareAndSwap(false, true) {
+			a.reconcileMu.Unlock()
 			return
 		}
-		a.reconcileMu.Lock()
-		if !a.reconcilePending || !a.reconcileRunning.CompareAndSwap(false, true) {
-			a.reconcilePending = false
-			a.reconcilePendingReason = ""
+		if !a.reconcilePending || a.backfillRunning.Load() {
+			if a.backfillRunning.Load() {
+				a.reconcilePending = false
+				a.reconcilePendingReason = ""
+			}
+			a.reconcileClientToken = nil
+			a.reconcileRunning.Store(false)
 			a.reconcileMu.Unlock()
 			return
 		}
 		reason = a.reconcilePendingReason
 		a.reconcilePending = false
 		a.reconcilePendingReason = ""
+		a.reconcileClientToken = a.currentReconcileClientToken()
 		a.reconcileMu.Unlock()
 	}
+}
+
+func (a *App) currentReconcileClientToken() any {
+	if a == nil {
+		return nil
+	}
+	if a.gmClient != nil {
+		return a.gmClient
+	}
+	a.clientMu.RLock()
+	cli := a.Client
+	a.clientMu.RUnlock()
+	if cli != nil && cli.GM != nil {
+		return cli.GM
+	}
+	return nil
+}
+
+func sameClientToken(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+// WithLiveConversationApply serializes live conversation sequence recording and
+// ingress/store writes with reconcile's authoritative tie-breaking writes.
+func (a *App) WithLiveConversationApply(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a == nil {
+		fn()
+		return
+	}
+	a.liveConvApplyMu.Lock()
+	defer a.liveConvApplyMu.Unlock()
+	fn()
 }
 
 func (a *App) currentLiveConversationSeq() uint64 {

@@ -52,9 +52,10 @@ func (a *App) BeginGoogleGenerationWithHistory(cli *client.Client, history Googl
 			a.StartRecentReconcile(reason)
 		},
 		OnPhoneRespondingChange: generation.PhoneResponding,
-		OnConnectionLost:        generation.ConnectionLost,
-		OnSessionInvalid:        generation.SessionInvalid,
-		OnLiveConversation:      a.recordLiveConversation,
+		OnConnectionLost:          generation.ConnectionLost,
+		OnSessionInvalid:          generation.SessionInvalid,
+		OnLiveConversation:        a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
 	}
 
 	a.clientMu.Lock()

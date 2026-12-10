@@ -137,22 +137,46 @@ func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conver
 	if c.closed {
 		return ErrGoogleHistoryClosed
 	}
-	authoritative := conversation != nil && !c.app.hasLiveConversationSince(conversation.GetConversationID(), fetchSeq)
-	if c.history != nil && conversation != nil {
-		if authoritative {
-			if authHistory, ok := c.history.(GoogleAuthoritativeHistoryIngress); ok {
-				c.record(authHistory.AppendReconciledConversation(context.Background(), conversation))
-			} else {
-				c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+	if conversation == nil {
+		return c.app.storeConversationWithAuthority(nil, false)
+	}
+	convID := conversation.GetConversationID()
+	if !c.app.hasLiveConversationSince(convID, fetchSeq) {
+		var closedErr error
+		var legacyErr error
+		var wroteAuthoritative bool
+		c.app.WithLiveConversationApply(func() {
+			if c.app.hasLiveConversationSince(convID, fetchSeq) {
+				return
 			}
-		} else {
-			c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+			wroteAuthoritative = true
+			if c.history != nil {
+				if authHistory, ok := c.history.(GoogleAuthoritativeHistoryIngress); ok {
+					c.record(authHistory.AppendReconciledConversation(context.Background(), conversation))
+				} else {
+					c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+				}
+				if c.closed {
+					closedErr = ErrGoogleHistoryClosed
+					return
+				}
+			}
+			legacyErr = c.app.storeConversationWithAuthority(conversation, true)
+		})
+		if wroteAuthoritative {
+			if closedErr != nil {
+				return closedErr
+			}
+			return legacyErr
 		}
+	}
+	if c.history != nil {
+		c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
 		if c.closed {
 			return ErrGoogleHistoryClosed
 		}
 	}
-	return c.app.storeConversationWithAuthority(conversation, authoritative)
+	return c.app.storeConversationWithAuthority(conversation, false)
 }
 
 // storeMessage offers the message to v2, together with the snapshot of the

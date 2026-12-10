@@ -673,7 +673,7 @@ func (w *Worker) applyEvents(
 				w.counters.account(accountID).historySkipped.Add(1)
 				continue
 			}
-			created, deferredProto, err := w.applyHistoryConversationOutcome(accountID, platform, *event.Conversation, progress)
+			created, deferredProto, err := w.applyHistoryConversationOutcome(accountID, platform, *event.Conversation, progress, events)
 			switch {
 			case err == nil:
 				if created {
@@ -914,10 +914,37 @@ func (w *Worker) applyEvents(
 		}
 		pe := item.event
 		normRemote := v2keys.NormalizeRemoteConversationID(string(platform), pe.RemoteConversationID)
-		if history {
-			if contradicted[normRemote] {
+		if history && contradicted[normRemote] {
+			continue
+		}
+		if pe.RequireMessageThread {
+			remoteMessageID := strings.TrimSpace(pe.ProtocolRemoteMessageID)
+			if remoteMessageID == "" {
 				continue
 			}
+			targetConvID, found, err := w.messages.FindMessageConversationByRemoteID(ctx, accountID, remoteMessageID)
+			if err != nil {
+				return false, err
+			}
+			if !found {
+				continue
+			}
+			updated, err := w.store.UpdateConversationDisplayProtocol(
+				ctx,
+				targetConvID,
+				pe.DisplayProtocol,
+				pe.DisplayProtocolTS,
+				pe.DisplayProtocolAuthoritative,
+			)
+			if err != nil {
+				return false, err
+			}
+			if updated {
+				changed = true
+			}
+			continue
+		}
+		if history {
 			if targetConvID, ok := resolvedMessageConvs[normRemote]; ok {
 				updated, err := w.store.UpdateConversationDisplayProtocol(
 					ctx,
@@ -1602,7 +1629,7 @@ func (w *Worker) applyHistoryConversation(
 	event bridge.ConversationEvent,
 	progress *historyFrameProgress,
 ) (bool, error) {
-	created, _, err := w.applyHistoryConversationOutcome(accountID, platform, event, progress)
+	created, _, err := w.applyHistoryConversationOutcome(accountID, platform, event, progress, nil)
 	return created, err
 }
 
@@ -1611,6 +1638,7 @@ func (w *Worker) applyHistoryConversationOutcome(
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
 	progress *historyFrameProgress,
+	frameEvents []bridge.Event,
 ) (bool, *bridge.ConversationEvent, error) {
 	usable := make([]bridge.Participant, 0, len(event.Participants))
 	for _, participant := range event.Participants {
@@ -1640,12 +1668,12 @@ func (w *Worker) applyHistoryConversationOutcome(
 		if err != nil {
 			return false, nil, err
 		}
-		return w.boundHistorySnapshotOutcome(accountID, platform, event, bound)
+		return w.boundHistorySnapshotOutcome(accountID, platform, event, bound, frameEvents)
 	}
 	if !started {
 		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 		if err == nil {
-			return w.boundHistorySnapshotOutcome(accountID, platform, event, bound)
+			return w.boundHistorySnapshotOutcome(accountID, platform, event, bound, frameEvents)
 		}
 		if !errors.Is(err, sqlite.ErrNotFound) {
 			return false, nil, err
@@ -1831,8 +1859,9 @@ func (w *Worker) boundHistorySnapshotOutcome(
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
 	bound sqlite.Conversation,
+	frameEvents []bridge.Event,
 ) (bool, *bridge.ConversationEvent, error) {
-	contradicts, verifiedPeers, err := w.historySnapshotVerify(accountID, platform, event, bound)
+	contradicts, verifiedPeers, err := w.historySnapshotVerify(accountID, platform, event, bound, frameEvents)
 	if err != nil {
 		return false, nil, err
 	}
@@ -1859,7 +1888,7 @@ func (w *Worker) historySnapshotContradicts(
 	event bridge.ConversationEvent,
 	bound sqlite.Conversation,
 ) (bool, error) {
-	contradicts, _, err := w.historySnapshotVerify(accountID, platform, event, bound)
+	contradicts, _, err := w.historySnapshotVerify(accountID, platform, event, bound, nil)
 	return contradicts, err
 }
 
@@ -1868,6 +1897,7 @@ func (w *Worker) historySnapshotVerify(
 	platform bridge.Platform,
 	event bridge.ConversationEvent,
 	bound sqlite.Conversation,
+	frameEvents []bridge.Event,
 ) (contradicts bool, verifiedPeers bool, err error) {
 	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
 	if err != nil {
@@ -1925,9 +1955,61 @@ func (w *Worker) historySnapshotVerify(
 		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: identityID})
 	}
 	if len(eventPeers) == 0 {
+		if kind == sqlite.ConversationKindDirect && len(storedPeers) == 1 && len(frameEvents) > 0 {
+			matchedSolePeer, frameErr := w.frameMessagesMatchBoundSolePeer(
+				accountID,
+				platform,
+				event.RemoteConversationID,
+				storedPeers[0].IdentityID,
+				frameEvents,
+			)
+			if frameErr != nil {
+				return false, false, frameErr
+			}
+			if matchedSolePeer {
+				return false, true, nil
+			}
+		}
 		return false, false, nil
 	}
 	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), true, nil
+}
+
+func (w *Worker) frameMessagesMatchBoundSolePeer(
+	accountID string,
+	platform bridge.Platform,
+	remoteConversationID string,
+	solePeerIdentityID string,
+	frameEvents []bridge.Event,
+) (bool, error) {
+	normRemote := v2keys.NormalizeRemoteConversationID(string(platform), remoteConversationID)
+	matched := false
+	for _, ev := range frameEvents {
+		if ev.Kind != bridge.EventMessage || ev.Message == nil {
+			continue
+		}
+		if v2keys.NormalizeRemoteConversationID(string(platform), ev.Message.RemoteConversationID) != normRemote {
+			continue
+		}
+		if ev.Message.Sender.IsSelf || identityRaw(ev.Message.Sender) == "" {
+			continue
+		}
+		sender, senderErr := w.resolveIdentityFor(accountID, platform, ev.Message.Sender, true)
+		if errors.Is(senderErr, sqlite.ErrNotFound) {
+			return false, nil
+		}
+		if senderErr != nil {
+			return false, senderErr
+		}
+		if sender.IsSelf {
+			continue
+		}
+		if sender.IdentityID != solePeerIdentityID {
+			return false, nil
+		}
+		matched = true
+	}
+	return matched, nil
 }
 
 // historyMessage places and inserts one fetched message under the history

@@ -1241,3 +1241,376 @@ func TestGoogleHistoryZeroPeerListingDoesNotOverwriteBoundDirectProtocolAtTie(t 
 		t.Fatalf("zero-peer authoritative tie overwrote Oliver Text@0: (%q, %d)", proto, ts)
 	}
 }
+
+func TestGoogleHistoryPeerlessSnapshotUsesBoundSolePeerMessageEvidence(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "peerless-msg-tie.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}, {
+			Codec:    GoogleHistoryCodec,
+			Platform: bridge.PlatformGoogle,
+			History:  true,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind direct thread "200" to Oliver as RCS@2000.
+	liveConvRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		}},
+	}, time.UnixMilli(2000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveConvRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Fetched frame carries a peerless Text@5000 snapshot alongside an RCS@5000
+	// message from Oliver (the bound sole peer). Because the message proves the
+	// frame belongs to Oliver's thread, the snapshot's Text@5000 must apply
+	// before the message's RCS@5000 so the thread ends on Text@5000.
+	histRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	}, &gmproto.Message{
+		MessageID:      "hist-oliver-rcs-5000",
+		ConversationID: "200",
+		Timestamp:      5000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Oliver",
+			ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+			FormattedNumber: "+1 555-555-0101",
+		},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "oliver last rcs"},
+			},
+		}},
+	}, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, histRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliver, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliver.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("Oliver after peerless Text@5000 + sole-peer RCS@5000 msg = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+
+	// Peerless RCS@6000 snapshot paired with a contradicting sender's message must
+	// still be rejected without changing Oliver's Text@5000.
+	contradictRec, err := GoogleHistoryMessageRecord(accountID, 1, "200", &gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Bob",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 6000 * 1000,
+	}, &gmproto.Message{
+		MessageID:      "hist-bob-rcs-6000",
+		ConversationID: "200",
+		Timestamp:      6000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		SenderParticipant: &gmproto.Participant{
+			FullName:        "Bob",
+			ID:              &gmproto.SmallInfo{Number: "+15555550112"},
+			FormattedNumber: "+1 555-555-0112",
+		},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "bob swap"},
+			},
+		}},
+	}, time.UnixMilli(6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, contradictRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	oliverAfter, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(oliverAfter.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("Oliver after contradicted peerless snap = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+}
+
+func TestGoogleContentlessStatusAppliesOnlyToMessageThread(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "contentless-status-thread.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messages, err := sqlite.NewMessageRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, func() time.Time { return time.UnixMilli(1_800_000_000_000) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed Alice's direct thread bound to remote "200" (Text@2000), Bob's direct
+	// thread bound to "300" (Text@2000), and a group thread "group-400" (Text@2000)
+	// containing Alice and Bob.
+	seedThread := func(conv *gmproto.Conversation) {
+		rec, err := GoogleConversationRecord(accountID, 1, conv, time.UnixMilli(2000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.AppendIngress(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alicePart := &gmproto.Participant{
+		FullName:        "Alice",
+		ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+		FormattedNumber: "+1 555-555-0101",
+	}
+	bobPart := &gmproto.Participant{
+		FullName:        "Bob",
+		ID:              &gmproto.SmallInfo{Number: "+15555550102"},
+		FormattedNumber: "+1 555-555-0102",
+	}
+	seedThread(&gmproto.Conversation{
+		ConversationID:       "200",
+		Name:                 "Alice",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants:         []*gmproto.Participant{alicePart},
+	})
+	seedThread(&gmproto.Conversation{
+		ConversationID:       "300",
+		Name:                 "Bob",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants:         []*gmproto.Participant{bobPart},
+	})
+	seedThread(&gmproto.Conversation{
+		ConversationID:       "group-400",
+		Name:                 "Family",
+		IsGroupChat:          true,
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 2000 * 1000,
+		Participants:         []*gmproto.Participant{alicePart, bobPart},
+	})
+	worker.drain(ctx)
+
+	aliceConv, err := store.GetConversationByRemote(accountID, "200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobConv, err := store.GetConversationByRemote(accountID, "300")
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupConv, err := store.GetConversationByRemote(accountID, "group-400")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Store an outgoing message for Bob under "300" (Text@2500), and a group
+	// message under "group-400" (Text@2500).
+	storeMsg := func(msg *gmproto.Message, ts int64) {
+		rec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{Message: msg}, time.UnixMilli(ts))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.AppendIngress(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-bob-out-1",
+		ConversationID:    "300",
+		Timestamp:         2500 * 1000,
+		Type:              1,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "to bob"}},
+		}},
+	}, 2500)
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-group-in-1",
+		ConversationID:    "group-400",
+		Timestamp:         2500 * 1000,
+		Type:              1,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		SenderParticipant: bobPart,
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "in group"}},
+		}},
+	}, 2500)
+	worker.drain(ctx)
+
+	// 1. Outgoing contentless status for an unseen message on reused ID "200"
+	//    must NOT relabel Alice's thread "200".
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-unseen-swap",
+		ConversationID:    "200",
+		Timestamp:         5000 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+	}, 5000)
+
+	// 2. Outgoing contentless status referencing Bob's message even when wire
+	//    ConversationID is swapped ("200") updates Bob's thread, NOT Alice's.
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-bob-out-1",
+		ConversationID:    "200",
+		Timestamp:         5100 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{IsMe: true},
+	}, 5100)
+
+	// 3. Incoming contentless status from Bob on a swapped/unbound ID "200"
+	//    for an unseen group message must NOT relabel Bob's 1:1 thread or Alice's "200".
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-group-unseen",
+		ConversationID:    "200",
+		Timestamp:         5200 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT},
+		SenderParticipant: bobPart,
+	}, 5200)
+
+	// 4. Incoming contentless status referencing the stored group message updates
+	//    the group thread without touching Alice or Bob's direct threads.
+	storeMsg(&gmproto.Message{
+		MessageID:         "msg-group-in-1",
+		ConversationID:    "200",
+		Timestamp:         5300 * 1000,
+		Type:              4,
+		MessageStatus:     &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_FAILED_TO_DECRYPT},
+		SenderParticipant: bobPart,
+	}, 5300)
+	worker.drain(ctx)
+
+	aliceAfter, _ := store.GetConversation(aliceConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(aliceAfter.MetadataJSON); proto != "Text" || ts != 2000 {
+		t.Fatalf("Alice thread relabeled by contentless status: (%q, %d), want (Text, 2000)", proto, ts)
+	}
+	bobAfter, _ := store.GetConversation(bobConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(bobAfter.MetadataJSON); proto != "RCS" || ts != 5100 {
+		t.Fatalf("Bob thread protocol = (%q, %d), want (RCS, 5100)", proto, ts)
+	}
+	groupAfter, _ := store.GetConversation(groupConv.ConversationID)
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(groupAfter.MetadataJSON); proto != "RCS" || ts != 5300 {
+		t.Fatalf("Group thread protocol = (%q, %d), want (RCS, 5300)", proto, ts)
+	}
+}

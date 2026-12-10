@@ -45,6 +45,7 @@ type EventHandler struct {
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
 	OnLiveConversation       func(string)
+	WithLiveConversationWrite func(func())
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -131,18 +132,14 @@ func (h *EventHandler) Handle(rawEvt any) {
 }
 
 // RecordLiveConversations notifies OnLiveConversation for any live
-// conversation or message event before ingest teeing or legacy storage runs.
+// conversation update before ingest teeing or legacy storage runs. Status-only
+// and message events are excluded because they never win equal-timestamp ties
+// and must not strip a concurrent listing's authority.
 func (h *EventHandler) RecordLiveConversations(rawEvt any) {
 	if h == nil || h.OnLiveConversation == nil {
 		return
 	}
 	switch evt := rawEvt.(type) {
-	case *libgm.WrappedMessage:
-		if evt != nil && evt.Message != nil {
-			if convID := liveMessageConversationID(evt.Message); convID != "" {
-				h.OnLiveConversation(convID)
-			}
-		}
 	case *gmproto.Conversation:
 		if convID := liveConversationID(evt); convID != "" {
 			h.OnLiveConversation(convID)
@@ -156,6 +153,14 @@ func (h *EventHandler) RecordLiveConversations(rawEvt any) {
 			}
 		}
 	}
+}
+
+func (h *EventHandler) withLiveConversationWrite(fn func()) {
+	if h != nil && h.WithLiveConversationWrite != nil {
+		h.WithLiveConversationWrite(fn)
+		return
+	}
+	fn()
 }
 
 func liveConversationID(conv *gmproto.Conversation) string {
@@ -186,18 +191,18 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
 	}
-	h.RecordLiveConversations(evt)
-
-	for _, conv := range evt.Conversations {
-		h.storeConversation(conv)
-	}
+	h.withLiveConversationWrite(func() {
+		h.RecordLiveConversations(evt)
+		for _, conv := range evt.Conversations {
+			h.storeConversation(conv)
+		}
+	})
 	if len(evt.Conversations) > 0 && h.OnConversationsChange != nil {
 		h.OnConversationsChange()
 	}
 }
 
 func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
-	h.RecordLiveConversations(evt)
 	msg := evt.Message
 	body := ExtractMessageBody(msg)
 	senderName, senderNumber := ExtractSenderInfo(msg)
@@ -309,10 +314,14 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
-	if h.OnLiveConversation != nil && conv != nil {
-		h.OnLiveConversation(liveConversationID(conv))
-	}
-	if !h.storeConversation(conv) {
+	var stored bool
+	h.withLiveConversationWrite(func() {
+		if h.OnLiveConversation != nil && conv != nil {
+			h.OnLiveConversation(liveConversationID(conv))
+		}
+		stored = h.storeConversation(conv)
+	})
+	if !stored {
 		return
 	}
 	if h.OnConversationsChange != nil {
@@ -391,6 +400,13 @@ func MessageDisplayProtocol(msg *gmproto.Message, status string) string {
 	return ""
 }
 
+// IsTombstoneStatus reports whether a Google Messages message status names a
+// system/protocol tombstone rather than a delivery/read status on an existing message.
+func IsTombstoneStatus(status string) bool {
+	status = strings.ToUpper(strings.TrimSpace(status))
+	return strings.HasPrefix(status, "TOMBSTONE") || strings.HasPrefix(status, "MESSAGE_STATUS_TOMBSTONE")
+}
+
 func isContentlessTombstoneMessage(m *db.Message) bool {
 	if m == nil {
 		return false
@@ -398,8 +414,7 @@ func isContentlessTombstoneMessage(m *db.Message) bool {
 	if strings.TrimSpace(m.Body) != "" || strings.TrimSpace(m.MediaID) != "" || strings.TrimSpace(m.Reactions) != "" {
 		return false
 	}
-	status := strings.ToUpper(strings.TrimSpace(m.Status))
-	return strings.HasPrefix(status, "TOMBSTONE") || strings.HasPrefix(status, "MESSAGE_STATUS_TOMBSTONE")
+	return IsTombstoneStatus(m.Status)
 }
 
 // BuildConversationSnapshot converts a Google Messages protobuf conversation

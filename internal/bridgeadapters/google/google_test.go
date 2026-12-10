@@ -1069,9 +1069,11 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 			mu.Unlock()
 		}
 
+		// Status-only message updates must NOT bump OnLiveConversation so they
+		// cannot strip authority from an in-flight reconcile listing.
 		fake.emit(&libgm.WrappedMessage{
 			Message: &gmproto.Message{
-				MessageID:      "msg-seq-1",
+				MessageID:      "msg-seq-status",
 				ConversationID: "conv-seq-1",
 				Timestamp:      5000 * 1000,
 				Type:           4,
@@ -1080,9 +1082,23 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		})
 
 		mu.Lock()
+		gotAfterStatus := append([]string(nil), eventsSeen...)
+		mu.Unlock()
+		if len(gotAfterStatus) != 1 || gotAfterStatus[0] != "tee:"+ingest.GoogleCodec {
+			t.Fatalf("event order after status-only message = %v, want only [tee:%s]", gotAfterStatus, ingest.GoogleCodec)
+		}
+
+		// Conversation updates MUST bump OnLiveConversation before teeing.
+		fake.emit(&gmproto.Conversation{
+			ConversationID:       "conv-seq-1",
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 5000 * 1000,
+		})
+
+		mu.Lock()
 		got := append([]string(nil), eventsSeen...)
 		mu.Unlock()
-		if len(got) < 2 || got[0] != "seq:conv-seq-1" || got[1] != "tee:"+ingest.GoogleCodec {
+		if len(got) < 3 || got[1] != "seq:conv-seq-1" || got[2] != "tee:"+ingest.GoogleCodec {
 			t.Fatalf("event order = %v, want seq:conv-seq-1 before tee:%s", got, ingest.GoogleCodec)
 		}
 	})
