@@ -343,6 +343,17 @@ func TestGoogleDecoderEmptyStubPolicy(t *testing.T) {
 	if len(events) != 1 || events[0].Message == nil || events[0].Message.Body != "hello" {
 		t.Fatalf("no-status text events = %+v, want one MessageEvent with the body", events)
 	}
+
+	failedOutgoing := proto.Clone(noStatusText).(*gmproto.Message)
+	failedOutgoing.MessageID = "failed-outgoing"
+	failedOutgoing.TmpID = "req-failed-outgoing"
+	failedOutgoing.MessageStatus = &gmproto.MessageStatus{
+		Status: gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC,
+	}
+	events = decodeGoogleMessage(t, decoder, "account-1", failedOutgoing, false)
+	if len(events) != 1 || events[0].Message == nil || events[0].Message.Status != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("failed outgoing events = %+v, want Status=OUTGOING_FAILED_GENERIC", events)
+	}
 }
 
 func TestGoogleDecoderMapsConversationSnapshot(t *testing.T) {

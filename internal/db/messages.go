@@ -815,10 +815,21 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 	}
 	if m.TimestampMS < conv.LastMessageTS ||
 		beforeBaseline ||
+		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
 		return false, nil
 	}
 	return true, nil
+}
+
+func lockedByFolderLock(conv *Conversation, tsMS, tsUS int64) bool {
+	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || conv.FolderLockUS <= 0 {
+		return false
+	}
+	if tsUS <= 0 && tsMS > 0 {
+		return tsMS <= conv.FolderLockUS/1000
+	}
+	return effectiveTimestampUS(tsMS, tsUS) <= conv.FolderLockUS
 }
 
 func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) (bool, error) {

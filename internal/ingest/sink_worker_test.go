@@ -256,6 +256,44 @@ func TestI01WorkerRoutesGenericEchoNotFoundAndProjects(t *testing.T) {
 	i01AssertNoPending(t, harness.messages)
 }
 
+func TestI01WorkerPassesMessageStatusToObserveTransportEcho(t *testing.T) {
+	recorder := &i01EchoRecorder{outcome: messaging.EchoNoop}
+	const (
+		clientRequestID = "req-failed-echo"
+		remoteMessageID = "remote-failed-echo"
+	)
+	decoder := i01DecoderFunc(func(
+		_ context.Context,
+		_ bridge.RawIngressRecord,
+	) ([]bridge.Event, error) {
+		events := i01OutgoingMessageEvents(remoteMessageID, "failed echo body", clientRequestID)
+		events[0].Message.Status = "OUTGOING_FAILED_GENERIC"
+		return events, nil
+	})
+	harness := i01NewHarness(t, decoder, recorder)
+	i01StartWorker(t, harness.worker)
+
+	i01MustAppend(t, harness.sink, i01IngressRecord(
+		"echo:remote-failed-echo",
+		[]byte("failed-echo-frame"),
+	))
+	i01WaitFor(t, "failed echo route", func() bool {
+		return len(recorder.snapshot()) == 1 &&
+			harness.counters.Snapshot(i01AccountID).EchoNoop == 1
+	})
+
+	calls := recorder.snapshot()
+	want := messaging.TransportEcho{
+		AccountID:          i01AccountID,
+		TransportRequestID: clientRequestID,
+		RemoteMessageID:    remoteMessageID,
+		Status:             "OUTGOING_FAILED_GENERIC",
+	}
+	if len(calls) != 1 || calls[0] != want {
+		t.Fatalf("ObserveTransportEcho calls = %+v, want %+v", calls, want)
+	}
+}
+
 func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "store.sqlite3")

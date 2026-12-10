@@ -963,6 +963,9 @@ func (s *MessageService) ObserveTransportEcho(
 			return "", fmt.Errorf("%w: %s is empty", ErrInvalidCommand, check.name)
 		}
 	}
+	if bridge.IsFailedSendStatus(echo.Status) {
+		return EchoNoop, nil
+	}
 
 	req := sqlite.ReconcileRequest{
 		AccountID:          echo.AccountID,
