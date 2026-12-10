@@ -446,8 +446,10 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 	} else if isOutgoing {
 		if row.SentAt <= 0 {
 			// Outgoing Desktop rows missing sent_at lack an authentic wire timestamp;
-			// mark with received: so reply-read inference never promotes them.
+			// give them their own received: message/source ID so reply-read inference
+			// and sent-local: merges never treat received_at as a send timestamp.
 			sourceID = "received:" + strings.TrimPrefix(sourceID, "local:")
+			messageID = "signal:" + sourceID
 		} else {
 			// Mark confirmed SentAt > 0 Desktop outgoing rows distinctly from
 			// older "local:" rows so receipt/reaction/quote matching only trusts

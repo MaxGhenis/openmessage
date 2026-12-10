@@ -188,7 +188,7 @@ func (s *Store) promoteSignalLocalMessageTx(tx *sql.Tx, oldMessageID string, nex
 		err := tx.QueryRow(`
 			SELECT message_id, conversation_id
 			FROM messages
-			WHERE source_platform = ? AND source_id = ?
+			WHERE source_platform = ? AND source_id = ? AND source_id != ''
 			LIMIT 1
 		`, promoted.SourcePlatform, promoted.SourceID).Scan(&ownerID, &ownerConvID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -340,6 +340,7 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 						  AND is_from_me = 1
 						  AND substr(message_id, 1, 13) = 'signal:local:'
 						  AND source_id IN (?, ?, ?, ?)
+						  AND source_id != ''
 						ORDER BY message_id ASC
 						LIMIT 1
 					`, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID, &existingSenderNumber)
@@ -348,7 +349,7 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 					}
 					if err == nil && existingLocalID != "" &&
 						(existingSourceID != alias ||
-							(strings.TrimSpace(existingSenderNumber) == strings.TrimSpace(m.SenderNumber) &&
+							(signalSenderNumbersMatch(existingSenderNumber, m.SenderNumber) &&
 								signalLocalPromotionCompatible(existingBody, existingMediaID, m.Body, m.MediaID))) {
 						promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, existingLocalID, m)
 						if promoteErr != nil {
@@ -370,13 +371,24 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 				err := tx.QueryRow(`
 					SELECT message_id, source_id
 					FROM messages
-					WHERE conversation_id = ?
+					WHERE message_id = ?
+					  AND conversation_id = ?
 					  AND source_platform = 'signal'
 					  AND is_from_me = 1
-					  AND (message_id = ? OR source_id = ?)
-					ORDER BY CASE WHEN message_id = ? THEN 0 ELSE 1 END, message_id ASC
-					LIMIT 1
-				`, m.ConversationID, "signal:"+tsStr, tsStr, "signal:"+tsStr).Scan(&canonID, &canonSourceID)
+				`, "signal:"+tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
+				if errors.Is(err, sql.ErrNoRows) {
+					err = tx.QueryRow(`
+						SELECT message_id, source_id
+						FROM messages
+						WHERE source_platform = 'signal'
+						  AND source_id = ?
+						  AND source_id != ''
+						  AND conversation_id = ?
+						  AND is_from_me = 1
+						ORDER BY message_id ASC
+						LIMIT 1
+					`, tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
+				}
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}

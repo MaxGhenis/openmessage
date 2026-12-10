@@ -536,11 +536,20 @@ func isSignalUnanchoredLocalAlias(fromMe bool, msgID, sourceID, convID string, w
 	return true
 }
 
+func signalSenderNumbersMatch(a, b string) bool {
+	trimmedA := strings.TrimSpace(a)
+	trimmedB := strings.TrimSpace(b)
+	return trimmedA != "" && trimmedA == trimmedB
+}
+
 func signalUnanchoredAliasMergeable(candidateSender, candidateBody, candidateMediaID, winnerSender, winnerBody, winnerMediaID string, winnerEdited bool) bool {
-	if strings.TrimSpace(candidateSender) != strings.TrimSpace(winnerSender) {
+	if !signalSenderNumbersMatch(candidateSender, winnerSender) {
 		return false
 	}
-	return winnerEdited || signalLocalPromotionCompatible(candidateBody, candidateMediaID, winnerBody, winnerMediaID)
+	if strings.TrimSpace(candidateMediaID) != strings.TrimSpace(winnerMediaID) {
+		return false
+	}
+	return winnerEdited || strings.TrimSpace(candidateBody) == strings.TrimSpace(winnerBody)
 }
 
 func signalDedupeCandidateKeys(m *Message) (partSender string, wireTS int64, priority int) {

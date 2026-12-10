@@ -3110,6 +3110,152 @@ func TestRound4SignalLocalPromotionAndDedupeHardening(t *testing.T) {
 		if mergedCanon == nil || mergedCanon.Status != "read" || !strings.Contains(mergedCanon.Reactions, "❤️") {
 			t.Fatalf("canonical after sent-local merge = %+v, want read + reaction", mergedCanon)
 		}
+
+		// 5. Round 9 P2-1: Do not match two empty sender numbers (e.g. old Desktop import without
+		// --account vs v2wire projected send) and require equal media_id even when winner is edited.
+		const projEditTS = int64(1700010024000)
+		oldPhotoNoAcct := &Message{
+			MessageID: "signal:local:old-photo-no-acct", ConversationID: convID, SenderNumber: "",
+			Body: "[Photo]", MediaID: "signallocal:photo-keep", MimeType: "image/jpeg",
+			TimestampMS: projEditTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "local:old-photo-no-acct",
+		}
+		if err := store.UpsertMessage(oldPhotoNoAcct); err != nil {
+			t.Fatalf("UpsertMessage(oldPhotoNoAcct): %v", err)
+		}
+		projEditedText := &Message{
+			MessageID: "signal:1700010024000", ConversationID: convID, SenderNumber: "",
+			Body: "edited projected text", TimestampMS: projEditTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010024000", Edited: true,
+		}
+		if err := store.UpsertMessage(projEditedText); err != nil {
+			t.Fatalf("UpsertMessage(projEditedText): %v", err)
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(oldPhotoNoAcct); err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(oldPhotoNoAcct vs edited projected) = (%v, %v), want (false, nil)", dropped, err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(oldPhotoNoAcct): %v", err)
+		}
+		if keptPhoto, _ := store.GetMessageByID(oldPhotoNoAcct.MessageID); keptPhoto == nil || keptPhoto.MediaID != "signallocal:photo-keep" {
+			t.Fatalf("oldPhotoNoAcct deleted or lost media = %+v", keptPhoto)
+		}
+		if keptText, _ := store.GetMessageByID(projEditedText.MessageID); keptText == nil || keptText.MediaID != "" || keptText.Body != "edited projected text" {
+			t.Fatalf("projEditedText corrupted by photo merge = %+v", keptText)
+		}
+
+		// Same non-empty sender still must not merge unanchored photo into an edited text-only winner.
+		const sameSenderPhotoTS = int64(1700010024500)
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:1700010024500", ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "edited text only", TimestampMS: sameSenderPhotoTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010024500", Edited: true,
+		}); err != nil {
+			t.Fatalf("UpsertMessage(sameSenderEdited): %v", err)
+		}
+		unanchoredSameSenderPhoto := &Message{
+			MessageID: "signal:local:same-sender-photo", ConversationID: convID, SenderNumber: "+15550000000",
+			Body: "[Photo]", MediaID: "signallocal:other-photo", MimeType: "image/jpeg",
+			TimestampMS: sameSenderPhotoTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "local:same-sender-photo",
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(unanchoredSameSenderPhoto); err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(same-sender photo vs edited text) = (%v, %v), want (false, nil)", dropped, err)
+		}
+		if err := store.UpsertMessage(unanchoredSameSenderPhoto); err != nil {
+			t.Fatalf("UpsertMessage(unanchoredSameSenderPhoto): %v", err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(sameSenderPhoto): %v", err)
+		}
+		if keptPhoto, _ := store.GetMessageByID(unanchoredSameSenderPhoto.MessageID); keptPhoto == nil || keptPhoto.MediaID != "signallocal:other-photo" {
+			t.Fatalf("same-sender photo deleted by edited text winner = %+v", keptPhoto)
+		}
+		if keptCanon, _ := store.GetMessageByID("signal:1700010024500"); keptCanon == nil || keptCanon.MediaID != "" {
+			t.Fatalf("edited text winner absorbed photo attachment = %+v", keptCanon)
+		}
+
+		// Two empty senders with identical body "OK" (old Desktop without --account vs v2wire projected send)
+		// must stay distinct in dedupe, SignalDuplicateWouldBeDropped, and canonical UpsertMessage promotion.
+		const uneditedEmptyTS = int64(1700010025000)
+		emptyLocalAlias := v2keys.SignalLocalAlias(convID, uneditedEmptyTS)
+		emptyLocalRow := &Message{
+			MessageID: "signal:" + emptyLocalAlias, ConversationID: convID, SenderNumber: "",
+			Body: "OK", TimestampMS: uneditedEmptyTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: emptyLocalAlias,
+		}
+		if err := store.UpsertMessage(emptyLocalRow); err != nil {
+			t.Fatalf("UpsertMessage(emptyLocalRow): %v", err)
+		}
+		emptyProjRow := &Message{
+			MessageID: "signal:1700010025000", ConversationID: convID, SenderNumber: "",
+			Body: "OK", TimestampMS: uneditedEmptyTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: "1700010025000",
+		}
+		if err := store.UpsertMessage(emptyProjRow); err != nil {
+			t.Fatalf("UpsertMessage(emptyProjRow): %v", err)
+		}
+		if keptLocal, _ := store.GetMessageByID(emptyLocalRow.MessageID); keptLocal == nil {
+			t.Fatal("empty-sender unanchored Desktop row was promoted by empty-sender canonical upsert")
+		}
+		if dropped, err := store.SignalDuplicateWouldBeDropped(emptyLocalRow); err != nil || dropped {
+			t.Fatalf("SignalDuplicateWouldBeDropped(emptyLocalRow vs emptyProjRow) = (%v, %v), want (false, nil)", dropped, err)
+		}
+		if err := store.dedupeSignalMessages(); err != nil {
+			t.Fatalf("dedupeSignalMessages(emptyOK): %v", err)
+		}
+		if keptLocal, _ := store.GetMessageByID(emptyLocalRow.MessageID); keptLocal == nil {
+			t.Fatal("empty-sender unanchored Desktop row was deleted by empty-sender dedupe")
+		}
+		if keptCanon, _ := store.GetMessageByID(emptyProjRow.MessageID); keptCanon == nil {
+			t.Fatal("empty-sender projected row missing after dedupe")
+		}
+
+		// 6. Round 9 P2-3: Verify promotion lookups use idx_messages_source / primary key rather than chat scans.
+		checkPlan := func(label, query string, args ...any) {
+			t.Helper()
+			rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN(%s): %v", label, err)
+			}
+			defer rows.Close()
+			var plans []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan query plan(%s): %v", label, err)
+				}
+				plans = append(plans, detail)
+			}
+			joined := strings.Join(plans, " | ")
+			if !strings.Contains(joined, "idx_messages_source") && !strings.Contains(joined, "sqlite_autoindex_messages_1") && !strings.Contains(joined, "USING PRIMARY KEY") {
+				t.Fatalf("%s query plan = %q, want idx_messages_source or primary-key index lookup", label, joined)
+			}
+		}
+		checkPlan("canonical->local promotion", `
+			SELECT message_id, source_id, body, media_id, sender_number
+			FROM messages
+			WHERE conversation_id = ?
+			  AND source_platform = 'signal'
+			  AND is_from_me = 1
+			  AND substr(message_id, 1, 13) = 'signal:local:'
+			  AND source_id IN (?, ?, ?, ?)
+			  AND source_id != ''
+			ORDER BY message_id ASC
+			LIMIT 1
+		`, convID, "1", "sent:1", "sent-local:1", "local:1")
+		checkPlan("sent-local->source promotion", `
+			SELECT message_id, source_id
+			FROM messages
+			WHERE source_platform = 'signal'
+			  AND source_id = ?
+			  AND source_id != ''
+			  AND conversation_id = ?
+			  AND is_from_me = 1
+			ORDER BY message_id ASC
+			LIMIT 1
+		`, "1", convID)
 	})
 }
 
@@ -3268,8 +3414,14 @@ func TestEditMessageUpdatesBodyEditedFlagAndSearchIndex(t *testing.T) {
 	if !dropped {
 		t.Fatal("SignalDuplicateWouldBeDropped(anchored desktop dup) = false, want true")
 	}
-	if err := store.UpsertMessage(desktopDup); err != nil {
-		t.Fatalf("insert dup: %v", err)
+	if _, err := store.db.Exec(`
+		INSERT INTO messages (
+			message_id, conversation_id, sender_number, body, timestamp_ms,
+			status, is_from_me, source_platform, source_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, desktopDup.MessageID, desktopDup.ConversationID, desktopDup.SenderNumber, desktopDup.Body, desktopDup.TimestampMS,
+		desktopDup.Status, 1, desktopDup.SourcePlatform, desktopDup.SourceID); err != nil {
+		t.Fatalf("seed dup with raw SQL: %v", err)
 	}
 	if err := store.dedupeSignalMessages(); err != nil {
 		t.Fatalf("dedupeSignalMessages(): %v", err)

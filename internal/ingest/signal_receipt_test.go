@@ -824,13 +824,69 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("m-startup-worker after Worker.Run = (%+v, %v), want read", startupRow, err)
 	}
 
+	// 9. Round 9 P2-2: Unconfirmed local:<sha1> group send at T must stay in the
+	// ambiguity count so a receipt from group member P at T never upgrades a
+	// colliding direct send D to P at the same timestamp T (both live and via pending replay).
+	const aliasAmbigTS = int64(1700001053000)
+	const aliasAmbigTSStr = "1700001053000"
+	const grpWithPeerCID = "conv-signal-group-with-peer"
+	const grpWithPeerRemoteID = "signal-group:group-with-peer"
+	if err := reopened.UpsertConversation(sqlite.Conversation{
+		ConversationID: grpWithPeerCID, AccountID: accountID,
+		RemoteConversationID: grpWithPeerRemoteID, Kind: sqlite.ConversationKindGroup,
+		Title: "Group With Peer", NotificationMode: sqlite.NotificationModeAll,
+		MetadataJSON: `{}`, LastMessageAtMS: nowMS, CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation(groupWithPeer): %v", err)
+	}
+	if err := reopened.ReplaceConversationParticipants(grpWithPeerCID, []sqlite.ConversationParticipant{
+		{AccountID: accountID, ConversationID: grpWithPeerCID, IdentityID: selfIdentity.IdentityID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+		{AccountID: accountID, ConversationID: grpWithPeerCID, IdentityID: peerIdentity.IdentityID, Role: sqlite.ParticipantRoleMember, IsActive: true},
+	}); err != nil {
+		t.Fatalf("ReplaceConversationParticipants(groupWithPeer): %v", err)
+	}
+	grpAliasID := v2keys.SignalLocalAlias(grpWithPeerRemoteID, aliasAmbigTS)
+	if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
+		MessageID: "m-grp-local-ambig", ConversationID: grpWithPeerCID, AccountID: accountID,
+		RemoteMessageID: grpAliasID, Direction: sqlite.MessageDirectionOutgoing,
+		Body: "group local send", State: sqlite.MessageStateActive, OccurredAtMS: aliasAmbigTS,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(m-grp-local-ambig): %v", err)
+	}
+	if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
+		MessageID: "m-direct-local-ambig", ConversationID: directCID, AccountID: accountID,
+		RemoteMessageID: aliasAmbigTSStr, Direction: sqlite.MessageDirectionOutgoing,
+		Body: "direct colliding send", State: sqlite.MessageStateActive, OccurredAtMS: aliasAmbigTS,
+	}}); err != nil {
+		t.Fatalf("ImportMessage(m-direct-local-ambig): %v", err)
+	}
+	ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":1700001053500,"receiptMessage":{"when":1700001053500,"isRead":true,"timestamps":[%s]}}}`, selfNum, peerNum, aliasAmbigTSStr))
+	if grpAliasRow, err := msgs2.GetMessage(ctx, "m-grp-local-ambig"); err != nil || grpAliasRow.ReceiptStatus != "" {
+		t.Fatalf("m-grp-local-ambig after live receipt = (%+v, %v), want empty receipt_status", grpAliasRow, err)
+	}
+	if directAmbigRow, err := msgs2.GetMessage(ctx, "m-direct-local-ambig"); err != nil || directAmbigRow.ReceiptStatus != "" {
+		t.Fatalf("m-direct-local-ambig after live receipt = (%+v, %v), want empty receipt_status (blocked by group alias ambiguity)", directAmbigRow, err)
+	}
+	// Pending replay path (DrainPendingPeerReceipts) must enforce the same ambiguity guard.
+	if err := msgs2.SavePendingPeerReceipt(ctx, sqlite.PendingPeerReceipt{
+		AccountID: accountID, RemoteMessageID: aliasAmbigTSStr, ActorRaw: peerNum, ReceiptStatus: "read",
+	}); err != nil {
+		t.Fatalf("SavePendingPeerReceipt(ambig): %v", err)
+	}
+	if applied, err := msgs2.DrainPendingPeerReceipts(ctx); err != nil || applied != 0 {
+		t.Fatalf("DrainPendingPeerReceipts(ambig) = (%d, %v), want (0, nil)", applied, err)
+	}
+	if directAmbigRow, err := msgs2.GetMessage(ctx, "m-direct-local-ambig"); err != nil || directAmbigRow.ReceiptStatus != "" {
+		t.Fatalf("m-direct-local-ambig after pending drain = (%+v, %v), want empty receipt_status", directAmbigRow, err)
+	}
+
 	_ = reopened.Close()
 	rawDB2, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("sql.Open(dbPath) final: %v", err)
 	}
 	defer rawDB2.Close()
-	var leftGrp, leftGrpRecheck, leftStartup int
+	var leftGrp, leftGrpRecheck, leftStartup, leftAmbig int
 	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, grpEarlyTS).Scan(&leftGrp); err != nil || leftGrp != 0 {
 		t.Fatalf("pending rows for dropped rosterless group = (%d, %v), want 0", leftGrp, err)
 	}
@@ -839,5 +895,8 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 	}
 	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = '1700001052000'`).Scan(&leftStartup); err != nil || leftStartup != 0 {
 		t.Fatalf("pending rows for startup-drained receipt = (%d, %v), want 0", leftStartup, err)
+	}
+	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, aliasAmbigTSStr).Scan(&leftAmbig); err != nil || leftAmbig != 0 {
+		t.Fatalf("pending rows for ambiguous group-alias receipt = (%d, %v), want 0", leftAmbig, err)
 	}
 }

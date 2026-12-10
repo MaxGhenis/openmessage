@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -323,9 +324,19 @@ func (r *MessageRepository) DrainPendingPeerReceipts(ctx context.Context) (int, 
 	return applied, nil
 }
 
+// IsSignalLocalAliasRemoteID reports whether remoteID is an unanchored Signal
+// local:<sha1> alias that participates in receipt ambiguity checks without
+// ever being upgraded itself.
+func IsSignalLocalAliasRemoteID(remoteID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(remoteID), "local:")
+}
+
 // FindOutgoingSignalCandidatesForRemoteID returns outgoing messages in accountID
-// matching rawRemoteID directly. Unanchored local:<sha1> aliases are excluded so
-// legacy Desktop rows at received_at == ts never receive wire-time receipts.
+// matching rawRemoteID directly or via Signal's per-conversation local:<sha1>
+// alias when rawRemoteID is a positive decimal timestamp. Unanchored local:<sha1>
+// rows are returned so ambiguity checks count them instead of misattributing a
+// colliding receipt to another chat, while receipt handlers still refuse to
+// upgrade local:<sha1> rows themselves.
 func (s *Store) FindOutgoingSignalCandidatesForRemoteID(
 	ctx context.Context,
 	accountID, rawRemoteID string,
@@ -343,7 +354,40 @@ func findOutgoingSignalCandidatesTx(
 	if accountID == "" || rawRemoteID == "" {
 		return nil, nil
 	}
-	return findOutgoingMessagesByRemoteIDsTx(ctx, q, accountID, []string{rawRemoteID})
+	lookupIDs := []string{rawRemoteID}
+	if ts, err := strconv.ParseInt(rawRemoteID, 10, 64); err == nil && ts > 0 {
+		seen := map[string]struct{}{rawRemoteID: {}}
+		rows, err := q.QueryContext(ctx, `
+			SELECT remote_conversation_id
+			FROM conversations
+			WHERE account_id = ?
+		`, accountID)
+		if err != nil {
+			return nil, fmt.Errorf("list conversations for signal alias lookup: %w", err)
+		}
+		var remoteConvIDs []string
+		for rows.Next() {
+			var remoteConvID string
+			if scanErr := rows.Scan(&remoteConvID); scanErr != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan conversation remote id for signal alias: %w", scanErr)
+			}
+			remoteConvIDs = append(remoteConvIDs, remoteConvID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterate conversation remote ids for signal alias: %w", err)
+		}
+		rows.Close()
+		for _, remoteConvID := range remoteConvIDs {
+			alias := v2keys.SignalLocalAlias(remoteConvID, ts)
+			if _, exists := seen[alias]; !exists {
+				seen[alias] = struct{}{}
+				lookupIDs = append(lookupIDs, alias)
+			}
+		}
+	}
+	return findOutgoingMessagesByRemoteIDsTx(ctx, q, accountID, lookupIDs)
 }
 
 // VerifyReceiptSenderForConversation verifies whether actorRaw is permitted to
@@ -530,6 +574,9 @@ func applyPeerReceiptTx(
 		// member) instead of leaving them in pending_peer_receipts for 24h, while
 		// keeping rows where candidates only sit in other peers' direct chats.
 		return false, false, hasGroupCandidate, nil
+	}
+	if IsSignalLocalAliasRemoteID(verified[0].RemoteMessageID) {
+		return false, false, true, nil
 	}
 	upgraded, err := upgradeOutgoingReceiptStatusByMessageIDTx(ctx, q, verified[0].MessageID, nextStatus)
 	return upgraded, true, true, err

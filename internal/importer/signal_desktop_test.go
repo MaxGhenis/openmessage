@@ -383,6 +383,14 @@ func TestSignalDesktopImportOutgoingMissingSentAtUsesReceivedPrefix(t *testing.T
 				ReceivedAt:     1700000096000,
 				Body:           "no sent_at outgoing",
 			},
+			{
+				ID:             "out-with-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         1700000096000,
+				ReceivedAt:     1700000096000,
+				Body:           "sent_at outgoing",
+			},
 		},
 	})
 
@@ -395,16 +403,22 @@ func TestSignalDesktopImportOutgoingMissingSentAtUsesReceivedPrefix(t *testing.T
 		t.Fatalf("ImportFromDB: %v", err)
 	}
 
-	msgID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000096000, "no sent_at outgoing", true)
-	msg, err := store.GetMessageByID(msgID)
+	_, localSourceID := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000096000, "no sent_at outgoing", true)
+	receivedMsgID := "signal:received:" + strings.TrimPrefix(localSourceID, "local:")
+	msg, err := store.GetMessageByID(receivedMsgID)
 	if err != nil || msg == nil {
-		t.Fatalf("GetMessageByID(%s) = (%+v, %v)", msgID, msg, err)
+		t.Fatalf("GetMessageByID(%s) = (%+v, %v)", receivedMsgID, msg, err)
 	}
 	if !strings.HasPrefix(msg.SourceID, "received:") {
 		t.Fatalf("SourceID = %q, want received: prefix", msg.SourceID)
 	}
+	sentMsgID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000096000, "sent_at outgoing", true)
+	sentMsg, err := store.GetMessageByID(sentMsgID)
+	if err != nil || sentMsg == nil || sentMsg.Body != "sent_at outgoing" {
+		t.Fatalf("sent_at outgoing row = (%+v, %v), want preserved separately from receive-only row", sentMsg, err)
+	}
 	matched, err := store.GetOutgoingMessagesByPlatformAtTimestamp("signal", 1700000096000)
-	if err != nil || len(matched) != 0 {
-		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(SentAt<=0) = (%+v, %v), want none", matched, err)
+	if err != nil || len(matched) != 1 || matched[0].MessageID != sentMsgID {
+		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(1700000096000) = (%+v, %v), want only %s", matched, err, sentMsgID)
 	}
 }

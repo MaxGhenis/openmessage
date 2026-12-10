@@ -1169,6 +1169,9 @@ func (w *Worker) applyPeerReceipt(
 				return false, false, false, resolveErr
 			}
 			if len(verified) == 1 {
+				if sqlite.IsSignalLocalAliasRemoteID(verified[0].RemoteMessageID) {
+					return false, false, true, nil
+				}
 				if attempt == 0 {
 					_ = w.faultAt("before_signal_receipt_upgrade")
 				}
