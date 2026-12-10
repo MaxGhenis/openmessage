@@ -263,7 +263,7 @@ func BuildSendMediaPayloadWithTmpID(conversationID string, media *gmproto.MediaC
 // gmproto.MakeReactionData for proper emoji type mapping.
 func BuildReactionPayload(messageID, emoji, action string, sim *gmproto.SIMPayload) *gmproto.SendReactionRequest {
 	var a gmproto.SendReactionRequest_Action
-	switch strings.ToLower(action) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "remove":
 		a = gmproto.SendReactionRequest_REMOVE
 	case "switch":

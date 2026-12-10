@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -89,7 +90,13 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	target, err := s.findTapbackTarget(m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	target, err := findTapbackTargetTx(tx, m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
 	if err != nil {
 		return false, err
 	}
@@ -107,9 +114,15 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 		return false, err
 	}
 	if changed {
-		if _, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, next, target.MessageID); err != nil {
+		if _, err := tx.Exec(
+			`UPDATE messages SET reactions = ?, reactions_version = reactions_version + 1 WHERE message_id = ?`,
+			next, target.MessageID,
+		); err != nil {
 			return false, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -118,6 +131,14 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 // message in the conversation (at or before the tapback) whose body equals the
 // quoted text, or — for truncated quotes — starts with it.
 func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
+	return findTapbackTargetTx(s.db, conversationID, quoted, beforeTS, truncated)
+}
+
+type tapbackQueryRower interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+func findTapbackTargetTx(q tapbackQueryRower, conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
 	quoted = strings.TrimSpace(quoted)
 	// iMessage truncates long quotes with an ellipsis; for those, strip the
 	// trailing ellipsis/period so the remaining text can prefix-match the
@@ -130,7 +151,7 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	if quoted == "" {
 		return nil, nil
 	}
-	rows, err := s.db.Query(
+	rows, err := q.Query(
 		`SELECT message_id, body, reactions FROM messages
 		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,
@@ -157,18 +178,12 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	return nil, rows.Err()
 }
 
-type tapbackReaction struct {
-	Emoji  string   `json:"emoji"`
-	Count  int      `json:"count"`
-	Actors []string `json:"actors,omitempty"`
-}
-
 // mergeReaction adds or removes an actor's reaction for an emoji in the stored
 // reactions JSON ([{emoji,count,actors}]). It's idempotent: re-adding the same
 // actor/emoji is a no-op.
 func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool, error) {
 	existingJSON = strings.TrimSpace(existingJSON)
-	var reactions []tapbackReaction
+	var reactions []StoredReaction
 	if existingJSON != "" && existingJSON != "null" {
 		_ = json.Unmarshal([]byte(existingJSON), &reactions)
 	}
@@ -201,14 +216,14 @@ func mergeReaction(existingJSON, emoji, actor string, remove bool) (string, bool
 			break
 		}
 		if !found {
-			reactions = append(reactions, tapbackReaction{Emoji: emoji, Count: 1, Actors: []string{actor}})
+			reactions = append(reactions, StoredReaction{Emoji: emoji, Count: 1, Actors: []string{actor}})
 			changed = true
 		}
 	}
 	if !changed {
 		return existingJSON, false, nil
 	}
-	compacted := make([]tapbackReaction, 0, len(reactions))
+	compacted := make([]StoredReaction, 0, len(reactions))
 	for _, r := range reactions {
 		if r.Count > 0 && strings.TrimSpace(r.Emoji) != "" {
 			compacted = append(compacted, r)

@@ -417,12 +417,6 @@ type participantJSON struct {
 	IsMe   bool   `json:"is_me,omitempty"`
 }
 
-type storedReaction struct {
-	Emoji  string   `json:"emoji"`
-	Count  int      `json:"count"`
-	Actors []string `json:"actors,omitempty"`
-}
-
 type Bridge struct {
 	mu         sync.RWMutex
 	recoveryMu sync.Mutex
@@ -1707,16 +1701,12 @@ func (b *Bridge) SendReaction(conversationID, targetMessageID, emoji, action str
 		return err
 	}
 
-	nextReactions, changed, err := updateStoredReactions(target.Reactions, account, signalReactionStoreEmoji(emoji, action))
+	changed, err := b.store.ApplyMessageReaction(target.MessageID, account, signalReactionStoreEmoji(emoji, action))
 	if err != nil {
-		return fmt.Errorf("update local Signal reaction state: %w", err)
+		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if !changed {
 		return nil
-	}
-	target.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(target.MessageID, nextReactions); err != nil {
-		return fmt.Errorf("store Signal reaction update: %w", err)
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(target.ConversationID)
@@ -3392,16 +3382,12 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if reaction.IsRemove {
 		action = "remove"
 	}
-	nextReactions, changed, err := updateStoredReactions(targetMessage.Reactions, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
+	changed, err := b.store.ApplyMessageReaction(targetMessage.MessageID, actorID, signalReactionStoreEmoji(reaction.Emoji, action))
 	if err != nil {
 		return err
 	}
 	if !changed {
 		return nil
-	}
-	targetMessage.Reactions = nextReactions
-	if err := b.store.UpdateMessageReactions(targetMessage.MessageID, nextReactions); err != nil {
-		return err
 	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(targetMessage.ConversationID)
@@ -3843,105 +3829,6 @@ func jsonCandidateLines(raw []byte) [][]byte {
 		out = append(out, append([]byte(nil), line...))
 	}
 	return out
-}
-
-func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, error) {
-	reactions, err := parseStoredReactions(existingJSON)
-	if err != nil {
-		return "", false, err
-	}
-
-	actorID = strings.TrimSpace(actorID)
-	emoji = strings.TrimSpace(emoji)
-	changed := false
-
-	if actorID != "" {
-		for i := range reactions {
-			if idx := reactionActorIndex(reactions[i].Actors, actorID); idx >= 0 {
-				reactions[i].Actors = append(reactions[i].Actors[:idx], reactions[i].Actors[idx+1:]...)
-				if reactions[i].Count > 0 {
-					reactions[i].Count--
-				}
-				changed = true
-			}
-		}
-	}
-
-	if emoji != "" {
-		found := false
-		for i := range reactions {
-			if strings.TrimSpace(reactions[i].Emoji) != emoji {
-				continue
-			}
-			found = true
-			if actorID != "" && reactionActorIndex(reactions[i].Actors, actorID) < 0 {
-				reactions[i].Actors = append(reactions[i].Actors, actorID)
-			}
-			reactions[i].Emoji = emoji
-			reactions[i].Count++
-			changed = true
-			break
-		}
-		if !found {
-			entry := storedReaction{
-				Emoji: emoji,
-				Count: 1,
-			}
-			if actorID != "" {
-				entry.Actors = []string{actorID}
-			}
-			reactions = append(reactions, entry)
-			changed = true
-		}
-	}
-
-	compacted := make([]storedReaction, 0, len(reactions))
-	for _, reaction := range reactions {
-		reaction.Emoji = strings.TrimSpace(reaction.Emoji)
-		if reaction.Emoji == "" || reaction.Count <= 0 {
-			continue
-		}
-		compacted = append(compacted, reaction)
-	}
-	reactions = compacted
-
-	sort.Slice(reactions, func(i, j int) bool {
-		return reactions[i].Emoji < reactions[j].Emoji
-	})
-
-	if !changed {
-		return existingJSON, false, nil
-	}
-	if len(reactions) == 0 {
-		return "", true, nil
-	}
-
-	data, err := json.Marshal(reactions)
-	if err != nil {
-		return "", false, err
-	}
-	return string(data), true, nil
-}
-
-func parseStoredReactions(value string) ([]storedReaction, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil, nil
-	}
-	var reactions []storedReaction
-	if err := json.Unmarshal([]byte(value), &reactions); err != nil {
-		return nil, err
-	}
-	return reactions, nil
-}
-
-func reactionActorIndex(actors []string, actorID string) int {
-	for i, actor := range actors {
-		if actor == actorID {
-			return i
-		}
-	}
-	return -1
 }
 
 func parseSignalGroups(raw []byte) map[string]string {

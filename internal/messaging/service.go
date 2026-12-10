@@ -45,18 +45,20 @@ type ListPendingQuery struct {
 // PendingDelivery is the application-facing preview of one durable intent
 // that remains visible in the outbox tray.
 type PendingDelivery struct {
-	OutboxID       string
-	AccountID      string
-	ConversationID string
-	Kind           sqlite.OutboxKind
-	State          OutboxState
-	ScheduledFor   time.Time
-	NextAttemptAt  time.Time
-	AttemptCount   int64
-	CreatedAt      time.Time
-	Summary        string
-	ErrorClass     string
-	ErrorCode      string
+	OutboxID        string
+	AccountID       string
+	ConversationID  string
+	Kind            sqlite.OutboxKind
+	IdempotencyKey  string
+	State           OutboxState
+	ScheduledFor    time.Time
+	NextAttemptAt   time.Time
+	AttemptCount    int64
+	CreatedAt       time.Time
+	Summary         string
+	TargetMessageID string
+	ErrorClass      string
+	ErrorCode       string
 }
 
 // MessageService owns message intent submission and durable dispatch. Concrete
@@ -639,17 +641,19 @@ func (s *MessageService) ListPending(
 	deliveries := make([]PendingDelivery, 0, len(rows))
 	for _, row := range rows {
 		delivery := PendingDelivery{
-			OutboxID:       row.OutboxID,
-			AccountID:      row.AccountID,
-			ConversationID: row.ConversationID,
-			Kind:           row.Kind,
-			State:          row.State,
-			ScheduledFor:   time.UnixMilli(row.ScheduledForMS),
-			AttemptCount:   row.AttemptCount,
-			CreatedAt:      time.UnixMilli(row.CreatedAtMS),
-			Summary:        pendingSummary(row),
-			ErrorClass:     stringValue(row.ErrorClass),
-			ErrorCode:      stringValue(row.ErrorCode),
+			OutboxID:        row.OutboxID,
+			AccountID:       row.AccountID,
+			ConversationID:  row.ConversationID,
+			Kind:            row.Kind,
+			IdempotencyKey:  row.IdempotencyKey,
+			State:           row.State,
+			ScheduledFor:    time.UnixMilli(row.ScheduledForMS),
+			AttemptCount:    row.AttemptCount,
+			CreatedAt:       time.UnixMilli(row.CreatedAtMS),
+			Summary:         pendingSummary(row),
+			TargetMessageID: stringValue(row.TargetMessageID),
+			ErrorClass:      stringValue(row.ErrorClass),
+			ErrorCode:       stringValue(row.ErrorCode),
 		}
 		if row.NextAttemptAtMS != nil {
 			delivery.NextAttemptAt = time.UnixMilli(*row.NextAttemptAtMS)

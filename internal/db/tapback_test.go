@@ -2,6 +2,7 @@ package db
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -114,6 +115,56 @@ func TestApplyTapback(t *testing.T) {
 	}
 	if target, _ := store.GetMessageByID("m4"); target == nil || !strings.Contains(target.Reactions, "❤️") {
 		t.Errorf("expected ❤️ reaction on m4 (period-terminated), got %v", target)
+	}
+
+	// Applying a tapback bumps reactions_version and preserves concurrent ApplyMessageReaction writes.
+	_, verBefore, found, err := store.GetMessageReactionState("m4")
+	if err != nil || !found {
+		t.Fatalf("GetMessageReactionState = (%d, %v, %v)", verBefore, found, err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		applied, err := store.ApplyTapback(&Message{
+			ConversationID: "c1",
+			SenderNumber:   "+15559990000",
+			Body:           `Liked "see you then."`,
+			TimestampMS:    11000,
+		})
+		if err != nil || !applied {
+			errs <- err
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := store.ApplyMessageReaction("m4", "me", "😂")
+		if err != nil {
+			errs <- err
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, verAfter, found, err := store.GetMessageReactionState("m4")
+	if err != nil || !found || verAfter <= verBefore {
+		t.Fatalf("GetMessageReactionState after tapback+reaction = (%d, %v, %v), want > %d", verAfter, found, err, verBefore)
+	}
+	finalTarget, err := store.GetMessageByID("m4")
+	if err != nil || finalTarget == nil {
+		t.Fatalf("GetMessageByID(m4) = (%+v, %v)", finalTarget, err)
+	}
+	if !strings.Contains(finalTarget.Reactions, "👍") || !strings.Contains(finalTarget.Reactions, "😂") {
+		t.Fatalf("expected both tapback 👍 and local 😂 to survive, got %q", finalTarget.Reactions)
 	}
 }
 

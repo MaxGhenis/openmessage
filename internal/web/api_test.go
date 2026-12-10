@@ -13,13 +13,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/pblite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -3080,10 +3086,14 @@ func TestBuildReactionPayload(t *testing.T) {
 		t.Error("SIMPayload not set correctly")
 	}
 
-	// REMOVE reaction
+	// REMOVE reaction (including padded action)
 	payload2 := app.BuildReactionPayload("msg-456", "👍", "remove", sim)
 	if payload2.Action != gmproto.SendReactionRequest_REMOVE {
 		t.Errorf("Action = %v, want REMOVE", payload2.Action)
+	}
+	payload2Padded := app.BuildReactionPayload("msg-456", "👍", " remove ", sim)
+	if payload2Padded.Action != gmproto.SendReactionRequest_REMOVE {
+		t.Errorf("padded Action = %v, want REMOVE", payload2Padded.Action)
 	}
 
 	// Default to ADD
@@ -4517,5 +4527,650 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 	}
 	if got := etagRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
 		t.Errorf("304 Content-Disposition = %q", got)
+	}
+}
+
+func TestApplyStoredReactionJSONAndGoogleActorResolution(t *testing.T) {
+	// Add first reaction from actor "224"
+	next, changed, err := db.UpdateStoredReactions("", "224", "👍")
+	if err != nil || !changed {
+		t.Fatalf("add initial reaction = (%q, %v, %v)", next, changed, err)
+	}
+	var got []client.Reaction
+	if err := json.Unmarshal([]byte(next), &got); err != nil {
+		t.Fatalf("unmarshal reactions: %v", err)
+	}
+	if len(got) != 1 || got[0].Emoji != "👍" || got[0].Count != 1 || len(got[0].Actors) != 1 || got[0].Actors[0] != "224" {
+		t.Fatalf("unexpected reactions after add: %+v", got)
+	}
+
+	// Switch actor "224" (also stripping "me" alias) to "❤️" alongside another participant's "👍"
+	withOther := `[{"emoji":"👍","count":2,"actors":["434","me"]}]`
+	switched, changed, err := db.UpdateStoredReactions(withOther, "224", "❤️", "me")
+	if err != nil || !changed {
+		t.Fatalf("switch reaction = (%q, %v, %v)", switched, changed, err)
+	}
+	got = nil
+	if err := json.Unmarshal([]byte(switched), &got); err != nil {
+		t.Fatalf("unmarshal switched: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 reaction entries after switch, got %+v", got)
+	}
+	seenEmojis := map[string]bool{}
+	for _, entry := range got {
+		seenEmojis[entry.Emoji] = true
+		if entry.Emoji == "👍" && (entry.Count != 1 || len(entry.Actors) != 1 || entry.Actors[0] != "434") {
+			t.Fatalf("unexpected 👍 entry after alias switch: %+v", entry)
+		}
+		if entry.Emoji == "❤️" && (entry.Count != 1 || len(entry.Actors) != 1 || entry.Actors[0] != "224") {
+			t.Fatalf("unexpected ❤️ entry after alias switch: %+v", entry)
+		}
+	}
+	if !seenEmojis["👍"] || !seenEmojis["❤️"] {
+		t.Fatalf("expected both 👍 and ❤️ after switch, got %+v", got)
+	}
+
+	// Remove actor "224" reaction
+	removed, changed, err := db.UpdateStoredReactions(next, "224", "")
+	if err != nil || !changed || removed != "" {
+		t.Fatalf("remove reaction = (%q, %v, %v), want empty string", removed, changed, err)
+	}
+
+	// googleReactionActorAndAliases resolves against live proto + stored participants
+	conv := &gmproto.Conversation{
+		Participants: []*gmproto.Participant{
+			{IsMe: false, ID: &gmproto.SmallInfo{ParticipantID: "434"}},
+			{IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "224"}},
+		},
+	}
+	if actor, aliases := googleReactionActorAndAliases(conv, nil, ""); actor != "224" || len(aliases) != 1 || aliases[0] != "me" {
+		t.Fatalf("googleReactionActorAndAliases(conv) = (%q, %v), want (224, [me])", actor, aliases)
+	}
+
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-gm",
+		Participants:   `[{"id":"434","is_me":false},{"id":"999","is_me":true}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if actor, aliases := googleReactionActorAndAliases(nil, ts.store, "conv-gm"); actor != "999" || len(aliases) != 1 || aliases[0] != "me" {
+		t.Fatalf("googleReactionActorAndAliases(store) = (%q, %v), want (999, [me])", actor, aliases)
+	}
+	// Stored participants with camelCase isMe: true are also recognized as self.
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-gm-camel",
+		Participants:   `[{"id":"434","isMe":false},{"id":"777","isMe":true}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if actor, aliases := googleReactionActorAndAliases(nil, ts.store, "conv-gm-camel"); actor != "777" || len(aliases) != 1 || aliases[0] != "me" {
+		t.Fatalf("googleReactionActorAndAliases(camel isMe) = (%q, %v), want (777, [me])", actor, aliases)
+	}
+	// Stored participants lacking is_me: true fall back to "me" and alias liveID so the UI recognizes self
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-legacy-no-me",
+		Participants:   `[{"id":"434","is_me":false}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if actor, aliases := googleReactionActorAndAliases(conv, ts.store, "conv-legacy-no-me"); actor != "me" || len(aliases) != 1 || aliases[0] != "224" {
+		t.Fatalf("googleReactionActorAndAliases(legacy no is_me) = (%q, %v), want (me, [224])", actor, aliases)
+	}
+	if actor, aliases := googleReactionActorAndAliases(nil, ts.store, "missing"); actor != "me" || len(aliases) != 0 {
+		t.Fatalf("googleReactionActorAndAliases(missing) = (%q, %v), want (me, [])", actor, aliases)
+	}
+}
+
+func TestLegacyGoogleReactPersistsReactionsAndPublishesMessagesEvent(t *testing.T) {
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-gm-http",
+		Name:           "Alex",
+		Participants:   `[{"id":"434","name":"Alex","is_me":false},{"id":"224","name":"Me","is_me":true}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID:      "msg-gm-http",
+		ConversationID: "conv-gm-http",
+		SenderName:     "Alex",
+		Body:           "hi there",
+		TimestampMS:    1000,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["me"]}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	var gmCli *libgm.Client
+	var mu sync.Mutex
+	encodeReply := func(c *libgm.Client, reqID string, action gmproto.ActionType, payload proto.Message) *gmproto.IncomingRPCMessage {
+		plain, err := proto.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		enc, err := c.AuthData.RequestCrypto.Encrypt(plain)
+		if err != nil {
+			t.Fatalf("encrypt payload: %v", err)
+		}
+		raw, err := proto.Marshal(&gmproto.RPCMessageData{
+			SessionID:     reqID,
+			Action:        action,
+			EncryptedData: enc,
+		})
+		if err != nil {
+			t.Fatalf("marshal RPCMessageData: %v", err)
+		}
+		return &gmproto.IncomingRPCMessage{
+			ResponseID:  "resp-" + reqID,
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+			MessageData: raw,
+		}
+	}
+
+	var sendReactionSuccess atomic.Bool
+	sendReactionSuccess.Store(true)
+
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := out.GetData().GetRequestID()
+				mu.Lock()
+				c := gmCli
+				mu.Unlock()
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+						Conversation: &gmproto.Conversation{
+							ConversationID: "conv-gm-http",
+							Participants: []*gmproto.Participant{
+								{IsMe: false, ID: &gmproto.SmallInfo{ParticipantID: "434"}},
+								{IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "224"}},
+							},
+						},
+					}))
+				case gmproto.ActionType_SEND_REACTION:
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_REACTION, &gmproto.SendReactionResponse{
+						Success: sendReactionSuccess.Load(),
+					}))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	broker := NewEventBroker()
+	subID, sub := broker.Subscribe()
+	defer broker.Unsubscribe(subID)
+
+	handler := APIHandlerWithOptions(ts.store, cli, zerolog.Nop(), nil, APIOptions{Events: broker})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-http","message_id":"msg-gm-http","emoji":"❤️","action":"add"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/react = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	msg, err := ts.store.GetMessageByID("msg-gm-http")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
+	}
+	reactions, err := db.ParseStoredReactions(msg.Reactions)
+	if err != nil {
+		t.Fatalf("ParseStoredReactions: %v", err)
+	}
+	if len(reactions) != 1 || reactions[0].Emoji != "❤️" || reactions[0].Count != 1 || len(reactions[0].Actors) != 1 || reactions[0].Actors[0] != "224" {
+		t.Fatalf("stored reactions = %+v, want single ❤️ from actor 224", reactions)
+	}
+
+	select {
+	case evt := <-sub:
+		if evt.Type != EventTypeMessages || evt.ConversationID != "conv-gm-http" {
+			t.Fatalf("unexpected SSE event = %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE messages event")
+	}
+
+	// Success: false leaves stored reactions unchanged and emits no SSE event.
+	sendReactionSuccess.Store(false)
+	failReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-http","message_id":"msg-gm-http","emoji":"😂","action":"add"}`))
+	failReq.Header.Set("Content-Type", "application/json")
+	failReq.RemoteAddr = "127.0.0.1:12345"
+	failRec := httptest.NewRecorder()
+	handler.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusOK || !strings.Contains(failRec.Body.String(), `"success":false`) {
+		t.Fatalf("Success:false POST /api/react = %d (%s)", failRec.Code, failRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-http")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after Success:false = (%+v, %v)", msg, err)
+	}
+	if reactions, err := db.ParseStoredReactions(msg.Reactions); err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("reactions changed on Success:false: %+v, %v", reactions, err)
+	}
+	select {
+	case evt := <-sub:
+		t.Fatalf("unexpected SSE event on Success:false: %+v", evt)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Omitted conversation_id + action: "remove" falls back to message.ConversationID and clears reactions.
+	sendReactionSuccess.Store(true)
+	remReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"message_id":"msg-gm-http","emoji":"❤️","action":"remove"}`))
+	remReq.Header.Set("Content-Type", "application/json")
+	remReq.RemoteAddr = "127.0.0.1:12345"
+	remRec := httptest.NewRecorder()
+	handler.ServeHTTP(remRec, remReq)
+	if remRec.Code != http.StatusOK {
+		t.Fatalf("remove POST /api/react = %d (%s), want 200", remRec.Code, remRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-http")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after remove = (%+v, %v)", msg, err)
+	}
+	if msg.Reactions != "" {
+		t.Fatalf("stored reactions after remove = %q, want empty string", msg.Reactions)
+	}
+	select {
+	case evt := <-sub:
+		if evt.Type != EventTypeMessages || evt.ConversationID != "conv-gm-http" {
+			t.Fatalf("unexpected SSE event on remove = %+v", evt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SSE messages event on remove")
+	}
+
+	// Whitespace emoji must be rejected with 400 rather than mutating reactions
+	badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-http","message_id":"msg-gm-http","emoji":"   ","action":"add"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.RemoteAddr = "127.0.0.1:12345"
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("whitespace emoji POST /api/react = %d (%s), want 400", badRec.Code, badRec.Body.String())
+	}
+}
+
+func TestApplyMessageReactionPreservesConcurrentActors(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "concurrent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "msg-concurrent",
+		ConversationID: "conv-concurrent",
+		Body:           "hello",
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var ready sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, actor := range []string{"actor-a", "actor-b"} {
+		ready.Add(1)
+		wg.Add(1)
+		go func(a string) {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			changed, err := store.ApplyMessageReaction("msg-concurrent", a, "👍")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !changed {
+				errs <- fmt.Errorf("expected changed=true for %s", a)
+			}
+		}(actor)
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	msg, err := store.GetMessageByID("msg-concurrent")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
+	}
+	reactions, err := db.ParseStoredReactions(msg.Reactions)
+	if err != nil {
+		t.Fatalf("ParseStoredReactions: %v", err)
+	}
+	if len(reactions) != 1 || reactions[0].Emoji != "👍" || reactions[0].Count != 2 || len(reactions[0].Actors) != 2 ||
+		!slices.Contains(reactions[0].Actors, "actor-a") || !slices.Contains(reactions[0].Actors, "actor-b") {
+		t.Fatalf("concurrent reactions = %+v, want count=2 with both actors actor-a and actor-b", reactions)
+	}
+}
+
+func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-gm-race",
+		Name:           "Alex",
+		Participants:   `[{"id":"434","name":"Alex","is_me":false},{"id":"224","name":"Me","is_me":true}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID:      "msg-gm-race",
+		ConversationID: "conv-gm-race",
+		SenderName:     "Alex",
+		Body:           "hi there",
+		TimestampMS:    1000,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	var gmCli *libgm.Client
+	var mu sync.Mutex
+	var lastAction atomic.Int32
+	var onSendReaction func()
+	encodeReply := func(c *libgm.Client, reqID string, action gmproto.ActionType, payload proto.Message) *gmproto.IncomingRPCMessage {
+		plain, err := proto.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		enc, err := c.AuthData.RequestCrypto.Encrypt(plain)
+		if err != nil {
+			t.Fatalf("encrypt payload: %v", err)
+		}
+		raw, err := proto.Marshal(&gmproto.RPCMessageData{
+			SessionID:     reqID,
+			Action:        action,
+			EncryptedData: enc,
+		})
+		if err != nil {
+			t.Fatalf("marshal RPCMessageData: %v", err)
+		}
+		return &gmproto.IncomingRPCMessage{
+			ResponseID:  "resp-" + reqID,
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+			MessageData: raw,
+		}
+	}
+
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := out.GetData().GetRequestID()
+				mu.Lock()
+				c := gmCli
+				hook := onSendReaction
+				mu.Unlock()
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+						Conversation: &gmproto.Conversation{
+							ConversationID: "conv-gm-race",
+							Participants: []*gmproto.Participant{
+								{IsMe: false, ID: &gmproto.SmallInfo{ParticipantID: "434"}},
+								{IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "224"}},
+							},
+						},
+					}))
+				case gmproto.ActionType_SEND_REACTION:
+					rawSendReq := rpcData.GetUnencryptedProtoData()
+					if len(rawSendReq) == 0 && len(rpcData.GetEncryptedProtoData()) > 0 {
+						rawSendReq, _ = c.AuthData.RequestCrypto.Decrypt(rpcData.GetEncryptedProtoData())
+					}
+					var sendReq gmproto.SendReactionRequest
+					if err := proto.Unmarshal(rawSendReq, &sendReq); err == nil {
+						lastAction.Store(int32(sendReq.GetAction()))
+					}
+					if hook != nil {
+						hook()
+					}
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_REACTION, &gmproto.SendReactionResponse{
+						Success: true,
+					}))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(ts.store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	// 1. Padded " remove " sends REMOVE to Google and removes locally.
+	remReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":" remove "}`))
+	remReq.Header.Set("Content-Type", "application/json")
+	remReq.RemoteAddr = "127.0.0.1:12345"
+	remRec := httptest.NewRecorder()
+	handler.ServeHTTP(remRec, remReq)
+	if remRec.Code != http.StatusOK {
+		t.Fatalf("padded remove POST /api/react = %d (%s), want 200", remRec.Code, remRec.Body.String())
+	}
+	if got := gmproto.SendReactionRequest_Action(lastAction.Load()); got != gmproto.SendReactionRequest_REMOVE {
+		t.Fatalf("SendReaction Action = %v, want REMOVE", got)
+	}
+	msg, err := ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil || msg.Reactions != "" {
+		t.Fatalf("after padded remove = (%+v, %v), want empty reactions", msg, err)
+	}
+
+	// 2. If a phone event updates reactions while SendReaction is in flight
+	// (including an ABA revert 👍 -> ❤️), the stale local write is skipped.
+	mu.Lock()
+	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+	}
+	mu.Unlock()
+
+	staleReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleReq.RemoteAddr = "127.0.0.1:12345"
+	staleRec := httptest.NewRecorder()
+	handler.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusOK {
+		t.Fatalf("stale-write POST /api/react = %d (%s), want 200", staleRec.Code, staleRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
+	}
+	reactions, err := db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after concurrent phone event = %+v (%v), want preserved ❤️", reactions, err)
+	}
+
+	// Even when pre-send and post-phone reactions text match (ABA revert back to ❤️),
+	// bumping reactions_version prevents overwriting ❤️ with 👍.
+	mu.Lock()
+	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+	}
+	mu.Unlock()
+	abaReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+	abaReq.Header.Set("Content-Type", "application/json")
+	abaReq.RemoteAddr = "127.0.0.1:12345"
+	abaRec := httptest.NewRecorder()
+	handler.ServeHTTP(abaRec, abaReq)
+	if abaRec.Code != http.StatusOK {
+		t.Fatalf("ABA POST /api/react = %d (%s), want 200", abaRec.Code, abaRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after ABA = (%+v, %v)", msg, err)
+	}
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after ABA phone revert = %+v (%v), want preserved ❤️", reactions, err)
+	}
+
+	// 3. Two quick concurrent taps on the same message serialize per-message so
+	// the second tap snapshots after the first local write and wins, while a
+	// caller canceled while waiting never calls SendReaction.
+	if err := ts.store.UpdateMessageReactions("msg-gm-race", ""); err != nil {
+		t.Fatal(err)
+	}
+	firstEnteredSend := make(chan struct{})
+	releaseFirstSend := make(chan struct{})
+	var sendCalls atomic.Int32
+	mu.Lock()
+	onSendReaction = func() {
+		if sendCalls.Add(1) == 1 {
+			close(firstEnteredSend)
+			<-releaseFirstSend
+		}
+	}
+	mu.Unlock()
+
+	var tapWG sync.WaitGroup
+	firstRec := httptest.NewRecorder()
+	tapWG.Add(1)
+	go func() {
+		defer tapWG.Done()
+		req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(firstRec, req1)
+	}()
+
+	<-firstEnteredSend
+
+	secondRec := httptest.NewRecorder()
+	tapWG.Add(1)
+	go func() {
+		defer tapWG.Done()
+		req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"❤️","action":"add"}`))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(secondRec, req2)
+	}()
+
+	// A canceled third request waiting on the per-message lock must exit with 499 without sending.
+	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+	canceledRec := httptest.NewRecorder()
+	canceledDone := make(chan struct{})
+	go func() {
+		defer close(canceledDone)
+		req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"😂","action":"add"}`)).WithContext(cancelCtx)
+		req3.Header.Set("Content-Type", "application/json")
+		req3.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(canceledRec, req3)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancelWaiter()
+	<-canceledDone
+	if canceledRec.Code != 499 {
+		t.Fatalf("canceled waiting POST /api/react = %d (%s), want 499", canceledRec.Code, canceledRec.Body.String())
+	}
+
+	close(releaseFirstSend)
+	tapWG.Wait()
+	if firstRec.Code != http.StatusOK || secondRec.Code != http.StatusOK {
+		t.Fatalf("concurrent taps = (%d, %d), want (200, 200)", firstRec.Code, secondRec.Code)
+	}
+	if gotCalls := sendCalls.Load(); gotCalls != 2 {
+		t.Fatalf("SendReaction call count = %d, want 2 (canceled caller must not send)", gotCalls)
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after concurrent taps = (%+v, %v)", msg, err)
+	}
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after concurrent quick taps = %+v (%v), want second tap ❤️", reactions, err)
 	}
 }

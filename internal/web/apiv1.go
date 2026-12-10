@@ -76,18 +76,20 @@ type v1DeliveryResponse struct {
 }
 
 type v1PendingResponse struct {
-	OutboxID       string                `json:"outbox_id"`
-	AccountID      string                `json:"account_id"`
-	ConversationID string                `json:"conversation_id"`
-	Kind           sqlite.OutboxKind     `json:"kind"`
-	State          messaging.OutboxState `json:"state"`
-	ScheduledForMS int64                 `json:"scheduled_for_ms"`
-	NextAttemptMS  *int64                `json:"next_attempt_at_ms,omitempty"`
-	AttemptCount   int64                 `json:"attempt_count"`
-	CreatedAtMS    int64                 `json:"created_at_ms"`
-	Summary        string                `json:"summary"`
-	ErrorClass     string                `json:"error_class,omitempty"`
-	ErrorCode      string                `json:"error_code,omitempty"`
+	OutboxID        string                `json:"outbox_id"`
+	AccountID       string                `json:"account_id"`
+	ConversationID  string                `json:"conversation_id"`
+	Kind            sqlite.OutboxKind     `json:"kind"`
+	IdempotencyKey  string                `json:"idempotency_key,omitempty"`
+	State           messaging.OutboxState `json:"state"`
+	ScheduledForMS  int64                 `json:"scheduled_for_ms"`
+	NextAttemptMS   *int64                `json:"next_attempt_at_ms,omitempty"`
+	AttemptCount    int64                 `json:"attempt_count"`
+	CreatedAtMS     int64                 `json:"created_at_ms"`
+	Summary         string                `json:"summary"`
+	TargetMessageID string                `json:"target_message_id,omitempty"`
+	ErrorClass      string                `json:"error_class,omitempty"`
+	ErrorCode       string                `json:"error_code,omitempty"`
 }
 
 func registerV1Routes(mux *http.ServeMux, legacy *db.Store, logger zerolog.Logger, v2 *V2Options, primary bool) *v1API {
@@ -985,17 +987,19 @@ func deliveryResponse(delivery messaging.Delivery) v1DeliveryResponse {
 
 func pendingResponse(delivery messaging.PendingDelivery) v1PendingResponse {
 	response := v1PendingResponse{
-		OutboxID:       delivery.OutboxID,
-		AccountID:      delivery.AccountID,
-		ConversationID: delivery.ConversationID,
-		Kind:           delivery.Kind,
-		State:          delivery.State,
-		ScheduledForMS: delivery.ScheduledFor.UnixMilli(),
-		AttemptCount:   delivery.AttemptCount,
-		CreatedAtMS:    delivery.CreatedAt.UnixMilli(),
-		Summary:        delivery.Summary,
-		ErrorClass:     delivery.ErrorClass,
-		ErrorCode:      delivery.ErrorCode,
+		OutboxID:        delivery.OutboxID,
+		AccountID:       delivery.AccountID,
+		ConversationID:  delivery.ConversationID,
+		Kind:            delivery.Kind,
+		IdempotencyKey:  delivery.IdempotencyKey,
+		State:           delivery.State,
+		ScheduledForMS:  delivery.ScheduledFor.UnixMilli(),
+		AttemptCount:    delivery.AttemptCount,
+		CreatedAtMS:     delivery.CreatedAt.UnixMilli(),
+		Summary:         delivery.Summary,
+		TargetMessageID: delivery.TargetMessageID,
+		ErrorClass:      delivery.ErrorClass,
+		ErrorCode:       delivery.ErrorCode,
 	}
 	if !delivery.NextAttemptAt.IsZero() {
 		nextAttemptMS := delivery.NextAttemptAt.UnixMilli()

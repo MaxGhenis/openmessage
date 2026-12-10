@@ -10,8 +10,10 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 )
 
 // TestReactOutcomeAnswersEveryState is the contract of POST /api/react on a
@@ -195,5 +197,55 @@ func TestReactOutcomeExplainsARecipientMismatch(t *testing.T) {
 		body["error"] != "send reaction: the phone's thread for this conversation now names other people, so the app sent nothing" ||
 		body["error_class"] != "recipient_mismatch" {
 		t.Fatalf("recipient mismatch answer = %d %v, want 502 naming the moved thread", status, body)
+	}
+}
+
+type reactionCapRegistry struct {
+	*a3Registry
+}
+
+func (r reactionCapRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	caps := r.a3Registry.Capabilities(accountID)
+	caps.Reactions = caps.TextSend
+	return caps
+}
+
+func TestV1OutboxListPendingIncludesReactionTargetMessageID(t *testing.T) {
+	harness := newA3Harness(t, true)
+	seeded := harness.postText(t, "k-target", "hello target")
+	assertA3Status(t, seeded, http.StatusOK)
+	textSubmission := decodeA3JSON[v1SubmissionResponse](t, seeded.body)
+
+	// Confirm the text message so the reaction is eligible, then submit a queued reaction.
+	if processed, err := harness.service.DispatchDue(t.Context(), 1); err != nil || processed != 1 {
+		t.Fatalf("DispatchDue(text) = %d, %v", processed, err)
+	}
+	reg := reactionCapRegistry{a3Registry: harness.registry}
+	blobs, err := blob.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := messaging.NewMessageService(harness.v2, reg, blobs, messaging.SystemClock{}, harness.ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := APIHandlerWithOptions(harness.legacy, nil, zerolog.Nop(), nil, APIOptions{
+		V2Primary: true,
+		V2:        &V2Options{Service: svc, V2Store: harness.v2, Registry: reg},
+	})
+	status, body := postJSONTo(t, handler, "/api/v1/outbox/reactions",
+		`{"message_id":"`+textSubmission.LocalMessageID+`","emoji":"👍","idempotency_key":"k-react-pending"}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST /api/v1/outbox/reactions = %d %v", status, body)
+	}
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/outbox", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/outbox = %d (%s), want 200", recorder.Code, recorder.Body.String())
+	}
+	pending := decodeA3JSON[[]v1PendingResponse](t, recorder.Body.Bytes())
+	if len(pending) != 1 || pending[0].TargetMessageID != textSubmission.LocalMessageID || pending[0].Summary != "👍" || pending[0].IdempotencyKey != "k-react-pending" {
+		t.Fatalf("GET /api/v1/outbox = %+v, want single reaction targeting %q with idempotency_key k-react-pending", pending, textSubmission.LocalMessageID)
 	}
 }
