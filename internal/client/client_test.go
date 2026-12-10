@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exhttp"
 )
 
 // httpSettings must configure a whole-request GlobalTimeout (so stalled HTTP
@@ -166,5 +170,179 @@ func TestLibgmClientsAreBuiltOnlyByNewGMClient(t *testing.T) {
 	}
 	if want := filepath.ToSlash(filepath.Join(root, "internal", "client", "client.go")); len(found) != 1 || found[0] != want {
 		t.Fatalf("libgm.NewClient is called from %v; only newGMClient (%s) may build a libgm client", found, want)
+	}
+}
+
+type closeTrackingRoundTripper struct {
+	fn          func(*http.Request) (*http.Response, error)
+	closedCount atomic.Int32
+}
+
+func (rt *closeTrackingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt.fn(req)
+}
+
+func (rt *closeTrackingRoundTripper) CloseIdleConnections() {
+	rt.closedCount.Add(1)
+}
+
+func TestAuthObservingRoundTripperTriggersOnceOnGoogleRPC401(t *testing.T) {
+	var called atomic.Int32
+	var gotErrMu sync.Mutex
+	var gotErr error
+	done := make(chan struct{})
+	var closeOnce sync.Once
+
+	base := &closeTrackingRoundTripper{
+		fn: func(req *http.Request) (*http.Response, error) {
+			status := http.StatusOK
+			switch {
+			case strings.Contains(req.URL.Path, "/AckMessages") ||
+				strings.HasPrefix(req.Header.Get("Authorization"), "SAPISIDHASH "):
+				status = http.StatusUnauthorized
+			case strings.Contains(req.URL.Path, "/avatar.jpg"):
+				status = http.StatusUnauthorized
+			case strings.Contains(req.URL.Path, "/500"):
+				status = http.StatusInternalServerError
+			}
+			return &http.Response{
+				StatusCode: status,
+				Status:     http.StatusText(status),
+				Header:     http.Header{"Content-Type": []string{"application/json+protobuf"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+				Request:    req,
+			}, nil
+		},
+	}
+
+	cli, err := NewFromSessionWithOptions(&SessionData{AuthDataJSON: []byte(`{}`)}, zerolog.Nop(), ClientOptions{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return base
+		},
+		OnAuthExpired: func(err error) {
+			called.Add(1)
+			gotErrMu.Lock()
+			gotErr = err
+			gotErrMu.Unlock()
+			closeOnce.Do(func() { close(done) })
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+	}
+
+	// Non-RPC avatar 401 and 500 must not trigger auth expiry.
+	avatarReq, _ := http.NewRequest(http.MethodGet, "https://lh3.googleusercontent.com/avatar.jpg", nil)
+	rt := cli.authObserver
+	if rt == nil {
+		t.Fatal("expected authObserver to be installed on session client")
+	}
+	wrapped := &authObservingRoundTripper{base: base, observer: rt}
+	if resp, err := wrapped.RoundTrip(avatarReq); err != nil {
+		t.Fatalf("avatar RoundTrip() error = %v", err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	err500Req, _ := http.NewRequest(http.MethodPost, "https://instantmessaging-pa.clients6.google.com/$rpc/google.internal.communications.instantmessaging.v1.Messaging/500", nil)
+	if resp, err := wrapped.RoundTrip(err500Req); err != nil {
+		t.Fatalf("500 RoundTrip() error = %v", err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	if got := called.Load(); got != 0 {
+		t.Fatalf("OnAuthExpired called %d times on non-auth 401/500, want 0", got)
+	}
+
+	// Real Google Messages RPC 401 (e.g., background AckMessages) triggers once, even across concurrent calls.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, "https://instantmessaging-pa.clients6.google.com/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages", nil)
+			resp, err := wrapped.RoundTrip(req)
+			if err != nil {
+				t.Errorf("AckMessages RoundTrip() error = %v", err)
+				return
+			}
+			_ = resp.Body.Close()
+		}()
+	}
+	wg.Wait()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnAuthExpired callback")
+	}
+	time.Sleep(10 * time.Millisecond)
+	if got := called.Load(); got != 1 {
+		t.Fatalf("OnAuthExpired called %d times across concurrent 401s, want 1", got)
+	}
+	gotErrMu.Lock()
+	errText := ""
+	if gotErr != nil {
+		errText = strings.ToLower(gotErr.Error())
+	}
+	gotErrMu.Unlock()
+	if !strings.Contains(errText, "http 401") {
+		t.Fatalf("OnAuthExpired err = %q, want substring 'http 401'", errText)
+	}
+
+	wrapped.CloseIdleConnections()
+	if got := base.closedCount.Load(); got != 1 {
+		t.Fatalf("CloseIdleConnections() calls = %d, want 1", got)
+	}
+}
+
+func TestLibgmRequest401NotifiesSessionAuthObserver(t *testing.T) {
+	notified := make(chan error, 1)
+	cli, err := NewFromSessionWithOptions(
+		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+		zerolog.Nop(),
+		ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return &closeTrackingRoundTripper{
+					fn: func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					},
+				}
+			},
+			OnAuthExpired: func(err error) {
+				select {
+				case notified <- err:
+				default:
+				}
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+	}
+
+	// SetActiveSession exercises libgm's sendMessageNoResponse path (the same HTTP
+	// relay path used by SetTyping/ackBrowserPresence/GET_UPDATES) against a 401.
+	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+
+	select {
+	case got := <-notified:
+		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
+			t.Fatalf("OnAuthExpired err = %v, want HTTP 401", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for libgm 401 auth observer notification")
+	}
+
+	pairingCli := NewForPairing(zerolog.Nop())
+	if pairingCli.authObserver != nil {
+		t.Fatal("NewForPairing should not install an authObserver")
 	}
 }

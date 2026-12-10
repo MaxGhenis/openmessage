@@ -3,13 +3,18 @@ package google
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -57,6 +62,108 @@ func TestPing401RoutesToCredentialRepairWithoutThreeFailures(t *testing.T) {
 		Error:      errors.New("failed to notify ditto activity: HTTP 401: 16: Request had invalid authentication credentials."),
 	})
 	h.awaitHealed(t, 0)
+}
+
+func install401TransportClient(t *testing.T, h *repairHealHarness) {
+	t.Helper()
+	h.adapter.newClient = func() (*client.Client, transportClient, error) {
+		transport := &fakeTransport{}
+		h.mu.Lock()
+		h.transports = append(h.transports, transport)
+		h.mu.Unlock()
+		legacy, err := client.NewFromSessionWithOptions(
+			&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+			zerolog.Nop(),
+			client.ClientOptions{
+				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+					return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					})
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+		}
+		return legacy, transport, nil
+	}
+}
+
+func TestHTTP401TransportObserverHealsThroughSupervisor(t *testing.T) {
+	h := newRepairHealHarness(t)
+	install401TransportClient(t, h)
+	h.start(t)
+
+	// Simulate an RPC that libgm logs without emitting an event (e.g., acks or
+	// SetActiveSession): the HTTP 401 observer must immediately transition the
+	// supervisor into credential repair and bring generation 2 online.
+	if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	h.awaitHealed(t, 0)
+	if status := h.host.GoogleStatus(); !status.Connected || status.AuthExpired {
+		t.Fatalf("status after heal = %+v, want connected and auth_expired cleared", status)
+	}
+}
+
+func TestHTTP401TransportObserverParksWhenRepairUnavailable(t *testing.T) {
+	h := newRepairHealHarness(t)
+	h.adapter.canRepair = func() bool { return false }
+	install401TransportClient(t, h)
+	h.start(t)
+
+	if err := h.host.GetClient().GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+
+	blocked := h.awaitState(t, "blocked without refresh mechanism", func(snapshot bridge.Snapshot) bool {
+		return snapshot.State == bridge.StateBlocked
+	})
+	if blocked.ErrorClass != bridge.FailureUpgradeRequired {
+		t.Fatalf("blocked ErrorClass = %q, want %q", blocked.ErrorClass, bridge.FailureUpgradeRequired)
+	}
+	select {
+	case unexpected := <-h.repairStarted:
+		t.Fatalf("unexpected repair started when canRepair=false: %+v", unexpected)
+	default:
+	}
+	if got := len(h.transports); got != 1 {
+		t.Fatalf("generations started = %d, want 1 (no reconnect storm when repair unavailable)", got)
+	}
+	if status := h.host.GoogleStatus(); status.Connected || !status.NeedsRepair || !status.AuthExpired {
+		t.Fatalf("status when repair unavailable = %+v, want disconnected + needs_repair + auth_expired", status)
+	}
+}
+
+func TestStaleGenerationAuthExpiredDoesNotAffectNewGeneration(t *testing.T) {
+	h := newRepairHealHarness(t)
+	h.start(t)
+
+	gen1Run := h.adapter.currentRun()
+	if gen1Run == nil {
+		t.Fatal("expected active generation 1 run")
+	}
+	// Fail generation 1 via ping 401 and heal into generation 2.
+	h.transport(0).emit(&events.PingFailed{
+		ErrorCount: 1,
+		Error:      errors.New("HTTP 401"),
+	})
+	h.awaitHealed(t, 0)
+
+	// A delayed auth-expired callback from generation 1 must be ignored once
+	// generation 1 retired and must not interrupt generation 2.
+	if gen1Run.reportError(errors.New("google messages /$rpc/.../AckMessages: HTTP 401 Unauthorized")) {
+		t.Fatal("stale generation 1 reportError() unexpectedly succeeded")
+	}
+	if snap := h.supervisor.Snapshot(); snap.State != bridge.StateOnline || snap.Generation != 2 {
+		t.Fatalf("generation 2 snapshot = %+v, want StateOnline at generation 2", snap)
+	}
 }
 
 // repairHealHarness wires one real Adapter to one real Supervisor on the wall

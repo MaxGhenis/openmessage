@@ -234,6 +234,7 @@ func (a *Adapter) Start(
 		adapter:   a,
 		request:   req,
 		sink:      sink,
+		legacy:    legacy,
 		transport: transport,
 		ready:     make(chan struct{}),
 		done:      make(chan error, 1),
@@ -267,6 +268,15 @@ func (a *Adapter) Start(
 		a.clearCurrent(r)
 		return nil, failure
 	}
+	// Observe HTTP 401 on any authenticated Google Messages RPC (including
+	// background ack retries and best-effort calls that libgm only logs without
+	// emitting a fatal event) so expired cookies transition to credential repair
+	// immediately instead of stalling until a ping or user send fails.
+	legacy.SetOnAuthExpired(func(err error) {
+		if app.IsGoogleAuthExpiredError(err) {
+			r.reportError(err)
+		}
+	})
 	go r.coordinate(ctx)
 	return r, nil
 }
@@ -278,12 +288,15 @@ func (a *Adapter) ReportError(err error) bool {
 	if err == nil {
 		return false
 	}
-	r := a.currentRun()
-	if r == nil || !r.admitCallback() {
+	return a.currentRun().reportError(err)
+}
+
+func (r *run) reportError(err error) bool {
+	if r == nil || err == nil || !r.admitCallback() {
 		return false
 	}
 	defer r.callbacks.Done()
-	failure := a.classifyTransportError(err, "operation", "operation_failed")
+	failure := r.adapter.classifyTransportError(err, "operation", "operation_failed")
 	r.applyFailureStatus(failure)
 	r.requestFinish(failure)
 	return true
@@ -397,6 +410,7 @@ type run struct {
 	adapter    *Adapter
 	request    bridge.StartRequest
 	sink       bridge.ConnectionSink
+	legacy     *client.Client
 	transport  transportClient
 	generation *app.GoogleGeneration
 
@@ -554,6 +568,9 @@ func (r *run) coordinate(ctx context.Context) {
 	}
 
 	r.closeAdmission()
+	if r.legacy != nil {
+		r.legacy.SetOnAuthExpired(nil)
+	}
 	r.transport.SetEventHandler(nil)
 	r.transport.Disconnect()
 	r.callbacks.Wait()

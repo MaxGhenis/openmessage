@@ -712,6 +712,12 @@ func (a *App) LoadAndConnect() error {
 	// state (also covers the path right after re-pairing).
 	a.ClearGoogleRepairFlag()
 	a.googleAuthExpired.Store(false)
+	cli.SetOnAuthExpired(func(err error) {
+		if a.GetClient() != cli {
+			return
+		}
+		a.HandleGoogleAuthExpiredError(err)
+	})
 	a.RecordGooglePhoneResponding(true)
 	a.Connected.Store(true)
 	a.setGoogleLastError("")
@@ -741,6 +747,7 @@ func (a *App) Unpair() error {
 	a.setGoogleLastError("")
 	a.emitStatusChange(false)
 	if cli := a.GetClient(); cli != nil {
+		cli.SetOnAuthExpired(nil)
 		cli.GM.Disconnect()
 		a.setClient(nil)
 	}
@@ -934,6 +941,7 @@ func (a *App) ReconnectGoogleMessages() error {
 		return nil
 	}
 	if cli := a.GetClient(); cli != nil {
+		cli.SetOnAuthExpired(nil)
 		cli.GM.Disconnect()
 		a.setClient(nil)
 	}
