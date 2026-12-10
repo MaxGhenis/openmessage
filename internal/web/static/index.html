@@ -5303,25 +5303,33 @@ body::after {
 }
 
 .compose-emoji-panel {
-  left: 12px;
-  right: 12px;
+  left: 0;
+  right: 0;
   width: auto;
   bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 70;
   max-width: none;
-  max-height: min(360px, var(--compose-popover-max-height, calc(100vh - 260px)));
+  max-height: var(--compose-popover-max-height, calc(100vh - 260px));
   overflow: hidden;
 }
 
 .compose-emoji-panel .emoji-grid {
   grid-template-columns: repeat(auto-fill, minmax(36px, 1fr));
   overflow-x: hidden;
+  flex: 0 1 auto;
+}
+
+.compose-emoji-panel .emoji-cat-label {
+  line-height: 16px;
 }
 
 .compose-emoji-panel .emoji-grid button {
   width: 100%;
+  height: 36px;
   min-width: 0;
-  aspect-ratio: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .gif-compose-panel {
@@ -6011,15 +6019,11 @@ body::after {
     order: 3;
   }
 
-  .compose-emoji-panel,
   .gif-compose-panel {
     left: 0;
     right: 0;
     width: auto;
     max-width: 100%;
-  }
-
-  .gif-compose-panel {
     max-height: min(440px, var(--compose-popover-max-height, calc(100vh - 260px)));
   }
 
@@ -14814,15 +14818,29 @@ body::after {
     return sameConversation;
   }
 
+  const MIN_HEADER_CLEAR_POPOVER_HEIGHT = 140;
+
   function syncComposePopoverBounds() {
     if (!$composeBar || !$chatPane) return;
     const barRect = $composeBar.getBoundingClientRect();
     const paneRect = $chatPane.getBoundingClientRect();
     if (!barRect.height || !paneRect.height) return;
+    const vv = window.visualViewport;
+    const visibleTop = vv ? Math.max(paneRect.top, vv.offsetTop) : paneRect.top;
+    const barInnerTop = barRect.top + ($composeBar.clientTop || 0);
     const accRect = $composeAccessories ? $composeAccessories.getBoundingClientRect() : null;
     const anchorTop = (accRect && accRect.height > 0) ? Math.min(barRect.top, accRect.top) : barRect.top;
-    const bottomOffset = Math.max(8, Math.ceil(barRect.top - anchorTop) + 8);
-    const availableAbove = Math.max(0, Math.floor((barRect.top - bottomOffset) - paneRect.top - 4));
+    const bottomOffset = Math.max(8, Math.ceil(barInnerTop - anchorTop) + 8);
+    const popoverBottom = barInnerTop - bottomOffset;
+    const maxPaneSpace = Math.max(0, Math.floor(popoverBottom - visibleTop - 4));
+    let availableAbove = maxPaneSpace;
+    const headerRect = $chatHeader ? $chatHeader.getBoundingClientRect() : null;
+    if (headerRect && headerRect.height > 0 && headerRect.bottom > visibleTop) {
+      const belowHeaderSpace = Math.max(0, Math.floor(popoverBottom - headerRect.bottom - 8));
+      availableAbove = belowHeaderSpace >= MIN_HEADER_CLEAR_POPOVER_HEIGHT
+        ? belowHeaderSpace
+        : Math.min(maxPaneSpace, MIN_HEADER_CLEAR_POPOVER_HEIGHT);
+    }
     $composeBar.style.setProperty('--compose-popover-bottom-offset', `${bottomOffset}px`);
     $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
   }
@@ -14939,17 +14957,24 @@ body::after {
     document.fonts.ready.then(() => {
       if ($composeInput && $composeInput.value) autoResize();
       autosizeMountedDrafts();
+      refreshOpenComposePopoverBounds();
     });
+  }
+
+  function borderBoxHeight(entry) {
+    return Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height);
   }
 
   if (typeof ResizeObserver === 'function' && $chatPane) {
     let lastPaneWidth = 0;
     let lastPaneHeight = 0;
+    let lastHeaderHeight = 0;
     let lastBarHeight = 0;
     let lastAccessoriesHeight = 0;
     const chatPaneResizeObserver = new ResizeObserver((entries) => {
       let widthChanged = false;
       let heightChanged = false;
+      let headerHeightChanged = false;
       let barHeightChanged = false;
       let accessoriesHeightChanged = false;
       for (const entry of entries) {
@@ -14964,14 +14989,20 @@ body::after {
             lastPaneHeight = nextHeight;
             heightChanged = true;
           }
+        } else if (entry.target === $chatHeader) {
+          const nextHeaderHeight = borderBoxHeight(entry);
+          if (nextHeaderHeight !== lastHeaderHeight) {
+            lastHeaderHeight = nextHeaderHeight;
+            headerHeightChanged = true;
+          }
         } else if (entry.target === $composeBar) {
-          const nextBarHeight = Math.round(entry.contentRect.height);
+          const nextBarHeight = borderBoxHeight(entry);
           if (nextBarHeight > 0 && nextBarHeight !== lastBarHeight) {
             lastBarHeight = nextBarHeight;
             barHeightChanged = true;
           }
         } else if (entry.target === $composeAccessories) {
-          const nextAccHeight = Math.round(entry.contentRect.height);
+          const nextAccHeight = borderBoxHeight(entry);
           if (nextAccHeight !== lastAccessoriesHeight) {
             lastAccessoriesHeight = nextAccHeight;
             accessoriesHeightChanged = true;
@@ -14987,16 +15018,21 @@ body::after {
       if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
         $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
       }
-      if (widthChanged || heightChanged || barHeightChanged || accessoriesHeightChanged) {
+      if (widthChanged || heightChanged || headerHeightChanged || barHeightChanged || accessoriesHeightChanged) {
         refreshOpenComposePopoverBounds();
       }
     });
     chatPaneResizeObserver.observe($chatPane);
-    if ($composeBar) chatPaneResizeObserver.observe($composeBar);
-    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories);
+    if ($chatHeader) chatPaneResizeObserver.observe($chatHeader, { box: 'border-box' });
+    if ($composeBar) chatPaneResizeObserver.observe($composeBar, { box: 'border-box' });
+    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories, { box: 'border-box' });
   }
   if ($chatPane) {
     $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', refreshOpenComposePopoverBounds, { passive: true });
+    window.visualViewport.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
   }
 
   let composeEmojiPointerActive = false;
