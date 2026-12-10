@@ -1527,3 +1527,58 @@ func TestTypingOptOutClearsPossiblyDeliveredStartAfterTimeout(t *testing.T) {
 		t.Fatalf("opt-out clears after non-uncertain error = %+v, want none", gotClears)
 	}
 }
+
+func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefersOnDeadline(t *testing.T) {
+	origTimeout := typingOptOutTotalTimeout
+	typingOptOutTotalTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
+
+	var (
+		mu             sync.Mutex
+		clearCalls     []app.TypingTargetRequest
+		deferredCalled atomic.Bool
+		releaseClear   = make(chan struct{})
+	)
+	t.Cleanup(func() { close(releaseClear) })
+
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			clearCalls = append(clearCalls, req)
+			mu.Unlock()
+			<-releaseClear
+			return nil
+		},
+		PendingTypingTargets: func() []app.TypingTargetRequest {
+			return []app.TypingTargetRequest{
+				{
+					ConversationID: "signal:+15558889999",
+					Platform:       "signal",
+					RemoteID:       "signal:+15558889999",
+				},
+			}
+		},
+		DeferPendingTypingClears: func() {
+			deferredCalled.Store(true)
+		},
+	})
+
+	resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	got := append([]app.TypingTargetRequest(nil), clearCalls...)
+	mu.Unlock()
+	if len(got) != 1 || got[0].RemoteID != "signal:+15558889999" || got[0].Typing {
+		t.Fatalf("opt-out clears = %+v, want pending bridge target stop", got)
+	}
+	if !deferredCalled.Load() {
+		t.Fatal("expected DeferPendingTypingClears to be called when opt-out hit overall deadline")
+	}
+}

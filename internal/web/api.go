@@ -163,6 +163,8 @@ type APIOptions struct {
 	SendTyping                          func(ctx context.Context, platform, conversationID string, typing bool) error
 	SendTypingTarget                    func(ctx context.Context, req app.TypingTargetRequest) error
 	ClearTypingTarget                   func(ctx context.Context, req app.TypingTargetRequest) error
+	PendingTypingTargets                func() []app.TypingTargetRequest
+	DeferPendingTypingClears            func()
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -3353,6 +3355,25 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				if !*req.SendTypingIndicators {
 					optOutCtx, optOutCancel := context.WithTimeout(r.Context(), typingOptOutTotalTimeout)
 					clearTargets := typingCoord.CancelAll(optOutCtx)
+					if opts.PendingTypingTargets != nil {
+						seenTargets := make(map[string]struct{}, len(clearTargets))
+						for _, target := range clearTargets {
+							seenTargets[strings.ToLower(strings.TrimSpace(target.Platform))+"\x00"+strings.TrimSpace(target.RemoteID)] = struct{}{}
+						}
+						for _, pending := range opts.PendingTypingTargets() {
+							pending.Typing = false
+							remoteID := strings.TrimSpace(pending.RemoteID)
+							if remoteID == "" {
+								continue
+							}
+							key := strings.ToLower(strings.TrimSpace(pending.Platform)) + "\x00" + remoteID
+							if _, exists := seenTargets[key]; exists {
+								continue
+							}
+							seenTargets[key] = struct{}{}
+							clearTargets = append(clearTargets, pending)
+						}
+					}
 					if len(clearTargets) > 0 {
 						type clearAttempt struct {
 							target app.TypingTargetRequest
@@ -3427,6 +3448,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 								}
 							}
 						case <-optOutCtx.Done():
+							if opts.DeferPendingTypingClears != nil {
+								opts.DeferPendingTypingClears()
+							}
 							logger.Debug().
 								Int("target_count", len(clearTargets)).
 								Msg("Opt-out typing clears hit overall settings deadline")

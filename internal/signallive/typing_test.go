@@ -629,11 +629,22 @@ func TestSendTypingClearWaitsBehindSlowStartAndQueuesDeferredClearOnOptOutDeadli
 		bridge, _, reqs, reply := newHarness(t)
 		var uncertain interface{ TypingPossiblyDelivered() bool }
 
+		recvReq := func(t *testing.T, what string) rpcReq {
+			t.Helper()
+			select {
+			case req := <-reqs:
+				return req
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for %s", what)
+				return rpcReq{}
+			}
+		}
+
 		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
 		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
 			t.Fatalf("slow start err = %v, want TypingPossiblyDelivered", err)
 		}
-		startReq := <-reqs
+		startReq := recvReq(t, "slow start request")
 		if startReq.Params["stop"] != nil {
 			t.Fatalf("first request unexpectedly had stop=%v", startReq.Params["stop"])
 		}
@@ -671,9 +682,18 @@ func TestSendTypingClearWaitsBehindSlowStartAndQueuesDeferredClearOnOptOutDeadli
 
 	t.Run("opt-out deadline queues deferred clear until late start reply", func(t *testing.T) {
 		bridge, _, reqs, reply := newHarness(t)
+		var uncertain interface{ TypingPossiblyDelivered() bool }
 
-		_ = bridge.SendTyping(context.Background(), "signal:+15551234567", true)
-		startReq := <-reqs
+		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+			t.Fatalf("slow start err = %v, want TypingPossiblyDelivered", err)
+		}
+		var startReq rpcReq
+		select {
+		case startReq = <-reqs:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for slow start request")
+		}
 
 		// Opt-out expires before signal-cli answers start.
 		optOutCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
@@ -749,7 +769,12 @@ func TestSendTypingFreshStartWaitsForLateOptOutClearAfterReenable(t *testing.T) 
 	if !errors.Is(clearErr, context.DeadlineExceeded) {
 		t.Fatalf("stalled ClearTyping err = %v, want context.DeadlineExceeded", clearErr)
 	}
-	clearReq1 := <-reqs
+	var clearReq1 rpcReq
+	select {
+	case clearReq1 = <-reqs:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for clear #1 request")
+	}
 	if clearReq1.Params["stop"] != true {
 		t.Fatalf("first request stop = %v, want true", clearReq1.Params["stop"])
 	}
@@ -867,4 +892,266 @@ func TestSendTypingErrNoDeadlineFallbackKeepsDaemonStdinOpen(t *testing.T) {
 	if err := <-sendReplyDone; err != nil {
 		t.Fatalf("pipe responder failed: %v", err)
 	}
+}
+
+func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
+	type rpcReq struct {
+		ID     string         `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+
+	newHarness := func(t *testing.T) (*Bridge, *jsonRPCConn, chan rpcReq, func(string)) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
+		rpc := newJSONRPCConn(clientConn, t.TempDir(), nil)
+		t.Cleanup(func() { _ = rpc.Close() })
+		bridge := &Bridge{
+			configDir: t.TempDir(),
+			logger:    zerolog.Nop(),
+			connected: true,
+			account:   "+15550001111",
+			daemon:    &processDaemon{jsonRPCConn: rpc},
+		}
+		t.Cleanup(func() { _ = bridge.Close() })
+
+		reqs := make(chan rpcReq, 64)
+		go func() {
+			scanner := bufio.NewScanner(serverConn)
+			for scanner.Scan() {
+				var r rpcReq
+				if err := json.Unmarshal(scanner.Bytes(), &r); err == nil {
+					reqs <- r
+				}
+			}
+		}()
+		reply := func(id string) {
+			resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			_, _ = serverConn.Write(append(resp, '\n'))
+		}
+		return bridge, rpc, reqs, reply
+	}
+
+	recvReq := func(t *testing.T, reqs <-chan rpcReq, what string) rpcReq {
+		t.Helper()
+		select {
+		case req := <-reqs:
+			return req
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+			return rpcReq{}
+		}
+	}
+
+	t.Run("P2 busy start after re-enable preserves existing deferred clear", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+		var (
+			uncertain interface{ TypingPossiblyDelivered() bool }
+			skipper   interface{ TypingSkipReason() string }
+		)
+
+		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+			t.Fatalf("slow start err = %v, want TypingPossiblyDelivered", err)
+		}
+		startReq := recvReq(t, reqs, "slow start")
+
+		optOutCtx, cancelOptOut := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancelOptOut()
+		if clearErr := bridge.ClearTyping(optOutCtx, "signal:+15551234567"); !errors.Is(clearErr, context.DeadlineExceeded) {
+			t.Fatalf("ClearTyping err = %v, want context.DeadlineExceeded", clearErr)
+		}
+
+		// A fresh start after re-enable skips busy while start #1 is still in flight;
+		// it must NOT erase the queued deferred clear.
+		busyErr := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		if !errors.As(busyErr, &skipper) || skipper.TypingSkipReason() != "busy" {
+			t.Fatalf("busy start err = %v, want TypingSkipReason=busy", busyErr)
+		}
+
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		reply(startReq.ID)
+		deferredReq := recvReq(t, reqs, "deferred clear after busy skip")
+		if deferredReq.Params["stop"] != true {
+			t.Fatalf("deferredReq stop = %v, want true", deferredReq.Params["stop"])
+		}
+		reply(deferredReq.ID)
+	})
+
+	t.Run("P2 pre-write deadline on ClearTyping defers stop with fresh timeout", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, rpc, reqs, reply := newHarness(t)
+		var uncertain interface{ TypingPossiblyDelivered() bool }
+
+		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+			t.Fatalf("slow start err = %v, want TypingPossiblyDelivered", err)
+		}
+		startReq := recvReq(t, reqs, "slow start")
+
+		// Hold writeSem so ClearTyping wakes when start #1 finishes right before optOutCtx expires,
+		// then hits pre-write DeadlineExceeded in writeRequest without writing stop.
+		rpc.writeSem <- struct{}{}
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		optOutCtx, cancelOptOut := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancelOptOut()
+		clearErrCh := make(chan error, 1)
+		go func() {
+			clearErrCh <- bridge.ClearTyping(optOutCtx, "signal:+15551234567")
+		}()
+
+		time.Sleep(10 * time.Millisecond)
+		reply(startReq.ID)
+
+		clearErr := <-clearErrCh
+		if !errors.Is(clearErr, context.DeadlineExceeded) {
+			<-rpc.writeSem
+			t.Fatalf("pre-write timed-out ClearTyping err = %v, want context.DeadlineExceeded", clearErr)
+		}
+		<-rpc.writeSem
+
+		deferredReq := recvReq(t, reqs, "deferred clear after pre-write ClearTyping failure")
+		if deferredReq.Params["stop"] != true {
+			t.Fatalf("deferredReq stop = %v, want true", deferredReq.Params["stop"])
+		}
+		reply(deferredReq.ID)
+	})
+
+	t.Run("P2 stale deferred clear is dropped once newer start writes", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+
+		// Start #1 completes (gen 1).
+		go func() {
+			r := recvReq(t, reqs, "start #1")
+			reply(r.ID)
+		}()
+		if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
+			t.Fatalf("start #1 err = %v", err)
+		}
+
+		// Start #2 after re-enable completes (gen 2), deleting the lane.
+		go func() {
+			r := recvReq(t, reqs, "start #2")
+			reply(r.ID)
+		}()
+		if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
+			t.Fatalf("start #2 err = %v", err)
+		}
+
+		// A stalled opt-out worker from gen 1 arrives late to queueDeferredSignalTypingClear;
+		// it must drop the stale clear instead of hiding start #2.
+		staleWaitDone := make(chan struct{})
+		close(staleWaitDone)
+		laneKey := signalTypingLaneKey("+15551234567", false)
+		bridge.queueDeferredSignalTypingClear(bridge.activeDaemon(), laneKey, staleWaitDone, 1, "+15550001111", "+15551234567", false)
+
+		select {
+		case unexpected := <-reqs:
+			t.Fatalf("stale deferred clear unexpectedly sent %+v after newer start", unexpected)
+		case <-time.After(60 * time.Millisecond):
+		}
+	})
+
+	t.Run("P2 pending start remains listed across bridge wait and clears on QueuePendingTypingClears", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+		var uncertain interface{ TypingPossiblyDelivered() bool }
+
+		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+			t.Fatalf("slow start err = %v, want TypingPossiblyDelivered", err)
+		}
+		startReq := recvReq(t, reqs, "slow start")
+
+		pending := bridge.PendingTypingConversationIDs()
+		if len(pending) != 1 || pending[0] != "signal:+15551234567" {
+			t.Fatalf("PendingTypingConversationIDs while waiting = %v, want [signal:+15551234567]", pending)
+		}
+
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		bridge.QueuePendingTypingClears()
+		reply(startReq.ID)
+
+		deferredReq := recvReq(t, reqs, "deferred clear from QueuePendingTypingClears")
+		if deferredReq.Params["stop"] != true {
+			t.Fatalf("deferredReq stop = %v, want true", deferredReq.Params["stop"])
+		}
+		reply(deferredReq.ID)
+
+		deadline := time.Now().Add(time.Second)
+		for len(bridge.PendingTypingConversationIDs()) > 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := bridge.PendingTypingConversationIDs(); len(got) != 0 {
+			t.Fatalf("PendingTypingConversationIDs after clear = %v, want empty", got)
+		}
+	})
+
+	t.Run("P2 deferred clears enforce 16-slot concurrency cap", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+		const totalTargets = signalMaxConcurrentDeferredTypingClears + 1
+
+		startReqs := make([]rpcReq, 0, totalTargets)
+		for i := 0; i < totalTargets; i++ {
+			target := "signal:+1555000" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "00"
+			err := bridge.SendTyping(context.Background(), target, true)
+			var uncertain interface{ TypingPossiblyDelivered() bool }
+			if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+				t.Fatalf("target %d slow start err = %v, want TypingPossiblyDelivered", i, err)
+			}
+			startReqs = append(startReqs, recvReq(t, reqs, "slow start"))
+		}
+
+		bridge.QueuePendingTypingClears()
+		signalTypingCommandTimeout = 2 * time.Second
+		for _, r := range startReqs {
+			reply(r.ID)
+		}
+
+		// Collect the first 16 deferred clears without replying yet.
+		firstBatch := make([]rpcReq, 0, signalMaxConcurrentDeferredTypingClears)
+		for i := 0; i < signalMaxConcurrentDeferredTypingClears; i++ {
+			req := recvReq(t, reqs, "capped deferred clear")
+			if req.Params["stop"] != true {
+				t.Fatalf("deferred clear %d stop = %v, want true", i, req.Params["stop"])
+			}
+			firstBatch = append(firstBatch, req)
+		}
+		// The 17th deferred clear must stay blocked behind the 16-slot semaphore.
+		select {
+		case extra := <-reqs:
+			t.Fatalf("17th deferred clear %+v dispatched concurrently above 16-slot cap", extra)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Reply to one of the 16 -> the 17th dispatches immediately.
+		reply(firstBatch[0].ID)
+		lastReq := recvReq(t, reqs, "17th deferred clear")
+		if lastReq.Params["stop"] != true {
+			t.Fatalf("17th deferred clear stop = %v, want true", lastReq.Params["stop"])
+		}
+		reply(lastReq.ID)
+		for _, req := range firstBatch[1:] {
+			reply(req.ID)
+		}
+	})
 }

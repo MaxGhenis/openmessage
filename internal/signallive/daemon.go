@@ -1801,16 +1801,21 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpe
 		}
 		writeCh := make(chan writeRes, 1)
 		var asyncMu sync.Mutex
-		asyncErrArmed := false
+		asyncHandedOff := false
 		go func() {
 			wn, werr := c.conn.Write(payload)
-			releaseSem()
 			asyncMu.Lock()
-			armed := asyncErrArmed
+			handedOff := asyncHandedOff
 			writeCh <- writeRes{n: wn, err: werr}
 			asyncMu.Unlock()
-			if armed && werr != nil && onAsyncWriteErr != nil {
-				onAsyncWriteErr(werr)
+			if handedOff {
+				if werr != nil {
+					c.abortWriteStream()
+					if onAsyncWriteErr != nil {
+						onAsyncWriteErr(werr)
+					}
+				}
+				releaseSem()
 			}
 		}()
 		var timer *time.Timer
@@ -1844,8 +1849,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpe
 		}
 		if canceled || timedOut {
 			// Check whether Write finished right as timeout/cancel fired before
-			// tearing down the write stream, and release writeSem before closing
-			// so a synchronous pipe blocked on a full buffer cannot stall callers.
+			// either handing off the typing write or aborting the write stream.
 			select {
 			case res := <-writeCh:
 				n, writeErr = res.n, res.err
@@ -1858,8 +1862,8 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpe
 			default:
 				if keepOpenOnZeroTimeout {
 					// On transports without write deadlines (e.g. Windows os.Pipe fallback),
-					// let a typing write finish rather than closing daemon stdin; keep writeSem
-					// held by the writer goroutine until Write returns so framing stays intact.
+					// let a typing write finish rather than closing daemon stdin; hand writeSem
+					// over to the writer goroutine only when arming the async handoff.
 					asyncMu.Lock()
 					select {
 					case res := <-writeCh:
@@ -1872,7 +1876,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpe
 							writeErr = os.ErrDeadlineExceeded
 						}
 					default:
-						asyncErrArmed = true
+						asyncHandedOff = true
 						semHeld = false
 						asyncMu.Unlock()
 						return true, resolveWriteRequestError(ctx, timedOut, hasDeadline, nil)

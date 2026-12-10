@@ -278,6 +278,44 @@ func (a *App) ClearTypingTarget(ctx context.Context, req TypingTargetRequest) er
 	return a.sendTypingTarget(ctx, req, true)
 }
 
+// PendingTypingTargets returns outbound typing targets that a bridge still has
+// in flight or recently completed late without a stop, so opt-out clearing
+// does not forget long-stalled starts after coordinator retention expires.
+func (a *App) PendingTypingTargets() []TypingTargetRequest {
+	if a == nil {
+		return nil
+	}
+	sigBridge := a.GetSignal()
+	if sigBridge == nil {
+		return nil
+	}
+	ids := sigBridge.PendingTypingConversationIDs()
+	if len(ids) == 0 {
+		return nil
+	}
+	reqs := make([]TypingTargetRequest, 0, len(ids))
+	for _, id := range ids {
+		reqs = append(reqs, TypingTargetRequest{
+			ConversationID: id,
+			Platform:       "signal",
+			RemoteID:       id,
+			Typing:         false,
+		})
+	}
+	return reqs
+}
+
+// DeferPendingTypingClears queues deferred clearing stops on any transport
+// lanes whose typing starts are still awaiting replies when opt-out times out.
+func (a *App) DeferPendingTypingClears() {
+	if a == nil {
+		return
+	}
+	if sigBridge := a.GetSignal(); sigBridge != nil {
+		sigBridge.QueuePendingTypingClears()
+	}
+}
+
 func (a *App) sendTypingTarget(ctx context.Context, req TypingTargetRequest, allowStopWhenDisabled bool) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
