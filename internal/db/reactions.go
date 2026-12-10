@@ -138,6 +138,16 @@ func UpdateStoredReactions(existingJSON, actorID, emoji string, aliasActors ...s
 // inside a write transaction. Returns changed=false if the message does not
 // exist or no reaction change was needed.
 func (s *Store) ApplyMessageReaction(messageID, actorID, emoji string, aliasActors ...string) (bool, error) {
+	return s.applyMessageReaction(messageID, actorID, emoji, nil, aliasActors...)
+}
+
+// ApplyMessageReactionIfUnchanged atomically updates messages.reactions only
+// when the stored reactions string still matches expectedReactions.
+func (s *Store) ApplyMessageReactionIfUnchanged(messageID, expectedReactions, actorID, emoji string, aliasActors ...string) (bool, error) {
+	return s.applyMessageReaction(messageID, actorID, emoji, &expectedReactions, aliasActors...)
+}
+
+func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedReactions *string, aliasActors ...string) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -150,6 +160,9 @@ func (s *Store) ApplyMessageReaction(messageID, actorID, emoji string, aliasActo
 			return false, nil
 		}
 		return false, err
+	}
+	if expectedReactions != nil && existing != *expectedReactions {
+		return false, nil
 	}
 
 	next, changed, err := UpdateStoredReactions(existing, actorID, emoji, aliasActors...)

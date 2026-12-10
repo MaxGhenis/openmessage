@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3085,10 +3086,14 @@ func TestBuildReactionPayload(t *testing.T) {
 		t.Error("SIMPayload not set correctly")
 	}
 
-	// REMOVE reaction
+	// REMOVE reaction (including padded action)
 	payload2 := app.BuildReactionPayload("msg-456", "👍", "remove", sim)
 	if payload2.Action != gmproto.SendReactionRequest_REMOVE {
 		t.Errorf("Action = %v, want REMOVE", payload2.Action)
+	}
+	payload2Padded := app.BuildReactionPayload("msg-456", "👍", " remove ", sim)
+	if payload2Padded.Action != gmproto.SendReactionRequest_REMOVE {
+		t.Errorf("padded Action = %v, want REMOVE", payload2Padded.Action)
 	}
 
 	// Default to ADD
@@ -4552,13 +4557,18 @@ func TestApplyStoredReactionJSONAndGoogleActorResolution(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 reaction entries after switch, got %+v", got)
 	}
+	seenEmojis := map[string]bool{}
 	for _, entry := range got {
+		seenEmojis[entry.Emoji] = true
 		if entry.Emoji == "👍" && (entry.Count != 1 || len(entry.Actors) != 1 || entry.Actors[0] != "434") {
 			t.Fatalf("unexpected 👍 entry after alias switch: %+v", entry)
 		}
 		if entry.Emoji == "❤️" && (entry.Count != 1 || len(entry.Actors) != 1 || entry.Actors[0] != "224") {
 			t.Fatalf("unexpected ❤️ entry after alias switch: %+v", entry)
 		}
+	}
+	if !seenEmojis["👍"] || !seenEmojis["❤️"] {
+		t.Fatalf("expected both 👍 and ❤️ after switch, got %+v", got)
 	}
 
 	// Remove actor "224" reaction
@@ -4858,7 +4868,175 @@ func TestApplyMessageReactionPreservesConcurrentActors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseStoredReactions: %v", err)
 	}
-	if len(reactions) != 1 || reactions[0].Emoji != "👍" || reactions[0].Count != 2 || len(reactions[0].Actors) != 2 {
-		t.Fatalf("concurrent reactions = %+v, want count=2 with both actors", reactions)
+	if len(reactions) != 1 || reactions[0].Emoji != "👍" || reactions[0].Count != 2 || len(reactions[0].Actors) != 2 ||
+		!slices.Contains(reactions[0].Actors, "actor-a") || !slices.Contains(reactions[0].Actors, "actor-b") {
+		t.Fatalf("concurrent reactions = %+v, want count=2 with both actors actor-a and actor-b", reactions)
+	}
+}
+
+func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "conv-gm-race",
+		Name:           "Alex",
+		Participants:   `[{"id":"434","name":"Alex","is_me":false},{"id":"224","name":"Me","is_me":true}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.store.UpsertMessage(&db.Message{
+		MessageID:      "msg-gm-race",
+		ConversationID: "conv-gm-race",
+		SenderName:     "Alex",
+		Body:           "hi there",
+		TimestampMS:    1000,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["224"]}]`,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	auth := libgm.NewAuthData()
+	auth.TachyonAuthToken = []byte("test-token")
+	auth.Browser = &gmproto.Device{SourceID: "browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "mobile"}
+
+	var gmCli *libgm.Client
+	var mu sync.Mutex
+	var lastAction atomic.Int32
+	var onSendReaction func()
+	encodeReply := func(c *libgm.Client, reqID string, action gmproto.ActionType, payload proto.Message) *gmproto.IncomingRPCMessage {
+		plain, err := proto.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		enc, err := c.AuthData.RequestCrypto.Encrypt(plain)
+		if err != nil {
+			t.Fatalf("encrypt payload: %v", err)
+		}
+		raw, err := proto.Marshal(&gmproto.RPCMessageData{
+			SessionID:     reqID,
+			Action:        action,
+			EncryptedData: enc,
+		})
+		if err != nil {
+			t.Fatalf("marshal RPCMessageData: %v", err)
+		}
+		return &gmproto.IncomingRPCMessage{
+			ResponseID:  "resp-" + reqID,
+			BugleRoute:  gmproto.BugleRoute_DataEvent,
+			MessageType: gmproto.MessageType_BUGLE_MESSAGE,
+			MessageData: raw,
+		}
+	}
+
+	gmCli = libgm.NewClient(auth, nil, zerolog.Nop(), exhttp.ClientSettings{
+		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+			return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				var out gmproto.OutgoingRPCMessage
+				if err := pblite.Unmarshal(body, &out); err != nil {
+					return nil, err
+				}
+				var rpcData gmproto.OutgoingRPCData
+				if err := proto.Unmarshal(out.GetData().GetMessageData(), &rpcData); err != nil {
+					return nil, err
+				}
+				reqID := out.GetData().GetRequestID()
+				mu.Lock()
+				c := gmCli
+				hook := onSendReaction
+				mu.Unlock()
+				switch rpcData.GetAction() {
+				case gmproto.ActionType_GET_CONVERSATION:
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_GET_CONVERSATION, &gmproto.GetConversationResponse{
+						Conversation: &gmproto.Conversation{
+							ConversationID: "conv-gm-race",
+							Participants: []*gmproto.Participant{
+								{IsMe: false, ID: &gmproto.SmallInfo{ParticipantID: "434"}},
+								{IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "224"}},
+							},
+						},
+					}))
+				case gmproto.ActionType_SEND_REACTION:
+					rawSendReq := rpcData.GetUnencryptedProtoData()
+					if len(rawSendReq) == 0 && len(rpcData.GetEncryptedProtoData()) > 0 {
+						rawSendReq, _ = c.AuthData.RequestCrypto.Decrypt(rpcData.GetEncryptedProtoData())
+					}
+					var sendReq gmproto.SendReactionRequest
+					if err := proto.Unmarshal(rawSendReq, &sendReq); err == nil {
+						lastAction.Store(int32(sendReq.GetAction()))
+					}
+					if hook != nil {
+						hook()
+					}
+					go c.HandleRPCMsg(encodeReply(c, reqID, gmproto.ActionType_SEND_REACTION, &gmproto.SendReactionResponse{
+						Success: true,
+					}))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{libgm.ContentTypePBLite}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			})
+		},
+	})
+	t.Cleanup(gmCli.Disconnect)
+
+	cli := &client.Client{GM: gmCli, Logger: zerolog.Nop()}
+	handler := APIHandlerWithOptions(ts.store, cli, zerolog.Nop(), nil, APIOptions{})
+
+	// 1. Padded " remove " sends REMOVE to Google and removes locally.
+	remReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":" remove "}`))
+	remReq.Header.Set("Content-Type", "application/json")
+	remReq.RemoteAddr = "127.0.0.1:12345"
+	remRec := httptest.NewRecorder()
+	handler.ServeHTTP(remRec, remReq)
+	if remRec.Code != http.StatusOK {
+		t.Fatalf("padded remove POST /api/react = %d (%s), want 200", remRec.Code, remRec.Body.String())
+	}
+	if got := gmproto.SendReactionRequest_Action(lastAction.Load()); got != gmproto.SendReactionRequest_REMOVE {
+		t.Fatalf("SendReaction Action = %v, want REMOVE", got)
+	}
+	msg, err := ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil || msg.Reactions != "" {
+		t.Fatalf("after padded remove = (%+v, %v), want empty reactions", msg, err)
+	}
+
+	// 2. If a phone event updates reactions while SendReaction is in flight, the stale local write is skipped.
+	mu.Lock()
+	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+	}
+	mu.Unlock()
+
+	staleReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleReq.RemoteAddr = "127.0.0.1:12345"
+	staleRec := httptest.NewRecorder()
+	handler.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusOK {
+		t.Fatalf("stale-write POST /api/react = %d (%s), want 200", staleRec.Code, staleRec.Body.String())
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
+	}
+	reactions, err := db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
+		t.Fatalf("stored reactions after concurrent phone event = %+v (%v), want preserved ❤️", reactions, err)
 	}
 }
