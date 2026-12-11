@@ -16,6 +16,9 @@ ALTER TABLE read_cursors
 ALTER TABLE read_cursors
     ADD COLUMN clamped_message_ids_json TEXT NOT NULL DEFAULT '[]';
 
+ALTER TABLE read_cursors
+    ADD COLUMN pending_target_ids_json TEXT NOT NULL DEFAULT '[]';
+
 -- Pause generation counter stamped onto read-receipt intents and monotonic
 -- delete-time sequence floor so normal inserts avoid extra write/index work.
 ALTER TABLE outbox_read_receipts

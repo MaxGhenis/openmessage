@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -2559,4 +2560,364 @@ func TestBackfillAndRecentReconcileHistoryFlags(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("windowBackfill with admission-closing adapter preserves buffered pages on 401 and requeues on client change", func(t *testing.T) {
+		type admissionRun struct {
+			mu        sync.Mutex
+			admitting bool
+			liveIDs   []string
+			histIDs   []string
+			convIDs   []string
+		}
+		closeRun := func(r *admissionRun) {
+			r.mu.Lock()
+			r.admitting = false
+			r.mu.Unlock()
+		}
+		admit := func(r *admissionRun) bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.admitting
+		}
+		appendMsg := func(r *admissionRun, msg *gmproto.Message, live bool) error {
+			if !admit(r) {
+				return ErrGoogleHistoryClosed
+			}
+			r.mu.Lock()
+			if live {
+				r.liveIDs = append(r.liveIDs, msg.GetMessageID())
+			} else {
+				r.histIDs = append(r.histIDs, msg.GetMessageID())
+			}
+			r.mu.Unlock()
+			return nil
+		}
+
+		t.Run("page-two 401 flushes before ReportError closes admission", func(t *testing.T) {
+			conv := makeConv("c-admit-401", "Admit401")
+			conv.Unread = true
+			conv.LastMessageTimestamp = 1000 * 1000
+
+			var mock *mockGMClient
+			mock = &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-admit-401": {
+						{makeMsg("admit-401-p0", "c-admit-401", "page 0", 1000)},
+						{makeMsg("admit-401-p1", "c-admit-401", "page 1", 900)},
+					},
+				},
+				fetchMsgErrors: map[string]error{},
+				afterFetchMessages: func(conversationID string, pageIdx int) {
+					if conversationID == "c-admit-401" && pageIdx == 0 {
+						mock.fetchMsgErrors["c-admit-401"] = fmt.Errorf("HTTP 401: SESSION_COOKIE_INVALID")
+					}
+				},
+			}
+			a := newTestApp(t, mock)
+			a.Connected.Store(true)
+
+			run1 := &admissionRun{admitting: true}
+			ingress := &testAdmissionIngress{
+				admit: func() bool { return admit(run1) },
+				onConv: func(c *gmproto.Conversation) {
+					run1.mu.Lock()
+					run1.convIDs = append(run1.convIDs, c.GetConversationID())
+					run1.mu.Unlock()
+				},
+				onMsg: func(m *gmproto.Message, live bool) {
+					_ = appendMsg(run1, m, live)
+				},
+			}
+			notifier := &testAdmissionLifecycle{
+				onReportError: func(error) bool {
+					closeRun(run1)
+					return true
+				},
+			}
+			a.gmHistory = ingress
+			a.SetGoogleLifecycleNotifier(notifier)
+
+			if !a.StartGoogleWindowBackfill(time.UnixMilli(800)) {
+				t.Fatal("StartGoogleWindowBackfill() returned false")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for a.IsDeepBackfillRunning() {
+				if time.Now().After(deadline) {
+					t.Fatal("windowBackfill did not finish after 401")
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+
+			run1.mu.Lock()
+			liveIDs := append([]string(nil), run1.liveIDs...)
+			stillAdmitting := run1.admitting
+			run1.mu.Unlock()
+			if stillAdmitting {
+				t.Fatal("adapter admission was not closed by ReportError on 401")
+			}
+			if len(liveIDs) != 1 || liveIDs[0] != "admit-401-p0" {
+				t.Fatalf("v2 live history accepted before close = %v, want [admit-401-p0]", liveIDs)
+			}
+			got, err := a.Store.GetMessageByID("admit-401-p0")
+			if err != nil {
+				t.Fatalf("GetMessageByID(admit-401-p0): %v", err)
+			}
+			if got.FromHistorySync {
+				t.Fatal("admit-401-p0 FromHistorySync = true, want false")
+			}
+		})
+
+		t.Run("client change closes old admission and requeues window backfill on new client", func(t *testing.T) {
+			conv := makeConv("c-admit-cc", "AdmitCC")
+			conv.Unread = true
+			conv.LastMessageTimestamp = 1000 * 1000
+
+			run1 := &admissionRun{admitting: true}
+			run2 := &admissionRun{admitting: true}
+
+			ingress1 := &testAdmissionIngress{
+				admit: func() bool { return admit(run1) },
+				onConv: func(c *gmproto.Conversation) {
+					run1.mu.Lock()
+					run1.convIDs = append(run1.convIDs, c.GetConversationID())
+					run1.mu.Unlock()
+				},
+				onMsg: func(m *gmproto.Message, live bool) {
+					_ = appendMsg(run1, m, live)
+				},
+			}
+			ingress2 := &testAdmissionIngress{
+				admit: func() bool { return admit(run2) },
+				onConv: func(c *gmproto.Conversation) {
+					run2.mu.Lock()
+					run2.convIDs = append(run2.convIDs, c.GetConversationID())
+					run2.mu.Unlock()
+				},
+				onMsg: func(m *gmproto.Message, live bool) {
+					_ = appendMsg(run2, m, live)
+				},
+			}
+
+			mock2 := &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-admit-cc": {
+						{makeMsg("cc-p0-in", "c-admit-cc", "page 0", 1000)},
+						{makeMsg("cc-p1-in", "c-admit-cc", "page 1", 900)},
+					},
+				},
+			}
+
+			var a *App
+			var gen2 *GoogleGeneration
+			switched := make(chan struct{})
+			mock1 := &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-admit-cc": {
+						{makeMsg("cc-p0-in", "c-admit-cc", "page 0", 1000)},
+						{makeMsg("cc-p1-in", "c-admit-cc", "page 1", 900)},
+					},
+				},
+				afterFetchMessages: func(conversationID string, pageIdx int) {
+					if conversationID == "c-admit-cc" && pageIdx == 0 {
+						closeRun(run1)
+						a.gmClient = mock2
+						a.gmHistory = ingress2
+						gen2 = a.BeginGoogleGenerationWithHistory(&client.Client{}, ingress2)
+						close(switched)
+					}
+				},
+			}
+
+			a = newTestApp(t, mock1)
+			a.gmHistory = ingress1
+			gen1 := a.BeginGoogleGenerationWithHistory(&client.Client{}, ingress1)
+			if !gen1.Ready() {
+				t.Fatal("gen1.Ready() returned false")
+			}
+
+			if !a.StartGoogleWindowBackfill(time.UnixMilli(800)) {
+				t.Fatal("StartGoogleWindowBackfill() returned false")
+			}
+			select {
+			case <-switched:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for client switch during window backfill")
+			}
+			// Wait for the first run to finish, then become Ready on gen2 (simulating adapter reconnect).
+			deadline := time.Now().Add(5 * time.Second)
+			for a.IsDeepBackfillRunning() {
+				if time.Now().After(deadline) {
+					t.Fatal("first window backfill run did not stop after client switch")
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if !gen2.Ready() {
+				t.Fatal("gen2.Ready() returned false")
+			}
+
+			// Wait for the automatically re-queued window backfill on gen2/mock2 to complete.
+			deadline = time.Now().Add(5 * time.Second)
+			for {
+				run2.mu.Lock()
+				gotCount := len(run2.liveIDs) + len(run2.histIDs)
+				run2.mu.Unlock()
+				if gotCount >= 2 && !a.IsDeepBackfillRunning() {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for requeued window backfill on new client (gotCount=%d, running=%v)", gotCount, a.IsDeepBackfillRunning())
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+
+			run2.mu.Lock()
+			gotV2Live := append([]string(nil), run2.liveIDs...)
+			gotV2Hist := append([]string(nil), run2.histIDs...)
+			run2.mu.Unlock()
+			if len(gotV2Live) != 1 || gotV2Live[0] != "cc-p0-in" || len(gotV2Hist) != 1 || gotV2Hist[0] != "cc-p1-in" {
+				t.Fatalf("gen2 v2 history = (live=%v, hist=%v), want ([cc-p0-in], [cc-p1-in])", gotV2Live, gotV2Hist)
+			}
+			if gotP0, err := a.Store.GetMessageByID("cc-p0-in"); err != nil || gotP0.FromHistorySync {
+				t.Fatalf("legacy cc-p0-in = (%+v, %v), want FromHistorySync=false", gotP0, err)
+			}
+			if _, err := a.Store.GetMessageByID("cc-p1-in"); err != nil {
+				t.Fatalf("legacy cc-p1-in err = %v", err)
+			}
+		})
+
+		t.Run("client change becoming Ready before old run exits still requeues", func(t *testing.T) {
+			conv := makeConv("c-admit-cc-race", "AdmitCCRace")
+			conv.Unread = true
+			conv.LastMessageTimestamp = 1000 * 1000
+
+			run1 := &admissionRun{admitting: true}
+			run2 := &admissionRun{admitting: true}
+			ingress1 := &testAdmissionIngress{
+				admit: func() bool { return admit(run1) },
+				onMsg: func(m *gmproto.Message, live bool) { _ = appendMsg(run1, m, live) },
+			}
+			ingress2 := &testAdmissionIngress{
+				admit: func() bool { return admit(run2) },
+				onMsg: func(m *gmproto.Message, live bool) { _ = appendMsg(run2, m, live) },
+			}
+
+			mock2 := &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-admit-cc-race": {
+						{makeMsg("ccr-p0-in", "c-admit-cc-race", "page 0", 1000)},
+						{makeMsg("ccr-p1-in", "c-admit-cc-race", "page 1", 900)},
+					},
+				},
+			}
+
+			var a *App
+			mock1 := &mockGMClient{
+				conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+					gmproto.ListConversationsRequest_INBOX: {{conv}},
+				},
+				messages: map[string][][]*gmproto.Message{
+					"c-admit-cc-race": {
+						{makeMsg("ccr-p0-in", "c-admit-cc-race", "page 0", 1000)},
+						{makeMsg("ccr-p1-in", "c-admit-cc-race", "page 1", 900)},
+					},
+				},
+				afterFetchMessages: func(conversationID string, pageIdx int) {
+					if conversationID == "c-admit-cc-race" && pageIdx == 0 {
+						closeRun(run1)
+						a.gmClient = mock2
+						a.gmHistory = ingress2
+						gen2 := a.BeginGoogleGenerationWithHistory(&client.Client{}, ingress2)
+						_ = gen2.Ready()
+					}
+				},
+			}
+
+			a = newTestApp(t, mock1)
+			a.gmHistory = ingress1
+			gen1 := a.BeginGoogleGenerationWithHistory(&client.Client{}, ingress1)
+			_ = gen1.Ready()
+
+			if !a.StartGoogleWindowBackfill(time.UnixMilli(800)) {
+				t.Fatal("StartGoogleWindowBackfill() returned false")
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				run2.mu.Lock()
+				gotCount := len(run2.liveIDs) + len(run2.histIDs)
+				run2.mu.Unlock()
+				if gotCount >= 2 && !a.IsDeepBackfillRunning() {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for requeued window backfill after immediate Ready (gotCount=%d, running=%v)", gotCount, a.IsDeepBackfillRunning())
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if _, err := a.Store.GetMessageByID("ccr-p1-in"); err != nil {
+				t.Fatalf("legacy ccr-p1-in err = %v", err)
+			}
+		})
+	})
 }
+
+type testAdmissionIngress struct {
+	admit  func() bool
+	onConv func(*gmproto.Conversation)
+	onMsg  func(*gmproto.Message, bool)
+}
+
+func (i *testAdmissionIngress) AppendHistoryConversation(_ context.Context, conv *gmproto.Conversation) error {
+	if !i.admit() {
+		return ErrGoogleHistoryClosed
+	}
+	if i.onConv != nil {
+		i.onConv(conv)
+	}
+	return nil
+}
+
+func (i *testAdmissionIngress) AppendHistoryMessage(_ context.Context, _ string, _ *gmproto.Conversation, msg *gmproto.Message) error {
+	if !i.admit() {
+		return ErrGoogleHistoryClosed
+	}
+	if i.onMsg != nil {
+		i.onMsg(msg, false)
+	}
+	return nil
+}
+
+func (i *testAdmissionIngress) AppendHistoryLiveMessage(_ context.Context, _ string, _ *gmproto.Conversation, msg *gmproto.Message) error {
+	if !i.admit() {
+		return ErrGoogleHistoryClosed
+	}
+	if i.onMsg != nil {
+		i.onMsg(msg, true)
+	}
+	return nil
+}
+
+type testAdmissionLifecycle struct {
+	onReportError func(error) bool
+}
+
+func (l *testAdmissionLifecycle) ReportError(err error) bool {
+	if l.onReportError != nil {
+		return l.onReportError(err)
+	}
+	return false
+}
+
+func (l *testAdmissionLifecycle) ParkCurrent(error) bool { return false }

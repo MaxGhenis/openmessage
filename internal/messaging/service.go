@@ -809,13 +809,14 @@ func (s *MessageService) MarkReadBatch(
 	}
 
 	rows, dispositions, err := s.outbox.EnqueueReadReceiptsBatchAtGeneration(ctx, entries, sqlite.ReadCursor{
-		AccountID:         cmd.AccountID,
-		DeviceID:          cmd.DeviceID,
-		ConversationID:    cmd.ConversationID,
-		LastReadMessageID: &lastTargetID,
-		LastReadAtMS:      cursorAtMS,
-		LastReadRowID:     cmd.CursorLastReadRowID,
-		UpdatedAtMS:       now.UnixMilli(),
+		AccountID:             cmd.AccountID,
+		DeviceID:              cmd.DeviceID,
+		ConversationID:        cmd.ConversationID,
+		LastReadMessageID:     &lastTargetID,
+		LastReadAtMS:          cursorAtMS,
+		LastReadRowID:         cmd.CursorLastReadRowID,
+		ClearPendingTargetIDs: cmd.ClearPendingTargetIDs,
+		UpdatedAtMS:           now.UnixMilli(),
 	}, cmd.ExpectedPauseGeneration)
 	if err != nil {
 		return nil, mapEnqueueError("mark read batch", err)

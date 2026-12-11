@@ -499,7 +499,7 @@ func (r *OutboxRepository) EnqueueReadReceiptsBatchAtGeneration(
 			anyInserted = true
 		}
 	}
-	if anyInserted {
+	if anyInserted || len(cursor.ClearPendingTargetIDs) > 0 || len(cursor.PendingTargetIDs) > 0 {
 		if err := r.store.upsertReadCursorTx(ctx, tx, cursor); err != nil {
 			return nil, nil, err
 		}

@@ -564,45 +564,56 @@ func TestSendReadReceiptRequestContextPreBatchTrackingAndSealedProgress(t *testi
 		}
 	})
 
-	t.Run("begins tracking and fails fast when recoveryMu is held", func(t *testing.T) {
+	t.Run("begins tracking and fails fast during receive recovery replay", func(t *testing.T) {
 		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
-		b.recoveryMu.Lock()
-		recoveryLocked := true
-		defer func() {
-			if recoveryLocked {
-				b.recoveryMu.Unlock()
-			}
-		}()
+		b.replayingRecovery.Store(1)
+		defer b.replayingRecovery.Store(0)
 
 		progress := &bridge.ReadReceiptProgress{}
 		ctx := bridge.WithReadReceiptProgress(context.Background(), progress)
-		done := make(chan error, 1)
-		go func() {
-			done <- b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
-				{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
-			})
-		}()
-
-		var err error
-		select {
-		case err = <-done:
-		case <-time.After(2 * time.Second):
-			b.recoveryMu.Unlock()
-			recoveryLocked = false
-			t.Fatal("SendReadReceiptRequestContext blocked on recoveryMu instead of failing fast")
-		}
+		err := b.SendReadReceiptRequestContext(ctx, groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
+		})
 		if !progress.Tracked() {
-			t.Fatal("BeginTracking was not called before recoveryMu check")
+			t.Fatal("BeginTracking was not called before recovery replay check")
 		}
 		if !errors.Is(err, ErrReceiveRecoveryBusy) || !IsSendNotDispatchedError(err) {
 			t.Fatalf("err = %v, want ErrReceiveRecoveryBusy + IsSendNotDispatchedError", err)
 		}
 
-		b.recoveryMu.Unlock()
-		recoveryLocked = false
+		b.replayingRecovery.Store(0)
 		status, ready := b.ReadReceiptStatus()
 		if !ready || !status.Connected || status.Account != account {
-			t.Fatalf("ReadReceiptStatus after unlock = (%+v, %v), want ready connected %q", status, ready, account)
+			t.Fatalf("ReadReceiptStatus after replay = (%+v, %v), want ready connected %q", status, ready, account)
+		}
+	})
+
+	t.Run("succeeds while status poll holds recoveryMu", func(t *testing.T) {
+		b := &Bridge{account: account, connected: true, configDir: t.TempDir(), logger: zerolog.Nop()}
+		sendCalls := 0
+		installDaemonCallForTest(b, func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			switch method {
+			case "listContacts":
+				return json.RawMessage("[]"), nil
+			case "sendReceipt":
+				sendCalls++
+			}
+			return json.RawMessage("{}"), nil
+		})
+		b.recoveryMu.Lock()
+		defer b.recoveryMu.Unlock()
+
+		status, ready := b.ReadReceiptStatus()
+		if !ready || !status.Connected || status.Account != account {
+			t.Fatalf("ReadReceiptStatus with recoveryMu held = (%+v, %v), want ready connected %q", status, ready, account)
+		}
+		if err := b.SendReadReceiptRequestContext(context.Background(), groupConv, []ReadReceiptTarget{
+			{RemoteID: idA, AuthorID: peerACI, SentAt: time.UnixMilli(1700000000100)},
+		}); err != nil {
+			t.Fatalf("SendReadReceiptRequestContext during status poll err = %v", err)
+		}
+		if sendCalls != 1 {
+			t.Fatalf("sendCalls = %d, want 1", sendCalls)
 		}
 	})
 

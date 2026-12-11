@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -834,5 +835,404 @@ func TestSubmitMarkReadV2UncursoredSelectsDelayedIncomingStoredAfterReply(t *tes
 	}
 	if want := "mark-read:" + googleDev + ":gm-in-900"; obItem.IdempotencyKey != want {
 		t.Fatalf("outbox item IdempotencyKey = %q, want %q", obItem.IdempotencyKey, want)
+	}
+}
+
+type chunkInterruptRegistry struct {
+	mu       sync.Mutex
+	caps     map[string]bridge.CapabilitySet
+	capCalls int
+	onCall   func(call int)
+}
+
+func (r *chunkInterruptRegistry) Snapshot(string) (bridge.Snapshot, bool) {
+	return bridge.Snapshot{}, false
+}
+
+func (r *chunkInterruptRegistry) Acquire(context.Context, string, bridge.Capability) (*bridge.DispatchLease, error) {
+	return nil, bridge.ErrCapabilityUnavailable
+}
+
+func (r *chunkInterruptRegistry) Capabilities(accountID string) bridge.CapabilitySet {
+	r.mu.Lock()
+	r.capCalls++
+	call := r.capCalls
+	r.mu.Unlock()
+	if r.onCall != nil {
+		r.onCall(call)
+	}
+	return r.caps[accountID]
+}
+
+func TestSubmitMarkReadV2PromotedPendingTargetTraces(t *testing.T) {
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("cursor covers promoted row only by time beyond skew window", func(t *testing.T) {
+		v2 := openV2TestStore(t)
+		if err := v2.UpsertAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		googleDev := v2keys.LocalInstallationDeviceID(googleAccountID)
+		_ = v2.UpsertDevice(sqlite.Device{
+			DeviceID: googleDev, AccountID: googleAccountID, Kind: sqlite.DeviceKindLocalInstallation,
+			DisplayName: "OpenMessage", State: sqlite.DeviceStateActive, IsCurrent: true,
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+		const convID = "v2-promote-time-only"
+		_ = v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: googleAccountID, RemoteConversationID: "gm-time-only",
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			LastMessageAtMS: base.Add(30 * time.Minute).UnixMilli(),
+			CreatedAtMS:     base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+
+		// Seed cursor on an older row at t+30m (small rowid), then insert history row X at t+5m
+		// (25m below cursor, larger rowid -> cursor covers X ONLY by time, not rowid).
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "gm-cur-30m", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-cur-30m",
+			Direction: sqlite.MessageDirectionIncoming, Body: "cursor", State: sqlite.MessageStateActive,
+			OccurredAtMS: base.Add(30 * time.Minute).UnixMilli(),
+		})
+		repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		curMsgID := "gm-cur-30m"
+		rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{curMsgID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.UpsertReadCursor(sqlite.ReadCursor{
+			AccountID: googleAccountID, DeviceID: googleDev, ConversationID: convID,
+			LastReadMessageID: &curMsgID, LastReadAtMS: base.Add(30 * time.Minute).UnixMilli(),
+			LastReadRowID: rowIDs[curMsgID], UpdatedAtMS: base.Add(30 * time.Minute).UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "gm-hist-x", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-hist-x",
+			Direction: sqlite.MessageDirectionIncoming, Body: "delayed history", State: sqlite.MessageStateActive,
+			FromHistorySync: true, OccurredAtMS: base.Add(5 * time.Minute).UnixMilli(),
+		})
+
+		promoted, err := repo.PromoteHistoryMessageToLive(context.Background(), "gm-hist-x")
+		if err != nil || !promoted {
+			t.Fatalf("PromoteHistoryMessageToLive = (%v, %v), want (true, nil)", promoted, err)
+		}
+
+		reg := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {ReadReceipts: true}}}
+		svc := newSubmitTestService(t, v2, reg, nil)
+		if _, err := SubmitMarkReadV2(context.Background(), NativeDeps{V2: v2, Service: svc, Registry: reg}, convID, true, base.Add(31*time.Minute)); err != nil {
+			t.Fatalf("SubmitMarkReadV2(): %v", err)
+		}
+		pending, err := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 1 {
+			t.Fatalf("pending = %+v, want 1 receipt for gm-hist-x", pending)
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		obItem, err := outboxRepo.FindByID(context.Background(), pending[0].OutboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "mark-read:" + googleDev + ":gm-hist-x"; obItem.IdempotencyKey != want {
+			t.Fatalf("IdempotencyKey = %q, want %q", obItem.IdempotencyKey, want)
+		}
+		curAfter, err := v2.GetReadCursor(googleDev, convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(curAfter.PendingTargetIDs) != 0 {
+			t.Fatalf("PendingTargetIDs after mark-read = %v, want empty", curAfter.PendingTargetIDs)
+		}
+	})
+
+	t.Run("mark-read before promotion advances rowid and promotion still receipts X", func(t *testing.T) {
+		v2 := openV2TestStore(t)
+		if err := v2.UpsertAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		googleDev := v2keys.LocalInstallationDeviceID(googleAccountID)
+		_ = v2.UpsertDevice(sqlite.Device{
+			DeviceID: googleDev, AccountID: googleAccountID, Kind: sqlite.DeviceKindLocalInstallation,
+			DisplayName: "OpenMessage", State: sqlite.DeviceStateActive, IsCurrent: true,
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+		const convID = "v2-promote-race"
+		_ = v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: googleAccountID, RemoteConversationID: "gm-race",
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			LastMessageAtMS: base.Add(30 * time.Minute).UnixMilli(),
+			CreatedAtMS:     base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "race-cur-30m", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-race-30m",
+			Direction: sqlite.MessageDirectionIncoming, Body: "cursor", State: sqlite.MessageStateActive,
+			OccurredAtMS: base.Add(30 * time.Minute).UnixMilli(),
+		})
+		repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		curID := "race-cur-30m"
+		rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{curID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.UpsertReadCursor(sqlite.ReadCursor{
+			AccountID: googleAccountID, DeviceID: googleDev, ConversationID: convID,
+			LastReadMessageID: &curID, LastReadAtMS: base.Add(30 * time.Minute).UnixMilli(),
+			LastReadRowID: rowIDs[curID], UpdatedAtMS: base.Add(30 * time.Minute).UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "race-hist-x", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-race-x",
+			Direction: sqlite.MessageDirectionIncoming, Body: "history x", State: sqlite.MessageStateActive,
+			FromHistorySync: true, OccurredAtMS: base.Add(5 * time.Minute).UnixMilli(),
+		})
+
+		// Scan runs BEFORE promotion and writes back larger LastReadRowID covering race-hist-x.
+		reg := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {ReadReceipts: true}}}
+		svc := newSubmitTestService(t, v2, reg, nil)
+		if _, err := SubmitMarkReadV2(context.Background(), NativeDeps{V2: v2, Service: svc, Registry: reg}, convID, true, base.Add(31*time.Minute)); err != nil {
+			t.Fatalf("pre-promote SubmitMarkReadV2(): %v", err)
+		}
+		if pending, _ := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 10}); len(pending) != 0 {
+			t.Fatalf("pre-promote pending = %d, want 0", len(pending))
+		}
+
+		// Now promotion runs after cursor rowid already covers X; next open still receipts X.
+		if promoted, err := repo.PromoteHistoryMessageToLive(context.Background(), "race-hist-x"); err != nil || !promoted {
+			t.Fatalf("PromoteHistoryMessageToLive = (%v, %v), want (true, nil)", promoted, err)
+		}
+		if _, err := SubmitMarkReadV2(context.Background(), NativeDeps{V2: v2, Service: svc, Registry: reg}, convID, true, base.Add(32*time.Minute)); err != nil {
+			t.Fatalf("post-promote SubmitMarkReadV2(): %v", err)
+		}
+		pending, _ := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 10})
+		if len(pending) != 1 {
+			t.Fatalf("post-promote pending = %+v, want 1 receipt for race-hist-x", pending)
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		obItem, err := outboxRepo.FindByID(context.Background(), pending[0].OutboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "mark-read:" + googleDev + ":race-hist-x"; obItem.IdempotencyKey != want {
+			t.Fatalf("IdempotencyKey = %q, want %q", obItem.IdempotencyKey, want)
+		}
+	})
+
+	t.Run("pause reads newer Y silently then resume promotes older X without receipting Y", func(t *testing.T) {
+		v2 := openV2TestStore(t)
+		if err := v2.UpsertAccount(sqlite.Account{
+			AccountID: googleAccountID, BridgeKey: "google_messages", DisplayName: "Google",
+			Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		googleDev := v2keys.LocalInstallationDeviceID(googleAccountID)
+		_ = v2.UpsertDevice(sqlite.Device{
+			DeviceID: googleDev, AccountID: googleAccountID, Kind: sqlite.DeviceKindLocalInstallation,
+			DisplayName: "OpenMessage", State: sqlite.DeviceStateActive, IsCurrent: true,
+			CreatedAtMS: base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+		const convID = "v2-pause-resume-y"
+		_ = v2.UpsertConversation(sqlite.Conversation{
+			ConversationID: convID, AccountID: googleAccountID, RemoteConversationID: "gm-pause-y",
+			Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+			LastMessageAtMS: base.Add(15 * time.Minute).UnixMilli(),
+			CreatedAtMS:     base.UnixMilli(), UpdatedAtMS: base.UnixMilli(),
+		})
+
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "py-old", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-py-old",
+			Direction: sqlite.MessageDirectionIncoming, Body: "old", State: sqlite.MessageStateActive,
+			OccurredAtMS: base.UnixMilli(),
+		})
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "py-hist-x", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-py-x",
+			Direction: sqlite.MessageDirectionIncoming, Body: "older x", State: sqlite.MessageStateActive,
+			FromHistorySync: true, OccurredAtMS: base.Add(5 * time.Minute).UnixMilli(),
+		})
+		reg := submitTestRegistry{caps: map[string]bridge.CapabilitySet{googleAccountID: {ReadReceipts: true}}}
+		svc := newSubmitTestService(t, v2, reg, nil)
+		deps := NativeDeps{V2: v2, Service: svc, Registry: reg}
+		if _, err := SubmitMarkReadV2(context.Background(), deps, convID, true, base.Add(6*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pause: newer live message Y arrives and user opens thread locally (sendReceipt=false).
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: "py-live-y", ConversationID: convID, AccountID: googleAccountID, RemoteMessageID: "rm-py-y",
+			Direction: sqlite.MessageDirectionIncoming, Body: "newer y", State: sqlite.MessageStateActive,
+			OccurredAtMS: base.Add(15 * time.Minute).UnixMilli(),
+		})
+		if _, err := SubmitMarkReadV2(context.Background(), deps, convID, false, base.Add(16*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Resume: older history X is promoted; cursor rowid/time must remain past Y.
+		repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{"py-live-y"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if promoted, err := repo.PromoteHistoryMessageToLive(context.Background(), "py-hist-x"); err != nil || !promoted {
+			t.Fatalf("PromoteHistoryMessageToLive = (%v, %v), want (true, nil)", promoted, err)
+		}
+		curAfterPromote, err := v2.GetReadCursor(googleDev, convID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if curAfterPromote.LastReadRowID < rowIDs["py-live-y"] || curAfterPromote.LastReadAtMS != base.Add(15*time.Minute).UnixMilli() {
+			t.Fatalf("cursor changed on promote: %+v, want rowid >= %d and ts=%d", curAfterPromote, rowIDs["py-live-y"], base.Add(15*time.Minute).UnixMilli())
+		}
+
+		// Next open after resume must receipt ONLY py-hist-x (never py-live-y).
+		if _, err := SubmitMarkReadV2(context.Background(), deps, convID, true, base.Add(17*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		pending, err := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 2 {
+			t.Fatalf("pending count = %d, want 2 (py-old before pause + py-hist-x, never py-live-y)", len(pending))
+		}
+		outboxRepo, err := sqlite.NewOutboxRepository(v2, func() time.Time { return base })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range pending {
+			rec, err := outboxRepo.GetOutboxReadReceipt(context.Background(), item.OutboxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.LastReadMessageID == "py-live-y" {
+				t.Fatalf("py-live-y received an outbound receipt after resume: %+v", rec)
+			}
+		}
+	})
+}
+
+func TestSubmitMarkReadV2ChunkInterruptionWithZeroPriorTimeCapsCursorAtOldestRemaining(t *testing.T) {
+	v2 := openV2TestStore(t)
+	now := time.Date(2026, 12, 10, 12, 5, 0, 0, time.UTC)
+	const sigAcc = "signal-primary"
+	if err := v2.UpsertAccount(sqlite.Account{
+		AccountID: sigAcc, BridgeKey: "signal_cli", DisplayName: "Signal", Mode: sqlite.AccountModeLive, Enabled: true, ConfigJSON: "{}",
+		CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sigDev := v2keys.LocalInstallationDeviceID(sigAcc)
+	_ = v2.UpsertDevice(sqlite.Device{
+		DeviceID: sigDev, AccountID: sigAcc, Kind: sqlite.DeviceKindLocalInstallation, DisplayName: "OpenMessage",
+		State: sqlite.DeviceStateActive, IsCurrent: true, CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	})
+	const convID = "v2-sig-zero-chunk-interrupt"
+	noonMS := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).UnixMilli()
+	tenAMMS := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixMilli()
+	_ = v2.UpsertConversation(sqlite.Conversation{
+		ConversationID: convID, AccountID: sigAcc, RemoteConversationID: "signal:+15559990000",
+		Kind: sqlite.ConversationKindDirect, NotificationMode: sqlite.NotificationModeAll, MetadataJSON: "{}",
+		LastMessageAtMS: noonMS, CreatedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+	})
+
+	// 51 unread migrated Signal rows: first 50 at 12:00, 51st at 10:00 (2h older).
+	for i := 1; i <= 50; i++ {
+		projectV2TestMessage(t, v2, sqlite.Message{
+			MessageID: fmt.Sprintf("mig-noon-%02d", i), ConversationID: convID, AccountID: sigAcc,
+			RemoteMessageID: fmt.Sprintf("r-noon-%02d", i), Direction: sqlite.MessageDirectionIncoming,
+			Body: "noon", State: sqlite.MessageStateActive, OccurredAtMS: noonMS,
+		})
+	}
+	projectV2TestMessage(t, v2, sqlite.Message{
+		MessageID: "mig-10am-51", ConversationID: convID, AccountID: sigAcc,
+		RemoteMessageID: "r-10am-51", Direction: sqlite.MessageDirectionIncoming,
+		Body: "delayed 10am", State: sqlite.MessageStateActive, OccurredAtMS: tenAMMS,
+	})
+	repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{"mig-noon-01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Synthetic migrated zero-time cursor right before first unread row.
+	if err := v2.UpsertReadCursor(sqlite.ReadCursor{
+		AccountID: sigAcc, DeviceID: sigDev, ConversationID: convID,
+		LastReadMessageID: nil, LastReadAtMS: 0, LastReadRowID: rowIDs["mig-noon-01"] - 1,
+		UpdatedAtMS: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Capabilities is checked once in submitMarkReadCursoredV2, once in MarkReadBatch chunk 1,
+	// and on the 3rd call (chunk 2) we cancel ctx so chunk 2 aborts after chunk 1 committed.
+	reg := &chunkInterruptRegistry{
+		caps: map[string]bridge.CapabilitySet{sigAcc: {ReadReceipts: true}},
+		onCall: func(call int) {
+			if call == 3 {
+				cancel()
+			}
+		},
+	}
+	svc := newSubmitTestService(t, v2, reg, nil)
+	if _, err := SubmitMarkReadV2(ctx, NativeDeps{V2: v2, Service: svc, Registry: reg}, convID, true, now); err == nil {
+		t.Fatal("SubmitMarkReadV2 unexpectedly succeeded when chunk 2 was interrupted")
+	}
+
+	pending1, err := svc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending1) != 50 {
+		t.Fatalf("pending after chunk 1 interruption = %d, want 50", len(pending1))
+	}
+	curMid, err := v2.GetReadCursor(sigDev, convID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if curMid.LastReadAtMS != tenAMMS {
+		t.Fatalf("mid-chunk cursor LastReadAtMS = %d, want %d (oldest remaining 10:00)", curMid.LastReadAtMS, tenAMMS)
+	}
+
+	// Next scan must pick up the 10:00 delayed row rather than skipping it.
+	stableReg := submitTestRegistry{caps: map[string]bridge.CapabilitySet{sigAcc: {ReadReceipts: true}}}
+	stableSvc := newSubmitTestService(t, v2, stableReg, nil)
+	if _, err := SubmitMarkReadV2(context.Background(), NativeDeps{V2: v2, Service: stableSvc, Registry: stableReg}, convID, true, now.Add(time.Minute)); err != nil {
+		t.Fatalf("retry SubmitMarkReadV2(): %v", err)
+	}
+	pendingAll, err := stableSvc.ListPending(context.Background(), messaging.ListPendingQuery{ConversationID: convID, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pendingAll) != 51 {
+		t.Fatalf("pending after retry = %d, want 51 (including delayed 10am row)", len(pendingAll))
 	}
 }

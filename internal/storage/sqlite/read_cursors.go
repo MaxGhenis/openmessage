@@ -13,15 +13,17 @@ import (
 // LastReadMessageID may be nil for imported cursors that only approximate a
 // position; M3 read-receipt submissions always provide it.
 type ReadCursor struct {
-	AccountID         string
-	DeviceID          string
-	ConversationID    string
-	LastReadMessageID *string
-	LastReadAtMS      int64
-	LastReadRowID     int64
-	ClampedMessageIDs []string
-	SourceUpdatedAtMS *int64
-	UpdatedAtMS       int64
+	AccountID             string
+	DeviceID              string
+	ConversationID        string
+	LastReadMessageID     *string
+	LastReadAtMS          int64
+	LastReadRowID         int64
+	ClampedMessageIDs     []string
+	PendingTargetIDs      []string
+	ClearPendingTargetIDs []string
+	SourceUpdatedAtMS     *int64
+	UpdatedAtMS           int64
 }
 
 // UpsertReadCursor advances a cursor monotonically by read time. An older
@@ -86,6 +88,7 @@ const readCursorColumns = `
 	last_read_at_ms,
 	last_read_rowid,
 	clamped_message_ids_json,
+	pending_target_ids_json,
 	source_updated_at_ms,
 	updated_at_ms
 `
@@ -116,27 +119,51 @@ func normalizeUniqueNonEmptyStrings(groups ...[]string) []string {
 	return merged
 }
 
-func decodeClampedMessageIDs(raw string) ([]string, error) {
+func decodeMessageIDList(raw, label string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
 		return nil, nil
 	}
 	var decoded []string
 	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
-		return nil, fmt.Errorf("decode clamped message ids: %w", err)
+		return nil, fmt.Errorf("decode %s: %w", label, err)
 	}
 	return normalizeUniqueNonEmptyStrings(decoded), nil
 }
 
-func encodeClampedMessageIDs(ids []string) (string, error) {
+func encodeMessageIDList(ids []string, label string) (string, error) {
 	if len(ids) == 0 {
 		return "[]", nil
 	}
 	encoded, err := json.Marshal(ids)
 	if err != nil {
-		return "", fmt.Errorf("encode clamped message ids: %w", err)
+		return "", fmt.Errorf("encode %s: %w", label, err)
 	}
 	return string(encoded), nil
+}
+
+func mergePendingTargetIDs(existing, add, clear []string) []string {
+	merged := normalizeUniqueNonEmptyStrings(existing, add)
+	if len(merged) == 0 || len(clear) == 0 {
+		return merged
+	}
+	clearSet := make(map[string]struct{}, len(clear))
+	for _, id := range clear {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			clearSet[trimmed] = struct{}{}
+		}
+	}
+	if len(clearSet) == 0 {
+		return merged
+	}
+	kept := make([]string, 0, len(merged))
+	for _, id := range merged {
+		if _, drop := clearSet[id]; drop {
+			continue
+		}
+		kept = append(kept, id)
+	}
+	return kept
 }
 
 func pruneClampedMessageIDs(
@@ -209,15 +236,16 @@ func upsertReadCursor(
 	var (
 		existingRowID       int64
 		existingClampedJSON sql.NullString
+		existingPendingJSON sql.NullString
 	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT last_read_rowid, clamped_message_ids_json
+		SELECT last_read_rowid, clamped_message_ids_json, pending_target_ids_json
 		FROM read_cursors
 		WHERE device_id = ? AND conversation_id = ?
-	`, cursor.DeviceID, cursor.ConversationID).Scan(&existingRowID, &existingClampedJSON); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	`, cursor.DeviceID, cursor.ConversationID).Scan(&existingRowID, &existingClampedJSON, &existingPendingJSON); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return mapConstraintError(err)
 	}
-	existingClamped, err := decodeClampedMessageIDs(existingClampedJSON.String)
+	existingClamped, err := decodeMessageIDList(existingClampedJSON.String, "clamped message ids")
 	if err != nil {
 		return err
 	}
@@ -227,7 +255,16 @@ func upsertReadCursor(
 	if err != nil {
 		return mapConstraintError(err)
 	}
-	clampedJSON, err := encodeClampedMessageIDs(mergedClamped)
+	clampedJSON, err := encodeMessageIDList(mergedClamped, "clamped message ids")
+	if err != nil {
+		return err
+	}
+	existingPending, err := decodeMessageIDList(existingPendingJSON.String, "pending target ids")
+	if err != nil {
+		return err
+	}
+	mergedPending := mergePendingTargetIDs(existingPending, cursor.PendingTargetIDs, cursor.ClearPendingTargetIDs)
+	pendingJSON, err := encodeMessageIDList(mergedPending, "pending target ids")
 	if err != nil {
 		return err
 	}
@@ -241,9 +278,10 @@ func upsertReadCursor(
 			last_read_at_ms,
 			last_read_rowid,
 			clamped_message_ids_json,
+			pending_target_ids_json,
 			source_updated_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 		ON CONFLICT(device_id, conversation_id) DO UPDATE SET
 			last_read_message_id = CASE
 				WHEN excluded.last_read_at_ms > read_cursors.last_read_at_ms THEN excluded.last_read_message_id
@@ -255,16 +293,19 @@ func upsertReadCursor(
 			last_read_at_ms = MAX(read_cursors.last_read_at_ms, excluded.last_read_at_ms),
 			last_read_rowid = MAX(read_cursors.last_read_rowid, excluded.last_read_rowid),
 			clamped_message_ids_json = excluded.clamped_message_ids_json,
+			pending_target_ids_json = excluded.pending_target_ids_json,
 			updated_at_ms = CASE
 				WHEN excluded.last_read_at_ms >= read_cursors.last_read_at_ms
 				  OR excluded.last_read_rowid > read_cursors.last_read_rowid
 				  OR excluded.clamped_message_ids_json != read_cursors.clamped_message_ids_json
+				  OR excluded.pending_target_ids_json != read_cursors.pending_target_ids_json
 				THEN MAX(read_cursors.updated_at_ms, excluded.updated_at_ms)
 				ELSE read_cursors.updated_at_ms
 			END
 		WHERE excluded.last_read_at_ms >= read_cursors.last_read_at_ms
 		   OR excluded.last_read_rowid > read_cursors.last_read_rowid
 		   OR excluded.clamped_message_ids_json != read_cursors.clamped_message_ids_json
+		   OR excluded.pending_target_ids_json != read_cursors.pending_target_ids_json
 	`,
 		cursor.AccountID,
 		cursor.DeviceID,
@@ -273,6 +314,7 @@ func upsertReadCursor(
 		cursor.LastReadAtMS,
 		cursor.LastReadRowID,
 		clampedJSON,
+		pendingJSON,
 		cursor.UpdatedAtMS,
 	)
 	if err != nil {
@@ -285,6 +327,7 @@ func scanReadCursor(row interface{ Scan(...any) error }) (ReadCursor, error) {
 	var (
 		cursor      ReadCursor
 		clampedJSON sql.NullString
+		pendingJSON sql.NullString
 	)
 	if err := row.Scan(
 		&cursor.AccountID,
@@ -294,16 +337,22 @@ func scanReadCursor(row interface{ Scan(...any) error }) (ReadCursor, error) {
 		&cursor.LastReadAtMS,
 		&cursor.LastReadRowID,
 		&clampedJSON,
+		&pendingJSON,
 		&cursor.SourceUpdatedAtMS,
 		&cursor.UpdatedAtMS,
 	); err != nil {
 		return ReadCursor{}, err
 	}
-	clampedIDs, err := decodeClampedMessageIDs(clampedJSON.String)
+	clampedIDs, err := decodeMessageIDList(clampedJSON.String, "clamped message ids")
+	if err != nil {
+		return ReadCursor{}, err
+	}
+	pendingIDs, err := decodeMessageIDList(pendingJSON.String, "pending target ids")
 	if err != nil {
 		return ReadCursor{}, err
 	}
 	cursor.ClampedMessageIDs = clampedIDs
+	cursor.PendingTargetIDs = pendingIDs
 	return cursor, nil
 }
 

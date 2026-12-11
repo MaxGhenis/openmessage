@@ -15,8 +15,8 @@ import (
 // sent timestamp or a group message with no stored sender).
 var ErrReadReceiptTargetUnsupported = errors.New("signal read receipt target is unsupported")
 
-// ErrReceiveRecoveryBusy reports that receive-recovery replay holds recoveryMu
-// so read receipts fail fast without waiting in Status().
+// ErrReceiveRecoveryBusy reports that receive-recovery replay is running so
+// read receipts fail fast without stalling behind replay work.
 var ErrReceiveRecoveryBusy = errors.New("signal receive recovery replay in progress")
 
 type receiveRecoveryBusyError struct {
@@ -34,17 +34,15 @@ func (e *receiveRecoveryBusyError) Unwrap() error {
 func (*receiveRecoveryBusyError) SignalSendNotDispatched() {}
 
 // ReadReceiptStatus returns the bridge connection snapshot without blocking on
-// recoveryMu. When recoveryMu is held (such as during receive-recovery
-// replay), ready is false so read receipts fail fast instead of stalling the
-// send queue in Status().
+// recoveryMu. While receive-recovery replay is active, ready is false so read
+// receipts fail fast instead of stalling behind replay work.
 func (b *Bridge) ReadReceiptStatus() (StatusSnapshot, bool) {
 	if b == nil {
 		return StatusSnapshot{}, true
 	}
-	if !b.recoveryMu.TryLock() {
+	if b.replayingRecovery.Load() > 0 {
 		return StatusSnapshot{}, false
 	}
-	b.recoveryMu.Unlock()
 	b.mu.RLock()
 	account := b.account
 	if account == "" {

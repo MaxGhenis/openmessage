@@ -2155,11 +2155,12 @@ func TestHistoryWorkerPromotesCoveredHistoryRowAndV2MarkReadSelectsIt(t *testing
 	if err != nil {
 		t.Fatalf("GetLatestReadCursorForConversation after promote = %v", err)
 	}
-	if cursorAfter.LastReadRowID >= xRowID {
-		t.Fatalf("cursorAfter.LastReadRowID = %d, want < %d (rewound below X)", cursorAfter.LastReadRowID, xRowID)
+	if cursorAfter.LastReadRowID != cursorBefore.LastReadRowID || cursorAfter.LastReadAtMS != cursorBefore.LastReadAtMS {
+		t.Fatalf("cursor watermark changed on promote: got (%d, %d), want (%d, %d)",
+			cursorAfter.LastReadRowID, cursorAfter.LastReadAtMS, cursorBefore.LastReadRowID, cursorBefore.LastReadAtMS)
 	}
-	if cursorAfter.LastReadAtMS >= storedX.OccurredAtMS {
-		t.Fatalf("cursorAfter.LastReadAtMS = %d, want < %d", cursorAfter.LastReadAtMS, storedX.OccurredAtMS)
+	if len(cursorAfter.PendingTargetIDs) != 1 || cursorAfter.PendingTargetIDs[0] != storedX.MessageID {
+		t.Fatalf("cursorAfter.PendingTargetIDs = %v, want [%s]", cursorAfter.PendingTargetIDs, storedX.MessageID)
 	}
 
 	capture := &hwtReadReceiptCapture{}
@@ -2177,5 +2178,12 @@ func TestHistoryWorkerPromotesCoveredHistoryRowAndV2MarkReadSelectsIt(t *testing
 	}
 	if len(capture.requests) != 1 || len(capture.requests[0].Messages) != 1 || capture.requests[0].Messages[0].RemoteID != "m-covered-x" {
 		t.Fatalf("dispatched read receipts = %+v, want single receipt for m-covered-x", capture.requests)
+	}
+	cursorFinal, err := h.store.GetLatestReadCursorForConversation(context.Background(), storedConv.ConversationID)
+	if err != nil {
+		t.Fatalf("GetLatestReadCursorForConversation after mark-read = %v", err)
+	}
+	if len(cursorFinal.PendingTargetIDs) != 0 {
+		t.Fatalf("cursorFinal.PendingTargetIDs = %v, want empty", cursorFinal.PendingTargetIDs)
 	}
 }

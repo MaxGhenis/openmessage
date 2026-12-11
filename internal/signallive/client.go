@@ -424,12 +424,13 @@ type storedReaction struct {
 }
 
 type Bridge struct {
-	mu         sync.RWMutex
-	recoveryMu sync.Mutex
-	walMu      sync.Mutex
-	walMemory  []signalReceiveRecoveryRecord
-	daemonMu   sync.RWMutex
-	daemon     SignalDaemon
+	mu                sync.RWMutex
+	recoveryMu        sync.Mutex
+	replayingRecovery atomic.Int32
+	walMu             sync.Mutex
+	walMemory         []signalReceiveRecoveryRecord
+	daemonMu          sync.RWMutex
+	daemon            SignalDaemon
 
 	attachmentSemOnce sync.Once
 	attachmentSem     chan struct{}
@@ -2660,6 +2661,8 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 	path := b.receiveRecoveryPath()
 	b.recoveryMu.Lock()
 	defer b.recoveryMu.Unlock()
+	b.replayingRecovery.Add(1)
+	defer b.replayingRecovery.Add(-1)
 
 	raw, err := os.ReadFile(path)
 	if err != nil {

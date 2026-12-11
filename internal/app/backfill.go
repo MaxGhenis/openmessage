@@ -225,6 +225,47 @@ func (a *App) StartGoogleWindowBackfill(since time.Time) bool {
 	if !a.beginBackfill() {
 		return false
 	}
+	a.clearPendingWindowBackfill()
+	go a.windowBackfill(since)
+	return true
+}
+
+func (a *App) queuePendingWindowBackfill(since time.Time) {
+	a.windowBackfillMu.Lock()
+	a.pendingWindowSince = since
+	a.hasPendingWindowSince = true
+	a.windowBackfillMu.Unlock()
+}
+
+func (a *App) clearPendingWindowBackfill() {
+	a.windowBackfillMu.Lock()
+	a.pendingWindowSince = time.Time{}
+	a.hasPendingWindowSince = false
+	a.windowBackfillMu.Unlock()
+}
+
+func (a *App) resumePendingWindowBackfill() bool {
+	a.windowBackfillMu.Lock()
+	if !a.hasPendingWindowSince {
+		a.windowBackfillMu.Unlock()
+		return false
+	}
+	a.windowBackfillMu.Unlock()
+
+	if !a.beginBackfill() {
+		return false
+	}
+	a.windowBackfillMu.Lock()
+	if !a.hasPendingWindowSince {
+		a.windowBackfillMu.Unlock()
+		a.endBackfill()
+		return false
+	}
+	since := a.pendingWindowSince
+	a.pendingWindowSince = time.Time{}
+	a.hasPendingWindowSince = false
+	a.windowBackfillMu.Unlock()
+
 	go a.windowBackfill(since)
 	return true
 }
@@ -238,12 +279,27 @@ func (a *App) StartGoogleWindowBackfill(since time.Time) bool {
 // recent reconcile it does not stop at the newest message already stored, which
 // after the live channel resumes sits above the hole.
 func (a *App) windowBackfill(since time.Time) {
-	defer a.endBackfill()
+	a.clientMu.RLock()
+	startGen := a.googleGeneration
+	a.clientMu.RUnlock()
+
+	var stoppedEarly bool
+	defer func() {
+		a.BackfillProgress.finish()
+		a.endBackfill()
+		if stoppedEarly {
+			a.clientMu.RLock()
+			newerReady := a.googleGeneration != nil && a.googleGeneration != startGen && a.Connected.Load()
+			a.clientMu.RUnlock()
+			if newerReady {
+				a.resumePendingWindowBackfill()
+			}
+		}
+	}()
 
 	// Progress is reset before anything can fail, so /api/backfill/status
 	// reports this run (with its error) rather than the previous one.
 	a.BackfillProgress.reset()
-	defer a.BackfillProgress.finish()
 
 	catchUp := a.beginGoogleCatchUp("window_backfill")
 	if catchUp == nil {
@@ -265,6 +321,8 @@ func (a *App) windowBackfill(since time.Time) {
 	}
 	seen := map[string]*gmproto.Conversation{}
 	aborted := func() {
+		stoppedEarly = true
+		a.queuePendingWindowBackfill(since)
 		a.BackfillProgress.addError("window backfill stopped early: the Google connection changed or ended; run it again")
 		a.emitConversationsChange()
 		a.emitMessagesChange("")
@@ -380,6 +438,9 @@ func (a *App) paginateFolder(
 				a.BackfillProgress.addError("")
 			}
 		}
+		if catchUp.closed {
+			return found, true
+		}
 
 		cursor = resp.GetCursor()
 		if cursor == nil {
@@ -485,8 +546,12 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
-			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
+			if IsGoogleAuthExpiredError(err) {
+				// Flush buffered unread pages before abortBackfillForGoogleAuthError
+				// notifies the adapter and closes generation admission.
 				flushUnreadWindow()
+			}
+			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
 				return total, true, err
 			}
 			a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Deep backfill: fetch messages failed")

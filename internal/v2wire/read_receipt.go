@@ -82,16 +82,18 @@ func SubmitMarkReadV2AtGeneration(
 	var cursorLastRowID int64
 	var cursorUpdatedAtMS int64
 	var cursorClampedIDs []string
+	var cursorPendingTargetIDs []string
 	if cursor, cursorErr := deps.V2.GetReadCursor(deviceID, conversation.ConversationID); cursorErr == nil {
 		if cursor.LastReadMessageID != nil {
 			cursorLastMessageID = strings.TrimSpace(*cursor.LastReadMessageID)
 		}
-		if cursor.LastReadAtMS > 0 || cursor.LastReadRowID > 0 || len(cursor.ClampedMessageIDs) > 0 {
+		if cursor.LastReadAtMS > 0 || cursor.LastReadRowID > 0 || len(cursor.ClampedMessageIDs) > 0 || len(cursor.PendingTargetIDs) > 0 {
 			hasCursor = true
 			cursorLastAtMS = cursor.LastReadAtMS
 			cursorLastRowID = cursor.LastReadRowID
 			cursorUpdatedAtMS = cursor.UpdatedAtMS
 			cursorClampedIDs = cursor.ClampedMessageIDs
+			cursorPendingTargetIDs = cursor.PendingTargetIDs
 		}
 	} else if !errors.Is(cursorErr, sqlite.ErrNotFound) {
 		return "", fmt.Errorf("load v2 read cursor for %q: %w", conversation.ConversationID, cursorErr)
@@ -99,16 +101,17 @@ func SubmitMarkReadV2AtGeneration(
 		if !errors.Is(latestErr, sqlite.ErrNotFound) {
 			return "", fmt.Errorf("load cross-device v2 read cursor for %q: %w", conversation.ConversationID, latestErr)
 		}
-	} else if seedCursor.LastReadAtMS > 0 || seedCursor.LastReadRowID > 0 || len(seedCursor.ClampedMessageIDs) > 0 {
+	} else if seedCursor.LastReadAtMS > 0 || seedCursor.LastReadRowID > 0 || len(seedCursor.ClampedMessageIDs) > 0 || len(seedCursor.PendingTargetIDs) > 0 {
 		hasCursor = true
 		cursorLastAtMS = seedCursor.LastReadAtMS
 		cursorLastRowID = seedCursor.LastReadRowID
 		cursorUpdatedAtMS = seedCursor.UpdatedAtMS
 		cursorClampedIDs = seedCursor.ClampedMessageIDs
+		cursorPendingTargetIDs = seedCursor.PendingTargetIDs
 		if seedCursor.LastReadMessageID != nil {
 			cursorLastMessageID = strings.TrimSpace(*seedCursor.LastReadMessageID)
 		}
-		if err := upsertV2CursorWithClamped(deps.V2, conversation, deviceID, cursorLastMessageID, cursorLastAtMS, cursorLastRowID, nowMS, cursorClampedIDs); err != nil {
+		if err := upsertV2CursorWithExtras(deps.V2, conversation, deviceID, cursorLastMessageID, cursorLastAtMS, cursorLastRowID, nowMS, cursorClampedIDs, cursorPendingTargetIDs, nil); err != nil {
 			return "", err
 		}
 	}
@@ -132,6 +135,7 @@ func SubmitMarkReadV2AtGeneration(
 		cursorLastRowID,
 		cursorUpdatedAtMS,
 		cursorClampedIDs,
+		cursorPendingTargetIDs,
 		sendReceipt,
 		expectedPauseGen,
 		now,
@@ -225,7 +229,7 @@ func submitMarkReadUncursoredV2(
 
 	cursorRowIDToStore := snapshotMaxRowID
 	if sendReceipt && len(incoming) > 0 && deps.Service != nil && deps.Registry != nil && deps.Registry.Capabilities(conversation.AccountID).ReadReceipts {
-		err := enqueueV2ReadReceiptChunks(ctx, deps, conversation, deviceID, incoming, loadedRowIDs, 0, latestMessageID, latestMessageAtMS, cursorRowIDToStore, expectedPauseGen, now, nowMS)
+		err := enqueueV2ReadReceiptChunks(ctx, deps, conversation, deviceID, incoming, loadedRowIDs, 0, latestMessageID, latestMessageAtMS, cursorRowIDToStore, nil, nil, expectedPauseGen, now, nowMS)
 		if err == nil {
 			return conversation.RemoteConversationID, nil
 		}
@@ -253,6 +257,7 @@ func submitMarkReadCursoredV2(
 	cursorLastRowID int64,
 	cursorUpdatedAtMS int64,
 	cursorClampedIDs []string,
+	cursorPendingTargetIDs []string,
 	sendReceipt bool,
 	expectedPauseGen *int64,
 	now time.Time,
@@ -346,6 +351,47 @@ func submitMarkReadCursoredV2(
 		}
 	}
 
+	var stalePendingIDs []string
+	if len(cursorPendingTargetIDs) > 0 {
+		seenIncoming := make(map[string]struct{}, len(incoming))
+		for _, msg := range incoming {
+			seenIncoming[msg.MessageID] = struct{}{}
+		}
+		for _, pendingID := range cursorPendingTargetIDs {
+			if _, ok := seenIncoming[pendingID]; ok {
+				continue
+			}
+			msg, getErr := repo.GetMessage(ctx, pendingID)
+			if errors.Is(getErr, sqlite.ErrNotFound) {
+				stalePendingIDs = append(stalePendingIDs, pendingID)
+				continue
+			}
+			if getErr != nil {
+				return "", fmt.Errorf("load pending v2 read target %q for %q: %w", pendingID, conversation.ConversationID, getErr)
+			}
+			if msg.ConversationID != conversation.ConversationID ||
+				msg.Direction != sqlite.MessageDirectionIncoming ||
+				msg.FromHistorySync ||
+				msg.OccurredAtMS <= 0 ||
+				containsMessageID(cursorClampedIDs, msg.MessageID) {
+				stalePendingIDs = append(stalePendingIDs, pendingID)
+				continue
+			}
+			rowIDs, rowErr := repo.GetMessageRowIDs(ctx, []string{msg.MessageID})
+			if rowErr != nil {
+				return "", fmt.Errorf("load pending v2 read target rowid %q: %w", msg.MessageID, rowErr)
+			}
+			rowID := rowIDs[msg.MessageID]
+			incoming = append(incoming, msg)
+			targetRowIDs[msg.MessageID] = rowID
+			seenIncoming[msg.MessageID] = struct{}{}
+			if msg.OccurredAtMS > latestEntry.OccurredAtMS ||
+				(msg.OccurredAtMS == latestEntry.OccurredAtMS && rowID > latestEntry.RowID) {
+				latestEntry = sqlite.MessageWithRowID{Message: msg, RowID: rowID}
+			}
+		}
+	}
+
 	latestMessageID := latestEntry.MessageID
 	latestMessageAtMS := max(cursorLastAtMS, latestEntry.OccurredAtMS)
 	if latestEntry.OccurredAtMS <= 0 && snapshotMaxRowID > 0 {
@@ -364,7 +410,7 @@ func submitMarkReadCursoredV2(
 
 	cursorRowIDToStore := max(cursorLastRowID, snapshotMaxRowID)
 	if sendReceipt && len(incoming) > 0 && deps.Service != nil && deps.Registry != nil && deps.Registry.Capabilities(conversation.AccountID).ReadReceipts {
-		err := enqueueV2ReadReceiptChunks(ctx, deps, conversation, deviceID, incoming, targetRowIDs, cursorLastAtMS, latestMessageID, latestMessageAtMS, cursorRowIDToStore, expectedPauseGen, now, nowMS)
+		err := enqueueV2ReadReceiptChunks(ctx, deps, conversation, deviceID, incoming, targetRowIDs, cursorLastAtMS, latestMessageID, latestMessageAtMS, cursorRowIDToStore, cursorPendingTargetIDs, stalePendingIDs, expectedPauseGen, now, nowMS)
 		if err == nil {
 			return conversation.RemoteConversationID, nil
 		}
@@ -373,11 +419,12 @@ func submitMarkReadCursoredV2(
 		}
 	}
 
-	if (latestMessageAtMS > 0 || cursorRowIDToStore > 0) &&
+	if (latestMessageAtMS > 0 || cursorRowIDToStore > 0 || len(cursorPendingTargetIDs) > 0) &&
 		(latestMessageAtMS > cursorLastAtMS ||
 			cursorRowIDToStore > cursorLastRowID ||
-			(latestMessageID != "" && latestMessageID != cursorLastMessageID && latestEntry.RowID > cursorRowID)) {
-		if err := upsertV2Cursor(deps.V2, conversation, deviceID, latestMessageID, latestMessageAtMS, cursorRowIDToStore, nowMS); err != nil {
+			(latestMessageID != "" && latestMessageID != cursorLastMessageID && latestEntry.RowID > cursorRowID) ||
+			len(cursorPendingTargetIDs) > 0) {
+		if err := upsertV2CursorWithExtras(deps.V2, conversation, deviceID, latestMessageID, latestMessageAtMS, cursorRowIDToStore, nowMS, nil, nil, cursorPendingTargetIDs); err != nil {
 			return "", err
 		}
 	}
@@ -395,6 +442,8 @@ func enqueueV2ReadReceiptChunks(
 	latestMessageID string,
 	latestMessageAtMS int64,
 	cursorRowIDToStore int64,
+	pendingTargetIDs []string,
+	stalePendingIDs []string,
 	expectedPauseGen *int64,
 	now time.Time,
 	nowMS int64,
@@ -419,6 +468,7 @@ func enqueueV2ReadReceiptChunks(
 			ReadAt:                  now,
 			CursorAt:                time.UnixMilli(cursorAt),
 			CursorLastReadRowID:     cursorRowIDToStore,
+			ClearPendingTargetIDs:   pendingTargetIDs,
 			ExpectedPauseGeneration: expectedPauseGen,
 		}); err != nil {
 			return err
@@ -449,14 +499,28 @@ func enqueueV2ReadReceiptChunks(
 			maxIncomingAtMS = msg.OccurredAtMS
 		}
 	}
+	var pendingSet map[string]struct{}
+	if len(pendingTargetIDs) > 0 {
+		pendingSet = make(map[string]struct{}, len(pendingTargetIDs))
+		for _, id := range pendingTargetIDs {
+			pendingSet[id] = struct{}{}
+		}
+	}
 
 	for start := 0; start < len(ordered); start += v2ReadReceiptBatchSize {
 		end := min(start+v2ReadReceiptBatchSize, len(ordered))
 		chunk := ordered[start:end]
 		targetIDs := make([]string, len(chunk))
 		var chunkCursorAtMS, chunkRowID int64
+		var chunkClearPending []string
+		if start == 0 && len(stalePendingIDs) > 0 {
+			chunkClearPending = append(chunkClearPending, stalePendingIDs...)
+		}
 		for i, target := range chunk {
 			targetIDs[i] = target.MessageID
+			if _, ok := pendingSet[target.MessageID]; ok {
+				chunkClearPending = append(chunkClearPending, target.MessageID)
+			}
 			if target.OccurredAtMS > chunkCursorAtMS {
 				chunkCursorAtMS = target.OccurredAtMS
 			}
@@ -465,11 +529,18 @@ func enqueueV2ReadReceiptChunks(
 			}
 		}
 		isFinalChunk := end == len(ordered)
-		if !isFinalChunk && priorCursorAtMS > 0 {
-			// Keep LastReadAtMS anchored at priorCursorAtMS across intermediate
-			// ingest_seq-ordered chunks so skew scanning stays wide until the final chunk.
-			chunkCursorAtMS = priorCursorAtMS
-		} else if isFinalChunk {
+		if !isFinalChunk {
+			if priorCursorAtMS > 0 {
+				// Keep LastReadAtMS anchored at priorCursorAtMS across intermediate
+				// ingest_seq-ordered chunks so skew scanning stays wide until the final chunk.
+				chunkCursorAtMS = priorCursorAtMS
+			}
+			for _, rem := range ordered[end:] {
+				if rem.OccurredAtMS > 0 && (chunkCursorAtMS <= 0 || rem.OccurredAtMS < chunkCursorAtMS) {
+					chunkCursorAtMS = rem.OccurredAtMS
+				}
+			}
+		} else {
 			chunkCursorAtMS = max(chunkCursorAtMS, max(latestMessageAtMS, maxIncomingAtMS))
 			if cursorRowIDToStore > chunkRowID {
 				chunkRowID = cursorRowIDToStore
@@ -486,6 +557,7 @@ func enqueueV2ReadReceiptChunks(
 			ReadAt:                  now,
 			CursorAt:                time.UnixMilli(chunkCursorAtMS),
 			CursorLastReadRowID:     chunkRowID,
+			ClearPendingTargetIDs:   chunkClearPending,
 			ExpectedPauseGeneration: expectedPauseGen,
 		}); err != nil {
 			return err
@@ -517,10 +589,10 @@ func upsertV2Cursor(
 	lastReadRowID int64,
 	updatedAtMS int64,
 ) error {
-	return upsertV2CursorWithClamped(store, conversation, deviceID, messageID, occurredAtMS, lastReadRowID, updatedAtMS, nil)
+	return upsertV2CursorWithExtras(store, conversation, deviceID, messageID, occurredAtMS, lastReadRowID, updatedAtMS, nil, nil, nil)
 }
 
-func upsertV2CursorWithClamped(
+func upsertV2CursorWithExtras(
 	store *sqlite.Store,
 	conversation sqlite.Conversation,
 	deviceID string,
@@ -529,8 +601,10 @@ func upsertV2CursorWithClamped(
 	lastReadRowID int64,
 	updatedAtMS int64,
 	clampedMessageIDs []string,
+	pendingTargetIDs []string,
+	clearPendingTargetIDs []string,
 ) error {
-	if store == nil || (occurredAtMS <= 0 && lastReadRowID <= 0 && len(clampedMessageIDs) == 0) {
+	if store == nil || (occurredAtMS <= 0 && lastReadRowID <= 0 && len(clampedMessageIDs) == 0 && len(pendingTargetIDs) == 0 && len(clearPendingTargetIDs) == 0) {
 		return nil
 	}
 	var msgPtr *string
@@ -539,14 +613,16 @@ func upsertV2CursorWithClamped(
 		msgPtr = &trimmed
 	}
 	if err := store.UpsertReadCursor(sqlite.ReadCursor{
-		AccountID:         conversation.AccountID,
-		DeviceID:          deviceID,
-		ConversationID:    conversation.ConversationID,
-		LastReadMessageID: msgPtr,
-		LastReadAtMS:      max(int64(0), occurredAtMS),
-		LastReadRowID:     max(int64(0), lastReadRowID),
-		ClampedMessageIDs: clampedMessageIDs,
-		UpdatedAtMS:       updatedAtMS,
+		AccountID:             conversation.AccountID,
+		DeviceID:              deviceID,
+		ConversationID:        conversation.ConversationID,
+		LastReadMessageID:     msgPtr,
+		LastReadAtMS:          max(int64(0), occurredAtMS),
+		LastReadRowID:         max(int64(0), lastReadRowID),
+		ClampedMessageIDs:     clampedMessageIDs,
+		PendingTargetIDs:      pendingTargetIDs,
+		ClearPendingTargetIDs: clearPendingTargetIDs,
+		UpdatedAtMS:           updatedAtMS,
 	}); err != nil {
 		return fmt.Errorf("advance v2 read cursor for %q: %w", conversation.ConversationID, err)
 	}

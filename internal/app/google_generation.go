@@ -91,6 +91,7 @@ func (g *GoogleGeneration) Ready() bool {
 	a.emitStatusChange(true)
 	a.Logger.Info().Msg("Connected to Google Messages")
 	a.StartGoogleContactSync()
+	a.resumePendingWindowBackfill()
 	return true
 }
 

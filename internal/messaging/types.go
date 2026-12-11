@@ -108,6 +108,7 @@ type MarkReadBatchCommand struct {
 	ReadAt                  time.Time // wire receipt timestamp; zero means clock.Now()
 	CursorAt                time.Time // watermark timestamp; zero means newest target OccurredAtMS
 	CursorLastReadRowID     int64     // optional insertion-order rowid watermark >= 0
+	ClearPendingTargetIDs   []string  // optional pending promoted targets settled by this batch
 	ExpectedPauseGeneration *int64    // optional pause generation guard
 }
 

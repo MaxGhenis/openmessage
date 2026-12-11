@@ -415,3 +415,78 @@ func TestReadCursorClampedMessageIDsMergeAndPrune(t *testing.T) {
 		t.Fatalf("fully pruned ClampedMessageIDs = %v, want empty", got.ClampedMessageIDs)
 	}
 }
+
+func TestReadCursorPendingTargetIDsMergeAndClear(t *testing.T) {
+	store, _ := openOutboxTestRepository(t, func() time.Time {
+		return time.UnixMilli(outboxTestTimeMS)
+	})
+	seedMessageConversation(t, store, "conversation-a", "account-a")
+	seedOutboxTestDevice(t, store, "device-a", "account-a")
+	for _, id := range []string{"m1", "m2", "m3"} {
+		seedOutboxTestMessage(t, store, id, "account-a", "conversation-a")
+	}
+	repo, err := NewMessageRepository(store, func() time.Time { return time.UnixMilli(outboxTestTimeMS) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqs, err := repo.GetMessageRowIDs(context.Background(), []string{"m1", "m2", "m3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m3ID := "m3"
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m3ID,
+		LastReadAtMS:      3000,
+		LastReadRowID:     seqs["m2"],
+		PendingTargetIDs:  []string{"m1"},
+		UpdatedAtMS:       1_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advancing LastReadRowID without PendingTargetIDs/ClearPendingTargetIDs preserves m1.
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:         "account-a",
+		DeviceID:          "device-a",
+		ConversationID:    "conversation-a",
+		LastReadMessageID: &m3ID,
+		LastReadAtMS:      3000,
+		LastReadRowID:     seqs["m3"],
+		UpdatedAtMS:       2_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.PendingTargetIDs) != 1 || got.PendingTargetIDs[0] != "m1" {
+		t.Fatalf("PendingTargetIDs after advancing rowid = %v, want [m1]", got.PendingTargetIDs)
+	}
+
+	// Merging another pending target keeps both, and clearing only m1 leaves m2.
+	if err := store.UpsertReadCursor(ReadCursor{
+		AccountID:             "account-a",
+		DeviceID:              "device-a",
+		ConversationID:        "conversation-a",
+		LastReadMessageID:     &m3ID,
+		LastReadAtMS:          3000,
+		LastReadRowID:         seqs["m3"],
+		PendingTargetIDs:      []string{"m2"},
+		ClearPendingTargetIDs: []string{"m1"},
+		UpdatedAtMS:           3_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetReadCursor("device-a", "conversation-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.PendingTargetIDs) != 1 || got.PendingTargetIDs[0] != "m2" {
+		t.Fatalf("PendingTargetIDs after merge+clear = %v, want [m2]", got.PendingTargetIDs)
+	}
+}
