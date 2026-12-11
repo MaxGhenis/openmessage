@@ -13406,10 +13406,24 @@ body::after {
     return draftEl;
   }
 
+  function isEmptyGoogleDownloadPlaceholder(message) {
+    return !activeConvoIsGroup
+      && !message.IsFromMe
+      && sourcePlatformOf(message) === 'sms'
+      && message.Status === 'INCOMING_AUTO_DOWNLOADING'
+      && !String(message.Body || '').trim()
+      && !message.MediaID
+      && !message.MimeType
+      && !message.ReplyToID
+      && !message.media_unavailable
+      && !messageReactionsInnerHTML(message);
+  }
+
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
     renderWindow.messages.forEach((message, index) => {
+      if (isEmptyGoogleDownloadPlaceholder(message)) return;
       const absoluteMessageIndex = renderWindow.start + index;
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
