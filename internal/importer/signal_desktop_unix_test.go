@@ -405,6 +405,22 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		t.Fatalf("expected ImportFromDBContext to block on shared temp lock until deadline, got %v", err)
 	}
 
+	// Daemon polls set SkipIfLocked=true so a suspended CLI import returns
+	// ErrSignalImportLocked immediately instead of stalling other syncs.
+	skipStart := time.Now()
+	if _, err := (&SignalDesktop{
+		SupportDir:   supportDir,
+		MyName:       "Me",
+		MyAddress:    "+15550001111",
+		SinceMS:      -1,
+		SkipIfLocked: true,
+	}).ImportFromDBContext(context.Background(), storeA); !errors.Is(err, ErrSignalImportLocked) {
+		t.Fatalf("expected ErrSignalImportLocked with SkipIfLocked=true, got %v", err)
+	}
+	if elapsed := time.Since(skipStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("SkipIfLocked took %v, expected immediate return", elapsed)
+	}
+
 	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
 		t.Fatalf("write release file: %v", err)
 	}
@@ -417,7 +433,7 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	signalSnapshotMaxBytes = 0
 	t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "")
 	tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
-		return 1024, true, nil
+		return 4 << 20, true, nil
 	}
 	if _, err := (&SignalDesktop{
 		SupportDir: supportDir,
@@ -434,7 +450,7 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	}
 	defer storeB.Close()
 	tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
-		return 256, true, nil
+		return 512 << 10, true, nil
 	}
 	if _, err := (&SignalDesktop{
 		SupportDir: supportDir,
@@ -540,6 +556,67 @@ func TestSignalDesktopTempSnapshotLockEdgeCases(t *testing.T) {
 		defer cleanup()
 		if _, err := os.Stat(snapDB); err != nil {
 			t.Fatalf("stat snapDB: %v", err)
+		}
+	})
+
+	t.Run("falls back to temp-root lock when cache-dir lock open fails with EROFS", func(t *testing.T) {
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		cacheRoot := t.TempDir()
+		setTestCacheDir(t, cacheRoot)
+
+		cacheLockDir := filepath.Join(cacheRoot, "openmessage")
+		if err := os.MkdirAll(cacheLockDir, 0o700); err != nil {
+			t.Fatalf("mkdir cache lock dir: %v", err)
+		}
+		cacheLockPath := filepath.Join(cacheLockDir, ".signal-desktop-snapshot.lock")
+		fallbackPath := signalTempSnapshotFallbackLockPath(snapTempRoot)
+
+		origOpen := openSignalImportLockFileFn
+		t.Cleanup(func() { openSignalImportLockFileFn = origOpen })
+		var opened []string
+		openSignalImportLockFileFn = func(path string) (*os.File, error) {
+			opened = append(opened, path)
+			if path == cacheLockPath {
+				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EROFS}
+			}
+			return origOpen(path)
+		}
+
+		lock, err := acquireSignalTempSnapshotLock(context.Background(), snapTempRoot)
+		if err != nil {
+			t.Fatalf("expected fallback to temp-root lock on cache EROFS, got %v", err)
+		}
+		if lock == nil {
+			t.Fatal("expected non-nil fallback temp snapshot lock")
+		}
+		_ = lock.Close()
+
+		if len(opened) != 2 || opened[0] != cacheLockPath || opened[1] != fallbackPath {
+			t.Fatalf("opened lock paths = %v, want [%s %s]", opened, cacheLockPath, fallbackPath)
+		}
+	})
+
+	t.Run("returns lock-wait error without falling back when cache-dir lock is contended", func(t *testing.T) {
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+		cacheRoot := t.TempDir()
+		setTestCacheDir(t, cacheRoot)
+
+		holder, err := acquireSignalTempSnapshotLock(context.Background(), snapTempRoot)
+		if err != nil || holder == nil {
+			t.Fatalf("acquire initial cache lock: lock=%v err=%v", holder, err)
+		}
+		defer holder.Close()
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		if _, err := acquireSignalTempSnapshotLock(waitCtx, snapTempRoot); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when cache lock is contended, got %v", err)
+		}
+		fallbackPath := signalTempSnapshotFallbackLockPath(snapTempRoot)
+		if _, err := os.Stat(fallbackPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected fallback lock %s not to be opened on lock-wait timeout, stat err=%v", fallbackPath, err)
 		}
 	})
 }

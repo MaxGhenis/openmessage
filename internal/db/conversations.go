@@ -53,11 +53,28 @@ func parseNotificationMode(mode string) (string, error) {
 }
 
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return s.upsertConversation(c, false)
+}
+
+// UpsertImportedConversation upserts a conversation from a local history import
+// without letting an older snapshot regress a newer live last_message_ts or
+// wipe existing unread counts.
+func (s *Store) UpsertImportedConversation(c *Conversation) error {
+	return s.upsertConversation(c, true)
+}
+
+func (s *Store) upsertConversation(c *Conversation, preserveNewerRecency bool) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
+	lastTSExpr := "excluded.last_message_ts"
+	unreadExpr := "excluded.unread_count"
+	if preserveNewerRecency {
+		lastTSExpr = "MAX(conversations.last_message_ts, excluded.last_message_ts)"
+		unreadExpr = "conversations.unread_count"
+	}
 	_, err := s.db.Exec(`
 			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
@@ -65,8 +82,8 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 				name=excluded.name,
 				is_group=excluded.is_group,
 				participants=excluded.participants,
-				last_message_ts=excluded.last_message_ts,
-				unread_count=excluded.unread_count,
+				last_message_ts=`+lastTSExpr+`,
+				unread_count=`+unreadExpr+`,
 				source_platform=excluded.source_platform,
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,

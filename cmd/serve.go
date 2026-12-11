@@ -545,12 +545,14 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		MyName:        identityName,
 		Incremental:   true,
 		SkipUnchanged: true,
+		SkipIfLocked:  true,
 	}
 	fullSignalImporter := &importer.SignalDesktop{
 		MyName:        strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
 		SinceMS:       -1, // explicit full scan, ignore incremental window
 		SkipUnchanged: true,
 		RetryFailed:   true,
+		SkipIfLocked:  true,
 	}
 
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
