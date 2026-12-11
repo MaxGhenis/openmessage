@@ -1784,6 +1784,7 @@ test('compose emoji picker fills available width and height without unnecessary 
     const panelRect = document.querySelector('#compose-emoji-panel').getBoundingClientRect();
     const grid = document.querySelector('#compose-emoji-grid');
     const maxVar = parseFloat(getComputedStyle(document.querySelector('#compose-bar')).getPropertyValue('--compose-popover-max-height'));
+    const visibleButtons = Array.from(grid.querySelectorAll('button')).filter(b => b.style.display !== 'none').length;
     return {
       paneTop: pane.top,
       headerBottom: header.bottom,
@@ -1796,10 +1797,12 @@ test('compose emoji picker fills available width and height without unnecessary 
       panelBottom: panelRect.bottom,
       panelHeight: panelRect.height,
       maxVar,
+      gridOverflowY: getComputedStyle(grid).overflowY,
       gridClientHeight: grid.clientHeight,
       gridScrollHeight: grid.scrollHeight,
       gridClientWidth: grid.clientWidth,
       gridScrollWidth: grid.scrollWidth,
+      visibleButtons,
     };
   });
 
@@ -1819,6 +1822,8 @@ test('compose emoji picker fills available width and height without unnecessary 
     for (const query of ['party', 'heart']) {
       await search.fill(query);
       const filtered = await measureMetrics();
+      expect(filtered.visibleButtons).toBeGreaterThan(0);
+      expect(['auto', 'scroll']).toContain(filtered.gridOverflowY);
       expect(filtered.gridScrollHeight).toBeLessThanOrEqual(filtered.gridClientHeight);
       expect(filtered.gridScrollWidth).toBeLessThanOrEqual(filtered.gridClientWidth);
     }
@@ -1832,6 +1837,7 @@ test('compose emoji picker fills available width and height without unnecessary 
   await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(600);
   const desktopOpen = await measureMetrics();
   expectPickerBounds(desktopOpen, { minHeight: 600 });
+  expect(desktopOpen.gridScrollHeight).toBeGreaterThan(desktopOpen.gridClientHeight);
 
   await page.locator('#compose-emoji-grid button[data-emoji="🎉"]').click();
   await expect(input).toHaveValue('Hello there 🎉');
@@ -1933,6 +1939,17 @@ test('compose emoji picker fills available width and height without unnecessary 
       }
     });
   }
+  await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
+
+  // Virtual keyboard shrinking viewport height without panning (offsetTop === 0) also shrinks popover cleanly.
+  await page.setViewportSize({ width: 420, height: 420 });
+  await expect.poll(async () => {
+    const m = await measureMetrics();
+    return m.panelHeight < beforePan.panelHeight && m.panelBottom <= m.barTop - 8 && m.panelTop >= m.paneTop + 4;
+  }).toBe(true);
+  const shrunkNoPan = await measureMetrics();
+  expectPickerBounds(shrunkNoPan);
+  await page.setViewportSize({ width: 420, height: 820 });
   await page.keyboard.press('Escape');
 
   // Narrow / side-panel (420x820): typing a message and adding an emoji (including wrapping onto a new line) updates bounds cleanly.
@@ -1971,32 +1988,194 @@ test('compose emoji picker fills available width and height without unnecessary 
   await page.keyboard.press('Escape');
   await expect(panel).not.toHaveClass(/show/);
 
-  // Message reaction full emoji picker (.emoji-full-panel) also avoids horizontal scrollbars and unnecessary filtered scrollbars.
-  const msg = page.locator('#messages-area .msg').first();
+  // Message reaction full emoji picker (.emoji-full-panel) clips wide glyphs, scrolls vertically without horizontal scrollbars, adapts below 352px, and sends reactions.
+  let reactedEmoji = null;
+  await page.route('**/api/react', async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    reactedEmoji = body.emoji;
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"state":"confirmed"}' });
+  });
+
+  const msg = page.locator('#messages-area .msg').last();
   await msg.hover();
   await msg.locator('.action-react').click();
   await msg.locator('.emoji-picker .emoji-plus').click();
   const reactionPanel = msg.locator('.emoji-full-panel');
   await expect(reactionPanel).toHaveClass(/show/);
   const reactionMetrics = () => reactionPanel.evaluate((el) => {
+    const panelRect = el.getBoundingClientRect();
     const grid = el.querySelector('.emoji-grid');
+    const buttons = Array.from(grid.querySelectorAll('button')).filter(b => b.style.display !== 'none');
+    const zwjButtons = buttons.filter(b => b.dataset.emoji === '❤️‍🔥' || b.dataset.emoji === '🏳️‍⚧️');
+    const zwjOverflowHidden = zwjButtons.length === 2 && zwjButtons.every((b) => {
+      const s = getComputedStyle(b);
+      return s.overflowX === 'hidden' && s.overflowY === 'hidden';
+    });
+    let hasNeighborOverlap = false;
+    for (const zwjBtn of zwjButtons) {
+      const next = zwjBtn.nextElementSibling;
+      if (next && next.tagName === 'BUTTON' && Math.abs(zwjBtn.offsetTop - next.offsetTop) < 4) {
+        if (next.offsetLeft < zwjBtn.offsetLeft + zwjBtn.offsetWidth) {
+          hasNeighborOverlap = true;
+        }
+      }
+    }
     return {
+      panelWidth: panelRect.width,
+      panelLeft: panelRect.left,
+      panelRight: panelRect.right,
+      viewportWidth: window.innerWidth,
+      gridOverflowY: getComputedStyle(grid).overflowY,
       gridClientWidth: grid.clientWidth,
       gridScrollWidth: grid.scrollWidth,
       gridClientHeight: grid.clientHeight,
       gridScrollHeight: grid.scrollHeight,
+      gridScrollTop: grid.scrollTop,
+      visibleButtons: buttons.length,
+      zwjOverflowHidden,
+      hasNeighborOverlap,
     };
   });
   const reactionUnfiltered = await reactionMetrics();
   expect(reactionUnfiltered.gridScrollWidth).toBeLessThanOrEqual(reactionUnfiltered.gridClientWidth);
+  expect(reactionUnfiltered.gridScrollHeight).toBeGreaterThan(reactionUnfiltered.gridClientHeight);
+  expect(['auto', 'scroll']).toContain(reactionUnfiltered.gridOverflowY);
+  expect(reactionUnfiltered.zwjOverflowHidden).toBe(true);
+  expect(reactionUnfiltered.hasNeighborOverlap).toBe(false);
+
+  // Unfiltered reaction grid scrolls vertically without horizontal overflow.
+  await reactionPanel.locator('.emoji-grid').evaluate((grid) => {
+    grid.scrollTop = 120;
+  });
+  const reactionScrolled = await reactionMetrics();
+  expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
+  expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
+
+  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport.
+  await page.setViewportSize({ width: 310, height: 700 });
+  const reactionNarrow = await reactionMetrics();
+  expect(reactionNarrow.panelWidth).toBeLessThanOrEqual(279);
+  expect(reactionNarrow.panelLeft).toBeGreaterThanOrEqual(0);
+  expect(reactionNarrow.panelRight).toBeLessThanOrEqual(310);
+  expect(reactionNarrow.gridScrollWidth).toBeLessThanOrEqual(reactionNarrow.gridClientWidth);
+  await page.setViewportSize({ width: 420, height: 820 });
+
   for (const query of ['party', 'heart']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
+    expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
     expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
     if (query === 'party') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
   }
+
+  // Clicking a filtered reaction sends that emoji and closes the reaction picker.
+  const firstMatch = reactionPanel.locator('.emoji-grid button:visible').first();
+  const expectedEmoji = await firstMatch.getAttribute('data-emoji');
+  await firstMatch.click();
+  await expect(reactionPanel).not.toHaveClass(/show/);
+  await expect.poll(() => reactedEmoji).toBe(expectedEmoji);
+});
+
+test('GIF picker keeps room for a full row of tiles in a short pane with a wrapped header', async ({ page }) => {
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      connected: true,
+      v2_primary: false,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      has_more: false,
+      results: [
+        {
+          title: 'Wave',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/wave.gif',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        },
+        {
+          title: 'Celebrate',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/celebrate.gif',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        },
+        {
+          title: 'Laugh',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/laugh.gif',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        },
+        {
+          title: 'High Five',
+          preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+          url: 'https://media.klipy.com/fake/highfive.gif',
+          mime_type: 'image/gif',
+          width: 1,
+          height: 1,
+        },
+      ],
+    }),
+  }));
+
+  await page.goto('/');
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#compose-gif-btn')).toBeVisible();
+
+  // Below 1120px wide, #chat-header wraps (~100px tall). At 900x365, space below the wrapped header is < 140px,
+  // so GIF picker must use full pane space rather than the emoji picker's 140px header-clear floor.
+  await page.setViewportSize({ width: 900, height: 365 });
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
+  await expect(page.locator('#compose-gif-panel .gif-tile').first()).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const pane = document.querySelector('#chat-pane').getBoundingClientRect();
+    const header = document.querySelector('#chat-header').getBoundingClientRect();
+    const bar = document.querySelector('#compose-bar').getBoundingClientRect();
+    const panel = document.querySelector('#compose-gif-panel').getBoundingClientRect();
+    const scroller = document.querySelector('#compose-gif-scroll').getBoundingClientRect();
+    const tile = document.querySelector('#compose-gif-panel .gif-tile').getBoundingClientRect();
+    const belowHeaderSpace = Math.floor((panel.bottom - header.bottom) - 8);
+    return {
+      paneTop: pane.top,
+      headerHeight: header.height,
+      barTop: bar.top,
+      panelTop: panel.top,
+      panelBottom: panel.bottom,
+      panelHeight: panel.height,
+      scrollerTop: scroller.top,
+      scrollerBottom: scroller.bottom,
+      tileTop: tile.top,
+      tileBottom: tile.bottom,
+      tileHeight: tile.height,
+      belowHeaderSpace,
+    };
+  });
+
+  expect(metrics.headerHeight).toBeGreaterThan(80);
+  expect(metrics.belowHeaderSpace).toBeLessThan(140);
+  expect(metrics.panelHeight).toBeGreaterThan(140);
+  expect(metrics.panelTop).toBeGreaterThanOrEqual(metrics.paneTop + 4);
+  expect(metrics.panelBottom).toBeLessThanOrEqual(metrics.barTop - 8);
+  expect(metrics.tileHeight).toBeGreaterThanOrEqual(90);
+  expect(metrics.tileTop).toBeGreaterThanOrEqual(metrics.scrollerTop - 1);
+  expect(metrics.tileBottom).toBeLessThanOrEqual(metrics.scrollerBottom + 1);
+  expect(metrics.tileBottom).toBeLessThanOrEqual(metrics.panelBottom);
 });
 
 test('centers the compose card in the bottom input layer', async ({ page }) => {

@@ -1972,6 +1972,7 @@ html, body {
   border-radius: 6px;
   line-height: 1;
   text-align: center;
+  overflow: hidden;
 }
 .emoji-full-panel .emoji-grid button:hover {
   background: var(--accent-dim);
@@ -5334,7 +5335,7 @@ body::after {
   display: none;
   width: min(720px, calc(100% - 70px));
   max-width: calc(100% - 16px);
-  max-height: min(520px, var(--compose-popover-max-height, calc(100vh - 260px)));
+  max-height: min(520px, var(--compose-gif-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -6017,7 +6018,7 @@ body::after {
     right: 0;
     width: auto;
     max-width: 100%;
-    max-height: min(440px, var(--compose-popover-max-height, calc(100vh - 260px)));
+    max-height: min(440px, var(--compose-gif-popover-max-height, calc(100vh - 260px)));
   }
 
   .gif-favorites-grid,
@@ -14836,6 +14837,7 @@ body::after {
     }
     $composeBar.style.setProperty('--compose-popover-bottom-offset', `${bottomOffset}px`);
     $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
+    $composeBar.style.setProperty('--compose-gif-popover-max-height', `${maxPaneSpace}px`);
   }
 
   function refreshOpenComposePopoverBounds() {
