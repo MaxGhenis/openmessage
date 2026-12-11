@@ -12859,6 +12859,14 @@ body::after {
     return `msg:${id || `index-${index}`}`;
   }
 
+  function directGoogleProtocolNoticeKey(message) {
+    if (activeConvoIsGroup || sourcePlatformOf(message) !== 'sms'
+        || !String(message.Status || '').startsWith('TOMBSTONE_PROTOCOL_SWITCH_')) {
+      return '';
+    }
+    return JSON.stringify([message.Status, String(message.Body || '').trim()]);
+  }
+
   function threadSystemRenderItem(message, index) {
     const key = `system:${messageIDString(message) || `index-${index}`}`;
     const body = (message && message.Body) || '';
@@ -13409,8 +13417,21 @@ body::after {
   function buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize) {
     const items = [];
     let lastDate = 0;
+    // A repeated phone notice may start another virtualized render window.
+    // Seed from loaded history so scrolling doesn't bring the duplicate back.
+    let lastProtocolNotice = '';
+    if (!activeConvoIsGroup) {
+      for (let i = renderWindow.start - 1; i >= 0 && !lastProtocolNotice; i--) {
+        lastProtocolNotice = directGoogleProtocolNoticeKey(allMsgs[i]);
+      }
+    }
     renderWindow.messages.forEach((message, index) => {
       const absoluteMessageIndex = renderWindow.start + index;
+      const protocolNotice = directGoogleProtocolNoticeKey(message);
+      if (protocolNotice) {
+        if (protocolNotice === lastProtocolNotice) return;
+        lastProtocolNotice = protocolNotice;
+      }
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
         lastDate = message.TimestampMS;

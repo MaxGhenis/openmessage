@@ -1026,6 +1026,37 @@ test('opens contact details from the thread header name', async ({ page }) => {
   await expect(page.locator('#contact-popover')).toContainText('+14155550105');
 });
 
+test('collapses repeated Google protocol notices while preserving switches in a direct thread', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const text = ['TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT', 'Texting with this contact (SMS/MMS)'];
+  const rcs = ['TOMBSTONE_PROTOCOL_SWITCH_TO_RCS', 'RCS chat with this contact'];
+  const events = [text, text, ['INCOMING_COMPLETE', 'Conversation still visible'], text, rcs, rcs, text];
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    const timestamp = Date.now();
+    for (const [index, [status, body]] of events.entries()) {
+      messages.push({
+        MessageID: `protocol-notice-${index}`,
+        ConversationID: threadID,
+        Body: body,
+        SourcePlatform: 'sms',
+        SenderName: 'Example',
+        IsFromMe: false,
+        TimestampMS: timestamp + index,
+        Status: status,
+      });
+    }
+    await route.fulfill({ response, json: messages });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  const notices = page.locator('#messages-area .system-msg').filter({ hasText: /with this contact/ });
+  await expect(notices).toHaveText([/Texting with this contact/, /RCS chat with this contact/, /Texting with this contact/]);
+  await expect(page.getByText('Conversation still visible', { exact: true })).toBeVisible();
+});
+
 test('shows the group member count and member list from the header', async ({ page }) => {
   // Weekend Plans rather than Weekend Hiking Group: the leave-group test
   // earlier in this file removes the hiking group from the shared server.
