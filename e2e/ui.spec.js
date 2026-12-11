@@ -10245,8 +10245,12 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           return { handled: true };
         }
         let isHeldPoll = false;
+        let heldPollPromise = null;
         if (holdNextPoll) {
           holdNextPoll = false;
+          heldPollPromise = new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
           pollHeld = true;
           isHeldPoll = true;
         }
@@ -10272,9 +10276,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           };
         }
         if (isHeldPoll) {
-          await new Promise(resolve => {
-            releaseHeldPoll = resolve;
-          });
+          await heldPollPromise;
           const updatedMsgs = msgs.length >= 3
             ? msgs.map((m, idx) => (idx === 2 ? { ...m, MediaID: '', MimeType: '', Body: 'Held poll row update' } : m))
             : msgs;
@@ -10541,22 +10543,27 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
               });
               return;
             }
-            if (resetDraftsFailuresServed === 0) {
+            if (resetDraftsFailuresServed === 0 || outageMarker) {
               await route.abort();
               return;
             }
           }
-          if (!holdNextRestoreLatest) {
+          if (restoreLatestHeld && restoreMarker && reqURL.searchParams.get('limit') === '100') {
+            await route.abort();
+            return;
+          }
+          if (!holdNextRestoreLatest || reqURL.searchParams.get('limit') !== '100') {
             await route.continue();
             return;
           }
           holdNextRestoreLatest = false;
-          const response = await route.fetch();
-          const payload = await response.json();
-          restoreLatestHeld = true;
-          await new Promise(resolve => {
+          const restoreLatestPromise = new Promise(resolve => {
             releaseRestoreLatest = resolve;
           });
+          restoreLatestHeld = true;
+          const response = await route.fetch();
+          const payload = await response.json();
+          await restoreLatestPromise;
           const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
           if (msgs.length > 0 && restoreMarker) {
             msgs[0] = { ...msgs[0], Body: restoreMarker };
@@ -10680,17 +10687,23 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     holdNextSend = true;
     sendHeld = false;
     sendFulfilled = false;
-    await page.locator('#compose-input').fill(`Centered restore during drafts outage ${Date.now()}`);
+    const outageSendBody = `Centered restore during drafts outage ${Date.now()}`;
+    await page.locator('#compose-input').fill(outageSendBody);
     await page.locator('#compose-input').press('Enter');
     await expect(searchInput).toHaveValue('');
     await expect.poll(() => sendHeld).toBe(true);
     await expect.poll(() => resetDraftsFailuresServed).toBeGreaterThan(0);
     await expect(page.locator('#messages-area')).toContainText(outageMarker);
+    outageMarker = '';
     await expect(draftTextarea).toBeVisible({ timeout: 10000 });
     await expect(draftTextarea).toHaveValue(editedGuardBody);
     failDrafts = false;
     releaseHeldSend();
     await expect.poll(() => sendFulfilled).toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#messages-area')).toContainText(outageSendBody);
     await expect(draftTextarea).toHaveValue(editedGuardBody);
 
     // 3. In-flight AI draft Send stays disabled across centered-send redraw until /api/drafts/send completes.
@@ -10706,7 +10719,8 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     await expect.poll(() => sendDraftHeld).toBe(true);
     await expect(draftSendBtn).toBeDisabled();
 
-    await page.locator('#compose-input').fill(`Composer during in-flight draft ${Date.now()}`);
+    const draftComposeBody = `Composer during in-flight draft ${Date.now()}`;
+    await page.locator('#compose-input').fill(draftComposeBody);
     await page.locator('#compose-input').press('Enter');
     await expect(searchInput).toHaveValue('');
     await expect(draftBanner).toBeVisible();
@@ -10715,6 +10729,10 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     releaseSendDraft();
     await expect.poll(() => sendDraftFulfilled).toBe(true);
     await expect(draftBanner).toHaveCount(0);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#messages-area')).toContainText(draftComposeBody);
 
     // 4. Centered send while platform is reconnecting must not overwrite a mid-restore 501 send error with "Message queued".
     await searchInput.fill('Paged message 040');
@@ -10756,9 +10774,13 @@ test('preserves draft edits on drafts failure, saves queue before IDB write, dis
     });
     await expect(page.locator('#thread-feedback')).toContainText("This conversation can't send right now.");
 
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await page.waitForTimeout(50);
     releaseRestoreLatest();
     await expect.poll(() => restoreLatestFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText(restoreMarker);
+    restoreMarker = '';
+    restoreLatestHeld = false;
     const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
     await expect(failedMidRestoreMsg).toBeVisible();
     await expect(searchInput).toHaveValue('');
@@ -10785,8 +10807,25 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
   let mediaSendHeld = false;
   let mediaSendFulfilled = false;
   let releaseHeldMediaSend = () => {};
+  let injectOutgoingPhoneMessage = null;
 
   try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        if (!injectOutgoingPhoneMessage) {
+          await route.continue();
+          return { handled: true };
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        const nextMsgs = [injectOutgoingPhoneMessage, ...msgs];
+        return { response, payload, messages: nextMsgs };
+      },
+    );
+
     await page.route(
       url => url.pathname === '/api/send' || url.pathname === '/api/v1/outbox/messages',
       async route => {
@@ -11069,6 +11108,78 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
+    // 3c. Interrupted photo with pending caption and rejected IDB open keeps caption failed with Retry even if identical outgoing text arrives after queue time.
+    const sameTextQueueTime = Date.now();
+    const interruptedPhotoID = `tmp_interrupted_photo_${sameTextQueueTime}`;
+    const interruptedCaptionID = `tmp_interrupted_caption_${sameTextQueueTime}`;
+    const sameCaptionText = `Thanks ${sameTextQueueTime}`;
+    injectOutgoingPhoneMessage = {
+      MessageID: `phone-sent-${sameTextQueueTime}`,
+      ConversationID: pagedConversationID,
+      SenderName: 'Me',
+      Body: sameCaptionText,
+      TimestampMS: sameTextQueueTime + 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      source_platform: 'sms',
+    };
+    await page.evaluate(({ convID, mediaID, captionID, caption, queueTS }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'interrupted-caption-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: queueTS,
+          status: 'sending',
+        },
+        {
+          id: captionID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: queueTS + 1,
+          status: 'pending',
+        },
+      ]));
+    }, {
+      convID: pagedConversationID,
+      mediaID: interruptedPhotoID,
+      captionID: interruptedCaptionID,
+      caption: sameCaptionText,
+      queueTS: sameTextQueueTime,
+    });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-${sameTextQueueTime}"]`)).toBeVisible();
+    await expect
+      .poll(() => page.evaluate((captionID) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const captionItem = queue.find(item => item.id === captionID);
+        return Boolean(captionItem && captionItem.status === 'failed' && captionItem.failed_without_send === true);
+      }, interruptedCaptionID))
+      .toBe(true);
+    const failedCaptionEl = page.locator(`#messages-area .msg[data-msg-id="${interruptedCaptionID}"]`);
+    await expect(failedCaptionEl).toBeVisible();
+    await expect(failedCaptionEl.locator('.msg-retry-send')).toBeVisible();
+    await expect(failedCaptionEl.locator('.msg-retry-send')).toHaveText('Retry');
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === sameCaptionText || req.body === sameCaptionText))).toBe(false);
+    injectOutgoingPhoneMessage = null;
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
     // 4. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
     await openConversation(page, 'Paged Thread');
     const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
@@ -11161,6 +11272,143 @@ test('reply jump landing at bottom keeps following new messages after anchor exp
     await expectLastMessageVisible(page);
     await expectThreadNearBottom(page);
   } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('reply jump bottom-follow across poll spanning anchor expiry respects later-jump and user-scroll guards', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let incomingMessage = null;
+  let holdNextPoll = false;
+  let pollHeld = false;
+  let pollFulfilled = false;
+  let releaseHeldPoll = () => {};
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        if (pollHeld && !pollFulfilled) {
+          await route.abort();
+          return { handled: true };
+        }
+        let isHeldPoll = false;
+        let heldPollPromise = null;
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          heldPollPromise = new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
+          pollHeld = true;
+          isHeldPoll = true;
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        if (msgs.length >= 2) {
+          const targetID = String(msgs[1].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            MediaID: '',
+            MimeType: '',
+            ReplyToID: targetID,
+            Body: 'Reply targeting message right near bottom',
+          };
+        }
+        if (isHeldPoll) {
+          await heldPollPromise;
+        }
+        const finalMsgs = incomingMessage ? [incomingMessage, ...msgs] : msgs;
+        if (isHeldPoll) {
+          await route.fulfill({ response, json: Array.isArray(payload) ? finalMsgs : { ...payload, messages: finalMsgs } });
+          pollFulfilled = true;
+          return { handled: true };
+        }
+        return { response, payload, messages: finalMsgs };
+      },
+    );
+
+    const startHeldPollDuringBottomJump = async (tag) => {
+      incomingMessage = null;
+      pollHeld = false;
+      pollFulfilled = false;
+      await openConversation(page, 'Paged Thread');
+      await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+      const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+      await expect(replyPreview).toBeVisible();
+      await replyPreview.click();
+      await expect
+        .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+        .toBeLessThanOrEqual(2);
+
+      holdNextPoll = true;
+      await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+      await expect.poll(() => pollHeld).toBe(true);
+
+      incomingMessage = {
+        MessageID: `e2e-span-expiry-${tag}-${Date.now()}`,
+        ConversationID: pagedConversationID,
+        SenderName: 'Pat Page',
+        SenderNumber: '+15550001111',
+        Body: Array.from({ length: 6 }, (_, idx) => `Tall spanning expiry ${tag} line ${idx + 1}`).join('\n'),
+        TimestampMS: Date.now() + 1000,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        source_platform: 'sms',
+      };
+    };
+
+    // 1. Held incoming-message poll started while bottom-landing anchor is active and released after expiry keeps following bottom.
+    await startHeldPollDuringBottomJump('follow');
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry follow line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+
+    // 2. Later jump while the poll is in flight blocks bottom follow after expiry.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollDuringBottomJump('later-jump');
+    const laterTarget = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 090' }).first();
+    const laterTargetID = await laterTarget.getAttribute('data-msg-id');
+    expect(laterTargetID).toBeTruthy();
+    await page.evaluate((id) => window.scrollToMessage(id), laterTargetID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, laterTargetID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+    const beforeLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry later-jump line 6');
+    await page.waitForTimeout(150);
+    const afterLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
+    expect(Math.abs(afterLaterJump.scrollTop - beforeLaterJump.scrollTop)).toBeLessThanOrEqual(4);
+
+    // 3. User scroll intent while the poll is in flight blocks bottom follow after expiry.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollDuringBottomJump('user-scroll');
+    await page.locator('#messages-area').hover();
+    await page.mouse.wheel(0, -400);
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeGreaterThan(120);
+    const beforeUserScrollTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry user-scroll line 6');
+    await page.waitForTimeout(150);
+    const afterUserScroll = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterUserScroll.scrollTop - beforeUserScrollTop)).toBeLessThanOrEqual(4);
+    expect(afterUserScroll.distanceFromBottom).toBeGreaterThan(120);
+  } finally {
+    releaseHeldPoll();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });

@@ -11163,6 +11163,7 @@ body::after {
       last_error: lastError,
       paired_media_id: String(raw.paired_media_id || ''),
       missing_attachment_data: !!raw.missing_attachment_data,
+      failed_without_send: !!raw.failed_without_send,
     };
   }
 
@@ -11248,6 +11249,7 @@ body::after {
           wait_for_reconnect: false,
           next_attempt_at: 0,
           last_error: message,
+          failed_without_send: true,
         });
       });
   }
@@ -11505,7 +11507,7 @@ body::after {
   }
 
   function queuedTextConfirmedByMessage(item, message) {
-    if (!item || item.type !== 'text' || item.status !== 'failed' || !message || message._pendingSend) return false;
+    if (!item || item.type !== 'text' || item.status !== 'failed' || item.failed_without_send || !message || message._pendingSend) return false;
     if (!message.IsFromMe) return false;
     if (String(message.ConversationID || '') !== item.conversation_id) return false;
     if (normalizePlatform(message.SourcePlatform || item.platform) !== normalizePlatform(item.platform)) return false;
@@ -12001,6 +12003,7 @@ body::after {
       last_error: '',
       paired_media_id: '',
       missing_attachment_data: false,
+      failed_without_send: false,
     }) || item;
     if (!queuedSendCanFlush(updated)) {
       showThreadFeedback(queuedSendWaitingMessage(updated), 'send');
@@ -14476,7 +14479,8 @@ body::after {
     const startJumpSeq = threadJumpSeq;
     let olderJumpOccurred = false;
     let olderPostJumpAnchor = null;
-    const wasNearBottom = !older && threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor() && (threadShouldFollowBottom || (!threadFollowBottomPausedByJump && isThreadNearBottom()));
+    const startedWithActiveJumpAnchor = !older && hasActiveThreadJumpAnchor();
+    const wasNearBottom = !older && threadSearchMode !== 'centered' && !startedWithActiveJumpAnchor && (threadShouldFollowBottom || (!threadFollowBottomPausedByJump && isThreadNearBottom()));
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14736,10 +14740,11 @@ body::after {
 
       const jumpOccurredSinceStart = startJumpSeq !== threadJumpSeq;
       const allowBottomFollow = threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor();
+      const followFromExpiredAnchor = startedWithActiveJumpAnchor && threadShouldFollowBottom && !threadFollowBottomPausedByJump;
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll && !jumpOccurredSinceStart && allowBottomFollow)
-        || (!older && wasNearBottom && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
+        || (!older && (wasNearBottom || followFromExpiredAnchor) && !jumpOccurredSinceStart && allowBottomFollow && !hasThreadUserScrollIntent());
       if (!older) {
         pendingInitialThreadLoad = false;
         pendingForceBottom = false;
