@@ -728,9 +728,8 @@ func TestHistoryRecordConversationUsesHistoryCodecAndOwnKey(t *testing.T) {
 		t.Fatalf("GoogleConversationRecord: %v", err)
 	}
 	wantHistory := ingest.GoogleIngressDedupeKey("hconv", "conversation-key", protoBytes)
-	wantLive := ingest.GoogleIngressDedupeKey("conv", "conversation-key", protoBytes)
-	if history.DedupeKey != wantHistory || live.DedupeKey != wantLive || wantHistory == wantLive {
-		t.Fatalf("keys history=%q live=%q, want %q and %q (disjoint)", history.DedupeKey, live.DedupeKey, wantHistory, wantLive)
+	if history.DedupeKey != wantHistory || live.DedupeKey != "" {
+		t.Fatalf("keys history=%q live=%q, want %q and empty live key (own durable inbox row)", history.DedupeKey, live.DedupeKey, wantHistory)
 	}
 	if history.Codec != ingest.GoogleHistoryCodec || live.Codec != ingest.GoogleCodec {
 		t.Fatalf("codecs history=%q live=%q", history.Codec, live.Codec)

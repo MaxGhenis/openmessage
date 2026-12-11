@@ -635,7 +635,7 @@ func applySeedDisplayProtocolTx(
 	if NormalizeDisplayProtocol(req.DisplayProtocol) == "" {
 		return conversation, nil
 	}
-	changed, err := applyConversationDisplayProtocolTx(
+	changed, _, err := applyConversationDisplayProtocolTx(
 		ctx,
 		tx,
 		conversation.ConversationID,

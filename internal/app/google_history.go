@@ -133,7 +133,7 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 	return c.app.storeConversation(conversation)
 }
 
-func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conversation, fetchSeq uint64) error {
+func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conversation, watchID uint64) error {
 	if c.closed {
 		return ErrGoogleHistoryClosed
 	}
@@ -145,12 +145,12 @@ func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conver
 	if listingTS < 0 {
 		listingTS = 0
 	}
-	if !c.app.hasLiveConversationSince(convID, fetchSeq, listingTS) {
+	if !c.app.hasLiveConversationSince(watchID, convID, listingTS) {
 		var closedErr error
 		var legacyErr error
 		var wroteAuthoritative bool
 		c.app.WithLiveConversationApply(func() {
-			if c.app.hasLiveConversationSince(convID, fetchSeq, listingTS) {
+			if c.app.hasLiveConversationSince(watchID, convID, listingTS) {
 				return
 			}
 			wroteAuthoritative = true

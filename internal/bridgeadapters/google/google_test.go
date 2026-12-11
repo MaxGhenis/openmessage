@@ -678,10 +678,8 @@ func TestIngressTeeConversationEnvelope(t *testing.T) {
 	if !proto.Equal(&roundTrip, conversation) {
 		t.Fatalf("teed proto = %v, want %v", &roundTrip, conversation)
 	}
-	digest := sha256.Sum256(envelope.Proto)
-	wantKey := "conv:conversation-1:" + hex.EncodeToString(digest[:4])
-	if records[0].DedupeKey != wantKey {
-		t.Fatalf("dedupe key = %q, want %q", records[0].DedupeKey, wantKey)
+	if records[0].DedupeKey != "" {
+		t.Fatalf("dedupe key = %q, want empty (each live conversation snapshot gets its own durable inbox row)", records[0].DedupeKey)
 	}
 }
 
@@ -1138,11 +1136,14 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		fake.emit(&events.ListenRecovered{})
 		<-run.Ready()
 		deadline := time.Now().Add(2 * time.Second)
-		for listCalls.Load() < 1 {
+		for listCalls.Load() < 1 || host.RecentReconcileRunning() {
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for initial ListenRecovered list call (got %d)", listCalls.Load())
+				t.Fatalf("timed out waiting for initial ListenRecovered pass to finish (calls=%d running=%v)", listCalls.Load(), host.RecentReconcileRunning())
 			}
 			time.Sleep(5 * time.Millisecond)
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("ListConversations RPC calls after initial ListenRecovered = %d, want 1", got)
 		}
 		if host.StartRecentReconcile("supervisor_reconnected") {
 			t.Fatal("supervisor_reconnected started a second reconcile after initial ListenRecovered")
@@ -1152,9 +1153,9 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		// and triggers a second ListConversations RPC.
 		host.EventHandler.OnRealtimeGapRecovered("listen_recovered")
 		deadline = time.Now().Add(2 * time.Second)
-		for listCalls.Load() < 2 {
+		for listCalls.Load() < 2 || host.RecentReconcileRunning() {
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for second ListenRecovered list call (got %d)", listCalls.Load())
+				t.Fatalf("timed out waiting for second ListenRecovered pass to finish (calls=%d running=%v)", listCalls.Load(), host.RecentReconcileRunning())
 			}
 			time.Sleep(5 * time.Millisecond)
 		}

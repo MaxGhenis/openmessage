@@ -138,12 +138,8 @@ func googleConversationRecord(
 		return bridge.RawIngressRecord{}, err
 	}
 	dedupeKey := ""
-	if codec != GoogleHistoryCodec || !authoritative {
-		kind := "conv"
-		if codec == GoogleHistoryCodec {
-			kind = "hconv"
-		}
-		dedupeKey = GoogleIngressDedupeKey(kind, googleConversationID(conversation), protoBytes)
+	if codec == GoogleHistoryCodec && !authoritative {
+		dedupeKey = GoogleIngressDedupeKey("hconv", googleConversationID(conversation), protoBytes)
 	}
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,

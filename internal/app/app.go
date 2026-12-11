@@ -205,13 +205,8 @@ type App struct {
 	pendingMedia              map[string]struct{}
 	liveConvMu                sync.Mutex
 	liveConvApplyMu           sync.Mutex
-	liveConvSeq               atomic.Uint64
-	liveConvAt                map[string][]liveConvMark
-}
-
-type liveConvMark struct {
-	seq  uint64
-	tsMS int64
+	liveConvWatchID           uint64
+	liveConvWatches           map[uint64]map[string]int64
 }
 
 type GoogleStatusSnapshot struct {
@@ -877,11 +872,34 @@ func (a *App) WithLiveConversationApply(fn func()) {
 	fn()
 }
 
-func (a *App) currentLiveConversationSeq() uint64 {
+// RecentReconcileRunning reports whether a recent-conversation reconcile loop
+// is currently active.
+func (a *App) RecentReconcileRunning() bool {
+	return a != nil && a.reconcileRunning.Load()
+}
+
+func (a *App) beginLiveConversationWatch() uint64 {
 	if a == nil {
 		return 0
 	}
-	return a.liveConvSeq.Load()
+	a.liveConvMu.Lock()
+	a.liveConvWatchID++
+	watchID := a.liveConvWatchID
+	if a.liveConvWatches == nil {
+		a.liveConvWatches = make(map[uint64]map[string]int64)
+	}
+	a.liveConvWatches[watchID] = make(map[string]int64)
+	a.liveConvMu.Unlock()
+	return watchID
+}
+
+func (a *App) endLiveConversationWatch(watchID uint64) {
+	if a == nil || watchID == 0 {
+		return
+	}
+	a.liveConvMu.Lock()
+	delete(a.liveConvWatches, watchID)
+	a.liveConvMu.Unlock()
 }
 
 func (a *App) recordLiveConversation(convID string, protocolTS int64) {
@@ -895,38 +913,17 @@ func (a *App) recordLiveConversation(convID string, protocolTS int64) {
 	if protocolTS < 0 {
 		protocolTS = 0
 	}
-	seq := a.liveConvSeq.Add(1)
 	a.liveConvMu.Lock()
-	if a.liveConvAt == nil {
-		a.liveConvAt = make(map[string][]liveConvMark)
-	}
-	marks := a.liveConvAt[convID]
-	for len(marks) > 0 && marks[len(marks)-1].tsMS <= protocolTS {
-		marks = marks[:len(marks)-1]
-	}
-	marks = append(marks, liveConvMark{seq: seq, tsMS: protocolTS})
-	if len(marks) > 64 {
-		// Carry the highest timestamp from evicted marks into the oldest kept
-		// mark so delayed older pushes cannot evict protection for a recent tie.
-		excess := len(marks) - 64
-		maxDroppedTS := marks[0].tsMS
-		for _, dropped := range marks[1:excess] {
-			if dropped.tsMS > maxDroppedTS {
-				maxDroppedTS = dropped.tsMS
-			}
+	for _, maxTSByConv := range a.liveConvWatches {
+		if cur, ok := maxTSByConv[convID]; !ok || protocolTS > cur {
+			maxTSByConv[convID] = protocolTS
 		}
-		if maxDroppedTS > marks[excess].tsMS {
-			marks[excess].tsMS = maxDroppedTS
-		}
-		copy(marks, marks[excess:])
-		marks = marks[:64]
 	}
-	a.liveConvAt[convID] = marks
 	a.liveConvMu.Unlock()
 }
 
-func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64, minProtocolTS int64) bool {
-	if a == nil {
+func (a *App) hasLiveConversationSince(watchID uint64, convID string, minProtocolTS int64) bool {
+	if a == nil || watchID == 0 {
 		return false
 	}
 	convID = strings.TrimSpace(convID)
@@ -937,16 +934,9 @@ func (a *App) hasLiveConversationSince(convID string, sinceSeq uint64, minProtoc
 		minProtocolTS = 0
 	}
 	a.liveConvMu.Lock()
-	marks := a.liveConvAt[convID]
-	var matched bool
-	for _, mark := range marks {
-		if mark.seq > sinceSeq && mark.tsMS >= minProtocolTS {
-			matched = true
-			break
-		}
-	}
+	maxTS, ok := a.liveConvWatches[watchID][convID]
 	a.liveConvMu.Unlock()
-	return matched
+	return ok && maxTS >= minProtocolTS
 }
 
 var pendingMediaRefreshSchedule = []time.Duration{

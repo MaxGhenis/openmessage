@@ -254,8 +254,9 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
-			// dedupe-equivalent frame without tie authority to exercise
-			// stale-replay classification without clobbering newer ties.
+			// dedupe-equivalent frame using row-order tie authority: it keeps
+			// equal-timestamp tie authority unless a competing write with a
+			// higher durable inbox rowid landed after replayAfterRowID.
 			if item.replay {
 				w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID)
 			}
@@ -710,7 +711,7 @@ func (w *Worker) applyDisplayProtocolEvent(
 		replay,
 		frameRowID,
 	)
-	updated, err := w.store.UpdateConversationDisplayProtocol(
+	updated, competing, err := w.store.UpdateConversationDisplayProtocolWithOutcome(
 		ctx,
 		conversationID,
 		event.DisplayProtocol,
@@ -720,7 +721,9 @@ func (w *Worker) applyDisplayProtocolEvent(
 	if err != nil {
 		return false, err
 	}
-	w.noteProtocolRowID(conversationID, event.DisplayProtocol, replay, frameRowID)
+	if competing {
+		w.noteProtocolRowID(conversationID, event.DisplayProtocol, replay, frameRowID)
+	}
 	return updated, nil
 }
 
@@ -922,9 +925,11 @@ func (w *Worker) applyEventsWithRowID(
 					return false, err
 				}
 				if !replayed {
-					for _, idx := range pendingProtoIndices {
+					for i, idx := range pendingProtoIndices {
 						appliedProto[idx] = true
-						w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+						if projection.DisplayProtocols[i].Competing {
+							w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+						}
 					}
 				}
 				projected = true
@@ -933,9 +938,11 @@ func (w *Worker) applyEventsWithRowID(
 				if err := w.messages.ImportMessage(ctx, projection); err != nil {
 					return false, err
 				}
-				for _, idx := range pendingProtoIndices {
+				for i, idx := range pendingProtoIndices {
 					appliedProto[idx] = true
-					w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+					if projection.DisplayProtocols[i].Competing {
+						w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+					}
 				}
 				w.counters.account(accountID).imported.Add(1)
 			}
@@ -1436,13 +1443,14 @@ func (w *Worker) refreshConversationWithRowID(
 		replay,
 		frameRowID,
 	)
-	if err := w.store.UpsertConversationMergingDisplayProtocol(
+	competing, err := w.store.UpsertConversationMergingDisplayProtocolWithOutcome(
 		context.Background(),
 		conversation,
 		event.DisplayProtocol,
 		event.DisplayProtocolTS,
 		authoritative,
-	); err != nil {
+	)
+	if err != nil {
 		return sqlite.Conversation{}, err
 	}
 	if err := w.faultAt("conversation-upserted"); err != nil {
@@ -1452,7 +1460,9 @@ func (w *Worker) refreshConversationWithRowID(
 	if err != nil {
 		return sqlite.Conversation{}, err
 	}
-	w.noteProtocolRowID(conversation.ConversationID, event.DisplayProtocol, replay, frameRowID)
+	if competing {
+		w.noteProtocolRowID(conversation.ConversationID, event.DisplayProtocol, replay, frameRowID)
+	}
 
 	isHistorySnapshot := event.TitleProvenance == "history" &&
 		!strings.HasPrefix(strings.TrimSpace(event.RemoteRevision), "wa:")

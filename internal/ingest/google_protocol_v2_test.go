@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -1921,7 +1922,10 @@ func TestGoogleReplayedLiveConversationKeepsTieAuthorityWhenLatest(t *testing.T)
 		if err := sink.AppendIngress(ctx, rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := worker.Sync(ctx); err != nil {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 2*time.Second)
+		err := worker.Sync(syncCtx)
+		syncCancel()
+		if err != nil {
 			t.Fatalf("worker.Sync: %v", err)
 		}
 	}
@@ -1932,5 +1936,293 @@ func TestGoogleReplayedLiveConversationKeepsTieAuthorityWhenLatest(t *testing.T)
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
 		t.Fatalf("protocol after Text@5000 -> RCS@5000 -> Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+}
+
+func TestGoogleLiveConversationSwitchBackSurvivesFullWorkerQueue(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-full-queue-switch-back.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{
+			{Codec: GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: NewGoogleDecoder(counters)},
+			{Codec: GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: NewGoogleDecoder(counters)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	textConv := &gmproto.Conversation{
+		ConversationID:       "conv-full-queue",
+		Name:                 "Peer Full Queue",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Peer Full Queue",
+			ID:              &gmproto.SmallInfo{Number: "+15555550135"},
+			FormattedNumber: "+1 555-555-0135",
+		}},
+	}
+	rcsConv := &gmproto.Conversation{
+		ConversationID:       "conv-full-queue",
+		Name:                 "Peer Full Queue",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants:         textConv.Participants,
+	}
+
+	// Process initial Text@5000 before the queue fills.
+	textRec, err := GoogleConversationRecord(accountID, 1, textConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, textRec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Fill the 64-slot worker queue while Run is not active, then append RCS@5000
+	// and Text@5000 so the switch-back's enqueue notification is dropped.
+	for i := 0; i < defaultWorkerQueueCapacity; i++ {
+		filler := &gmproto.Conversation{
+			ConversationID: fmt.Sprintf("conv-filler-%02d", i),
+			Name:           "Filler",
+			Type:           gmproto.ConversationType_SMS,
+		}
+		rec, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, filler, time.UnixMilli(1000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.AppendHistoryIngress(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rcsRec, err := GoogleConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, rcsRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, textRec); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- worker.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Errorf("worker.Run: %v", err)
+		}
+	}()
+	startDeadline := time.Now().Add(2 * time.Second)
+	for !worker.Running() {
+		if time.Now().After(startDeadline) {
+			t.Fatal("timed out waiting for worker.Run to become active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = worker.Sync(syncCtx)
+	syncCancel()
+	if err != nil {
+		t.Fatalf("worker.Sync: %v", err)
+	}
+
+	got, err := store.GetConversationByRemote(accountID, "conv-full-queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("protocol after full-queue Text@5000 -> RCS@5000 -> Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+}
+
+func TestGoogleReplayedTieAuthorityIgnoresRejectedOlderAndNonAuthoritativeRows(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-replay-rejected-no-veto.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{
+			{Codec: GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: NewGoogleDecoder(counters)},
+			{Codec: GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: NewGoogleDecoder(counters)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	participants := []*gmproto.Participant{{
+		FullName:        "Peer Veto",
+		ID:              &gmproto.SmallInfo{Number: "+15555550136"},
+		FormattedNumber: "+1 555-555-0136",
+	}}
+	makeConv := func(typ gmproto.ConversationType, tsMS int64) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       "conv-replay-no-veto",
+			Name:                 "Peer Veto",
+			Type:                 typ,
+			LastMessageTimestamp: tsMS * 1000,
+			Participants:         participants,
+		}
+	}
+
+	// Seed Text@5000 (with an explicit dedupe key to exercise replay), then
+	// RCS@5000 (advancing v2 to RCS@5000).
+	textReplayRec, err := GoogleConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_SMS, 5000), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	textReplayRec.DedupeKey = "test-replay-text-5000"
+	if err := sink.AppendIngress(ctx, textReplayRec); err != nil {
+		t.Fatal(err)
+	}
+	rcs5000Rec, err := GoogleConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_RCS, 5000), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, rcs5000Rec); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Queue a genuine replay of Text@5000 AFTER RCS@5000, then let a delayed
+	// older snapshot RCS@4000 and a non-authoritative RCS@5000 listing land as
+	// new rows so worker.Run drains both rejected rows before the replay.
+	beforeDecoded := counters.Snapshot(accountID).DecodedEvents
+	if err := sink.AppendIngress(ctx, textReplayRec); err != nil {
+		t.Fatal(err)
+	}
+	delayedOlderRec, err := GoogleConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_RCS, 4000), time.UnixMilli(4000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, delayedOlderRec); err != nil {
+		t.Fatal(err)
+	}
+	nonAuthRec, err := GoogleHistoryConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_RCS, 5000), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, nonAuthRec); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- worker.Run(runCtx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for counters.Snapshot(accountID).DecodedEvents < beforeDecoded+3 {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("timed out waiting for worker to consume rejected rows and replay")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if err := <-runErr; err != nil {
+		t.Fatalf("worker.Run: %v", err)
+	}
+
+	got, err := store.GetConversationByRemote(accountID, "conv-replay-no-veto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
+		t.Fatalf("protocol after rejected RCS@4000 + non-auth RCS@5000 + replayed Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
 	}
 }

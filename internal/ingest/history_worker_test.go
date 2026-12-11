@@ -1655,7 +1655,9 @@ func hwtPropCheck(t *testing.T, u hwtPropUniverse) error {
 	for index, conversation := range u.Conversations {
 		if conversation.Live {
 			title := fmt.Sprintf("Group %d", index)
-			liveKeys[h.liveConversation(t, hwtConversation(conversation.Wire, title, true, conversation.Roster...)).DedupeKey] = true
+			if key := h.liveConversation(t, hwtConversation(conversation.Wire, title, true, conversation.Roster...)).DedupeKey; key != "" {
+				liveKeys[key] = true
+			}
 		}
 	}
 	for _, message := range u.Messages {

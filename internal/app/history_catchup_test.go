@@ -2935,3 +2935,91 @@ func TestReconcileLiveConversationMarkTrimPreservesPeakTimestamp(t *testing.T) {
 		t.Fatalf("v2 conv2 after >64 delayed pushes = (%q, %v), want RCS", v2Conv2, err)
 	}
 }
+
+func TestReconcilePreFetchMarkWith65FallingPostFetchPushesDoesNotFakeChange(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	const conv1 = "conv-first-prefetch"
+	const conv2 = "conv-prefetch-mark"
+	makeConv := func(id, phone string, typ gmproto.ConversationType, tsMS int64) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       id,
+			Name:                 "Peer " + id,
+			Type:                 typ,
+			LastMessageTimestamp: tsMS * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Peer " + id,
+				ID:              &gmproto.SmallInfo{Number: phone},
+				FormattedNumber: phone,
+			}},
+		}
+	}
+
+	// Phone switched conv2 to Text@5000; its live push never arrived, so
+	// reconcile fetches Text@5000.
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				makeConv(conv1, "+15555550197", gmproto.ConversationType_SMS, 5000),
+				makeConv(conv2, "+15555550198", gmproto.ConversationType_SMS, 5000),
+			}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			conv1: {{makeMsg("m-prefetch-1", conv1, "hi", 4900)}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	ingress := &hcdIngress{sink: v2.sink}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+
+	liveHandler := &client.EventHandler{
+		Store:                     a.Store,
+		Logger:                    zerolog.Nop(),
+		OnLiveConversation:        a.recordLiveConversation,
+		WithLiveConversationWrite: a.WithLiveConversationApply,
+	}
+	pushLive := func(c *gmproto.Conversation, tsMS int64) {
+		a.WithLiveConversationApply(func() {
+			liveHandler.RecordLiveConversations(c)
+			rec, recErr := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, c, time.UnixMilli(tsMS))
+			if recErr == nil {
+				_ = v2.sink.AppendIngress(context.Background(), rec)
+			}
+		})
+		liveHandler.Handle(c)
+	}
+
+	// Seed conv1 (Text@5000) and conv2 (pre-fetch live push RCS@5000).
+	pushLive(makeConv(conv1, "+15555550197", gmproto.ConversationType_SMS, 5000), 5000)
+	pushLive(makeConv(conv2, "+15555550198", gmproto.ConversationType_RCS, 5000), 5000)
+	v2.drain(t)
+
+	// During the reconcile pass, 65 delayed live pushes with falling timestamps
+	// below 5000 arrive for conv2. Because the RCS@5000 mark predated the
+	// fetch, reconcile must keep tie authority and update both stores to Text.
+	pushesSent := false
+	mock.afterFetchMessages = func(id string, page int) {
+		if id == conv1 && page == 0 && !pushesSent {
+			pushesSent = true
+			for i := 1; i <= 65; i++ {
+				ts := int64(5000 - i)
+				pushLive(makeConv(conv2, "+15555550198", gmproto.ConversationType_RCS, ts), ts)
+			}
+		}
+	}
+
+	a.reconcileRecentConversations("listen_recovered")
+	v2.drain(t)
+	if !pushesSent {
+		t.Fatal("live pushes hook did not run")
+	}
+
+	legacyConv2, err := a.Store.GetConversation(conv2)
+	if err != nil || legacyConv2.DisplayProtocol != "Text" || legacyConv2.DisplayProtocolTS != 5000 {
+		t.Fatalf("legacy conv2 after pre-fetch mark + 65 falling pushes = (%+v, %v), want Text@5000", legacyConv2, err)
+	}
+	v2Conv2, err := sqliteV2Proto(v2.store, conv2)
+	if err != nil || v2Conv2 != "Text" {
+		t.Fatalf("v2 conv2 after pre-fetch mark + 65 falling pushes = (%q, %v), want Text", v2Conv2, err)
+	}
+}

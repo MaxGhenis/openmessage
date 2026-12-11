@@ -79,6 +79,10 @@ type DisplayProtocolUpdate struct {
 	Protocol       string
 	TimestampMS    int64
 	Authoritative  bool
+	// Competing is populated by ProjectMessageOutcome/ImportMessage when the
+	// protocol update was applied by v2 or held tie authority at the stored
+	// timestamp.
+	Competing bool
 }
 
 // MessageProjection describes a normalized message and its attachments.
@@ -888,21 +892,24 @@ func applyMessageDisplayProtocolsTx(
 	defaultConversationID string,
 	updates []DisplayProtocolUpdate,
 ) error {
-	for _, update := range updates {
+	for i := range updates {
+		update := &updates[i]
 		convID := strings.TrimSpace(update.ConversationID)
 		if convID == "" {
 			convID = defaultConversationID
 		}
-		if _, err := applyConversationDisplayProtocolTx(
+		_, competing, err := applyConversationDisplayProtocolTx(
 			ctx,
 			tx,
 			convID,
 			update.Protocol,
 			update.TimestampMS,
 			update.Authoritative,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("update conversation %q display protocol: %w", convID, err)
 		}
+		update.Competing = competing
 	}
 	return nil
 }
