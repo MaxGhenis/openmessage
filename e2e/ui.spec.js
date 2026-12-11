@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const zlib = require('node:zlib');
 const { test, expect } = require('@playwright/test');
 
 const hikingDraft = 'Count me in for Saturday! Lands End trail looks clear — 62°F and sunny. Want me to bring snacks?';
@@ -8972,7 +8973,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  let draftsFetchCount = 0;
+  let abortedDraftsHeld = false;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8992,8 +8993,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
         try {
-          draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          if (phase === 'refresh1_seen_then_aborted' && !abortedDraftsHeld) {
+            abortedDraftsHeld = true;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -9514,6 +9515,1900 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await expect(placeholderMsg).toHaveCount(1);
   } finally {
     if (releaseDrafts) releaseDrafts();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+function solidPngBuffer(width, height, r = 42, g = 130, b = 220) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i += 1) {
+      c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowOffset = y * rowSize;
+    raw[rowOffset] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const px = rowOffset + 1 + x * 3;
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+async function measureMessageViewportAlignment(page, messageID) {
+  return page.locator('#messages-area').evaluate((container, targetID) => {
+    const el = Array.from(container.querySelectorAll('.msg[data-msg-id]'))
+      .find(node => node.dataset.msgId === targetID);
+    if (!el) return { found: false };
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const viewportCenter = cRect.top + cRect.height / 2;
+    const targetCenter = eRect.top + eRect.height / 2;
+    return {
+      found: true,
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      topVisible: eRect.top >= cRect.top - 1,
+      bottomVisible: eRect.bottom <= cRect.bottom + 1,
+      centerOffsetPx: Math.abs(targetCenter - viewportCenter),
+    };
+  }, messageID);
+}
+
+async function routeDelayedLinkPreviews(page, entries, thumbPNG) {
+  await page.route('**/api/link-preview?*', async route => {
+    try {
+      const reqURL = new URL(route.request().url());
+      const match = entries.find(entry => entry.url === reqURL.searchParams.get('url'));
+      if (match) {
+        await match.gate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            url: match.url,
+            domain: 'example.com',
+            site_name: 'Example',
+            title: match.title,
+            description: match.description || '',
+            image_url: '/api/link-preview-image?url=https%3A%2F%2Fexample.com%2Fdelayed.png',
+          }),
+        });
+        return;
+      }
+      const response = await route.fetch();
+      await route.fulfill({ response, json: await response.json() });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+
+  await page.route('**/api/link-preview-image?*', async route => {
+    try {
+      await route.fulfill({ status: 200, contentType: 'image/png', body: thumbPNG });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
+    }
+  });
+}
+
+test('centers thread search results without false older-page fetch or async layout drift', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const delayedMediaID = 'e2e-delayed-search-img';
+  const delayedPreviewURL = 'https://example.com/delayed-above-target';
+  const tallMediaPNG = solidPngBuffer(140, 260, 32, 128, 210);
+  const previewThumbPNG = solidPngBuffer(200, 140, 210, 96, 48);
+
+  let olderRequests = 0;
+  let delayedMediaMsgID = '';
+  let releaseDelayedMedia;
+  const delayedMediaGate = new Promise(resolve => {
+    releaseDelayedMedia = resolve;
+  });
+  let releaseDelayedPreview;
+  const delayedPreviewGate = new Promise(resolve => {
+    releaseDelayedPreview = resolve;
+  });
+  let injectMediaAndPreviewAboveTarget = true;
+
+  try {
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const response = await route.fetch();
+          const msgs = await response.json();
+          if (injectMediaAndPreviewAboveTarget && Array.isArray(msgs)) {
+            const targetIdx = msgs.findIndex(m => String(m.Body || '').includes('Paged message 075'));
+            if (targetIdx >= 30) {
+              delayedMediaMsgID = String(msgs[targetIdx - 25].MessageID || '');
+              msgs[targetIdx - 25] = {
+                ...msgs[targetIdx - 25],
+                MediaID: delayedMediaID,
+                MimeType: 'image/png',
+                Body: 'Delayed image above target',
+              };
+              msgs[targetIdx - 10] = {
+                ...msgs[targetIdx - 10],
+                Body: `See ${delayedPreviewURL} above target`,
+              };
+            }
+          }
+          await route.fulfill({ response, json: msgs });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+          await new Promise(resolve => setTimeout(resolve, 80));
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+        return { handled: true };
+      },
+      { passThroughBefore: false },
+    );
+
+    await page.route('**/api/media/*', async route => {
+      try {
+        const reqPath = new URL(route.request().url()).pathname;
+        if (delayedMediaMsgID && reqPath === `/api/media/${encodeURIComponent(delayedMediaMsgID)}`) {
+          await delayedMediaGate;
+          await route.fulfill({ status: 200, contentType: 'image/png', body: tallMediaPNG });
+          return;
+        }
+        await route.continue();
+      } catch (err) {
+        if (!isRouteTeardownError(page, err)) throw err;
+      }
+    });
+
+    await routeDelayedLinkPreviews(page, [{
+      url: delayedPreviewURL,
+      gate: delayedPreviewGate,
+      title: 'Delayed Story Above Target',
+      description: 'Expands asynchronously above the centered search result.',
+    }], previewThumbPNG);
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    await page.locator('#thread-search-input').fill('Paged message 075');
+    const firstResult = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(firstResult).toContainText('Paged message 075');
+    const targetID = await firstResult.getAttribute('data-message-id');
+    expect(targetID).toBeTruthy();
+
+    await firstResult.click();
+    const targetMsg = page.locator(`#messages-area .msg[data-msg-id="${targetID}"]`);
+    await expect(targetMsg).toBeVisible();
+
+    await expect
+      .poll(async () => measureMessageViewportAlignment(page, targetID))
+      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    const initialAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(initialAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    expect(olderRequests).toBe(0);
+
+    // Release delayed image and link preview above the target and verify centering holds.
+    expect(delayedMediaMsgID).toBeTruthy();
+    releaseDelayedMedia();
+    releaseDelayedPreview();
+
+    const delayedImg = page.locator(`#messages-area .msg[data-msg-id="${delayedMediaMsgID}"] img[src*="/api/media/"]`);
+    await expect
+      .poll(async () => delayedImg.evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+    const previewCard = page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Delayed Story Above Target' });
+    await expect(previewCard).toBeVisible();
+    await expect
+      .poll(async () => previewCard.locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(0);
+    const settledAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(settledAlignment.found).toBe(true);
+    expect(settledAlignment.topVisible).toBe(true);
+    expect(settledAlignment.bottomVisible).toBe(true);
+    expect(settledAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Clicking a subsequent search result while already in centered mode also lands centered without older fetches.
+    // Pick 070 (before=60 -> starts at 010) so 001..009 are NOT yet in the DOM before scrolling up.
+    injectMediaAndPreviewAboveTarget = false;
+    await page.locator('#thread-search-input').fill('Paged message 070');
+    const secondResult = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(secondResult).toContainText('Paged message 070');
+    const secondID = await secondResult.getAttribute('data-message-id');
+    expect(secondID).toBeTruthy();
+
+    await secondResult.click();
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${secondID}"]`)).toBeVisible();
+    await page.waitForTimeout(150);
+    expect(olderRequests).toBe(0);
+    const secondAlignment = await measureMessageViewportAlignment(page, secondID);
+    expect(secondAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(secondAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await expect(page.locator('#messages-area')).not.toContainText('Paged message 001');
+
+    // Manually scrolling to the top after centering still pages in older messages and reveals Paged message 001.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => olderRequests).toBeGreaterThanOrEqual(1);
+    await expect(page.locator('#messages-area')).toContainText('Paged message 001');
+
+    // Reacting to a newly paged-in older message (outside the original messages-around anchor slice) refreshes its reaction pill in centered mode.
+    const paged005 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 005' }).first();
+    await expect(paged005).toBeVisible();
+    await paged005.hover();
+    await paged005.locator('.action-react').click();
+    await paged005.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect(paged005.locator('.reaction-pill')).toContainText('👍');
+  } finally {
+    releaseDelayedMedia();
+    releaseDelayedPreview();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('handles near-top centered async layout shift without older fetch and yields to keyboard and wheel scrolling', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const delayedPreviewURL = 'https://example.com/near-top-delayed-preview';
+  const secondPreviewURL = 'https://example.com/near-top-second-preview';
+  const previewThumbPNG = solidPngBuffer(64, 48, 48, 160, 110);
+  let olderRequests = 0;
+  let releaseDelayedPreview;
+  const delayedPreviewGate = new Promise(resolve => {
+    releaseDelayedPreview = resolve;
+  });
+  let releaseSecondPreview;
+  const secondPreviewGate = new Promise(resolve => {
+    releaseSecondPreview = resolve;
+  });
+
+  try {
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          const response = await route.fetch();
+          const msgs = await response.json();
+          const targetIdx = Array.isArray(msgs)
+            ? msgs.findIndex(m => String(m.Body || '').includes('Paged message 075'))
+            : -1;
+          if (targetIdx >= 2) {
+            // Trim to 2 messages before the hit so centered scrollTop lands 0 < scrollTop < 120.
+            const sliced = msgs.slice(targetIdx - 2);
+            sliced[0] = {
+              ...sliced[0],
+              Body: `Check ${delayedPreviewURL}`,
+            };
+            sliced[1] = {
+              ...sliced[1],
+              Body: `Check ${secondPreviewURL}`,
+            };
+            await route.fulfill({ response, json: sliced });
+            return;
+          }
+          await route.fulfill({ response, json: msgs });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+        }
+        const response = await route.fetch();
+        await route.fulfill({ response, json: await response.json() });
+        return { handled: true };
+      },
+      { passThroughBefore: false },
+    );
+
+    await routeDelayedLinkPreviews(page, [
+      { url: delayedPreviewURL, gate: delayedPreviewGate, title: 'Near-Top Delayed Card' },
+      { url: secondPreviewURL, gate: secondPreviewGate, title: 'Near-Top Second Card' },
+    ], previewThumbPNG);
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    await page.locator('#thread-search-input').fill('Paged message 075');
+    const resultBtn = page.locator('#thread-search-results .thread-search-result').first();
+    await expect(resultBtn).toContainText('Paged message 075');
+    const targetID = await resultBtn.getAttribute('data-message-id');
+    await resultBtn.click();
+
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${targetID}"]`)).toBeVisible();
+    const initialAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(initialAlignment.scrollTop).toBeGreaterThan(0);
+    expect(initialAlignment.scrollTop).toBeLessThan(120);
+    expect(olderRequests).toBe(0);
+
+    // Release 1st delayed link preview above the near-top target while 0 < scrollTop < 120.
+    releaseDelayedPreview();
+    const previewCard = page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Near-Top Delayed Card' });
+    await expect(previewCard).toBeVisible();
+    await expect
+      .poll(async () => previewCard.locator('img').evaluate(img => img.complete && img.naturalWidth > 0))
+      .toBe(true);
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(0);
+    const settledAlignment = await measureMessageViewportAlignment(page, targetID);
+    expect(settledAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(settledAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Focus returned to document.body after clicking search result; PageUp keydown on body must clear the settle anchor
+    // so a subsequent async layout shift does not yank scrollTop back to the search hit.
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await page.keyboard.press('PageUp');
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 180;
+    });
+    releaseSecondPreview();
+    await expect(page.locator('#messages-area .msg-link-preview').filter({ hasText: 'Near-Top Second Card' })).toBeVisible();
+    await page.waitForTimeout(150);
+    const scrollAfterShift = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    expect(scrollAfterShift).toBe(180);
+
+    // Real wheel scroll up past < 120 triggers older pagination cleanly.
+    const olderBeforeWheel = olderRequests;
+    const areaBox = await page.locator('#messages-area').boundingBox();
+    await page.mouse.move(areaBox.x + areaBox.width / 2, areaBox.y + areaBox.height / 2);
+    await page.mouse.wheel(0, -600);
+    await expect.poll(() => olderRequests).toBeGreaterThan(olderBeforeWheel);
+  } finally {
+    releaseDelayedPreview();
+    releaseSecondPreview();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('flushes search Enter debounce, cycles click-then-Enter and Shift+Enter, guards failed search, and restores latest on send', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let currentDrafts = [{
+    DraftID: 'draft-centered-preserve',
+    ConversationID: pagedConversationID,
+    Body: 'Initial AI draft body',
+    CreatedAt: Date.now(),
+  }];
+  let holdNextAroundRefresh = false;
+  let reactionOneHeld = false;
+  let aroundOneFulfilled = false;
+  let releaseReactionOneRefresh = () => {};
+  let holdNextDrafts = false;
+  let draftsHeld = false;
+  let draftsFulfilled = false;
+  let releaseHeldDrafts = () => {};
+
+  try {
+    await page.route(
+      url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
+      async route => {
+        try {
+          const snapshot = JSON.stringify(currentDrafts);
+          if (holdNextDrafts) {
+            holdNextDrafts = false;
+            draftsHeld = true;
+            await new Promise(resolve => {
+              releaseHeldDrafts = resolve;
+            });
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: snapshot,
+            });
+            draftsFulfilled = true;
+            return;
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: snapshot,
+          });
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          if (!holdNextAroundRefresh) {
+            await route.continue();
+            return;
+          }
+          holdNextAroundRefresh = false;
+          const response = await route.fetch();
+          const msgs = await response.json();
+          reactionOneHeld = true;
+          await new Promise(resolve => {
+            releaseReactionOneRefresh = resolve;
+          });
+          await route.fulfill({ response, json: msgs });
+          aroundOneFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    const searchInput = page.locator('#thread-search-input');
+    await searchInput.fill('Paged message 025');
+    // Immediately press Enter before 180ms debounce targeting an off-screen message; proves Enter flushed and centered it.
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match025 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 025' }).first();
+    await expect(match025).toBeVisible();
+    const id025 = await match025.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id025)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+
+    // Wait for debounced dropdown, click the 2nd result (088), then press Enter -> must advance to 3rd (087), not reset to 1st (089).
+    await searchInput.fill('Paged message 08');
+    const secondMatchBtn = page.locator('#thread-search-results .thread-search-result').nth(1);
+    await expect(secondMatchBtn).toContainText('Paged message 088');
+    await secondMatchBtn.click();
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match088 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 088' }).first();
+    await expect(match088).toBeVisible();
+    const id088 = await match088.getAttribute('data-msg-id');
+
+    await searchInput.focus();
+    await searchInput.press('Enter');
+    const match087 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 087' }).first();
+    await expect(match087).toBeVisible();
+    const id087 = await match087.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id087)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+
+    // Shift+Enter cycles back to 088, and another Shift+Enter cycles to 089 (each specifically centered, not merely adjacent).
+    await searchInput.press('Shift+Enter');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id088)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+    await searchInput.press('Shift+Enter');
+    const match089 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 089' }).first();
+    const id089 = await match089.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id089)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+
+    // Edit query and immediately press Enter during debounce targeting an out-of-window message; must flush updated query instead of acting on stale results.
+    await searchInput.fill('Paged message 020');
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toBeHidden();
+    const match020 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 020' }).first();
+    await expect(match020).toBeVisible();
+    const id020 = await match020.getAttribute('data-msg-id');
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, id020)).centerOffsetPx ?? Infinity)
+      .toBeLessThanOrEqual(24);
+
+    // Failed search must not fall back to previous query's cached results on Enter.
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/search`
+        && url.searchParams.get('q') === 'failquery',
+      route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'boom' }) }),
+    );
+    await searchInput.fill('failquery');
+    await searchInput.press('Enter');
+    await expect(page.locator('#thread-search-results')).toContainText('Search failed');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${id020}"]`)).toBeVisible();
+
+    // Clear button restores the latest messages and near-bottom scroll.
+    await page.locator('#thread-search-clear').click();
+    await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first()).toBeVisible();
+    await expectThreadNearBottom(page);
+
+    // Jump to an older match, edit a mocked AI draft, and verify overlapping centered mutation refreshes keep newer reaction/draft state.
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    const match040 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first();
+    await expect(match040).toBeVisible();
+    const preservedDraftTextarea = page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text');
+    await expect(preservedDraftTextarea).toBeVisible();
+    const editedDraftBody = `Unsaved edited draft ${Date.now()}`;
+    await preservedDraftTextarea.fill(editedDraftBody);
+
+    holdNextAroundRefresh = true;
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect.poll(() => reactionOneHeld).toBe(true);
+
+    currentDrafts = [
+      ...currentDrafts,
+      {
+        DraftID: 'draft-newer',
+        ConversationID: pagedConversationID,
+        Body: 'Newer draft after second reaction',
+        CreatedAt: Date.now() + 1,
+      },
+    ];
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="❤️"]').click();
+    await expect(match040.locator('.reaction-pill')).toContainText('❤️');
+    await expect(page.locator('.draft-banner[data-draft-id="draft-newer"]')).toBeVisible();
+
+    releaseReactionOneRefresh();
+    await expect.poll(() => aroundOneFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(match040.locator('.reaction-pill')).toContainText('❤️');
+    await expect(page.locator('.draft-banner[data-draft-id="draft-newer"]')).toBeVisible();
+    await expect(preservedDraftTextarea).toHaveValue(editedDraftBody);
+    await expect(searchInput).toHaveValue('Paged message 040');
+
+    // Overlapping drafts fetch where the earlier response arrives stale after a newer draft appears.
+    holdNextDrafts = true;
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="❤️"]').click();
+    await expect.poll(() => draftsHeld).toBe(true);
+
+    currentDrafts = [
+      ...currentDrafts,
+      {
+        DraftID: 'draft-latest',
+        ConversationID: pagedConversationID,
+        Body: 'Latest draft after stale drafts fetch',
+        CreatedAt: Date.now() + 2,
+      },
+    ];
+    await match040.hover();
+    await match040.locator('.action-react').click();
+    await match040.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect(page.locator('.draft-banner[data-draft-id="draft-latest"]')).toBeVisible();
+
+    releaseHeldDrafts();
+    await expect.poll(() => draftsFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-latest"]')).toBeVisible();
+    await expect(preservedDraftTextarea).toHaveValue(editedDraftBody);
+
+    const pngAttachment = {
+      name: 'centered-photo.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 24, 140, 220),
+    };
+
+    // Offline media+text send while centered stays queued, then reconnects via applyAppStatus without an 'online' event
+    // (exercising flushQueuedSends centered-restore branch) while preserving unsaved AI draft edits.
+    const offlineCenteredReply = `Offline centered batch ${Date.now()}`;
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+    });
+    await page.locator('#file-input').setInputFiles(pngAttachment);
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(offlineCenteredReply);
+    await page.locator('#compose-input').press('Enter');
+    await expect(page.locator('#thread-feedback')).toContainText(/queued/i);
+    await expect(searchInput).toHaveValue('Paged message 040');
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(item => item.type)))
+      .toEqual(expect.arrayContaining(['media', 'text']));
+
+    await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.__openMessageTestHooks.applyAppStatus({
+        v2_primary: true,
+        connected: true,
+        google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+        whatsapp: { connected: true, paired: true },
+        signal: { connected: true, paired: true },
+        backfill: { running: false },
+      });
+    });
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(searchInput).toHaveValue('');
+    const offlinePersistedText = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"])').filter({ hasText: offlineCenteredReply }).last();
+    await expect(offlinePersistedText).toBeVisible();
+    await expect(page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]').last()).toBeVisible();
+    await expect(page.locator('#messages-area .msg .msg-status.status-failed')).toHaveCount(0);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text')).toHaveValue(editedDraftBody);
+    await expectThreadNearBottom(page);
+
+    // Online media+text send while centered persists both parts atomically, restores latest once, and preserves unsaved draft edits.
+    const persistedImages = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"]) img[src*="/api/media/"]');
+    const imgCountBeforeOnline = await persistedImages.count();
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+
+    const onlineCenteredReply = `Online centered batch ${Date.now()}`;
+    const onlinePngAttachment = {
+      name: 'centered-photo-online.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(6, 6, 220, 80, 40),
+    };
+    await page.locator('#file-input').setInputFiles(onlinePngAttachment);
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(onlineCenteredReply);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued/i);
+    const onlinePersistedText = page.locator('#messages-area .msg[data-msg-id]:not([data-msg-id^="tmp_"])').filter({ hasText: onlineCenteredReply }).last();
+    await expect(onlinePersistedText).toBeVisible();
+    await expect(persistedImages).toHaveCount(imgCountBeforeOnline + 1);
+    await expect(persistedImages.last()).toBeVisible();
+    await expect(page.locator('#messages-area .msg .msg-status.status-failed')).toHaveCount(0);
+    await expect(page.locator('.draft-banner[data-draft-id="draft-centered-preserve"] .draft-text')).toHaveValue(editedDraftBody);
+    await expectThreadNearBottom(page);
+  } finally {
+    releaseReactionOneRefresh();
+    releaseHeldDrafts();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('scrollToMessage centers reply clicks, near-bottom polls, render-window edges, and cross-window targets without false older fetch', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let olderRequests = 0;
+  let nearTopTargetID = '';
+  let holdNextPoll = false;
+  let routinePollTag = false;
+  let pollHeld = false;
+  let pollFulfilled = false;
+  let releaseHeldPoll = () => {};
+  let holdNextOlder = false;
+  let olderHeld = false;
+  let olderFulfilled = false;
+  let releaseHeldOlder = () => {};
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route, url }) => {
+        if (url.searchParams.has('before')) {
+          olderRequests += 1;
+          const response = await route.fetch();
+          const payload = await response.json();
+          if (holdNextOlder) {
+            holdNextOlder = false;
+            olderHeld = true;
+            await new Promise(resolve => {
+              releaseHeldOlder = resolve;
+            });
+          }
+          await route.fulfill({ response, json: payload });
+          olderFulfilled = true;
+          return { handled: true };
+        }
+        if (pollHeld && !pollFulfilled) {
+          await route.abort();
+          return { handled: true };
+        }
+        let isHeldPoll = false;
+        let heldPollPromise = null;
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          heldPollPromise = new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
+          pollHeld = true;
+          isHeldPoll = true;
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        // Patch the newest message to reply to the 2nd oldest message and be tall enough (~340px below nth(98) center)
+        // that centering the 2nd newest message sits 0 < distanceFromBottom < 72px.
+        if (msgs.length >= 99) {
+          nearTopTargetID = String(msgs[msgs.length - 2].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            MediaID: '',
+            MimeType: '',
+            ReplyToID: nearTopTargetID,
+            Body: Array.from({ length: 6 }, (_, idx) => `Tall trailing line ${idx + 1}`).join('\n'),
+          };
+          msgs[2] = {
+            ...msgs[2],
+            MediaID: '',
+            MimeType: '',
+            Body: routinePollTag ? 'Routine poll row update' : 'Pre-poll stable row',
+          };
+        }
+        if (isHeldPoll) {
+          await heldPollPromise;
+          const updatedMsgs = msgs.length >= 3
+            ? msgs.map((m, idx) => (idx === 2 ? { ...m, MediaID: '', MimeType: '', Body: 'Held poll row update' } : m))
+            : msgs;
+          await route.fulfill({ response, json: Array.isArray(payload) ? updatedMsgs : { ...payload, messages: updatedMsgs } });
+          pollFulfilled = true;
+          return { handled: true };
+        }
+        return { response, payload, messages: msgs };
+      },
+      { passThroughBefore: false },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    expect(nearTopTargetID).toBeTruthy();
+
+    // Real user click on .msg-reply-preview (pointerdown + click) targeting scrollTop < 120 while hasOlderMessages is true.
+    const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+    await expect(replyPreview).toBeVisible();
+    await replyPreview.click();
+    await expect
+      .poll(async () => measureMessageViewportAlignment(page, nearTopTargetID), { timeout: 5000 })
+      .toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    await page.waitForTimeout(250);
+    expect(olderRequests).toBe(0);
+    const nearTopAlignment = await measureMessageViewportAlignment(page, nearTopTargetID);
+    expect(nearTopAlignment.scrollTop).toBeLessThan(120);
+
+    // Wait past the first jump's 3s anchor so the upcoming held poll starts with wasNearBottom = true
+    // and reaches the jumpOccurredSinceStart guard instead of short-circuiting on the stale anchor.
+    await page.waitForTimeout(3100);
+
+    // Jumping near bottom (0 < distanceFromBottom < 72px) must not let an in-flight poll started at bottom override centering.
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expectThreadNearBottom(page);
+
+    const nearBottomID = await page.locator('#messages-area .msg[data-msg-id]').nth(98).getAttribute('data-msg-id');
+    holdNextPoll = true;
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect.poll(() => pollHeld).toBe(true);
+
+    await page.evaluate((id) => window.scrollToMessage(id), nearBottomID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, nearBottomID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+    const beforePoll = await measureMessageViewportAlignment(page, nearBottomID);
+    const beforeDistanceFromBottom = beforePoll.scrollHeight - beforePoll.scrollTop - beforePoll.clientHeight;
+    expect(beforeDistanceFromBottom).toBeGreaterThan(2);
+    expect(beforeDistanceFromBottom).toBeLessThan(72);
+
+    // Wait past the 3s jump anchor so releasing the held poll exercises jumpOccurredSinceStart directly.
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Held poll row update');
+    await page.waitForTimeout(250);
+    const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
+
+    // A routine poll started after the 3s jump anchor expires while still paused at <72px from bottom must not yank to bottom.
+    routinePollTag = true;
+    await Promise.all([
+      page.waitForResponse(resp => resp.url().includes(`/api/conversations/${encodeURIComponent(pagedConversationID)}/messages`) && !resp.url().includes('before=')),
+      page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0)),
+    ]);
+    await expect(page.locator('#messages-area')).toContainText('Routine poll row update');
+    await page.waitForTimeout(150);
+    const afterRoutinePoll = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(Math.abs(afterRoutinePoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
+
+    // Delayed older fetch started before a jump must not clobber the post-jump render window or snap back to the pre-jump anchor.
+    holdNextOlder = true;
+    await page.locator('#messages-area').evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => olderHeld).toBe(true);
+
+    await page.evaluate((id) => window.scrollToMessage(id), nearBottomID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, nearBottomID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+
+    releaseHeldOlder();
+    await expect.poll(() => olderFulfilled).toBe(true);
+    await expect
+      .poll(async () => page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.loadedMessages > stats.windowSize;
+      }))
+      .toBe(true);
+    await page.waitForTimeout(200);
+    const afterOlderAlignment = await measureMessageViewportAlignment(page, nearBottomID);
+    expect(afterOlderAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(afterOlderAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+
+    // Shift render window to [0, 140).
+    for (let i = 0; i < 3; i += 1) {
+      const done = await page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.windowEnd < stats.loadedMessages;
+      });
+      if (done) break;
+      await page.locator('#messages-area').evaluate((el) => {
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event('scroll'));
+      });
+      await page.waitForTimeout(50);
+    }
+    await expect
+      .poll(async () => page.evaluate(() => {
+        const stats = window.__openMessageTestHooks.threadRenderStats();
+        return stats.windowEnd < stats.loadedMessages;
+      }))
+      .toBe(true);
+
+    const allIDs = await page.evaluate(async (convoID) => {
+      const resp = await fetch(`/api/conversations/${encodeURIComponent(convoID)}/messages?limit=200`);
+      const list = await resp.json();
+      return list.reverse().map(m => String(m.MessageID || ''));
+    }, pagedConversationID);
+    const stats = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    const interiorOutsideID = allIDs[Math.min(allIDs.length - 3, stats.windowEnd + 2)];
+    expect(interiorOutsideID).toBeTruthy();
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${interiorOutsideID}"]`)).toHaveCount(0);
+
+    // Jump to an interior message outside [0, 140): must recenter render window and center message without older fetch.
+    const olderBeforeJump = olderRequests;
+    await page.evaluate((id) => window.scrollToMessage(id), interiorOutsideID);
+    const interiorAlignment = await measureMessageViewportAlignment(page, interiorOutsideID);
+    expect(interiorAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(interiorAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(olderBeforeJump);
+
+    // Now windowStart > 0: jump to a message right at the window's top edge (statsAfter.windowStart + 1) and verify it recenters instead of pinning to edge.
+    const statsAfter = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    expect(statsAfter.windowStart).toBeGreaterThan(0);
+    const edgeID = allIDs[statsAfter.windowStart + 1];
+    await page.evaluate((id) => window.scrollToMessage(id), edgeID);
+    const edgeAlignment = await measureMessageViewportAlignment(page, edgeID);
+    expect(edgeAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(edgeAlignment.centerOffsetPx).toBeLessThanOrEqual(24);
+    await page.waitForTimeout(200);
+    expect(olderRequests).toBe(olderBeforeJump);
+  } finally {
+    releaseHeldPoll();
+    releaseHeldOlder();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('preserves draft edits on drafts failure, saves queue before IDB write, disables in-flight draft send, and pins centered reaction window', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let currentDrafts = [{
+    DraftID: 'draft-centered-guard',
+    ConversationID: pagedConversationID,
+    Body: 'Initial guard draft body',
+    CreatedAt: Date.now(),
+  }];
+  let failDrafts = false;
+  let resetMessagesAfterFailDrafts = false;
+  let resetDraftsFailuresServed = 0;
+  let outageMarker = '';
+  let restoreMarker = '';
+  let holdSendDraft = false;
+  let sendDraftHeld = false;
+  let sendDraftFulfilled = false;
+  let releaseSendDraft = () => {};
+  let holdAroundRefresh = false;
+  let injectMidWindowSync = false;
+  let aroundRefreshHeld = false;
+  let aroundRefreshFulfilled = false;
+  let releaseAroundRefresh = () => {};
+  let holdNextRestoreLatest = false;
+  let restoreLatestHeld = false;
+  let restoreLatestFulfilled = false;
+  let releaseRestoreLatest = () => {};
+  let sendRequests = [];
+  let nextSendStatus = 200;
+  let nextSendError = '';
+  let holdNextSend = false;
+  let sendHeld = false;
+  let sendFulfilled = false;
+  let releaseHeldSend = () => {};
+
+  try {
+    await page.route(
+      url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
+      route => {
+        if (failDrafts) {
+          if (resetMessagesAfterFailDrafts) {
+            resetDraftsFailuresServed += 1;
+          }
+          return route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'drafts unavailable' }),
+          });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(currentDrafts),
+        });
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/send' || url.pathname === '/api/v1/outbox/messages',
+      async route => {
+        try {
+          const payload = route.request().postDataJSON?.() || {};
+          sendRequests.push(payload);
+          if (holdNextSend) {
+            holdNextSend = false;
+            sendHeld = true;
+            await new Promise(resolve => {
+              releaseHeldSend = resolve;
+            });
+          }
+          if (nextSendStatus !== 200) {
+            const status = nextSendStatus;
+            const error = nextSendError || 'Send failed';
+            nextSendStatus = 200;
+            nextSendError = '';
+            await route.fulfill({
+              status,
+              contentType: 'application/json',
+              body: JSON.stringify({ error }),
+            });
+            sendFulfilled = true;
+            return;
+          }
+          await route.continue();
+          sendFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages`
+        && !url.searchParams.has('before'),
+      async route => {
+        try {
+          const reqURL = new URL(route.request().url());
+          if (failDrafts && reqURL.searchParams.get('limit') === '100') {
+            if (!resetMessagesAfterFailDrafts) {
+              resetMessagesAfterFailDrafts = true;
+              const response = await route.fetch();
+              const payload = await response.json();
+              const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+              if (msgs.length > 0 && outageMarker) {
+                msgs[0] = { ...msgs[0], Body: outageMarker };
+              }
+              await route.fulfill({
+                response,
+                json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs },
+              });
+              return;
+            }
+            if (resetDraftsFailuresServed === 0 || outageMarker) {
+              await route.abort();
+              return;
+            }
+          }
+          if (restoreLatestHeld && restoreMarker && reqURL.searchParams.get('limit') === '100') {
+            await route.abort();
+            return;
+          }
+          if (!holdNextRestoreLatest || reqURL.searchParams.get('limit') !== '100') {
+            await route.continue();
+            return;
+          }
+          holdNextRestoreLatest = false;
+          const restoreLatestPromise = new Promise(resolve => {
+            releaseRestoreLatest = resolve;
+          });
+          restoreLatestHeld = true;
+          const response = await route.fetch();
+          const payload = await response.json();
+          await restoreLatestPromise;
+          const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+          if (msgs.length > 0 && restoreMarker) {
+            msgs[0] = { ...msgs[0], Body: restoreMarker };
+          }
+          await route.fulfill({
+            response,
+            json: Array.isArray(payload) ? msgs : { ...payload, messages: msgs },
+          });
+          restoreLatestFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/drafts/send',
+      async route => {
+        try {
+          if (!holdSendDraft) {
+            await route.continue();
+            return;
+          }
+          holdSendDraft = false;
+          sendDraftHeld = true;
+          await new Promise(resolve => {
+            releaseSendDraft = resolve;
+          });
+          currentDrafts = currentDrafts.filter(d => d.DraftID !== 'draft-centered-guard');
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ status: 'sent', message_id: `sent-draft-${Date.now()}` }),
+          });
+          sendDraftFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === `/api/conversations/${encodeURIComponent(pagedConversationID)}/messages-around`,
+      async route => {
+        try {
+          if (!holdAroundRefresh) {
+            await route.continue();
+            return;
+          }
+          holdAroundRefresh = false;
+          const response = await route.fetch();
+          let msgs = await response.json();
+          if (injectMidWindowSync && Array.isArray(msgs)) {
+            injectMidWindowSync = false;
+            const anchorRow = msgs.find(m => String(m.Body || '').includes('Paged message 060')) || msgs[Math.floor(msgs.length / 2)];
+            const baseTS = Number(anchorRow?.TimestampMS || Date.now());
+            const syntheticMidRows = Array.from({ length: 40 }, (_, idx) => ({
+              ...(anchorRow || {}),
+              MessageID: `mid-sync-${Date.now()}-${idx}`,
+              Body: `Mid-window synced message ${idx + 1}`,
+              TimestampMS: baseTS + idx + 1,
+              Reactions: [],
+            }));
+            msgs = [...msgs, ...syntheticMidRows];
+          }
+          aroundRefreshHeld = true;
+          await new Promise(resolve => {
+            releaseAroundRefresh = resolve;
+          });
+          await route.fulfill({ response, json: msgs });
+          aroundRefreshFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // 1. Centered reaction while scrolled near the end pins/shifts the render window for mid-window synced rows instead of jumping back.
+    const searchInput = page.locator('#thread-search-input');
+    await searchInput.fill('Paged message 085');
+    await searchInput.press('Enter');
+    const msg085 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 085' }).first();
+    const msg145 = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 145' }).first();
+    await expect(msg085).toBeVisible();
+    await expect(msg145).toBeVisible();
+    const id145 = await msg145.getAttribute('data-msg-id');
+
+    holdAroundRefresh = true;
+    injectMidWindowSync = true;
+    await msg085.hover();
+    await msg085.locator('.action-react').click();
+    await msg085.locator('.emoji-picker button[data-emoji="👍"]').click();
+    await expect.poll(() => aroundRefreshHeld).toBe(true);
+
+    await msg145.scrollIntoViewIfNeeded();
+    const beforePinAlignment = await measureMessageViewportAlignment(page, id145);
+    expect(beforePinAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+
+    releaseAroundRefresh();
+    await expect.poll(() => aroundRefreshFulfilled).toBe(true);
+    await page.waitForTimeout(150);
+    await expect(msg145).toBeVisible();
+    const afterPinAlignment = await measureMessageViewportAlignment(page, id145);
+    expect(afterPinAlignment).toMatchObject({ found: true, topVisible: true, bottomVisible: true });
+    expect(Math.abs(afterPinAlignment.centerOffsetPx - beforePinAlignment.centerOffsetPx)).toBeLessThanOrEqual(4);
+    const pinStats = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats());
+    expect(pinStats.windowStart).toBeGreaterThan(0);
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Mid-window synced message 40' }).first()).toBeVisible();
+
+    // 2. Drafts fetch failure during centered restore preserves unsaved AI-draft edits until retry succeeds.
+    const draftTextarea = page.locator('.draft-banner[data-draft-id="draft-centered-guard"] .draft-text');
+    const editedGuardBody = `Edited guard draft ${Date.now()}`;
+    await draftTextarea.fill(editedGuardBody);
+    failDrafts = true;
+    resetMessagesAfterFailDrafts = false;
+    resetDraftsFailuresServed = 0;
+    outageMarker = `Outage reset latest ${Date.now()}`;
+    holdNextSend = true;
+    sendHeld = false;
+    sendFulfilled = false;
+    const outageSendBody = `Centered restore during drafts outage ${Date.now()}`;
+    await page.locator('#compose-input').fill(outageSendBody);
+    await page.locator('#compose-input').press('Enter');
+    await expect(searchInput).toHaveValue('');
+    await expect.poll(() => sendHeld).toBe(true);
+    await expect.poll(() => resetDraftsFailuresServed).toBeGreaterThan(0);
+    await expect(page.locator('#messages-area')).toContainText(outageMarker);
+    outageMarker = '';
+    await expect(draftTextarea).toBeVisible({ timeout: 10000 });
+    await expect(draftTextarea).toHaveValue(editedGuardBody);
+    failDrafts = false;
+    releaseHeldSend();
+    await expect.poll(() => sendFulfilled).toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#messages-area')).toContainText(outageSendBody);
+    await expect(draftTextarea).toHaveValue(editedGuardBody);
+
+    // 3. In-flight AI draft Send stays disabled across centered-send redraw until /api/drafts/send completes.
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+    const draftBanner = page.locator('.draft-banner[data-draft-id="draft-centered-guard"]');
+    const draftSendBtn = draftBanner.locator('.draft-send-btn');
+    await expect(draftSendBtn).toBeEnabled();
+
+    holdSendDraft = true;
+    await draftSendBtn.click();
+    await expect.poll(() => sendDraftHeld).toBe(true);
+    await expect(draftSendBtn).toBeDisabled();
+
+    const draftComposeBody = `Composer during in-flight draft ${Date.now()}`;
+    await page.locator('#compose-input').fill(draftComposeBody);
+    await page.locator('#compose-input').press('Enter');
+    await expect(searchInput).toHaveValue('');
+    await expect(draftBanner).toBeVisible();
+    await expect(draftBanner.locator('.draft-send-btn')).toBeDisabled();
+
+    releaseSendDraft();
+    await expect.poll(() => sendDraftFulfilled).toBe(true);
+    await expect(draftBanner).toHaveCount(0);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#messages-area')).toContainText(draftComposeBody);
+
+    // 4. Centered send while platform is reconnecting must not overwrite a mid-restore 501 send error with "Message queued".
+    await searchInput.fill('Paged message 040');
+    await searchInput.press('Enter');
+    await expect(page.locator('#messages-area .msg').filter({ hasText: 'Paged message 040' }).first()).toBeVisible();
+
+    await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+    await page.evaluate(() => {
+      window.__openMessageTestHooks.applyAppStatus({
+        v2_primary: true,
+        connected: true,
+        google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+        whatsapp: { connected: true, paired: true },
+        signal: { connected: true, paired: true },
+        backfill: { running: false },
+      });
+    });
+
+    holdNextRestoreLatest = true;
+    restoreLatestHeld = false;
+    restoreLatestFulfilled = false;
+    restoreMarker = `Restored latest after 501 ${Date.now()}`;
+    nextSendStatus = 501;
+    nextSendError = 'ffmpeg is required to convert animated media';
+    const midRestoreFailBody = `Mid-restore 501 send ${Date.now()}`;
+    await page.locator('#compose-input').fill(midRestoreFailBody);
+    await page.locator('#compose-input').press('Enter');
+    await expect.poll(() => restoreLatestHeld).toBe(true);
+
+    await page.evaluate(() => {
+      window.__openMessageTestHooks.applyAppStatus({
+        v2_primary: true,
+        connected: true,
+        google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+        whatsapp: { connected: true, paired: true },
+        signal: { connected: true, paired: true },
+        backfill: { running: false },
+      });
+    });
+    await expect(page.locator('#thread-feedback')).toContainText("This conversation can't send right now.");
+
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await page.waitForTimeout(50);
+    releaseRestoreLatest();
+    await expect.poll(() => restoreLatestFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText(restoreMarker);
+    restoreMarker = '';
+    restoreLatestHeld = false;
+    const failedMidRestoreMsg = page.locator('#messages-area .msg').filter({ hasText: midRestoreFailBody }).last();
+    await expect(failedMidRestoreMsg).toBeVisible();
+    await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#thread-feedback')).toContainText("This conversation can't send right now.");
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued/i);
+    await failedMidRestoreMsg.hover();
+    await failedMidRestoreMsg.locator('.action-retry-send').click();
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+  } finally {
+    releaseHeldSend();
+    releaseSendDraft();
+    releaseAroundRefresh();
+    releaseRestoreLatest();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('guards paired SMS photo and text queued sends across IDB failures and connected uploads', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let sendRequests = [];
+  let holdNextMediaSend = false;
+  let mediaSendHeld = false;
+  let mediaSendFulfilled = false;
+  let releaseHeldMediaSend = () => {};
+  let injectOutgoingPhoneMessage = null;
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        if (!injectOutgoingPhoneMessage) {
+          await route.continue();
+          return { handled: true };
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        const nextMsgs = [injectOutgoingPhoneMessage, ...msgs];
+        return { response, payload, messages: nextMsgs };
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/send' || url.pathname === '/api/v1/outbox/messages',
+      async route => {
+        try {
+          const payload = route.request().postDataJSON?.() || {};
+          sendRequests.push(payload);
+          await route.continue();
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await page.route(
+      url => url.pathname === '/api/send-media' || url.pathname === '/api/v1/outbox/media',
+      async route => {
+        try {
+          if (holdNextMediaSend) {
+            holdNextMediaSend = false;
+            mediaSendHeld = true;
+            await new Promise(resolve => {
+              releaseHeldMediaSend = resolve;
+            });
+          }
+          await route.continue();
+          mediaSendFulfilled = true;
+        } catch (err) {
+          if (!isRouteTeardownError(page, err)) throw err;
+        }
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    // 1. Reloading offline during IndexedDB attachment write preserves the queued batch, and coming back online holds the paired text instead of sending without the photo.
+    await page.addInitScript(() => {
+      if (sessionStorage.getItem('testForceOffline') === '1') {
+        Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      }
+      if (sessionStorage.getItem('testRejectIDBOpen') === '1') {
+        Object.defineProperty(window.indexedDB, 'open', {
+          configurable: true,
+          value() {
+            const req = {};
+            setTimeout(() => {
+              req.error = new DOMException('IDB open blocked', 'AbortError');
+              if (typeof req.onerror === 'function') req.onerror();
+            }, 0);
+            return req;
+          },
+        });
+      }
+    });
+    await page.evaluate(() => {
+      sessionStorage.setItem('testForceOffline', '1');
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+      Object.defineProperty(IDBObjectStore.prototype, 'put', {
+        configurable: true,
+        value() { return {}; },
+      });
+      Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+        configurable: true,
+        get() { return null; },
+        set() {},
+      });
+    });
+    const reloadCaption = `Reload during IDB write ${Date.now()}`;
+    await page.locator('#file-input').setInputFiles({
+      name: 'reload-pending.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 30, 180, 90),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(reloadCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media') && queue.some(item => item.body === caption);
+      }, reloadCaption))
+      .toBe(true);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media' && item.status === 'pending')
+          && queue.some(item => item.body === caption && item.status === 'pending');
+      }, reloadCaption))
+      .toBe(true);
+
+    sendRequests = [];
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testForceOffline');
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.type === 'media');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'failed' && text && text.status === 'failed');
+      }, reloadCaption))
+      .toBe(true);
+    expect(sendRequests.some(req => req && (req.message === reloadCaption || req.body === reloadCaption))).toBe(false);
+    await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('#messages-area .msg').first()).toBeVisible();
+
+    // 6. A second reload while flush is reading the interrupted photo marks missing_attachment_data and fails the paired text instead of sending alone.
+    await page.evaluate(() => {
+      sessionStorage.setItem('testForceOffline', '1');
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+      window.dispatchEvent(new Event('offline'));
+      Object.defineProperty(IDBObjectStore.prototype, 'put', {
+        configurable: true,
+        value() { return {}; },
+      });
+      Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+        configurable: true,
+        get() { return null; },
+        set() {},
+      });
+    });
+    const secondReloadCaption = `Second reload during IDB read ${Date.now()}`;
+    await page.locator('#file-input').setInputFiles({
+      name: 'second-reload-pending.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 90, 60, 210),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(secondReloadCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media') && queue.some(item => item.body === caption);
+      }, secondReloadCaption))
+      .toBe(true);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.type === 'media' && item.status === 'pending')
+          && queue.some(item => item.body === caption && item.status === 'pending');
+      }, secondReloadCaption))
+      .toBe(true);
+
+    // Come online with IDB get hanging so reload #2 hits while media status is 'sending'.
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testForceOffline');
+      Object.defineProperty(IDBObjectStore.prototype, 'get', {
+        configurable: true,
+        value() { return {}; },
+      });
+      Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.type === 'media' && item.file_name === 'second-reload-pending.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'sending' && text && text.status === 'pending');
+      }, secondReloadCaption))
+      .toBe(true);
+
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.type === 'media' && item.file_name === 'second-reload-pending.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'failed' && media.missing_attachment_data === true && text && text.status === 'failed');
+      }, secondReloadCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === secondReloadCaption || req.body === secondReloadCaption))).toBe(false);
+    await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 3. Startup repair also checks failed photos paired with a pending text and fails the text when IndexedDB read rejects.
+    const failedMediaID = `tmp_failed_media_${Date.now()}`;
+    const failedPairedCaption = `Paired text when IDB rejects ${Date.now()}`;
+    await page.evaluate(({ convID, mediaID, caption }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'failed-idb-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: Date.now(),
+          status: 'failed',
+          last_error: 'Send was interrupted.',
+        },
+        {
+          id: `tmp_paired_text_${Date.now()}`,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: Date.now() + 1,
+          status: 'pending',
+        },
+      ]));
+    }, { convID: pagedConversationID, mediaID: failedMediaID, caption: failedPairedCaption });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(text && text.status === 'failed');
+      }, failedPairedCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === failedPairedCaption || req.body === failedPairedCaption))).toBe(false);
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 3b. Live flush also fails a pending photo and its paired pending text when IndexedDB read rejects.
+    const pendingIDBMediaID = `tmp_pending_idb_media_${Date.now()}`;
+    const pendingIDBPairedCaption = `Pending paired text when IDB rejects ${Date.now()}`;
+    await page.evaluate(({ convID, mediaID, caption }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'pending-idb-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: Date.now(),
+          status: 'pending',
+        },
+        {
+          id: `tmp_pending_idb_text_${Date.now()}`,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: Date.now() + 1,
+          status: 'pending',
+        },
+      ]));
+    }, { convID: pagedConversationID, mediaID: pendingIDBMediaID, caption: pendingIDBPairedCaption });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect
+      .poll(() => page.evaluate((caption) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const media = queue.find(item => item.file_name === 'pending-idb-photo.png');
+        const text = queue.find(item => item.body === caption);
+        return Boolean(media && media.status === 'failed' && text && text.status === 'failed');
+      }, pendingIDBPairedCaption))
+      .toBe(true);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === pendingIDBPairedCaption || req.body === pendingIDBPairedCaption))).toBe(false);
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 3c. Interrupted photo with pending caption and rejected IDB open keeps caption failed with Retry even if identical outgoing text arrives after queue time.
+    const sameTextQueueTime = Date.now();
+    const interruptedPhotoID = `tmp_interrupted_photo_${sameTextQueueTime}`;
+    const interruptedCaptionID = `tmp_interrupted_caption_${sameTextQueueTime}`;
+    const sameCaptionText = `Thanks ${sameTextQueueTime}`;
+    injectOutgoingPhoneMessage = {
+      MessageID: `phone-sent-${sameTextQueueTime}`,
+      ConversationID: pagedConversationID,
+      SenderName: 'Me',
+      Body: sameCaptionText,
+      TimestampMS: sameTextQueueTime + 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      source_platform: 'sms',
+    };
+    await page.evaluate(({ convID, mediaID, captionID, caption, queueTS }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'interrupted-caption-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: queueTS,
+          status: 'sending',
+        },
+        {
+          id: captionID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: queueTS + 1,
+          status: 'pending',
+        },
+      ]));
+    }, {
+      convID: pagedConversationID,
+      mediaID: interruptedPhotoID,
+      captionID: interruptedCaptionID,
+      caption: sameCaptionText,
+      queueTS: sameTextQueueTime,
+    });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-${sameTextQueueTime}"]`)).toBeVisible();
+    await expect
+      .poll(() => page.evaluate((captionID) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        const captionItem = queue.find(item => item.id === captionID);
+        return Boolean(captionItem && captionItem.status === 'failed' && captionItem.failed_without_send === true);
+      }, interruptedCaptionID))
+      .toBe(true);
+    const failedCaptionEl = page.locator(`#messages-area .msg[data-msg-id="${interruptedCaptionID}"]`);
+    await expect(failedCaptionEl).toBeVisible();
+    await expect(failedCaptionEl.locator('.msg-retry-send')).toBeVisible();
+    await expect(failedCaptionEl.locator('.msg-retry-send')).toHaveText('Retry');
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === sameCaptionText || req.body === sameCaptionText))).toBe(false);
+    injectOutgoingPhoneMessage = null;
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
+    // 4. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
+    await openConversation(page, 'Paged Thread');
+    const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
+    holdNextMediaSend = true;
+    mediaSendHeld = false;
+    mediaSendFulfilled = false;
+    await page.locator('#file-input').setInputFiles({
+      name: 'connected-sms-photo.png',
+      mimeType: 'image/png',
+      buffer: solidPngBuffer(4, 4, 200, 120, 40),
+    });
+    await expect(page.locator('#attach-preview')).toHaveClass(/active/);
+    await page.locator('#compose-input').fill(onlineNonCenteredCaption);
+    await page.locator('#compose-input').press('Enter');
+    await expect.poll(() => mediaSendHeld).toBe(true);
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
+    releaseHeldMediaSend();
+    await expect.poll(() => mediaSendFulfilled).toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+      .toBe(0);
+    await expect(page.locator('#thread-feedback')).not.toContainText(/queued|reconnect/i);
+  } finally {
+    releaseHeldMediaSend();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('reply jump landing at bottom keeps following new messages after anchor expires', async ({ page, request }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  const deliveredID = `e2e-bottom-follow-${Date.now()}`;
+  const deliveredBody = `Bottom reply jump follow-up ${Date.now()}`;
+  let deliverNewMessage = false;
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        if (msgs.length >= 2) {
+          const targetID = String(msgs[1].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            MediaID: '',
+            MimeType: '',
+            ReplyToID: targetID,
+            Body: 'Reply targeting message right near bottom',
+          };
+          if (deliverNewMessage) {
+            msgs.unshift({
+              MessageID: deliveredID,
+              ConversationID: pagedConversationID,
+              SenderName: 'Pat Page',
+              SenderNumber: '+15550001111',
+              Body: deliveredBody,
+              TimestampMS: Number(msgs[0].TimestampMS || Date.now()) + 1000,
+              Status: 'INCOMING_COMPLETE',
+              IsFromMe: false,
+              source_platform: 'sms',
+            });
+          }
+        }
+        return { response, payload, messages: msgs };
+      },
+    );
+
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+
+    const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+    await expect(replyPreview).toBeVisible();
+    await replyPreview.click();
+
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeLessThanOrEqual(2);
+
+    // Wait past the 3s jump anchor, shrink the viewport height by 100px, then deliver a new message and verify it stays visible.
+    await page.waitForTimeout(3100);
+    const prevViewport = page.viewportSize() || { width: 1280, height: 720 };
+    await page.setViewportSize({ width: prevViewport.width, height: Math.max(360, prevViewport.height - 100) });
+    await page.waitForTimeout(150);
+    deliverNewMessage = true;
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
+
+    await expect(page.locator('#messages-area')).toContainText(deliveredBody, { timeout: 10000 });
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+});
+
+test('reply jump bottom-follow across poll spanning anchor expiry respects later-jump and user-scroll guards', async ({ page }) => {
+  const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
+  let incomingMessage = null;
+  let holdNextPoll = false;
+  let pollHeld = false;
+  let pollFulfilled = false;
+  let releaseHeldPoll = () => {};
+
+  try {
+    await interceptConversationMessages(
+      page,
+      pagedConversationID,
+      async ({ route }) => {
+        if (pollHeld && !pollFulfilled) {
+          await route.abort();
+          return { handled: true };
+        }
+        let isHeldPoll = false;
+        let heldPollPromise = null;
+        if (holdNextPoll) {
+          holdNextPoll = false;
+          heldPollPromise = new Promise(resolve => {
+            releaseHeldPoll = resolve;
+          });
+          pollHeld = true;
+          isHeldPoll = true;
+        }
+        const response = await route.fetch();
+        const payload = await response.json();
+        const msgs = Array.isArray(payload) ? payload : (payload.messages || []);
+        if (msgs.length >= 2) {
+          const targetID = String(msgs[1].MessageID || '');
+          msgs[0] = {
+            ...msgs[0],
+            MediaID: '',
+            MimeType: '',
+            ReplyToID: targetID,
+            Body: 'Reply targeting message right near bottom',
+          };
+        }
+        if (isHeldPoll) {
+          await heldPollPromise;
+        }
+        const finalMsgs = incomingMessage ? [incomingMessage, ...msgs] : msgs;
+        if (isHeldPoll) {
+          await route.fulfill({ response, json: Array.isArray(payload) ? finalMsgs : { ...payload, messages: finalMsgs } });
+          pollFulfilled = true;
+          return { handled: true };
+        }
+        return { response, payload, messages: finalMsgs };
+      },
+    );
+
+    const startHeldPollDuringBottomJump = async (tag) => {
+      incomingMessage = null;
+      pollHeld = false;
+      pollFulfilled = false;
+      await openConversation(page, 'Paged Thread');
+      await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+      const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
+      await expect(replyPreview).toBeVisible();
+      await replyPreview.click();
+      await expect
+        .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+        .toBeLessThanOrEqual(2);
+
+      holdNextPoll = true;
+      await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+      await expect.poll(() => pollHeld).toBe(true);
+
+      incomingMessage = {
+        MessageID: `e2e-span-expiry-${tag}-${Date.now()}`,
+        ConversationID: pagedConversationID,
+        SenderName: 'Pat Page',
+        SenderNumber: '+15550001111',
+        Body: Array.from({ length: 6 }, (_, idx) => `Tall spanning expiry ${tag} line ${idx + 1}`).join('\n'),
+        TimestampMS: Date.now() + 1000,
+        Status: 'INCOMING_COMPLETE',
+        IsFromMe: false,
+        source_platform: 'sms',
+      };
+    };
+
+    // 1. Held incoming-message poll started while bottom-landing anchor is active and released after expiry keeps following bottom.
+    await startHeldPollDuringBottomJump('follow');
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry follow line 6');
+    await expectLastMessageVisible(page);
+    await expectThreadNearBottom(page);
+
+    // 2. Later jump while the poll is in flight blocks bottom follow after expiry.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollDuringBottomJump('later-jump');
+    const laterTarget = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 090' }).first();
+    const laterTargetID = await laterTarget.getAttribute('data-msg-id');
+    expect(laterTargetID).toBeTruthy();
+    await page.evaluate((id) => window.scrollToMessage(id), laterTargetID);
+    await expect
+      .poll(async () => (await measureMessageViewportAlignment(page, laterTargetID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
+      .toBeLessThanOrEqual(4);
+    const beforeLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry later-jump line 6');
+    await page.waitForTimeout(150);
+    const afterLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
+    expect(Math.abs(afterLaterJump.scrollTop - beforeLaterJump.scrollTop)).toBeLessThanOrEqual(4);
+
+    // 3. User scroll intent while the poll is in flight blocks bottom follow after expiry.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await startHeldPollDuringBottomJump('user-scroll');
+    await page.locator('#messages-area').hover();
+    await page.mouse.wheel(0, -400);
+    await expect
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeGreaterThan(120);
+    const beforeUserScrollTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
+    await page.waitForTimeout(3100);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry user-scroll line 6');
+    await page.waitForTimeout(150);
+    const afterUserScroll = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterUserScroll.scrollTop - beforeUserScrollTop)).toBeLessThanOrEqual(4);
+    expect(afterUserScroll.distanceFromBottom).toBeGreaterThan(120);
+  } finally {
+    releaseHeldPoll();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
