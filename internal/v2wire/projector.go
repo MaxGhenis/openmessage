@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -301,8 +302,19 @@ func (p *Projector) projectMessageRow(
 		if !res.NotifyEvents {
 			return nil
 		}
-	} else if err := p.Legacy.RecordOutgoingMessage(legacyMessage, ""); err != nil {
-		return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+	} else {
+		var editedAtMS int64
+		var fallbackUpdatedAtMS int64
+		if message.State == sqlite.MessageStateEdited {
+			if message.EditAcceptedAtMS != nil && *message.EditAcceptedAtMS > 0 {
+				editedAtMS = *message.EditAcceptedAtMS
+			} else if message.UpdatedAtMS > 0 {
+				fallbackUpdatedAtMS = message.UpdatedAtMS
+			}
+		}
+		if err := p.Legacy.RecordOutgoingMessageWithEditFallback(legacyMessage, "", editedAtMS, fallbackUpdatedAtMS); err != nil {
+			return fmt.Errorf("project confirmed outbox item %q into legacy store: %w", row.OutboxID, err)
+		}
 	}
 	if p.Events != nil {
 		p.Events.PublishMessages(row.ConversationID)
@@ -340,6 +352,9 @@ func legacyProjection(row sqlite.PendingRow, message sqlite.Message) (*db.Messag
 		if resultRemoteID == "" {
 			return nil, fmt.Errorf("project confirmed outbox item %q: Signal remote id is missing", row.OutboxID)
 		}
+		if ts, ok := parseSignalTimestamp(resultRemoteID); ok {
+			projected.TimestampMS = ts
+		}
 		projected.MessageID = "signal:" + resultRemoteID
 		projected.Status = "sent"
 		projected.SourcePlatform = "signal"
@@ -373,6 +388,23 @@ func legacyReplyID(accountID string, replyToRemoteID *string) string {
 		}
 	}
 	return remoteID
+}
+
+func parseSignalTimestamp(remoteID string) (int64, bool) {
+	remoteID = strings.TrimSpace(remoteID)
+	if remoteID == "" {
+		return 0, false
+	}
+	for _, r := range remoteID {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	ts, err := strconv.ParseInt(remoteID, 10, 64)
+	if err != nil || ts <= 0 {
+		return 0, false
+	}
+	return ts, true
 }
 
 func (c *projectorCursor) alreadyProcessed(row sqlite.PendingRow) bool {

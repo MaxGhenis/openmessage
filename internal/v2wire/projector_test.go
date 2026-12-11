@@ -75,9 +75,13 @@ func TestProjectorGoldensAndEchoReconciliation(t *testing.T) {
 				},
 			)
 
+			wantTimestamp := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTimestamp = 1700000000123
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "projected body", TimestampMS: confirmedAtMS,
+				Body: "projected body", TimestampMS: wantTimestamp,
 				Status: test.status, IsFromMe: true, ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
 			}
@@ -190,9 +194,13 @@ func TestProjectorMediaUsesV2BlobAcrossPlatforms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetMessageByID(): %v", err)
 			}
+			wantTimestamp := confirmedAtMS
+			if test.accountID == signalAccountID {
+				wantTimestamp = 1700000000456
+			}
 			want := &db.Message{
 				MessageID: test.messageID, ConversationID: test.conversationID,
-				Body: "media caption", TimestampMS: confirmedAtMS,
+				Body: "media caption", TimestampMS: wantTimestamp,
 				Status: test.status, IsFromMe: true,
 				MediaID: "v2blob:" + blobHash, MimeType: "image/jpeg", ReplyToID: test.replyLegacyID,
 				SourcePlatform: test.sourcePlatform, SourceID: test.sourceID,
@@ -387,6 +395,208 @@ func TestProjectorRunValidatesDependenciesAndAllowsNilEvents(t *testing.T) {
 	}
 	if err := projector.Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run(canceled, nil events) error = %v, want context.Canceled", err)
+	}
+}
+
+func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convoID = "signal:+15551230000"
+	const sentTS = int64(1700000950123)
+	seedLegacyConversation(t, legacy, convoID, "signal", false)
+	if _, _, err := MirrorConversation(legacy, v2, convoID); err != nil {
+		t.Fatalf("MirrorConversation(): %v", err)
+	}
+
+	clock := &projectorTestClock{now: time.UnixMilli(sentTS)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-edit-ts", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-edit-ts", RequestID: "req-edit-ts",
+			RemoteID: "1700000950123", Body: "B",
+		},
+	)
+
+	const tsC1 = sentTS + 500
+	const tsD = sentTS + 1000
+	const tsC2 = sentTS + 1500
+	for _, edit := range []struct {
+		expected string
+		next     string
+		at       int64
+	}{
+		{expected: "B", next: "C", at: tsC1},
+		{expected: "C", next: "D", at: tsD},
+		{expected: "D", next: "C", at: tsC2},
+	} {
+		repo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(edit.at) })
+		if err != nil {
+			t.Fatalf("NewMessageRepository: %v", err)
+		}
+		if err := repo.ApplyOutboundEditWithAcceptedAt(context.Background(), signalAccountID, convoID, "local-edit-ts", edit.expected, edit.next, edit.at); err != nil {
+			t.Fatalf("ApplyOutboundEditWithAcceptedAt(%s->%s): %v", edit.expected, edit.next, err)
+		}
+	}
+
+	// Pre-upgrade v2 edit stamped only with skewed local completion time (edit_accepted_at_ms IS NULL)
+	// must project editedAtMS=0 so a newer linked-device edit with an earlier timestamp still applies.
+	const sentTSPre = sentTS + 10000
+	const tsPreLocalAhead = sentTSPre + 5000
+	const tsLinkedNewer = sentTSPre + 1000
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-edit", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-edit", RequestID: "req-pre-upgrade-edit",
+			RemoteID: fmt.Sprintf("%d", sentTSPre), Body: "A",
+		},
+	)
+	preRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreLocalAhead) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(pre-upgrade): %v", err)
+	}
+	if err := preRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-edit", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(pre-upgrade): %v", err)
+	}
+
+	projector := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Logger: zerolog.Nop(), Now: clock.Now}
+	cursor := newProjectorCursor(sentTS - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(): %v", err)
+	}
+
+	canonID := fmt.Sprintf("signal:%d", sentTS)
+	got, err := legacy.GetMessageByID(canonID)
+	if err != nil || got == nil || got.Body != "C" || !got.Edited {
+		t.Fatalf("projected legacy row = %+v, %v; want body=C edited=true", got, err)
+	}
+	// Earlier WAL replay at tsC1 (< tsC2) must be rejected because Projector persisted tsC2.
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTS,
+		Body: "D", EditedAtMS: tsC1, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(stale): %v", err)
+	}
+	afterStale, _ := legacy.GetMessageByID(canonID)
+	if afterStale == nil || afterStale.Body != "C" {
+		t.Fatalf("projected row overwritten by stale edit = %+v, want C", afterStale)
+	}
+
+	// Pre-upgrade v2 edit forwarded editedAtMS=0, so linked-device edit C at tsLinkedNewer < tsPreLocalAhead applies.
+	preCanonID := fmt.Sprintf("signal:%d", sentTSPre)
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSPre,
+		Body: "C", EditedAtMS: tsLinkedNewer, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(newer linked after pre-upgrade v2): %v", err)
+	}
+	afterLinked, _ := legacy.GetMessageByID(preCanonID)
+	if afterLinked == nil || afterLinked.Body != "C" || !afterLinked.Edited {
+		t.Fatalf("pre-upgrade v2 edited row after newer linked edit = %+v, want C", afterLinked)
+	}
+
+	// On restart within 24h, replaying a pre-upgrade v2 edit (EditAcceptedAtMS == nil) must NOT
+	// overwrite a stored linked-device edit newer than the v2 row's UpdatedAtMS.
+	const sentTSReplay = sentTS + 20000
+	const tsPreV2Update = sentTSReplay + 500
+	const tsLinkedAfterV2 = sentTSReplay + 1000
+	clock.now = time.UnixMilli(sentTSReplay)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-replay", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-replay", RequestID: "req-pre-upgrade-replay",
+			RemoteID: fmt.Sprintf("%d", sentTSReplay), Body: "A",
+		},
+	)
+	replayRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreV2Update) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(replay): %v", err)
+	}
+	if err := replayRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-replay", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(replay): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(initial replay seed): %v", err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplay,
+		Body: "C", EditedAtMS: tsLinkedAfterV2, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(linked after pre-upgrade v2): %v", err)
+	}
+	restartCursor := newProjectorCursor(sentTSReplay - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(restart replay): %v", err)
+	}
+	if restartCursor.processedCountAt(sentTSReplay) != 1 {
+		t.Fatalf("restart replay processed count at %d = %d, want 1", sentTSReplay, restartCursor.processedCountAt(sentTSReplay))
+	}
+	replayCanonID := fmt.Sprintf("signal:%d", sentTSReplay)
+	afterRestart, _ := legacy.GetMessageByID(replayCanonID)
+	if afterRestart == nil || afterRestart.Body != "C" || !afterRestart.Edited {
+		t.Fatalf("pre-upgrade v2 replay overwrote newer linked edit = %+v, want C", afterRestart)
+	}
+	if st, err := legacy.GetSignalSyncState(replayCanonID); err != nil || st.LiveEditedAtMS != tsLinkedAfterV2 {
+		t.Fatalf("sync state after restart replay = (%+v, %v), want LiveEditedAtMS=%d", st, err, tsLinkedAfterV2)
+	}
+
+	// When the local computer clock ran ahead of Signal's server clock, a replayed pre-upgrade
+	// v2 edit (editedAtMS=0) may overwrite C with B; it must clear LiveEditedAtMS so WAL/live
+	// replay of C at tsLinkedEarlier still restores C.
+	const sentTSReplayAhead = sentTS + 30000
+	const tsPreAheadUpdate = sentTSReplayAhead + 5000
+	const tsLinkedEarlier = sentTSReplayAhead + 1000
+	clock.now = time.UnixMilli(sentTSReplayAhead)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-ahead", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-ahead", RequestID: "req-pre-upgrade-ahead",
+			RemoteID: fmt.Sprintf("%d", sentTSReplayAhead), Body: "A",
+		},
+	)
+	aheadRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreAheadUpdate) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(ahead): %v", err)
+	}
+	if err := aheadRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-ahead", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(ahead): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(initial ahead seed): %v", err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplayAhead,
+		Body: "C", EditedAtMS: tsLinkedEarlier, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(linked earlier clock): %v", err)
+	}
+	restartAheadCursor := newProjectorCursor(sentTSReplayAhead - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartAheadCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(restart ahead replay): %v", err)
+	}
+	if restartAheadCursor.processedCountAt(sentTSReplayAhead) != 1 {
+		t.Fatalf("restart ahead replay processed count at %d = %d, want 1", sentTSReplayAhead, restartAheadCursor.processedCountAt(sentTSReplayAhead))
+	}
+	aheadCanonID := fmt.Sprintf("signal:%d", sentTSReplayAhead)
+	if st, err := legacy.GetSignalSyncState(aheadCanonID); err != nil || st.LiveEditedAtMS != 0 {
+		t.Fatalf("sync state after ahead overwrite = (%+v, %v), want LiveEditedAtMS=0", st, err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplayAhead,
+		Body: "C", EditedAtMS: tsLinkedEarlier, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(replay C after ahead overwrite): %v", err)
+	}
+	restoredC, _ := legacy.GetMessageByID(aheadCanonID)
+	if restoredC == nil || restoredC.Body != "C" || !restoredC.Edited {
+		t.Fatalf("after replay C = %+v, want C restored", restoredC)
+	}
+	if st, err := legacy.GetSignalSyncState(aheadCanonID); err != nil || st.LiveEditedAtMS != tsLinkedEarlier {
+		t.Fatalf("sync state after replay C = (%+v, %v), want LiveEditedAtMS=%d", st, err, tsLinkedEarlier)
 	}
 }
 

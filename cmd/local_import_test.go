@@ -232,3 +232,26 @@ func TestIMessageSyncScheduler(t *testing.T) {
 		t.Fatal("sync at fullInterval boundary must run periodic full pass")
 	}
 }
+
+func TestLocalImportRunnerPublishesOnMessagesUpdatedOnly(t *testing.T) {
+	var publishes int
+	runner := &localImportRunner{
+		policy:        app.ParseLocalImportPolicy(""),
+		logger:        zerolog.Nop(),
+		signalAccount: func() (string, bool) { return "+15550100100", true },
+		importSignalIncremental: func(account string) (*importer.ImportResult, error) {
+			return &importer.ImportResult{MessagesDuplicate: 1, MessagesUpdated: 1}, nil
+		},
+		importSignalFull: func(account string) (*importer.ImportResult, error) {
+			return &importer.ImportResult{MessagesDuplicate: 1, MessagesUpdated: 1}, nil
+		},
+		publish: func() { publishes++ },
+	}
+
+	runner.safeSyncIncremental()
+	runner.safeSyncSignalFull()
+
+	if publishes != 2 {
+		t.Fatalf("publish calls = %d, want 2 when metadata-only updates occur", publishes)
+	}
+}

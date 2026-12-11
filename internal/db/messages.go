@@ -213,7 +213,11 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			mentions_me=excluded.mentions_me,
 			media_id=CASE WHEN excluded.media_id != '' THEN excluded.media_id ELSE messages.media_id END,
 			mime_type=CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE messages.mime_type END,
-			decryption_key=CASE WHEN excluded.decryption_key != '' THEN excluded.decryption_key ELSE messages.decryption_key END,
+			decryption_key=CASE
+				WHEN excluded.media_id LIKE 'signallocal:%' AND excluded.media_id != messages.media_id THEN excluded.decryption_key
+				WHEN excluded.decryption_key != '' THEN excluded.decryption_key
+				ELSE messages.decryption_key
+			END,
 			reactions=CASE WHEN excluded.reactions != '' THEN excluded.reactions ELSE messages.reactions END,
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
@@ -260,6 +264,13 @@ func (s *Store) UpdateMessageReactions(messageID, reactions string) error {
 // EditMessage updates an existing message's body, marks it edited, and keeps
 // the FTS index in sync.
 func (s *Store) EditMessage(messageID, body string) error {
+	return s.EditMessageWithTimestamp(messageID, body, 0)
+}
+
+// EditMessageWithTimestamp updates an existing message's body, marks it
+// edited, and records Signal sync state using editedAtMS when positive (or
+// local wall time as a fallback).
+func (s *Store) EditMessageWithTimestamp(messageID, body string, editedAtMS int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -269,6 +280,56 @@ func (s *Store) EditMessage(messageID, body string) error {
 	if err := s.withSearchIndexSyncTx(tx, messageID, func(existed bool) (bool, error) {
 		if !existed {
 			return false, ErrMessageNotFound
+		}
+		var prevBody string
+		var prevEditedInt int
+		var sourcePlatform string
+		if err := tx.QueryRow(`SELECT body, edited, source_platform FROM messages WHERE message_id = ?`, messageID).Scan(&prevBody, &prevEditedInt, &sourcePlatform); err != nil {
+			return false, err
+		}
+		if sourcePlatform == "signal" {
+			st, err := getSignalSyncStateTx(tx, messageID)
+			if err != nil {
+				return false, err
+			}
+			staleSignalEdit := editedAtMS > 0 && st.LiveEditedAtMS > 0 && editedAtMS < st.LiveEditedAtMS
+			if staleSignalEdit {
+				if prevEditedInt == 0 {
+					if _, err := tx.Exec(`UPDATE messages SET edited = 1 WHERE message_id = ?`, messageID); err != nil {
+						return false, err
+					}
+				}
+				st.EditCount++
+			} else {
+				if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
+					return false, err
+				}
+				alreadyCounted := (prevEditedInt != 0 || st.EditCount > 0 || st.LiveEditedAtMS > 0) &&
+					strings.TrimSpace(prevBody) == strings.TrimSpace(body)
+				if !alreadyCounted {
+					st.EditCount++
+				}
+				if editedAtMS > 0 {
+					if editedAtMS > st.LiveEditedAtMS {
+						st.LiveEditedAtMS = editedAtMS
+					}
+				} else {
+					editedAt := time.Now().UnixMilli()
+					if editedAt <= st.LiveEditedAtMS {
+						editedAt = st.LiveEditedAtMS + 1
+					}
+					st.LiveEditedAtMS = editedAt
+				}
+				st.BodySynthesized = false
+				st.BodySynthesizedKnown = true
+			}
+			if _, ok := parseSignalTimestampMessageID(messageID); ok {
+				st.SentAtVerified = true
+			}
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		if _, err := tx.Exec(`UPDATE messages SET body = ?, edited = 1 WHERE message_id = ?`, body, messageID); err != nil {
 			return false, err
@@ -295,6 +356,7 @@ type PlatformEditParams struct {
 	WindowExpiredErr      error
 	ResolveRemoteID       func(*Message) (string, bool)
 	SendEdit              func(target *Message, remoteID, newBody string) error
+	SendEditWithTimestamp func(target *Message, remoteID, newBody string) (int64, error)
 	OnMessagesChange      func(string)
 	OnConversationsChange func()
 }
@@ -345,14 +407,26 @@ func (s *Store) EditPlatformMessage(params PlatformEditParams) (*Message, error)
 		return nil, params.WindowExpiredErr
 	}
 
-	if err := params.SendEdit(target, remoteID, newBody); err != nil {
-		return nil, err
+	var editedAtMS int64
+	if params.SendEditWithTimestamp != nil {
+		editedAtMS, err = params.SendEditWithTimestamp(target, remoteID, newBody)
+		if err != nil {
+			return nil, err
+		}
+	} else if params.SendEdit != nil {
+		if err := params.SendEdit(target, remoteID, newBody); err != nil {
+			return nil, err
+		}
 	}
-	if err := s.EditMessage(target.MessageID, newBody); err != nil {
+	if err := s.EditMessageWithTimestamp(target.MessageID, newBody, editedAtMS); err != nil {
 		return nil, fmt.Errorf("store %s edit: %w", params.Platform, err)
 	}
-	target.Body = newBody
-	target.Edited = true
+	if updatedTarget, loadErr := s.GetMessageByID(target.MessageID); loadErr == nil && updatedTarget != nil {
+		target = updatedTarget
+	} else {
+		target.Body = newBody
+		target.Edited = true
+	}
 	if params.OnMessagesChange != nil {
 		params.OnMessagesChange(target.ConversationID)
 	}
@@ -367,16 +441,66 @@ func (s *Store) RecordOutgoingMessage(m *Message, deleteDraftID string) error {
 	return err
 }
 
+// RecordOutgoingMessageWithEditTimestamp records an outgoing message in the
+// legacy store while preserving Signal sync/edit provenance and associating an
+// explicit edit timestamp when projected from a v2-edited message.
+func (s *Store) RecordOutgoingMessageWithEditTimestamp(m *Message, deleteDraftID string, editedAtMS int64) error {
+	_, err := s.recordOutgoingMessage(m, "", deleteDraftID, editedAtMS, 0)
+	return err
+}
+
+// RecordOutgoingMessageWithEditFallback behaves like
+// RecordOutgoingMessageWithEditTimestamp while using fallbackUpdatedAtMS (when
+// editedAtMS is zero) solely to avoid overwriting newer stored edits during
+// replay, without persisting fallbackUpdatedAtMS as a Signal edit timestamp.
+func (s *Store) RecordOutgoingMessageWithEditFallback(m *Message, deleteDraftID string, editedAtMS, fallbackUpdatedAtMS int64) error {
+	_, err := s.recordOutgoingMessage(m, "", deleteDraftID, editedAtMS, fallbackUpdatedAtMS)
+	return err
+}
+
 // RecordOutgoingMessageForWireTmpID persists m (or skips inserting a stale
 // OUTGOING_SENDING placeholder if its canonical Google echo already arrived out
 // of order — either reconciled under wireTmpID/local_message_id or matching as
 // an unclaimed post-dispatch canonical echo) and returns the effective
 // message_id.
 func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteDraftID string) (string, error) {
+	return s.recordOutgoingMessage(m, wireTmpID, deleteDraftID, 0, 0)
+}
+
+func isV2SignalEditStale(editedAtMS, fallbackUpdatedAtMS, liveEditedAtMS int64) bool {
+	if liveEditedAtMS <= 0 {
+		return false
+	}
+	if editedAtMS > 0 {
+		return editedAtMS <= liveEditedAtMS
+	}
+	return fallbackUpdatedAtMS > 0 && liveEditedAtMS > fallbackUpdatedAtMS
+}
+
+func reconcileExistingSignalCanonicalTx(tx *sql.Tx, m, existing *Message, editedAtMS, fallbackUpdatedAtMS int64) (existed bool, state *SignalSyncState, stale, applied bool, err error) {
+	if existing == nil {
+		return false, nil, false, false, nil
+	}
+	state, err = getSignalSyncStateTx(tx, existing.MessageID)
+	if err != nil {
+		return false, nil, false, false, err
+	}
+	stale = m.Edited && isV2SignalEditStale(editedAtMS, fallbackUpdatedAtMS, state.LiveEditedAtMS)
+	if stale && strings.TrimSpace(existing.Body) != "" {
+		m.Body = existing.Body
+	} else {
+		applied = m.Edited && strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(m.Body)
+	}
+	preserveSignalCanonicalFieldsFromExisting(m, existing, state, func(id string) bool {
+		return signalMessageExistsTx(tx, id)
+	})
+	return true, state, stale, applied, nil
+}
+
+func (s *Store) recordOutgoingMessage(m *Message, wireTmpID, deleteDraftID string, editedAtMS, fallbackUpdatedAtMS int64) (string, error) {
 	if m == nil {
 		return "", errors.New("record outgoing message: nil message")
 	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -410,10 +534,107 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 		}
 	}
 
+	canonicalSignalSentTS := int64(0)
+	canonicalTargetExisted := false
+	var canonicalExistingState *SignalSyncState
+	v2EditedApplied := false
+	v2EditStale := false
+	if m != nil && m.SourcePlatform == "signal" && m.IsFromMe {
+		if replyID := strings.TrimSpace(m.ReplyToID); replyID != "" && !signalMessageExistsTx(tx, replyID) {
+			if resolvedID, err := resolveSignalFoldedIDTx(tx, replyID); err != nil {
+				return "", err
+			} else if resolvedID != "" && signalMessageExistsTx(tx, resolvedID) {
+				m.ReplyToID = resolvedID
+			}
+		}
+		if ts, ok := parseSignalTimestampMessageID(m.MessageID); ok {
+			m.TimestampMS = ts
+			if existing, err := getMessageByIDQuery(tx, m.MessageID); err != nil {
+				return "", err
+			} else if existing != nil && existing.ConversationID != "" && existing.ConversationID != m.ConversationID {
+				scopedID, err := resolveMultiRecipientSignalTargetIDTx(tx, m.ConversationID, ts)
+				if err != nil {
+					return "", err
+				}
+				m.MessageID = scopedID
+				m.SourceID = strings.TrimPrefix(scopedID, "signal:")
+				canonicalSignalSentTS = ts
+				if existingScoped, err := getMessageByIDQuery(tx, scopedID); err != nil {
+					return "", err
+				} else {
+					canonicalTargetExisted, canonicalExistingState, v2EditStale, v2EditedApplied, err = reconcileExistingSignalCanonicalTx(tx, m, existingScoped, editedAtMS, fallbackUpdatedAtMS)
+					if err != nil {
+						return "", err
+					}
+				}
+			} else {
+				canonicalSignalSentTS = ts
+				canonicalTargetExisted, canonicalExistingState, v2EditStale, v2EditedApplied, err = reconcileExistingSignalCanonicalTx(tx, m, existing, editedAtMS, fallbackUpdatedAtMS)
+				if err != nil {
+					return "", err
+				}
+				foldCanonState := canonicalExistingState
+				if m.Edited && editedAtMS > 0 && !v2EditStale {
+					foldCanonState = cloneSignalSyncState(canonicalExistingState, m.MessageID)
+					if foldCanonState.EditCount == 0 {
+						foldCanonState.EditCount = 1
+					}
+					if editedAtMS > foldCanonState.LiveEditedAtMS {
+						foldCanonState.LiveEditedAtMS = editedAtMS
+					}
+				}
+				if err := s.foldLocalSignalIntoCanonicalTx(tx, m, ts, foldCanonState); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	if err := persistMessageTranscriptIfNonEmptyTx(tx, m); err != nil {
+		return "", err
+	}
+	if canonicalSignalSentTS > 0 {
+		st, err := getSignalSyncStateTx(tx, m.MessageID)
+		if err != nil {
+			return "", err
+		}
+		needSave := !st.SentAtVerified
+		st.SentAtVerified = true
+		if m.Edited && !v2EditStale && (v2EditedApplied || !canonicalTargetExisted || (editedAtMS > 0 && editedAtMS > st.LiveEditedAtMS)) {
+			if v2EditedApplied || !canonicalTargetExisted {
+				st.EditCount++
+			} else if st.EditCount == 0 {
+				st.EditCount = 1
+			}
+			if editedAtMS > st.LiveEditedAtMS {
+				st.LiveEditedAtMS = editedAtMS
+			} else if editedAtMS == 0 && v2EditedApplied && st.LiveEditedAtMS > 0 {
+				// A pre-upgrade v2 edit carries no Signal edit timestamp; if
+				// clock skew caused it to overwrite a newer body, clear the
+				// stored Signal edit time so live/WAL replay can restore it.
+				st.LiveEditedAtMS = 0
+			}
+			st.BodySynthesized = false
+			st.BodySynthesizedKnown = true
+			needSave = true
+		}
+		if !st.BodySynthesizedKnown && strings.TrimSpace(m.MediaID) == "" && strings.TrimSpace(m.MimeType) == "" && strings.TrimSpace(m.Body) != "" {
+			st.BodySynthesized = false
+			st.BodySynthesizedKnown = true
+			needSave = true
+		}
+		if needSave {
+			if err := upsertSignalSyncStateTx(tx, st); err != nil {
+				return "", err
+			}
+		}
+	}
+	if _, err := tx.Exec(
+		`UPDATE conversations SET last_message_ts = CASE WHEN ? > last_message_ts THEN ? ELSE last_message_ts END WHERE conversation_id = ?`,
+		m.TimestampMS, m.TimestampMS, m.ConversationID,
+	); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {
@@ -606,7 +827,19 @@ func ParseDayBound(s string, endOfDay bool) (int64, error) {
 }
 
 func (s *Store) GetMessageByID(messageID string) (*Message, error) {
-	row := s.db.QueryRow(`
+	return getMessageByIDQuery(s.db, messageID)
+}
+
+type messageQueryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+type messageExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func getMessageByIDQuery(q messageQueryRower, messageID string) (*Message, error) {
+	row := q.QueryRow(`
 		SELECT `+messageColumns+`
 		FROM messages WHERE message_id = ?
 	`, messageID)
@@ -1276,6 +1509,12 @@ func (s *Store) deleteMessages(tx *sql.Tx, where string, args ...any) (sql.Resul
 			}
 		}
 		scrubLegacyFTSByWhereTx(tx, where, args...)
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_sync_state WHERE message_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM signal_folded_ids WHERE canonical_id IN (SELECT message_id FROM messages WHERE `+where+`)`, args...); err != nil {
+		return nil, err
 	}
 	res, err := tx.Exec(`DELETE FROM messages WHERE `+where, args...)
 	if err != nil {
