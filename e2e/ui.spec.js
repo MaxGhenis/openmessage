@@ -3970,7 +3970,7 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
       backfill: { running: false },
     };
     const flap = JSON.parse(JSON.stringify(base)); flap.signal.connected = false; // bridge crash; paired stays
-    const gDown = JSON.parse(JSON.stringify(base)); gDown.google.connected = false; gDown.connected = false;
+    const gDown = { ...base, connected: false, google: { ...base.google, connected: false, needs_repair: true } };
 
     H.applyAppStatus(base);
     const sig0 = H.lastStatusRenderSig(); const banner0 = banner();
@@ -3982,6 +3982,53 @@ test('status flap from a flapping bridge does not re-render the main UI', async 
   });
   expect(r.flapStable).toBe(true);   // Signal flapping must not churn the banner
   expect(r.realChanged).toBe(true);  // a genuine Google disconnect still renders
+});
+
+test('a brief Google reconnect keeps the inbox stable and a sustained outage shows guidance', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#empty-state-title')).toBeVisible();
+  await page.clock.install();
+  const healthy = { connected: true, paired: true };
+  const disconnected = { connected: false, paired: true };
+  const refreshing = { ...disconnected, auth_expired: true, reconnecting: true };
+  const applyGoogle = google => page.evaluate(google => {
+    window.__openMessageTestHooks.applyAppStatus({ connected: google.connected, google });
+  }, google);
+  const banner = page.locator('#connection-banner');
+  const emptyTitle = page.locator('#empty-state-title');
+
+  await applyGoogle(healthy);
+  const initialTitle = await emptyTitle.textContent();
+  await applyGoogle(disconnected);
+  await expect(banner).toBeHidden();
+  await expect(emptyTitle).toHaveText(initialTitle);
+  await page.clock.runFor(300);
+  await applyGoogle(refreshing);
+  await expect(banner).toBeHidden();
+  await expect(emptyTitle).toHaveText(initialTitle);
+  await applyGoogle(healthy);
+  await page.clock.runFor(1300);
+  await expect(banner).toBeHidden();
+  await expect(emptyTitle).toHaveText(initialTitle);
+
+  await applyGoogle(disconnected);
+  await page.clock.runFor(800);
+  await applyGoogle(refreshing);
+  await expect(banner).toBeHidden();
+  await page.clock.runFor(500);
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('refreshing it from Chrome');
+  await expect(emptyTitle).toHaveText('Reconnecting Google Messages');
+
+  await applyGoogle(healthy);
+  await applyGoogle(refreshing);
+  await expect(banner).toBeHidden();
+  await applyGoogle({ ...disconnected, needs_repair: true });
+  // Read synchronously so this verifies the grace period is bypassed.
+  expect(await banner.isVisible()).toBe(true);
+  await expect(page.locator('#connection-banner-action')).toHaveText('Re-pair');
 });
 
 test('a stuck Google session (connected + needs_repair) surfaces a re-pair banner', async ({ page }) => {
