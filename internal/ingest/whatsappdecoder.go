@@ -537,6 +537,9 @@ func (d *WhatsAppDecoder) decodeHistorySync(
 			// inside the snapshot do not have an ordered target projection here.
 			for _, event := range decoded {
 				if event.Kind == bridge.EventMessage {
+					if event.Message != nil {
+						event.Message.HistorySync = true
+					}
 					convMessages = append(convMessages, event)
 				}
 			}

@@ -52,7 +52,9 @@ type legacyMessage struct {
 	Transcript      string
 	TranscribedAtMS int64
 	TranscriptModel string
+	FromHistorySync bool
 	Edited          bool
+	IngestSeq       int64
 }
 
 type legacyContact struct {
@@ -84,11 +86,13 @@ type legacyScheduledMessage struct {
 }
 
 type legacyDataset struct {
-	conversations []legacyConversation
-	messages      []legacyMessage
-	contacts      []legacyContact
-	unified       []legacyUnifiedContact
-	scheduled     []legacyScheduledMessage
+	conversations      []legacyConversation
+	messages           []legacyMessage
+	hasFromHistorySync bool
+	hasIngestSeq       bool
+	contacts           []legacyContact
+	unified            []legacyUnifiedContact
+	scheduled          []legacyScheduledMessage
 
 	tableCounts              map[string]int64
 	scheduleByStatus         map[string]int64
@@ -249,9 +253,19 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 	if err != nil {
 		return fmt.Errorf("inspect messages columns: %w", err)
 	}
+	fromHistoryExpr := "0"
+	if msgCols["from_history_sync"] {
+		dataset.hasFromHistorySync = true
+		fromHistoryExpr = "COALESCE(from_history_sync, 0)"
+	}
 	editedExpr := "0"
 	if msgCols["edited"] {
 		editedExpr = "COALESCE(edited, 0)"
+	}
+	ingestSeqExpr := "0"
+	if msgCols["ingest_seq"] {
+		dataset.hasIngestSeq = true
+		ingestSeqExpr = "(CASE WHEN COALESCE(ingest_seq, 0) > 0 THEN ingest_seq ELSE (rowid << 10) END)"
 	}
 
 	// COALESCE every scanned column: a real legacy store can carry NULLs in
@@ -267,7 +281,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		       COALESCE(decryption_key, ''), COALESCE(reactions, ''), COALESCE(reply_to_id, ''),
 		       COALESCE(source_platform, ''), COALESCE(source_id, ''),
 		       COALESCE(transcript, ''), COALESCE(transcribed_at, 0), COALESCE(transcript_model, ''),
-		       `+editedExpr+`
+		       `+fromHistoryExpr+`, `+editedExpr+`, `+ingestSeqExpr+`
 		FROM messages
 		ORDER BY source_platform, conversation_id, timestamp_ms, message_id
 	`)
@@ -281,7 +295,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 			&row.Body, &row.TimestampMS, &row.Status, &row.IsFromMe, &row.MentionsMe,
 			&row.MediaID, &row.MIME, &row.DecryptionKey, &row.Reactions, &row.ReplyToID,
 			&row.Platform, &row.SourceID, &row.Transcript, &row.TranscribedAtMS,
-			&row.TranscriptModel, &row.Edited,
+			&row.TranscriptModel, &row.FromHistorySync, &row.Edited, &row.IngestSeq,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan message: %w", err)

@@ -153,10 +153,14 @@ type APIOptions struct {
 	SendWhatsAppText                    func(conversationID, body, replyToID string) (*db.Message, error)
 	EditWhatsAppMessage                 func(conversationID, messageID, body string) (*db.Message, error)
 	SendWhatsAppReaction                func(conversationID, messageID, emoji, action string) error
+	MarkWhatsAppRead                    func(conversationID string, messageIDs []string, senderID string, readAt time.Time) error
+	MarkWhatsAppReadContext             func(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error
 	SendSignalText                      func(conversationID, body, replyToID string) (*db.Message, error)
 	EditSignalMessage                   func(conversationID, messageID, body string) (*db.Message, error)
 	SendSignalMedia                     func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
+	MarkSignalRead                      func(conversationID string, targets []signallive.ReadReceiptTarget) error
+	MarkSignalReadContext               func(ctx context.Context, conversationID string, targets []signallive.ReadReceiptTarget) error
 	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	WhatsAppGIFTranscoderReady          func() bool
@@ -274,6 +278,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 	publishMessages := func(conversationID string) {
 		if opts.Events != nil {
 			opts.Events.PublishMessages(conversationID)
+		}
+	}
+	publishReadReceiptFailed := func(conversationID string) {
+		if opts.Events != nil {
+			opts.Events.PublishReadReceiptFailed(conversationID)
 		}
 	}
 	publishStatus := func(connected bool) {
@@ -398,6 +407,30 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		return out
 	}
 
+	readReceipts := newReadReceiptDispatcher(
+		store,
+		logger,
+		getClient,
+		opts.GooglePhoneResponding,
+		markGoogleAuthExpired,
+		opts.MarkWhatsAppRead,
+		opts.MarkWhatsAppReadContext,
+		opts.MarkSignalRead,
+		opts.MarkSignalReadContext,
+		func(conversationID string, mirrorTS int64) {
+			if opts.V2 == nil || opts.V2Primary || mirrorTS <= 0 {
+				return
+			}
+			if err := mirrorV2ReadCursor(context.Background(), store, opts.V2.V2Store, conversationID, mirrorTS); err != nil && !errors.Is(err, v2wire.ErrPlatformNotSendable) {
+				logger.Warn().
+					Err(err).
+					Str("conv_id", conversationID).
+					Msg("Failed to mirror legacy read cursor into v2 store")
+			}
+		},
+		publishReadReceiptFailed,
+	)
+
 	statusPayload := func(connected bool) map[string]any {
 		v2IngestPerAccount := map[string]ingest.CounterSnapshot{}
 		if opts.V2IngestCounters != nil {
@@ -406,9 +439,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			}
 		}
 		payload := map[string]any{
-			"connected":  connected,
-			"v2_send":    opts.V2 != nil,
-			"v2_primary": opts.V2Primary,
+			"connected":          connected,
+			"send_read_receipts": readReceipts.sendEnabled(),
+			"v2_send":            opts.V2 != nil,
+			"v2_primary":         opts.V2Primary,
 			"v2_ingest": map[string]any{
 				"enabled":     opts.V2IngestCounters != nil,
 				"per_account": v2IngestPerAccount,
@@ -478,6 +512,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"send_gif":       canSendWhatsAppMedia && whatsAppGIFReady(),
 				"animated_webp":  canSendWhatsAppMedia && whatsAppAnimatedWebPReady(),
 				"send_reaction":  opts.SendWhatsAppReaction != nil,
+				"read_receipts":  opts.MarkWhatsAppRead != nil || opts.MarkWhatsAppReadContext != nil,
 				"download_media": opts.DownloadWhatsAppMedia != nil,
 				"leave_group":    opts.LeaveWhatsAppGroup != nil,
 			},
@@ -490,6 +525,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"edit_message":   (!opts.V2Primary && opts.EditSignalMessage != nil) || v2SupportsEdit(bridge.PlatformSignal),
 				"send_media":     opts.SendSignalMedia != nil,
 				"send_reaction":  opts.SendSignalReaction != nil,
+				"read_receipts":  opts.MarkSignalRead != nil || opts.MarkSignalReadContext != nil,
 				"download_media": opts.DownloadSignalMedia != nil,
 			},
 			"backfill": map[string]bool{
@@ -2871,35 +2907,166 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		var req struct {
 			ConversationID string `json:"conversation_id"`
+			SendReceipt    *bool  `json:"send_receipt,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeSingleJSON(r.Body, &req); err != nil {
 			httpError(w, "invalid JSON: "+err.Error(), 400)
 			return
 		}
+		req.ConversationID = strings.TrimSpace(req.ConversationID)
 		if req.ConversationID == "" {
 			httpError(w, "conversation_id is required", 400)
 			return
 		}
-		if err := store.MarkConversationRead(req.ConversationID); err != nil {
-			httpError(w, "mark read: "+err.Error(), 500)
+		respPayload, errStatus, errMsg, shouldPublish := func() (map[string]any, int, string, bool) {
+			readReceipts.rlockSettings()
+			defer readReceipts.runlockSettings()
+			legacySeqBeforeCheck := readReceipts.currentPausedSeq()
+			var expectedPauseGen *int64
+			var pauseGenErr error
+			if opts.V2Primary && opts.V2 != nil && opts.V2.V2Store != nil {
+				var gen int64
+				gen, pauseGenErr = opts.V2.V2Store.GetReadReceiptPauseGeneration(r.Context())
+				if pauseGenErr == nil {
+					expectedPauseGen = &gen
+				}
+			}
+			sendReceipt := readReceipts.sendEnabled()
+			if pauseGenErr != nil {
+				if sendReceipt {
+					logger.Warn().
+						Err(pauseGenErr).
+						Str("conv_id", req.ConversationID).
+						Msg("Failed to read v2 read-receipt pause generation; failing closed")
+				}
+				sendReceipt = false
+			}
+			if req.SendReceipt != nil && !*req.SendReceipt {
+				sendReceipt = false
+			}
+
+			if opts.V2Primary && opts.V2 != nil && opts.V2.Service != nil && opts.V2.V2Store != nil && opts.V2.Registry != nil {
+				remoteConvID, err := v2wire.SubmitMarkReadV2AtGeneration(r.Context(), v1.nativeDeps(), req.ConversationID, sendReceipt, expectedPauseGen, time.Now())
+				if err != nil {
+					switch {
+					case errors.Is(err, messaging.ErrInvalidCommand):
+						return nil, http.StatusBadRequest, err.Error(), false
+					case errors.Is(err, sqlite.ErrNotFound):
+						return nil, http.StatusNotFound, err.Error(), false
+					default:
+						logger.Warn().
+							Err(err).
+							Str("conv_id", req.ConversationID).
+							Msg("Failed to mark v2 conversation read")
+						return nil, http.StatusInternalServerError, "mark read: " + err.Error(), false
+					}
+				}
+				candidates, fallbackCandidates := legacyConversationCandidates(opts.V2.V2Store, store, req.ConversationID, remoteConvID)
+				if legacyConvID, resolveErr := store.ResolveConversationID(candidates...); resolveErr == nil && legacyConvID != "" {
+					_ = store.MarkConversationReadAndSyncCursor(legacyConvID)
+				} else if fallbackCandidates != nil {
+					if legacyConvID, resolveErr := store.ResolveConversationID(fallbackCandidates()...); resolveErr == nil && legacyConvID != "" {
+						_ = store.MarkConversationReadAndSyncCursor(legacyConvID)
+					} else if remoteConvID != "" {
+						_ = store.MarkConversationRead(remoteConvID)
+					}
+				} else if remoteConvID != "" {
+					_ = store.MarkConversationRead(remoteConvID)
+				}
+				return map[string]any{"status": "ok"}, 0, "", true
+			}
+
+			if legacySeqBeforeCheck != readReceipts.currentPausedSeq() {
+				sendReceipt = false
+			}
+			batch, targetErr := store.MarkConversationReadAndSelectReceiptBatch(req.ConversationID, 50, sendReceipt)
+			if targetErr != nil {
+				if errors.Is(targetErr, sql.ErrNoRows) {
+					return nil, http.StatusNotFound, "conversation not found", false
+				}
+				return nil, http.StatusInternalServerError, "mark read: " + targetErr.Error(), false
+			}
+			if legacySeqBeforeCheck != readReceipts.currentPausedSeq() {
+				sendReceipt = false
+			}
+			receiptHeld := readReceipts.shouldReportHeld(req.ConversationID, batch, sendReceipt)
+			readReceipts.dispatchAtSeq(req.ConversationID, batch, sendReceipt, legacySeqBeforeCheck)
+			resp := map[string]any{"status": "ok"}
+			if receiptHeld {
+				resp["receipt_held"] = true
+			}
+			return resp, 0, "", true
+		}()
+		if errStatus != 0 {
+			httpError(w, errMsg, errStatus)
 			return
 		}
-		// The legacy mirror is the legacy-primary dual-write seam, like the
-		// /api/v1 send split on V2Primary. A v2-primary UI sends v2
-		// conversation ids, which the mirror cannot resolve against the
-		// legacy store, and a legacy id for a thread the v2 store lacks
-		// would add a legacy-keyed conversation row to the primary store.
-		if opts.V2 != nil && !opts.V2Primary {
-			nowMS := time.Now().UnixMilli()
-			if err := mirrorV2ReadCursor(r.Context(), store, opts.V2.V2Store, req.ConversationID, nowMS); err != nil {
-				logger.Warn().
-					Err(err).
-					Str("conv_id", req.ConversationID).
-					Msg("Failed to mirror legacy read cursor into v2 store")
-			}
+		if shouldPublish {
+			publishConversations()
 		}
-		publishConversations()
-		writeJSON(w, map[string]string{"status": "ok"})
+		writeJSON(w, respPayload)
+	})
+
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, map[string]any{
+				"send_read_receipts": readReceipts.sendEnabled(),
+			})
+		case http.MethodPost:
+			var req struct {
+				SendReadReceipts *bool `json:"send_read_receipts"`
+			}
+			if err := decodeSingleJSON(r.Body, &req); err != nil {
+				httpError(w, "invalid JSON: "+err.Error(), 400)
+				return
+			}
+			if req.SendReadReceipts == nil {
+				httpError(w, "send_read_receipts is required", 400)
+				return
+			}
+			errStatus, errMsg := func() (int, string) {
+				readReceipts.lockSettings()
+				defer readReceipts.unlockSettings()
+				if !*req.SendReadReceipts {
+					readReceipts.suppressPending()
+					if opts.V2 != nil && opts.V2.Service != nil {
+						cancelCtx, cancelTimeout := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+						err := opts.V2.Service.CancelPendingReadReceipts(cancelCtx)
+						cancelTimeout()
+						if err != nil {
+							logger.Warn().Err(err).Msg("Failed to cancel pending v2 read receipts")
+							return http.StatusInternalServerError, "cancel pending v2 read receipts: " + err.Error()
+						}
+					}
+					if err := store.SuppressPendingReadReceipts(); err != nil {
+						logger.Warn().Err(err).Msg("Failed to suppress pending legacy read-receipt retry floors")
+						return http.StatusInternalServerError, "suppress pending read receipts: " + err.Error()
+					}
+					if err := store.SetSendReadReceiptsEnabled(false); err != nil {
+						return 500, "save settings: " + err.Error()
+					}
+					// Sweep again after persisting false so any send queued just before
+					// pause started sees the final disabled state.
+					readReceipts.suppressPending()
+				} else {
+					if err := store.SetSendReadReceiptsEnabled(true); err != nil {
+						return 500, "save settings: " + err.Error()
+					}
+				}
+				return 0, ""
+			}()
+			if errStatus != 0 {
+				httpError(w, errMsg, errStatus)
+				return
+			}
+			publishStatus(currentConnected())
+			writeJSON(w, map[string]any{
+				"send_read_receipts": *req.SendReadReceipts,
+			})
+		default:
+			httpError(w, "method not allowed", 405)
+		}
 	})
 
 	mux.HandleFunc("/api/drafts", func(w http.ResponseWriter, r *http.Request) {
@@ -5070,4 +5237,215 @@ func addSilence(
 		judge(platform, last, baseline.events, false)
 	}
 	out["silence_stalled"] = anyStalled
+}
+
+func decodeSingleJSON(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON content")
+		}
+		return err
+	}
+	return nil
+}
+
+func legacyConversationCandidates(v2Store *sqlite.Store, store *db.Store, rawConvID, remoteConvID string) ([]string, func() []string) {
+	candidates := make([]string, 0, 8)
+	if remoteConvID != "" {
+		candidates = append(candidates, remoteConvID)
+	}
+	if rawConvID != "" {
+		candidates = append(candidates, rawConvID)
+	}
+	if v2Store == nil {
+		return candidates, nil
+	}
+	var conv sqlite.Conversation
+	found := false
+	if c, err := v2Store.GetConversation(rawConvID); err == nil {
+		conv = c
+		found = true
+	} else if accounts, accErr := v2Store.ListAccounts(); accErr == nil {
+		for _, acc := range accounts {
+			platform := v2keys.SourcePlatformForBridgeKey(acc.BridgeKey)
+			for _, lookup := range []string{remoteConvID, rawConvID} {
+				lookup = strings.TrimSpace(lookup)
+				if lookup == "" {
+					continue
+				}
+				norm := v2keys.NormalizeRemoteConversationID(platform, lookup)
+				if c, err := v2Store.GetConversationByRemote(acc.AccountID, norm); err == nil {
+					conv = c
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+	}
+	if !found {
+		return candidates, nil
+	}
+	if conv.RemoteConversationID != "" {
+		candidates = append(candidates, conv.RemoteConversationID)
+	}
+	acc, accErr := v2Store.GetAccount(conv.AccountID)
+	if accErr != nil {
+		return candidates, nil
+	}
+	platform := v2keys.SourcePlatformForBridgeKey(acc.BridgeKey)
+	if platform == "" || (platform != "signal" && platform != "whatsapp") {
+		return candidates, nil
+	}
+	if conv.RemoteConversationID != "" && !strings.Contains(conv.RemoteConversationID, ":") {
+		if platform == "signal" && conv.Kind == sqlite.ConversationKindGroup {
+			candidates = append(candidates, "signal-group:"+conv.RemoteConversationID)
+		} else {
+			candidates = append(candidates, platform+":"+conv.RemoteConversationID)
+		}
+	}
+	if conv.Kind == sqlite.ConversationKindGroup {
+		return candidates, nil
+	}
+	peers, err := v2Store.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
+	if err != nil {
+		return candidates, nil
+	}
+	var signalTokens []string
+	for _, peer := range peers {
+		for _, val := range []string{peer.CanonicalValue, peer.RawValue} {
+			val = strings.TrimSpace(val)
+			if val == "" {
+				continue
+			}
+			trimmed := strings.TrimPrefix(val, platform+":")
+			candidates = append(candidates, platform+":"+trimmed)
+			if platform == "signal" && trimmed != "" {
+				signalTokens = append(signalTokens, trimmed)
+			}
+		}
+	}
+	var fallback func() []string
+	if platform == "signal" && store != nil {
+		for _, id := range []string{conv.RemoteConversationID, remoteConvID, rawConvID} {
+			trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "signal:"))
+			if trimmed != "" {
+				signalTokens = append(signalTokens, trimmed)
+			}
+		}
+		if len(signalTokens) > 0 {
+			tokensCopy := append([]string(nil), signalTokens...)
+			fallback = func() []string {
+				return resolveSignalLegacyAliasCandidates(store, tokensCopy)
+			}
+		}
+	}
+	return candidates, fallback
+}
+
+func resolveSignalLegacyAliasCandidates(store *db.Store, signalTokens []string) []string {
+	if store == nil || len(signalTokens) == 0 {
+		return nil
+	}
+	tokenSet := make(map[string]struct{}, len(signalTokens))
+	normPhoneSet := make(map[string]struct{}, len(signalTokens))
+	for _, tok := range signalTokens {
+		lower := strings.ToLower(strings.TrimSpace(tok))
+		if lower == "" {
+			continue
+		}
+		tokenSet[lower] = struct{}{}
+		if norm := normalizeUnifiedIdentifier(lower); norm != "" {
+			normPhoneSet[norm] = struct{}{}
+		}
+	}
+	if len(tokenSet) == 0 {
+		return nil
+	}
+
+	var out []string
+	seen := make(map[string]struct{})
+	addAlias := func(raw string) {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "signal:"))
+		if trimmed == "" {
+			return
+		}
+		candidate := "signal:" + trimmed
+		if _, ok := seen[candidate]; !ok {
+			seen[candidate] = struct{}{}
+			out = append(out, candidate)
+		}
+	}
+
+	if unified, err := store.ListUnifiedContacts("", 10000); err == nil {
+		for _, contact := range unified {
+			if contact == nil || strings.TrimSpace(contact.Identifiers) == "" {
+				continue
+			}
+			var identifiers []unifiedIdentifier
+			if err := json.Unmarshal([]byte(contact.Identifiers), &identifiers); err != nil {
+				continue
+			}
+			matched := false
+			for _, id := range identifiers {
+				if !strings.EqualFold(strings.TrimSpace(id.Platform), "signal") {
+					continue
+				}
+				val := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id.Value), "signal:"))
+				lower := strings.ToLower(val)
+				if _, ok := tokenSet[lower]; ok {
+					matched = true
+					break
+				}
+				if norm := normalizeUnifiedIdentifier(val); norm != "" {
+					if _, ok := normPhoneSet[norm]; ok {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			for _, id := range identifiers {
+				if !strings.EqualFold(strings.TrimSpace(id.Platform), "signal") {
+					continue
+				}
+				val := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id.Value), "signal:"))
+				if val != "" {
+					addAlias(val)
+				}
+			}
+		}
+	}
+
+	if contacts, err := store.ListContacts("", 10000); err == nil {
+		for _, c := range contacts {
+			if c == nil {
+				continue
+			}
+			idLower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c.ContactID, "signal:")))
+			numLower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c.Number, "signal:")))
+			_, matchID := tokenSet[idLower]
+			_, matchNum := tokenSet[numLower]
+			if !matchID && !matchNum && numLower != "" {
+				if norm := normalizeUnifiedIdentifier(numLower); norm != "" {
+					_, matchNum = normPhoneSet[norm]
+				}
+			}
+			if !matchID && !matchNum {
+				continue
+			}
+			addAlias(c.Number)
+			addAlias(c.ContactID)
+		}
+	}
+	return out
 }

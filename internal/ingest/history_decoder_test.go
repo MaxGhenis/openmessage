@@ -1156,3 +1156,42 @@ func hdecRandomConversation(r *rand.Rand, conversationID string) *gmproto.Conver
 	}
 	return conversation
 }
+
+func TestHistoryDecoderCarriesLiveFlagOnlyOnHistoryMessageFrames(t *testing.T) {
+	t.Parallel()
+
+	message := hdecIncomingMessage("history-live-1", "conversation-live", "delayed arrival")
+	record, err := ingest.GoogleHistoryLiveMessageRecord(
+		hdecAccountID, hdecGeneration, "conversation-live", nil, message, hdecReceivedAt,
+	)
+	if err != nil {
+		t.Fatalf("GoogleHistoryLiveMessageRecord: %v", err)
+	}
+	if record.Codec != ingest.GoogleHistoryCodec {
+		t.Fatalf("codec = %q, want %q", record.Codec, ingest.GoogleHistoryCodec)
+	}
+	events, err := ingest.NewGoogleDecoder(nil).Decode(context.Background(), record)
+	if err != nil {
+		t.Fatalf("Decode(live history message): %v", err)
+	}
+	if len(events) != 1 || events[0].Message == nil || !events[0].Message.Live {
+		t.Fatalf("decoded events = %+v, want single MessageEvent with Live=true", events)
+	}
+
+	// live=true on live codec or conversation frame must be rejected cleanly.
+	liveCodec := record
+	liveCodec.Codec = ingest.GoogleCodec
+	if _, err := ingest.NewGoogleDecoder(nil).Decode(context.Background(), liveCodec); err == nil {
+		t.Fatal("Decode(live=true on GoogleCodec) = nil error, want rejection")
+	}
+	convLive := bridge.RawIngressRecord{
+		AccountID:    hdecAccountID,
+		Generation:   hdecGeneration,
+		Codec:        ingest.GoogleHistoryCodec,
+		CodecVersion: ingest.GoogleCodecVersion,
+		Payload:      []byte(`{"kind":"conversation","live":true,"proto_b64":"CgJjbw=="}`),
+	}
+	if _, err := ingest.NewGoogleDecoder(nil).Decode(context.Background(), convLive); err == nil {
+		t.Fatal("Decode(live=true on conversation frame) = nil error, want rejection")
+	}
+}

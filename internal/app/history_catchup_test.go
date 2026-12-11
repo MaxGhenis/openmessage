@@ -365,7 +365,10 @@ type hcdIngress struct {
 	offers []hcdOffer
 }
 
-var _ GoogleHistoryIngress = (*hcdIngress)(nil)
+var (
+	_ GoogleHistoryIngress     = (*hcdIngress)(nil)
+	_ GoogleLiveHistoryIngress = (*hcdIngress)(nil)
+)
 
 func (h *hcdIngress) AppendHistoryConversation(ctx context.Context, conversation *gmproto.Conversation) error {
 	if err := h.begin(hcdOffer{Kind: "conv", ConversationID: conversation.GetConversationID()}); err != nil {
@@ -387,6 +390,25 @@ func (h *hcdIngress) AppendHistoryMessage(
 	conversation *gmproto.Conversation,
 	message *gmproto.Message,
 ) error {
+	return h.appendHistoryMessage(ctx, conversationID, conversation, message, false)
+}
+
+func (h *hcdIngress) AppendHistoryLiveMessage(
+	ctx context.Context,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+) error {
+	return h.appendHistoryMessage(ctx, conversationID, conversation, message, true)
+}
+
+func (h *hcdIngress) appendHistoryMessage(
+	ctx context.Context,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	live bool,
+) error {
 	offer := hcdOffer{Kind: "msg", ConversationID: conversationID, MessageID: message.GetMessageID()}
 	if conversation != nil {
 		offer.SnapshotID = conversation.GetConversationID()
@@ -397,7 +419,11 @@ func (h *hcdIngress) AppendHistoryMessage(
 	if h.sink == nil {
 		return nil
 	}
-	record, err := ingest.GoogleHistoryMessageRecord(
+	build := ingest.GoogleHistoryMessageRecord
+	if live {
+		build = ingest.GoogleHistoryLiveMessageRecord
+	}
+	record, err := build(
 		hcdAccountID,
 		hcdGeneration,
 		conversationID,
@@ -2366,5 +2392,58 @@ func TestHistoryShallowBackfillTeesFirstPageThroughGMClient(t *testing.T) {
 	// snapshot.
 	if progress := a.GetBackfillProgress(); progress.HistoryTeed != 0 {
 		t.Errorf("shallow backfill reported history_teed=%d in deep progress, want 0", progress.HistoryTeed)
+	}
+}
+
+func TestGoogleCatchUpCarriesLiveFlagIntoV2BeforeReply(t *testing.T) {
+	v2 := hcdNewV2(t)
+	ingress := &hcdIngress{sink: v2.sink}
+
+	conv := makeConv("c-v2-delayed", "DelayedV2")
+	conv.Unread = true
+	reply := makeOutgoingMsg("v2-out-1000", "c-v2-delayed", "my reply", 1000)
+	delayed := makeMsg("v2-in-900", "c-v2-delayed", "delayed offline", 900)
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{conv}},
+		},
+		messages: map[string][][]*gmproto.Message{
+			"c-v2-delayed": {{reply, delayed}},
+		},
+	}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+	_ = a.Store.UpsertConversation(&db.Conversation{ConversationID: "c-v2-delayed", SourcePlatform: "sms"})
+	if err := a.Store.UpsertMessage(&db.Message{
+		MessageID: "v2-out-1000", ConversationID: "c-v2-delayed", IsFromMe: true,
+		Body: "my reply", TimestampMS: 1000, SourcePlatform: "sms", FromHistorySync: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed the existing reply in v2 as a live outgoing row (as sent via OpenMessage).
+	replyRec, err := ingest.GoogleMessageRecord(hcdAccountID, hcdGeneration, &libgm.WrappedMessage{Message: reply}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.sink.AppendIngress(context.Background(), replyRec); err != nil {
+		t.Fatal(err)
+	}
+	v2.drain(t)
+
+	if err := a.Backfill(); err != nil {
+		t.Fatalf("Backfill(): %v", err)
+	}
+	v2.drain(t)
+
+	v2Conv, err := v2.store.GetConversationByRemote(hcdAccountID, "c-v2-delayed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Delayed, err := v2.messages.GetMessageByRemote(context.Background(), hcdAccountID, v2Conv.ConversationID, "v2-in-900")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2Delayed.FromHistorySync {
+		t.Fatalf("v2Delayed.FromHistorySync = true, want false so v2 MarkRead sees delayed arrival")
 	}
 }

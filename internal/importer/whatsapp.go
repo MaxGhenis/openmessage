@@ -113,15 +113,16 @@ func (w *WhatsApp) Import(store *db.Store, source io.Reader) (*ImportResult, err
 		isFromMe := w.MyName != "" && strings.EqualFold(m.sender, w.MyName)
 
 		msg := &db.Message{
-			MessageID:      msgID,
-			ConversationID: convID,
-			SenderName:     m.sender,
-			Body:           m.text,
-			TimestampMS:    ts,
-			Status:         "delivered",
-			IsFromMe:       isFromMe,
-			SourcePlatform: "whatsapp",
-			SourceID:       sourceID,
+			MessageID:       msgID,
+			ConversationID:  convID,
+			SenderName:      m.sender,
+			Body:            m.text,
+			TimestampMS:     ts,
+			Status:          "delivered",
+			IsFromMe:        isFromMe,
+			SourcePlatform:  "whatsapp",
+			SourceID:        sourceID,
+			FromHistorySync: true,
 		}
 
 		if err := store.UpsertMessage(msg); err != nil {

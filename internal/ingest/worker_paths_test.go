@@ -566,3 +566,31 @@ func workerPathAssertAllProcessed(t *testing.T, messages *sqlite.MessageReposito
 		t.Fatalf("unprocessed inbox records = %+v, want none", records)
 	}
 }
+
+func TestWorkerPathsSelfReceiptSkipsMissingRemoteIDsToFindKnownMessage(t *testing.T) {
+	const (
+		remoteConversationID = "whatsapp:15559876543@s.whatsapp.net"
+		conversationID       = "worker-path-multi-id-conv"
+		deviceID             = "worker-path-multi-id-dev"
+		knownRemoteID        = "known-remote-msg"
+		knownLocalID         = "known-local-msg"
+	)
+	harness := newWorkerPathHarness(t, bridge.PlatformWhatsApp, map[string][]bridge.Event{
+		"mixed-ids": {{
+			Kind: bridge.EventReceipt,
+			Receipt: &bridge.ReceiptEvent{
+				RemoteConversationID: remoteConversationID,
+				RemoteMessageIDs:     []string{knownRemoteID, "trailing-unprojected-msg"},
+				Actor:                bridge.IdentityRef{IsSelf: true},
+				Status:               "read",
+				OccurredAt:           time.UnixMilli(workerPathNowMS + 500),
+			},
+		}},
+	})
+	workerPathSeedConversation(t, harness.store, conversationID, remoteConversationID, "Mixed receipt")
+	workerPathSeedLocalDevice(t, harness.store, deviceID)
+	workerPathSeedMessage(t, harness.messages, knownLocalID, conversationID, knownRemoteID, sqlite.MessageDirectionIncoming, "hi", workerPathNowMS-500)
+
+	harness.process(t, "mixed-ids")
+	workerPathAssertCursor(t, harness.store, deviceID, conversationID, workerPathNowMS+500, knownLocalID)
+}

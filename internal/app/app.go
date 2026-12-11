@@ -160,6 +160,9 @@ type App struct {
 	gmHistory                 GoogleHistoryIngress
 	BackfillProgress          BackfillProgress
 	backfillRunning           atomic.Bool
+	windowBackfillMu          sync.Mutex
+	pendingWindowSince        time.Time
+	hasPendingWindowSince     bool
 	reconcileRunning          atomic.Bool
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
@@ -780,6 +783,7 @@ func (a *App) StartDeepBackfill() bool {
 	if !a.beginBackfill() {
 		return false
 	}
+	a.clearPendingWindowBackfill()
 	go a.deepBackfill()
 	return true
 }

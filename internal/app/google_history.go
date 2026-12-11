@@ -38,6 +38,17 @@ type GoogleHistoryIngress interface {
 	) error
 }
 
+// GoogleLiveHistoryIngress is an optional extension of GoogleHistoryIngress for
+// catch-up messages that must remain eligible for outbound read receipts in v2.
+type GoogleLiveHistoryIngress interface {
+	AppendHistoryLiveMessage(
+		ctx context.Context,
+		conversationID string,
+		conversation *gmproto.Conversation,
+		message *gmproto.Message,
+	) error
+}
+
 // googleCatchUp is one catch-up's view of Google: the client it fetches with,
 // the token that detects a client change, and the history ingress of the same
 // generation, all captured together. Every fetched conversation and message is
@@ -135,16 +146,35 @@ func (c *googleCatchUp) storeMessage(
 	conversation *gmproto.Conversation,
 	message *gmproto.Message,
 ) {
+	c.storeMessageWithHistoryFlag(conversationID, conversation, message, true)
+}
+
+func (c *googleCatchUp) storeMessageWithHistoryFlag(
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	fromHistorySync bool,
+) {
 	if c.closed {
 		return
 	}
 	if c.history != nil && message != nil {
-		c.record(c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message))
+		var err error
+		if !fromHistorySync {
+			if liveHistory, ok := c.history.(GoogleLiveHistoryIngress); ok {
+				err = liveHistory.AppendHistoryLiveMessage(context.Background(), conversationID, conversation, message)
+			} else {
+				err = c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message)
+			}
+		} else {
+			err = c.history.AppendHistoryMessage(context.Background(), conversationID, conversation, message)
+		}
+		c.record(err)
 		if c.closed {
 			return
 		}
 	}
-	c.app.storeMessage(message)
+	c.app.storeMessageWithHistoryFlag(message, fromHistorySync)
 }
 
 func (c *googleCatchUp) record(err error) {

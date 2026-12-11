@@ -424,12 +424,13 @@ type storedReaction struct {
 }
 
 type Bridge struct {
-	mu         sync.RWMutex
-	recoveryMu sync.Mutex
-	walMu      sync.Mutex
-	walMemory  []signalReceiveRecoveryRecord
-	daemonMu   sync.RWMutex
-	daemon     SignalDaemon
+	mu                sync.RWMutex
+	recoveryMu        sync.Mutex
+	replayingRecovery atomic.Int32
+	walMu             sync.Mutex
+	walMemory         []signalReceiveRecoveryRecord
+	daemonMu          sync.RWMutex
+	daemon            SignalDaemon
 
 	attachmentSemOnce sync.Once
 	attachmentSem     chan struct{}
@@ -534,7 +535,8 @@ type signalEnvelope struct {
 }
 
 type signalSyncMessage struct {
-	SentMessage *signalSentMessage `json:"sentMessage"`
+	SentMessage  *signalSentMessage      `json:"sentMessage"`
+	ReadMessages []signalSyncReadMessage `json:"readMessages"`
 }
 
 type signalDataMessage struct {
@@ -1228,7 +1230,11 @@ func (b *Bridge) callDaemonContext(parent context.Context, timeout time.Duration
 }
 
 func (b *Bridge) callDaemonCommand(op, method string, params map[string]any) error {
-	_, errData, err, _ := b.callDaemon(sendTimeout, method, params)
+	return b.callDaemonCommandContext(context.Background(), op, method, params)
+}
+
+func (b *Bridge) callDaemonCommandContext(ctx context.Context, op, method string, params map[string]any) error {
+	_, errData, err, _ := b.callDaemonContext(ctx, sendTimeout, method, params)
 	if err == nil {
 		return nil
 	}
@@ -2567,6 +2573,9 @@ func (b *Bridge) processReceiveLineWithFailures(
 			return false, fmt.Errorf("store Signal sent sync message: %w", err)
 		}
 	}
+	if env.SyncMessage != nil && len(env.SyncMessage.ReadMessages) > 0 {
+		b.handleSyncReadMessages(payloadAccount, env.SyncMessage.ReadMessages)
+	}
 	return true, nil
 }
 
@@ -2652,6 +2661,8 @@ func (b *Bridge) replayReceiveRecoveryQueue(account string) {
 	path := b.receiveRecoveryPath()
 	b.recoveryMu.Lock()
 	defer b.recoveryMu.Unlock()
+	b.replayingRecovery.Add(1)
+	defer b.replayingRecovery.Add(-1)
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -3660,6 +3671,14 @@ func (b *Bridge) refreshGroupNamesContext(ctx context.Context, account string) e
 }
 
 func (b *Bridge) resolveContactAddress(value string) string {
+	return b.resolveContactAddressContext(context.Background(), value)
+}
+
+func (b *Bridge) resolveContactAddressContext(ctx context.Context, value string) string {
+	return b.resolveContactAddressWithRefresh(ctx, value, true, nil)
+}
+
+func (b *Bridge) resolveContactAddressWithRefresh(ctx context.Context, value string, allowRefresh bool, onRefresh func()) string {
 	value = normalizeSignalAddress(value)
 	if value == "" {
 		return ""
@@ -3673,7 +3692,19 @@ func (b *Bridge) resolveContactAddress(value string) string {
 	if resolved != "" {
 		return resolved
 	}
-	b.refreshContacts("")
+	if !allowRefresh {
+		return value
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return value
+	}
+	if onRefresh != nil {
+		onRefresh()
+	}
+	_ = b.refreshContactsContext(ctx, "")
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if resolved = normalizeSignalAddress(b.contactByACI[value]); resolved != "" {
@@ -5030,6 +5061,111 @@ func hasSignalSendAccountInvalidPhrase(text string) bool {
 		strings.Contains(text, "invalid account") ||
 		strings.Contains(text, "specified account does not exist") ||
 		strings.Contains(text, "method requires valid account parameter")
+}
+
+// IsRateLimitError reports whether a signal-cli failure indicates Signal
+// rate-limiting or captcha/proof-of-work throttling.
+func IsRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(cleanSignalCommandOutput(err, nil))
+	return strings.Contains(text, "rate limit") ||
+		strings.Contains(text, "rate-limit") ||
+		strings.Contains(text, "rate_limit") ||
+		strings.Contains(text, "ratelimit") ||
+		strings.Contains(text, "too many requests") ||
+		strings.Contains(text, "proof of work") ||
+		strings.Contains(text, "captcha") ||
+		containsHTTP429Token(text)
+}
+
+func containsHTTP429Token(text string) bool {
+	for i := 0; i <= len(text)-3; i++ {
+		if text[i:i+3] != "429" {
+			continue
+		}
+		var prev, next byte
+		if i > 0 {
+			prev = text[i-1]
+			if prev == '+' || prev == '-' || prev == '_' || (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') {
+				continue
+			}
+		}
+		if i+3 < len(text) {
+			next = text[i+3]
+			if next == '-' || next == '_' || (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') {
+				continue
+			}
+		}
+		if prev == '(' && next == ')' {
+			prefix := strings.TrimRight(text[:i-1], " \t:=")
+			if !strings.HasSuffix(prefix, "http") &&
+				!strings.HasSuffix(prefix, "status") &&
+				!strings.HasSuffix(prefix, "statuscode") &&
+				!strings.HasSuffix(prefix, "code") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// RateLimitRetryAt computes the retry deadline from err, extracting a
+// "retry after <seconds>" hint when present or falling back to 1 minute.
+func RateLimitRetryAt(err error, now time.Time) time.Time {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	const defaultDelay = time.Minute
+	const minDelay = 5 * time.Second
+	const maxDelay = 24 * time.Hour
+
+	if err == nil {
+		return now.Add(defaultDelay)
+	}
+	text := strings.ToLower(cleanSignalCommandOutput(err, nil))
+	for _, prefix := range []string{"retry-after:", "retry-after ", "retry after:", "retry after "} {
+		idx := strings.Index(text, prefix)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(text[idx+len(prefix):])
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			continue
+		}
+		secs, parseErr := strconv.Atoi(rest[:end])
+		if parseErr != nil || secs <= 0 {
+			continue
+		}
+		d := time.Duration(secs) * time.Second
+		if d < minDelay {
+			d = minDelay
+		}
+		if d > maxDelay {
+			d = maxDelay
+		}
+		return now.Add(d)
+	}
+	return now.Add(defaultDelay)
+}
+
+// IsPermanentRecipientError reports whether a signal-cli send failure
+// permanently indicts the recipient rather than the local account.
+func IsPermanentRecipientError(err error) bool {
+	if err == nil || IsSendAccountInvalidError(err) {
+		return false
+	}
+	text := strings.ToLower(cleanSignalCommandOutput(err, nil))
+	return strings.Contains(text, "not registered") ||
+		strings.Contains(text, "unregistered") ||
+		strings.Contains(text, "unknown recipient") ||
+		strings.Contains(text, "invalid recipient")
 }
 
 func signalReceivePoisonFingerprint(err error, output []byte) string {

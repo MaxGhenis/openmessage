@@ -522,8 +522,8 @@ func assertFixtureReport(t *testing.T, report Report, sourceHash string) {
 			t.Errorf("source file evidence did not reconcile: %+v", file)
 		}
 	}
-	if report.Target.SchemaVersion != 13 || len(report.Target.MigrationChecksums) != 13 {
-		t.Fatalf("target schema = version %d with %d checksums, want version 13 with 13 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
+	if report.Target.SchemaVersion != 14 || len(report.Target.MigrationChecksums) != 14 {
+		t.Fatalf("target schema = version %d with %d checksums, want version 14 with 14 checksums", report.Target.SchemaVersion, len(report.Target.MigrationChecksums))
 	}
 	wantTargetCounts := map[string]int64{
 		"accounts": 5, "devices": 5, "people": 1, "person_identities": 2,
@@ -998,17 +998,16 @@ func assertFixtureReadCursors(t *testing.T, database *sql.DB) {
 	smsDeviceID := v2keys.DeriveID(
 		"device", "google-primary", "google-primary\x1flocal",
 	)
-	smsLastReadMessageID := v2keys.DeriveID(
-		"message", "google-primary", "sms-conversation\x1fgoogle-server-1",
-	)
 	var lastRead sql.NullString
 	var lastReadAt int64
 	mustNoError(t, database.QueryRow(`
 		SELECT last_read_message_id, last_read_at_ms
 		FROM read_cursors WHERE device_id = ? AND conversation_id = ?
 	`, smsDeviceID, smsConversationID).Scan(&lastRead, &lastReadAt))
-	if !lastRead.Valid || lastRead.String != smsLastReadMessageID || lastReadAt != fixtureBaseMS+1_000 {
-		t.Errorf("SMS lossy read cursor = %+v at %d, want %s at %d", lastRead, lastReadAt, smsLastReadMessageID, fixtureBaseMS+1_000)
+	// google-server-2 is outgoing and google-server-1 is the 1 unread incoming
+	// row, so the cursor must sit before google-server-1 (NULL at 0).
+	if lastRead.Valid || lastReadAt != 0 {
+		t.Errorf("SMS lossy read cursor = %+v at %d, want NULL at 0", lastRead, lastReadAt)
 	}
 
 	aciConversation := "signal:" + fixtureSignalACI
@@ -1161,6 +1160,78 @@ func TestTransformToleratesMalformedSignalMedia(t *testing.T) {
 	}
 }
 
+func TestTransformLegacyWithoutFromHistorySyncPreservesUnreadAcrossPlatforms(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	base := int64(1_700_000_000_000)
+	for _, conv := range []*legacydb.Conversation{
+		{
+			ConversationID: "sms-unread", Name: "SMS Peer", SourcePlatform: "sms", UnreadCount: 1,
+			Participants: `[{"name":"SMS Peer","number":"+16505550111"}]`, LastMessageTS: base + 2_000,
+		},
+		{
+			ConversationID: "signal:+16505550222", Name: "Signal Peer", SourcePlatform: "signal", UnreadCount: 2,
+			Participants: `[{"name":"Signal Peer","number":"+16505550222"}]`, LastMessageTS: base + 3_000,
+		},
+		{
+			ConversationID: "whatsapp:16505550333@s.whatsapp.net", Name: "WA Peer", SourcePlatform: "whatsapp", UnreadCount: 1,
+			Participants: `[{"name":"WA Peer","number":"16505550333@s.whatsapp.net"}]`, LastMessageTS: base + 2_000,
+		},
+	} {
+		mustNoError(t, store.UpsertConversation(conv))
+	}
+	for _, msg := range []*legacydb.Message{
+		{MessageID: "sms-read", ConversationID: "sms-unread", SenderNumber: "+16505550111", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "sms"},
+		{MessageID: "sms-unread-1", ConversationID: "sms-unread", SenderNumber: "+16505550111", Body: "new", TimestampMS: base + 2_000, SourcePlatform: "sms"},
+		{MessageID: "signal:1700000001000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "signal"},
+		{MessageID: "signal:1700000002000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "new1", TimestampMS: base + 2_000, SourcePlatform: "signal"},
+		{MessageID: "signal:1700000003000", ConversationID: "signal:+16505550222", SenderNumber: "+16505550222", Body: "new2", TimestampMS: base + 3_000, SourcePlatform: "signal"},
+		{MessageID: "whatsapp:wa-old", SourceID: "wa-old", ConversationID: "whatsapp:16505550333@s.whatsapp.net", SenderNumber: "16505550333@s.whatsapp.net", Body: "old", TimestampMS: base + 1_000, SourcePlatform: "whatsapp"},
+		{MessageID: "whatsapp:wa-new", SourceID: "wa-new", ConversationID: "whatsapp:16505550333@s.whatsapp.net", SenderNumber: "16505550333@s.whatsapp.net", Body: "new", TimestampMS: base + 2_000, SourcePlatform: "whatsapp"},
+	} {
+		mustNoError(t, store.UpsertMessage(msg))
+	}
+	mustNoError(t, store.Close())
+
+	raw, err := sql.Open("sqlite", sourcePath)
+	mustNoError(t, err)
+	_, err = raw.Exec(`ALTER TABLE messages DROP COLUMN from_history_sync`)
+	_ = raw.Close()
+	mustNoError(t, err)
+
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   filepath.Join(root, "store.sqlite3.tmp"),
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	target := openReadOnlyTestDB(t, filepath.Join(root, "store.sqlite3.tmp"))
+	wantHistory := map[string]int64{
+		"sms-read":      1,
+		"sms-unread-1":  0,
+		"1700000001000": 1,
+		"1700000002000": 0,
+		"1700000003000": 0,
+		"wa-old":        1,
+		"wa-new":        0,
+	}
+	for remoteID, want := range wantHistory {
+		var got int64
+		mustNoError(t, target.QueryRow(`SELECT from_history_sync FROM messages WHERE remote_message_id = ?`, remoteID).Scan(&got))
+		if got != want {
+			t.Errorf("remote %s from_history_sync = %d, want %d", remoteID, got, want)
+		}
+	}
+}
+
 func TestTransformPreservesEditedStateAndToleratesPreEditedLegacySchema(t *testing.T) {
 	t.Parallel()
 
@@ -1286,5 +1357,138 @@ func TestTransformCarriesLegacySendStatusForOutgoingRows(t *testing.T) {
 	}
 	if byBody["ambiguous sending"] != legacydb.OutgoingSendStatusSending {
 		t.Fatalf("migrated sending schedule Status = %q, want %q", byBody["ambiguous sending"], legacydb.OutgoingSendStatusSending)
+	}
+}
+
+func TestTransformWithIngestSeqPlacesReadCursorBeforeDelayedUnread(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	const convID = "signal:+16505550444"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "Delayed Peer", SourcePlatform: "signal", UnreadCount: 1,
+		Participants: `[{"name":"Delayed Peer","number":"+16505550444"}]`, LastMessageTS: fixtureBaseMS + 1_000,
+	}))
+	// Outgoing reply stored first at ts=1000, followed by delayed incoming arrival at ts=900.
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:reply-1000", ConversationID: convID,
+		Body: "reply", TimestampMS: fixtureBaseMS + 1_000, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000000900", ConversationID: convID,
+		SenderNumber: "+16505550444", Body: "delayed incoming",
+		TimestampMS: fixtureBaseMS + 900, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+
+	v2ConvID := v2keys.DeriveID("conversation", "signal-primary", convID)
+	v2DeviceID := v2keys.DeriveID("device", "signal-primary", "signal-primary\x1flocal")
+	replyV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1freply-1000")
+	delayedV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1f1700000000900")
+
+	cursor, err := v2.GetReadCursor(v2DeviceID, v2ConvID)
+	mustNoError(t, err)
+	if cursor.LastReadMessageID == nil || *cursor.LastReadMessageID != replyV2ID {
+		t.Fatalf("LastReadMessageID = %v, want %s (reply)", cursor.LastReadMessageID, replyV2ID)
+	}
+	if cursor.LastReadAtMS != fixtureBaseMS+900 {
+		t.Fatalf("LastReadAtMS = %d, want %d (capped at delayed unread)", cursor.LastReadAtMS, fixtureBaseMS+900)
+	}
+
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	mustNoError(t, err)
+	rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{replyV2ID, delayedV2ID})
+	mustNoError(t, err)
+	if cursor.LastReadRowID != rowIDs[replyV2ID] {
+		t.Fatalf("LastReadRowID = %d, want %d (reply)", cursor.LastReadRowID, rowIDs[replyV2ID])
+	}
+	if rowIDs[delayedV2ID] <= cursor.LastReadRowID {
+		t.Fatalf("delayed rowid %d <= cursor LastReadRowID %d (v2 selector would skip delayed unread)", rowIDs[delayedV2ID], cursor.LastReadRowID)
+	}
+}
+
+func TestTransformPlacesReadCursorBeforeUnreadWhenHistoryStoredAfter(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "messages.db")
+	store, err := legacydb.New(sourcePath)
+	mustNoError(t, err)
+
+	const convID = "signal:+16505550555"
+	mustNoError(t, store.UpsertConversation(&legacydb.Conversation{
+		ConversationID: convID, Name: "History After Unread", SourcePlatform: "signal", UnreadCount: 1,
+		Participants: `[{"name":"History After Unread","number":"+16505550555"}]`, LastMessageTS: fixtureBaseMS + 1_100,
+	}))
+	// Arrival order: A (reply, 1000) -> U (unread live, 1100) -> H (history, 900).
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:reply-1000", ConversationID: convID,
+		Body: "reply", TimestampMS: fixtureBaseMS + 1_000, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000001100", ConversationID: convID,
+		SenderNumber: "+16505550555", Body: "unread arrival",
+		TimestampMS: fixtureBaseMS + 1_100, SourcePlatform: "signal", FromHistorySync: false,
+	}))
+	mustNoError(t, store.UpsertMessage(&legacydb.Message{
+		MessageID: "signal:1700000000900", ConversationID: convID,
+		SenderNumber: "+16505550555", Body: "backfilled history",
+		TimestampMS: fixtureBaseMS + 900, SourcePlatform: "signal", FromHistorySync: true,
+	}))
+	mustNoError(t, store.Close())
+
+	staged := filepath.Join(root, "store.sqlite3.tmp")
+	_, err = Transform(context.Background(), Options{
+		SourcePath:      sourcePath,
+		TempStorePath:   staged,
+		TempBlobPath:    filepath.Join(root, "blobs.tmp"),
+		TargetPath:      filepath.Join(root, "canonical"),
+		TargetStorePath: filepath.Join(root, "canonical", "store.sqlite3"),
+		Check:           true,
+	})
+	mustNoError(t, err)
+
+	v2, err := sqlite.Open(staged)
+	mustNoError(t, err)
+	defer v2.Close()
+
+	v2ConvID := v2keys.DeriveID("conversation", "signal-primary", convID)
+	v2DeviceID := v2keys.DeriveID("device", "signal-primary", "signal-primary\x1flocal")
+	replyV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1freply-1000")
+	unreadV2ID := v2keys.DeriveID("message", "signal-primary", convID+"\x1f1700000001100")
+
+	cursor, err := v2.GetReadCursor(v2DeviceID, v2ConvID)
+	mustNoError(t, err)
+	if cursor.LastReadMessageID == nil || *cursor.LastReadMessageID != replyV2ID {
+		t.Fatalf("LastReadMessageID = %v, want %s (reply A, before unread U)", cursor.LastReadMessageID, replyV2ID)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	mustNoError(t, err)
+	rowIDs, err := repo.GetMessageRowIDs(context.Background(), []string{replyV2ID, unreadV2ID})
+	mustNoError(t, err)
+	if cursor.LastReadRowID != rowIDs[replyV2ID] {
+		t.Fatalf("LastReadRowID = %d, want %d", cursor.LastReadRowID, rowIDs[replyV2ID])
+	}
+	if rowIDs[unreadV2ID] <= cursor.LastReadRowID {
+		t.Fatalf("unread rowid %d <= cursor LastReadRowID %d (v2 selector would skip U)", rowIDs[unreadV2ID], cursor.LastReadRowID)
 	}
 }

@@ -111,12 +111,13 @@ type legacyParticipant struct {
 }
 
 type expectedMessage struct {
-	Legacy   legacyMessage
-	Platform string
-	Account  accountSpec
-	V2ID     string
-	RemoteID string
-	MediaID  string
+	Legacy          legacyMessage
+	Platform        string
+	Account         accountSpec
+	V2ID            string
+	RemoteID        string
+	MediaID         string
+	FromHistorySync bool
 }
 
 type reactionPlan struct {
@@ -271,7 +272,7 @@ func Transform(ctx context.Context, options Options) (report Report, returnErr e
 	); err != nil {
 		return report, fmt.Errorf("%w: %v", ErrTransform, err)
 	}
-	if err := writeReadCursors(target, dataset, state, &report); err != nil {
+	if err := writeReadCursors(ctx, target, messageRepository, dataset, state, &report); err != nil {
 		return report, fmt.Errorf("%w: %v", ErrTransform, err)
 	}
 
@@ -736,6 +737,55 @@ func writeHistory(
 		remoteByLegacyID[message.ID] = deriveRemoteMessageID(message)
 	}
 	collisionGroups := map[string][]string{}
+	type historyInsertPlan struct {
+		legacy     legacyMessage
+		messageID  string
+		projection sqlite.MessageProjection
+	}
+	// Limit when migrating a pre-from_history_sync database: without the
+	// provenance column, legacy snapshots cannot distinguish a delayed live
+	// arrival from newer imported history when unread_count > 0. Keeping the
+	// newest unread_count contiguous incoming rows live is a bounded fallback
+	// that can keep a newer imported history row live and mark an older delayed
+	// live row as history until modern from_history_sync provenance is present.
+	preservedPreUpgradeUnread := map[string]struct{}{}
+	if !dataset.hasFromHistorySync {
+		byConv := map[string][]legacyMessage{}
+		for _, legacy := range dataset.messages {
+			byConv[legacy.ConversationID] = append(byConv[legacy.ConversationID], legacy)
+		}
+		for convID, msgs := range byConv {
+			conv := state.conversations[convID]
+			if conv == nil || conv.Legacy.UnreadCount <= 0 {
+				continue
+			}
+			sort.Slice(msgs, func(i, j int) bool {
+				if dataset.hasIngestSeq && msgs[i].IngestSeq != msgs[j].IngestSeq {
+					return msgs[i].IngestSeq > msgs[j].IngestSeq
+				}
+				if msgs[i].TimestampMS != msgs[j].TimestampMS {
+					return msgs[i].TimestampMS > msgs[j].TimestampMS
+				}
+				return msgs[i].ID > msgs[j].ID
+			})
+			kept := int64(0)
+			for _, m := range msgs {
+				if m.TimestampMS <= 0 || strings.HasPrefix(m.ID, "tmp_") {
+					continue
+				}
+				if m.IsFromMe {
+					break
+				}
+				preservedPreUpgradeUnread[m.ID] = struct{}{}
+				kept++
+				if kept >= conv.Legacy.UnreadCount {
+					break
+				}
+			}
+		}
+	}
+
+	planned := make([]historyInsertPlan, 0, len(dataset.messages))
 	for _, legacy := range dataset.messages {
 		conversation := state.conversations[legacy.ConversationID]
 		remoteID := deriveRemoteMessageID(legacy)
@@ -745,9 +795,16 @@ func writeHistory(
 		)
 		collisionKey := conversation.Account.AccountID + "\x1f" + conversation.V2ID + "\x1f" + remoteID
 		collisionGroups[collisionKey] = append(collisionGroups[collisionKey], legacy.ID)
+		fromHistorySync := legacy.FromHistorySync
+		if !dataset.hasFromHistorySync && !legacy.IsFromMe {
+			if _, keepLive := preservedPreUpgradeUnread[legacy.ID]; !keepLive {
+				fromHistorySync = true
+			}
+		}
 		state.expectedHistory[messageID] = expectedMessage{
 			Legacy: legacy, Platform: conversation.Account.Platform, Account: conversation.Account,
 			V2ID: messageID, RemoteID: remoteID, MediaID: legacy.MediaID,
+			FromHistorySync: fromHistorySync,
 		}
 		if state.expectedHistoryByPlatform[conversation.Account.Platform] == nil {
 			state.expectedHistoryByPlatform[conversation.Account.Platform] = map[string]struct{}{}
@@ -796,7 +853,8 @@ func writeHistory(
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
 			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
 			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
-			OccurredAtMS: legacy.TimestampMS,
+			FromHistorySync: fromHistorySync,
+			OccurredAtMS:    legacy.TimestampMS,
 		}}
 		if strings.TrimSpace(legacy.MediaID) != "" {
 			attachment, err := packLegacyAttachment(legacy, report)
@@ -805,9 +863,28 @@ func writeHistory(
 			}
 			projection.Attachments = []sqlite.MessageAttachment{attachment}
 		}
-		*clockMS = legacy.TimestampMS
-		if err := repository.ImportMessage(ctx, projection); err != nil {
-			return fmt.Errorf("import message %q: %w", legacy.ID, err)
+		planned = append(planned, historyInsertPlan{
+			legacy:     legacy,
+			messageID:  messageID,
+			projection: projection,
+		})
+	}
+	sort.Slice(planned, func(i, j int) bool {
+		if dataset.hasIngestSeq && planned[i].legacy.IngestSeq != planned[j].legacy.IngestSeq {
+			return planned[i].legacy.IngestSeq < planned[j].legacy.IngestSeq
+		}
+		if planned[i].legacy.TimestampMS != planned[j].legacy.TimestampMS {
+			return planned[i].legacy.TimestampMS < planned[j].legacy.TimestampMS
+		}
+		if planned[i].messageID != planned[j].messageID {
+			return planned[i].messageID < planned[j].messageID
+		}
+		return planned[i].legacy.ID < planned[j].legacy.ID
+	})
+	for _, item := range planned {
+		*clockMS = item.legacy.TimestampMS
+		if err := repository.ImportMessage(ctx, item.projection); err != nil {
+			return fmt.Errorf("import message %q: %w", item.legacy.ID, err)
 		}
 	}
 
@@ -952,20 +1029,31 @@ func writeScheduled(
 }
 
 func writeReadCursors(
+	ctx context.Context,
 	target *sqlite.Store,
+	messages *sqlite.MessageRepository,
 	dataset legacyDataset,
 	state *transformState,
 	report *Report,
 ) error {
 	type messagePosition struct {
-		ID string
-		At int64
+		ID              string
+		At              int64
+		IngestSeq       int64
+		IsFromMe        bool
+		FromHistorySync bool
 	}
 	byConversation := map[string][]messagePosition{}
 	for _, expected := range state.expectedHistory {
 		byConversation[expected.Legacy.ConversationID] = append(
 			byConversation[expected.Legacy.ConversationID],
-			messagePosition{ID: expected.V2ID, At: expected.Legacy.TimestampMS},
+			messagePosition{
+				ID:              expected.V2ID,
+				At:              expected.Legacy.TimestampMS,
+				IngestSeq:       expected.Legacy.IngestSeq,
+				IsFromMe:        expected.Legacy.IsFromMe,
+				FromHistorySync: expected.FromHistorySync,
+			},
 		)
 	}
 	ids := make([]string, 0, len(state.conversations))
@@ -973,10 +1061,20 @@ func writeReadCursors(
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	type plannedCursor struct {
+		cursor        sqlite.ReadCursor
+		firstUnreadID string
+		firstUnreadAt int64
+	}
+	var plannedCursors []plannedCursor
+	var messageIDs []string
 	for _, legacyID := range ids {
 		conversation := state.conversations[legacyID]
 		positions := byConversation[legacyID]
 		sort.Slice(positions, func(i, j int) bool {
+			if dataset.hasIngestSeq && positions[i].IngestSeq != positions[j].IngestSeq {
+				return positions[i].IngestSeq < positions[j].IngestSeq
+			}
 			if positions[i].At != positions[j].At {
 				return positions[i].At < positions[j].At
 			}
@@ -988,28 +1086,93 @@ func writeReadCursors(
 			report.Warnings = append(report.Warnings,
 				fmt.Sprintf("conversation %s had a negative unread_count; treated as zero", legacyID))
 		}
-		var lastReadID *string
-		lastReadAt := int64(0)
-		index := int64(len(positions)) - unread - 1
-		if index >= 0 && index < int64(len(positions)) {
-			value := positions[index].ID
+		cursorIndex := -1
+		firstUnreadIdx := -1
+		if unread == 0 {
+			if len(positions) > 0 {
+				cursorIndex = len(positions) - 1
+			}
+		} else {
+			remainingUnread := unread
+			for i := len(positions) - 1; i >= 0; i-- {
+				if positions[i].IsFromMe || positions[i].FromHistorySync {
+					continue
+				}
+				firstUnreadIdx = i
+				remainingUnread--
+				if remainingUnread == 0 {
+					break
+				}
+			}
+			if firstUnreadIdx >= 0 {
+				cursorIndex = firstUnreadIdx - 1
+			}
+		}
+		var (
+			lastReadID    *string
+			lastReadAt    int64
+			firstUnreadID string
+			firstUnreadAt int64
+		)
+		if cursorIndex >= 0 && cursorIndex < len(positions) {
+			value := positions[cursorIndex].ID
 			lastReadID = &value
-			lastReadAt = positions[index].At
+			lastReadAt = positions[cursorIndex].At
+			messageIDs = append(messageIDs, value)
+			if firstUnreadIdx >= 0 {
+				for _, pos := range positions[firstUnreadIdx:] {
+					if pos.IsFromMe || pos.FromHistorySync || pos.At <= 0 {
+						continue
+					}
+					if lastReadAt > pos.At {
+						lastReadAt = pos.At
+					}
+				}
+			}
+		} else if firstUnreadIdx >= 0 && firstUnreadIdx < len(positions) {
+			firstUnreadID = positions[firstUnreadIdx].ID
+			firstUnreadAt = positions[firstUnreadIdx].At
+			messageIDs = append(messageIDs, firstUnreadID)
 		}
 		deviceID := v2keys.DeriveID(
 			"device", conversation.Account.AccountID,
 			conversation.Account.AccountID+"\x1flocal",
 		)
 		updatedAt := state.baseTimestampMS
-		if len(positions) > 0 {
-			updatedAt = maxInt64(updatedAt, positions[len(positions)-1].At)
+		for _, pos := range positions {
+			updatedAt = maxInt64(updatedAt, pos.At)
 		}
-		if err := target.UpsertReadCursor(sqlite.ReadCursor{
-			AccountID: conversation.Account.AccountID, DeviceID: deviceID,
-			ConversationID: conversation.V2ID, LastReadMessageID: lastReadID,
-			LastReadAtMS: lastReadAt, UpdatedAtMS: updatedAt,
-		}); err != nil {
-			return fmt.Errorf("upsert read cursor for conversation %q: %w", legacyID, err)
+		plannedCursors = append(plannedCursors, plannedCursor{
+			cursor: sqlite.ReadCursor{
+				AccountID: conversation.Account.AccountID, DeviceID: deviceID,
+				ConversationID: conversation.V2ID, LastReadMessageID: lastReadID,
+				LastReadAtMS: lastReadAt, UpdatedAtMS: updatedAt,
+			},
+			firstUnreadID: firstUnreadID,
+			firstUnreadAt: firstUnreadAt,
+		})
+	}
+	rowIDs := map[string]int64{}
+	if messages != nil && len(messageIDs) > 0 {
+		var err error
+		rowIDs, err = messages.GetMessageRowIDs(ctx, messageIDs)
+		if err != nil {
+			return fmt.Errorf("resolve read cursor message rowids: %w", err)
+		}
+	}
+	for i := range plannedCursors {
+		c := plannedCursors[i].cursor
+		if c.LastReadMessageID != nil {
+			c.LastReadRowID = rowIDs[*c.LastReadMessageID]
+		} else if plannedCursors[i].firstUnreadID != "" {
+			if firstRowID := rowIDs[plannedCursors[i].firstUnreadID]; firstRowID > 1 {
+				c.LastReadRowID = firstRowID - 1
+			} else if plannedCursors[i].firstUnreadAt > 1 {
+				c.LastReadAtMS = plannedCursors[i].firstUnreadAt - 1
+			}
+		}
+		if err := target.UpsertReadCursor(c); err != nil {
+			return fmt.Errorf("upsert read cursor for conversation %q: %w", c.ConversationID, err)
 		}
 		state.expectedCursors++
 	}

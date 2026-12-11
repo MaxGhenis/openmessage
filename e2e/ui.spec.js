@@ -2361,42 +2361,48 @@ const onePixelPNG = Buffer.from(
 // beside it carries state.neighbourBody, which a test changes to make the
 // thread render again without touching the image's own node.
 async function lateImageThread(page, state) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
+    try {
+      const url = new URL(route.request().url());
+      const response = await route.fetch();
+      const messages = await response.json();
+      if (!Array.isArray(messages) || url.searchParams.has('before')) {
+        await route.fulfill({ response, json: messages });
+        return;
+      }
+      const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+      messages.unshift({
+        MessageID: 'e2e-late-image',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: '',
+        TimestampMS: timestampMS,
+        Status: '',
+        IsFromMe: false,
+        MediaID: 'v2msg:e2e-late-image:0',
+        MimeType: 'image/png',
+        source_platform: 'sms',
+        ...(state.version ? { media_version: state.version } : {}),
+      });
+      messages.unshift({
+        MessageID: 'e2e-late-image-neighbour',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: state.neighbourBody || 'Sent you a photo',
+        TimestampMS: timestampMS + 1,
+        Status: '',
+        IsFromMe: false,
+        source_platform: 'sms',
+      });
       await route.fulfill({ response, json: messages });
-      return;
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
     }
-    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
-    messages.unshift({
-      MessageID: 'e2e-late-image',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: '',
-      TimestampMS: timestampMS,
-      Status: '',
-      IsFromMe: false,
-      MediaID: 'v2msg:e2e-late-image:0',
-      MimeType: 'image/png',
-      source_platform: 'sms',
-      ...(state.version ? { media_version: state.version } : {}),
-    });
-    messages.unshift({
-      MessageID: 'e2e-late-image-neighbour',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: state.neighbourBody || 'Sent you a photo',
-      TimestampMS: timestampMS + 1,
-      Status: '',
-      IsFromMe: false,
-      source_platform: 'sms',
-    });
-    await route.fulfill({ response, json: messages });
   });
   const requests = [];
   await page.route(/\/api\/media\/e2e-late-image/, async route => {
@@ -2518,56 +2524,62 @@ function parseByteRange(rangeHeader, totalLength) {
 }
 
 async function lateVideoThread(page, state) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
   const timestampMS = Date.now();
   await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
-    const url = new URL(route.request().url());
-    const response = await route.fetch();
-    const messages = await response.json();
-    if (!Array.isArray(messages) || url.searchParams.has('before')) {
-      await route.fulfill({ response, json: messages });
-      return;
-    }
-    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
-    const fillerCount = Number(state.offscreenFillerCount || 0);
-    for (let i = fillerCount; i >= 1; i--) {
+    try {
+      const url = new URL(route.request().url());
+      const response = await route.fetch();
+      const messages = await response.json();
+      if (!Array.isArray(messages) || url.searchParams.has('before')) {
+        await route.fulfill({ response, json: messages });
+        return;
+      }
+      const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+      const fillerCount = Number(state.offscreenFillerCount || 0);
+      for (let i = fillerCount; i >= 1; i--) {
+        messages.unshift({
+          MessageID: `e2e-late-video-filler-${i}`,
+          ConversationID: conversationID,
+          SenderName: 'Sarah Chen',
+          SenderNumber: '',
+          Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
+          TimestampMS: timestampMS + 1 + i,
+          Status: '',
+          IsFromMe: false,
+          source_platform: 'sms',
+        });
+      }
       messages.unshift({
-        MessageID: `e2e-late-video-filler-${i}`,
+        MessageID: 'e2e-late-video',
         ConversationID: conversationID,
         SenderName: 'Sarah Chen',
         SenderNumber: '',
-        Body: `Later filler message ${i}\nLine 2 for height\nLine 3 for height`,
-        TimestampMS: timestampMS + 1 + i,
+        Body: '',
+        TimestampMS: timestampMS,
+        Status: '',
+        IsFromMe: false,
+        MediaID: 'v2msg:e2e-late-video:0',
+        MimeType: 'video/webm',
+        source_platform: 'sms',
+        ...(state.version ? { media_version: state.version } : {}),
+      });
+      messages.unshift({
+        MessageID: 'e2e-late-video-neighbour',
+        ConversationID: conversationID,
+        SenderName: 'Sarah Chen',
+        SenderNumber: '',
+        Body: state.neighbourBody || 'Sent you a clip',
+        TimestampMS: timestampMS + 1,
         Status: '',
         IsFromMe: false,
         source_platform: 'sms',
       });
+      await route.fulfill({ response, json: messages });
+    } catch (err) {
+      if (!isRouteTeardownError(page, err)) throw err;
     }
-    messages.unshift({
-      MessageID: 'e2e-late-video',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: '',
-      TimestampMS: timestampMS,
-      Status: '',
-      IsFromMe: false,
-      MediaID: 'v2msg:e2e-late-video:0',
-      MimeType: 'video/webm',
-      source_platform: 'sms',
-      ...(state.version ? { media_version: state.version } : {}),
-    });
-    messages.unshift({
-      MessageID: 'e2e-late-video-neighbour',
-      ConversationID: conversationID,
-      SenderName: 'Sarah Chen',
-      SenderNumber: '',
-      Body: state.neighbourBody || 'Sent you a clip',
-      TimestampMS: timestampMS + 1,
-      Status: '',
-      IsFromMe: false,
-      source_platform: 'sms',
-    });
-    await route.fulfill({ response, json: messages });
   });
   const requests = [];
   await page.route(/\/api\/media\/e2e-late-video/, async route => {
@@ -8972,7 +8984,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  let draftsFetchCount = 0;
+  let draftsHoldArmed = false;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8992,8 +9004,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       url => url.pathname === '/api/drafts' && url.searchParams.get('conversation_id') === pagedConversationID,
       async route => {
         try {
-          draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          if (draftsHoldArmed) {
+            draftsHoldArmed = false;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -9048,6 +9060,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
       if (phase === 'refresh1_seen_then_aborted') {
+        draftsHoldArmed = true;
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,
@@ -9516,4 +9529,92 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     if (releaseDrafts) releaseDrafts();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
+});
+
+test('outbound read receipts guard centered search, backdated poll, and reconnect failure retry', async ({ page, request }) => {
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const taylorConversationID = await conversationIDNamed(page, 'Taylor Price');
+  const markReadCalls = [];
+  let failNextMarkRead = false;
+  await page.route('**/api/mark-read', async route => {
+    const req = route.request();
+    const body = req.postDataJSON();
+    const shouldFail = failNextMarkRead;
+    if (shouldFail) {
+      failNextMarkRead = false;
+    }
+    markReadCalls.push({
+      conversation_id: body && body.conversation_id,
+      fail: shouldFail,
+    });
+    if (shouldFail) {
+      await route.fulfill({ status: 500, body: 'transient failure' });
+      return;
+    }
+    await route.continue();
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  await expect(page.locator('#messages-area')).not.toHaveAttribute('aria-busy', 'true');
+  const sarahCallsBeforeSearch = markReadCalls.filter(c => c.conversation_id === sarahConversationID).length;
+
+  // 1. Centered search mode must suppress auto mark-read on incoming SSE/conversations refresh until returning to latest.
+  await page.locator('#thread-search-input').fill('reservation');
+  await expect(page.locator('#thread-search-results .thread-search-result')).toHaveCount(1);
+  await Promise.all([
+    page.waitForResponse(resp => resp.url().includes('/messages-around') && resp.ok()),
+    page.locator('#thread-search-results .thread-search-result').first().click(),
+  ]);
+  await expect(page.locator('#thread-search-clear')).toBeVisible();
+
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', Date.now() + 100);
+  await page.waitForTimeout(350);
+  expect(markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBe(sarahCallsBeforeSearch);
+
+  // Returning to latest view restores 'latest' and marks the deferred unread message read.
+  await page.locator('#thread-search-clear').click();
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBeGreaterThan(sarahCallsBeforeSearch);
+
+  // 2. Poll inserting a backdated incoming message (older timestamp than existing newest) still triggers mark-read.
+  let injectBackdated = true;
+  const countBeforeBackdate = markReadCalls.filter(c => c.conversation_id === sarahConversationID).length;
+  await interceptConversationMessages(page, sarahConversationID, async ({ route }) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const list = Array.isArray(payload) ? payload : (payload.messages || []);
+    const minTS = list.reduce((acc, m) => Math.min(acc, Number(m && m.TimestampMS) || Date.now()), Date.now());
+    const messages = injectBackdated
+      ? [
+          {
+            MessageID: 'e2e-backdated-skew-1',
+            ConversationID: sarahConversationID,
+            SenderName: 'Sarah Chen',
+            SenderNumber: '+14155550105',
+            Body: 'Late synced backdated message',
+            TimestampMS: Math.max(1000, minTS - 5000),
+            IsFromMe: false,
+            SourcePlatform: 'sms',
+          },
+          ...list,
+        ]
+      : list;
+    return { response, payload, messages };
+  });
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155550105', Date.now() + 200);
+  await expect(page.locator('#messages-area .msg[data-msg-id="e2e-backdated-skew-1"]')).toHaveCount(1);
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === sarahConversationID).length).toBeGreaterThan(countBeforeBackdate);
+
+  // 3. Failed /api/mark-read sets failedMarkReadConvoIds and retries cleanly when reopening Taylor Price.
+  injectBackdated = false;
+  await triggerConversationMessagesSSE(request, 'signal:+14155550115', 'Taylor Price', '+14155550115', Date.now() + 300);
+  await page.waitForTimeout(200);
+  failNextMarkRead = true;
+  await openConversation(page, 'Taylor Price');
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === taylorConversationID && c.fail).length).toBe(1);
+
+  await openConversation(page, 'Sarah Chen');
+  const taylorBeforeReopen = markReadCalls.filter(c => c.conversation_id === taylorConversationID).length;
+  await openConversation(page, 'Taylor Price');
+  await expect.poll(() => markReadCalls.filter(c => c.conversation_id === taylorConversationID && !c.fail).length).toBeGreaterThan(0);
+  expect(markReadCalls.filter(c => c.conversation_id === taylorConversationID).length).toBeGreaterThan(taylorBeforeReopen);
 });

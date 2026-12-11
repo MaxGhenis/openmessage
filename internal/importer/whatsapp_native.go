@@ -122,16 +122,17 @@ func (w *WhatsAppNative) ImportFromDB(store *db.Store) (*ImportResult, error) {
 
 		for _, m := range msgs {
 			msg := &db.Message{
-				MessageID:      "whatsapp:" + m.stanzaID,
-				ConversationID: convID,
-				SenderName:     m.senderName,
-				SenderNumber:   m.senderNumber,
-				Body:           m.text,
-				TimestampMS:    m.timestampMS,
-				Status:         "delivered",
-				IsFromMe:       m.isFromMe,
-				SourcePlatform: "whatsapp",
-				SourceID:       m.stanzaID,
+				MessageID:       "whatsapp:" + m.stanzaID,
+				ConversationID:  convID,
+				SenderName:      m.senderName,
+				SenderNumber:    m.senderNumber,
+				Body:            m.text,
+				TimestampMS:     m.timestampMS,
+				Status:          "delivered",
+				IsFromMe:        m.isFromMe,
+				SourcePlatform:  "whatsapp",
+				SourceID:        m.stanzaID,
+				FromHistorySync: true,
 			}
 
 			if err := store.UpsertMessage(msg); err != nil {
@@ -200,6 +201,7 @@ func (w *WhatsAppNative) RepairLegacyMediaPlaceholders(store *db.Store) (*MediaR
 			mimeType = inferWhatsAppMediaMIME(mediaPath, msg.Body)
 		}
 		msg.MimeType = mimeType
+		msg.FromHistorySync = true
 		if err := store.UpsertMessage(msg); err != nil {
 			result.MessagesSkipped++
 			continue

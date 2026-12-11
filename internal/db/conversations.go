@@ -100,8 +100,14 @@ func (s *Store) InsertConversationIfAbsent(c *Conversation) (bool, error) {
 }
 
 func (s *Store) GetConversation(id string) (*Conversation, error) {
+	return queryConversation(s.db, id)
+}
+
+func queryConversation(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, id string) (*Conversation, error) {
 	c := &Conversation{}
-	err := s.db.QueryRow(`
+	err := q.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
 		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
@@ -209,6 +215,22 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 		return err
 	}
 
+	preserveSrcSuppressed := false
+	if source != nil {
+		if target == nil || target.UnreadCount == 0 {
+			var hasLiveTargetIncoming bool
+			_ = tx.QueryRow(
+				`SELECT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ? AND is_from_me = 0 AND from_history_sync = 0)`,
+				targetID,
+			).Scan(&hasLiveTargetIncoming)
+			if !hasLiveTargetIncoming {
+				preserveSrcSuppressed = true
+			}
+		}
+	}
+	if err := suppressSourceRowsForMergeTx(tx, sourceID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE messages SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
 		return err
 	}
@@ -216,6 +238,9 @@ func (s *Store) MergeConversationIDs(sourceID, targetID string) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE drafts SET conversation_id = ? WHERE conversation_id = ?`, targetID, sourceID); err != nil {
+		return err
+	}
+	if err := mergeReadReceiptCursorsTx(tx, sourceID, targetID, preserveSrcSuppressed); err != nil {
 		return err
 	}
 
@@ -259,6 +284,29 @@ func (s *Store) DeleteConversation(id string) error {
 
 func (s *Store) MarkConversationRead(id string) error {
 	_, err := s.db.Exec(`UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?`, id)
+	return err
+}
+
+// IncrementConversationUnread increments unread_count by 1 for an existing conversation.
+func (s *Store) IncrementConversationUnread(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE conversations SET unread_count = unread_count + 1 WHERE conversation_id = ?`, id)
+	return err
+}
+
+// SetConversationUnreadCount updates unread_count to a non-negative value.
+func (s *Store) SetConversationUnreadCount(id string, unread int) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	if unread < 0 {
+		unread = 0
+	}
+	_, err := s.db.Exec(`UPDATE conversations SET unread_count = ? WHERE conversation_id = ?`, unread, id)
 	return err
 }
 

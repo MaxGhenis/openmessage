@@ -28,6 +28,7 @@ type poller interface {
 	SendTextRequest(string, string, signallive.ReplyTarget) (int64, error)
 	SendEditRequest(string, string, string, signallive.ReplyTarget) (int64, error)
 	SendReactionRequest(string, signallive.ReactionTarget, string, string) error
+	SendReadReceiptRequest(string, []signallive.ReadReceiptTarget) error
 	SendMediaRequest(string, io.Reader, int64, string, string, string, signallive.ReplyTarget) (int64, error)
 	DownloadMediaRef(string, string, string, string, string, bool) ([]byte, string, error)
 	Status() signallive.StatusSnapshot
@@ -64,9 +65,10 @@ type Adapter struct {
 	now             func() time.Time
 	ingressFailures atomic.Uint64
 
-	mu       sync.Mutex
-	current  *run
-	starting bool
+	mu                 sync.Mutex
+	current            *run
+	starting           bool
+	recoveryBusyStreak int
 }
 
 func New(accountID string, live *signallive.Bridge) *Adapter {
@@ -82,13 +84,11 @@ func (a *Adapter) AccountID() string { return a.accountID }
 func (a *Adapter) Platform() bridge.Platform { return bridge.PlatformSignal }
 
 func (a *Adapter) DeclaredCapabilities() bridge.CapabilitySet {
-	// ReadReceipts deliberately remains undeclared. A 1:1 signal-cli
-	// sendReceipt adapter is deferred to a follow-up because sendReceipt has no
-	// --group-id and group receipt semantics cannot yet be served honestly.
 	return bridge.CapabilitySet{
 		TextSend:      true,
 		MediaSend:     true,
 		Reactions:     true,
+		ReadReceipts:  true,
 		PairQR:        true,
 		MediaDownload: true,
 		EditMessage:   true,
@@ -243,7 +243,7 @@ func (a *Adapter) SendReaction(
 	return bridge.SendResult{}, nil
 }
 
-// EditMessage adapts an edit request to Signal's --edit-timestamp command path.
+// EditMessage adapts an edit request to Signal's daemon editTimestamp RPC path.
 func (a *Adapter) EditMessage(
 	ctx context.Context,
 	req bridge.EditRequest,
@@ -346,6 +346,188 @@ func (a *Adapter) EditMessage(
 }
 
 var _ bridge.EditSender = (*Adapter)(nil)
+
+// MarkRead sends Signal read receipts for the incoming messages in req without
+// constructing a signal-cli poller when the bridge is disconnected.
+func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) error {
+	if ctx == nil {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_missing",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal mark-read context is nil"),
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       err,
+		}
+	}
+	if a == nil || a.poller == nil {
+		return signalNotConnectedError("mark_read")
+	}
+	if len(req.Messages) == 0 {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_no_messages",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       errors.New("Signal mark-read request has no messages"),
+		}
+	}
+	if !bridge.ReadReceiptProgressFromContext(ctx).BeginTracking() {
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_context_done",
+			Dispatch:    bridge.DispatchNotCalled,
+			Cause:       context.DeadlineExceeded,
+		}
+	}
+	var status signallive.StatusSnapshot
+	if tryPoller, ok := a.poller.(interface {
+		ReadReceiptStatus() (signallive.StatusSnapshot, bool)
+	}); ok {
+		var ready bool
+		status, ready = tryPoller.ReadReceiptStatus()
+		if !ready {
+			return a.recoveryBusyReadReceiptError(signallive.ErrReceiveRecoveryBusy)
+		}
+	} else {
+		status = a.poller.Status()
+	}
+	if !status.Connected || strings.TrimSpace(status.Account) == "" {
+		a.resetRecoveryBusyStreak()
+		return signalNotConnectedError("mark_read")
+	}
+
+	targets := make([]signallive.ReadReceiptTarget, 0, len(req.Messages))
+	for _, msg := range req.Messages {
+		targets = append(targets, signallive.ReadReceiptTarget{
+			RemoteID: msg.RemoteID,
+			AuthorID: msg.AuthorID,
+			Outgoing: msg.Outgoing,
+			SentAt:   msg.SentAt,
+		})
+	}
+	var err error
+	if ctxPoller, ok := a.poller.(interface {
+		SendReadReceiptRequestContext(context.Context, string, []signallive.ReadReceiptTarget) error
+	}); ok {
+		err = ctxPoller.SendReadReceiptRequestContext(ctx, req.Conversation.RemoteID, targets)
+	} else {
+		err = a.poller.SendReadReceiptRequest(req.Conversation.RemoteID, targets)
+	}
+	if err != nil {
+		if errors.Is(err, signallive.ErrReceiveRecoveryBusy) {
+			return a.recoveryBusyReadReceiptError(err)
+		}
+		a.resetRecoveryBusyStreak()
+		if errors.Is(err, signallive.ErrReadReceiptTargetUnsupported) {
+			dispatch := bridge.DispatchNotCalled
+			if signallive.IsPartialReadReceiptUnsupported(err) {
+				dispatch = bridge.DispatchUncertain
+			}
+			return bridge.OpError{
+				Class:       bridge.FailureUnsupported,
+				Operation:   "mark_read",
+				Fingerprint: "signal_read_receipt_target_unsupported",
+				Dispatch:    dispatch,
+				Cause:       err,
+			}
+		}
+		a.ReportError(err)
+		partialSent := signallive.IsPartialReadReceiptSendError(err)
+		batchDispatch := bridge.DispatchNotCalled
+		if partialSent {
+			batchDispatch = bridge.DispatchUncertain
+		}
+		switch {
+		case signallive.IsRateLimitError(err):
+			return bridge.OpError{
+				Class:       bridge.FailureRateLimited,
+				Operation:   "mark_read",
+				RetryAt:     signallive.RateLimitRetryAt(err, time.Now()),
+				Fingerprint: "signal_mark_read_rate_limited",
+				Dispatch:    batchDispatch,
+				Cause:       err,
+			}
+		case signallive.IsSendAccountInvalidError(err):
+			return bridge.OpError{
+				Class:       bridge.FailureReauthRequired,
+				Operation:   "mark_read",
+				Fingerprint: "signal_mark_read_reauth_required",
+				Dispatch:    batchDispatch,
+				Cause:       err,
+			}
+		case signallive.IsPermanentRecipientError(err):
+			return bridge.OpError{
+				Class:       bridge.FailureUnsupported,
+				Operation:   "mark_read",
+				Fingerprint: "signal_mark_read_recipient_unsupported",
+				Dispatch:    batchDispatch,
+				Cause:       err,
+			}
+		}
+		dispatch := bridge.DispatchNotCalled
+		if partialSent || (signallive.IsCommandError(err) && !signallive.IsSendNotDispatchedError(err)) {
+			dispatch = bridge.DispatchUncertain
+		}
+		return bridge.OpError{
+			Class:       bridge.FailureTransient,
+			Operation:   "mark_read",
+			Fingerprint: "signal_mark_read_failed",
+			Dispatch:    dispatch,
+			Cause:       err,
+		}
+	}
+	a.resetRecoveryBusyStreak()
+	return nil
+}
+
+const (
+	signalRecoveryBusyInitialBackoff = 10 * time.Second
+	signalRecoveryBusyMaxBackoff     = 60 * time.Second
+)
+
+func (a *Adapter) recoveryBusyReadReceiptError(cause error) bridge.OpError {
+	a.mu.Lock()
+	streak := a.recoveryBusyStreak
+	if streak < 16 {
+		a.recoveryBusyStreak++
+	}
+	a.mu.Unlock()
+	delay := signalRecoveryBusyInitialBackoff
+	for i := 0; i < streak && delay < signalRecoveryBusyMaxBackoff; i++ {
+		delay *= 2
+	}
+	if delay > signalRecoveryBusyMaxBackoff {
+		delay = signalRecoveryBusyMaxBackoff
+	}
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	return bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Operation:   "mark_read",
+		RetryAt:     now.Add(delay),
+		Fingerprint: "signal_mark_read_recovery_busy",
+		Dispatch:    bridge.DispatchNotCalled,
+		Cause:       cause,
+	}
+}
+
+func (a *Adapter) resetRecoveryBusyStreak() {
+	a.mu.Lock()
+	a.recoveryBusyStreak = 0
+	a.mu.Unlock()
+}
 
 func (a *Adapter) SendMedia(
 	ctx context.Context,
@@ -1098,6 +1280,7 @@ var (
 	_ bridge.CapabilityDeclarer = (*Adapter)(nil)
 	_ bridge.TextSender         = (*Adapter)(nil)
 	_ bridge.ReactionSender     = (*Adapter)(nil)
+	_ bridge.ReadReceiptSender  = (*Adapter)(nil)
 	_ bridge.MediaSender        = (*Adapter)(nil)
 	_ bridge.MediaDownloader    = (*Adapter)(nil)
 	_ bridge.Run                = (*run)(nil)

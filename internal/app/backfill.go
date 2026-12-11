@@ -100,6 +100,14 @@ func (a *App) Backfill() error {
 			continue
 		}
 
+		var (
+			localLatestTS int64
+			localLatestID string
+		)
+		if conv.GetUnread() {
+			localLatestTS, localLatestID = a.localMessageBoundary(conv.GetConversationID())
+		}
+
 		msgResp, err := catchUp.gm.FetchMessages(conv.GetConversationID(), 20, nil)
 		if err != nil {
 			if a.HandleGoogleAuthExpiredError(err) {
@@ -109,9 +117,7 @@ func (a *App) Backfill() error {
 			continue
 		}
 
-		for _, msg := range oldestFirst(msgResp.GetMessages()) {
-			catchUp.storeMessage(conv.GetConversationID(), conv, msg)
-		}
+		a.storeCatchUpMessages(catchUp, conv, msgResp.GetMessages(), localLatestTS, localLatestID)
 	}
 
 	a.Logger.Info().Int("conversations", len(convos)).Msg("Backfill complete")
@@ -219,6 +225,47 @@ func (a *App) StartGoogleWindowBackfill(since time.Time) bool {
 	if !a.beginBackfill() {
 		return false
 	}
+	a.clearPendingWindowBackfill()
+	go a.windowBackfill(since)
+	return true
+}
+
+func (a *App) queuePendingWindowBackfill(since time.Time) {
+	a.windowBackfillMu.Lock()
+	a.pendingWindowSince = since
+	a.hasPendingWindowSince = true
+	a.windowBackfillMu.Unlock()
+}
+
+func (a *App) clearPendingWindowBackfill() {
+	a.windowBackfillMu.Lock()
+	a.pendingWindowSince = time.Time{}
+	a.hasPendingWindowSince = false
+	a.windowBackfillMu.Unlock()
+}
+
+func (a *App) resumePendingWindowBackfill() bool {
+	a.windowBackfillMu.Lock()
+	if !a.hasPendingWindowSince {
+		a.windowBackfillMu.Unlock()
+		return false
+	}
+	a.windowBackfillMu.Unlock()
+
+	if !a.beginBackfill() {
+		return false
+	}
+	a.windowBackfillMu.Lock()
+	if !a.hasPendingWindowSince {
+		a.windowBackfillMu.Unlock()
+		a.endBackfill()
+		return false
+	}
+	since := a.pendingWindowSince
+	a.pendingWindowSince = time.Time{}
+	a.hasPendingWindowSince = false
+	a.windowBackfillMu.Unlock()
+
 	go a.windowBackfill(since)
 	return true
 }
@@ -232,12 +279,27 @@ func (a *App) StartGoogleWindowBackfill(since time.Time) bool {
 // recent reconcile it does not stop at the newest message already stored, which
 // after the live channel resumes sits above the hole.
 func (a *App) windowBackfill(since time.Time) {
-	defer a.endBackfill()
+	a.clientMu.RLock()
+	startGen := a.googleGeneration
+	a.clientMu.RUnlock()
+
+	var stoppedEarly bool
+	defer func() {
+		a.BackfillProgress.finish()
+		a.endBackfill()
+		if stoppedEarly {
+			a.clientMu.RLock()
+			newerReady := a.googleGeneration != nil && a.googleGeneration != startGen && a.Connected.Load()
+			a.clientMu.RUnlock()
+			if newerReady {
+				a.resumePendingWindowBackfill()
+			}
+		}
+	}()
 
 	// Progress is reset before anything can fail, so /api/backfill/status
 	// reports this run (with its error) rather than the previous one.
 	a.BackfillProgress.reset()
-	defer a.BackfillProgress.finish()
 
 	catchUp := a.beginGoogleCatchUp("window_backfill")
 	if catchUp == nil {
@@ -259,6 +321,8 @@ func (a *App) windowBackfill(since time.Time) {
 	}
 	seen := map[string]*gmproto.Conversation{}
 	aborted := func() {
+		stoppedEarly = true
+		a.queuePendingWindowBackfill(since)
 		a.BackfillProgress.addError("window backfill stopped early: the Google connection changed or ended; run it again")
 		a.emitConversationsChange()
 		a.emitMessagesChange("")
@@ -374,6 +438,9 @@ func (a *App) paginateFolder(
 				a.BackfillProgress.addError("")
 			}
 		}
+		if catchUp.closed {
+			return found, true
+		}
 
 		cursor = resp.GetCursor()
 		if cursor == nil {
@@ -436,6 +503,23 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 	}
 	windowed := stopBeforeMS > 0
+	classifyUnreadWindow := windowed && conv != nil && conv.GetUnread()
+	var (
+		localLatestTS    int64
+		localLatestID    string
+		unreadWindowMsgs []*gmproto.Message
+	)
+	if classifyUnreadWindow {
+		localLatestTS, localLatestID = a.localMessageBoundary(convID)
+	}
+	flushUnreadWindow := func() bool {
+		if !classifyUnreadWindow || len(unreadWindowMsgs) == 0 {
+			return false
+		}
+		total = a.storeCatchUpMessages(catchUp, conv, unreadWindowMsgs, localLatestTS, localLatestID)
+		unreadWindowMsgs = nil
+		return catchUp.closed
+	}
 	maxPages := deepBackfillMaxPages
 	if windowed {
 		maxPages = windowBackfillMaxPages
@@ -447,6 +531,7 @@ func (a *App) deepBackfillConversationWithTokenResult(
 
 	for page := 0; ; page++ {
 		if catchUp.shouldAbort("messages") {
+			flushUnreadWindow()
 			return total, true, nil
 		}
 		if page >= maxPages {
@@ -461,6 +546,11 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 		resp, err := catchUp.gm.FetchMessages(convID, 50, cursor)
 		if err != nil {
+			if IsGoogleAuthExpiredError(err) {
+				// Flush buffered unread pages before abortBackfillForGoogleAuthError
+				// notifies the adapter and closes generation admission.
+				flushUnreadWindow()
+			}
 			if a.abortBackfillForGoogleAuthError(catchUp.progress, err, "messages", fmt.Sprintf("fetch messages %s: %v", convID, err)) {
 				return total, true, err
 			}
@@ -490,18 +580,29 @@ func (a *App) deepBackfillConversationWithTokenResult(
 		}
 
 		reachedBoundary := false
-		for _, msg := range oldestFirst(msgs) {
-			catchUp.storeMessage(convID, conv, msg)
-			if catchUp.closed {
-				// Refused: its generation ended, so it is in neither store.
-				return total, true, nil
+		if classifyUnreadWindow {
+			// Buffer in Google's newest-first page order so storeCatchUpMessages'
+			// single oldestFirst pass reverses equal-timestamp ties only once.
+			for _, msg := range msgs {
+				unreadWindowMsgs = append(unreadWindowMsgs, msg)
+				if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
+					reachedBoundary = true
+				}
 			}
-			total++
-			// Only a real (positive) timestamp can place a message before the
-			// window; a message with no timestamp says nothing about where
-			// the page is.
-			if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
-				reachedBoundary = true
+		} else {
+			for _, msg := range oldestFirst(msgs) {
+				catchUp.storeMessage(convID, conv, msg)
+				if catchUp.closed {
+					// Refused: its generation ended, so it is in neither store.
+					return total, true, nil
+				}
+				total++
+				// Only a real (positive) timestamp can place a message before the
+				// window; a message with no timestamp says nothing about where
+				// the page is.
+				if ts := msg.GetTimestamp() / 1000; windowed && ts > 0 && ts < stopBeforeMS {
+					reachedBoundary = true
+				}
 			}
 		}
 		if reachedBoundary {
@@ -541,6 +642,10 @@ func (a *App) deepBackfillConversationWithTokenResult(
 			Int("batch", len(msgs)).
 			Int("total_so_far", total).
 			Msg("Deep backfill: fetched message batch")
+	}
+
+	if flushUnreadWindow() {
+		return total, true, nil
 	}
 
 	if total > 0 {
@@ -820,20 +925,8 @@ func (a *App) reconcileRecentConversations(reason string) {
 
 func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *gmproto.Conversation) (bool, bool) {
 	convID := conv.GetConversationID()
-	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
-	if err != nil {
-		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
-	}
-
-	var (
-		localLatestTS int64
-		localLatestID string
-		cursor        *gmproto.Cursor
-	)
-	if len(localLatest) > 0 {
-		localLatestTS = localLatest[0].TimestampMS
-		localLatestID = localLatest[0].MessageID
-	}
+	localLatestTS, localLatestID := a.localMessageBoundary(convID)
+	var cursor *gmproto.Cursor
 
 	// Fetch every page down to the newest stored message before storing any,
 	// then store them oldest first. The next reconcile pages down only to the
@@ -882,9 +975,7 @@ func (a *App) reconcileRecentConversationMessages(catchUp *googleCatchUp, conv *
 	if len(fetched) == 0 {
 		return false, false
 	}
-	for _, msg := range oldestFirst(fetched) {
-		catchUp.storeMessage(convID, conv, msg)
-	}
+	a.storeCatchUpMessages(catchUp, conv, fetched, localLatestTS, localLatestID)
 	return true, false
 }
 
@@ -1045,20 +1136,155 @@ func (a *App) storeConversation(conv *gmproto.Conversation) error {
 	return nil
 }
 
-func (a *App) storeMessage(msg *gmproto.Message) {
+func (a *App) localMessageBoundary(convID string) (int64, string) {
+	localLatest, err := a.Store.GetMessagesByConversation(convID, 1)
+	if err != nil {
+		a.Logger.Warn().Err(err).Str("conv_id", convID).Msg("Recent reconcile: read local boundary failed")
+		return 0, ""
+	}
+	if len(localLatest) == 0 {
+		return 0, ""
+	}
+	return localLatest[0].TimestampMS, localLatest[0].MessageID
+}
+
+// storeCatchUpMessages preserves offline arrivals on unread conversations as
+// non-history-sync rows so opening the thread later still acknowledges them.
+func (a *App) storeCatchUpMessages(
+	catchUp *googleCatchUp,
+	conv *gmproto.Conversation,
+	msgs []*gmproto.Message,
+	localLatestTS int64,
+	localLatestID string,
+) int {
+	if len(msgs) == 0 {
+		return 0
+	}
+	ordered := oldestFirst(msgs)
+	convID := conv.GetConversationID()
+	if conv == nil || !conv.GetUnread() {
+		stored := 0
+		for _, msg := range ordered {
+			catchUp.storeMessage(convID, conv, msg)
+			if catchUp.closed {
+				return stored
+			}
+			stored++
+		}
+		return stored
+	}
+
+	lastOutIdx := -1
+	lastInIdx := -1
+	localIdx := -1
+	isStub := make([]bool, len(ordered))
+	for i, msg := range ordered {
+		if msg == nil {
+			isStub[i] = true
+			continue
+		}
+		if localLatestID != "" && msg.GetMessageID() == localLatestID {
+			localIdx = i
+		}
+		if db.IsEmptyStubMessage(a.buildBackfillDBMessage(msg, false)) {
+			isStub[i] = true
+			continue
+		}
+		if client.MessageIsFromMe(msg) {
+			lastOutIdx = i
+			continue
+		}
+		lastInIdx = i
+	}
+
+	markLive := make([]bool, len(ordered))
+	if localLatestTS == 0 {
+		if lastInIdx >= 0 {
+			markLive[lastInIdx] = true
+		}
+	} else {
+		seenExisting := false
+		markedAny := false
+		lastUnstoredInIdx := -1
+		lastUnstoredPreOutIdx := -1
+		for i, msg := range ordered {
+			if isStub[i] {
+				continue
+			}
+			aboveBoundary := false
+			if i > lastOutIdx && !client.MessageIsFromMe(msg) {
+				if localIdx >= 0 {
+					aboveBoundary = i > localIdx
+				} else {
+					aboveBoundary = msg.GetTimestamp()/1000 > localLatestTS
+				}
+			}
+			exists := false
+			if !aboveBoundary {
+				if existing, err := a.Store.GetMessageByID(msg.GetMessageID()); err == nil && existing != nil {
+					exists = true
+				}
+			}
+			if exists {
+				seenExisting = true
+			}
+			if client.MessageIsFromMe(msg) {
+				continue
+			}
+			if i <= lastOutIdx {
+				if !exists {
+					if seenExisting {
+						markLive[i] = true
+						markedAny = true
+					} else {
+						lastUnstoredPreOutIdx = i
+					}
+				}
+				continue
+			}
+			if aboveBoundary || (!exists && seenExisting) {
+				markLive[i] = true
+				markedAny = true
+			} else if !exists {
+				lastUnstoredInIdx = i
+			}
+		}
+		if !markedAny {
+			if lastUnstoredInIdx > lastOutIdx {
+				markLive[lastUnstoredInIdx] = true
+			} else if lastUnstoredPreOutIdx >= 0 {
+				markLive[lastUnstoredPreOutIdx] = true
+			}
+		}
+	}
+
+	stored := 0
+	for i, msg := range ordered {
+		fromHistorySync := !markLive[i]
+		catchUp.storeMessageWithHistoryFlag(convID, conv, msg, fromHistorySync)
+		if catchUp.closed {
+			return stored
+		}
+		stored++
+	}
+	return stored
+}
+
+func (a *App) buildBackfillDBMessage(msg *gmproto.Message, fromHistorySync bool) *db.Message {
 	body := client.ExtractMessageBody(msg)
 	senderName, senderNumber := client.ExtractSenderInfo(msg)
 
 	dbMsg := &db.Message{
-		MessageID:      msg.GetMessageID(),
-		ConversationID: msg.GetConversationID(),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    msg.GetTimestamp() / 1000,
-		Status:         client.MessageStatusString(msg),
-		IsFromMe:       client.MessageIsFromMe(msg),
-		SourcePlatform: "sms",
+		MessageID:       msg.GetMessageID(),
+		ConversationID:  msg.GetConversationID(),
+		SenderName:      senderName,
+		SenderNumber:    senderNumber,
+		Body:            body,
+		TimestampMS:     msg.GetTimestamp() / 1000,
+		Status:          client.MessageStatusString(msg),
+		IsFromMe:        client.MessageIsFromMe(msg),
+		SourcePlatform:  "sms",
+		FromHistorySync: fromHistorySync,
 	}
 
 	if media := client.ExtractMediaInfo(msg); media != nil {
@@ -1073,6 +1299,15 @@ func (a *App) storeMessage(msg *gmproto.Message) {
 		}
 	}
 	dbMsg.ReplyToID = client.ExtractReplyToID(msg)
+	return dbMsg
+}
+
+func (a *App) storeMessage(msg *gmproto.Message) {
+	a.storeMessageWithHistoryFlag(msg, true)
+}
+
+func (a *App) storeMessageWithHistoryFlag(msg *gmproto.Message, fromHistorySync bool) {
+	dbMsg := a.buildBackfillDBMessage(msg, fromHistorySync)
 
 	// Skip empty contentless stubs so backfill doesn't repopulate "Empty
 	// message" rows that the live path and startup repair remove.

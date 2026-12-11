@@ -32,9 +32,10 @@ type v2StackDeps struct {
 
 	// These concrete adapter pointer types are a compile-time fence: metadata-only
 	// adapters from bridgeadapters/legacy.go cannot be registered for dispatch.
-	Google   *googleadapter.Adapter
-	WhatsApp *whatsappadapter.Adapter
-	Signal   *signaladapter.Adapter
+	Google                  *googleadapter.Adapter
+	WhatsApp                *whatsappadapter.Adapter
+	Signal                  *signaladapter.Adapter
+	SendReadReceiptsEnabled func() bool
 }
 
 type v2Stack struct {
@@ -269,6 +270,9 @@ func newV2Stack(deps v2StackDeps) (_ *v2Stack, resultErr error) {
 	)
 	if err != nil {
 		return nil, fmt.Errorf("configure v2 stack: create message service: %w", err)
+	}
+	if deps.SendReadReceiptsEnabled != nil {
+		service.SetReadReceiptsEnabledCheck(deps.SendReadReceiptsEnabled)
 	}
 	messages, err := sqlite.NewMessageRepository(store, clock.Now)
 	if err != nil {

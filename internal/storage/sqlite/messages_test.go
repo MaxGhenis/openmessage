@@ -1178,8 +1178,8 @@ func TestMessagesInboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		t,
 		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
 	)
-	if len(embeddedMigrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
+	if len(embeddedMigrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 4)
@@ -1201,6 +1201,143 @@ func TestMessagesInboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		if strict != 1 {
 			t.Fatalf("%s strict = %d, want 1", table, strict)
 		}
+	}
+}
+
+func TestMessageDeleteGatedIngestSeqSurvivesRowIDReuse(t *testing.T) {
+	ctx := context.Background()
+	store, repository := openMessageTestRepository(
+		t,
+		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
+	)
+	seedMessageProjectionGraph(t, store)
+
+	importMsg := func(id string, occurredAtMS int64) {
+		t.Helper()
+		msg := messageTestMessage(id, "conversation-a", "account-a", "remote-"+id, pointer("identity-a"))
+		msg.OccurredAtMS = occurredAtMS
+		if err := repository.ImportMessage(ctx, MessageProjection{Message: msg}); err != nil {
+			t.Fatalf("ImportMessage(%s): %v", id, err)
+		}
+	}
+
+	importMsg("m1", 2_000)
+	importMsg("m2", 3_000)
+
+	// Normal inserts keep ingest_seq=0 so they avoid extra writes/index updates.
+	for _, tc := range []struct {
+		id        string
+		wantRowID int64
+	}{
+		{"m1", 1},
+		{"m2", 2},
+	} {
+		var rowID, ingestSeq int64
+		if err := store.db.QueryRowContext(
+			ctx,
+			`SELECT rowid, ingest_seq FROM messages WHERE message_id = ?`,
+			tc.id,
+		).Scan(&rowID, &ingestSeq); err != nil {
+			t.Fatalf("query rowid/ingest_seq(%s): %v", tc.id, err)
+		}
+		if rowID != tc.wantRowID || ingestSeq != 0 {
+			t.Fatalf("%s (rowid, ingest_seq) = (%d, %d), want (%d, 0)", tc.id, rowID, ingestSeq, tc.wantRowID)
+		}
+	}
+
+	// Deleting the highest-rowid message records the scaled floor (2<<10 = 2048),
+	// so m3 reusing rowid 2 gets ingest_seq=2049 while m4 (rowid 3 -> 3072 > 2049)
+	// stops firing the trigger and keeps ingest_seq=0.
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM messages WHERE message_id = 'm2'`); err != nil {
+		t.Fatalf("DELETE m2: %v", err)
+	}
+	var floorSeq int64
+	if err := store.db.QueryRowContext(
+		ctx,
+		`SELECT next_ingest_seq FROM read_receipt_state WHERE id = 1`,
+	).Scan(&floorSeq); err != nil {
+		t.Fatalf("query read_receipt_state.next_ingest_seq: %v", err)
+	}
+	if floorSeq != 2048 {
+		t.Fatalf("next_ingest_seq after deleting rowid 2 = %d, want 2048", floorSeq)
+	}
+
+	importMsg("m3", 1_000)
+	importMsg("m4", 1_500)
+	importMsg("m5", 2_000)
+
+	var m3Seq, m4Seq int64
+	if err := store.db.QueryRowContext(ctx, `SELECT ingest_seq FROM messages WHERE message_id = 'm3'`).Scan(&m3Seq); err != nil || m3Seq != 2049 {
+		t.Fatalf("m3 ingest_seq = (%d, %v), want (2049, nil)", m3Seq, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT ingest_seq FROM messages WHERE message_id = 'm4'`).Scan(&m4Seq); err != nil || m4Seq != 0 {
+		t.Fatalf("m4 ingest_seq = (%d, %v), want (0, nil) (trigger should stop firing after rowid catches up)", m4Seq, err)
+	}
+
+	seqMap, err := repository.GetMessageRowIDs(ctx, []string{"m1", "m3", "m4", "m5"})
+	if err != nil {
+		t.Fatalf("GetMessageRowIDs(): %v", err)
+	}
+	if seqMap["m1"] != 1024 || seqMap["m3"] != 2049 || seqMap["m4"] != 3072 || seqMap["m5"] != 4096 {
+		t.Fatalf("GetMessageRowIDs = %v, want m1:1024 m3:2049 m4:3072 m5:4096", seqMap)
+	}
+	maxSeq, err := repository.GetMaxMessageRowID(ctx, "conversation-a")
+	if err != nil {
+		t.Fatalf("GetMaxMessageRowID(): %v", err)
+	}
+	if maxSeq != 4096 {
+		t.Fatalf("GetMaxMessageRowID = %d, want 4096", maxSeq)
+	}
+
+	// GetMinLiveIncomingSeq returns the earliest seq AND minimum occurred_at_ms
+	// across all uncovered rows (not only the first row's timestamp).
+	minSeq, occurredAtMS, found, err := repository.GetMinLiveIncomingSeq(ctx, "conversation-a", 1024)
+	if err != nil || !found || minSeq != 2049 || occurredAtMS != 1_000 {
+		t.Fatalf("GetMinLiveIncomingSeq(after 1024) = (%d, %d, %v, %v), want (2049, 1000, true, nil)", minSeq, occurredAtMS, found, err)
+	}
+	// When m3 (3000ms?) isn't older than later row m4: verify min occurred_at_ms across later rows.
+	if _, err := store.db.ExecContext(ctx, `UPDATE messages SET occurred_at_ms = 500 WHERE message_id = 'm4'`); err != nil {
+		t.Fatalf("backdate m4: %v", err)
+	}
+	minSeq2, minAt2, found2, err := repository.GetMinLiveIncomingSeq(ctx, "conversation-a", 1024)
+	if err != nil || !found2 || minSeq2 != 2049 || minAt2 != 500 {
+		t.Fatalf("GetMinLiveIncomingSeq(min across later rows) = (%d, %d, %v, %v), want (2049, 500, true, nil)", minSeq2, minAt2, found2, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE messages SET occurred_at_ms = 1500 WHERE message_id = 'm4'`); err != nil {
+		t.Fatalf("restore m4: %v", err)
+	}
+
+	uncoveredSeq, uncoveredFound, err := repository.GetMinUncoveredLiveIncomingSeq(ctx, "conversation-a", 1024, 1_200)
+	if err != nil || !uncoveredFound || uncoveredSeq != 3072 {
+		t.Fatalf("GetMinUncoveredLiveIncomingSeq(after 1024, >1200ms) = (%d, %v, %v), want (3072, true, nil)", uncoveredSeq, uncoveredFound, err)
+	}
+
+	// maxSeq=3072 includes m3@2049, m4@3072, and m1@1024 while excluding m5@4096.
+	boundedByMax, err := repository.ListMessagesByConversationWithRowIDSinceBounded(ctx, "conversation-a", 1_000, 0, 3072, 10)
+	if err != nil {
+		t.Fatalf("ListMessagesByConversationWithRowIDSinceBounded(maxSeq=3072): %v", err)
+	}
+	if len(boundedByMax) != 3 || boundedByMax[0].MessageID != "m3" || boundedByMax[0].RowID != 2049 ||
+		boundedByMax[1].MessageID != "m4" || boundedByMax[1].RowID != 3072 ||
+		boundedByMax[2].MessageID != "m1" || boundedByMax[2].RowID != 1024 {
+		t.Fatalf("boundedByMax = %+v, want [m3@2049 m4@3072 m1@1024]", boundedByMax)
+	}
+
+	// Same-timestamp tie cursor (2000, afterSeq=1024) excludes m1@1024 and keeps m5@4096.
+	tiePaged, err := repository.ListMessagesByConversationWithRowIDSinceBounded(ctx, "conversation-a", 2_000, 1024, 4096, 10)
+	if err != nil {
+		t.Fatalf("ListMessagesByConversationWithRowIDSinceBounded(tie): %v", err)
+	}
+	if len(tiePaged) != 1 || tiePaged[0].MessageID != "m5" || tiePaged[0].RowID != 4096 {
+		t.Fatalf("tiePaged = %+v, want [m5@4096]", tiePaged)
+	}
+
+	bounded, err := repository.ListMessagesByConversationBounded(ctx, "conversation-a", 0, "", 3072, 10)
+	if err != nil {
+		t.Fatalf("ListMessagesByConversationBounded(): %v", err)
+	}
+	if len(bounded) != 3 || bounded[0].MessageID != "m1" || bounded[1].MessageID != "m4" || bounded[2].MessageID != "m3" {
+		t.Fatalf("bounded = %+v, want [m1, m4, m3]", bounded)
 	}
 }
 

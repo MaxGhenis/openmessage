@@ -483,16 +483,135 @@ func TestWhatsAppHistorySyncWorkerProjectsFirstAndImportsSecond(t *testing.T) {
 		t.Fatalf("GetConversationByRemote(): %v", err)
 	}
 	for _, remoteID := range []string{"history-first", "history-second"} {
-		if _, err := harness.messages.GetMessageByRemote(
+		gotMsg, err := harness.messages.GetMessageByRemote(
 			context.Background(),
 			waWorkerAccountID,
 			conversation.ConversationID,
 			remoteID,
-		); err != nil {
+		)
+		if err != nil {
 			t.Errorf("GetMessageByRemote(%q): %v", remoteID, err)
+			continue
+		}
+		if !gotMsg.FromHistorySync {
+			t.Errorf("GetMessageByRemote(%q).FromHistorySync = false, want true", remoteID)
 		}
 	}
+	// HistorySync must seed the conversation read cursor to the newest imported
+	// history message so later mark-read never sends receipts for synced history.
+	histCursor, err := harness.store.GetLatestReadCursorForConversation(context.Background(), conversation.ConversationID)
+	if err != nil {
+		t.Fatalf("GetLatestReadCursorForConversation(history_sync) = %v", err)
+	}
+	if histCursor.LastReadAtMS != 1_700_000_002_000 || histCursor.LastReadRowID <= 0 {
+		t.Fatalf("histCursor = %+v, want LastReadAtMS=1700000002000 and LastReadRowID > 0", histCursor)
+	}
 	i01AssertNoPending(t, harness.messages)
+}
+
+func TestWhatsAppHistorySyncWithSkewedLiveIncomingUsesMinTimestampAndRowID(t *testing.T) {
+	harness := newWhatsAppWorkerHarness(t)
+
+	// 1. Live newer message inserted first (lower ingest_seq), then an >15m older skewed
+	//    live message inserted second (higher ingest_seq).
+	envNewer := waBaseMessageEnvelope()
+	envNewer.MessageID = "live-newer-first"
+	envNewer.TimestampMS = 1_700_005_000_000
+	recNewer, _ := waMessageRecord(t, envNewer, &waE2E.Message{Conversation: proto.String("newer first")})
+	recNewer.AccountID = waWorkerAccountID
+	recNewer.DedupeKey = "wa-skew-newer"
+	recNewer.ReceivedAt = waWorkerNow
+	if err := harness.sink.AppendIngress(context.Background(), recNewer); err != nil {
+		t.Fatal(err)
+	}
+
+	envOlder := waBaseMessageEnvelope()
+	envOlder.MessageID = "live-older-second"
+	envOlder.TimestampMS = 1_700_001_000_000
+	recOlder, _ := waMessageRecord(t, envOlder, &waE2E.Message{Conversation: proto.String("older skewed second")})
+	recOlder.AccountID = waWorkerAccountID
+	recOlder.DedupeKey = "wa-skew-older"
+	recOlder.ReceivedAt = waWorkerNow
+	if err := harness.sink.AppendIngress(context.Background(), recOlder); err != nil {
+		t.Fatal(err)
+	}
+
+	i01WaitFor(t, "two live skewed WhatsApp messages", func() bool {
+		return harness.counters.Snapshot(waWorkerAccountID).Projected == 2
+	})
+
+	// 2. HistorySync arrives with a newer timestamp than both live messages.
+	hist := waHistoryFixture()
+	hist.Conversations[0].Messages = []*waHistorySync.HistorySyncMsg{{
+		Message: &waWeb.WebMessageInfo{
+			Key: &waCommon.MessageKey{
+				RemoteJID: proto.String(waCanonicalChatJID),
+				FromMe:    proto.Bool(false),
+				ID:        proto.String("history-later-ts"),
+			},
+			Message:          &waE2E.Message{Conversation: proto.String("hist newer ts")},
+			MessageTimestamp: proto.Uint64(1_700_006_000),
+			Participant:      proto.String(waSenderJID),
+		},
+	}}
+	histRec := waHistoryRecord(t, hist)
+	histRec.AccountID = waWorkerAccountID
+	histRec.DedupeKey = "wa-skew-hist"
+	histRec.ReceivedAt = waWorkerNow
+	if err := harness.sink.AppendIngress(context.Background(), histRec); err != nil {
+		t.Fatal(err)
+	}
+	i01WaitFor(t, "WhatsApp skewed HistorySync", func() bool {
+		s := harness.counters.Snapshot(waWorkerAccountID)
+		return s.Projected+s.Imported >= 3
+	})
+
+	conversation, err := harness.store.GetConversationByRemote(waWorkerAccountID, "whatsapp:"+waCanonicalChatJID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// UpsertReadCursor runs after per-event projected/imported counter increments in processRecord.
+	var histCursor sqlite.ReadCursor
+	i01WaitFor(t, "WhatsApp history cursor write", func() bool {
+		c, cErr := harness.store.GetLatestReadCursorForConversation(context.Background(), conversation.ConversationID)
+		if cErr != nil {
+			return false
+		}
+		histCursor = c
+		return true
+	})
+	newerMsg, err := harness.messages.GetMessageByRemote(context.Background(), waWorkerAccountID, conversation.ConversationID, "live-newer-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	minLiveSeq, minLiveTS, hasLive, err := harness.messages.GetMinLiveIncomingSeq(context.Background(), conversation.ConversationID, 0)
+	if err != nil || !hasLive {
+		t.Fatalf("GetMinLiveIncomingSeq = (%d, %d, %v, %v)", minLiveSeq, minLiveTS, hasLive, err)
+	}
+	if minLiveTS != 1_700_001_000_000 {
+		t.Fatalf("GetMinLiveIncomingSeq minLiveTS = %d, want 1700001000000 (minimum across both rows)", minLiveTS)
+	}
+	if histCursor.LastReadAtMS > 1_700_001_000_000 || histCursor.LastReadRowID >= minLiveSeq {
+		t.Fatalf("histCursor = %+v (newerMsg=%s), want LastReadAtMS <= 1700001000000 and LastReadRowID < %d", histCursor, newerMsg.MessageID, minLiveSeq)
+	}
+}
+
+func TestWhatsAppDecoderHistorySyncSetsMessageEventFlag(t *testing.T) {
+	decoder := NewWhatsAppDecoder()
+	record := waHistoryRecord(t, waHistoryFixture())
+	record.AccountID = waDecoderAccountID
+	events, err := decoder.Decode(context.Background(), record)
+	if err != nil {
+		t.Fatalf("Decode(history): %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("decoded events = %d, want 2", len(events))
+	}
+	for i, ev := range events {
+		if ev.Kind != bridge.EventMessage || ev.Message == nil || !ev.Message.HistorySync {
+			t.Fatalf("event[%d] = %+v, want EventMessage with HistorySync=true", i, ev)
+		}
+	}
 }
 
 func TestWhatsAppReactionDeltasApplySwitchRemoveAndOrphanThroughWorker(t *testing.T) {

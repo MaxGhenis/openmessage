@@ -10,7 +10,7 @@ import (
 )
 
 // messageColumns is the canonical column list for SELECT queries on messages.
-const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited`
+const messageColumns = `message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, transcript, transcribed_at, transcript_model, edited, from_history_sync`
 
 var ErrMessageNotFound = errors.New("message not found")
 
@@ -83,6 +83,14 @@ func shouldTrackIngestSeq(m *Message) bool {
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 	_, err := s.upsertMessageAndIndexCoreTx(tx, m, 0, false)
 	return err
+}
+
+func (s *Store) upsertMessageAndIndexResultTx(tx *sql.Tx, m *Message) (bool, error) {
+	state, err := s.upsertMessageAndIndexCoreTx(tx, m, 0, false)
+	if err != nil {
+		return false, err
+	}
+	return state.Existed, nil
 }
 
 func (s *Store) upsertMessageAndIndexStateTx(tx *sql.Tx, m *Message, fixedIngestSeq int64) (messageUpsertState, error) {
@@ -186,6 +194,74 @@ func (s *Store) withSearchIndexSyncTx(tx *sql.Tx, messageID string, mutate func(
 	return nil
 }
 
+// UpsertIncomingMessageAtomic updates conversation metadata (without clobbering
+// existing unread_count), inserts/updates m with FTS indexing, bumps
+// last_message_ts, and increments unread_count only when m is newly inserted,
+// incrementUnreadIfNew is true, and m is a live incoming message. Reports
+// whether m did not already exist before this call.
+func (s *Store) UpsertIncomingMessageAtomic(c *Conversation, m *Message, incrementUnreadIfNew bool) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	if c != nil && strings.TrimSpace(c.ConversationID) != "" {
+		sourcePlatform := strings.TrimSpace(c.SourcePlatform)
+		if sourcePlatform == "" {
+			sourcePlatform = "sms"
+		}
+		displayProtocol := normalizeDisplayProtocol(c.DisplayProtocol)
+		notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
+		if _, err := tx.Exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+			ON CONFLICT(conversation_id) DO UPDATE SET
+				name=excluded.name,
+				is_group=excluded.is_group,
+				participants=excluded.participants,
+				last_message_ts=MAX(conversations.last_message_ts, excluded.last_message_ts),
+				source_platform=excluded.source_platform,
+				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
+				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
+				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, sourcePlatform, displayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode)); err != nil {
+			return false, err
+		}
+	}
+
+	if m == nil {
+		return false, tx.Commit()
+	}
+
+	existed, err := s.upsertMessageAndIndexResultTx(tx, m)
+	if err != nil {
+		return false, err
+	}
+
+	convID := strings.TrimSpace(m.ConversationID)
+	if convID == "" && c != nil {
+		convID = strings.TrimSpace(c.ConversationID)
+	}
+	if convID != "" {
+		if m.TimestampMS > 0 {
+			if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, convID); err != nil {
+				return false, err
+			}
+		}
+		if !existed && incrementUnreadIfNew && !m.IsFromMe && !m.FromHistorySync {
+			if _, err := tx.Exec(`UPDATE conversations SET unread_count = unread_count + 1 WHERE conversation_id = ?`, convID); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return !existed, nil
+}
+
 func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	if strings.TrimSpace(m.SourcePlatform) == "" {
 		m.SourcePlatform = "sms"
@@ -199,9 +275,12 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	// one is empty (an edit carries a non-empty body and still updates).
 	// Volatile fields (status, is_from_me, mentions_me, timestamp) are
 	// last-writer-wins because that's exactly what a status update changes.
+	// from_history_sync retains its initial persisted origin on conflict so a
+	// live-first message stays receipt-eligible across history overlap while a
+	// history-first message cannot become eligible via status re-delivery.
 	_, err := tx.Exec(`
-		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages (message_id, conversation_id, sender_name, sender_number, body, timestamp_ms, status, is_from_me, mentions_me, media_id, mime_type, decryption_key, reactions, reply_to_id, source_platform, source_id, edited, from_history_sync)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(message_id) DO UPDATE SET
 			conversation_id=excluded.conversation_id,
 			sender_name=CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -218,8 +297,9 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 			reply_to_id=CASE WHEN excluded.reply_to_id != '' THEN excluded.reply_to_id ELSE messages.reply_to_id END,
 			source_platform=excluded.source_platform,
 			source_id=CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE messages.source_id END,
-			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END
-	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited)
+			edited=CASE WHEN excluded.edited != 0 THEN 1 ELSE messages.edited END,
+			from_history_sync=messages.from_history_sync
+	`, m.MessageID, m.ConversationID, m.SenderName, m.SenderNumber, m.Body, m.TimestampMS, m.Status, m.IsFromMe, m.MentionsMe, m.MediaID, m.MimeType, m.DecryptionKey, m.Reactions, m.ReplyToID, m.SourcePlatform, m.SourceID, m.Edited, m.FromHistorySync)
 	if err != nil {
 		return err
 	}
@@ -1129,7 +1209,7 @@ func scanMessageRow(row interface {
 	Scan(...any) error
 }) (*Message, error) {
 	m := &Message{}
-	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited); err != nil {
+	if err := row.Scan(&m.MessageID, &m.ConversationID, &m.SenderName, &m.SenderNumber, &m.Body, &m.TimestampMS, &m.Status, &m.IsFromMe, &m.MentionsMe, &m.MediaID, &m.MimeType, &m.DecryptionKey, &m.Reactions, &m.ReplyToID, &m.SourcePlatform, &m.SourceID, &m.Transcript, &m.TranscribedAtMS, &m.TranscriptModel, &m.Edited, &m.FromHistorySync); err != nil {
 		return nil, err
 	}
 	return m, nil

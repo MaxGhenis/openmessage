@@ -24,6 +24,11 @@ const (
 	MessageStateActive  MessageState = "active"
 	MessageStateEdited  MessageState = "edited"
 	MessageStateDeleted MessageState = "deleted"
+
+	// messageSeqExpr derives a monotonic per-message sequence without extra
+	// write/index overhead on normal inserts; scaling rowid by 1024 provides
+	// sub-slot headroom so delete-gated inserts stop triggering once rowid advances.
+	messageSeqExpr = "(CASE WHEN ingest_seq > 0 THEN ingest_seq ELSE (rowid << 10) END)"
 )
 
 // InboxRecord is one durable, undecoded transport frame. ReceivedAtMS and
@@ -54,6 +59,7 @@ type Message struct {
 	ReplyToRemoteID  *string
 	LegacySendStatus *string
 	State            MessageState
+	FromHistorySync  bool
 	OccurredAtMS     int64
 	CreatedAtMS      int64
 	UpdatedAtMS      int64
@@ -331,18 +337,49 @@ func (r *MessageRepository) ListMessagesByConversation(
 	beforeID string,
 	limit int,
 ) ([]Message, error) {
+	return r.ListMessagesByConversationBounded(ctx, conversationID, beforeMS, beforeID, 0, limit)
+}
+
+// ListMessagesByConversationBounded returns a newest-first page constrained
+// to messages with monotonic ingest_seq <= maxSeq when maxSeq > 0.
+func (r *MessageRepository) ListMessagesByConversationBounded(
+	ctx context.Context,
+	conversationID string,
+	beforeMS int64,
+	beforeID string,
+	maxSeq int64,
+	limit int,
+) ([]Message, error) {
 	if limit <= 0 {
 		return []Message{}, nil
 	}
-	query := `
-		SELECT ` + messageColumns + `
-		FROM messages
-		WHERE conversation_id = ?
-		ORDER BY occurred_at_ms DESC, message_id DESC
-		LIMIT ?
-	`
-	args := []any{conversationID, limit}
-	if beforeMS > 0 {
+	var query string
+	var args []any
+	switch {
+	case beforeMS > 0 && beforeID != "" && maxSeq > 0:
+		query = `
+			SELECT ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ?
+			  AND ` + messageSeqExpr + ` <= ?
+			  AND (occurred_at_ms, message_id) < (?, ?)
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT ?
+		`
+		args = []any{conversationID, maxSeq, beforeMS, beforeID, limit}
+	case beforeMS > 0 && beforeID != "":
+		query = messagesBeforeCursorQuery
+		args = []any{conversationID, beforeMS, beforeID, limit}
+	case beforeMS > 0 && maxSeq > 0:
+		query = `
+			SELECT ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ? AND ` + messageSeqExpr + ` <= ? AND occurred_at_ms < ?
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT ?
+		`
+		args = []any{conversationID, maxSeq, beforeMS, limit}
+	case beforeMS > 0:
 		query = `
 			SELECT ` + messageColumns + `
 			FROM messages
@@ -351,10 +388,24 @@ func (r *MessageRepository) ListMessagesByConversation(
 			LIMIT ?
 		`
 		args = []any{conversationID, beforeMS, limit}
-		if beforeID != "" {
-			query = messagesBeforeCursorQuery
-			args = []any{conversationID, beforeMS, beforeID, limit}
-		}
+	case maxSeq > 0:
+		query = `
+			SELECT ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ? AND ` + messageSeqExpr + ` <= ?
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT ?
+		`
+		args = []any{conversationID, maxSeq, limit}
+	default:
+		query = `
+			SELECT ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ?
+			ORDER BY occurred_at_ms DESC, message_id DESC
+			LIMIT ?
+		`
+		args = []any{conversationID, limit}
 	}
 	rows, err := r.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -365,6 +416,341 @@ func (r *MessageRepository) ListMessagesByConversation(
 		return nil, fmt.Errorf("list messages for conversation %q: %w", conversationID, err)
 	}
 	return messages, nil
+}
+
+// MessageWithRowID pairs a normalized message with its SQLite rowid.
+type MessageWithRowID struct {
+	Message
+	RowID int64
+}
+
+// SignalTimestampMatch holds an incoming Signal message matching a sent
+// timestamp along with its conversation remote ID and sender identity strings.
+type SignalTimestampMatch struct {
+	Message
+	RemoteConversationID string
+	SenderRaw            string
+	SenderCanonical      string
+}
+
+// ListMessagesByConversationWithRowIDSince returns an oldest-first page of
+// messages in conversationID ordered by (occurred_at_ms ASC, ingest_seq ASC).
+func (r *MessageRepository) ListMessagesByConversationWithRowIDSince(
+	ctx context.Context,
+	conversationID string,
+	sinceMS int64,
+	afterRowID int64,
+	limit int,
+) ([]MessageWithRowID, error) {
+	return r.ListMessagesByConversationWithRowIDSinceBounded(ctx, conversationID, sinceMS, afterRowID, 0, limit)
+}
+
+// ListMessagesByConversationWithRowIDSinceBounded returns an oldest-first page
+// of messages in conversationID bounded to ingest_seq <= maxSeq when maxSeq > 0.
+func (r *MessageRepository) ListMessagesByConversationWithRowIDSinceBounded(
+	ctx context.Context,
+	conversationID string,
+	sinceMS int64,
+	afterSeq int64,
+	maxSeq int64,
+	limit int,
+) ([]MessageWithRowID, error) {
+	if limit <= 0 {
+		return []MessageWithRowID{}, nil
+	}
+	var query string
+	var args []any
+	switch {
+	case afterSeq > 0 && maxSeq > 0:
+		query = `
+			SELECT ` + messageSeqExpr + `, ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ?
+			  AND ` + messageSeqExpr + ` <= ?
+			  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND ` + messageSeqExpr + ` > ?))
+			ORDER BY occurred_at_ms ASC, ` + messageSeqExpr + ` ASC
+			LIMIT ?
+		`
+		args = []any{conversationID, maxSeq, sinceMS, sinceMS, afterSeq, limit}
+	case afterSeq > 0:
+		query = `
+			SELECT ` + messageSeqExpr + `, ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ?
+			  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND ` + messageSeqExpr + ` > ?))
+			ORDER BY occurred_at_ms ASC, ` + messageSeqExpr + ` ASC
+			LIMIT ?
+		`
+		args = []any{conversationID, sinceMS, sinceMS, afterSeq, limit}
+	case maxSeq > 0:
+		query = `
+			SELECT ` + messageSeqExpr + `, ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ? AND ` + messageSeqExpr + ` <= ? AND occurred_at_ms >= ?
+			ORDER BY occurred_at_ms ASC, ` + messageSeqExpr + ` ASC
+			LIMIT ?
+		`
+		args = []any{conversationID, maxSeq, sinceMS, limit}
+	default:
+		query = `
+			SELECT ` + messageSeqExpr + `, ` + messageColumns + `
+			FROM messages
+			WHERE conversation_id = ? AND occurred_at_ms >= ?
+			ORDER BY occurred_at_ms ASC, ` + messageSeqExpr + ` ASC
+			LIMIT ?
+		`
+		args = []any{conversationID, sinceMS, limit}
+	}
+	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list messages with rowid since %d for conversation %q: %w", sinceMS, conversationID, err)
+	}
+	return collectRows(rows, func(row rowScanner) (MessageWithRowID, error) {
+		var entry MessageWithRowID
+		var fromHistorySync int64
+		scanArgs := append([]any{&entry.RowID}, scanMessageFields(&entry.Message, &fromHistorySync)...)
+		err := row.Scan(scanArgs...)
+		entry.FromHistorySync = fromHistorySync != 0
+		return entry, err
+	})
+}
+
+// GetIncomingSignalMessagesAtTimestamp returns incoming messages for accountID
+// matching occurredAtMS along with their conversation remote ID and sender.
+func (r *MessageRepository) GetIncomingSignalMessagesAtTimestamp(
+	ctx context.Context,
+	accountID string,
+	occurredAtMS int64,
+) ([]SignalTimestampMatch, error) {
+	if strings.TrimSpace(accountID) == "" || occurredAtMS <= 0 {
+		return nil, nil
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT `+prefixedMessageColumns("m")+`,
+		       c.remote_conversation_id,
+		       COALESCE(i.raw_value, ''),
+		       COALESCE(i.canonical_value, '')
+		FROM messages m
+		JOIN conversations c ON c.account_id = m.account_id AND c.conversation_id = m.conversation_id
+		LEFT JOIN identities i ON i.account_id = m.account_id AND i.identity_id = m.sender_identity_id
+		WHERE m.account_id = ? AND m.direction = 'incoming' AND m.occurred_at_ms = ?
+		ORDER BY m.rowid ASC
+	`, accountID, occurredAtMS)
+	if err != nil {
+		return nil, fmt.Errorf("query Signal messages at %d for account %q: %w", occurredAtMS, accountID, err)
+	}
+	return collectRows(rows, func(row rowScanner) (SignalTimestampMatch, error) {
+		var match SignalTimestampMatch
+		var fromHistorySync int64
+		scanArgs := append(
+			scanMessageFields(&match.Message, &fromHistorySync),
+			&match.RemoteConversationID,
+			&match.SenderRaw,
+			&match.SenderCanonical,
+		)
+		err := row.Scan(scanArgs...)
+		match.FromHistorySync = fromHistorySync != 0
+		return match, err
+	})
+}
+
+// GetMessageRowIDs returns SQLite insertion rowids for the requested message IDs.
+func (r *MessageRepository) GetMessageRowIDs(
+	ctx context.Context,
+	messageIDs []string,
+) (map[string]int64, error) {
+	result := make(map[string]int64, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return result, nil
+	}
+	placeholders := make([]string, 0, len(messageIDs))
+	args := make([]any, 0, len(messageIDs))
+	seen := make(map[string]struct{}, len(messageIDs))
+	for _, id := range messageIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(args) == 0 {
+		return result, nil
+	}
+	query := `SELECT message_id, ` + messageSeqExpr + ` FROM messages WHERE message_id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := r.store.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("get message rowids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var rowID int64
+		if err := rows.Scan(&id, &rowID); err != nil {
+			return nil, fmt.Errorf("scan message rowid: %w", err)
+		}
+		result[id] = rowID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate message rowids: %w", err)
+	}
+	return result, nil
+}
+
+// GetMaxMessageRowID returns the highest SQLite insertion rowid in
+// conversationID, or 0 when the conversation has no messages.
+func (r *MessageRepository) GetMaxMessageRowID(
+	ctx context.Context,
+	conversationID string,
+) (int64, error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return 0, nil
+	}
+	var maxRowID sql.NullInt64
+	if err := r.store.db.QueryRowContext(
+		ctx,
+		`SELECT MAX(`+messageSeqExpr+`) FROM messages WHERE conversation_id = ?`,
+		conversationID,
+	).Scan(&maxRowID); err != nil {
+		return 0, fmt.Errorf("get max message rowid for conversation %q: %w", conversationID, err)
+	}
+	if !maxRowID.Valid {
+		return 0, nil
+	}
+	return maxRowID.Int64, nil
+}
+
+// GetMinLiveIncomingSeq returns the minimum monotonic ingest_seq and minimum
+// occurred_at_ms across non-history incoming messages in conversationID with
+// monotonic seq > afterSeq.
+func (r *MessageRepository) GetMinLiveIncomingSeq(
+	ctx context.Context,
+	conversationID string,
+	afterSeq int64,
+) (minSeq int64, occurredAtMS int64, found bool, err error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return 0, 0, false, nil
+	}
+	var nullMinSeq, nullMinAt sql.NullInt64
+	err = r.store.db.QueryRowContext(ctx, `
+		SELECT MIN(`+messageSeqExpr+`), MIN(occurred_at_ms)
+		FROM messages
+		WHERE conversation_id = ?
+		  AND direction = 'incoming'
+		  AND from_history_sync = 0
+		  AND occurred_at_ms > 0
+		  AND `+messageSeqExpr+` > ?
+	`, conversationID, afterSeq).Scan(&nullMinSeq, &nullMinAt)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("get min live incoming seq for conversation %q: %w", conversationID, err)
+	}
+	if !nullMinSeq.Valid || !nullMinAt.Valid {
+		return 0, 0, false, nil
+	}
+	return nullMinSeq.Int64, nullMinAt.Int64, true, nil
+}
+
+// GetMinUncoveredLiveIncomingSeq returns the minimum monotonic ingest_seq of any
+// non-history incoming message in conversationID with monotonic seq > afterSeq
+// that is either strictly newer than afterOccurredAtMS or (when coveredMessageIDs
+// is non-empty) at afterOccurredAtMS with a message_id outside coveredMessageIDs.
+func (r *MessageRepository) GetMinUncoveredLiveIncomingSeq(
+	ctx context.Context,
+	conversationID string,
+	afterSeq int64,
+	afterOccurredAtMS int64,
+	coveredMessageIDs ...string,
+) (minSeq int64, found bool, err error) {
+	if strings.TrimSpace(conversationID) == "" {
+		return 0, false, nil
+	}
+	covered := normalizeUniqueNonEmptyStrings(coveredMessageIDs)
+	if len(covered) == 0 {
+		var nullMinSeq sql.NullInt64
+		err = r.store.db.QueryRowContext(ctx, `
+			SELECT MIN(`+messageSeqExpr+`)
+			FROM messages
+			WHERE conversation_id = ?
+			  AND direction = 'incoming'
+			  AND from_history_sync = 0
+			  AND occurred_at_ms > ?
+			  AND `+messageSeqExpr+` > ?
+		`, conversationID, afterOccurredAtMS, afterSeq).Scan(&nullMinSeq)
+		if err != nil {
+			return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
+		}
+		if !nullMinSeq.Valid {
+			return 0, false, nil
+		}
+		return nullMinSeq.Int64, true, nil
+	}
+	if len(covered) <= 500 {
+		placeholders := strings.Repeat("?,", len(covered)-1) + "?"
+		args := make([]any, 0, 4+len(covered))
+		args = append(args, conversationID, afterSeq, afterOccurredAtMS, afterOccurredAtMS)
+		for _, id := range covered {
+			args = append(args, id)
+		}
+		var nullMinSeq sql.NullInt64
+		err = r.store.db.QueryRowContext(ctx, `
+			SELECT MIN(`+messageSeqExpr+`)
+			FROM messages
+			WHERE conversation_id = ?
+			  AND direction = 'incoming'
+			  AND from_history_sync = 0
+			  AND `+messageSeqExpr+` > ?
+			  AND (occurred_at_ms > ? OR (occurred_at_ms = ? AND message_id NOT IN (`+placeholders+`)))
+		`, args...).Scan(&nullMinSeq)
+		if err != nil {
+			return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
+		}
+		if !nullMinSeq.Valid {
+			return 0, false, nil
+		}
+		return nullMinSeq.Int64, true, nil
+	}
+	coveredSet := make(map[string]struct{}, len(covered))
+	for _, id := range covered {
+		coveredSet[id] = struct{}{}
+	}
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT message_id, occurred_at_ms, `+messageSeqExpr+`
+		FROM messages
+		WHERE conversation_id = ?
+		  AND direction = 'incoming'
+		  AND from_history_sync = 0
+		  AND `+messageSeqExpr+` > ?
+		  AND occurred_at_ms >= ?
+		ORDER BY `+messageSeqExpr+` ASC
+	`, conversationID, afterSeq, afterOccurredAtMS)
+	if err != nil {
+		return 0, false, fmt.Errorf("get min uncovered live incoming seq for conversation %q: %w", conversationID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id         string
+			occurredAt int64
+			seq        int64
+		)
+		if scanErr := rows.Scan(&id, &occurredAt, &seq); scanErr != nil {
+			return 0, false, fmt.Errorf("scan min uncovered live incoming seq for conversation %q: %w", conversationID, scanErr)
+		}
+		if occurredAt > afterOccurredAtMS {
+			return seq, true, nil
+		}
+		if _, ok := coveredSet[id]; !ok {
+			return seq, true, nil
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return 0, false, fmt.Errorf("iterate min uncovered live incoming seq for conversation %q: %w", conversationID, rowsErr)
+	}
+	return 0, false, nil
 }
 
 // ListMessagesByConversationAfter returns an oldest-first page after the
@@ -630,8 +1016,9 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			state,
 			occurred_at_ms,
 			created_at_ms,
-			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			updated_at_ms,
+			from_history_sync
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING
 	`,
 		message.MessageID,
@@ -647,6 +1034,7 @@ func (r *MessageRepository) InsertHistoricalMessage(
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
+		fromHistorySyncInt(message.FromHistorySync),
 	)
 	if err != nil {
 		return false, r.mapMessageWriteError(ctx, tx, message, err)
@@ -675,6 +1063,121 @@ func (r *MessageRepository) InsertHistoricalMessage(
 			return false, invalidMessageConstraintError(nil, err, "commit historical message insert")
 		}
 		return false, fmt.Errorf("insert historical message %q: commit: %w", message.MessageID, err)
+	}
+	return true, nil
+}
+
+// PromoteHistoryMessageToLive clears from_history_sync on an existing history
+// row when catch-up explicitly classifies the message as an unread live arrival,
+// and records it as a pending read-receipt target on any existing read_cursors
+// in that conversation without altering their watermark positions.
+func (r *MessageRepository) PromoteHistoryMessageToLive(
+	ctx context.Context,
+	messageID string,
+) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	messageID = strings.TrimSpace(messageID)
+	if messageID == "" {
+		return false, nil
+	}
+	tx, err := r.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: begin transaction: %w", messageID, err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE messages
+		SET from_history_sync = 0
+		WHERE message_id = ?
+		  AND from_history_sync = 1
+	`, messageID)
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: %w", messageID, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("promote history message %q to live: read rows affected: %w", messageID, err)
+	}
+	if affected == 0 {
+		return false, nil
+	}
+
+	var (
+		convID       string
+		direction    MessageDirection
+		occurredAtMS int64
+	)
+	if err := tx.QueryRowContext(ctx, `
+		SELECT conversation_id, direction, occurred_at_ms
+		FROM messages
+		WHERE message_id = ?
+	`, messageID).Scan(&convID, &direction, &occurredAtMS); err != nil {
+		return false, fmt.Errorf("promote history message %q to live: load position: %w", messageID, err)
+	}
+	if direction == MessageDirectionIncoming && convID != "" && occurredAtMS > 0 {
+		nowMS, nowErr := r.nowMS("promote history message to live")
+		if nowErr != nil {
+			return false, nowErr
+		}
+		rows, queryErr := tx.QueryContext(ctx, `
+			SELECT device_id, pending_target_ids_json
+			FROM read_cursors
+			WHERE conversation_id = ?
+		`, convID)
+		if queryErr != nil {
+			return false, fmt.Errorf("promote history message %q to live: load read cursors: %w", messageID, queryErr)
+		}
+		type cursorRow struct {
+			deviceID    string
+			pendingJSON sql.NullString
+		}
+		var cursors []cursorRow
+		for rows.Next() {
+			var row cursorRow
+			if scanErr := rows.Scan(&row.deviceID, &row.pendingJSON); scanErr != nil {
+				_ = rows.Close()
+				return false, fmt.Errorf("promote history message %q to live: scan read cursor: %w", messageID, scanErr)
+			}
+			cursors = append(cursors, row)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("promote history message %q to live: iterate read cursors: %w", messageID, rowsErr)
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return false, fmt.Errorf("promote history message %q to live: close read cursors: %w", messageID, closeErr)
+		}
+
+		for _, cursor := range cursors {
+			pendingIDs, decErr := decodeMessageIDList(cursor.pendingJSON.String, "pending target ids")
+			if decErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: %w", messageID, decErr)
+			}
+			updatedPending := normalizeUniqueNonEmptyStrings(pendingIDs, []string{messageID})
+			if len(updatedPending) == len(pendingIDs) {
+				continue
+			}
+			pendingJSON, encErr := encodeMessageIDList(updatedPending, "pending target ids")
+			if encErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: %w", messageID, encErr)
+			}
+			if _, updErr := tx.ExecContext(ctx, `
+				UPDATE read_cursors
+				SET pending_target_ids_json = ?,
+					updated_at_ms = MAX(updated_at_ms, ?)
+				WHERE device_id = ?
+				  AND conversation_id = ?
+			`, pendingJSON, nowMS, cursor.deviceID, convID); updErr != nil {
+				return false, fmt.Errorf("promote history message %q to live: record pending target: %w", messageID, updErr)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("promote history message %q to live: commit: %w", messageID, err)
 	}
 	return true, nil
 }
@@ -860,8 +1363,9 @@ func (r *MessageRepository) upsertMessage(
 			state,
 			occurred_at_ms,
 			created_at_ms,
-			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			updated_at_ms,
+			from_history_sync
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id, remote_message_id) DO UPDATE SET
 			sender_identity_id = excluded.sender_identity_id,
 			direction = excluded.direction,
@@ -895,6 +1399,7 @@ func (r *MessageRepository) upsertMessage(
 		message.OccurredAtMS,
 		nowMS,
 		nowMS,
+		fromHistorySyncInt(message.FromHistorySync),
 	); err != nil {
 		return r.mapMessageWriteError(ctx, tx, message, err)
 	}
@@ -1029,7 +1534,8 @@ const messageColumns = `
 	state,
 	occurred_at_ms,
 	created_at_ms,
-	updated_at_ms`
+	updated_at_ms,
+	from_history_sync`
 
 func prefixedMessageColumns(alias string) string {
 	return alias + `.message_id,
@@ -1044,12 +1550,12 @@ func prefixedMessageColumns(alias string) string {
 	` + alias + `.state,
 	` + alias + `.occurred_at_ms,
 	` + alias + `.created_at_ms,
-	` + alias + `.updated_at_ms`
+	` + alias + `.updated_at_ms,
+	` + alias + `.from_history_sync`
 }
 
-func scanMessage(row rowScanner) (Message, error) {
-	var message Message
-	err := row.Scan(
+func scanMessageFields(message *Message, fromHistorySync *int64) []any {
+	return []any{
 		&message.MessageID,
 		&message.ConversationID,
 		&message.AccountID,
@@ -1063,8 +1569,23 @@ func scanMessage(row rowScanner) (Message, error) {
 		&message.OccurredAtMS,
 		&message.CreatedAtMS,
 		&message.UpdatedAtMS,
-	)
+		fromHistorySync,
+	}
+}
+
+func scanMessage(row rowScanner) (Message, error) {
+	var message Message
+	var fromHistorySync int64
+	err := row.Scan(scanMessageFields(&message, &fromHistorySync)...)
+	message.FromHistorySync = fromHistorySync != 0
 	return message, err
+}
+
+func fromHistorySyncInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func sameProjectedMessage(existing Message, candidate Message) bool {

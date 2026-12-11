@@ -52,16 +52,17 @@ type googleFrameEnvelope struct {
 	ProtoB64        []byte `json:"proto_b64"`
 	IsOld           *bool  `json:"is_old,omitempty"`
 	ConversationB64 []byte `json:"conversation_b64,omitempty"`
+	Live            bool   `json:"live,omitempty"`
 }
 
 // GoogleIngressDedupeKey is the inbox dedupe key of a Google frame: the kind,
 // the remote ID, and a short hash of the protobuf. Live frames use the kinds
-// "msg" and "conv"; history frames use "hmsg" and "hconv", so the two origins
-// never collapse onto each other's rows. If they shared a key, a fetched copy
-// that reached the inbox first would swallow a later byte-identical live push:
-// the push would be replayed against an already-processed history row and
-// dropped as a stale replay (losing, say, an attachment that only the live
-// path records), and the live-delivery monitors would never see it.
+// "msg" and "conv"; history frames use "hmsg" (or "hmsg_live" when catch-up
+// retains live read-receipt eligibility) and "hconv", so the origins never
+// collapse onto each other's rows. If they shared a key, a fetched copy
+// that reached the inbox first would swallow a later byte-identical live push
+// or promotion: the push would be replayed against an already-processed history
+// row and dropped as a stale replay, losing live delivery or promotion.
 func GoogleIngressDedupeKey(kind, remoteID string, protoBytes []byte) string {
 	digest := sha256.Sum256(protoBytes)
 	return fmt.Sprintf("%s:%s:%x", kind, remoteID, digest[:4])
@@ -153,6 +154,31 @@ func GoogleHistoryMessageRecord(
 	message *gmproto.Message,
 	receivedAt time.Time,
 ) (bridge.RawIngressRecord, error) {
+	return googleHistoryMessageRecord(accountID, generation, conversationID, conversation, message, receivedAt, false)
+}
+
+// GoogleHistoryLiveMessageRecord builds a history-codec record for a catch-up
+// message that must retain live (non-history-sync) read-receipt eligibility in v2.
+func GoogleHistoryLiveMessageRecord(
+	accountID string,
+	generation bridge.Generation,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	receivedAt time.Time,
+) (bridge.RawIngressRecord, error) {
+	return googleHistoryMessageRecord(accountID, generation, conversationID, conversation, message, receivedAt, true)
+}
+
+func googleHistoryMessageRecord(
+	accountID string,
+	generation bridge.Generation,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+	receivedAt time.Time,
+	live bool,
+) (bridge.RawIngressRecord, error) {
 	if message == nil {
 		return bridge.RawIngressRecord{}, fmt.Errorf("marshal Google history message frame: message is nil")
 	}
@@ -174,14 +200,18 @@ func GoogleHistoryMessageRecord(
 		// thread; let the message route itself exactly as a live frame would.
 		conversation = nil
 	}
-	payload, protoBytes, err := marshalGoogleMessageEnvelope(message, true, conversation)
+	payload, protoBytes, err := marshalGoogleMessageEnvelope(message, true, conversation, live)
 	if err != nil {
 		return bridge.RawIngressRecord{}, err
+	}
+	dedupeKind := "hmsg"
+	if live {
+		dedupeKind = "hmsg_live"
 	}
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey("hmsg", googleMessageID(message), protoBytes),
+		DedupeKey:    GoogleIngressDedupeKey(dedupeKind, googleMessageID(message), protoBytes),
 		Codec:        GoogleHistoryCodec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -200,13 +230,14 @@ func MarshalGoogleMessageFrame(
 	if event.Message == nil {
 		return nil, nil, fmt.Errorf("marshal Google message frame: protobuf message is nil")
 	}
-	return marshalGoogleMessageEnvelope(event.Message, event.IsOld, nil)
+	return marshalGoogleMessageEnvelope(event.Message, event.IsOld, nil, false)
 }
 
 func marshalGoogleMessageEnvelope(
 	message *gmproto.Message,
 	isOld bool,
 	conversation *gmproto.Conversation,
+	live bool,
 ) (payload, protoBytes []byte, err error) {
 	protoBytes, err = proto.Marshal(message)
 	if err != nil {
@@ -216,6 +247,7 @@ func marshalGoogleMessageEnvelope(
 		Kind:     googleFrameMessage,
 		ProtoB64: protoBytes,
 		IsOld:    &isOld,
+		Live:     live,
 	}
 	if conversation != nil {
 		envelope.ConversationB64, err = proto.Marshal(conversation)
@@ -306,6 +338,11 @@ func (d *GoogleDecoder) Decode(
 			"decode Google ingress envelope: conversation_b64 is only valid on history message frames",
 		)
 	}
+	if envelope.Live && (!history || envelope.Kind != googleFrameMessage) {
+		return nil, fmt.Errorf(
+			"decode Google ingress envelope: live is only valid on history message frames",
+		)
+	}
 
 	switch envelope.Kind {
 	case googleFrameMessage:
@@ -316,7 +353,7 @@ func (d *GoogleDecoder) Decode(
 		if err := proto.Unmarshal(envelope.ProtoB64, &message); err != nil {
 			return nil, fmt.Errorf("decode Google message protobuf: %w", err)
 		}
-		events, err := d.decodeMessage(record.AccountID, &message)
+		events, err := d.decodeMessage(record.AccountID, &message, envelope.Live)
 		if err != nil || len(envelope.ConversationB64) == 0 {
 			return events, err
 		}
@@ -348,6 +385,7 @@ func (d *GoogleDecoder) Decode(
 func (d *GoogleDecoder) decodeMessage(
 	accountID string,
 	message *gmproto.Message,
+	live bool,
 ) ([]bridge.Event, error) {
 	body := client.ExtractMessageBody(message)
 	media := client.ExtractMediaInfo(message)
@@ -396,6 +434,7 @@ func (d *GoogleDecoder) decodeMessage(
 			Attachments:          attachments,
 			ReplyToRemoteID:      replyToRemoteID,
 			OccurredAt:           occurredAt,
+			Live:                 live,
 		},
 	}}
 

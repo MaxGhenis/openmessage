@@ -3111,8 +3111,8 @@ body::after {
 
 .sidebar-header {
   align-items: center;
-  gap: 12px;
-  padding: 12px 20px 10px;
+  gap: 8px;
+  padding: 12px 16px 10px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3130,7 +3130,8 @@ body::after {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .sidebar-brand-copy {
@@ -3167,9 +3168,9 @@ body::after {
 }
 
 .new-msg-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -3183,9 +3184,9 @@ body::after {
 }
 
 .notif-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -6157,6 +6158,9 @@ body::after {
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
+          <button class="new-msg-btn notif-btn active" id="read-receipts-btn" type="button" title="Send read receipts (enabled)" aria-label="Send read receipts" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>
+          </button>
           <button class="new-msg-btn notif-btn" id="notif-btn" type="button" title="Enable desktop notifications" aria-label="Enable desktop notifications" aria-pressed="false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 17h5l-1.4-1.4A2 2 0 0 1 18 14.2V11a6 6 0 1 0-12 0v3.2a2 2 0 0 1-.6 1.4L4 17h5"/><path d="M9.5 17a2.5 2.5 0 0 0 5 0"/></svg>
           </button>
@@ -6599,13 +6603,22 @@ body::after {
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
-  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '' };
+  let appStatus = { connected: false, google: {}, whatsapp: {}, signal: {}, backfill: {}, identity_name: '', send_read_receipts: true };
   const state = {
     v2Primary: null,
+    sendReadReceipts: true,
     whatsappGifSend: true,
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
+  const lastMarkedIncomingKeyByConvo = new Map();
+  const markReadInFlightByConvo = new Set();
+  const pendingMarkReadByConvo = new Map();
+  const deferredMarkReadConvoIds = new Set();
+  const failedMarkReadConvoIds = new Set();
+  const passiveAutoSelectedConvoIds = new Set();
+  let pendingInitialThreadResetToken = 0;
+  let nextSelectionIsAuto = false;
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6759,6 +6772,7 @@ body::after {
   const $replyToName = document.getElementById('reply-to-name');
   const $replyToText = document.getElementById('reply-to-text');
   const $replyClose = document.getElementById('reply-close');
+  const $readReceiptsBtn = document.getElementById('read-receipts-btn');
   const $editIndicator = document.getElementById('edit-indicator');
   const $editPreviewText = document.getElementById('edit-preview-text');
   const $editClose = document.getElementById('edit-close');
@@ -8867,7 +8881,7 @@ body::after {
     }
   }
 
-  async function revealAndSelectConversation(convo) {
+  async function revealAndSelectConversation(convo, options = {}) {
     if (!convo) return;
     let leftSearch = false;
     if ($searchInput.value.trim()) {
@@ -8883,7 +8897,7 @@ body::after {
       conversationsRefreshPendingAfterSearch = false;
       scheduleConversationsRefresh(0);
     }
-    await selectConversation(convo);
+    await selectConversation(convo, options);
   }
 
   function routeMetaCopy(convo, routes) {
@@ -10084,6 +10098,34 @@ body::after {
       return !!(nativeNotificationState && nativeNotificationState.enabled && nativeNotificationState.permission === 'granted');
     }
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
+  }
+
+  function syncReadReceiptsButton() {
+    if (!$readReceiptsBtn) return;
+    const enabled = state.sendReadReceipts !== false;
+    $readReceiptsBtn.classList.toggle('active', enabled);
+    $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    const label = enabled
+      ? 'Send read receipts (enabled — click to pause)'
+      : 'Send read receipts (paused — click to enable)';
+    $readReceiptsBtn.title = label;
+    $readReceiptsBtn.setAttribute('aria-label', label);
+  }
+
+  async function toggleReadReceipts() {
+    const nextEnabled = state.sendReadReceipts === false;
+    const res = await fetch(API + '/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ send_read_receipts: nextEnabled }),
+    });
+    if (!res.ok) {
+      throw new Error(await responseError(res));
+    }
+    const data = await res.json();
+    state.sendReadReceipts = data.send_read_receipts !== false;
+    syncReadReceiptsButton();
+    showThreadFeedback(state.sendReadReceipts ? 'Read receipts enabled.' : 'Read receipts paused.');
   }
 
   function syncNotificationButton() {
@@ -12202,8 +12244,178 @@ body::after {
 
   function syncActiveClusterState() {}
 
+  function isActiveThreadFocusedAndVisible(conversationID) {
+    return !!conversationID
+      && conversationID === activeConvoId
+      && activeThreadHasCommitted
+      && threadSearchMode !== 'centered'
+      && !(pendingInitialThreadResetToken && pendingInitialThreadResetToken === activeThreadToken)
+      && !passiveAutoSelectedConvoIds.has(conversationID)
+      && document.visibilityState === 'visible'
+      && document.hasFocus();
+  }
+
+  function engageActiveThread(convoId = activeConvoId) {
+    if (!convoId) return;
+    if (passiveAutoSelectedConvoIds.delete(convoId)) {
+      markVisibleActiveThreadRead();
+    }
+  }
+
+  function latestIncomingMessageKey(msgs) {
+    if (!Array.isArray(msgs) || !msgs.length) return '';
+    let count = 0;
+    let h1 = 2166136261;
+    let h2 = 0;
+    let lastPart = '';
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m || m.IsFromMe) continue;
+      const id = String(m.MessageID || '');
+      const ts = Number(m.TimestampMS || 0);
+      if (!id && ts <= 0) continue;
+      count++;
+      lastPart = `${id}:${ts}`;
+      for (let j = 0; j < lastPart.length; j++) {
+        h1 ^= lastPart.charCodeAt(j);
+        h1 = Math.imul(h1, 16777619) >>> 0;
+        h2 = (Math.imul(h2, 31) + lastPart.charCodeAt(j)) >>> 0;
+      }
+    }
+    if (count === 0) return '';
+    return `${count}:${lastPart}:${h1.toString(16)}:${h2.toString(16)}`;
+  }
+
+  function markConversationRead(convo, incomingKey = '', options = {}) {
+    const convoId = typeof convo === 'string' ? convo : (convo && convo.ConversationID) || '';
+    if (!convoId) return;
+    const force = !!options.force;
+    const key = String(incomingKey || '');
+    if (key && !force && lastMarkedIncomingKeyByConvo.get(convoId) === key && (!convo || !(convo.UnreadCount > 0))) {
+      return;
+    }
+    if (markReadInFlightByConvo.has(convoId)) {
+      const prev = pendingMarkReadByConvo.get(convoId);
+      pendingMarkReadByConvo.set(convoId, {
+        convo,
+        incomingKey: key || (prev && prev.incomingKey) || '',
+        force: force || !!(prev && prev.force),
+      });
+      return;
+    }
+
+    if (convo && typeof convo === 'object' && convo.UnreadCount > 0) {
+      convo.UnreadCount = 0;
+    }
+    const listConvo = allConversations.find(c => c.ConversationID === convoId);
+    if (listConvo && listConvo.UnreadCount > 0) {
+      listConvo.UnreadCount = 0;
+      updateTitleUnreadCount(allConversations);
+      if (!$searchInput.value.trim()) {
+        renderConversations(allConversations);
+      }
+    }
+    if (activeConversation && activeConversation.ConversationID === convoId && activeConversation.UnreadCount > 0) {
+      activeConversation.UnreadCount = 0;
+    }
+
+    failedMarkReadConvoIds.delete(convoId);
+    deferredMarkReadConvoIds.delete(convoId);
+    markReadInFlightByConvo.add(convoId);
+    fetch(API + '/api/mark-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: convoId }),
+    })
+      .then(async res => {
+        if (!res.ok) {
+          failedMarkReadConvoIds.add(convoId);
+          return;
+        }
+        let payload = null;
+        try {
+          payload = await res.json();
+        } catch {
+          payload = null;
+        }
+        if (payload && payload.receipt_held) {
+          failedMarkReadConvoIds.delete(convoId);
+          deferredMarkReadConvoIds.add(convoId);
+          return;
+        }
+        if (!failedMarkReadConvoIds.has(convoId)) {
+          deferredMarkReadConvoIds.delete(convoId);
+          lastMarkedIncomingKeyByConvo.set(convoId, key);
+        }
+      })
+      .catch(() => {
+        failedMarkReadConvoIds.add(convoId);
+      })
+      .finally(() => {
+        markReadInFlightByConvo.delete(convoId);
+        const pending = pendingMarkReadByConvo.get(convoId);
+        if (pending) {
+          pendingMarkReadByConvo.delete(convoId);
+          if (isActiveThreadFocusedAndVisible(convoId)) {
+            markConversationRead(pending.convo, pending.incomingKey, { force: pending.force });
+          } else {
+            deferredMarkReadConvoIds.add(convoId);
+          }
+        }
+      });
+  }
+
+  function syncReadStateAfterMessagesLoad(convoId, options = {}) {
+    if (!convoId || options.older) return;
+    const incomingKey = latestIncomingMessageKey(loadedMessages);
+    if (options.reset) {
+      if (!options.deferReadBaseline) {
+        if (state.v2Primary === false) {
+          lastMarkedIncomingKeyByConvo.set(convoId, incomingKey);
+        } else if (state.v2Primary === null) {
+          deferredMarkReadConvoIds.add(convoId);
+        }
+      }
+      return;
+    }
+    if (options.poll) {
+      if (pendingInitialThreadResetToken && pendingInitialThreadResetToken === activeThreadToken) {
+        return;
+      }
+      if (incomingKey && incomingKey !== lastMarkedIncomingKeyByConvo.get(convoId)) {
+        if (isActiveThreadFocusedAndVisible(convoId)) {
+          markConversationRead(activeConversation || { ConversationID: convoId }, incomingKey);
+        } else {
+          deferredMarkReadConvoIds.add(convoId);
+        }
+      }
+    }
+  }
+
+  function markVisibleActiveThreadRead() {
+    if (!activeThreadHasCommitted || threadSearchMode === 'centered') return;
+    if (!isActiveThreadFocusedAndVisible(activeConvoId)) return;
+    if (pendingInitialThreadResetToken && pendingInitialThreadResetToken === activeThreadToken) return;
+    const incomingKey = latestIncomingMessageKey(loadedMessages);
+    const hasUnread = !!(activeConversation && activeConversation.ConversationID === activeConvoId && activeConversation.UnreadCount > 0);
+    const isDeferred = deferredMarkReadConvoIds.has(activeConvoId);
+    const hadFailed = failedMarkReadConvoIds.has(activeConvoId);
+    const hasNewIncoming = !!(incomingKey && incomingKey !== (lastMarkedIncomingKeyByConvo.get(activeConvoId) ?? ''));
+    if (hasUnread || isDeferred || hadFailed || hasNewIncoming) {
+      markConversationRead(activeConversation || { ConversationID: activeConvoId }, incomingKey, { force: hasUnread || isDeferred || hadFailed });
+    }
+  }
+
   // ─── Select Conversation ───
-  async function selectConversation(convo) {
+  async function selectConversation(convo, options = {}) {
+    const autoSelected = !!options.autoSelected || nextSelectionIsAuto;
+    if (autoSelected) {
+      passiveAutoSelectedConvoIds.add(convo.ConversationID);
+    } else {
+      passiveAutoSelectedConvoIds.delete(convo.ConversationID);
+    }
+    const hadUnread = convo.UnreadCount > 0;
+    const wantsReadOnOpen = hadUnread || state.v2Primary === true || failedMarkReadConvoIds.has(convo.ConversationID);
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
@@ -12215,14 +12427,13 @@ body::after {
     document.body.classList.add('thread-open');
     syncConversationURL(convo.ConversationID);
 
-    // Mark as read
-    if (convo.UnreadCount > 0) {
+    if (hadUnread && !autoSelected) {
       convo.UnreadCount = 0;
-      fetch(API + '/api/mark-read', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversation_id: convo.ConversationID }),
-      }).catch(() => {});
+      const listConvo = allConversations.find(c => c.ConversationID === convo.ConversationID);
+      if (listConvo && listConvo.UnreadCount > 0) {
+        listConvo.UnreadCount = 0;
+        updateTitleUnreadCount(allConversations);
+      }
     }
 
     syncSidebarSelectionState();
@@ -12259,9 +12470,39 @@ body::after {
     }
     refreshConversationChrome();
     resetLoadedThreadState();
+    const postResetToken = activeThreadToken;
     $messagesArea.setAttribute('aria-busy', 'true');
     renderThreadPlaceholder('Loading messages...');
-    await loadMessages(convo.ConversationID, {reset: true});
+    pendingInitialThreadResetToken = postResetToken;
+    try {
+      await loadMessages(convo.ConversationID, { reset: true, deferReadBaseline: wantsReadOnOpen || state.v2Primary !== false });
+    } finally {
+      if (pendingInitialThreadResetToken === postResetToken) {
+        pendingInitialThreadResetToken = 0;
+      }
+    }
+    if (postResetToken === activeThreadToken && activeConvoId === convo.ConversationID) {
+      if (!activeThreadHasCommitted) {
+        if (hadUnread || state.v2Primary === true || failedMarkReadConvoIds.has(convo.ConversationID)) {
+          deferredMarkReadConvoIds.add(convo.ConversationID);
+        }
+      } else {
+        const incomingKey = latestIncomingMessageKey(loadedMessages);
+        const shouldReadNow = wantsReadOnOpen || state.v2Primary === true;
+        if (shouldReadNow) {
+          if (!autoSelected) {
+            markConversationRead(convo, incomingKey, { force: true });
+          } else {
+            lastMarkedIncomingKeyByConvo.delete(convo.ConversationID);
+            deferredMarkReadConvoIds.add(convo.ConversationID);
+          }
+        } else if (state.v2Primary === null) {
+          deferredMarkReadConvoIds.add(convo.ConversationID);
+        } else if (state.v2Primary === false) {
+          lastMarkedIncomingKeyByConvo.set(convo.ConversationID, incomingKey);
+        }
+      }
+    }
     loadScheduledMessages(convo.ConversationID);
   }
 
@@ -14159,6 +14400,12 @@ body::after {
       }
       updateLoadedMessageBounds();
       rememberKnownMessages(loadedMessages);
+      syncReadStateAfterMessagesLoad(convoId, {
+        older,
+        reset,
+        poll,
+        deferReadBaseline: !!options.deferReadBaseline,
+      });
       renderLoadedMessages({
         older,
         previousScrollTop,
@@ -14216,13 +14463,25 @@ body::after {
 
   async function clearThreadSearch({ restoreLatest = true } = {}) {
     const shouldReload = restoreLatest && activeConvoId && threadSearchMode === 'centered';
+    const convoId = activeConvoId;
     clearThreadSearchUI();
-    if (shouldReload) {
+    if (shouldReload && convoId) {
       $messagesArea.setAttribute('aria-busy', 'true');
       renderThreadPlaceholder('Loading latest messages...');
       resetLoadedThreadState();
-      loadScheduledMessages(activeConvoId);
-      await loadMessages(activeConvoId, { reset: true, forceBottom: true });
+      loadScheduledMessages(convoId);
+      const resetToken = activeThreadToken;
+      pendingInitialThreadResetToken = resetToken;
+      try {
+        await loadMessages(convoId, { reset: true, forceBottom: true, deferReadBaseline: true });
+      } finally {
+        if (pendingInitialThreadResetToken === resetToken) {
+          pendingInitialThreadResetToken = 0;
+        }
+      }
+      if (resetToken === activeThreadToken && activeConvoId === convoId) {
+        markVisibleActiveThreadRead();
+      }
     }
   }
 
@@ -16945,12 +17204,25 @@ body::after {
   }
 
   function applyAppStatus(status = {}) {
+    const prevGoogleConnected = !!(googleStatus && googleStatus.connected);
+    const prevGooglePhoneResponding = !!(googleStatus && googleStatus.phone_responding);
+    const prevWhatsAppConnected = !!(whatsAppStatus && whatsAppStatus.connected);
+    const prevSignalConnected = !!(signalStatus && signalStatus.connected);
+    const hadPriorStatus = !!appStatus && Object.keys(appStatus).length > 0;
     appStatus = status || {};
     googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
     whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
     signalStatus = normalizeSignalStatus(appStatus.signal || {});
     backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
     updateQueuedSendPlatformReadiness();
+    if (hadPriorStatus && (
+      (!prevGoogleConnected && googleStatus.connected)
+      || (!prevGooglePhoneResponding && googleStatus.connected && googleStatus.phone_responding)
+      || (!prevWhatsAppConnected && whatsAppStatus.connected)
+      || (!prevSignalConnected && signalStatus.connected)
+    )) {
+      markVisibleActiveThreadRead();
+    }
     // Only re-render when something the always-on UI actually shows changed.
     // The banner and empty state key off whether secondary platforms are
     // PAIRED, not their live connected flag — so a Signal/WhatsApp bridge
@@ -17833,6 +18105,8 @@ body::after {
       state.v2Primary = status.v2_primary === true;
       state.whatsappGifSend = nextWhatsAppGifSend;
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
+      state.sendReadReceipts = status.send_read_receipts !== false;
+      syncReadReceiptsButton();
       state.editCapabilities = nextEditCaps;
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
@@ -17842,6 +18116,11 @@ body::after {
       if (v2PrimaryChanged || capabilitiesChanged || activeConnectionChanged) {
         if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
+        if (state.v2Primary === true) {
+          markVisibleActiveThreadRead();
+        }
+      } else if (activeConvoId && failedMarkReadConvoIds.has(activeConvoId)) {
+        markVisibleActiveThreadRead();
       }
     } catch {
       browserOnline = browserReportsOnline();
@@ -17996,6 +18275,14 @@ body::after {
         payload.sender_number || ''
       );
     });
+    source.addEventListener('read_receipt_failed', (evt) => {
+      markHealthy();
+      const payload = parseStreamEvent(evt.data);
+      const failedConvoID = String(payload.conversation_id || '');
+      if (!failedConvoID) return;
+      failedMarkReadConvoIds.add(failedConvoID);
+      lastMarkedIncomingKeyByConvo.delete(failedConvoID);
+    });
     source.addEventListener('heartbeat', () => {
       markHealthy();
     });
@@ -18054,6 +18341,13 @@ body::after {
           activeConversation = refreshedActive;
           if (activeConvoId === refreshedActive.ConversationID) {
             refreshConversationChrome();
+            if (refreshedActive.UnreadCount > 0) {
+              if (isActiveThreadFocusedAndVisible(refreshedActive.ConversationID)) {
+                markConversationRead(refreshedActive, latestIncomingMessageKey(loadedMessages));
+              } else {
+                deferredMarkReadConvoIds.add(refreshedActive.ConversationID);
+              }
+            }
           }
         }
       }
@@ -18062,7 +18356,9 @@ body::after {
         const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
         if (requestedConvo) {
           pendingDeepLinkConversationID = '';
-          await revealAndSelectConversation(requestedConvo);
+          await revealAndSelectConversation(requestedConvo, {
+            autoSelected: true,
+          });
           return;
         }
         pendingDeepLinkConversationID = requestedConversationID;
@@ -18074,7 +18370,14 @@ body::after {
       const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
       if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
         const first = document.querySelector('.convo-item');
-        if (first) first.click();
+        if (first) {
+          nextSelectionIsAuto = true;
+          try {
+            first.click();
+          } finally {
+            nextSelectionIsAuto = false;
+          }
+        }
       }
     } catch (err) {
       console.error('Failed to load conversations:', err);
@@ -19084,6 +19387,23 @@ body::after {
   if ($copyDiagnosticsBtn) $copyDiagnosticsBtn.addEventListener('click', () => { copyDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to copy diagnostics')); });
   if ($downloadDiagnosticsBtn) $downloadDiagnosticsBtn.addEventListener('click', () => { downloadDiagnostics().catch(err => showThreadFeedback(err.message || 'Failed to export diagnostics')); });
   if ($reportIssueBtn) $reportIssueBtn.addEventListener('click', () => { reportIssue().catch(err => showThreadFeedback(err.message || 'Failed to prepare issue report')); });
+  if ($readReceiptsBtn) {
+    $readReceiptsBtn.addEventListener('click', () => {
+      toggleReadReceipts().catch(err => showThreadFeedback(err.message || 'Failed to update read receipts setting.'));
+    });
+  }
+  window.addEventListener('focus', markVisibleActiveThreadRead);
+  document.addEventListener('visibilitychange', markVisibleActiveThreadRead);
+  if ($messagesArea) {
+    $messagesArea.addEventListener('pointerdown', () => engageActiveThread());
+    $messagesArea.addEventListener('wheel', () => engageActiveThread(), { passive: true });
+    $messagesArea.addEventListener('touchstart', () => engageActiveThread(), { passive: true });
+  }
+  if ($composeBar) {
+    $composeBar.addEventListener('pointerdown', () => engageActiveThread());
+    $composeBar.addEventListener('focusin', () => engageActiveThread());
+    $composeBar.addEventListener('keydown', () => engageActiveThread());
+  }
   if ($notifBtn) $notifBtn.addEventListener('click', () => { toggleNotifications().catch(err => console.error('Failed to toggle notifications:', err)); });
   if ($outboxToggleBtn) $outboxToggleBtn.addEventListener('click', toggleOutboxTray);
   if ($outboxTrayClose) $outboxTrayClose.addEventListener('click', () => closeOutboxTray(true));
@@ -19151,6 +19471,7 @@ body::after {
     if (activeConvoId) {
       loadMessages(activeConvoId, {poll: true});
     }
+    markVisibleActiveThreadRead();
     scheduleOutboxRefresh(0);
     scheduleQueuedSendFlush(0);
     showThreadFeedback('Back online. Queued messages will send when their route is connected.');

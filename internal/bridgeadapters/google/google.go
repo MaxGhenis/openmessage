@@ -739,6 +739,26 @@ func (r *run) AppendHistoryMessage(
 	})
 }
 
+// AppendHistoryLiveMessage commits a catch-up message as a history frame while
+// carrying the live flag so v2 keeps outbound read-receipt eligibility.
+func (r *run) AppendHistoryLiveMessage(
+	ctx context.Context,
+	conversationID string,
+	conversation *gmproto.Conversation,
+	message *gmproto.Message,
+) error {
+	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
+		return ingest.GoogleHistoryLiveMessageRecord(
+			r.request.AccountID,
+			r.request.Generation,
+			conversationID,
+			conversation,
+			message,
+			receivedAt,
+		)
+	})
+}
+
 // appendHistory admits the hand-off like a libgm callback, so Stop joins it
 // and nothing commits once the generation has closed admission; the supervisor
 // fence rejects a late commit again. History goes through the sink's history
@@ -896,8 +916,9 @@ func googleEventDetail(evt any) string {
 }
 
 var (
-	_ bridge.Adapter            = (*Adapter)(nil)
-	_ bridge.CapabilityDeclarer = (*Adapter)(nil)
-	_ bridge.Run                = (*run)(nil)
-	_ app.GoogleHistoryIngress  = (*run)(nil)
+	_ bridge.Adapter               = (*Adapter)(nil)
+	_ bridge.CapabilityDeclarer    = (*Adapter)(nil)
+	_ bridge.Run                   = (*run)(nil)
+	_ app.GoogleHistoryIngress     = (*run)(nil)
+	_ app.GoogleLiveHistoryIngress = (*run)(nil)
 )

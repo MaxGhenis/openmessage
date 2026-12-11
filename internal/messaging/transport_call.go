@@ -292,23 +292,33 @@ func callTransport[T any](
 	}
 	var zero T
 	if reason == abandonReasonShutdown {
+		cause := fmt.Errorf("%s: abandoned at shutdown: %w", operation, ctx.Err())
+		if progress := bridge.ReadReceiptProgressFromContext(callCtx); progress != nil {
+			cause = progress.SealAndWrapError(cause)
+		}
+		cancel()
 		return zero, bridge.OpError{
 			Class:       bridge.FailureTransient,
 			Operation:   transportTimeoutOperation,
 			Fingerprint: transportShutdownFingerprint,
 			Dispatch:    bridge.DispatchUncertain,
-			Cause:       fmt.Errorf("%s: abandoned at shutdown: %w", operation, ctx.Err()),
+			Cause:       cause,
 		}
 	}
+	cause := fmt.Errorf(
+		"%s: the platform did not answer within %s; the message may still arrive",
+		operation,
+		timeout,
+	)
+	if progress := bridge.ReadReceiptProgressFromContext(callCtx); progress != nil {
+		cause = progress.SealAndWrapError(cause)
+	}
+	cancel()
 	return zero, bridge.OpError{
 		Class:       bridge.FailureTransient,
 		Operation:   transportTimeoutOperation,
 		Fingerprint: transportTimeoutFingerprint,
 		Dispatch:    bridge.DispatchUncertain,
-		Cause: fmt.Errorf(
-			"%s: the platform did not answer within %s; the message may still arrive",
-			operation,
-			timeout,
-		),
+		Cause:       cause,
 	}
 }

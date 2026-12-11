@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -176,4 +177,20 @@ func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
 	return bridge.ProfilePhoto(conversationID)
+}
+
+// MarkWhatsAppRead sends outbound WhatsApp read receipts through the active
+// bridge without initializing a new session when WhatsApp is unused.
+func (a *App) MarkWhatsAppRead(conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	return a.MarkWhatsAppReadContext(context.Background(), conversationID, messageIDs, senderID, readAt)
+}
+
+// MarkWhatsAppReadContext sends outbound WhatsApp read receipts through the
+// active bridge while respecting ctx cancellation and deadlines.
+func (a *App) MarkWhatsAppReadContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	bridge := a.GetWhatsApp()
+	if bridge == nil {
+		return fmt.Errorf("whatsapp bridge is not initialized: %w", whatsapplive.ErrSendNotDispatched)
+	}
+	return bridge.MarkReadRequestContext(ctx, conversationID, messageIDs, senderID, readAt)
 }

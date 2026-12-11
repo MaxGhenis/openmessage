@@ -793,3 +793,17 @@ func TestMarkReadRequestLeavesAnUnparseableBroadcastSenderOut(t *testing.T) {
 		t.Fatalf("receipts = %+v, want one with no participant", transport.receipts)
 	}
 }
+
+func TestMarkReadRequestContextHonorsCancellation(t *testing.T) {
+	transport := newReadReceiptTestTransport(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := connectedMediaTestBridge().MarkReadRequestContext(ctx, senderTestGroup, []string{"message-one"}, "+"+senderTestPhone, time.Now())
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrSendNotDispatched) {
+		t.Fatalf("MarkReadRequestContext(pre-canceled) err = %v, want context.Canceled + ErrSendNotDispatched", err)
+	}
+	if len(transport.receipts) != 0 {
+		t.Fatalf("transport receipts after canceled ctx = %d, want 0", len(transport.receipts))
+	}
+}

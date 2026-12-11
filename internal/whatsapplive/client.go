@@ -1967,6 +1967,36 @@ var ErrReadReceiptSenderUnknown = errors.New("whatsapp read receipt sender is no
 // lock, which another caller holds across its own fetch.
 var readReceiptAddressingTimeout = 10 * time.Second
 
+// ReadReceiptTarget identifies one incoming WhatsApp message and its sender
+// for outbound read-receipt batching.
+type ReadReceiptTarget struct {
+	MessageID string
+	SenderID  string
+}
+
+// ReadReceiptBatch is one WhatsApp read receipt's payload for a single sender.
+type ReadReceiptBatch struct {
+	SenderID   string
+	MessageIDs []string
+}
+
+// GroupReadReceiptBatches groups targets by stored sender in first-seen order
+// while preserving request order within each sender.
+func GroupReadReceiptBatches(targets []ReadReceiptTarget) []ReadReceiptBatch {
+	var batches []ReadReceiptBatch
+	bySender := make(map[string]int, len(targets))
+	for _, target := range targets {
+		idx, seen := bySender[target.SenderID]
+		if !seen {
+			idx = len(batches)
+			bySender[target.SenderID] = idx
+			batches = append(batches, ReadReceiptBatch{SenderID: target.SenderID})
+		}
+		batches[idx].MessageIDs = append(batches[idx].MessageIDs, target.MessageID)
+	}
+	return batches
+}
+
 // MarkReadRequest sends read receipts from v2 request data without loading
 // locally stored messages. senderID is the stored sender of every message in
 // messageIDs, since whatsmeow's MarkRead names one sender for all the messages
@@ -1980,6 +2010,18 @@ var readReceiptAddressingTimeout = 10 * time.Second
 // participant in a 1:1 chat either way; in other chats an unparseable sender
 // is left out, as a missing one is.
 func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	return b.MarkReadRequestContext(context.Background(), conversationID, messageIDs, senderID, readAt)
+}
+
+// MarkReadRequestContext sends read receipts from v2 request data while
+// honoring caller cancellation before and during addressing and transport send.
+func (b *Bridge) MarkReadRequestContext(ctx context.Context, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return markSendNotDispatched(err, true)
+	}
 	if len(messageIDs) == 0 {
 		return markSendNotDispatched(errors.New("at least one WhatsApp message ID is required"), true)
 	}
@@ -2003,14 +2045,19 @@ func (b *Bridge) MarkReadRequest(conversationID string, messageIDs []string, sen
 	if err != nil {
 		return markSendNotDispatched(err, true)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, readReceiptAddressingTimeout)
+	lookupCtx, cancelLookup := context.WithTimeout(reqCtx, readReceiptAddressingTimeout)
 	senderJID = b.groupSenderParticipant(cli, lookupCtx, chatJID, senderJID)
 	cancelLookup()
-	if err := markReadMessages(cli, ctx, ids, readAt, chatJID, senderJID); err != nil {
-		b.reportConnectionError(err)
+	if err := reqCtx.Err(); err != nil {
+		return markSendNotDispatched(err, true)
+	}
+	if err := markReadMessages(cli, reqCtx, ids, readAt, chatJID, senderJID); err != nil {
+		if ctx.Err() == nil {
+			b.reportConnectionError(err)
+		}
 		return fmt.Errorf("mark WhatsApp messages read: %w", err)
 	}
 	return nil
@@ -3082,7 +3129,7 @@ func (b *Bridge) handleLegacyMessageRecovering(evt *waevents.Message, chatJID wa
 			err = fmt.Errorf("legacy message handling panicked: %v", recovered)
 		}
 	}()
-	return b.handleLegacyMessage(evt, chatJID)
+	return b.handleLegacyMessage(evt, chatJID, true)
 }
 
 // legacyAheadRetention bounds legacyAhead: whatsmeow drops buffered
@@ -3135,18 +3182,18 @@ func (b *Bridge) handleMessageWithoutIngress(evt *waevents.Message) {
 		return
 	}
 	chatJID := b.normalizeConversationJID(evt.Info.Chat)
-	_ = b.handleLegacyMessageWithOptions(evt, chatJID, true)
+	_ = b.handleLegacyMessageWithOptions(evt, chatJID, true, false)
 }
 
 // handleLegacyMessage writes one message event to the legacy store. It returns
 // an error only when the message row could not be stored; events it skips on
 // purpose (reactions, protocol messages, unsupported or empty bodies) return
 // nil.
-func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID) error {
-	return b.handleLegacyMessageWithOptions(evt, chatJID, false)
+func (b *Bridge) handleLegacyMessage(evt *waevents.Message, chatJID watypes.JID, isLive bool) error {
+	return b.handleLegacyMessageWithOptions(evt, chatJID, false, isLive)
 }
 
-func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, deferGroupEnrich bool) error {
+func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID watypes.JID, deferGroupEnrich, isLive bool) error {
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
@@ -3184,35 +3231,13 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		return nil
 	}
 
-	conv, err := b.upsertConversationForMessageWithOptions(evt, deferGroupEnrich)
+	conv, msg, needsEnrich, err := b.storeLegacyIncomingMessage(evt, chatJID, body, isLive)
 	if err != nil {
-		b.logger.Warn().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to upsert WhatsApp conversation")
-	}
-	body = b.formatMentionedBody(body, evt.Message, conv)
-	senderName, senderNumber := b.resolveSender(evt, conv)
-	msg := &db.Message{
-		MessageID:      "whatsapp:" + string(evt.Info.ID),
-		ConversationID: waConversationID(chatJID),
-		SenderName:     senderName,
-		SenderNumber:   senderNumber,
-		Body:           body,
-		TimestampMS:    evt.Info.Timestamp.UnixMilli(),
-		Status:         "delivered",
-		IsFromMe:       evt.Info.IsFromMe,
-		MentionsMe:     b.messageMentionsOwnAccount(evt.Message),
-		ReplyToID:      extractReplyToID(evt.Message),
-		SourcePlatform: "whatsapp",
-		SourceID:       string(evt.Info.ID),
-	}
-	if mediaRef, mediaKey, mimeType, ok := extractStoredMediaRef(evt.Message); ok {
-		msg.MediaID = encodeStoredMediaRef(mediaRef)
-		msg.DecryptionKey = encodeBytes(mediaKey)
-		msg.MimeType = mimeType
-	}
-
-	if err := b.store.UpsertMessage(msg); err != nil {
-		b.logger.Error().Err(err).Str("msg_id", msg.MessageID).Msg("Failed to store WhatsApp message")
+		b.logger.Error().Err(err).Str("chat", evt.Info.Chat.String()).Msg("Failed to store WhatsApp message")
 		return err
+	}
+	if needsEnrich && !deferGroupEnrich && conv != nil {
+		b.spawnGroupEnrich(chatJID, true, false)
 	}
 	if msg.MediaID != "" {
 		if placeholder, err := b.store.FindUnresolvedWhatsAppPlaceholderAlias(msg.ConversationID, msg.TimestampMS, msg.Body, msg.SourceID); err != nil {
@@ -3224,9 +3249,6 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 		}
 	}
 	b.clearUnavailableRepairRequestsForSource(msg.SourceID)
-	if err := b.store.BumpConversationTimestamp(msg.ConversationID, msg.TimestampMS); err != nil {
-		b.logger.Warn().Err(err).Str("conv_id", msg.ConversationID).Msg("Failed to update WhatsApp conversation timestamp")
-	}
 
 	if !msg.IsFromMe && isRecentMessage(evt.Info.Timestamp) && b.callbacks.OnIncomingMessage != nil {
 		b.callbacks.OnIncomingMessage(msg)
@@ -3291,6 +3313,13 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 		return
 	}
 
+	isSelfRead := evt.Type == watypes.ReceiptTypeReadSelf || evt.Type == watypes.ReceiptTypePlayedSelf
+	type selfReadConv struct {
+		maxTS    int64
+		latestID string
+		idsAtTS  []string
+	}
+	selfReads := map[string]*selfReadConv{}
 	updatedConversations := map[string]struct{}{}
 	for _, id := range evt.MessageIDs {
 		msgID := "whatsapp:" + string(id)
@@ -3299,7 +3328,29 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 			b.logger.Warn().Err(err).Str("msg_id", msgID).Msg("Failed to load WhatsApp message for receipt")
 			continue
 		}
-		if msg == nil || !msg.IsFromMe {
+		if msg == nil {
+			continue
+		}
+		if isSelfRead {
+			if msg.IsFromMe || msg.TimestampMS <= 0 {
+				continue
+			}
+			entry := selfReads[msg.ConversationID]
+			if entry == nil {
+				entry = &selfReadConv{}
+				selfReads[msg.ConversationID] = entry
+			}
+			if msg.TimestampMS > entry.maxTS {
+				entry.maxTS = msg.TimestampMS
+				entry.latestID = msg.MessageID
+				entry.idsAtTS = []string{msg.MessageID}
+			} else if msg.TimestampMS == entry.maxTS {
+				entry.latestID = msg.MessageID
+				entry.idsAtTS = append(entry.idsAtTS, msg.MessageID)
+			}
+			continue
+		}
+		if !msg.IsFromMe {
 			continue
 		}
 		if !shouldUpgradeStatus(msg.Status, nextStatus) {
@@ -3313,7 +3364,19 @@ func (b *Bridge) handleReceipt(evt *waevents.Receipt) {
 		updatedConversations[msg.ConversationID] = struct{}{}
 	}
 
-	if len(updatedConversations) == 0 {
+	unreadChanged := false
+	for convID, entry := range selfReads {
+		changed, err := b.store.ReconcileUnreadAfterSelfRead(convID, entry.maxTS, entry.latestID, entry.idsAtTS)
+		if err != nil {
+			b.logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to reconcile WhatsApp self-read unread state")
+			continue
+		}
+		if changed {
+			unreadChanged = true
+		}
+	}
+
+	if len(updatedConversations) == 0 && !unreadChanged {
 		return
 	}
 	if b.callbacks.OnMessagesChange != nil {
@@ -3588,7 +3651,10 @@ func (b *Bridge) upsertConversationForMessageWithOptions(evt *waevents.Message, 
 	conversationID := waConversationID(chatJID)
 	lastTS := evt.Info.Timestamp.UnixMilli()
 
-	convo, needsEnrich, err := b.upsertConversationForMessageLocked(evt, chatJID, conversationID, lastTS)
+	b.convWriteMu.Lock()
+	convo, needsEnrich := b.buildConversationForMessageLocked(evt, chatJID, conversationID, lastTS)
+	err := b.store.UpsertConversation(convo)
+	b.convWriteMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -3598,10 +3664,43 @@ func (b *Bridge) upsertConversationForMessageWithOptions(evt *waevents.Message, 
 	return convo, nil
 }
 
-func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJID watypes.JID, conversationID string, lastTS int64) (*db.Conversation, bool, error) {
+func (b *Bridge) storeLegacyIncomingMessage(evt *waevents.Message, chatJID watypes.JID, body string, isLive bool) (*db.Conversation, *db.Message, bool, error) {
+	conversationID := waConversationID(chatJID)
+	lastTS := evt.Info.Timestamp.UnixMilli()
+
 	b.convWriteMu.Lock()
 	defer b.convWriteMu.Unlock()
 
+	conv, needsEnrich := b.buildConversationForMessageLocked(evt, chatJID, conversationID, lastTS)
+	formattedBody := b.formatMentionedBody(body, evt.Message, conv)
+	senderName, senderNumber := b.resolveSender(evt, conv)
+	msg := &db.Message{
+		MessageID:       "whatsapp:" + string(evt.Info.ID),
+		ConversationID:  conversationID,
+		SenderName:      senderName,
+		SenderNumber:    senderNumber,
+		Body:            formattedBody,
+		TimestampMS:     lastTS,
+		Status:          "delivered",
+		IsFromMe:        evt.Info.IsFromMe,
+		MentionsMe:      b.messageMentionsOwnAccount(evt.Message),
+		ReplyToID:       extractReplyToID(evt.Message),
+		SourcePlatform:  "whatsapp",
+		SourceID:        string(evt.Info.ID),
+		FromHistorySync: !isLive,
+	}
+	if mediaRef, mediaKey, mimeType, ok := extractStoredMediaRef(evt.Message); ok {
+		msg.MediaID = encodeStoredMediaRef(mediaRef)
+		msg.DecryptionKey = encodeBytes(mediaKey)
+		msg.MimeType = mimeType
+	}
+	if _, err := b.store.UpsertIncomingMessageAtomic(conv, msg, isLive && !evt.Info.IsFromMe); err != nil {
+		return nil, nil, false, err
+	}
+	return conv, msg, needsEnrich, nil
+}
+
+func (b *Bridge) buildConversationForMessageLocked(evt *waevents.Message, chatJID watypes.JID, conversationID string, lastTS int64) (*db.Conversation, bool) {
 	existing, _ := b.store.GetConversation(conversationID)
 
 	convo := &db.Conversation{
@@ -3625,11 +3724,8 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 		if convo.Participants == "" {
 			convo.Participants = "[]"
 		}
-		if err := b.store.UpsertConversation(convo); err != nil {
-			return nil, false, err
-		}
 		needsEnrich := chatJID.Server == watypes.GroupServer && (existing == nil || b.needsGroupEnrichment(chatJID, convo))
-		return convo, needsEnrich, nil
+		return convo, needsEnrich
 	}
 
 	name := b.contactDisplayName(chatJID, evt.Info.PushName)
@@ -3648,10 +3744,7 @@ func (b *Bridge) upsertConversationForMessageLocked(evt *waevents.Message, chatJ
 	}}); err == nil && participants != "" {
 		convo.Participants = participants
 	}
-	if err := b.store.UpsertConversation(convo); err != nil {
-		return nil, false, err
-	}
-	return convo, false, nil
+	return convo, false
 }
 
 func (b *Bridge) canStartAsyncGroupEnrich() bool {

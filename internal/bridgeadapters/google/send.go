@@ -553,7 +553,9 @@ func (a *Adapter) MarkRead(ctx context.Context, req bridge.ReadReceiptRequest) e
 			// The receipt may have reached the phone, and retrying it would
 			// hold the dispatch loop for another full timeout, so it is not
 			// retried (the same call the dispatcher's own bound makes).
-			a.phoneUnanswered("mark_read", "")
+			if !errors.Is(context.Cause(ctx), bridge.ErrReadReceiptPausedCancel) {
+				a.phoneUnanswered("mark_read", "")
+			}
 			failure.Dispatch = bridge.DispatchUncertain
 		}
 		return failure

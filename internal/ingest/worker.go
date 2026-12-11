@@ -13,6 +13,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/signallive"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
@@ -702,6 +703,11 @@ func (w *Worker) applyEvents(
 		}
 	}
 
+	type historyCursorWatermark struct {
+		messageID    string
+		occurredAtMS int64
+	}
+	historyCursors := make(map[string]historyCursorWatermark)
 	messageCount := 0
 	projected := false
 	for _, event := range events {
@@ -821,6 +827,88 @@ func (w *Worker) applyEvents(
 			}
 		}
 		messageCount++
+		if ((history && !event.Message.Live) || event.Message.HistorySync) && projection.Message.ConversationID != "" && projection.Message.OccurredAtMS > 0 {
+			convID := projection.Message.ConversationID
+			prev, ok := historyCursors[convID]
+			if !ok || projection.Message.OccurredAtMS >= prev.occurredAtMS {
+				historyCursors[convID] = historyCursorWatermark{
+					messageID:    projection.Message.MessageID,
+					occurredAtMS: projection.Message.OccurredAtMS,
+				}
+			}
+		}
+	}
+	if len(historyCursors) > 0 {
+		updatedAtMS, err := w.nowMS()
+		if err != nil {
+			return false, err
+		}
+		deviceID, err := w.resolveOrEnsureLocalDevice(ctx, accountID, updatedAtMS)
+		if err != nil {
+			return false, err
+		}
+		cursorMsgIDs := make([]string, 0, len(historyCursors))
+		for _, mark := range historyCursors {
+			if mark.messageID != "" {
+				cursorMsgIDs = append(cursorMsgIDs, mark.messageID)
+			}
+		}
+		cursorRowIDs, rowErr := w.messages.GetMessageRowIDs(ctx, cursorMsgIDs)
+		if rowErr != nil {
+			return false, rowErr
+		}
+		for convID, mark := range historyCursors {
+			var existingSeq, existingAt int64
+			if existing, curErr := w.store.GetLatestReadCursorForConversation(ctx, convID); curErr == nil {
+				existingSeq = existing.LastReadRowID
+				existingAt = existing.LastReadAtMS
+				if existingAt >= mark.occurredAtMS {
+					continue
+				}
+			} else if !errors.Is(curErr, sqlite.ErrNotFound) {
+				return false, curErr
+			}
+			msgID := mark.messageID
+			nextSeq := cursorRowIDs[msgID]
+			nextAt := mark.occurredAtMS
+			minLiveSeq, minLiveAt, hasLive, liveErr := w.messages.GetMinLiveIncomingSeq(ctx, convID, existingSeq)
+			if liveErr != nil {
+				return false, liveErr
+			}
+			if hasLive && minLiveSeq <= nextSeq {
+				if minLiveSeq-1 > existingSeq {
+					nextSeq = minLiveSeq - 1
+				} else {
+					nextSeq = existingSeq
+				}
+				if nextAt >= minLiveAt {
+					if minLiveAt > 1 {
+						nextAt = minLiveAt - 1
+					} else {
+						nextAt = 0
+					}
+					msgID = ""
+				}
+			}
+			if nextAt <= existingAt && nextSeq <= existingSeq {
+				continue
+			}
+			var msgIDPtr *string
+			if msgID != "" && nextAt > 0 {
+				msgIDPtr = &msgID
+			}
+			if err := w.store.UpsertReadCursor(sqlite.ReadCursor{
+				AccountID:         accountID,
+				DeviceID:          deviceID,
+				ConversationID:    convID,
+				LastReadMessageID: msgIDPtr,
+				LastReadAtMS:      nextAt,
+				LastReadRowID:     nextSeq,
+				UpdatedAtMS:       updatedAtMS,
+			}); err != nil {
+				return false, err
+			}
+		}
 	}
 
 	for _, event := range events {
@@ -1556,11 +1644,16 @@ func (w *Worker) historyMessage(
 	if message, ok := progress.insertedMessage(key); ok {
 		return message, true, nil
 	}
-	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
+	existing, found, err := w.findHistoryMessage(ctx, accountID, platform, event)
 	if err != nil {
 		return sqlite.Message{}, false, err
 	}
-	if exists {
+	if found {
+		if event.Live && !event.HistorySync && existing.FromHistorySync {
+			if _, err := w.messages.PromoteHistoryMessageToLive(ctx, existing.MessageID); err != nil {
+				return sqlite.Message{}, false, err
+			}
+		}
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1581,6 +1674,11 @@ func (w *Worker) historyMessage(
 		return sqlite.Message{}, false, err
 	}
 	if duplicateOf != nil {
+		if event.Live && !event.HistorySync && duplicateOf.FromHistorySync {
+			if _, err := w.messages.PromoteHistoryMessageToLive(ctx, duplicateOf.MessageID); err != nil {
+				return sqlite.Message{}, false, err
+			}
+		}
 		// History never refreshes an existing row, including its reactions;
 		// the stored copy stays as the live channel left it.
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1591,6 +1689,15 @@ func (w *Worker) historyMessage(
 		return sqlite.Message{}, false, err
 	}
 	if !inserted {
+		if event.Live && !event.HistorySync {
+			if raced, racedFound, findErr := w.findHistoryMessage(ctx, accountID, platform, event); findErr != nil {
+				return sqlite.Message{}, false, findErr
+			} else if racedFound && raced.FromHistorySync {
+				if _, err := w.messages.PromoteHistoryMessageToLive(ctx, raced.MessageID); err != nil {
+					return sqlite.Message{}, false, err
+				}
+			}
+		}
 		// Another row already holds this message's primary or natural key
 		// (for example under a thread a repair moved it to).
 		w.counters.account(accountID).historyExisting.Add(1)
@@ -1634,43 +1741,43 @@ func (w *Worker) historyMessageConversation(
 	return conversation, remoteID, nil
 }
 
-// historyMessageExists reports whether v2 already holds the message a history
+// findHistoryMessage looks up whether v2 already holds the message a history
 // frame carries: under the message ID derived from its wire identity (wherever
 // a rebind or repair has since moved that row), or under its remote ID in the
 // thread its wire conversation ID is bound to (an outbox echo re-keys a local
 // send row to the remote ID while keeping its own message ID). A malformed
 // event reports false so messageProjection rejects it exactly as it would a
 // live frame.
-func (w *Worker) historyMessageExists(
+func (w *Worker) findHistoryMessage(
 	ctx context.Context,
 	accountID string,
 	platform bridge.Platform,
 	event bridge.MessageEvent,
-) (bool, error) {
+) (sqlite.Message, bool, error) {
 	remoteMessageID := strings.TrimSpace(event.RemoteMessageID)
 	remoteConversationID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if remoteMessageID == "" || strings.TrimSpace(remoteConversationID) == "" {
-		return false, nil
+		return sqlite.Message{}, false, nil
 	}
 	derivedID := v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID)
-	if _, err := w.messages.GetMessage(ctx, derivedID); err == nil {
-		return true, nil
+	if msg, err := w.messages.GetMessage(ctx, derivedID); err == nil {
+		return msg, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
 	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
-		return false, nil
+		return sqlite.Message{}, false, nil
 	}
 	if err != nil {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
-	if _, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
-		return true, nil
+	if msg, err := w.messages.GetMessageByRemote(ctx, accountID, conversation.ConversationID, remoteMessageID); err == nil {
+		return msg, true, nil
 	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return false, err
+		return sqlite.Message{}, false, err
 	}
-	return false, nil
+	return sqlite.Message{}, false, nil
 }
 
 func (w *Worker) resolveIdentity(
@@ -2198,6 +2305,7 @@ func (w *Worker) messageProjection(
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
 			State:            sqlite.MessageStateActive,
+			FromHistorySync:  (history && !event.Live) || event.HistorySync,
 			OccurredAtMS:     occurredAtMS,
 		},
 		Attachments: attachments,
@@ -2230,12 +2338,44 @@ func (w *Worker) signalOutgoingRemoteID(
 	}
 }
 
+func (w *Worker) resolveOrEnsureLocalDevice(
+	ctx context.Context,
+	accountID string,
+	nowMS int64,
+) (string, error) {
+	if device, err := w.store.GetLocalInstallationDevice(ctx, accountID); err == nil {
+		return device.DeviceID, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return "", err
+	}
+	fallbackID := v2keys.LocalInstallationDeviceID(accountID)
+	if err := w.store.UpsertDevice(sqlite.Device{
+		DeviceID:    fallbackID,
+		AccountID:   accountID,
+		Kind:        sqlite.DeviceKindLocalInstallation,
+		DisplayName: "OpenMessage",
+		State:       sqlite.DeviceStateActive,
+		IsCurrent:   true,
+		CreatedAtMS: nowMS,
+		UpdatedAtMS: nowMS,
+	}); err != nil {
+		return "", err
+	}
+	return fallbackID, nil
+}
+
 func (w *Worker) advanceReadCursor(
 	ctx context.Context,
 	accountID string,
 	platform bridge.Platform,
 	event bridge.ReceiptEvent,
 ) (bool, error) {
+	if platform == bridge.PlatformSignal {
+		if applied, handled, err := w.advanceSignalSelfReadCursors(ctx, accountID, event); handled || err != nil {
+			return applied, err
+		}
+	}
+
 	conversation, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 	if errors.Is(err, sqlite.ErrNotFound) {
 		return false, nil
@@ -2252,6 +2392,7 @@ func (w *Worker) advanceReadCursor(
 	}
 
 	var lastReadMessageID *string
+	var bestOccurredAtMS int64
 	for index := len(event.RemoteMessageIDs) - 1; index >= 0; index-- {
 		remoteID := strings.TrimSpace(event.RemoteMessageIDs[index])
 		if remoteID == "" {
@@ -2264,13 +2405,16 @@ func (w *Worker) advanceReadCursor(
 			remoteID,
 		)
 		if errors.Is(getErr, sqlite.ErrNotFound) {
-			break
+			continue
 		}
 		if getErr != nil {
 			return false, getErr
 		}
-		lastReadMessageID = &message.MessageID
-		break
+		if lastReadMessageID == nil || message.OccurredAtMS >= bestOccurredAtMS {
+			msgID := message.MessageID
+			lastReadMessageID = &msgID
+			bestOccurredAtMS = message.OccurredAtMS
+		}
 	}
 	readAtMS := event.OccurredAt.UnixMilli()
 	if readAtMS <= 0 {
@@ -2291,6 +2435,138 @@ func (w *Worker) advanceReadCursor(
 		return false, err
 	}
 	return true, nil
+}
+
+func (w *Worker) advanceSignalSelfReadCursors(
+	ctx context.Context,
+	accountID string,
+	event bridge.ReceiptEvent,
+) (bool, bool, error) {
+	device, err := w.store.GetLocalInstallationDevice(ctx, accountID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	senderPrimary := strings.TrimSpace(event.Actor.Raw)
+	senderAlt := strings.TrimSpace(event.Actor.Canonical)
+	if senderPrimary == "" && senderAlt == "" {
+		return false, false, nil
+	}
+	type convCursorUpdate struct {
+		messageID    string
+		occurredAtMS int64
+		messageIDs   []string
+	}
+	byConv := make(map[string]convCursorUpdate)
+	matchedAny := false
+
+	for _, rawID := range event.RemoteMessageIDs {
+		ts, parseErr := strconv.ParseInt(strings.TrimSpace(rawID), 10, 64)
+		if parseErr != nil || ts <= 0 {
+			continue
+		}
+		candidates, queryErr := w.messages.GetIncomingSignalMessagesAtTimestamp(ctx, accountID, ts)
+		if queryErr != nil {
+			return false, true, queryErr
+		}
+		for _, candidate := range candidates {
+			if !signalReceiptMatchesSender(candidate, senderPrimary, senderAlt, ts) {
+				continue
+			}
+			matchedAny = true
+			existing, ok := byConv[candidate.ConversationID]
+			if candidate.MessageID != "" {
+				existing.messageIDs = append(existing.messageIDs, candidate.MessageID)
+			}
+			if !ok || candidate.OccurredAtMS >= existing.occurredAtMS {
+				existing.messageID = candidate.MessageID
+				existing.occurredAtMS = candidate.OccurredAtMS
+			}
+			byConv[candidate.ConversationID] = existing
+		}
+	}
+	if !matchedAny {
+		return false, false, nil
+	}
+	updatedAtMS, err := w.nowMS()
+	if err != nil {
+		return false, true, err
+	}
+	msgIDs := make([]string, 0, len(byConv))
+	for _, update := range byConv {
+		msgIDs = append(msgIDs, update.messageIDs...)
+	}
+	msgSeqs, seqErr := w.messages.GetMessageRowIDs(ctx, msgIDs)
+	if seqErr != nil {
+		return false, true, seqErr
+	}
+	for conversationID, update := range byConv {
+		msgID := update.messageID
+		var existingSeq int64
+		if existing, curErr := w.store.GetLatestReadCursorForConversation(ctx, conversationID); curErr == nil {
+			existingSeq = existing.LastReadRowID
+		} else if !errors.Is(curErr, sqlite.ErrNotFound) {
+			return false, true, curErr
+		}
+		nextSeq := msgSeqs[msgID]
+		minUncoveredSeq, hasUncovered, uncoveredErr := w.messages.GetMinUncoveredLiveIncomingSeq(ctx, conversationID, existingSeq, update.occurredAtMS, update.messageIDs...)
+		if uncoveredErr != nil {
+			return false, true, uncoveredErr
+		}
+		if hasUncovered && minUncoveredSeq <= nextSeq {
+			nextSeq = max(existingSeq, minUncoveredSeq-1)
+		}
+		var clampedIDs []string
+		ceilingSeq := max(existingSeq, nextSeq)
+		for _, id := range update.messageIDs {
+			if msgSeqs[id] > ceilingSeq {
+				clampedIDs = append(clampedIDs, id)
+			}
+		}
+		var msgIDPtr *string
+		if update.occurredAtMS > 0 && (nextSeq > 0 || len(clampedIDs) > 0) && msgID != "" {
+			msgIDPtr = &msgID
+		}
+		if err := w.store.UpsertReadCursor(sqlite.ReadCursor{
+			AccountID:         accountID,
+			DeviceID:          device.DeviceID,
+			ConversationID:    conversationID,
+			LastReadMessageID: msgIDPtr,
+			LastReadAtMS:      update.occurredAtMS,
+			LastReadRowID:     nextSeq,
+			ClampedMessageIDs: clampedIDs,
+			UpdatedAtMS:       updatedAtMS,
+		}); err != nil {
+			return false, true, err
+		}
+	}
+	return true, true, nil
+}
+
+func signalReceiptMatchesSender(
+	candidate sqlite.SignalTimestampMatch,
+	senderPrimary string,
+	senderAlt string,
+	timestamp int64,
+) bool {
+	for _, sender := range []string{senderPrimary, senderAlt} {
+		if sender == "" {
+			continue
+		}
+		if (candidate.SenderRaw != "" && signallive.AddressesMatch(candidate.SenderRaw, sender)) ||
+			(candidate.SenderCanonical != "" && signallive.AddressesMatch(candidate.SenderCanonical, sender)) {
+			return true
+		}
+		if candidate.RemoteConversationID == signallive.SignalConversationID(sender, "") {
+			return true
+		}
+		if candidate.RemoteMessageID == v2keys.SignalIncomingSourceID(candidate.RemoteConversationID, sender, timestamp) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Worker) nowMS() (int64, error) {

@@ -129,16 +129,17 @@ func (im *IMessage) ImportFromDB(store *db.Store) (*ImportResult, error) {
 
 		for _, m := range msgs {
 			msg := &db.Message{
-				MessageID:      "imessage:" + m.guid,
-				ConversationID: convID,
-				SenderName:     m.senderName,
-				SenderNumber:   m.senderID,
-				Body:           m.text,
-				TimestampMS:    m.timestampMS,
-				Status:         "delivered",
-				IsFromMe:       m.isFromMe,
-				SourcePlatform: "imessage",
-				SourceID:       m.guid,
+				MessageID:       "imessage:" + m.guid,
+				ConversationID:  convID,
+				SenderName:      m.senderName,
+				SenderNumber:    m.senderID,
+				Body:            m.text,
+				TimestampMS:     m.timestampMS,
+				Status:          "delivered",
+				IsFromMe:        m.isFromMe,
+				SourcePlatform:  "imessage",
+				SourceID:        m.guid,
+				FromHistorySync: true,
 			}
 
 			existing, err := store.GetMessageByID(msg.MessageID)

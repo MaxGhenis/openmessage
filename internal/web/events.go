@@ -3,12 +3,13 @@ package web
 import "sync"
 
 const (
-	EventTypeConversations = "conversations"
-	EventTypeDrafts        = "drafts"
-	EventTypeHeartbeat     = "heartbeat"
-	EventTypeMessages      = "messages"
-	EventTypeStatus        = "status"
-	EventTypeTyping        = "typing"
+	EventTypeConversations     = "conversations"
+	EventTypeDrafts            = "drafts"
+	EventTypeHeartbeat         = "heartbeat"
+	EventTypeMessages          = "messages"
+	EventTypeReadReceiptFailed = "read_receipt_failed"
+	EventTypeStatus            = "status"
+	EventTypeTyping            = "typing"
 
 	subscriberChannelBuffer = 8
 	subscriberMaxPending    = 128
@@ -74,6 +75,14 @@ func (s *eventSubscriber) enqueue(evt StreamEvent) {
 	s.mu.Lock()
 	if _, exists := s.pending[key]; !exists {
 		s.order = append(s.order, key)
+	} else if evt.Type == EventTypeReadReceiptFailed {
+		for i, k := range s.order {
+			if k == key {
+				s.order = append(s.order[:i], s.order[i+1:]...)
+				break
+			}
+		}
+		s.order = append(s.order, key)
 	}
 	s.pending[key] = evt
 	if len(s.order) > subscriberMaxPending {
@@ -108,6 +117,19 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		hasStatus = true
 	}
 
+	var failedReceipts []StreamEvent
+	for _, key := range s.order {
+		if evt, ok := s.pending[key]; ok && evt.Type == EventTypeReadReceiptFailed {
+			if incoming.Type == EventTypeReadReceiptFailed && key == streamEventKey(incoming) {
+				continue
+			}
+			failedReceipts = append(failedReceipts, evt)
+		}
+	}
+	if incoming.Type == EventTypeReadReceiptFailed {
+		failedReceipts = append(failedReceipts, incoming)
+	}
+
 	s.order = s.order[:0]
 	s.pending = make(map[string]StreamEvent)
 	if hasStatus {
@@ -118,6 +140,17 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeDrafts})] = StreamEvent{Type: EventTypeDrafts}
 	s.order = append(s.order, EventTypeConversations, streamEventKey(StreamEvent{Type: EventTypeMessages}), streamEventKey(StreamEvent{Type: EventTypeDrafts}))
+	avail := max(0, subscriberMaxPending-len(s.order))
+	if len(failedReceipts) > avail {
+		failedReceipts = failedReceipts[len(failedReceipts)-avail:]
+	}
+	for _, evt := range failedReceipts {
+		key := streamEventKey(evt)
+		if _, exists := s.pending[key]; !exists {
+			s.order = append(s.order, key)
+		}
+		s.pending[key] = evt
+	}
 }
 
 func (s *eventSubscriber) close() {
@@ -126,7 +159,7 @@ func (s *eventSubscriber) close() {
 
 func streamEventKey(evt StreamEvent) string {
 	switch evt.Type {
-	case EventTypeMessages, EventTypeDrafts, EventTypeTyping:
+	case EventTypeMessages, EventTypeDrafts, EventTypeTyping, EventTypeReadReceiptFailed:
 		return evt.Type + ":" + evt.ConversationID
 	default:
 		return evt.Type
@@ -241,5 +274,15 @@ func (b *EventBroker) PublishTyping(conversationID, senderName, senderNumber str
 		SenderName:     senderName,
 		SenderNumber:   senderNumber,
 		Typing:         &typing,
+	})
+}
+
+func (b *EventBroker) PublishReadReceiptFailed(conversationID string) {
+	if b == nil {
+		return
+	}
+	b.Publish(StreamEvent{
+		Type:           EventTypeReadReceiptFailed,
+		ConversationID: conversationID,
 	})
 }

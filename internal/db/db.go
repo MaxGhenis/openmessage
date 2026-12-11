@@ -23,8 +23,9 @@ type Store struct {
 	afterVacuumHook  func(context.Context, *sql.Conn) error
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
-	afterReclaimBeginHook func(context.Context) error
-	path                  string
+	afterReclaimBeginHook               func(context.Context) error
+	onEnsureMessageIngestSeqBeforeBegin func()
+	path                                string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
 	logger zerolog.Logger
@@ -79,6 +80,7 @@ type Message struct {
 	Transcript      string `json:"transcript,omitempty"`
 	TranscribedAtMS int64  `json:"transcribed_at_ms,omitempty"`
 	TranscriptModel string `json:"transcript_model,omitempty"`
+	FromHistorySync bool   `json:"-"`
 	Edited          bool   `json:"edited,omitempty"`
 
 	// MediaUnavailable is why the attachment cannot be downloaded: a
@@ -538,6 +540,17 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_tmp_aliases')`).Scan(&hadAliasesTable); err != nil {
 		return fmt.Errorf("check outgoing_tmp_aliases table: %w", err)
 	}
+	hadMessagesTable, err := s.hasTable("messages")
+	if err != nil {
+		return err
+	}
+	hadIngestSeqCol := false
+	if hadMessagesTable {
+		hadIngestSeqCol, err = s.hasColumn("messages", "ingest_seq")
+		if err != nil {
+			return err
+		}
+	}
 	schema := `
 	CREATE TABLE IF NOT EXISTS conversations (
 		conversation_id TEXT PRIMARY KEY,
@@ -658,6 +671,8 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN transcript TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN transcribed_at INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN transcript_model TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE messages ADD COLUMN from_history_sync INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE messages ADD COLUMN ingest_seq INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
@@ -796,6 +811,49 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
+	s.db.Exec(`CREATE TABLE IF NOT EXISTS read_receipt_cursors (
+		conversation_id TEXT PRIMARY KEY,
+		last_message_ts INTEGER NOT NULL DEFAULT 0,
+		last_message_id TEXT NOT NULL DEFAULT '',
+		last_message_rowid INTEGER NOT NULL DEFAULT 0,
+		backdated_floor_rowid INTEGER NOT NULL DEFAULT 0,
+		acked_ids_at_ts TEXT NOT NULL DEFAULT '',
+		pending_since_ts INTEGER NOT NULL DEFAULT 0,
+		pending_since_rowid INTEGER NOT NULL DEFAULT 0,
+		pending_max_rowid INTEGER NOT NULL DEFAULT 0,
+		suppressed_rowid INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN last_message_rowid INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN backdated_floor_rowid INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN acked_ids_at_ts TEXT NOT NULL DEFAULT ''`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN pending_since_ts INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN pending_since_rowid INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN pending_max_rowid INTEGER NOT NULL DEFAULT 0`)
+	s.db.Exec(`ALTER TABLE read_receipt_cursors ADD COLUMN suppressed_rowid INTEGER NOT NULL DEFAULT 0`)
+
+	if err := s.ensureMessageIngestSeq(hadMessagesTable, hadIngestSeqCol); err != nil {
+		return err
+	}
+
+	seededVal, seededOK, err := s.GetSetting(settingLegacyWhatsAppReadReceiptSuppressionSeeded)
+	if err != nil {
+		return err
+	}
+	if !seededOK || seededVal != "1" {
+		if !hadMessagesTable {
+			if err := markLegacyWhatsAppReadReceiptSuppressionSeeded(s.db); err != nil {
+				return err
+			}
+		} else if err := s.seedLegacyWhatsAppReadReceiptSuppression(); err != nil {
+			return err
+		}
+	}
 
 	if err := s.enableFTS(); err != nil {
 		return err
@@ -807,6 +865,33 @@ func (s *Store) migrate() error {
 	s.dedupeSignalMessages()
 
 	return nil
+}
+
+func (s *Store) hasTable(table string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`, table).Scan(&exists)
+	return exists, err
+}
+
+func (s *Store) hasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dfltValue sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) enableFTS() error {
@@ -1138,4 +1223,176 @@ func isRecoverableFTSError(err error) bool {
 		strings.Contains(msg, "vtable constructor failed") ||
 		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
+}
+
+// raiseIngestSeqAboveCursors raises next_seq above stored cursor floors when an
+// offline VACUUM/compaction shrank MAX(rowid) below already-recorded cursors.
+func raiseIngestSeqAboveCursors(execer interface {
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
+}) error {
+	var maxRowIDScaled, maxCursorFloor, curNextSeq int64
+	if err := execer.QueryRow(`
+		SELECT
+			COALESCE((SELECT MAX(rowid) << 10 FROM messages), 0),
+			MAX(
+				COALESCE((SELECT MAX(last_message_rowid) FROM read_receipt_cursors), 0),
+				COALESCE((SELECT MAX(backdated_floor_rowid) FROM read_receipt_cursors), 0),
+				COALESCE((SELECT MAX(suppressed_rowid) FROM read_receipt_cursors), 0),
+				COALESCE((SELECT MAX(pending_since_rowid) FROM read_receipt_cursors), 0),
+				COALESCE((SELECT MAX(pending_max_rowid) FROM read_receipt_cursors), 0)
+			),
+			COALESCE((SELECT next_seq FROM read_receipt_ingest_state WHERE id = 1), 0)
+	`).Scan(&maxRowIDScaled, &maxCursorFloor, &curNextSeq); err == nil &&
+		maxCursorFloor > maxRowIDScaled && maxCursorFloor > curNextSeq {
+		_, err = execer.Exec(
+			`UPDATE read_receipt_ingest_state SET next_seq = MAX(next_seq, ?) WHERE id = 1`,
+			maxCursorFloor,
+		)
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureMessageIngestSeq(hadMessagesTable, hadIngestSeqCol bool) error {
+	var hasDeleteTrigger bool
+	if err := s.db.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_record_delete_seq_v2')`,
+	).Scan(&hasDeleteTrigger); err != nil {
+		return err
+	}
+	if hasDeleteTrigger {
+		return raiseIngestSeqAboveCursors(s.db)
+	}
+	if s.onEnsureMessageIngestSeqBeforeBegin != nil {
+		s.onEnsureMessageIngestSeqBeforeBegin()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Recheck inside the write transaction (BEGIN IMMEDIATE on file stores) so two
+	// processes opening an older revision never both scale sequences.
+	if err := tx.QueryRow(
+		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_record_delete_seq_v2')`,
+	).Scan(&hasDeleteTrigger); err != nil {
+		return err
+	}
+	if hasDeleteTrigger {
+		if err := raiseIngestSeqAboveCursors(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	if _, err := tx.Exec(`
+		CREATE TABLE IF NOT EXISTS read_receipt_ingest_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			next_seq INTEGER NOT NULL DEFAULT 0
+		)
+	`); err != nil {
+		return err
+	}
+	var prevSeq int64
+	_ = tx.QueryRow(`SELECT COALESCE((SELECT next_seq FROM read_receipt_ingest_state WHERE id = 1), 0)`).Scan(&prevSeq)
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO read_receipt_ingest_state (id, next_seq) VALUES (1, 0)
+	`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TRIGGER IF EXISTS messages_record_delete_seq`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TRIGGER IF EXISTS messages_assign_ingest_seq`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_messages_conv_ingest_seq`); err != nil {
+		return err
+	}
+	if hadIngestSeqCol {
+		prevSeq <<= 10
+		var hasScaledSeqs bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM messages WHERE ingest_seq > 0 LIMIT 1)`).Scan(&hasScaledSeqs); err != nil {
+			return err
+		}
+		if hasScaledSeqs {
+			if _, err := tx.Exec(`UPDATE messages SET ingest_seq = (ingest_seq << 10) WHERE ingest_seq > 0`); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`
+			UPDATE read_receipt_cursors
+			   SET last_message_rowid = (last_message_rowid << 10),
+			       backdated_floor_rowid = CASE
+				       WHEN backdated_floor_rowid > 0 THEN (backdated_floor_rowid << 10)
+				       ELSE (last_message_rowid << 10)
+			       END,
+			       suppressed_rowid = (suppressed_rowid << 10),
+			       pending_since_rowid = (pending_since_rowid << 10),
+			       pending_max_rowid = (pending_max_rowid << 10)
+			 WHERE last_message_rowid > 0
+			    OR backdated_floor_rowid > 0
+			    OR suppressed_rowid > 0
+			    OR pending_since_rowid > 0
+			    OR pending_max_rowid > 0
+		`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
+		UPDATE read_receipt_cursors
+		   SET backdated_floor_rowid = last_message_rowid
+		 WHERE last_message_rowid > 0 AND backdated_floor_rowid = 0
+	`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		UPDATE read_receipt_ingest_state
+		   SET next_seq = MAX(
+			   ?,
+			   COALESCE((SELECT MAX(last_message_rowid) FROM read_receipt_cursors), 0),
+			   COALESCE((SELECT MAX(backdated_floor_rowid) FROM read_receipt_cursors), 0),
+			   COALESCE((SELECT MAX(suppressed_rowid) FROM read_receipt_cursors), 0),
+			   COALESCE((SELECT MAX(pending_since_rowid) FROM read_receipt_cursors), 0),
+			   COALESCE((SELECT MAX(pending_max_rowid) FROM read_receipt_cursors), 0),
+			   COALESCE((SELECT MAX(ingest_seq) FROM messages WHERE ingest_seq > (rowid << 10)), 0)
+		   )
+		 WHERE id = 1
+	`, prevSeq); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		CREATE TRIGGER IF NOT EXISTS messages_record_delete_seq_v2 AFTER DELETE ON messages
+		BEGIN
+			UPDATE read_receipt_ingest_state
+			   SET next_seq = MAX(
+				   next_seq,
+				   CASE WHEN OLD.ingest_seq > 0 THEN OLD.ingest_seq ELSE (OLD.rowid << 10) END
+			   )
+			 WHERE id = 1;
+		END
+	`); err != nil {
+		return err
+	}
+	// Normal inserts leave ingest_seq=0 so they avoid extra writes/index work;
+	// scaling rowid by 1024 lets reused rowids allocate a single bump and stop
+	// firing once the next rowid exceeds next_seq.
+	if _, err := tx.Exec(`
+		CREATE TRIGGER IF NOT EXISTS messages_assign_ingest_seq AFTER INSERT ON messages
+		WHEN NEW.ingest_seq = 0 AND (NEW.rowid << 10) <= COALESCE((SELECT next_seq FROM read_receipt_ingest_state WHERE id = 1), 0)
+		BEGIN
+			UPDATE read_receipt_ingest_state
+			   SET next_seq = next_seq + 1
+			 WHERE id = 1;
+			UPDATE messages
+			   SET ingest_seq = (SELECT next_seq FROM read_receipt_ingest_state WHERE id = 1)
+			 WHERE rowid = NEW.rowid;
+		END
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
