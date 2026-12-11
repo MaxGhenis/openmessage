@@ -290,15 +290,23 @@ func MirrorReplyTarget(
 	if err != nil {
 		return "", fmt.Errorf("load legacy reply target %q: %w", legacyMessageID, err)
 	}
+	if target == nil && strings.HasPrefix(legacyMessageID, "tmp_") {
+		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(legacyMessageID)
+		if eerr != nil {
+			return "", fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
+		}
+		if echoedID != "" {
+			target, err = legacy.GetMessageByID(echoedID)
+			if err != nil {
+				return "", fmt.Errorf("load resolved legacy reply target %q: %w", echoedID, err)
+			}
+		}
+	}
 	if target == nil {
 		return "", fmt.Errorf("%w: legacy message %q does not exist", ErrReplyTargetUnavailable, legacyMessageID)
 	}
 
 	accountID, conversationID, err := MirrorConversation(legacy, v2, target.ConversationID)
-	if err != nil {
-		return "", err
-	}
-	remoteMessageID, err := replyRemoteID(accountID, target)
 	if err != nil {
 		return "", err
 	}
@@ -314,6 +322,56 @@ func MirrorReplyTarget(
 	repository, err := sqlite.NewMessageRepository(v2, time.Now)
 	if err != nil {
 		return "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, err)
+	}
+
+	var remoteMessageID string
+	if accountID == googleAccountID && strings.HasPrefix(strings.TrimSpace(target.MessageID), "tmp_") {
+		targetID := strings.TrimSpace(target.MessageID)
+		echoedID, eerr := legacy.GetEchoedMessageIDForTmp(targetID)
+		if eerr != nil {
+			return "", fmt.Errorf("resolve google reply target %q: %w", legacyMessageID, eerr)
+		}
+		if echoedID != "" {
+			if canon, cerr := legacy.GetMessageByID(echoedID); cerr == nil && canon != nil && canon.ConversationID == conversationID {
+				target = canon
+			}
+			remoteMessageID = echoedID
+		} else if strings.HasPrefix(targetID, db.GoogleV2PlaceholderPrefix) {
+			requestID := strings.TrimPrefix(targetID, db.GoogleV2PlaceholderPrefix)
+			outboxRepo, oerr := sqlite.NewOutboxRepository(v2, time.Now)
+			if oerr != nil {
+				return "", fmt.Errorf("mirror reply target %q: %w", legacyMessageID, oerr)
+			}
+			row, ferr := outboxRepo.FindByTransportRequestID(ctx, accountID, requestID)
+			if errors.Is(ferr, sqlite.ErrNotFound) {
+				return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
+			}
+			if ferr != nil {
+				return "", fmt.Errorf("resolve v2 reply target %q: %w", legacyMessageID, ferr)
+			}
+			if row.ConversationID != conversationID {
+				return "", fmt.Errorf("%w: legacy message %q belongs to conversation %q", ErrReplyTargetUnavailable, legacyMessageID, row.ConversationID)
+			}
+			if row.LocalMessageID != nil && strings.TrimSpace(*row.LocalMessageID) != "" {
+				if existing, gerr := repository.GetMessage(ctx, strings.TrimSpace(*row.LocalMessageID)); gerr == nil && existing.AccountID == accountID && existing.ConversationID == conversationID {
+					return existing.MessageID, nil
+				} else if gerr != nil && !errors.Is(gerr, sqlite.ErrNotFound) {
+					return "", fmt.Errorf("load v2 reply target %q: %w", legacyMessageID, gerr)
+				}
+			}
+			if row.ResultRemoteID != nil && strings.TrimSpace(*row.ResultRemoteID) != "" {
+				remoteMessageID = strings.TrimSpace(*row.ResultRemoteID)
+			} else {
+				remoteMessageID = requestID
+			}
+		} else {
+			return "", fmt.Errorf("%w: legacy message %q has no stable remote id", ErrReplyTargetUnavailable, legacyMessageID)
+		}
+	} else {
+		remoteMessageID, err = replyRemoteID(accountID, target)
+		if err != nil {
+			return "", err
+		}
 	}
 	if existing, err := repository.GetMessageByRemote(
 		ctx,
@@ -406,7 +464,7 @@ func MirrorReadCursor(
 func replyRemoteID(accountID string, target *db.Message) (string, error) {
 	switch accountID {
 	case googleAccountID:
-		if remoteID := strings.TrimSpace(target.MessageID); remoteID != "" {
+		if remoteID := strings.TrimSpace(target.MessageID); remoteID != "" && !strings.HasPrefix(remoteID, "tmp_") {
 			return remoteID, nil
 		}
 	case whatsappAccountID:

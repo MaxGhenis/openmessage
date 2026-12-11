@@ -64,14 +64,15 @@ func TestGoogleUntaggedEchoPairsIdenticalSendsOnceAndRejectsOldLiveUpdates(t *te
 		t.Fatal(err)
 	}
 	assertPending(2)
-	// Also reject a not-yet-stored historical lookalike dated before staging.
+	// Also reject a not-yet-stored historical lookalike dated before the trailing clock window.
 	older := *old
 	older.MessageID = "101"
+	older.TimestampMS = time.Now().Add(-10 * time.Minute).UnixMilli()
 	if err := s.StoreGoogleEcho(&older, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertPending(2)
-	echo := &Message{MessageID: "123", ConversationID: "thread", Body: "same", IsFromMe: true, TimestampMS: time.Now().Add(-45123 * time.Millisecond).UnixMilli()}
+	echo := &Message{MessageID: "123", ConversationID: "thread", Body: "same", IsFromMe: true, TimestampMS: time.Now().Add(-10 * time.Minute).UnixMilli()}
 	if err := s.StoreGoogleEcho(echo, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -282,5 +283,298 @@ func TestTaggedCorrectionPreservesDisplacedReceiptBody(t *testing.T) {
 	}
 	if rows, err := s.GooglePendingTexts("thread"); err != nil || len(rows) != 0 {
 		t.Fatalf("later exact echo did not settle receipt: %+v, %v", rows, err)
+	}
+}
+
+func TestGoogleUntaggedEchoTrailingPhoneClock(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	for _, tc := range []struct {
+		id, body string
+	}{
+		{"tmp_trailing_ok", "clock behind 90s"},
+		{"tmp_trailing_too_old", "clock behind 3m"},
+	} {
+		if err := s.StageGoogleText(tc.id, "thread", tc.body, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AcknowledgeGoogleText(tc.id, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now()
+	withinWindow := &Message{
+		MessageID:      "canon_90s",
+		ConversationID: "thread",
+		Body:           "clock behind 90s",
+		IsFromMe:       true,
+		Status:         "OUTGOING_COMPLETE",
+		TimestampMS:    now.Add(-90 * time.Second).UnixMilli(),
+	}
+	res, err := s.StoreGoogleMessageAndReconcile(withinWindow, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.MatchedPending {
+		t.Fatalf("expected !exists echo 90s before staging to settle receipt: %+v", res)
+	}
+
+	tooOld := &Message{
+		MessageID:      "canon_3m",
+		ConversationID: "thread",
+		Body:           "clock behind 3m",
+		IsFromMe:       true,
+		Status:         "OUTGOING_COMPLETE",
+		TimestampMS:    now.Add(-3 * time.Minute).UnixMilli(),
+	}
+	resOld, err := s.StoreGoogleMessageAndReconcile(tooOld, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOld.MatchedPending {
+		t.Fatalf("expected !exists echo 3m before staging NOT to settle receipt: %+v", resOld)
+	}
+
+	pending, err := s.GooglePendingTexts("thread")
+	if err != nil || len(pending) != 1 || pending[0].MessageID != "tmp_trailing_too_old" {
+		t.Fatalf("pending = %+v, err = %v; want only tmp_trailing_too_old", pending, err)
+	}
+	webRows, err := s.LatestWebMessages("thread", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expect: canon_90s (settled, no duplicate pending), canon_3m (stored canonical),
+	// and tmp_trailing_too_old (unsettled pending).
+	if len(webRows) != 3 {
+		t.Fatalf("expected 3 web rows (2 canonical + 1 unsettled pending), got %d: %+v", len(webRows), webRows)
+	}
+	for _, r := range webRows {
+		if r.MessageID == "tmp_trailing_ok" {
+			t.Fatalf("settled receipt left a duplicate web row: %+v", webRows)
+		}
+	}
+}
+
+func TestGooglePendingRetriesScheduleDueAndClear(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Now()
+	// A thread with only a google_pending_retries row is due once next_pull passes.
+	if err := s.ScheduleGooglePendingRetry("retry-only", now, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now, 10); err != nil || len(due) != 0 {
+		t.Fatalf("future retry returned early: %v, %v", due, err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(time.Minute), 10); err != nil || len(due) != 1 || due[0] != "retry-only" {
+		t.Fatalf("retry-only thread not returned when due: %v, %v", due, err)
+	}
+
+	// A due receipt and a retry row for the same thread are deduplicated to one.
+	if err := s.StageGoogleText("tmp_dup", "dup", "hello", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ScheduleGooglePendingRetry("dup", now, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(2*time.Minute), 10); err != nil || len(due) != 2 || due[0] != "dup" || due[1] != "retry-only" {
+		t.Fatalf("receipt and retry not deduplicated: %v, %v", due, err)
+	}
+
+	// ClearGooglePendingRetry drops a thread that has only a retry row.
+	if err := s.ClearGooglePendingRetry("retry-only"); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(time.Minute), 10); err != nil || len(due) != 1 || due[0] != "dup" {
+		t.Fatalf("cleared retry-only thread still returned: %v, %v", due, err)
+	}
+	if err := s.ClearGooglePendingRetry("dup"); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(2*time.Minute), 10); err != nil || len(due) != 0 {
+		t.Fatalf("cleared dup thread still returned: %v, %v", due, err)
+	}
+
+	// DeferGooglePendingPull upserts a retry row so a thread with no due
+	// receipt stays tracked until next_pull.
+	if err := s.StageGoogleText("tmp_def", "deferred-only", "queued", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeferGooglePendingPull("deferred-only", now, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(time.Minute), 10); err != nil || len(due) != 0 {
+		t.Fatalf("deferred-only returned before next_pull: %v, %v", due, err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(3*time.Minute), 10); err != nil || len(due) != 1 || due[0] != "deferred-only" {
+		t.Fatalf("deferred-only thread not kept due: %v, %v", due, err)
+	}
+	if err := s.ClearGooglePendingRetry("deferred-only"); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueGooglePendingThreads(now.Add(3*time.Minute), 10); err != nil || len(due) != 0 {
+		t.Fatalf("cleared deferred-only thread still returned: %v, %v", due, err)
+	}
+}
+
+func TestStoreGoogleMessageAndReconcileUnifiesPendingAndAliases(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Now().UnixMilli()
+	if err := s.UpsertConversation(&Conversation{ConversationID: "conv1", LastMessageTS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reserve a UUID wireTmpID -> local_message_id, stage a receipt, and verify
+	// canReuseTmpPlaceholderIDTx refuses to reuse a retained receipt's tmp_id.
+	wireID := "11111111-1111-1111-1111-111111111111"
+	localID, err := s.ReserveGoogleTmpAlias(wireID, "tmp_ui_key", "conv1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localID != "tmp_ui_key" {
+		t.Fatalf("localID = %q, want tmp_ui_key", localID)
+	}
+	if err := s.StageGoogleText(localID, "conv1", "unified hello", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Delete the alias row to prove google_pending_texts alone blocks reuse.
+	if err := s.DeleteOutgoingTmpAlias(wireID); err != nil {
+		t.Fatal(err)
+	}
+	otherLocal, err := s.ReserveGoogleTmpAlias("22222222-2222-2222-2222-222222222222", "tmp_ui_key", "conv1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherLocal == "tmp_ui_key" {
+		t.Fatal("ReserveGoogleTmpAlias reused tmp_id owned by google_pending_texts")
+	}
+	// Re-register the original alias for the tagged echo test.
+	if err := s.RegisterOutgoingTmpAlias(wireID, localID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText(localID, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	echo := &Message{
+		MessageID:      "canon_unified",
+		ConversationID: "conv1",
+		Body:           "unified hello",
+		IsFromMe:       true,
+		Status:         "OUTGOING_COMPLETE",
+		TimestampMS:    now,
+	}
+	res, err := s.StoreGoogleMessageAndReconcile(echo, wireID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.MatchedPending || !res.MatchedAlias || !res.MessageChanged || !res.RecencyChanged {
+		t.Fatalf("unexpected reconcile result on first echo: %+v", res)
+	}
+
+	// Unchanged re-upsert reports MessageChanged=false and RecencyChanged=false.
+	resReplay, err := s.StoreGoogleMessageAndReconcile(echo, wireID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resReplay.MessageChanged || resReplay.RecencyChanged || resReplay.MatchedPending {
+		t.Fatalf("unchanged re-upsert reported change: %+v", resReplay)
+	}
+
+	// Status change reports MessageChanged=true, RecencyChanged=false.
+	delivered := *echo
+	delivered.Body = ""
+	delivered.Status = "OUTGOING_DELIVERED"
+	resStatus, err := s.StoreGoogleMessageAndReconcile(&delivered, wireID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resStatus.MessageChanged || resStatus.RecencyChanged {
+		t.Fatalf("status change result = %+v, want MessageChanged=true RecencyChanged=false", resStatus)
+	}
+}
+
+func TestAcknowledgeGoogleTextSendKeyMessageID(t *testing.T) {
+	s, err := New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Now().UnixMilli()
+	seedKey := func(key string) {
+		t.Helper()
+		if _, err := s.db.Exec(`INSERT INTO outgoing_send_keys (idempotency_key, conversation_id, message_id, status, created_at, updated_at)
+			VALUES (?, 'conv1', '', ?, ?, ?)`, key, OutgoingSendStatusSending, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readKeyMsgID := func(key string) string {
+		t.Helper()
+		var msgID string
+		if err := s.db.QueryRow(`SELECT message_id FROM outgoing_send_keys WHERE idempotency_key = ?`, key).Scan(&msgID); err != nil {
+			t.Fatal(err)
+		}
+		return msgID
+	}
+
+	// 1. Tagged (non-inferred) echo before ACK -> outgoing_send_keys gets canonical_id.
+	seedKey("key_exact")
+	if err := s.StageGoogleText("tmp_exact", "conv1", "exact body", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreGoogleEcho(&Message{
+		MessageID: "canon_exact", ConversationID: "conv1", Body: "exact body", IsFromMe: true, Status: "OUTGOING_COMPLETE", TimestampMS: now,
+	}, "tmp_exact"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText("tmp_exact", "", "key_exact"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readKeyMsgID("key_exact"); got != "canon_exact" {
+		t.Fatalf("non-inferred send key message_id = %q, want canon_exact", got)
+	}
+
+	// 2. Untagged (inferred) echo before ACK -> outgoing_send_keys keeps tmpID.
+	seedKey("key_inferred")
+	if err := s.StageGoogleText("tmp_inferred", "conv1", "inferred body", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreGoogleEcho(&Message{
+		MessageID: "canon_inferred", ConversationID: "conv1", Body: "inferred body", IsFromMe: true, Status: "OUTGOING_COMPLETE", TimestampMS: now,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText("tmp_inferred", "", "key_inferred"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readKeyMsgID("key_inferred"); got != "tmp_inferred" {
+		t.Fatalf("inferred send key message_id = %q, want tmp_inferred", got)
+	}
+
+	// 3. No echo before ACK -> outgoing_send_keys keeps tmpID.
+	seedKey("key_none")
+	if err := s.StageGoogleText("tmp_none", "conv1", "no echo yet", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeGoogleText("tmp_none", "", "key_none"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readKeyMsgID("key_none"); got != "tmp_none" {
+		t.Fatalf("unmatched send key message_id = %q, want tmp_none", got)
 	}
 }

@@ -203,23 +203,35 @@ func googleMediaInfo(media *gmproto.MediaContent) []*gmproto.MessageInfo {
 //   - a contentless message with no MessageStatus is dropped, because legacy
 //     records it as status "unknown", which is a terminal status.
 func TestGoogleEmptyStubPolicyLegacyV2Parity(t *testing.T) {
-	parity := newGoogleStubParity(t)
-	for _, status := range googleStubStatuses() {
-		for _, shape := range googleStubShapes() {
-			message := shape.message()
-			message.MessageStatus = status
-			got := parity.decide(t, message)
-			label := fmt.Sprintf("status=%s shape=%q", googleStubStatusName(status), shape.name)
-			if !got.agree() {
-				t.Errorf("%s: decisions diverge: %+v", label, got)
+	t.Parallel()
+	const parityShards = 4
+	statuses := googleStubStatuses()
+	shapes := googleStubShapes()
+	for worker := 0; worker < parityShards; worker++ {
+		worker := worker
+		start := worker * len(statuses) / parityShards
+		end := (worker + 1) * len(statuses) / parityShards
+		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
+			t.Parallel()
+			parity := newGoogleStubParity(t)
+			for _, status := range statuses[start:end] {
+				for _, shape := range shapes {
+					message := shape.message()
+					message.MessageStatus = status
+					got := parity.decide(t, message)
+					label := fmt.Sprintf("status=%s shape=%q", googleStubStatusName(status), shape.name)
+					if !got.agree() {
+						t.Errorf("%s: decisions diverge: %+v", label, got)
+					}
+					if !shape.contentless && !(got.legacyLive && got.legacyBackfill && got.v2) {
+						t.Errorf("%s: message with content was dropped: %+v", label, got)
+					}
+					if shape.contentless && status == nil && (got.legacyLive || got.legacyBackfill || got.v2) {
+						t.Errorf("%s: contentless nil-status message was kept: %+v", label, got)
+					}
+				}
 			}
-			if !shape.contentless && !(got.legacyLive && got.legacyBackfill && got.v2) {
-				t.Errorf("%s: message with content was dropped: %+v", label, got)
-			}
-			if shape.contentless && status == nil && (got.legacyLive || got.legacyBackfill || got.v2) {
-				t.Errorf("%s: contentless nil-status message was kept: %+v", label, got)
-			}
-		}
+		})
 	}
 }
 
@@ -296,36 +308,51 @@ func (s googleStubSample) message() *gmproto.Message {
 // invariant on random messages, and that the shared decision matches the
 // policy applied to the legacy status string directly.
 func TestGoogleEmptyStubPolicyLegacyV2ParityProperty(t *testing.T) {
-	parity := newGoogleStubParity(t)
-	property := func(sample googleStubSample) bool {
-		message := sample.message()
-		got := parity.decide(t, message)
-		if !got.agree() {
-			t.Logf("sample %+v: decisions diverge: %+v", sample, got)
-			return false
+	t.Parallel()
+	const (
+		totalSamples = 2000
+		parityShards = 4
+	)
+	for worker := 0; worker < parityShards; worker++ {
+		worker := worker
+		count := totalSamples / parityShards
+		if worker < totalSamples%parityShards {
+			count++
 		}
-		mediaID := ""
-		if media := client.ExtractMediaInfo(message); media != nil {
-			mediaID = media.MediaID
-		}
-		reactions := ""
-		if len(client.ExtractReactions(message)) > 0 {
-			reactions = "present"
-		}
-		stub := db.IsEmptyStubMessage(&db.Message{
-			Body:      client.ExtractMessageBody(message),
-			MediaID:   mediaID,
-			Reactions: reactions,
-			Status:    client.MessageStatusString(message),
+		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
+			t.Parallel()
+			parity := newGoogleStubParity(t)
+			property := func(sample googleStubSample) bool {
+				message := sample.message()
+				got := parity.decide(t, message)
+				if !got.agree() {
+					t.Logf("sample %+v: decisions diverge: %+v", sample, got)
+					return false
+				}
+				mediaID := ""
+				if media := client.ExtractMediaInfo(message); media != nil {
+					mediaID = media.MediaID
+				}
+				reactions := ""
+				if len(client.ExtractReactions(message)) > 0 {
+					reactions = "present"
+				}
+				stub := db.IsEmptyStubMessage(&db.Message{
+					Body:      client.ExtractMessageBody(message),
+					MediaID:   mediaID,
+					Reactions: reactions,
+					Status:    client.MessageStatusString(message),
+				})
+				if got.v2 == stub {
+					t.Logf("sample %+v: kept=%v but policy stub=%v", sample, got.v2, stub)
+					return false
+				}
+				return true
+			}
+			config := &quick.Config{MaxCount: count, Rand: rand.New(rand.NewSource(20261008 + int64(worker)))}
+			if err := quick.Check(property, config); err != nil {
+				t.Fatal(err)
+			}
 		})
-		if got.v2 == stub {
-			t.Logf("sample %+v: kept=%v but policy stub=%v", sample, got.v2, stub)
-			return false
-		}
-		return true
-	}
-	config := &quick.Config{MaxCount: 2000, Rand: rand.New(rand.NewSource(20261008))}
-	if err := quick.Check(property, config); err != nil {
-		t.Fatal(err)
 	}
 }

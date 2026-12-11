@@ -55,9 +55,6 @@ var getOrCreateGoogleConversationWeb = func(ctx context.Context, cli *client.Cli
 //go:embed static/*
 var staticFS embed.FS
 
-// A daemon restart invalidates the previous process-local snapshot counter.
-var threadSnapshotEpoch = rand.Text()
-
 // maxUploadBytes bounds /api/send-media and /api/schedule-media request bodies.
 // 128MB sits above every platform's attachment cap (Signal ~100MB, WhatsApp
 // ~64MB, MMS ~1MB) while keeping a runaway POST from exhausting memory. It is a
@@ -251,6 +248,9 @@ func APIHandler(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpH
 
 func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.Logger, mcpHandler http.Handler, opts APIOptions) http.Handler {
 	mux := http.NewServeMux()
+	// A daemon restart invalidates the previous process-local snapshot
+	// counter; scope it per API handler instance.
+	threadSnapshotEpoch := rand.Text()
 	reads := opts.Reads
 	if reads == nil {
 		reads = store
@@ -587,16 +587,21 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		payload["latest_message_ts"] = latestByPlatform
 		return payload
 	}
-	recordOutgoingMessage := func(message *db.Message, deleteDraftID string) error {
-		if err := store.RecordOutgoingMessage(message, deleteDraftID); err != nil {
+	recordOutgoingMessageResolved := func(message *db.Message, wireTmpID, deleteDraftID string) (string, error) {
+		resolvedID, err := store.RecordOutgoingMessageForWireTmpID(message, wireTmpID, deleteDraftID)
+		if err != nil {
 			logger.Error().
 				Err(err).
 				Str("conv_id", message.ConversationID).
 				Str("msg_id", message.MessageID).
 				Msg("Failed to persist outgoing message locally")
-			return err
+			return "", err
 		}
-		return nil
+		return resolvedID, nil
+	}
+	recordOutgoingMessage := func(message *db.Message, deleteDraftID string) error {
+		_, err := recordOutgoingMessageResolved(message, "", deleteDraftID)
+		return err
 	}
 	writeIdempotentSendResponse := func(w http.ResponseWriter, item *db.OutgoingSendKey) {
 		w.Header().Set("Content-Type", "application/json")
@@ -873,7 +878,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
-		payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, idempotencyKey)
 
 		logger.Info().
 			Str("conv_id", convID).
@@ -890,10 +894,18 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Finish a committed send under a bounded detached context so a client
 		// disconnect after Google's relay accepts the POST does not abort
 		// recording the outgoing message or finalizing the idempotency claim.
-		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
-		defer cancelSend()
-		resp, err := cli.GM.SendMessage(sendCtx, payload)
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(store, logger, convID, idempotencyKey, func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendMediaPayloadWithTmpID(convID, media, myParticipantID, simPayload, wireTmpID)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.GM.SendMessage(sendCtx, payload)
+		})
 		if err != nil {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
 				recordGoogleSendError(err)
@@ -906,7 +918,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(idempotencyKey)
 			} else {
-				completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -915,7 +927,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !success {
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: convID,
 				Body:           "",
 				IsFromMe:       true,
@@ -930,14 +942,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
 		now := time.Now().UnixMilli()
-		if err := recordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+		resolvedMsgID, err := recordOutgoingMessageResolved(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: convID,
 			Body:           "",
 			IsFromMe:       true,
@@ -946,12 +958,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			MediaID:        media.MediaID,
 			MimeType:       media.MimeType,
 			DecryptionKey:  hex.EncodeToString(media.DecryptionKey),
-		}, ""); err != nil {
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
-			writeLocalStoreFailedSend(w, payload.TmpID, err)
+		}, dispatch.WireTmpID, "")
+		if err != nil {
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
-		completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusSent)
+		completeIdempotentSend(idempotencyKey, resolvedMsgID, db.OutgoingSendStatusSent)
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
@@ -1967,19 +1980,6 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, idempotencyKey)
-		if err := store.StageGoogleText(payload.TmpID, req.ConversationID, req.Message, req.ReplyToID); err != nil {
-			releaseIdempotentSend(idempotencyKey)
-			logger.Error().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to stage Google text")
-			httpError(w, "failed to stage Google text", 500)
-			return
-		}
-		defer func() {
-			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
-				logger.Warn().Err(err).Str("conv_id", req.ConversationID).Msg("Failed to discard unacknowledged Google text")
-			}
-		}()
-
 		logger.Info().
 			Str("conv_id", req.ConversationID).
 			Str("participant_id", myParticipantID).
@@ -1991,10 +1991,30 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "request canceled before send", 499)
 			return
 		}
-		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
-		defer cancelSend()
-		resp, err := cli.SendMessage(sendCtx, payload)
+		dispatch, resp, err := app.DispatchGoogleWithTmpAliasDetailed(store, logger, req.ConversationID, idempotencyKey, func(d app.GoogleSendDispatch) (*gmproto.SendMessageResponse, error) {
+			// Stage the receipt after the alias is reserved but before the send,
+			// so an echo that arrives just ahead of the ACK still settles here.
+			if err := store.StageGoogleText(d.LocalMessageID, req.ConversationID, req.Message, req.ReplyToID); err != nil {
+				return nil, fmt.Errorf("%w: stage google text: %w", app.ErrGooglePreDispatch, err)
+			}
+			payload := app.BuildSendPayloadWithTmpID(req.ConversationID, req.Message, req.ReplyToID, myParticipantID, simPayload, d.WireTmpID)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.SendMessage(sendCtx, payload)
+		})
+		if dispatch.LocalMessageID != "" {
+			defer func() {
+				if aerr := store.AbandonGoogleText(dispatch.LocalMessageID); aerr != nil {
+					logger.Warn().Err(aerr).Str("conv_id", req.ConversationID).Msg("Failed to discard unacknowledged Google text")
+				}
+			}()
+		}
 		if err != nil {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(idempotencyKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
 				recordGoogleSendError(err)
@@ -2007,7 +2027,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(idempotencyKey)
 			} else {
-				completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -2021,7 +2041,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			// to the UI instead of silently swallowing the failure.
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: req.ConversationID,
 				Body:           req.Message,
 				IsFromMe:       true,
@@ -2034,21 +2054,21 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if googlePhoneResponding() {
 				recordGoogleSend(false)
 			}
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusFailed)
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			httpError(w, googleSendRejectedMessage(resp.GetStatus().String(), googlePhoneResponding()), 502)
 			return
 		}
 		recordGoogleSend(true)
-		if err := store.AcknowledgeGoogleText(payload.TmpID, "", idempotencyKey); err != nil {
-			logger.Error().Err(err).Str("conv_id", req.ConversationID).Str("msg_id", payload.TmpID).
+		if err := store.AcknowledgeGoogleText(dispatch.LocalMessageID, "", idempotencyKey); err != nil {
+			logger.Error().Err(err).Str("conv_id", req.ConversationID).Str("msg_id", dispatch.LocalMessageID).
 				Msg("Failed to persist acknowledged Google text")
-			completeIdempotentSend(idempotencyKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
-			writeLocalStoreFailedSend(w, payload.TmpID, err)
+			completeIdempotentSend(idempotencyKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
 		publishMessages(req.ConversationID)
 		writeJSON(w, map[string]any{
-			"message_id":   payload.TmpID,
+			"message_id":   dispatch.LocalMessageID,
 			"deduplicated": false,
 			"status":       resp.GetStatus().String(),
 			"success":      success,
@@ -3033,14 +3053,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		myParticipantID, simPayload := app.ExtractSIMAndParticipant(conv)
 
-		// Use a stable tmp_-prefixed message ID independent of the internal
-		// claim namespace ("internal/draft/...", which caller-supplied
-		// /api/send idempotency keys cannot enter because '/' is rejected by
-		// normalizeSendIdempotencyKey) so incremental polling prunes the
-		// receipt once Google's canonical echo arrives.
-		draftTmpID := "tmp_draft_" + req.DraftID
-		payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, draftTmpID)
-
+		// The durable claim uses the internal "internal/draft/..." namespace
+		// (caller-supplied /api/send keys cannot enter it because '/' is
+		// rejected by normalizeSendIdempotencyKey). The local placeholder is
+		// the collision-free tmp_om_<wireTmpID> alias reserved just before
+		// dispatch, so incremental polling prunes the receipt once Google's
+		// canonical echo arrives.
 		logger.Info().
 			Str("conv_id", draft.ConversationID).
 			Str("draft_id", req.DraftID).
@@ -3059,25 +3077,33 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !handled || !proceed {
 			return
 		}
-		if err := store.StageGoogleText(payload.TmpID, draft.ConversationID, req.Body, ""); err != nil {
-			releaseIdempotentSend(draftSendKey)
-			logger.Error().Err(err).Str("conv_id", draft.ConversationID).Str("draft_id", req.DraftID).
-				Msg("Failed to stage Google draft send")
-			httpError(w, "failed to stage Google draft send", 500)
-			return
-		}
-		defer func() {
-			if err := store.AbandonGoogleText(payload.TmpID); err != nil {
-				logger.Warn().Err(err).Str("conv_id", draft.ConversationID).Msg("Failed to discard unacknowledged Google draft send")
+		dispatch, resp, err := app.DispatchGoogleWithTmpAliasDetailed(store, logger, draft.ConversationID, "", func(d app.GoogleSendDispatch) (*gmproto.SendMessageResponse, error) {
+			// Stage the receipt after the alias is reserved but before the send,
+			// so an echo that arrives just ahead of the ACK still settles here.
+			if err := store.StageGoogleText(d.LocalMessageID, draft.ConversationID, req.Body, ""); err != nil {
+				return nil, fmt.Errorf("%w: stage google text: %w", app.ErrGooglePreDispatch, err)
 			}
-		}()
-		// Finish a committed draft send under a bounded detached context so a
-		// browser disconnect after relay acceptance still deletes the draft and
-		// persists the acknowledgment receipt instead of leaving the draft retryable.
-		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
-		defer cancelSend()
-		resp, err := cli.SendMessage(sendCtx, payload)
+			payload := app.BuildSendPayloadWithTmpID(draft.ConversationID, req.Body, "", myParticipantID, simPayload, d.WireTmpID)
+			// Finish a committed draft send under a bounded detached context so a
+			// browser disconnect after relay acceptance still deletes the draft
+			// and records the outgoing message instead of leaving the draft retryable.
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), client.WholeCallTimeout)
+			defer cancelSend()
+			return cli.SendMessage(sendCtx, payload)
+		})
+		if dispatch.LocalMessageID != "" {
+			defer func() {
+				if aerr := store.AbandonGoogleText(dispatch.LocalMessageID); aerr != nil {
+					logger.Warn().Err(aerr).Str("conv_id", draft.ConversationID).Msg("Failed to discard unacknowledged Google draft send")
+				}
+			}()
+		}
 		if err != nil {
+			if app.IsGooglePreDispatchError(err) {
+				releaseIdempotentSend(draftSendKey)
+				httpError(w, "failed to prepare message send: "+err.Error(), 500)
+				return
+			}
 			authExpired := markGoogleAuthExpired(err)
 			if !authExpired {
 				recordGoogleSendError(err)
@@ -3085,7 +3111,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if authExpired {
 				releaseIdempotentSend(draftSendKey)
 			} else {
-				completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusFailed)
+				completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusFailed)
 			}
 			httpError(w, googleAPIErrorMessage("send message", err), 502)
 			return
@@ -3094,7 +3120,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if !success {
 			now := time.Now().UnixMilli()
 			_ = recordOutgoingMessage(&db.Message{
-				MessageID:      payload.TmpID,
+				MessageID:      dispatch.LocalMessageID,
 				ConversationID: draft.ConversationID,
 				Body:           req.Body,
 				IsFromMe:       true,
@@ -3113,17 +3139,17 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			return
 		}
 		recordGoogleSend(true)
-		if err := store.AcknowledgeGoogleText(payload.TmpID, req.DraftID, draftSendKey); err != nil {
+		if err := store.AcknowledgeGoogleText(dispatch.LocalMessageID, req.DraftID, draftSendKey); err != nil {
 			logger.Error().Err(err).Str("draft_id", req.DraftID).Str("conv_id", draft.ConversationID).
 				Msg("Failed to persist acknowledged Google text and retire its draft")
-			completeIdempotentSend(draftSendKey, payload.TmpID, db.OutgoingSendStatusLocalStoreFailed)
-			httpError(w, "message sent remotely but failed to update local store: "+err.Error(), 500)
+			completeIdempotentSend(draftSendKey, dispatch.LocalMessageID, db.OutgoingSendStatusLocalStoreFailed)
+			writeLocalStoreFailedSend(w, dispatch.LocalMessageID, err)
 			return
 		}
 		publishMessages(draft.ConversationID)
 		publishDrafts(draft.ConversationID)
 		writeJSON(w, map[string]any{
-			"message_id": payload.TmpID,
+			"message_id": dispatch.LocalMessageID,
 			"status":     resp.GetStatus().String(),
 			"success":    success,
 		})

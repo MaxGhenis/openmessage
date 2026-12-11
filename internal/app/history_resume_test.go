@@ -3,6 +3,8 @@ package app
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"testing/quick"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -181,91 +184,129 @@ func (reconcileCase) Generate(r *rand.Rand, _ int) reflect.Value {
 // millisecond, across pages and with the boundary: storing them oldest first
 // then relies on reversing the page order before the stable sort.
 func TestHistoryReconcilePropertyStopLeavesNoHole(t *testing.T) {
-	property := func(c reconcileCase) bool {
-		total := c.Newer + 1
-		all := make([]*gmproto.Message, 0, total) // newest first
-		ts := int64(1000 * (total + 1))
-		for index := 0; index < total; index++ {
-			if index > 0 && !c.Tied[index-1] {
-				ts -= 1000
+	t.Parallel()
+	const (
+		totalCases      = 200
+		reconcileShards = 4
+	)
+	for worker := 0; worker < reconcileShards; worker++ {
+		worker := worker
+		count := totalCases / reconcileShards
+		if worker < totalCases%reconcileShards {
+			count++
+		}
+		t.Run(fmt.Sprintf("shard_%d", worker), func(t *testing.T) {
+			t.Parallel()
+			dbPath := filepath.Join(t.TempDir(), "messages.db")
+			if err := os.WriteFile(dbPath, hcdLegacyTemplate(t), 0o600); err != nil {
+				t.Fatalf("write legacy template copy: %v", err)
 			}
-			id := fmt.Sprintf("r%02d", total-index)
-			all = append(all, makeMsg(id, "c1", id, ts))
-		}
-		var pages [][]*gmproto.Message
-		start := 0
-		for _, size := range c.Pages {
-			pages = append(pages, all[start:start+size])
-			start += size
-		}
-		mock := &mockGMClient{
-			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
-				gmproto.ListConversationsRequest_INBOX: {{makeConv("c1", "Alice")}},
-			},
-			messages: map[string][][]*gmproto.Message{"c1": pages},
-		}
-		ingress := &hcdIngress{script: func(call int) error {
-			if c.CloseAt > 0 && call >= c.CloseAt {
-				return fmt.Errorf("google generation 1 ended: %w", ErrGoogleHistoryClosed)
+			store, err := db.New(dbPath)
+			if err != nil {
+				t.Fatalf("db.New(%s): %v", dbPath, err)
 			}
-			return nil
-		}}
-		a, gm, _ := hcdNewApp(t, mock, ingress)
-		boundary := all[total-1]
-		boundaryMS := boundary.GetTimestamp() / 1000
-		if err := a.Store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Alice", LastMessageTS: boundaryMS}); err != nil {
-			t.Fatalf("seed conversation: %v", err)
-		}
-		if err := a.Store.UpsertMessage(&db.Message{MessageID: boundary.GetMessageID(), ConversationID: "c1", Body: "boundary", TimestampMS: boundaryMS}); err != nil {
-			t.Fatalf("seed boundary: %v", err)
-		}
-		if c.CloseAt == 0 {
-			mock.afterFetchMessages = func(_ string, page int) {
-				if page == c.SwapAfter {
-					a.gmClient = &mockGMClient{}
+			t.Cleanup(func() { _ = store.Close() })
+
+			property := func(c reconcileCase) bool {
+				// Clear through Store.DeleteConversation rather than raw SQL so
+				// messages_fts_v2 stays clean across cases instead of tripping
+				// dirty triggers and skipping FTS writes from case 2 onward.
+				if err := store.DeleteConversation("c1"); err != nil {
+					t.Fatalf("DeleteConversation(c1): %v", err)
 				}
-			}
-		}
+				total := c.Newer + 1
+				all := make([]*gmproto.Message, 0, total) // newest first
+				ts := int64(1000 * (total + 1))
+				for index := 0; index < total; index++ {
+					if index > 0 && !c.Tied[index-1] {
+						ts -= 1000
+					}
+					id := fmt.Sprintf("r%02d", total-index)
+					all = append(all, makeMsg(id, "c1", id, ts))
+				}
+				var pages [][]*gmproto.Message
+				start := 0
+				for _, size := range c.Pages {
+					pages = append(pages, all[start:start+size])
+					start += size
+				}
+				mock := &mockGMClient{
+					conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+						gmproto.ListConversationsRequest_INBOX: {{makeConv("c1", "Alice")}},
+					},
+					messages: map[string][][]*gmproto.Message{"c1": pages},
+				}
+				ingress := &hcdIngress{script: func(call int) error {
+					if c.CloseAt > 0 && call >= c.CloseAt {
+						return fmt.Errorf("google generation 1 ended: %w", ErrGoogleHistoryClosed)
+					}
+					return nil
+				}}
+				gm := hcdNewRecordingGM(mock)
+				a := &App{
+					Store:     store,
+					Logger:    zerolog.Nop(),
+					gmClient:  gm,
+					gmHistory: ingress,
+				}
+				a.StopGoogleAvatarSync()
+				boundary := all[total-1]
+				boundaryMS := boundary.GetTimestamp() / 1000
+				if err := a.Store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Alice", LastMessageTS: boundaryMS}); err != nil {
+					t.Fatalf("seed conversation: %v", err)
+				}
+				if err := a.Store.UpsertMessage(&db.Message{MessageID: boundary.GetMessageID(), ConversationID: "c1", Body: "boundary", TimestampMS: boundaryMS}); err != nil {
+					t.Fatalf("seed boundary: %v", err)
+				}
+				if c.CloseAt == 0 {
+					mock.afterFetchMessages = func(_ string, page int) {
+						if page == c.SwapAfter {
+							a.gmClient = &mockGMClient{}
+						}
+					}
+				}
 
-		a.reconcileRecentConversations("listen_recovered")
-		stored := map[string]bool{}
-		messages, err := a.Store.GetMessagesByConversation("c1", 1000)
-		if err != nil {
-			t.Fatalf("GetMessagesByConversation(): %v", err)
-		}
-		for _, message := range messages {
-			stored[message.MessageID] = true
-		}
-		// Oldest first: once a message is missing, nothing newer may be stored.
-		hole := ""
-		for index := total - 1; index >= 0; index-- {
-			id := all[index].GetMessageID()
-			if !stored[id] && hole == "" {
-				hole = id
-			}
-			if stored[id] && hole != "" {
-				t.Logf("case %+v: %s stored above the missing %s", c, id, hole)
-				return false
-			}
-		}
+				a.reconcileRecentConversations("listen_recovered")
+				stored := map[string]bool{}
+				messages, err := a.Store.GetMessagesByConversation("c1", 1000)
+				if err != nil {
+					t.Fatalf("GetMessagesByConversation(): %v", err)
+				}
+				for _, message := range messages {
+					stored[message.MessageID] = true
+				}
+				// Oldest first: once a message is missing, nothing newer may be stored.
+				hole := ""
+				for index := total - 1; index >= 0; index-- {
+					id := all[index].GetMessageID()
+					if !stored[id] && hole == "" {
+						hole = id
+					}
+					if stored[id] && hole != "" {
+						t.Logf("case %+v: %s stored above the missing %s", c, id, hole)
+						return false
+					}
+				}
 
-		mock.afterFetchMessages = nil
-		a.gmClient = gm
-		a.gmHistory = &hcdIngress{}
-		a.reconcileRecentConversations("listen_recovered")
-		var want []string
-		for _, message := range all {
-			want = append(want, message.GetMessageID())
-		}
-		sort.Strings(want)
-		if got := legacyIDs(t, a, "c1"); got != strings.Join(want, ",") {
-			t.Logf("case %+v: legacy after the next reconcile = %s, want %s", c, got, strings.Join(want, ","))
-			return false
-		}
-		return true
-	}
-	if err := quick.Check(property, &quick.Config{MaxCount: 200, Rand: rand.New(rand.NewSource(20261009))}); err != nil {
-		t.Fatal(err)
+				mock.afterFetchMessages = nil
+				a.gmClient = gm
+				a.gmHistory = &hcdIngress{}
+				a.reconcileRecentConversations("listen_recovered")
+				var want []string
+				for _, message := range all {
+					want = append(want, message.GetMessageID())
+				}
+				sort.Strings(want)
+				if got := legacyIDs(t, a, "c1"); got != strings.Join(want, ",") {
+					t.Logf("case %+v: legacy after the next reconcile = %s, want %s", c, got, strings.Join(want, ","))
+					return false
+				}
+				return true
+			}
+			if err := quick.Check(property, &quick.Config{MaxCount: count, Rand: rand.New(rand.NewSource(20261009 + int64(worker)))}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -420,6 +461,16 @@ func (g *endlessGM) FetchMessages(_ string, _ int64, _ *gmproto.Cursor) (*gmprot
 // A window backfill stops paging a conversation at windowBackfillMaxPages and
 // reports it, rather than paging forever.
 func TestHistoryWindowBackfillStopsAtThePageLimit(t *testing.T) {
+	saved := windowBackfillMaxPages
+	if saved != 400 {
+		t.Fatalf("windowBackfillMaxPages = %d, want 400", saved)
+	}
+	// Lower windowBackfillMaxPages from 400 to 8 to keep -race runs fast;
+	// this exercises the cutoff against the var rather than proving paging
+	// runs all 400 production pages.
+	windowBackfillMaxPages = 8
+	t.Cleanup(func() { windowBackfillMaxPages = saved })
+
 	mock, since := windowMock()
 	gm := &endlessGM{mockGMClient: mock}
 	a, _, _ := hcdNewApp(t, mock, &hcdIngress{})

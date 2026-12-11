@@ -71,8 +71,7 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 				calls++
 				tmpID = req.GetTmpID()
 				payload := req.GetMessagePayload()
-				if tmpID == "" || (tc.route == "/api/send" && tmpID != "fixture-key") ||
-					req.GetConversationID() != thread || payload.GetConversationID() != thread ||
+				if tmpID == "" || req.GetConversationID() != thread || payload.GetConversationID() != thread ||
 					payload.GetTmpID() != tmpID || payload.GetTmpID2() != tmpID ||
 					payload.GetParticipantID() != "fixture-participant" || req.GetSIMPayload().GetSIMNumber() != 1 ||
 					req.GetReply().GetMessageID() != wantReply ||
@@ -94,7 +93,7 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			post := func(deduplicated bool) {
+			post := func(deduplicated bool, wantID string) {
 				t.Helper()
 				resp, err := http.Post(ts.server.URL+tc.route, "application/json", strings.NewReader(tc.body))
 				if err != nil {
@@ -110,7 +109,7 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 					t.Fatal(err)
 				}
 				if resp.StatusCode != http.StatusOK || !payload.Success || payload.Status != "SUCCESS" ||
-					payload.MessageID != tmpID || payload.Deduplicated != deduplicated {
+					payload.MessageID != googleTextWantID(wantID, tc.route, tmpID) || payload.Deduplicated != deduplicated {
 					t.Fatalf("unexpected response HTTP %d: %+v", resp.StatusCode, payload)
 				}
 			}
@@ -131,9 +130,10 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 				}
 				return messages
 			}
-			post(false)
+			post(false, "")
+			localID := googleTextLocalMessageID(tc.route, tmpID)
 			if tc.route == "/api/send" {
-				post(true)
+				post(true, localID)
 			} else if draft, err := store.GetDraft("draft"); err != nil || draft != nil {
 				t.Fatalf("draft not retired at acknowledgment: %v, %v", draft, err)
 			}
@@ -144,13 +144,19 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 				if canonical := list(false); len(canonical) != 0 {
 					t.Fatalf("pending text leaked into canonical list: %+v", canonical)
 				}
-				if visible := list(true); len(visible) != 1 || !visible[0].AcknowledgedPending || visible[0].Body != "fixture" || visible[0].MessageID != tmpID {
+				if visible := list(true); len(visible) != 1 || !visible[0].AcknowledgedPending || visible[0].Body != "fixture" || visible[0].MessageID != googleTextLocalMessageID(tc.route, tmpID) {
 					t.Fatalf("submitted text not visible while echo is missing: %v", visible)
 				}
 				echo(false)
 			}
 			if tc.route == "/api/send" {
-				post(true)
+				// A tagged echo binds the send key to the canonical row; an
+				// untagged (inferred) one keeps the local placeholder ID.
+				finalID := localID
+				if !tc.untagged {
+					finalID = "123"
+				}
+				post(true, finalID)
 			}
 			rows := list(true)
 			if len(rows) != 1 || rows[0].MessageID != "123" || rows[0].AcknowledgedPending || calls != 1 {
@@ -158,4 +164,19 @@ func TestLegacyGoogleTextSendAcknowledgementAndEcho(t *testing.T) {
 			}
 		})
 	}
+}
+
+// googleTextLocalMessageID returns the collision-free local placeholder ID a
+// Google text send reports: "tmp_om_<wireTmpID>" for /api/send and drafts alike.
+func googleTextLocalMessageID(_, wireTmpID string) string {
+	return db.GoogleGeneratedPlaceholderPrefix + wireTmpID
+}
+
+// googleTextWantID resolves an expected response ID: empty means the local
+// placeholder ID derived from the wire TmpID the fixture observed.
+func googleTextWantID(want, route, wireTmpID string) string {
+	if want != "" {
+		return want
+	}
+	return googleTextLocalMessageID(route, wireTmpID)
 }

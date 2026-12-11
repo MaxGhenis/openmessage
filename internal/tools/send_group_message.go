@@ -161,8 +161,10 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
 
-		payload := app.BuildSendPayload(conv.GetConversationID(), message, "", "", nil)
-		resp, err := sendGoogleGroupMessageLegacy(ctx, cli, payload)
+		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conv.GetConversationID(), "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
+			payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)
+			return sendGoogleGroupMessageLegacy(ctx, cli, payload)
+		})
 		if err != nil {
 			if !a.HandleGoogleAuthExpiredError(err) {
 				a.RecordGoogleSendError(err)
@@ -178,15 +180,15 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		a.RecordGoogleSendOutcome(true)
 
 		// Persist so the group send appears in local history (like 1:1 sends).
-		if err := a.Store.RecordOutgoingMessage(&db.Message{
-			MessageID:      payload.TmpID,
+		if _, err := a.Store.RecordOutgoingMessageForWireTmpID(&db.Message{
+			MessageID:      dispatch.LocalMessageID,
 			ConversationID: conv.GetConversationID(),
 			Body:           message,
 			IsFromMe:       true,
 			TimestampMS:    time.Now().UnixMilli(),
 			Status:         "OUTGOING_SENDING",
 			SourcePlatform: "sms",
-		}, ""); err != nil {
+		}, dispatch.WireTmpID, ""); err != nil {
 			return errorResult(fmt.Sprintf("group message sent but failed to persist: %v", err)), nil
 		}
 

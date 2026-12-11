@@ -46,6 +46,9 @@
   --font-mono: 'Public Sans', -apple-system, sans-serif;
   --shadow-soft: 0 24px 48px rgba(0, 0, 0, 0.24);
   --shadow-glow: 0 0 40px rgba(92, 124, 255, 0.08);
+  color-scheme: dark;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.58);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.75);
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -895,7 +898,8 @@ html, body {
   display: flex;
   flex-direction: column;
   background: var(--bg-deep);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .chat-header {
@@ -1240,7 +1244,8 @@ html, body {
 }
 
 .messages-area {
-  flex: 1;
+  flex: 1 1 0%;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 24px 28px;
@@ -1920,6 +1925,7 @@ html, body {
 .msg.received .emoji-full-panel { left: 0; }
 
 .emoji-full-panel .emoji-search {
+  flex: 0 0 auto;
   padding: 8px;
   border-bottom: 1px solid var(--border);
 }
@@ -1934,14 +1940,19 @@ html, body {
   color: var(--text-primary);
   font-family: var(--font-sans);
 }
+.emoji-full-panel .emoji-search input::placeholder {
+  color: var(--text-secondary);
+}
 .emoji-full-panel .emoji-search input:focus {
-  border-color: var(--border-accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
 }
 .emoji-full-panel .emoji-grid {
   display: grid;
   grid-template-columns: repeat(8, 1fr);
   gap: 2px;
   padding: 8px;
+  min-height: 0;
   overflow-y: auto;
   flex: 1;
 }
@@ -2228,15 +2239,15 @@ html, body {
 .schedule-btn svg { width: 20px; height: 20px; }
 .schedule-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
 .schedule-btn:disabled { opacity: 0.4; cursor: default; }
-.scheduled-strip { display: flex; flex-direction: column; gap: 6px; padding: 0 16px 6px; }
+.scheduled-strip { display: flex; flex-direction: column; flex-shrink: 0; min-width: 0; max-height: min(120px, 24vh); overflow-y: auto; gap: 6px; padding: 0 16px 6px; }
 .scheduled-strip:empty { display: none; padding: 0; }
-.scheduled-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--border-accent); border-radius: 12px; background: var(--accent-dim); }
+.scheduled-item { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 12px; border: 1px solid var(--border-accent); border-radius: 12px; background: var(--accent-dim); }
 .scheduled-item > svg { width: 15px; height: 15px; color: var(--accent); flex: 0 0 auto; }
 .scheduled-item.failed { border-color: rgba(229, 72, 77, 0.4); background: rgba(229, 72, 77, 0.1); }
 .scheduled-item.failed > svg { color: #ff6b6b; }
 .scheduled-item-body { flex: 1; min-width: 0; }
 .scheduled-item-text { color: var(--text-primary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.scheduled-item-when { color: var(--text-muted); font-size: 11px; margin-top: 2px; }
+.scheduled-item-when { color: var(--text-muted); font-size: 11px; margin-top: 2px; max-width: 100%; overflow-wrap: anywhere; }
 .scheduled-item.failed .scheduled-item-when { color: #ff6b6b; }
 .scheduled-item-cancel { background: none; border: 0; color: var(--text-muted); cursor: pointer; font-size: 17px; line-height: 1; padding: 2px 6px; }
 .scheduled-item-cancel:hover { color: var(--text-primary); }
@@ -2879,6 +2890,9 @@ body::after {
     --shell-3: #f7f9fc;
     --shadow-soft: 0 20px 44px rgba(15, 23, 42, 0.08);
     --shadow-glow: 0 0 40px rgba(49, 92, 255, 0.05);
+    color-scheme: light;
+    --scrollbar-thumb: rgba(15, 23, 42, 0.50);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.65);
   }
 
   .draft-banner { background: rgba(255, 243, 233, 0.96); border-color: rgba(207, 113, 64, 0.18); }
@@ -2921,6 +2935,10 @@ body::after {
   .reaction-pill {
     background: var(--bg-surface);
     box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+  }
+
+  .emoji-full-panel .emoji-search input {
+    border-color: rgba(15, 23, 42, 0.46);
   }
 
   /* Disconnection banner: soften red tones for light mode */
@@ -4368,7 +4386,11 @@ body::after {
 .context-menu {
   position: fixed;
   z-index: 2000;
-  min-width: 220px;
+  min-width: min(220px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-x: hidden;
+  overflow-y: auto;
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -4407,6 +4429,11 @@ body::after {
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.context-menu-item > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .context-menu-item:hover:not(:disabled) {
@@ -4871,11 +4898,6 @@ body::after {
   box-shadow: var(--shadow-soft);
 }
 
-.emoji-full-panel .emoji-search input {
-  background: var(--bg-surface);
-  border-color: var(--border);
-}
-
 .msg-reply-preview {
   background: rgba(127, 140, 161, 0.12);
   border-left-color: var(--accent-strong);
@@ -5103,9 +5125,30 @@ body::after {
   background: var(--bg-hover);
 }
 
-.compose-bar {
+.compose-accessories {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.compose-accessories:has(.reply-indicator.show) {
+  min-height: 32px;
+}
+
+.compose-accessories:has(.attach-preview.active, .scheduled-strip:not(:empty), .schedule-custom:not([hidden])) {
+  min-height: 52px;
+}
+
+.compose-bar {
+  position: relative;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
   align-items: stretch;
   gap: 12px;
   margin: 16px 24px;
@@ -5147,12 +5190,68 @@ body::after {
   box-shadow: none;
 }
 
+.compose-input::-webkit-scrollbar,
+.draft-text::-webkit-scrollbar,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.compose-input::-webkit-scrollbar-track,
+.draft-text::-webkit-scrollbar-track,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-track {
+  margin: 8px 0;
+}
+
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-track {
+  margin: 4px 0;
+}
+
+.compose-input::-webkit-scrollbar-corner,
+.draft-text::-webkit-scrollbar-corner,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.compose-input::-webkit-scrollbar-thumb,
+.draft-text::-webkit-scrollbar-thumb,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+.compose-input::-webkit-scrollbar-thumb:hover,
+.draft-text::-webkit-scrollbar-thumb:hover,
+.emoji-full-panel .emoji-grid::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+
+/* Keep scrollbar-width/color scoped to browsers without ::-webkit-scrollbar
+   because Chromium 121+ disables ::-webkit-scrollbar* when both are set. */
+@supports not selector(::-webkit-scrollbar) {
+  .compose-input,
+  .draft-text,
+  .emoji-full-panel .emoji-grid {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
 .attach-btn,
 .gif-compose-btn,
 .emoji-compose-btn,
+.schedule-btn,
 .send-btn {
   width: 46px;
   height: 46px;
+  padding: 0;
   border-radius: 12px;
   flex: 0 0 46px;
 }
@@ -5160,6 +5259,7 @@ body::after {
 .attach-btn:disabled,
 .gif-compose-btn:disabled,
 .emoji-compose-btn:disabled,
+.schedule-btn:disabled,
 .send-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -5167,7 +5267,8 @@ body::after {
 
 .attach-btn,
 .gif-compose-btn,
-.emoji-compose-btn {
+.emoji-compose-btn,
+.schedule-btn {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   color: var(--text-secondary);
@@ -5178,9 +5279,10 @@ body::after {
   margin-left: -6px;
 }
 
-.attach-btn:hover,
-.gif-compose-btn:hover,
-.emoji-compose-btn:hover {
+.attach-btn:hover:not(:disabled),
+.gif-compose-btn:hover:not(:disabled),
+.emoji-compose-btn:hover:not(:disabled),
+.schedule-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
@@ -5204,10 +5306,10 @@ body::after {
   left: 12px;
   right: 12px;
   width: auto;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 70;
   max-width: none;
-  max-height: min(360px, calc(100vh - 180px));
+  max-height: min(360px, var(--compose-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
 }
 
@@ -5226,12 +5328,12 @@ body::after {
   position: absolute;
   left: 58px;
   right: auto;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--compose-popover-bottom-offset, 8px));
   z-index: 72;
   display: none;
   width: min(720px, calc(100% - 70px));
   max-width: calc(100% - 16px);
-  max-height: min(520px, calc(100vh - 220px));
+  max-height: min(520px, var(--compose-popover-max-height, calc(100vh - 260px)));
   overflow: hidden;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -5455,16 +5557,8 @@ body::after {
 }
 
 @media (max-width: 520px) {
-  .thread-search-results,
-  .gif-compose-panel {
+  .thread-search-results {
     width: min(320px, calc(100vw - 32px));
-  }
-
-  .compose-emoji-panel,
-  .gif-compose-panel {
-    left: 0;
-    right: 0;
-    width: auto;
   }
 }
 
@@ -5681,6 +5775,7 @@ body::after {
   }
 
   .app {
+    grid-template-columns: minmax(0, 1fr);
     height: 100vh;
     border-radius: 0;
   }
@@ -5785,9 +5880,24 @@ body::after {
   container-name: chat-pane;
 }
 
+.connection-banner-copy,
+.thread-feedback {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .reply-indicator .reply-preview,
 .attach-preview .attach-name {
   min-width: 0;
+}
+
+.chat-header,
+.reply-indicator,
+.attach-preview,
+.schedule-custom,
+.connection-banner,
+.thread-feedback {
+  flex-shrink: 0;
 }
 
 .reply-indicator .reply-close,
@@ -5797,27 +5907,13 @@ body::after {
   flex-shrink: 0;
 }
 
-.schedule-btn {
-  width: 42px;
-  height: 42px;
-  flex: 0 0 42px;
-  padding: 0;
-  border-radius: 12px;
-}
-
 .schedule-custom input {
   min-width: 0;
   max-width: 100%;
-  flex: 1 1 180px;
+  flex: 1 1 170px;
 }
 
-@media (max-width: 768px) {
-  .app {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@container chat-pane (max-width: 560px) {
+@container chat-pane (max-width: 580px) {
   .chat-header,
   .messages-area {
     padding-left: 14px;
@@ -5826,6 +5922,11 @@ body::after {
 
   .reply-indicator {
     padding: 8px 12px;
+  }
+
+  .connection-banner {
+    flex-wrap: wrap;
+    gap: 8px 12px;
   }
 
   .connection-banner,
@@ -5881,12 +5982,19 @@ body::after {
 
   .attach-btn,
   .gif-compose-btn,
-  .emoji-compose-btn {
-    order: 1;
+  .emoji-compose-btn,
+  .schedule-btn,
+  .send-btn {
     width: 40px;
     height: 40px;
     flex: 0 0 40px;
     border-radius: 10px;
+  }
+
+  .attach-btn,
+  .gif-compose-btn,
+  .emoji-compose-btn {
+    order: 1;
   }
 
   .attach-btn + .gif-compose-btn,
@@ -5897,18 +6005,10 @@ body::after {
   .schedule-btn {
     order: 2;
     margin-left: auto;
-    width: 40px;
-    height: 40px;
-    flex: 0 0 40px;
-    border-radius: 10px;
   }
 
   .send-btn {
     order: 3;
-    width: 40px;
-    height: 40px;
-    flex: 0 0 40px;
-    border-radius: 10px;
   }
 
   .compose-emoji-panel,
@@ -5920,7 +6020,7 @@ body::after {
   }
 
   .gif-compose-panel {
-    max-height: min(440px, calc(100vh - 190px));
+    max-height: min(440px, var(--compose-popover-max-height, calc(100vh - 260px)));
   }
 
   .gif-favorites-grid,
@@ -5945,14 +6045,72 @@ body::after {
   }
 
   .reply-indicator,
-  .schedule-custom {
-    padding-left: 10px;
-    padding-right: 10px;
-  }
-
+  .schedule-custom,
   .scheduled-strip {
     padding-left: 10px;
     padding-right: 10px;
+  }
+}
+
+@media (max-height: 500px) {
+  .chat-header {
+    padding-top: 6px;
+    padding-bottom: 6px;
+    gap: 6px 10px;
+  }
+
+  .messages-area {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  .connection-banner {
+    margin-top: 6px;
+    padding: 6px 10px;
+  }
+
+  .thread-feedback {
+    margin-top: 6px;
+    padding: 6px 10px;
+  }
+
+  .reply-indicator {
+    padding-top: 5px;
+    padding-bottom: 5px;
+  }
+
+  .attach-preview {
+    padding-top: 6px;
+  }
+
+  .attach-preview img {
+    max-height: 44px;
+    max-width: 64px;
+  }
+
+  .scheduled-strip {
+    max-height: 84px;
+    padding-bottom: 4px;
+  }
+
+  .schedule-custom {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .compose-bar {
+    margin-top: 6px;
+    margin-bottom: 6px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    gap: 6px;
+  }
+
+  .compose-input {
+    min-height: 36px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    max-height: min(96px, 24vh);
   }
 }
 
@@ -6248,25 +6406,27 @@ body::after {
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
     <div class="messages-area" id="messages-area" style="display:none"></div>
-    <div class="reply-indicator" id="reply-indicator">
-      <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
-      <button class="reply-close" id="reply-close" aria-label="Cancel reply">&times;</button>
-    </div>
-    <div class="reply-indicator edit-indicator" id="edit-indicator">
-      <div class="reply-preview">Editing message: <span id="edit-preview-text"></span></div>
-      <button class="reply-close" id="edit-close" type="button" aria-label="Cancel edit">&times;</button>
-    </div>
-    <div class="attach-preview" id="attach-preview">
-      <img id="attach-thumb" alt="Preview">
-      <span class="attach-name" id="attach-name"></span>
-      <button class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
-    </div>
-    <div class="scheduled-strip" id="scheduled-strip"></div>
-    <div class="schedule-custom" id="schedule-custom" hidden>
-      <label for="schedule-custom-input">Send at</label>
-      <input type="datetime-local" id="schedule-custom-input">
-      <button class="cd-btn primary" id="schedule-custom-go">Schedule</button>
-      <button class="cd-btn" id="schedule-custom-cancel" type="button">Cancel</button>
+    <div class="compose-accessories" id="compose-accessories">
+      <div class="reply-indicator" id="reply-indicator">
+        <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
+        <button class="reply-close" id="reply-close" aria-label="Cancel reply">&times;</button>
+      </div>
+      <div class="reply-indicator edit-indicator" id="edit-indicator">
+        <div class="reply-preview">Editing message: <span id="edit-preview-text"></span></div>
+        <button class="reply-close" id="edit-close" type="button" aria-label="Cancel edit">&times;</button>
+      </div>
+      <div class="attach-preview" id="attach-preview">
+        <img id="attach-thumb" alt="Preview">
+        <span class="attach-name" id="attach-name"></span>
+        <button class="attach-remove" id="attach-remove" aria-label="Remove attachment">&times;</button>
+      </div>
+      <div class="scheduled-strip" id="scheduled-strip"></div>
+      <div class="schedule-custom" id="schedule-custom" hidden>
+        <label for="schedule-custom-input">Send at</label>
+        <input type="datetime-local" id="schedule-custom-input">
+        <button class="cd-btn primary" id="schedule-custom-go">Schedule</button>
+        <button class="cd-btn" id="schedule-custom-cancel" type="button">Cancel</button>
+      </div>
     </div>
     <div class="compose-bar" id="compose-bar" style="display:none">
       <div class="compose-row">
@@ -6398,6 +6558,12 @@ body::after {
   let placeholderVerifyRetryFailures = 0;
   let pendingPlaceholderRetryIDs = new Set();
   let confirmedDeletedTempMessageIDs = new Set();
+  const confirmedDeletedSeqByID = new Map();
+  let lastSeenInServerFetchSeq = new Map();
+  let prunedTempSeqByID = new Map();
+  let threadTimelineSeq = 0;
+  let threadInvalidationSeq = 0;
+  let threadMessagesInvalidated = false;
   let placeholderCheckSeq = 0;
   let placeholderCheckState = new Map();
   let outboxRefreshNeedSeq = 0;
@@ -6528,6 +6694,7 @@ body::after {
   const $bulkMoveBtn = document.getElementById('bulk-move-btn');
   const $bulkCancelBtn = document.getElementById('bulk-cancel-btn');
   const $emptyState = document.getElementById('empty-state');
+  const $chatPane = document.getElementById('chat-pane');
   const $chatHeader = document.getElementById('chat-header');
   const $chatHeaderAvatar = document.getElementById('chat-header-avatar');
   const $chatHeaderName = document.getElementById('chat-header-name');
@@ -6548,6 +6715,7 @@ body::after {
   const $composeEmojiPanel = document.getElementById('compose-emoji-panel');
   const $sendBtn = document.getElementById('send-btn');
   const $scheduleBtn = document.getElementById('schedule-btn');
+  const $composeAccessories = document.getElementById('compose-accessories');
   const $scheduledStrip = document.getElementById('scheduled-strip');
   const $scheduleCustom = document.getElementById('schedule-custom');
   const $scheduleCustomInput = document.getElementById('schedule-custom-input');
@@ -8691,8 +8859,12 @@ body::after {
 
   function toggleContactPopover() {
     if (!$contactPopover || !activeConversation) return;
-    if ($contactPopover.hidden) renderContactPopover();
-    else closeContactPopover();
+    if ($contactPopover.hidden) {
+      closeMessageAndComposePopovers();
+      renderContactPopover();
+    } else {
+      closeContactPopover();
+    }
   }
 
   async function revealAndSelectConversation(convo) {
@@ -9710,9 +9882,12 @@ body::after {
           ? 'Reconnect WhatsApp to send GIFs on this route'
           : 'GIFs unavailable on this route');
     }
-    if ($composeGifPanel && !$composeGifPanel.hidden && $composeGifPanel.dataset.hydrated === 'true') {
+    if ($composeGifPanel && $composeGifPanel.classList.contains('show') && $composeGifPanel.dataset.hydrated === 'true') {
       renderGifFavorites();
-      renderComposeGifs(gifResults);
+      // Only repaint once page 1 has loaded (preserving page-1 loading/error status), and keep active status errors untouched.
+      if ($composeGifPanel.dataset.loaded === 'true') {
+        renderComposeGifs(gifResults, { preserveLoadStatus: true, preserveStatusError: true });
+      }
     }
     $composeInput.placeholder = canCompose ? 'Write a message...' : routeUnavailablePlaceholder(activeConversation);
     if (!canQueueMedia && pendingFile) {
@@ -10238,6 +10413,7 @@ body::after {
       closeContextMenu();
       return;
     }
+    closeMessageAndComposePopovers();
     $contextMenu.innerHTML = filteredItems.map((item) => {
       if (item.type === 'divider') {
         return '<div class="context-menu-divider"></div>';
@@ -10261,6 +10437,9 @@ body::after {
       items: filteredItems,
       context,
     };
+    $contextMenu.style.maxHeight = '';
+    $contextMenu.style.minWidth = '';
+    $contextMenu.style.maxWidth = '';
     $contextMenu.hidden = false;
     $contextMenu.style.left = '0px';
     $contextMenu.style.top = '0px';
@@ -10268,6 +10447,52 @@ body::after {
     const menuHeight = $contextMenu.offsetHeight || 220;
     const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
     const maxTop = Math.max(8, window.innerHeight - menuHeight - 8);
+    if (context && context.anchorAbove) {
+      const anchor = context.anchorAbove;
+      const targetX = Math.min(Math.max(8, anchor.right - menuWidth), maxLeft);
+      const aboveSpace = Math.floor(anchor.top - 16);
+      const belowSpace = Math.floor(window.innerHeight - anchor.bottom - 16);
+      const positionVertically = (placeAbove, availableSpace) => {
+        if (menuHeight > availableSpace) {
+          $contextMenu.style.maxHeight = `${availableSpace}px`;
+        }
+        const finalWidth = $contextMenu.offsetWidth || menuWidth;
+        const finalHeight = $contextMenu.offsetHeight || Math.min(menuHeight, availableSpace);
+        const targetY = placeAbove
+          ? Math.max(8, Math.floor(anchor.top - finalHeight - 8))
+          : Math.min(Math.floor(anchor.bottom + 8), Math.max(8, window.innerHeight - finalHeight - 8));
+        $contextMenu.style.left = `${Math.max(8, Math.min(targetX, window.innerWidth - finalWidth - 8))}px`;
+        $contextMenu.style.top = `${targetY}px`;
+      };
+      if (menuHeight <= aboveSpace || menuHeight <= belowSpace || Math.max(aboveSpace, belowSpace) >= 36) {
+        const placeAbove = menuHeight <= aboveSpace || (menuHeight > belowSpace && aboveSpace >= belowSpace);
+        positionVertically(placeAbove, placeAbove ? aboveSpace : belowSpace);
+        return;
+      }
+      const leftAvail = Math.floor(anchor.left - 16);
+      const rightAvail = Math.floor(window.innerWidth - anchor.right - 16);
+      const maxSideAvail = Math.max(leftAvail, rightAvail);
+      if (maxSideAvail >= 48 || (maxSideAvail > Math.max(aboveSpace, belowSpace) && maxSideAvail >= 24)) {
+        const placeLeft = leftAvail >= rightAvail;
+        const sideAvail = placeLeft ? leftAvail : rightAvail;
+        if (menuWidth > sideAvail) {
+          $contextMenu.style.minWidth = '0px';
+          $contextMenu.style.maxWidth = `${sideAvail}px`;
+        }
+        const finalWidth = $contextMenu.offsetWidth || Math.min(menuWidth, sideAvail);
+        const finalHeight = $contextMenu.offsetHeight || menuHeight;
+        $contextMenu.style.left = `${placeLeft ? Math.max(8, Math.floor(anchor.left - finalWidth - 8)) : Math.floor(anchor.right + 8)}px`;
+        $contextMenu.style.top = `${Math.max(8, Math.floor(window.innerHeight - finalHeight - 8))}px`;
+        return;
+      }
+      if (Math.max(aboveSpace, belowSpace) >= 16) {
+        positionVertically(aboveSpace >= belowSpace, Math.max(aboveSpace, belowSpace));
+        return;
+      }
+      $contextMenu.style.left = `${targetX}px`;
+      $contextMenu.style.top = `${maxTop}px`;
+      return;
+    }
     $contextMenu.style.left = `${Math.min(Math.max(8, x), maxLeft)}px`;
     $contextMenu.style.top = `${Math.min(Math.max(8, y), maxTop)}px`;
   }
@@ -10511,6 +10736,7 @@ body::after {
       showThreadFeedback('Nothing to forward from this message.');
       return;
     }
+    closeMessageAndComposePopovers();
     forwardSendKeys.clear();
     forwardMessage = message;
     if ($forwardPreview) $forwardPreview.textContent = forwardPreviewText(message);
@@ -10752,10 +10978,23 @@ body::after {
 
   async function fetchJSON(url, options = {}) {
     const timeoutMs = options && typeof options.timeoutMs === 'number' ? options.timeoutMs : 0;
+    const externalSignal = options && options.signal ? options.signal : null;
     const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutID = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let onExternalAbort = null;
+    if (controller && externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const fetchOpts = controller
+      ? { signal: controller.signal }
+      : (externalSignal ? { signal: externalSignal } : undefined);
     try {
-      const r = await fetch(API + url, controller ? { signal: controller.signal } : undefined);
+      const r = await fetch(API + url, fetchOpts);
       if (!r.ok) throw new Error(await responseError(r));
       if (options?.threadSnapshot) {
         options.threadSnapshot.version = Number(r.headers.get('X-OpenMessage-Thread-Snapshot')) || 0;
@@ -10766,6 +11005,9 @@ body::after {
       throw err instanceof Error ? err : new Error(String(err || 'Request failed'));
     } finally {
       if (timeoutID !== null) clearTimeout(timeoutID);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -11598,6 +11840,7 @@ body::after {
     }
     $threadFeedback.textContent = '';
     $threadFeedback.classList.remove('active');
+    refreshOpenComposePopoverBounds();
   }
 
   function showThreadFeedback(message, context = 'request') {
@@ -11608,6 +11851,7 @@ body::after {
     }
     $threadFeedback.textContent = message;
     $threadFeedback.classList.add('active');
+    refreshOpenComposePopoverBounds();
     threadFeedbackTimer = setTimeout(() => {
       clearThreadFeedback();
     }, 6000);
@@ -12056,6 +12300,9 @@ body::after {
   let lastLatestThreadMessages = [];
   let lastThreadSnapshotVersion = 0;
   let lastThreadSnapshotEpoch = '';
+  // Counts epoch changes so a response from an older daemon that was already in
+  // flight when a newer daemon's epoch was recorded can be told apart.
+  let threadSnapshotEpochSeq = 0;
   const retiredThreadSnapshotEpochs = new Set();
   let lastThreadSignature = '';
   let threadShouldFollowBottom = true;
@@ -12088,6 +12335,11 @@ body::after {
     placeholderVerifyRetryFailures = 0;
     pendingPlaceholderRetryIDs = new Set();
     confirmedDeletedTempMessageIDs = new Set();
+    confirmedDeletedSeqByID.clear();
+    lastSeenInServerFetchSeq = new Map();
+    prunedTempSeqByID = new Map();
+    threadMessagesInvalidated = false;
+    threadInvalidationSeq += 1;
     placeholderCheckState = new Map();
     scheduledMessagesRefreshFailures = 0;
     if ($scheduledStrip && scheduledStripConvoId !== activeConvoId) {
@@ -12340,8 +12592,36 @@ body::after {
     if (!message || message._pendingSend || message.acknowledged_pending) return false;
     const id = messageIDString(message);
     if (id.startsWith('tmp_')) return true;
-    if (state.v2Primary === true) return false;
-    return !!message.IsFromMe && String(message.Status || '').toUpperCase() === 'OUTGOING_SENDING';
+    const platform = String(message.SourcePlatform || 'sms').toLowerCase();
+    const status = String(message.Status || '').toUpperCase();
+    if (state.v2Primary === true) {
+      return !!message.IsFromMe &&
+        (platform === '' || platform === 'sms') &&
+        status === 'OUTGOING_SENDING';
+    }
+    return !!message.IsFromMe && status === 'OUTGOING_SENDING';
+  }
+
+  function latestMessagesPageChanged(prevMsgs, nextMsgs) {
+    if (!Array.isArray(prevMsgs) || !Array.isArray(nextMsgs)) return true;
+    if (prevMsgs.length !== nextMsgs.length) return true;
+    for (let i = 0; i < nextMsgs.length; i += 1) {
+      const a = prevMsgs[i];
+      const b = nextMsgs[i];
+      if (!a || !b) return true;
+      if (messageIDString(a) !== messageIDString(b)) return true;
+      if (String(a.Status || '') !== String(b.Status || '')) return true;
+      if (Number(a.TimestampMS || 0) !== Number(b.TimestampMS || 0)) return true;
+      if (String(a.Body || '') !== String(b.Body || '')) return true;
+      if (Boolean(a.IsFromMe) !== Boolean(b.IsFromMe)) return true;
+      if (Boolean(a.Edited) !== Boolean(b.Edited)) return true;
+      if (String(a.MediaID || '') !== String(b.MediaID || '')) return true;
+      if (String(a.ReplyToID || '') !== String(b.ReplyToID || '')) return true;
+      const aReacts = Array.isArray(a.Reactions) ? a.Reactions.length : 0;
+      const bReacts = Array.isArray(b.Reactions) ? b.Reactions.length : 0;
+      if (aReacts !== bReacts) return true;
+    }
+    return false;
   }
 
   function mergeOlderMessages(olderMsgs, existingMsgs, olderIsFresher) {
@@ -12533,8 +12813,24 @@ body::after {
 
   function autosizeDraftTextarea(ta) {
     if (!ta) return;
+    // Keep #messages-area's vertical scrollbar intact while collapsing ta so the
+    // draft does not momentarily measure 4px wider than its post-resize width,
+    // and hold the banner height so collapsing ta does not clamp scrollTop.
+    const area = $messagesArea && $messagesArea.contains(ta) && $messagesArea.scrollHeight > $messagesArea.clientHeight
+      ? $messagesArea
+      : null;
+    const banner = area ? ta.closest('.draft-banner') : null;
+    const prevAreaOverflowY = area ? area.style.overflowY : '';
+    const prevBannerMinHeight = banner ? banner.style.minHeight : '';
+    const bannerHeight = banner ? banner.getBoundingClientRect().height : 0;
+    if (banner && bannerHeight > 0) banner.style.minHeight = bannerHeight + 'px';
+    if (area) area.style.overflowY = 'scroll';
+    ta.style.overflowY = 'hidden';
     ta.style.height = 'auto';
     ta.style.height = Math.max(42, ta.scrollHeight) + 'px';
+    ta.style.overflowY = '';
+    if (area) area.style.overflowY = prevAreaOverflowY;
+    if (banner) banner.style.minHeight = prevBannerMinHeight;
   }
 
   function threadDateBucket(timestampMS) {
@@ -12754,6 +13050,7 @@ body::after {
     button.dataset.retryBound = '1';
     button.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeMessageAndComposePopovers();
       const currentMsg = (msgEl && msgEl._renderedMessage) || null;
       if (!currentMsg) return;
       retryQueuedSend(currentMsg.MessageID).catch(err => {
@@ -13019,9 +13316,10 @@ body::after {
     el.querySelector('.action-react').addEventListener('click', (e) => {
       e.stopPropagation();
       const currentMsg = el._renderedMessage || message;
-      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
       const picker = document.getElementById('emoji-' + currentMsg.MessageID);
-      if (picker) picker.classList.toggle('show');
+      const wasOpen = picker && picker.classList.contains('show');
+      closeMessageAndComposePopovers();
+      if (picker && !wasOpen) picker.classList.add('show');
     });
     el.querySelector('.action-reply').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -13065,6 +13363,7 @@ body::after {
     if (downloadActionBtn) {
       downloadActionBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        closeMessageAndComposePopovers();
         triggerMessageMediaDownload(el._renderedMessage || message, el);
       });
     }
@@ -13453,7 +13752,30 @@ body::after {
     scheduleThreadDateDividerRefresh();
   }
 
-  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true } = {}) {
+  function markTempPlaceholderPruned(id, seq) {
+    if (!id) return;
+    prunedTempMessageIDs.add(id);
+    if (seq > 0) {
+      prunedTempSeqByID.set(id, Math.max(prunedTempSeqByID.get(id) || 0, seq));
+    }
+  }
+
+  function unmarkRestoredTempPlaceholder(id, seenSeq) {
+    if (!id) return;
+    lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, seenSeq));
+    const deletedSeq = confirmedDeletedSeqByID.get(id) || 0;
+    if (confirmedDeletedTempMessageIDs.has(id) && seenSeq > deletedSeq) {
+      confirmedDeletedTempMessageIDs.delete(id);
+      confirmedDeletedSeqByID.delete(id);
+    }
+    const prunedSeq = prunedTempSeqByID.get(id) || 0;
+    if (prunedTempMessageIDs.has(id) && seenSeq > prunedSeq) {
+      prunedTempMessageIDs.delete(id);
+      prunedTempSeqByID.delete(id);
+    }
+  }
+
+  async function partitionDeletedServerPlaceholders(convoId, threadToken, candidates, isStaleRequest, { autoRetry = true, restoreBaselineSeq = 0 } = {}) {
     const deletedIDs = new Set();
     const verifiedIDs = new Set();
     const failedIDs = new Set();
@@ -13462,39 +13784,60 @@ body::after {
     }
     const checkSeq = ++placeholderCheckSeq;
     const isSameThread = () => activeConvoId === convoId && activeThreadToken === threadToken;
-    await Promise.all(candidates.map(async candidate => {
-      const id = messageIDString(candidate);
-      if (!id) return;
-      if (isSameThread() && confirmedDeletedTempMessageIDs.has(id)) {
-        deletedIDs.add(id);
-        return;
-      }
-      try {
-        const exists = await messageExistsOnServer(convoId, id);
-        if (!isSameThread()) return;
-        if (!exists) {
+    const PLACEHOLDER_VERIFY_BATCH_SIZE = 4;
+    for (let i = 0; i < candidates.length; i += PLACEHOLDER_VERIFY_BATCH_SIZE) {
+      if (!isSameThread() || isStaleRequest()) break;
+      const batchTimelineSeq = ++threadTimelineSeq;
+      const batch = candidates.slice(i, i + PLACEHOLDER_VERIFY_BATCH_SIZE);
+      await Promise.all(batch.map(async candidate => {
+        const id = messageIDString(candidate);
+        if (!id) return;
+        if (isSameThread() && confirmedDeletedTempMessageIDs.has(id) && restoreBaselineSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
           deletedIDs.add(id);
-          confirmedDeletedTempMessageIDs.add(id);
-          prunedTempMessageIDs.add(id);
-          verifiedOlderTempMessageIDs.delete(id);
-          pendingPlaceholderRetryIDs.delete(id);
-          placeholderCheckState.set(id, checkSeq);
-        } else if (!confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
-          placeholderCheckState.set(id, checkSeq);
-          verifiedIDs.add(id);
-          verifiedOlderTempMessageIDs.add(id);
-          pendingPlaceholderRetryIDs.delete(id);
+          return;
         }
-      } catch (err) {
-        if (isSameThread() && !confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
-          placeholderCheckState.set(id, checkSeq);
-          verifiedOlderTempMessageIDs.delete(id);
-          failedIDs.add(id);
+        try {
+          const exists = await messageExistsOnServer(convoId, id);
+          if (!isSameThread()) return;
+          if (!exists) {
+            // Keep real 404s even if an unrelated latest fetch committed mid-probe;
+            // only drop the 404 when a strictly fresher server response actually saw id.
+            if (batchTimelineSeq < (lastSeenInServerFetchSeq.get(id) || 0)) return;
+            // Stamp the 404 with the batch's dispatch seq (not arrival seq) so a
+            // server fetch dispatched after this probe still overrides it.
+            const deletedSeq = Math.max(confirmedDeletedSeqByID.get(id) || 0, batchTimelineSeq);
+            deletedIDs.add(id);
+            confirmedDeletedTempMessageIDs.add(id);
+            confirmedDeletedSeqByID.set(id, deletedSeq);
+            markTempPlaceholderPruned(id, deletedSeq);
+            verifiedOlderTempMessageIDs.delete(id);
+            pendingPlaceholderRetryIDs.delete(id);
+            placeholderCheckState.set(id, checkSeq);
+          } else if (
+            (!confirmedDeletedTempMessageIDs.has(id) || restoreBaselineSeq > (confirmedDeletedSeqByID.get(id) || 0))
+            && checkSeq >= (placeholderCheckState.get(id) || 0)
+          ) {
+            placeholderCheckState.set(id, checkSeq);
+            verifiedIDs.add(id);
+            if (!confirmedDeletedTempMessageIDs.has(id)) {
+              verifiedOlderTempMessageIDs.add(id);
+            }
+            pendingPlaceholderRetryIDs.delete(id);
+          }
+        } catch (err) {
+          if (isSameThread() && !confirmedDeletedTempMessageIDs.has(id) && checkSeq >= (placeholderCheckState.get(id) || 0)) {
+            placeholderCheckState.set(id, checkSeq);
+            verifiedOlderTempMessageIDs.delete(id);
+            failedIDs.add(id);
+          }
+          console.warn('Placeholder verification failed:', err);
         }
-        console.warn('Placeholder verification failed:', err);
-      }
-    }));
+      }));
+    }
     const stale = isStaleRequest();
+    const stillConfirmedDeletedIDs = isSameThread()
+      ? new Set(Array.from(deletedIDs).filter(id => confirmedDeletedTempMessageIDs.has(id)))
+      : new Set();
     const currentFailedIDs = new Set();
     if (isSameThread()) {
       failedIDs.forEach(id => {
@@ -13502,14 +13845,20 @@ body::after {
           currentFailedIDs.add(id);
         }
       });
-      if (stale && deletedIDs.size > 0) {
-        pruneConfirmedDeletedFromLoadedThread(deletedIDs);
+      if (stale && stillConfirmedDeletedIDs.size > 0) {
+        pruneConfirmedDeletedFromLoadedThread(stillConfirmedDeletedIDs);
       }
       if (autoRetry && currentFailedIDs.size > 0) {
         schedulePlaceholderVerificationRetry(convoId, threadToken, currentFailedIDs);
       }
     }
-    return { deletedIDs, verifiedIDs, failedIDs: currentFailedIDs, failedCount: currentFailedIDs.size, stale };
+    return {
+      deletedIDs: stillConfirmedDeletedIDs,
+      verifiedIDs,
+      failedIDs: currentFailedIDs,
+      failedCount: currentFailedIDs.size,
+      stale,
+    };
   }
 
   function schedulePlaceholderVerificationRetry(convoId, threadToken, candidateIDs) {
@@ -13586,20 +13935,26 @@ body::after {
 
     let trackedPendingLoadCleared = false;
     const threadSnapshot = { version: 0, epoch: '' };
+    const epochSeqAtStart = threadSnapshotEpochSeq;
     const canCommitSnapshot = () => {
       const { epoch, version } = threadSnapshot;
       if (epoch && retiredThreadSnapshotEpochs.has(epoch)) return false;
+      // Another daemon's epoch was recorded after this request started, so a
+      // different epoch here is a delayed response from the older daemon.
+      if (epoch && epoch !== lastThreadSnapshotEpoch && threadSnapshotEpochSeq !== epochSeqAtStart) return false;
       return !version || (epoch && epoch !== lastThreadSnapshotEpoch) || version >= lastThreadSnapshotVersion;
     };
     const recordSnapshot = () => {
       const { epoch, version } = threadSnapshot;
-      if (!version) return;
       if (epoch && epoch !== lastThreadSnapshotEpoch) {
         if (lastThreadSnapshotEpoch) retiredThreadSnapshotEpochs.add(lastThreadSnapshotEpoch);
         lastThreadSnapshotEpoch = epoch;
         lastThreadSnapshotVersion = 0;
+        threadSnapshotEpochSeq += 1;
       }
-      lastThreadSnapshotVersion = Math.max(lastThreadSnapshotVersion, version);
+      if (version) {
+        lastThreadSnapshotVersion = Math.max(lastThreadSnapshotVersion, version);
+      }
     };
     const canCommitThreadFetch = (gen) => (
       canCommitSnapshot()
@@ -13616,6 +13971,8 @@ body::after {
     const draftsOutcome = { failed: false };
     try {
       if (reset) {
+        const latestRequestSeq = ++threadTimelineSeq;
+        const startInvalidationSeq = threadInvalidationSeq;
         const msgs = await fetchJSON(
           `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`,
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
@@ -13624,6 +13981,21 @@ body::after {
         if (!canCommitThreadFetch(fetchGeneration)) return;
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) return;
+        msgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) {
+            lastSeenInServerFetchSeq.set(id, Math.max(lastSeenInServerFetchSeq.get(id) || 0, latestRequestSeq));
+          }
+        });
+        for (const [deletedID, deletedSeq] of Array.from(confirmedDeletedSeqByID.entries())) {
+          if (latestRequestSeq > deletedSeq) {
+            confirmedDeletedTempMessageIDs.delete(deletedID);
+            confirmedDeletedSeqByID.delete(deletedID);
+          }
+        }
+        if (threadInvalidationSeq === startInvalidationSeq) {
+          threadMessagesInvalidated = false;
+        }
         clearSettlingQueuedSends(convoId, fetchGeneration, msgs);
         loadedMessages = mergeQueuedSends(msgs, convoId);
         loadedDrafts = drafts;
@@ -13634,14 +14006,26 @@ body::after {
         verifiedOlderTempMessageIDs = new Set();
         prunedTempMessageIDs = new Set();
         recordSnapshot();
+        prunedTempSeqByID = new Map();
         activeThreadHasCommitted = true;
         activeThreadCommittedGeneration = fetchGeneration;
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       } else if (older) {
+        const olderRequestSeq = ++threadTimelineSeq;
         const olderMsgs = await fetchJSON(olderMessagesURL(convoId, oldestLoadedTS, oldestLoadedID));
         olderMsgs.reverse();
         if (isStaleRequest()) return;
-        const filteredOlderMsgs = olderMsgs.filter(m => !prunedTempMessageIDs.has(messageIDString(m)));
+        const filteredOlderMsgs = olderMsgs.filter(m => {
+          const id = messageIDString(m);
+          if (!id) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          if (prunedTempMessageIDs.has(id) && olderRequestSeq <= (prunedTempSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
         const latestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const olderTempCandidates = filteredOlderMsgs.filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
@@ -13650,16 +14034,45 @@ body::after {
         });
         const {
           deletedIDs: deletedOlderIDs,
+          verifiedIDs: verifiedOlderIDs,
           stale: olderCheckStale,
-        } = await partitionDeletedServerPlaceholders(convoId, threadToken, olderTempCandidates, isStaleRequest);
+        } = await partitionDeletedServerPlaceholders(
+          convoId,
+          threadToken,
+          olderTempCandidates,
+          isStaleRequest,
+          { restoreBaselineSeq: olderRequestSeq },
+        );
         if (olderCheckStale) return;
+        const effectiveDeletedOlderIDs = new Set(
+          Array.from(deletedOlderIDs).filter(id =>
+            confirmedDeletedTempMessageIDs.has(id)
+            && (lastSeenInServerFetchSeq.get(id) || 0) <= olderRequestSeq
+          )
+        );
         const survivingOlderMsgs = filteredOlderMsgs.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && olderRequestSeq <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
+        });
+        survivingOlderMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (!id) return;
+          unmarkRestoredTempPlaceholder(id, olderRequestSeq);
+          if (verifiedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id)) {
+            verifiedOlderTempMessageIDs.add(id);
+          }
         });
         const survivingLoadedMsgs = loadedMessages.filter(m => {
           const id = messageIDString(m);
-          return !deletedOlderIDs.has(id) && !confirmedDeletedTempMessageIDs.has(id);
+          if (effectiveDeletedOlderIDs.has(id)) return false;
+          if (confirmedDeletedTempMessageIDs.has(id) && (lastSeenInServerFetchSeq.get(id) || 0) <= (confirmedDeletedSeqByID.get(id) || 0)) {
+            return false;
+          }
+          return true;
         });
         const olderIsFresher = activeThreadCommittedGeneration <= olderBaselineSeq;
         let mergedOlder = mergeOlderMessages(survivingOlderMsgs, survivingLoadedMsgs, olderIsFresher);
@@ -13674,12 +14087,20 @@ body::after {
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
+        const latestRequestSeq = ++threadTimelineSeq;
+        const startInvalidationSeq = threadInvalidationSeq;
+        const wasThreadInvalidated = threadMessagesInvalidated;
         const latestMsgs = await fetchJSON(
           `/api/conversations/${encodeURIComponent(convoId)}/messages?limit=${MESSAGE_PAGE_SIZE}&include_pending=1`,
           { timeoutMs: REFRESH_FETCH_TIMEOUT_MS, threadSnapshot }
         );
         latestMsgs.reverse();
         if (!canCommitThreadFetch(fetchGeneration)) return;
+
+        const latestPageChanged = latestMessagesPageChanged(lastLatestThreadMessages, latestMsgs);
+        if (wasThreadInvalidated || latestPageChanged) {
+          verifiedOlderTempMessageIDs = new Set();
+        }
 
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
@@ -13703,29 +14124,46 @@ body::after {
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
-            pruneConfirmedDeletedFromLoadedThread(deletedBoundaryIDs);
+            const stillDeletedBoundaryIDs = new Set(
+              Array.from(deletedBoundaryIDs).filter(id => confirmedDeletedTempMessageIDs.has(id))
+            );
+            if (stillDeletedBoundaryIDs.size > 0) {
+              pruneConfirmedDeletedFromLoadedThread(stillDeletedBoundaryIDs);
+            }
           }
           return;
         }
 
+        latestMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) {
+            unmarkRestoredTempPlaceholder(id, latestRequestSeq);
+          }
+        });
+        if (threadInvalidationSeq === startInvalidationSeq) {
+          threadMessagesInvalidated = false;
+        }
         const hadCommitted = activeThreadHasCommitted;
         clearSettlingQueuedSends(convoId, fetchGeneration, latestMsgs);
         // Prune against the raw latestMsgs page so filtering a confirmed-deleted
         // row out of a full 100-row page does not drop valid older placeholders.
+        // Recheck live confirmedDeletedTempMessageIDs at commit instead of the
+        // pre-drafts deletedBoundaryIDs snapshot so an older-page restore during
+        // fetchDrafts survives.
         const prunedBase = pruneMissingLatestTempMessages(loadedMessages.filter(m => !m.acknowledged_pending), latestMsgs)
-          .filter(m => !deletedBoundaryIDs.has(messageIDString(m)) && !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
+          .filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const displayLatestMsgs = latestMsgs.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
         const keptIDs = new Set(prunedBase.map(messageIDString));
         loadedMessages.forEach(m => {
           if (isTemporaryOutgoingMessage(m)) {
             const id = messageIDString(m);
             if (!keptIDs.has(id)) {
-              prunedTempMessageIDs.add(id);
+              markTempPlaceholderPruned(id, latestRequestSeq);
             }
           }
         });
         displayLatestMsgs.forEach(m => {
-          prunedTempMessageIDs.delete(messageIDString(m));
+          unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
         lastLatestThreadMessages = latestMsgs.slice();
         latestKnownTempMessageIDs = new Set([
@@ -14068,6 +14506,7 @@ body::after {
       return;
     }
     if (newBody === String(targetMsg.Body || '').trim()) {
+      closeComposeEmojiPanel();
       clearEdit({ restoreCompose: true });
       $composeInput.focus();
       return;
@@ -14075,6 +14514,7 @@ body::after {
 
     composeSendInFlight = true;
     clearThreadFeedback();
+    closeComposeEmojiPanel();
     refreshComposeRouteUI();
     autoResize();
     try {
@@ -14095,7 +14535,10 @@ body::after {
           loadedMessages[idx] = { ...loadedMessages[idx], Body: newBody, edited: true };
           renderLoadedMessages({ previousScrollTop: $messagesArea.scrollTop, stickToBottom: threadShouldFollowBottom });
         }
-        $composeInput.focus();
+        if (!$composeEmojiPanel ||
+            (!$composeEmojiPanel.classList.contains('show') && !$composeEmojiPanel.contains(document.activeElement))) {
+          $composeInput.focus();
+        }
         await loadMessages(sendConvoId, { poll: true });
       }
       await loadConversations();
@@ -14154,6 +14597,7 @@ body::after {
     const originalText = $composeInput.value;
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
+    const initialScheduleSessionID = scheduleCustomSessionID;
     const queuedItems = [];
     composeSendInFlight = true;
     clearThreadFeedback();
@@ -14163,6 +14607,7 @@ body::after {
       clearAttachment();
     }
     clearReply();
+    closeComposeEmojiPanel();
     autoResize();
 
     try {
@@ -14194,6 +14639,9 @@ body::after {
           status: 'pending',
         };
         queuedItems.push(await enqueueQueuedSend(textItem));
+      }
+      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
+        hideScheduleCustom();
       }
       const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
       if (waitingItem) {
@@ -14413,12 +14861,42 @@ body::after {
     return sameConversation;
   }
 
+  function syncComposePopoverBounds() {
+    if (!$composeBar || !$chatPane) return;
+    const barRect = $composeBar.getBoundingClientRect();
+    const paneRect = $chatPane.getBoundingClientRect();
+    if (!barRect.height || !paneRect.height) return;
+    const accRect = $composeAccessories ? $composeAccessories.getBoundingClientRect() : null;
+    const anchorTop = (accRect && accRect.height > 0) ? Math.min(barRect.top, accRect.top) : barRect.top;
+    const bottomOffset = Math.max(8, Math.ceil(barRect.top - anchorTop) + 8);
+    const availableAbove = Math.max(0, Math.floor((barRect.top - bottomOffset) - paneRect.top - 4));
+    $composeBar.style.setProperty('--compose-popover-bottom-offset', `${bottomOffset}px`);
+    $composeBar.style.setProperty('--compose-popover-max-height', `${availableAbove}px`);
+  }
+
+  function refreshOpenComposePopoverBounds() {
+    if (($composeEmojiPanel && $composeEmojiPanel.classList.contains('show'))
+        || ($composeGifPanel && $composeGifPanel.classList.contains('show'))) {
+      syncComposePopoverBounds();
+    }
+  }
+
   function autoResize() {
     if (!$composeInput.value) {
       $composeInput.style.height = '';
+      $composeInput.style.overflowY = '';
     } else {
+      const cs = getComputedStyle($composeInput);
+      const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      const computedMax = parseFloat(cs.maxHeight);
+      const maxInputHeight = Number.isFinite(computedMax) && computedMax > 0 ? computedMax : 160;
+      // Hide overflow while measuring at height:auto so collapsing to rows="1"
+      // cannot trigger a temporary scrollbar and cause a premature line wrap.
+      $composeInput.style.overflowY = 'hidden';
       $composeInput.style.height = 'auto';
-      $composeInput.style.height = Math.min($composeInput.scrollHeight, 160) + 'px';
+      const contentHeight = $composeInput.scrollHeight + borderY;
+      $composeInput.style.height = Math.min(contentHeight, maxInputHeight) + 'px';
+      $composeInput.style.overflowY = contentHeight > maxInputHeight ? 'auto' : 'hidden';
     }
     const hasText = !!$composeInput.value.trim();
     if (editingMsg) {
@@ -14428,6 +14906,7 @@ body::after {
         || !conversationSupportsEdit(activeConversation);
       $sendBtn.setAttribute('aria-label', 'Save edit');
       if ($scheduleBtn) $scheduleBtn.disabled = true;
+      refreshOpenComposePopoverBounds();
       return;
     }
     $sendBtn.setAttribute('aria-label', 'Send message');
@@ -14443,25 +14922,224 @@ body::after {
       const canScheduleMedia = hasMedia && conversationSupportsMediaOutbound(activeConversation);
       $scheduleBtn.disabled = !activeConversation || composeSendInFlight || (!canScheduleText && !canScheduleMedia);
     }
+    refreshOpenComposePopoverBounds();
   }
 
-  if (typeof ResizeObserver === 'function' && $composeInput) {
-    let lastComposeWidth = 0;
-    const composeResizeObserver = new ResizeObserver((entries) => {
+  function createRafCoalescer(fn) {
+    let pendingFrame = 0;
+    return () => {
+      if (pendingFrame) return;
+      pendingFrame = requestAnimationFrame(() => {
+        pendingFrame = 0;
+        fn();
+      });
+    };
+  }
+
+  function observeWidthResize(el, onWidthChange, box = 'border-box', defer = true) {
+    if (typeof ResizeObserver !== 'function' || !el) return;
+    let lastWidth = 0;
+    const trigger = defer ? createRafCoalescer(onWidthChange) : onWidthChange;
+    const isContentBox = box === 'content-box';
+    const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      const nextWidth = Math.round(entry.contentRect.width);
-      if (nextWidth > 0 && nextWidth !== lastComposeWidth) {
-        lastComposeWidth = nextWidth;
-        if ($composeInput.value) autoResize();
+      const boxSize = isContentBox ? entry.contentBoxSize?.[0]?.inlineSize : entry.borderBoxSize?.[0]?.inlineSize;
+      const fallback = isContentBox ? (entry.contentRect?.width ?? el.clientWidth) : el.offsetWidth;
+      const nextWidth = Math.round(typeof boxSize === 'number' ? boxSize : fallback);
+      if (nextWidth > 0 && nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        trigger();
       }
     });
-    composeResizeObserver.observe($composeInput);
+    observer.observe(el, { box });
   }
 
-  $composeInput.addEventListener('input', () => {
+  function autosizeMountedDrafts() {
+    if (!$messagesArea) return;
+    const draftInputs = $messagesArea.querySelectorAll('textarea.draft-text');
+    if (!draftInputs.length) return;
+    const prevScrollTop = $messagesArea.scrollTop;
+    draftInputs.forEach(autosizeDraftTextarea);
+    const maxScroll = Math.max(0, $messagesArea.scrollHeight - $messagesArea.clientHeight);
+    const targetScrollTop = Math.min(prevScrollTop, maxScroll);
+    // Avoid writing scrollTop unless clamping changed it by more than 1px (subpixel
+    // scroll clamping can differ slightly from rounded scrollHeight - clientHeight),
+    // since assigning scrollTop cancels in-progress smooth scrollIntoView animations.
+    if (Math.abs($messagesArea.scrollTop - targetScrollTop) > 1) {
+      $messagesArea.scrollTop = targetScrollTop;
+    }
+  }
+
+  const scheduleComposeResize = createRafCoalescer(() => {
+    if ($composeInput && $composeInput.value) autoResize();
+  });
+  const scheduleDraftResize = createRafCoalescer(autosizeMountedDrafts);
+
+  observeWidthResize($composeInput, () => {
+    if ($composeInput.value) scheduleComposeResize();
+  }, 'border-box', false);
+
+  observeWidthResize($messagesArea, scheduleDraftResize, 'content-box', false);
+
+  if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(() => {
+      if ($composeInput && $composeInput.value) autoResize();
+      autosizeMountedDrafts();
+    });
+  }
+
+  if (typeof ResizeObserver === 'function' && $chatPane) {
+    let lastPaneWidth = 0;
+    let lastPaneHeight = 0;
+    let lastBarHeight = 0;
+    let lastAccessoriesHeight = 0;
+    const chatPaneResizeObserver = new ResizeObserver((entries) => {
+      let widthChanged = false;
+      let heightChanged = false;
+      let barHeightChanged = false;
+      let accessoriesHeightChanged = false;
+      for (const entry of entries) {
+        if (entry.target === $chatPane) {
+          const nextWidth = Math.round(entry.contentRect.width);
+          const nextHeight = Math.round(entry.contentRect.height);
+          if (nextWidth > 0 && nextWidth !== lastPaneWidth) {
+            lastPaneWidth = nextWidth;
+            widthChanged = true;
+          }
+          if (nextHeight > 0 && nextHeight !== lastPaneHeight) {
+            lastPaneHeight = nextHeight;
+            heightChanged = true;
+          }
+        } else if (entry.target === $composeBar) {
+          const nextBarHeight = Math.round(entry.contentRect.height);
+          if (nextBarHeight > 0 && nextBarHeight !== lastBarHeight) {
+            lastBarHeight = nextBarHeight;
+            barHeightChanged = true;
+          }
+        } else if (entry.target === $composeAccessories) {
+          const nextAccHeight = Math.round(entry.contentRect.height);
+          if (nextAccHeight !== lastAccessoriesHeight) {
+            lastAccessoriesHeight = nextAccHeight;
+            accessoriesHeightChanged = true;
+          }
+        }
+      }
+      if ((widthChanged || heightChanged) && $composeInput.value) {
+        scheduleComposeResize();
+      }
+      if (widthChanged && $messagesArea) {
+        scheduleDraftResize();
+      }
+      if ((heightChanged || barHeightChanged) && $composeAccessories && $scheduleCustom && !$scheduleCustom.hidden && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+        $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
+      }
+      if (widthChanged || heightChanged || barHeightChanged || accessoriesHeightChanged) {
+        refreshOpenComposePopoverBounds();
+      }
+    });
+    chatPaneResizeObserver.observe($chatPane);
+    if ($composeBar) chatPaneResizeObserver.observe($composeBar);
+    if ($composeAccessories) chatPaneResizeObserver.observe($composeAccessories);
+  }
+  if ($chatPane) {
+    $chatPane.addEventListener('scroll', refreshOpenComposePopoverBounds, { passive: true });
+  }
+
+  let composeEmojiPointerActive = false;
+  let composeEmojiPointerClearTimer = 0;
+  let pendingHoverEmojiCloseTimer = 0;
+  let hoverEmojiCommitInputGraceUntil = 0;
+  let insertingComposeEmoji = false;
+
+  function isApplePlatform() {
+    return /Mac|iPhone|iPad|iPod/i.test((typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '');
+  }
+
+  function isComposeEmojiPrimaryPointer(e) {
+    return e.button === 0 && !(e.ctrlKey && isApplePlatform());
+  }
+
+  function isComposeEmojiButtonHovered() {
+    return !!($composeEmojiPanel && $composeEmojiPanel.classList.contains('show') &&
+      $composeEmojiPanel.querySelector('#compose-emoji-grid button:hover'));
+  }
+
+  function clearPendingHoverEmojiClose() {
+    if (pendingHoverEmojiCloseTimer) {
+      clearTimeout(pendingHoverEmojiCloseTimer);
+      pendingHoverEmojiCloseTimer = 0;
+    }
+    hoverEmojiCommitInputGraceUntil = 0;
+  }
+
+  function scheduleHoverEmojiClose() {
+    clearPendingHoverEmojiClose();
+    hoverEmojiCommitInputGraceUntil = Date.now() + 50;
+    pendingHoverEmojiCloseTimer = setTimeout(() => {
+      pendingHoverEmojiCloseTimer = 0;
+      hoverEmojiCommitInputGraceUntil = 0;
+      if ($composeEmojiPanel && $composeEmojiPanel.classList.contains('show') &&
+          !composeEmojiPointerActive && !insertingComposeEmoji) {
+        closeComposeEmojiPanel();
+      }
+    }, 350);
+  }
+
+  function setComposeEmojiPointerGuard(active) {
+    if (composeEmojiPointerClearTimer) {
+      clearTimeout(composeEmojiPointerClearTimer);
+      composeEmojiPointerClearTimer = 0;
+    }
+    clearPendingHoverEmojiClose();
+    composeEmojiPointerActive = !!active;
+  }
+
+  function clearComposeEmojiPointerGuard() {
+    setComposeEmojiPointerGuard(false);
+  }
+
+  function scheduleClearComposeEmojiPointerGuard() {
+    if (!composeEmojiPointerActive) return;
+    if (composeEmojiPointerClearTimer) clearTimeout(composeEmojiPointerClearTimer);
+    composeEmojiPointerClearTimer = setTimeout(() => {
+      composeEmojiPointerClearTimer = 0;
+      composeEmojiPointerActive = false;
+    }, 0);
+  }
+
+  window.addEventListener('pointerup', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('pointercancel', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('mouseup', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('touchend', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('touchcancel', scheduleClearComposeEmojiPointerGuard, true);
+  window.addEventListener('blur', clearComposeEmojiPointerGuard);
+
+  $composeInput.addEventListener('compositionend', (e) => {
+    if (composeEmojiPointerActive || insertingComposeEmoji) return;
+    if (e.data && e.data.length > 0) {
+      if (isComposeEmojiButtonHovered()) {
+        scheduleHoverEmojiClose();
+        return;
+      }
+      closeComposeEmojiPanel();
+    }
+  });
+  $composeInput.addEventListener('input', (e) => {
     if (!editingMsg) rememberActiveComposeText();
     autoResize();
+    if (composeEmojiPointerActive || insertingComposeEmoji) return;
+    if (pendingHoverEmojiCloseTimer &&
+        (e.inputType === 'insertFromComposition' || Date.now() <= hoverEmojiCommitInputGraceUntil)) {
+      return;
+    }
+    if (e.inputType === 'insertFromComposition' && isComposeEmojiButtonHovered()) {
+      scheduleHoverEmojiClose();
+      return;
+    }
+    if (!e.isComposing && e.inputType !== 'deleteCompositionText' && e.inputType !== 'insertCompositionText') {
+      closeComposeEmojiPanel();
+    }
   });
   async function startEditingLatestFromSearchTail() {
     if (!activeConvoId || !activeConversation || !conversationSupportsEdit(activeConversation)) {
@@ -14541,9 +15219,9 @@ body::after {
         }
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      sendMessage();
+      if (!e.repeat) sendMessage();
     }
   });
   $sendBtn.addEventListener('click', sendMessage);
@@ -14559,12 +15237,12 @@ body::after {
   function openScheduleMenu() {
     if (!$scheduleBtn || $scheduleBtn.disabled) return;
     const rect = $scheduleBtn.getBoundingClientRect();
-    openContextMenuAt(rect.left - 60, rect.top - 8, [
+    openContextMenuAt(rect.left, rect.top - 8, [
       { label: 'Tomorrow 9:00 AM', action: 'sched:9' },
       { label: 'Tomorrow 5:00 PM', action: 'sched:17' },
       { type: 'divider' },
       { label: 'Custom date & time…', action: 'sched:custom' },
-    ], { type: 'schedule' });
+    ], { type: 'schedule', anchorAbove: rect });
   }
 
   function formatScheduledWhen(ts, nowMs = Date.now()) {
@@ -14590,6 +15268,7 @@ body::after {
       showThreadFeedback('Sending is starting up — try again.');
       return;
     }
+    closeComposeEmojiPanel();
 
     composeSendInFlight = true;
     clearThreadFeedback();
@@ -14724,6 +15403,7 @@ body::after {
     $scheduledStrip.querySelectorAll('.scheduled-item-cancel').forEach(btn => {
       btn.addEventListener('click', () => cancelScheduled(btn.dataset.id));
     });
+    refreshOpenComposePopoverBounds();
   }
 
   async function cancelScheduled(id) {
@@ -15100,16 +15780,38 @@ body::after {
     }
   }
 
+  let scheduleCustomSessionID = 0;
+
   function showScheduleCustom() {
     if (!$scheduleCustom || !$scheduleCustomInput) return;
+    scheduleCustomSessionID += 1;
     const d = new Date(nextDayAtHour(9));
     const pad = n => String(n).padStart(2, '0');
     $scheduleCustomInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     $scheduleCustom.hidden = false;
+    if ($composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = $composeAccessories.scrollHeight;
+    }
+    if ($chatPane && $chatPane.scrollHeight > $chatPane.clientHeight) {
+      $chatPane.scrollTop = $chatPane.scrollHeight;
+    }
+    refreshOpenComposePopoverBounds();
     setTimeout(() => $scheduleCustomInput.focus(), 50);
   }
-  function hideScheduleCustom() {
-    if ($scheduleCustom) $scheduleCustom.hidden = true;
+  function restoreComposeFocus(targetBtn) {
+    if (targetBtn && !targetBtn.disabled) {
+      targetBtn.focus();
+    } else if ($composeInput) {
+      $composeInput.focus();
+    }
+  }
+
+  function hideScheduleCustom(restoreFocus = false) {
+    if (!$scheduleCustom) return;
+    const wasOpen = !$scheduleCustom.hidden;
+    $scheduleCustom.hidden = true;
+    refreshOpenComposePopoverBounds();
+    if (restoreFocus && wasOpen) restoreComposeFocus($scheduleBtn);
   }
 
   function buildComposeEmojiPanel() {
@@ -15129,19 +15831,47 @@ body::after {
     const search = document.getElementById('compose-emoji-search');
     if (search) {
       search.addEventListener('input', () => filterComposeEmojis(search.value));
+      search.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.repeat && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing && e.keyCode !== 229 && search.value.trim()) {
+          const firstMatch = Array.from($composeEmojiPanel.querySelectorAll('.emoji-grid button'))
+            .find(btn => btn.style.display !== 'none');
+          if (firstMatch) {
+            e.preventDefault();
+            insertComposeEmoji(firstMatch.dataset.emoji || firstMatch.textContent.trim());
+          }
+        }
+      });
     }
-    $composeEmojiPanel.querySelectorAll('.emoji-grid button').forEach(btn => {
-      btn.addEventListener('click', () => insertComposeEmoji(btn.dataset.emoji || btn.textContent.trim()));
+    $composeEmojiPanel.addEventListener('touchstart', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+      }
+    }, { passive: true });
+    $composeEmojiPanel.addEventListener('pointerdown', (e) => {
+      if (isComposeEmojiPrimaryPointer(e) && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+      }
+    });
+    $composeEmojiPanel.addEventListener('mousedown', (e) => {
+      if (isComposeEmojiPrimaryPointer(e) && e.target && e.target.closest && e.target.closest('#compose-emoji-grid button')) {
+        setComposeEmojiPointerGuard(true);
+        e.preventDefault();
+      }
+    });
+    $composeEmojiPanel.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('#compose-emoji-grid button') : null;
+      if (!btn) return;
+      setComposeEmojiPointerGuard(false);
+      insertComposeEmoji(btn.dataset.emoji || btn.textContent.trim());
     });
   }
 
-  function filterComposeEmojis(value) {
-    const grid = document.getElementById('compose-emoji-grid');
+  function filterEmojiGrid(grid, value) {
     if (!grid) return;
     const query = String(value || '').toLowerCase().trim();
     grid.querySelectorAll('button').forEach(btn => {
       const name = (btn.dataset.name || '').toLowerCase();
-      const match = !query || name.includes(query) || name.split(/\s+/).some(word => word.startsWith(query));
+      const match = !query || name.includes(query);
       btn.style.display = match ? '' : 'none';
     });
     grid.querySelectorAll('.emoji-cat-label').forEach(label => {
@@ -15155,15 +15885,44 @@ body::after {
     });
   }
 
-  function closeComposeEmojiPanel() {
-    if (!$composeEmojiPanel) return;
-    $composeEmojiPanel.classList.remove('show');
-    if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+  function filterComposeEmojis(value) {
+    filterEmojiGrid(document.getElementById('compose-emoji-grid'), value);
   }
 
-  function closeComposePopovers({ schedule = true, emoji = true, gif = true } = {}) {
+  function closeComposeEmojiPanel(restoreFocusOrOpts = false) {
+    if (!$composeEmojiPanel) return;
+    clearComposeEmojiPointerGuard();
+    const restoreFocus = typeof restoreFocusOrOpts === 'object' && restoreFocusOrOpts !== null
+      ? !!restoreFocusOrOpts.restoreFocus
+      : !!restoreFocusOrOpts;
+    const wasOpen = $composeEmojiPanel.classList.contains('show');
+    const focusInsidePanel = !!(document.activeElement && $composeEmojiPanel.contains(document.activeElement));
+    $composeEmojiPanel.classList.remove('show');
+    if ($composeEmojiBtn) {
+      $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && wasOpen && focusInsidePanel) restoreComposeFocus($composeEmojiBtn);
+    }
+  }
+
+  function closeAllEmojiPanels(exceptPanel = null, restoreFocusOrOpts = false) {
+    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
+    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
+      if (p === exceptPanel) return;
+      if (p === $composeEmojiPanel) {
+        closeComposeEmojiPanel(restoreFocusOrOpts);
+      } else {
+        p.classList.remove('show');
+      }
+    });
+  }
+
+  function closeMessageAndComposePopovers(exceptEmojiPanel = null) {
+    closeComposePopovers({ schedule: false, exceptEmojiPanel });
+  }
+
+  function closeComposePopovers({ schedule = true, emoji = true, gif = true, exceptEmojiPanel = null } = {}) {
     if (schedule) hideScheduleCustom();
-    if (emoji) closeComposeEmojiPanel();
+    if (emoji) closeAllEmojiPanels(exceptEmojiPanel);
     if (gif) closeComposeGifPanel();
   }
 
@@ -15171,34 +15930,38 @@ body::after {
 	    if (!$composeEmojiPanel || !$composeEmojiBtn) return;
 	    buildComposeEmojiPanel();
 	    const willOpen = !$composeEmojiPanel.classList.contains('show');
-	    closeComposePopovers({ schedule: true, emoji: !willOpen, gif: true });
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-	      if (p !== $composeEmojiPanel) p.classList.remove('show');
-    });
-    $composeEmojiPanel.classList.toggle('show', willOpen);
-    $composeEmojiBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-    if (willOpen) {
-      const input = document.getElementById('compose-emoji-search');
-      if (input) {
-        input.value = '';
-        filterComposeEmojis('');
-        input.focus();
-      }
-    }
+	    closeComposePopovers({ schedule: false, emoji: true, gif: true, exceptEmojiPanel: $composeEmojiPanel });
+	    if (!willOpen) {
+	      closeComposeEmojiPanel();
+	      return;
+	    }
+	    $composeEmojiPanel.classList.add('show');
+	    $composeEmojiBtn.setAttribute('aria-expanded', 'true');
+	    syncComposePopoverBounds();
+	    const input = document.getElementById('compose-emoji-search');
+	    if (input) {
+	      input.value = '';
+	      filterComposeEmojis('');
+	      input.focus();
+	    }
   }
 
   function insertComposeEmoji(emoji) {
     if (!emoji || !$composeInput || $composeInput.disabled || (composeSendInFlight && editingMsg)) return;
-    const start = $composeInput.selectionStart ?? $composeInput.value.length;
-    const end = $composeInput.selectionEnd ?? start;
-    const value = $composeInput.value;
-    $composeInput.value = value.slice(0, start) + emoji + value.slice(end);
-    const nextPos = start + emoji.length;
-    $composeInput.setSelectionRange(nextPos, nextPos);
-    if (!editingMsg) rememberActiveComposeText();
-    autoResize();
-    $composeInput.focus();
+    insertingComposeEmoji = true;
+    try {
+      const start = $composeInput.selectionStart ?? $composeInput.value.length;
+      const end = $composeInput.selectionEnd ?? start;
+      const value = $composeInput.value;
+      $composeInput.value = value.slice(0, start) + emoji + value.slice(end);
+      const nextPos = start + emoji.length;
+      if (!editingMsg) rememberActiveComposeText();
+      autoResize();
+      $composeInput.focus();
+      $composeInput.setSelectionRange(nextPos, nextPos);
+    } finally {
+      insertingComposeEmoji = false;
+    }
   }
 
 	  if ($composeEmojiBtn) {
@@ -15214,8 +15977,11 @@ body::after {
 	  const GIF_FAVORITES_LIMIT = 72;
 	  let gifSearchTimeout = null;
 	  let gifSearchRequestID = 0;
+	  let gifFetchAbortController = null;
 	  let gifSending = false;
 	  let gifLoading = false;
+	  let gifAppendFailed = false;
+	  let gifStatusFailed = false;
 	  let gifQuery = '';
 	  let gifPage = 0;
 	  let gifHasMore = true;
@@ -15355,14 +16121,32 @@ body::after {
 	    }, GIF_SEARCH_DEBOUNCE_MS);
 	  }
 
-	  function closeComposeGifPanel() {
+	  function closeComposeGifPanel(restoreFocus = false) {
 	    if (!$composeGifPanel) return;
+	    const hadPendingDebounce = !!gifSearchTimeout;
 	    if (gifSearchTimeout) {
 	      clearTimeout(gifSearchTimeout);
 	      gifSearchTimeout = null;
 	    }
+	    if (hadPendingDebounce) {
+	      delete $composeGifPanel.dataset.loaded;
+	    }
+	    gifSearchRequestID += 1;
+	    if (gifFetchAbortController) {
+	      gifFetchAbortController.abort();
+	      gifFetchAbortController = null;
+	    }
+	    gifLoading = false;
+	    gifAppendFailed = false;
+	    gifStatusFailed = false;
+	    const loadStatus = document.getElementById('compose-gif-load-status');
+	    if (loadStatus) loadStatus.hidden = true;
+	    const wasOpen = $composeGifPanel.classList.contains('show');
 	    $composeGifPanel.classList.remove('show');
-	    if ($composeGifBtn) $composeGifBtn.setAttribute('aria-expanded', 'false');
+	    if ($composeGifBtn) {
+	      $composeGifBtn.setAttribute('aria-expanded', 'false');
+	      if (restoreFocus && wasOpen) restoreComposeFocus($composeGifBtn);
+	    }
 	  }
 
 	  function toggleComposeGifPanel() {
@@ -15373,22 +16157,29 @@ body::after {
 	    }
 	    buildComposeGifPanel();
 	    const willOpen = !$composeGifPanel.classList.contains('show');
-	    closeComposePopovers({ schedule: true, emoji: true, gif: !willOpen });
-	    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-	    $composeGifPanel.classList.toggle('show', willOpen);
-	    $composeGifBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-	    if (willOpen) {
-	      renderGifFavorites();
-	      const input = document.getElementById('compose-gif-search');
-	      if (input) input.focus();
-	      if ($composeGifPanel.dataset.loaded !== 'true') {
-	        loadComposeGifs('').catch(err => console.error('GIF search failed:', err));
-	      }
+	    closeAllEmojiPanels();
+	    if (!willOpen) {
+	      closeComposeGifPanel();
+	      return;
+	    }
+	    $composeGifPanel.classList.add('show');
+	    $composeGifBtn.setAttribute('aria-expanded', 'true');
+	    syncComposePopoverBounds();
+	    renderGifFavorites();
+	    const input = document.getElementById('compose-gif-search');
+	    if (input) input.focus();
+	    if ($composeGifPanel.dataset.loaded === 'true') {
+	      gifAppendFailed = false;
+	      gifStatusFailed = false;
+	      renderComposeGifs(gifResults);
+	      scheduleComposeGifAutofill(gifSearchRequestID, false);
+	    } else {
+	      loadComposeGifs(input ? input.value.trim() : '').catch(err => console.error('GIF search failed:', err));
 	    }
 	  }
 
 	  function maybeLoadMoreComposeGifs() {
+	    if (!$composeGifPanel || !$composeGifPanel.classList.contains('show')) return;
 	    const scroller = document.getElementById('compose-gif-scroll');
 	    if (!scroller || gifLoading || !gifHasMore) return;
 	    const remaining = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
@@ -15397,12 +16188,30 @@ body::after {
 	    }
 	  }
 
+	  function scheduleComposeGifAutofill(expectedRequestID = gifSearchRequestID, onlyWhenUnscrollable = true) {
+	    requestAnimationFrame(() => {
+	      if (expectedRequestID !== gifSearchRequestID || !$composeGifPanel || !$composeGifPanel.classList.contains('show')) return;
+	      if (gifSearchTimeout || $composeGifPanel.dataset.loaded !== 'true' || gifLoading || gifAppendFailed || gifStatusFailed || !gifHasMore || gifConsecutiveEmptyPages >= 2) return;
+	      const scroller = document.getElementById('compose-gif-scroll');
+	      if (!scroller) return;
+	      if (!onlyWhenUnscrollable || scroller.scrollHeight <= scroller.clientHeight + 8) {
+	        maybeLoadMoreComposeGifs();
+	      }
+	    });
+	  }
+
 	  async function loadComposeGifs(query, options = {}) {
-	    if (!$composeGifPanel || gifLoading) return;
+	    if (!$composeGifPanel) return;
 	    const append = !!options.append;
 	    const trimmed = String(query || '').trim();
-	    if (append && (!gifHasMore || trimmed !== gifQuery)) return;
+	    if (append && (gifLoading || !gifHasMore || trimmed !== gifQuery)) return;
 
+	    if (gifFetchAbortController) {
+	      gifFetchAbortController.abort();
+	      gifFetchAbortController = null;
+	    }
+	    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+	    gifFetchAbortController = controller;
 	    const requestID = ++gifSearchRequestID;
 	    const page = append ? gifPage + 1 : 1;
 	    const status = document.getElementById('compose-gif-status');
@@ -15411,7 +16220,10 @@ body::after {
 	    if (!status || !grid) return;
 
 	    gifLoading = true;
+	    gifAppendFailed = false;
+	    gifStatusFailed = false;
 	    if (!append) {
+	      delete $composeGifPanel.dataset.loaded;
 	      gifQuery = trimmed;
 	      gifPage = 0;
 	      gifHasMore = true;
@@ -15420,6 +16232,7 @@ body::after {
 	      grid.innerHTML = '';
 	      status.hidden = false;
 	      status.textContent = 'Loading GIFs...';
+	      if (loadStatus) loadStatus.hidden = true;
 	      const scroller = document.getElementById('compose-gif-scroll');
 	      if (scroller) scroller.scrollTop = 0;
 	    } else if (loadStatus) {
@@ -15427,11 +16240,12 @@ body::after {
 	      loadStatus.textContent = 'Loading more GIFs...';
 	    }
 
+	    let appendError = false;
 	    const endpoint = trimmed
 	      ? `/api/gifs?q=${encodeURIComponent(trimmed)}&limit=${GIF_PAGE_SIZE}&page=${page}`
 	      : `/api/gifs/trending?limit=${GIF_PAGE_SIZE}&page=${page}`;
 	    try {
-	      const payload = await fetchJSON(endpoint);
+	      const payload = await fetchJSON(endpoint, controller ? { signal: controller.signal } : {});
 	      if (requestID !== gifSearchRequestID) return;
 	      const incoming = (Array.isArray(payload) ? payload : (payload.results || []))
 	        .map(normalizeGifResult)
@@ -15471,21 +16285,26 @@ body::after {
 	      gifHasMore = serverHasMore && gifConsecutiveEmptyPages < 3;
 	      renderComposeGifs(gifResults);
 	      $composeGifPanel.dataset.loaded = 'true';
-	      requestAnimationFrame(() => {
-	        const scroller = document.getElementById('compose-gif-scroll');
-	        if (gifHasMore && scroller && scroller.scrollHeight <= scroller.clientHeight + 8 && gifConsecutiveEmptyPages < 2) {
-	          maybeLoadMoreComposeGifs();
-	        }
-	      });
+	      scheduleComposeGifAutofill(requestID, true);
 	    } catch (err) {
-	      if (requestID !== gifSearchRequestID) return;
-	      status.hidden = false;
-	      status.textContent = userFacingErrorMessage(err) || 'GIF search failed.';
+	      if (requestID !== gifSearchRequestID || (err && err.name === 'AbortError')) return;
+	      const errorMessage = userFacingErrorMessage(err) || 'GIF search failed.';
+	      if (append && gifResults.length > 0 && loadStatus) {
+	        gifAppendFailed = true;
+	        appendError = true;
+	        loadStatus.hidden = false;
+	        loadStatus.textContent = errorMessage;
+	      } else {
+	        gifStatusFailed = true;
+	        status.hidden = false;
+	        status.textContent = errorMessage;
+	      }
 	      throw err;
 	    } finally {
 	      if (requestID === gifSearchRequestID) {
+	        gifFetchAbortController = null;
 	        gifLoading = false;
-	        if (loadStatus) loadStatus.hidden = true;
+	        if (loadStatus && !appendError) loadStatus.hidden = true;
 	      }
 	    }
 	  }
@@ -15496,6 +16315,7 @@ body::after {
 	    const disabledReason = gifResultDisabledReason(normalized);
 	    const tile = document.createElement('div');
 	    tile.className = 'gif-tile';
+	    tile.dataset.gifUrl = normalized.url;
 	    tile.tabIndex = 0;
 	    tile.setAttribute('role', 'button');
 	    tile.title = disabledReason || normalized.title;
@@ -15543,52 +16363,66 @@ body::after {
 	    return tile;
 	  }
 
+	  function rebuildGifGrid(grid, results) {
+	    const activeEl = document.activeElement;
+	    const focusedTile = activeEl && grid.contains(activeEl) ? activeEl.closest('.gif-tile') : null;
+	    const focusedURL = focusedTile ? (focusedTile.dataset.gifUrl || '') : '';
+	    const focusedFavBtn = !!(focusedTile && activeEl.classList.contains('gif-favorite-toggle'));
+	    grid.innerHTML = '';
+	    results.forEach(result => {
+	      const tile = renderGifTile(result);
+	      if (tile) grid.appendChild(tile);
+	    });
+	    if (focusedURL) {
+	      const nextTile = Array.from(grid.children).find(el => el.dataset && el.dataset.gifUrl === focusedURL);
+	      const target = focusedFavBtn && nextTile
+	        ? nextTile.querySelector('.gif-favorite-toggle')
+	        : nextTile;
+	      if (target && typeof target.focus === 'function') {
+	        target.focus({ preventScroll: true });
+	      }
+	    }
+	  }
+
 	  function renderGifFavorites() {
 	    const section = document.getElementById('compose-gif-favorites');
 	    const grid = document.getElementById('compose-gif-favorites-grid');
 	    if (!section || !grid) return;
-	    grid.innerHTML = '';
 	    if (!gifFavorites.length) {
+	      grid.innerHTML = '';
 	      section.hidden = true;
 	      return;
 	    }
 	    section.hidden = false;
-	    gifFavorites.forEach(result => {
-	      const tile = renderGifTile(result);
-	      if (tile) grid.appendChild(tile);
-	    });
+	    rebuildGifGrid(grid, gifFavorites);
 	  }
 
-	  function renderComposeGifs(results) {
+	  function renderComposeGifs(results, options = {}) {
+	    const preserveLoadStatus = !!options.preserveLoadStatus;
+	    const preserveStatusError = !!options.preserveStatusError && gifStatusFailed;
 	    const status = document.getElementById('compose-gif-status');
 	    const grid = document.getElementById('compose-gif-grid');
 	    const loadStatus = document.getElementById('compose-gif-load-status');
 	    if (!status || !grid) return;
-	    grid.innerHTML = '';
+	    rebuildGifGrid(grid, Array.isArray(results) ? results : []);
 	    const whatsAppNeedsFFmpeg = activeConversation && sourcePlatformOf(activeConversation) === 'whatsapp' && state.whatsappGifSend === false;
-	    if (!Array.isArray(results) || results.length === 0) {
-	      status.hidden = false;
-	      status.textContent = whatsAppNeedsFFmpeg
-	        ? 'FFmpeg is required on the host to send animated GIFs on WhatsApp.'
-	        : 'No GIFs found.';
-	      if (loadStatus) loadStatus.hidden = true;
+	    if (!grid.children.length) {
+	      if (!preserveStatusError) {
+	        status.hidden = false;
+	        status.textContent = whatsAppNeedsFFmpeg
+	          ? 'FFmpeg is required on the host to send animated GIFs on WhatsApp.'
+	          : 'No GIFs found.';
+	      }
+	      if (loadStatus && !preserveLoadStatus) loadStatus.hidden = true;
 	      return;
 	    }
 	    if (whatsAppNeedsFFmpeg) {
 	      status.hidden = false;
 	      status.textContent = 'FFmpeg is required on the host to send animated GIFs on WhatsApp.';
-	    } else {
+	    } else if (!preserveStatusError) {
 	      status.hidden = true;
 	    }
-	    results.forEach(result => {
-	      const tile = renderGifTile(result);
-	      if (tile) grid.appendChild(tile);
-	    });
-	    if (!grid.children.length) {
-	      status.hidden = false;
-	      status.textContent = 'No GIFs found.';
-	    }
-	    if (loadStatus) {
+	    if (loadStatus && !preserveLoadStatus) {
 	      loadStatus.hidden = !gifHasMore;
 	      loadStatus.textContent = gifHasMore ? 'Scroll for more GIFs' : '';
 	    }
@@ -15626,6 +16460,7 @@ body::after {
 
 	    clearThreadFeedback();
 	    gifSending = true;
+	    const initialScheduleSessionID = scheduleCustomSessionID;
 	    $composeInput.value = '';
 	    forgetComposeText(sendConvoId);
 	    clearReply();
@@ -15663,12 +16498,15 @@ body::after {
 	        };
 	        queuedItems.push(await enqueueQueuedSend(textItem));
 	      }
+	      if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
+	        hideScheduleCustom();
+	      }
 	      const waitingItem = queuedItems.find(item => !queuedSendCanFlush(item));
 	      if (waitingItem) {
 	        showThreadFeedback(queuedSendWaitingMessage(waitingItem), 'send');
 	      }
 
-	      closeComposePopovers();
+	      closeComposePopovers({ schedule: false });
 	    } catch (err) {
 	      await Promise.all(queuedItems.map(item => removeQueuedSend(item.id).catch(removeErr => {
 	        console.warn('Failed to roll back queued GIF after enqueue failure:', removeErr);
@@ -15765,6 +16603,7 @@ body::after {
       showThreadFeedback('Attachments are unavailable on this route right now.');
       return;
     }
+    closeMessageAndComposePopovers();
     pendingFile = { file };
     renderAttachmentPreview(file);
     autoResize();
@@ -15841,6 +16680,7 @@ body::after {
 
 	  // File picker button
 	  $attachBtn.addEventListener('click', () => {
+	    closeMessageAndComposePopovers();
 	    if (!conversationCanQueueMediaOutbound(activeConversation)) {
 	      showThreadFeedback('Attachments are unavailable on this route right now.');
 	      return;
@@ -16019,7 +16859,7 @@ body::after {
     };
   }
 
-  function setConnectionState() {
+  function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
       $connectionBanner.className = 'connection-banner disconnected offline';
@@ -16080,6 +16920,11 @@ body::after {
       $connectionBannerAction.dataset.action = 'open-platforms';
       $connectionBannerAction.style.display = '';
     }
+  }
+
+  function setConnectionState() {
+    updateConnectionBanner();
+    refreshOpenComposePopoverBounds();
   }
 
   function normalizeWhatsAppStatus(raw = {}) {
@@ -16560,6 +17405,7 @@ body::after {
 
   async function openWhatsAppOverlay() {
     if (!$waOverlay) return;
+    closeMessageAndComposePopovers();
     clearWhatsAppError();
     clearSignalError();
     $waOverlay.classList.add('show');
@@ -17172,10 +18018,15 @@ body::after {
     source.addEventListener('messages', (evt) => {
       markHealthy();
       const payload = parseStreamEvent(evt.data);
+      const eventConvoId = payload.conversation_id || '';
+      if (!eventConvoId || eventConvoId === activeConvoId) {
+        threadInvalidationSeq += 1;
+        threadMessagesInvalidated = true;
+      }
       scheduleConversationsRefresh();
-      scheduleThreadRefresh(payload.conversation_id || '');
+      scheduleThreadRefresh(eventConvoId);
       scheduleOutboxRefresh();
-      maybeNotifyIncomingMessage(payload.conversation_id || '');
+      maybeNotifyIncomingMessage(eventConvoId);
     });
     source.addEventListener('drafts', (evt) => {
       markHealthy();
@@ -17306,9 +18157,7 @@ body::after {
 
   window.sendReaction = async function(messageId, emoji) {
     // Close pickers
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-    closeComposePopovers({ schedule: false });
+    closeMessageAndComposePopovers();
     const conversationId = activeConvoId;
     const intent = JSON.stringify([conversationId, messageId, emoji, 'add']);
     const key = unresolvedReactionKeys.get(intent) || freshV2IdempotencyKey();
@@ -17355,53 +18204,25 @@ body::after {
   // Toggle full emoji panel from "+" button
   window.toggleFullEmojiPanel = function(event, messageId) {
     event.stopPropagation();
-    // Close the quick picker
-    document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-    // Toggle the full panel
     const panel = ensureEmojiFullPanel(messageId);
     if (panel) {
-      // Close any other open panels first
-      document.querySelectorAll('.emoji-full-panel.show').forEach(p => {
-        if (p !== panel) p.classList.remove('show');
-      });
+      // Close the quick picker and any other open panels first
+      closeMessageAndComposePopovers(panel);
       panel.classList.toggle('show');
       if (panel.classList.contains('show')) {
         const input = panel.querySelector('input');
         if (input) { input.value = ''; input.focus(); }
-        // Reset grid to show all emojis
-        panel.querySelectorAll('.emoji-grid button, .emoji-grid .emoji-cat-label').forEach(el => {
-          el.style.display = '';
-        });
+        filterEmojiGrid(panel.querySelector('.emoji-grid'), '');
       }
     }
   };
 
   // Filter emojis in full panel by search term
   window.filterEmojis = function(event, messageId) {
-    const query = event.target.value.toLowerCase().trim();
     const panel = event.target && event.target.closest ? event.target.closest('.emoji-full-panel') : null;
     const resolvedId = emojiPanelMessageID(panel, messageId);
     const grid = (panel && panel.querySelector('.emoji-grid')) || document.getElementById('emoji-grid-' + resolvedId);
-    if (!grid) return;
-    grid.querySelectorAll('button').forEach(btn => {
-      if (!query) {
-        btn.style.display = '';
-      } else {
-        const name = (btn.dataset.name || '').toLowerCase();
-        const match = name.split(/\s+/).some(word => word.startsWith(query)) || name.includes(query);
-        btn.style.display = match ? '' : 'none';
-      }
-    });
-    // Hide category labels if all their emojis are hidden
-    grid.querySelectorAll('.emoji-cat-label').forEach(label => {
-      let next = label.nextElementSibling;
-      let anyVisible = false;
-      while (next && !next.classList.contains('emoji-cat-label')) {
-        if (next.style.display !== 'none') anyVisible = true;
-        next = next.nextElementSibling;
-      }
-      label.style.display = anyVisible ? '' : 'none';
-    });
+    filterEmojiGrid(grid, event.target.value);
   };
 
   // Send reaction from full grid (reads emoji from button text)
@@ -17409,17 +18230,15 @@ body::after {
     const resolvedId = emojiPanelMessageID(btn, messageId);
     const emoji = btn.textContent.trim();
     sendReaction(resolvedId, emoji);
-    // Close the full panel
-    document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
   };
 
   // Close react picker and full panel when clicking elsewhere
 	  document.addEventListener('click', (e) => {
-	    if (!e.target.closest('.emoji-picker') && !e.target.closest('.emoji-full-panel') && !e.target.closest('.gif-compose-panel') && !e.target.closest('.msg-actions') && !e.target.closest('#compose-emoji-btn') && !e.target.closest('#compose-gif-btn')) {
-	      document.querySelectorAll('.emoji-picker.show').forEach(p => p.classList.remove('show'));
-	      document.querySelectorAll('.emoji-full-panel.show').forEach(p => p.classList.remove('show'));
-	      if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
-	      closeComposePopovers({ schedule: false });
+	    const clickPath = typeof e.composedPath === 'function' ? e.composedPath() : [];
+	    const insideComposeEmojiPanel = !!($composeEmojiPanel && clickPath.includes($composeEmojiPanel));
+	    const insideComposeGifPanel = !!($composeGifPanel && (e.target.closest('.gif-compose-panel') || clickPath.includes($composeGifPanel)));
+	    if (!e.target.closest('.emoji-picker') && !e.target.closest('.emoji-full-panel') && !insideComposeEmojiPanel && !insideComposeGifPanel && !e.target.closest('.msg-actions') && !e.target.closest('#compose-emoji-btn') && !e.target.closest('#compose-gif-btn')) {
+	      closeMessageAndComposePopovers();
 	    }
     if ($threadSearchResults && !$threadSearchResults.hidden && !e.target.closest('.thread-search')) {
       clearThreadSearchResults();
@@ -17580,16 +18399,22 @@ body::after {
     if (editingMsg) {
       clearEdit({ restoreCompose: true });
     }
+    closeMessageAndComposePopovers();
     replyToMsg = msg;
     $replyToName.textContent = msg.SenderName || 'You';
     $replyToText.textContent = (msg.Body || 'Media').substring(0, 80);
     $replyIndicator.classList.add('show');
+    if ($composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = 0;
+    }
+    refreshOpenComposePopoverBounds();
     $composeInput.focus();
   }
 
   function clearReply() {
     replyToMsg = null;
     $replyIndicator.classList.remove('show');
+    refreshOpenComposePopoverBounds();
   }
 
   // ─── Edit Previous Message ───
@@ -17612,6 +18437,9 @@ body::after {
     editingMsg = msg;
     $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
     $editIndicator.classList.add('show');
+    if ($composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = 0;
+    }
     $composeInput.value = msg.Body || '';
     refreshComposeRouteUI();
     autoResize();
@@ -17631,6 +18459,7 @@ body::after {
     editingComposeRestoreFile = null;
     $editIndicator.classList.remove('show');
     $editPreviewText.textContent = '';
+    let restoredReply = false;
     if (restoreCompose) {
       $composeInput.value = restoreText;
       if (restoreReply && !replyToMsg && conversationSupportsOutbound(activeConversation)) {
@@ -17638,6 +18467,7 @@ body::after {
         $replyToName.textContent = restoreReply.SenderName || 'You';
         $replyToText.textContent = (restoreReply.Body || 'Media').substring(0, 80);
         $replyIndicator.classList.add('show');
+        restoredReply = true;
       }
       if (restoreFile && !pendingFile && conversationCanQueueMediaOutbound(activeConversation)) {
         restoreAttachment(restoreFile);
@@ -17647,6 +18477,9 @@ body::after {
     }
     refreshComposeRouteUI();
     autoResize();
+    if (restoredReply && $composeAccessories && $composeAccessories.scrollHeight > $composeAccessories.clientHeight) {
+      $composeAccessories.scrollTop = 0;
+    }
   }
 
 	  function clearTransientComposerState() {
@@ -17659,6 +18492,13 @@ body::after {
 	      clearAttachment();
 	    }
 	    closeComposePopovers();
+	    if ($composeGifPanel) {
+	      const gifSearch = document.getElementById('compose-gif-search');
+	      if ($composeGifPanel.dataset.loaded !== 'true' || (gifSearch && gifSearch.value.trim() !== gifQuery)) {
+	        delete $composeGifPanel.dataset.loaded;
+	        if (gifSearch) gifSearch.value = '';
+	      }
+	    }
 	  }
 
   $replyClose.addEventListener('click', clearReply);
@@ -17696,6 +18536,7 @@ body::after {
   }
 
   window.showFullscreen = function(src, type, options = {}) {
+    closeMessageAndComposePopovers();
     const overlay = document.createElement('div');
     overlay.className = 'msg-image-fullscreen';
     const isVideo = type === 'video';
@@ -17854,6 +18695,7 @@ body::after {
     // ── Cmd/Ctrl+K: Focus search (works everywhere) ──
     if (mod && e.key === 'k') {
       e.preventDefault();
+      closeMessageAndComposePopovers();
       $searchInput.focus();
       $searchInput.select();
       return;
@@ -17862,6 +18704,7 @@ body::after {
     // ── Escape: one layered stack, top-most surface first. Each step
     // returns so a single press closes exactly one thing. ──
     if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       // Close the context menu if open
       if ($contextMenu && !$contextMenu.hidden) { closeContextMenu(); return; }
@@ -17871,22 +18714,22 @@ body::after {
         if (!forwarding) closeForwardDialog();
         return;
       }
+      if ($contactsOverlay && $contactsOverlay.classList.contains('show')) { closeContacts(); return; }
       // Close fullscreen image viewer if open
       const fullscreen = document.querySelector('.msg-image-fullscreen');
       if (fullscreen) {
         closeFullscreenOverlay(fullscreen);
         return;
       }
-      if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(); return; }
+      if ($composeGifPanel && $composeGifPanel.classList.contains('show')) { closeComposeGifPanel(true); return; }
       // Close any open emoji pickers or full panels
       const openPanels = document.querySelectorAll('.emoji-full-panel.show');
       if (openPanels.length) {
-        openPanels.forEach(p => p.classList.remove('show'));
-        if ($composeEmojiBtn) $composeEmojiBtn.setAttribute('aria-expanded', 'false');
+        closeAllEmojiPanels(null, { restoreFocus: true });
         return;
       }
       const openPickers = document.querySelectorAll('.emoji-picker.show');
-      if (openPickers.length) { openPickers.forEach(p => p.classList.remove('show')); return; }
+      if (openPickers.length) { closeAllEmojiPanels(); return; }
       if ($threadSearchResults && !$threadSearchResults.hidden) { clearThreadSearchResults(); return; }
       if ($contactPopover && !$contactPopover.hidden) { closeContactPopover(); return; }
       // Close the new-message dialog if open (its own input handler takes
@@ -17894,6 +18737,10 @@ body::after {
       if ($newMsgOverlay && $newMsgOverlay.classList.contains('show')) { closeNewMsg(); return; }
       // Close the platforms overlay if open
       if ($waOverlay && $waOverlay.classList.contains('show')) { closeWhatsAppOverlay(); return; }
+      if ($scheduleCustom && !$scheduleCustom.hidden) {
+        hideScheduleCustom(true);
+        return;
+      }
       // Clear search if there is text
       if ($searchInput.value.trim()) {
         $searchInput.value = '';
@@ -18045,6 +18892,7 @@ body::after {
   }
 
   function openNewMsg(prefillNumber = '', platform = 'sms') {
+    closeMessageAndComposePopovers();
     $newMsgOverlay.classList.add('show');
     $newMsgPhone.value = typeof prefillNumber === 'string' ? prefillNumber : '';
     $newMsgError.style.display = 'none';
@@ -18429,7 +19277,7 @@ body::after {
   if ($bulkCancelBtn) $bulkCancelBtn.addEventListener('click', exitSelectionMode);
   if ($bulkMoveBtn) $bulkMoveBtn.addEventListener('click', openBulkMoveMenu);
   if ($scheduleBtn) $scheduleBtn.addEventListener('click', openScheduleMenu);
-  if ($scheduleCustomCancel) $scheduleCustomCancel.addEventListener('click', hideScheduleCustom);
+  if ($scheduleCustomCancel) $scheduleCustomCancel.addEventListener('click', () => hideScheduleCustom(true));
   if ($scheduleCustomGo) $scheduleCustomGo.addEventListener('click', () => {
     const v = $scheduleCustomInput && $scheduleCustomInput.value;
     if (!v) { showThreadFeedback('Pick a date and time.'); return; }
@@ -18443,9 +19291,6 @@ body::after {
   });
   document.querySelectorAll('#contacts-sort .contacts-sort-btn').forEach(btn => {
     btn.addEventListener('click', () => setContactsSort(btn.dataset.sort));
-  });
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && $contactsOverlay && $contactsOverlay.classList.contains('show')) closeContacts();
   });
   startEventStream();
   loadTabs();

@@ -49,6 +49,22 @@ func (a *App) RecoverGooglePendingTexts() {
 		var messages []*gmproto.Message
 		didFetch := true
 		coveredLocalBoundary := false
+		// Stop early only once the pages reach BOTH the local boundary and the
+		// oldest unresolved receipt: a newer live row sitting at the boundary
+		// must not strand an echo that is still on the next page.
+		oldestReceiptTS := int64(0)
+		receiptsKnown := true
+		if receipts, rerr := a.Store.GooglePendingTexts(thread); rerr != nil {
+			receiptsKnown = false
+			a.Logger.Warn().Err(rerr).Str("conv_id", thread).Msg("Could not read pending Google receipts")
+		} else if len(receipts) != 0 {
+			oldestReceiptTS = receipts[len(receipts)-1].TimestampMS
+		}
+		reachedReceipt := false
+		receiptsBefore := 0
+		if rs, rerr := a.Store.GooglePendingTexts(thread); rerr == nil {
+			receiptsBefore = len(rs)
+		}
 		for page := 0; page < googlePendingPageLimit; page++ {
 			if !a.Connected.Load() || !pull.stillCurrent() {
 				return
@@ -69,10 +85,28 @@ func (a *App) RecoverGooglePendingTexts() {
 			}
 			cursor = result.GetCursor()
 			pageMessages := messages[pageStart:]
-			if cursor == nil || len(result.GetMessages()) == 0 ||
-				(len(local) != 0 && len(pageMessages) != 0 &&
-					reconcileBatchReachedLocalBoundary(pageMessages, local[0].TimestampMS, local[0].MessageID)) {
+			exhausted := cursor == nil || len(result.GetMessages()) == 0
+			if !coveredLocalBoundary && (len(local) != 0 && len(pageMessages) != 0 &&
+				reconcileBatchReachedLocalBoundary(pageMessages, local[0].TimestampMS, local[0].MessageID)) {
 				coveredLocalBoundary = true
+			}
+			if !reachedReceipt && receiptsKnown {
+				if oldestReceiptTS == 0 {
+					reachedReceipt = true
+				} else {
+					for _, msg := range pageMessages {
+						if msg.GetTimestamp()/1000 <= oldestReceiptTS {
+							reachedReceipt = true
+							break
+						}
+					}
+				}
+			}
+			if exhausted {
+				coveredLocalBoundary = true
+				break
+			}
+			if coveredLocalBoundary && reachedReceipt {
 				break
 			}
 		}
@@ -91,6 +125,10 @@ func (a *App) RecoverGooglePendingTexts() {
 				snapshot, err = lookup.getHistoryConversation(thread)
 			}
 			if err != nil || snapshot.GetConversationID() != thread {
+				// Round 6 (c) asked to continue without a snapshot when v2 is off,
+				// but the ingress cannot report "disabled" without being offered a
+				// row, and a snapshot-less offer to an enabled v2 could place the
+				// message unbound. Keep the conservative defer-and-retry.
 				a.deferPendingGoogleThread(thread, now, time.Minute)
 				if err != nil {
 					a.HandleGoogleAuthExpiredError(err)
@@ -108,6 +146,7 @@ func (a *App) RecoverGooglePendingTexts() {
 			}
 			dbMsg := legacyGoogleMessage(msg)
 			if coveredLocalBoundary {
+				before, _ := a.Store.GetMessageByID(dbMsg.MessageID)
 				// Commit oldest to newest. Never checkpoint rows above a failed write.
 				if err := offerPendingGoogleHistory(pull, thread, snapshot, msg); err != nil {
 					writeFailed = true
@@ -126,7 +165,10 @@ func (a *App) RecoverGooglePendingTexts() {
 				if err := a.Store.ClearGoogleHistoryGap(dbMsg.MessageID); err != nil {
 					a.Logger.Warn().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Could not clear recovered Google history gap")
 				}
-				changed = true
+				if before == nil || before.Body != dbMsg.Body || before.TimestampMS != dbMsg.TimestampMS ||
+					before.Status != dbMsg.Status || before.IsFromMe != dbMsg.IsFromMe {
+					changed = true
+				}
 			} else {
 				matched, err := a.Store.RecoverGoogleEcho(dbMsg, msg.GetTmpID(), func() error {
 					return offerPendingGoogleHistory(pull, thread, snapshot, msg)
@@ -139,6 +181,10 @@ func (a *App) RecoverGooglePendingTexts() {
 				changed = changed || matched
 			}
 		}
+		if remaining, rerr := a.Store.GooglePendingTexts(thread); rerr == nil && len(remaining) < receiptsBefore {
+			// A covered-boundary write can settle a receipt without changing the row.
+			changed = true
+		}
 		if changed {
 			a.emitConversationsChange()
 			a.emitMessagesChange(thread)
@@ -150,6 +196,14 @@ func (a *App) RecoverGooglePendingTexts() {
 		}
 		if writeFailed {
 			a.deferPendingGoogleThread(thread, now, time.Minute)
+			continue
+		}
+		if remaining, rerr := a.Store.GooglePendingTexts(thread); rerr == nil && len(remaining) == 0 {
+			// Nothing left to settle: drop the retry row so a quiet thread is
+			// not pulled again every interval.
+			if err := a.Store.ClearGooglePendingRetry(thread); err != nil {
+				a.Logger.Warn().Err(err).Str("conv_id", thread).Msg("Could not clear Google pending retry")
+			}
 			continue
 		}
 		a.deferPendingGoogleThread(thread, now, 5*time.Minute)

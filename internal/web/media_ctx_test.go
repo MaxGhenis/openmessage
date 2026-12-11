@@ -666,10 +666,12 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 		t.Fatalf("LatestWebMessages: %v", err)
 	}
 	found := false
+	receiptID := ""
 	for _, m := range msgs {
 		if m.Body == "body-draft-isolated" {
-			if m.MessageID != "tmp_draft_draft-isolated" || !m.AcknowledgedPending {
-				t.Fatalf("draft receipt = %+v, want stable acknowledged receipt", m)
+			receiptID = m.MessageID
+			if !strings.HasPrefix(m.MessageID, db.GoogleGeneratedPlaceholderPrefix) || !m.AcknowledgedPending {
+				t.Fatalf("draft receipt = %+v, want acknowledged tmp_om_ receipt", m)
 			}
 			found = true
 		}
@@ -677,7 +679,7 @@ func TestAPIDraftSendNamespaceLookupRejectionAndTmpID(t *testing.T) {
 	if !found {
 		t.Fatal("missing acknowledged outgoing text for draft-isolated")
 	}
-	if row, err := store.GetMessageByID("tmp_draft_draft-isolated"); err != nil || row != nil {
+	if row, err := store.GetMessageByID(receiptID); err != nil || row != nil {
 		t.Fatalf("receipt must not be in canonical history: %v, %v", row, err)
 	}
 

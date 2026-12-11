@@ -281,3 +281,86 @@ func TestGooglePendingRecoveryDoesNotWriteAboveFailedV2Offer(t *testing.T) {
 		t.Fatalf("retry left an already recovered receipt: %+v, %v", rows, err)
 	}
 }
+
+// A newer live row can sit at the local boundary on page one while the echo is
+// still on page two. Recovery must keep paging until it reaches the receipt.
+func TestGooglePendingRecoveryFindsEchoOnSecondPageBehindLocalBoundary(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread"
+	if err := s.UpsertMessage(&db.Message{MessageID: "200", ConversationID: thread, Body: "live", TimestampMS: now + 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("150", thread, "queued", now-1000)
+	echo.TmpID = "tmp_thread"
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {
+			{makeMsg("200", thread, "live", now+5000)},
+			{echo},
+		}},
+	}}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: &hcdIngress{}}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if rows, err := s.GooglePendingTexts(thread); err != nil || len(rows) != 0 {
+		t.Fatalf("echo on page two left stranded: %+v, %v", rows, err)
+	}
+	if row, err := s.GetMessageByID("150"); err != nil || row == nil {
+		t.Fatalf("page-two echo not stored: %+v, %v", row, err)
+	}
+}
+
+// A write failure after the only receipt settles must still leave the thread
+// due, and a clean retry must drop the retry row.
+func TestGooglePendingRecoveryRetriesThreadAfterWriteFailure(t *testing.T) {
+	s, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UnixMilli()
+	const thread = "thread"
+	if err := s.UpsertMessage(&db.Message{MessageID: "100", ConversationID: thread, Body: "boundary", TimestampMS: now - 5000}); err != nil {
+		t.Fatal(err)
+	}
+	stageDueGoogleText(t, s, thread)
+	echo := makeMsg("101", thread, "queued", now)
+	echo.TmpID = "tmp_thread"
+	echo.SenderParticipant = &gmproto.Participant{IsMe: true}
+	client := &pendingSnapshotClient{&mockGMClient{
+		messages: map[string][][]*gmproto.Message{thread: {{
+			makeMsg("102", thread, "newer", now+1), echo, makeMsg("100", thread, "boundary", now-5000),
+		}}},
+	}}
+	history := &hcdIngress{script: func(call int) error {
+		if call == 3 {
+			return errors.New("fixture: v2 write failed")
+		}
+		return nil
+	}}
+	a := &App{Store: s, Logger: zerolog.Nop(), gmClient: client, gmHistory: history}
+	a.Connected.Store(true)
+	a.RecoverGooglePendingTexts()
+	if rows, _ := s.GooglePendingTexts(thread); len(rows) != 0 {
+		t.Fatalf("receipt should have settled before the failure: %+v", rows)
+	}
+	if due, err := s.DueGooglePendingThreads(time.Now().Add(2*time.Minute), 10); err != nil || len(due) != 1 || due[0] != thread {
+		t.Fatalf("thread stranded after write failure: %v, %v", due, err)
+	}
+	if err := s.ScheduleGooglePendingRetry(thread, time.Now(), time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	a.RecoverGooglePendingTexts()
+	if row, err := s.GetMessageByID("102"); err != nil || row == nil {
+		t.Fatalf("newer row not recovered on retry: %+v, %v", row, err)
+	}
+	if due, _ := s.DueGooglePendingThreads(time.Now().Add(24*time.Hour), 10); len(due) != 0 {
+		t.Fatalf("retry row not cleared after clean recovery: %v", due)
+	}
+}

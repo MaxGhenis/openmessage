@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"strings"
 	"time"
 )
@@ -27,6 +28,10 @@ const googlePendingSchema = `
 	);
 	CREATE UNIQUE INDEX IF NOT EXISTS google_pending_texts_echo
 		ON google_pending_texts(canonical_id) WHERE canonical_id != '';
+	CREATE TABLE IF NOT EXISTS google_pending_retries (
+		conversation_id TEXT PRIMARY KEY,
+		next_pull INTEGER NOT NULL DEFAULT 0
+	);
 `
 
 // StageGoogleText records an invisible receipt before dispatch so an echo
@@ -88,8 +93,19 @@ func (s *Store) AcknowledgeGoogleText(tmpID, draftID, key string) error {
 		}
 	}
 	if key != "" {
+		sendKeyMsgID := tmpID
+		var canonicalID string
+		if err := tx.QueryRow(`SELECT CASE WHEN canonical_id != '' AND NOT EXISTS (
+				SELECT 1 FROM google_pending_inferred_echoes WHERE canonical_id = google_pending_texts.canonical_id
+			) THEN canonical_id ELSE '' END
+			FROM google_pending_texts WHERE tmp_id = ?`, tmpID).Scan(&canonicalID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if canonicalID != "" {
+			sendKeyMsgID = canonicalID
+		}
 		if _, err := tx.Exec(`UPDATE outgoing_send_keys SET message_id = ?, status = ?, updated_at = ?
-			WHERE idempotency_key = ?`, tmpID, OutgoingSendStatusSent, now, key); err != nil {
+			WHERE idempotency_key = ?`, sendKeyMsgID, OutgoingSendStatusSent, now, key); err != nil {
 			return err
 		}
 	}
@@ -99,53 +115,110 @@ func (s *Store) AcknowledgeGoogleText(tmpID, draftID, key string) error {
 // StoreGoogleEcho persists canonical history and settles a separate pending
 // receipt only when its submitted text is actually in the canonical row.
 func (s *Store) StoreGoogleEcho(m *Message, tmpID string) error {
-	_, err := s.storeGoogleEcho(m, tmpID, false, nil)
+	_, err := s.storeGoogleMessageReconciled(m, tmpID, false, false, nil)
 	return err
 }
 
 // RecoverGoogleEcho stores only a matched echo. Hand it to the other history
 // store before committing receipt settlement, so a failed handoff can retry.
 func (s *Store) RecoverGoogleEcho(m *Message, tmpID string, offer func() error) (bool, error) {
-	return s.storeGoogleEcho(m, tmpID, true, offer)
-}
-
-func (s *Store) storeGoogleEcho(m *Message, tmpID string, recoveryOnly bool, offer func() error) (bool, error) {
-	tx, err := s.db.Begin()
+	res, err := s.storeGoogleMessageReconciled(m, tmpID, true, true, offer)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	var storedBody string
-	err = tx.QueryRow(`SELECT body FROM messages WHERE message_id = ?`, m.MessageID).Scan(&storedBody)
-	exists := err == nil
-	if err != nil && err != sql.ErrNoRows {
-		return false, err
+	return res.MatchedPending, nil
+}
+
+func messageMateriallyChanged(before, after *Message) bool {
+	if after == nil {
+		return false
 	}
+	if before == nil {
+		return true
+	}
+	return before.ConversationID != after.ConversationID ||
+		before.SenderName != after.SenderName ||
+		before.SenderNumber != after.SenderNumber ||
+		before.Body != after.Body ||
+		before.TimestampMS != after.TimestampMS ||
+		before.Status != after.Status ||
+		before.IsFromMe != after.IsFromMe ||
+		before.MentionsMe != after.MentionsMe ||
+		before.MediaID != after.MediaID ||
+		before.MimeType != after.MimeType ||
+		before.DecryptionKey != after.DecryptionKey ||
+		before.Reactions != after.Reactions ||
+		before.ReplyToID != after.ReplyToID ||
+		before.Edited != after.Edited
+}
+
+func (s *Store) storeGoogleMessageReconciled(m *Message, wireTmpID string, advanceRecency, recoveryOnly bool, offer func() error) (*GoogleReconcileResult, error) {
+	res := &GoogleReconcileResult{}
+	if m == nil {
+		return res, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// a. Resolve pendingTmpID via outgoing_tmp_aliases when wireTmpID is set.
+	wireTmpID = strings.TrimSpace(wireTmpID)
+	pendingTmpID := wireTmpID
+	if wireTmpID != "" {
+		var localID, aliasConv string
+		qerr := tx.QueryRow(`SELECT local_message_id, conversation_id FROM outgoing_tmp_aliases WHERE wire_tmp_id = ?`, wireTmpID).Scan(&localID, &aliasConv)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, qerr
+		}
+		if qerr == nil && strings.TrimSpace(localID) != "" && (aliasConv == "" || aliasConv == m.ConversationID) {
+			pendingTmpID = strings.TrimSpace(localID)
+		}
+	}
+
+	// b. Load existing row before any upsert.
+	beforeMsg, err := loadMessageByIDTx(tx, m.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	exists := beforeMsg != nil
+	var storedBody string
+	if beforeMsg != nil {
+		storedBody = beforeMsg.Body
+	}
+
+	// c. Pending receipt matching and settlement.
 	body := m.Body
 	var match string
-	if m.IsFromMe && m.MessageID != "" && m.MessageID != tmpID && !strings.HasPrefix(m.MessageID, "tmp_") {
-		if tmpID != "" {
+	if m.IsFromMe && m.MessageID != "" && m.MessageID != pendingTmpID && !strings.HasPrefix(m.MessageID, "tmp_") {
+		if pendingTmpID != "" {
 			if body == "" {
 				body = storedBody
 			}
 			if body == "" && !exists {
 				var pending bool
 				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM google_pending_texts
-					WHERE tmp_id = ? AND conversation_id = ? AND canonical_id = '')`, tmpID, m.ConversationID).Scan(&pending); err != nil {
-					return false, err
+					WHERE tmp_id = ? AND conversation_id = ? AND canonical_id = '')`, pendingTmpID, m.ConversationID).Scan(&pending); err != nil {
+					return nil, err
 				}
 				if pending {
 					// There is no canonical content yet. Keep the receipt and
 					// do not show a second, empty outgoing bubble.
-					return false, nil
+					return res, nil
 				}
 			}
 			if m.Body != "" && m.MediaID == "" && m.MimeType == "" {
-				match = tmpID
+				match = pendingTmpID
 			}
 		} else if storedBody == "" && m.Body != "" && m.MediaID == "" && m.MimeType == "" {
 			at := m.TimestampMS
 			if at > 0 {
+				upper := at
+				if !exists {
+					upper = at + googlePendingTrailingClockMS
+				}
 				// A replay of a content-bearing row is not a new echo. Pair
 				// identical, otherwise indistinguishable sends one-to-one in
 				// submission order, and never match a pre-staging history row.
@@ -153,62 +226,166 @@ func (s *Store) storeGoogleEcho(m *Message, tmpID string, recoveryOnly bool, off
 					WHERE conversation_id = ? AND body = ? AND reply_to_id = ? AND canonical_id = ''
 					AND started_at BETWEEN ? AND ?
 					ORDER BY started_at, rowid LIMIT 1`, m.ConversationID, m.Body, m.ReplyToID,
-					at-30000, at).Scan(&match)
-				if err != nil && err != sql.ErrNoRows {
-					return false, err
+					at-30000, upper).Scan(&match)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
 				}
 			}
 		}
 	}
-	matched := false
 	if match != "" {
-		if tmpID != "" {
-			if err := reconcileTaggedGoogleEcho(tx, m, tmpID); err != nil {
-				return false, err
+		if pendingTmpID != "" {
+			if err := reconcileTaggedGoogleEcho(tx, m, pendingTmpID); err != nil {
+				return nil, err
 			}
 		}
 		result, err := tx.Exec(`UPDATE google_pending_texts
 			SET canonical_id = ?, body = CASE WHEN acknowledged = 1 AND ? THEN '' ELSE body END
 			WHERE tmp_id = ? AND conversation_id = ? AND body = ? AND canonical_id = ''
 			AND NOT EXISTS (SELECT 1 FROM google_pending_texts WHERE canonical_id = ?)`,
-			m.MessageID, tmpID != "", match, m.ConversationID, body, m.MessageID)
+			m.MessageID, pendingTmpID != "", match, m.ConversationID, body, m.MessageID)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		matched = n != 0
+		res.MatchedPending = n != 0
 	}
-	if recoveryOnly && !matched {
-		return false, nil
+	if recoveryOnly && !res.MatchedPending {
+		return &GoogleReconcileResult{}, nil
 	}
-	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
-		return false, err
+
+	// d. Upsert message and record whether it was newly inserted or materially changed.
+	state, err := s.upsertMessageAndIndexStateTx(tx, m, 0)
+	if err != nil {
+		return nil, err
 	}
-	if matched && tmpID == "" {
+	afterMsg, err := loadMessageByIDTx(tx, m.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	res.MessageChanged = !state.Existed || messageMateriallyChanged(beforeMsg, afterMsg)
+
+	// e. Record inferred echo, offer to secondary store, record gap, and advance recency.
+	if res.MatchedPending && wireTmpID == "" {
 		if _, err := tx.Exec(`INSERT INTO google_pending_inferred_echoes (canonical_id) VALUES (?)`, m.MessageID); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
-	if matched && offer != nil {
+	if res.MatchedPending && offer != nil {
 		if err := offer(); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 	if recoveryOnly && !exists {
 		if _, err := tx.Exec(`INSERT INTO google_pending_history_gaps (message_id) VALUES (?)`, m.MessageID); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
-	if recoveryOnly && m.TimestampMS > 0 {
-		if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?)
-			WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
-			return false, err
+	if advanceRecency && m.TimestampMS > 0 && (recoveryOnly || MessageHasContent(m)) {
+		r, err := tx.Exec(`UPDATE conversations SET last_message_ts = ?
+			WHERE conversation_id = ? AND last_message_ts < ?`,
+			m.TimestampMS, m.ConversationID, m.TimestampMS)
+		if err != nil {
+			return nil, err
+		}
+		n, err := r.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			res.RecencyChanged = true
 		}
 	}
-	return matched, tx.Commit()
+
+	// f. Alias and placeholder reconciliation.
+	nowMS := time.Now().UnixMilli()
+	checkReconcile := m.IsFromMe && m.MessageID != "" && !strings.HasPrefix(m.MessageID, "tmp_")
+	if checkReconcile {
+		if wireTmpID != "" && wireTmpID != m.MessageID {
+			deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, wireTmpID, m.MessageID, nowMS, true)
+			if rerr != nil {
+				return nil, rerr
+			}
+			res.DeletedPlaceholderIDs = deletedIDs
+			res.MatchedAlias = aliasMatched && claimed
+			res.RestoredPlaceholderID = restoredID
+			if !aliasMatched && len(deletedIDs) == 0 && claimed {
+				res.RecordedEarlyAlias = true
+			}
+		} else if !res.MatchedPending {
+			// Untagged arrival: check authoritative V2 expected_remote_id within the same conversation before heuristic fallback.
+			var expectedWireID string
+			qrows, err := tx.Query(`
+				SELECT a.wire_tmp_id, a.conversation_id, COALESCE(p.conversation_id, '')
+				FROM outgoing_tmp_aliases a
+				LEFT JOIN messages p ON p.message_id = a.local_message_id
+				WHERE a.expected_remote_id = ? AND a.echoed_message_id = ''
+				ORDER BY a.created_at ASC, a.rowid ASC
+			`, m.MessageID)
+			if err != nil {
+				return nil, err
+			}
+			for qrows.Next() {
+				var wireID, aliasConv, placeholderConv string
+				if serr := qrows.Scan(&wireID, &aliasConv, &placeholderConv); serr != nil {
+					qrows.Close()
+					return nil, serr
+				}
+				if expectedAliasMatchesConversation(aliasConv, placeholderConv, m.ConversationID) {
+					expectedWireID = wireID
+					break
+				}
+			}
+			if rerr := qrows.Err(); rerr != nil {
+				qrows.Close()
+				return nil, rerr
+			}
+			qrows.Close()
+			if expectedWireID != "" {
+				deletedIDs, aliasMatched, claimed, restoredID, rerr := s.resolveExactTmpPlaceholderTx(tx, m.ConversationID, expectedWireID, m.MessageID, nowMS, false)
+				if rerr != nil {
+					return nil, rerr
+				}
+				res.DeletedPlaceholderIDs = deletedIDs
+				res.MatchedAlias = aliasMatched && claimed
+				res.RestoredPlaceholderID = restoredID
+			} else {
+				mergedMsg := afterMsg
+				if mergedMsg == nil {
+					mergedMsg = m
+				}
+				shouldTryFallback := state.NewlyReconcilable
+				if !shouldTryFallback && tmpMatchFieldsChanged(beforeMsg, mergedMsg) {
+					claimed, cerr := hasEchoedAliasForCanonicalTx(tx, mergedMsg.MessageID)
+					if cerr != nil {
+						return nil, cerr
+					}
+					if !claimed && isConfirmedGoogleOutgoingStatus(mergedMsg.Status) && hasMatchableTmpContent(mergedMsg.Body, mergedMsg.MimeType) {
+						shouldTryFallback = true
+					}
+				}
+				if shouldTryFallback {
+					deletedID, ferr := s.matchUnpairedTmpPlaceholderTx(tx, mergedMsg, state.IngestSeq, nowMS)
+					if ferr != nil {
+						return nil, ferr
+					}
+					if deletedID != "" {
+						res.MatchedFallback = true
+						res.DeletedPlaceholderIDs = []string{deletedID}
+					}
+				}
+			}
+		}
+	}
+
+	// g. Commit and return result.
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // A tag is stronger evidence than the earlier FIFO guess. Correct the
@@ -273,8 +450,8 @@ func reconcileTaggedGoogleEcho(tx *sql.Tx, m *Message, tmpID string) error {
 		WHERE tmp_id = (SELECT r.tmp_id FROM google_pending_texts r JOIN messages old ON old.message_id = ?
 			WHERE r.tmp_id != ? AND r.conversation_id = old.conversation_id AND r.body = old.body
 			AND r.reply_to_id = old.reply_to_id AND r.canonical_id = ''
-			AND r.started_at BETWEEN old.timestamp_ms - 30000 AND old.timestamp_ms
-			ORDER BY r.started_at, r.rowid LIMIT 1)`, previous, previous, tmpID)
+			AND r.started_at BETWEEN old.timestamp_ms - 30000 AND old.timestamp_ms + ?
+			ORDER BY r.started_at, r.rowid LIMIT 1)`, previous, previous, tmpID, googlePendingTrailingClockMS)
 	return err
 }
 
@@ -299,8 +476,9 @@ func (s *Store) ClearGoogleHistoryGap(messageID string) error {
 }
 
 const (
-	googleAckPendingStatus  = "GOOGLE_ACK_PENDING"
-	googlePendingCleanupAge = 24 * time.Hour
+	googleAckPendingStatus       = "GOOGLE_ACK_PENDING"
+	googlePendingCleanupAge      = 24 * time.Hour
+	googlePendingTrailingClockMS = int64(2 * 60 * 1000)
 )
 
 // LatestWebMessages reads the history page and acknowledged overlay in one
@@ -348,10 +526,16 @@ func (s *Store) GooglePendingTexts(thread string) ([]*Message, error) {
 
 // DueGooglePendingThreads bounds each pass, not the age of an unresolved receipt.
 func (s *Store) DueGooglePendingThreads(now time.Time, limit int) ([]string, error) {
-	rows, err := s.db.Query(`SELECT conversation_id FROM google_pending_texts
-		WHERE acknowledged = 1 AND canonical_id = '' AND next_pull <= ?
+	nowMS := now.UnixMilli()
+	rows, err := s.db.Query(`SELECT conversation_id FROM (
+			SELECT conversation_id, next_pull FROM google_pending_texts
+			WHERE acknowledged = 1 AND canonical_id = '' AND next_pull <= ?
+			UNION ALL
+			SELECT conversation_id, next_pull FROM google_pending_retries
+			WHERE next_pull <= ?
+		)
 		GROUP BY conversation_id ORDER BY MIN(next_pull), conversation_id LIMIT ?`,
-		now.UnixMilli(), limit)
+		nowMS, nowMS, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -367,8 +551,59 @@ func (s *Store) DueGooglePendingThreads(now time.Time, limit int) ([]string, err
 	return threads, rows.Err()
 }
 
-func (s *Store) DeferGooglePendingPull(thread string, now, next time.Time) error {
-	_, err := s.db.Exec(`UPDATE google_pending_texts SET next_pull = CASE WHEN started_at < ? THEN MAX(?, ?) ELSE ? END WHERE conversation_id = ?
-		AND acknowledged = 1 AND canonical_id = '' AND next_pull <= ?`, now.Add(-googlePendingCleanupAge).UnixMilli(), next.UnixMilli(), now.Add(time.Hour).UnixMilli(), next.UnixMilli(), thread, now.UnixMilli())
+func (s *Store) ScheduleGooglePendingRetry(thread string, now, next time.Time) error {
+	if strings.TrimSpace(thread) == "" {
+		return nil
+	}
+	nextMS := next.UnixMilli()
+	if next.IsZero() {
+		nextMS = now.UnixMilli()
+	}
+	_, err := s.db.Exec(`INSERT INTO google_pending_retries (conversation_id, next_pull) VALUES (?, ?)
+		ON CONFLICT(conversation_id) DO UPDATE SET next_pull = excluded.next_pull`,
+		thread, nextMS)
 	return err
+}
+
+func (s *Store) ClearGooglePendingRetry(thread string) error {
+	_, err := s.db.Exec(`DELETE FROM google_pending_retries WHERE conversation_id = ?`, thread)
+	return err
+}
+
+func (s *Store) DeferGooglePendingPull(thread string, now, next time.Time) error {
+	cutoff := now.Add(-googlePendingCleanupAge).UnixMilli()
+	slowNext := now.Add(time.Hour).UnixMilli()
+	nextMS := next.UnixMilli()
+	nowMS := now.UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE google_pending_texts
+		SET next_pull = CASE WHEN started_at < ? THEN MAX(?, ?) ELSE ? END
+		WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = '' AND next_pull <= ?`,
+		cutoff, nextMS, slowNext, nextMS, thread, nowMS); err != nil {
+		return err
+	}
+	// The retry row mirrors the thread's effective next_pull (the slowest
+	// remaining receipt, or the defer's next when no receipt remains) so a
+	// deferred thread stays due at the same boundary.
+	retryNext := nextMS
+	if thread != "" {
+		var minNext sql.NullInt64
+		if err := tx.QueryRow(`SELECT MIN(next_pull) FROM google_pending_texts
+			WHERE conversation_id = ? AND acknowledged = 1 AND canonical_id = ''`, thread).Scan(&minNext); err != nil {
+			return err
+		}
+		if minNext.Valid && minNext.Int64 > retryNext {
+			retryNext = minNext.Int64
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO google_pending_retries (conversation_id, next_pull) VALUES (?, ?)
+		ON CONFLICT(conversation_id) DO UPDATE SET next_pull = excluded.next_pull`,
+		thread, retryNext); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

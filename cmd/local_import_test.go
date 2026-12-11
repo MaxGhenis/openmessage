@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -162,5 +164,71 @@ func TestLocalImportRunnerRespectsDisablePolicy(t *testing.T) {
 				t.Errorf("publish calls = %d, want %d", publishes, wantPublishes)
 			}
 		})
+	}
+}
+
+func TestWaitForWaitGroup(t *testing.T) {
+	var fast sync.WaitGroup
+	fast.Add(1)
+	go fast.Done()
+	if !waitForWaitGroup(&fast, time.Second) {
+		t.Fatal("waitForWaitGroup timed out on fast worker")
+	}
+
+	var stuck sync.WaitGroup
+	release := make(chan struct{})
+	stuck.Add(1)
+	go func() {
+		defer stuck.Done()
+		<-release
+	}()
+	if waitForWaitGroup(&stuck, 20*time.Millisecond) {
+		t.Fatal("waitForWaitGroup returned true while worker was still blocked")
+	}
+	close(release)
+	if !waitForWaitGroup(&stuck, time.Second) {
+		t.Fatal("waitForWaitGroup did not observe released worker")
+	}
+}
+
+func TestLocalImportRunnerPublishesOnConversationUpdates(t *testing.T) {
+	publishes := 0
+	runner := &localImportRunner{
+		policy:            app.ParseLocalImportPolicy(""),
+		logger:            zerolog.Nop(),
+		usesWhatsAppLive:  func() bool { return true },
+		iMessageSupported: func() bool { return true },
+		importIMessage: func() (*importer.ImportResult, error) {
+			return &importer.ImportResult{ConversationsUpdated: 1}, nil
+		},
+		publish: func() { publishes++ },
+	}
+	runner.safeSyncIncremental()
+	if publishes != 1 {
+		t.Fatalf("publish calls = %d, want 1 when ConversationsUpdated > 0", publishes)
+	}
+}
+
+func TestIMessageSyncScheduler(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	s := &imessageSyncScheduler{
+		fullInterval: 30 * time.Minute,
+		now:          func() time.Time { return now },
+	}
+	if s.shouldUseIncremental() {
+		t.Fatal("initial sync must run full pass, got incremental")
+	}
+	// If full sync failed and recordFullSync wasn't called, stay full.
+	if s.shouldUseIncremental() {
+		t.Fatal("sync after unrecorded full pass must stay full")
+	}
+	s.recordFullSync()
+	now = now.Add(10 * time.Minute)
+	if !s.shouldUseIncremental() {
+		t.Fatal("sync within fullInterval must use incremental")
+	}
+	now = now.Add(20 * time.Minute)
+	if s.shouldUseIncremental() {
+		t.Fatal("sync at fullInterval boundary must run periodic full pass")
 	}
 }

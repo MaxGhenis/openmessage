@@ -20,13 +20,17 @@ const (
 	recentReconcileConversationLimit = 50
 	recentReconcileMessageLimit      = 30
 	recentReconcileMaxPages          = 4
+)
+
+var (
 	// windowBackfillMaxPages bounds one conversation's paging in a window
 	// backfill (50 messages a page), so a reply that never crosses the window
-	// boundary cannot page forever.
+	// boundary cannot page forever. (A var so tests can exercise the limit cheaply.)
 	windowBackfillMaxPages = 400
 	// deepBackfillMaxPages bounds one conversation's paging in an unwindowed
 	// deep or phone backfill (50 messages a page), so a reply stream that never
-	// exhausts or keeps advancing cursors cannot page forever.
+	// exhausts or keeps advancing cursors cannot page forever. (A var so tests
+	// can exercise the limit cheaply.)
 	deepBackfillMaxPages = 2000
 )
 
@@ -1090,7 +1094,7 @@ func (a *App) storeMessage(msg *gmproto.Message) error {
 		return nil
 	}
 
-	if err := a.Store.StoreGoogleEcho(dbMsg, msg.GetTmpID()); err != nil {
+	if err := client.StoreAndReconcileGoogleMessage(a.Store, a.Logger, msg.GetTmpID(), dbMsg, false); err != nil {
 		a.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store backfill message")
 		return err
 	}

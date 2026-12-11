@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
@@ -82,10 +81,15 @@ type registeredDecoder struct {
 	history  bool
 }
 
+type syncRequest struct {
+	done chan error
+}
+
 type workItem struct {
 	inboxID string
 	record  bridge.RawIngressRecord
 	replay  bool
+	sync    *syncRequest
 }
 
 type googleReactionSnapshot struct {
@@ -107,7 +111,10 @@ type Worker struct {
 	now       func() time.Time
 	decoders  map[string]registeredDecoder
 	work      chan workItem
-	running   atomic.Bool
+
+	runMu     sync.Mutex
+	runActive bool
+	runStop   chan struct{}
 
 	changeMu sync.Mutex
 	changed  chan struct{}
@@ -205,10 +212,22 @@ func (w *Worker) Run(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("run ingest worker: context is nil")
 	}
-	if !w.running.CompareAndSwap(false, true) {
+	w.runMu.Lock()
+	if w.runActive {
+		w.runMu.Unlock()
 		return fmt.Errorf("run ingest worker: already running")
 	}
-	defer w.running.Store(false)
+	stop := make(chan struct{})
+	w.runActive = true
+	w.runStop = stop
+	w.runMu.Unlock()
+	defer func() {
+		w.runMu.Lock()
+		w.runActive = false
+		w.runStop = nil
+		w.runMu.Unlock()
+		close(stop)
+	}()
 
 	w.drain(ctx)
 	for {
@@ -216,6 +235,17 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case item := <-w.work:
+			if item.sync != nil {
+				err := w.drainWithError(ctx)
+				if err == nil && ctx.Err() != nil {
+					err = ctx.Err()
+				}
+				item.sync.done <- err
+				if ctx.Err() != nil {
+					return nil
+				}
+				continue
+			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame to exercise stale-replay classification.
@@ -225,6 +255,65 @@ func (w *Worker) Run(ctx context.Context) error {
 			w.drain(ctx)
 		}
 	}
+}
+
+// Running reports whether Run is currently active.
+func (w *Worker) Running() bool {
+	w.runMu.Lock()
+	active := w.runActive
+	w.runMu.Unlock()
+	return active
+}
+
+// Sync waits until Run has processed all currently queued work items and
+// completed an unprocessed inbox drain. It returns an error if the worker is
+// not running, stops without a later Run completing the drain, or ctx ends.
+func (w *Worker) Sync(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("sync ingest worker: context is nil")
+	}
+	w.runMu.Lock()
+	if !w.runActive {
+		w.runMu.Unlock()
+		return fmt.Errorf("sync ingest worker: worker is not running")
+	}
+	stop := w.runStop
+	w.runMu.Unlock()
+
+	req := &syncRequest{done: make(chan error, 1)}
+	select {
+	case w.work <- workItem{sync: req}:
+	case <-stop:
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return awaitSync(ctx, stop, req)
+}
+
+func awaitSync(ctx context.Context, stop <-chan struct{}, req *syncRequest) error {
+	select {
+	case err := <-req.done:
+		return syncOutcome(err)
+	case <-stop:
+		// If Run wrote req.done just before exiting, prefer its drain outcome
+		// over reporting a spurious stop error.
+		select {
+		case err := <-req.done:
+			return syncOutcome(err)
+		default:
+		}
+		return fmt.Errorf("sync ingest worker: worker stopped")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func syncOutcome(err error) error {
+	if err != nil {
+		return fmt.Errorf("sync ingest worker: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) enqueue(item workItem) {
@@ -254,6 +343,10 @@ func (w *Worker) Changes() <-chan struct{} {
 }
 
 func (w *Worker) drain(ctx context.Context) {
+	_ = w.drainWithError(ctx)
+}
+
+func (w *Worker) drainWithError(ctx context.Context) error {
 	var records []sqlite.InboxRecord
 	err := retryTransient(ctx, func() error {
 		var err error
@@ -264,12 +357,15 @@ func (w *Worker) drain(ctx context.Context) {
 		if ctx.Err() == nil {
 			w.logger.Warn().Err(err).Msg("Failed to list unprocessed ingest frames")
 		}
-		return
+		return err
 	}
 	changed := false
 	for _, record := range records {
 		if ctx.Err() != nil {
-			return
+			if changed {
+				w.signalChange()
+			}
+			return ctx.Err()
 		}
 		if w.handleRecord(ctx, record.InboxID, rawIngressRecord(record)) {
 			changed = true
@@ -278,6 +374,10 @@ func (w *Worker) drain(ctx context.Context) {
 	if changed {
 		w.signalChange()
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 func rawIngressRecord(record sqlite.InboxRecord) bridge.RawIngressRecord {

@@ -2,11 +2,14 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -249,7 +252,9 @@ func TestLegacyQuoteLookupMatchesPreChangeImplementation(t *testing.T) {
 		logger:       zerolog.Nop(),
 		contactByACI: map[string]string{aci: "+15557654321"},
 	}
-	stubSignalCLIForQuoteTest(t)
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("signal daemon is not available in this test")
+	})
 
 	senders := []string{"", " ", replyQuoteTestAccount, "+15551234567", " +15551234567 ", aci, "11111111-2222-3333-4444-555555555555"}
 	bodies := []string{"", "  ", "quoted", "  padded quote  "}
@@ -377,13 +382,13 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 		logger:       zerolog.Nop(),
 		contactByACI: map[string]string{aci: "+15557654321"},
 	}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{}, args...)
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
 		return success, nil
-	}
+	})
 
 	ownSend := ReplyTarget{
 		RemoteID: "1700000000555",
@@ -393,15 +398,16 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 	if _, err := bridge.SendTextRequest("signal:+15551234567", "replying to myself", ownSend); err != nil {
 		t.Fatalf("SendTextRequest(own send): %v", err)
 	}
-	wantText := []string{
-		"--output=json", "-a", replyQuoteTestAccount, "send", "-m", "replying to myself",
-		"--quote-timestamp", "1700000000555",
-		"--quote-author", replyQuoteTestAccount,
-		"--quote-message", "sent through the v2 outbox",
-		"+15551234567",
+	wantText := map[string]any{
+		"account":        replyQuoteTestAccount,
+		"message":        "replying to myself",
+		"quoteTimestamp": int64(1700000000555),
+		"quoteAuthor":    replyQuoteTestAccount,
+		"quoteMessage":   "sent through the v2 outbox",
+		"recipients":     []string{"+15551234567"},
 	}
-	if !slices.Equal(captured, wantText) {
-		t.Fatalf("text args = %q, want %q", captured, wantText)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantText) {
+		t.Fatalf("text RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantText)
 	}
 
 	incoming := ReplyTarget{
@@ -422,18 +428,20 @@ func TestBridgeSendRequestsQuoteADescribedTargetTheLegacyStoreLacks(t *testing.T
 	); err != nil {
 		t.Fatalf("SendMediaRequest(incoming): %v", err)
 	}
-	if len(captured) < 2 || !strings.HasPrefix(captured[4], "--attachment=") {
-		t.Fatalf("media args = %q, want an attachment argument", captured)
+	attachments, _ := capturedParams["attachments"].([]string)
+	if len(attachments) != 1 || attachments[0] == "" {
+		t.Fatalf("media RPC params = %#v, want an attachment path", capturedParams)
 	}
-	wantMedia := []string{
-		"--output=json", "-a", replyQuoteTestAccount, "send", captured[4],
-		"--quote-timestamp", "1700000000123",
-		"--quote-author", "+15557654321",
-		"--quote-message", "[Photo]",
-		"--group-id", "group-id",
+	wantMedia := map[string]any{
+		"account":        replyQuoteTestAccount,
+		"attachments":    []string{attachments[0]},
+		"quoteTimestamp": int64(1700000000123),
+		"quoteAuthor":    "+15557654321",
+		"quoteMessage":   "[Photo]",
+		"groupId":        "group-id",
 	}
-	if !slices.Equal(captured, wantMedia) {
-		t.Fatalf("media args = %q, want %q", captured, wantMedia)
+	if capturedMethod != "send" || !reflect.DeepEqual(capturedParams, wantMedia) {
+		t.Fatalf("media RPC = (%q, %#v), want (send, %#v)", capturedMethod, capturedParams, wantMedia)
 	}
 }
 
@@ -446,17 +454,6 @@ func errorText(err error) string {
 		return ""
 	}
 	return err.Error()
-}
-
-// stubSignalCLIForQuoteTest keeps resolveContactAddress's contact refresh
-// from launching a real signal-cli.
-func stubSignalCLIForQuoteTest(t *testing.T) {
-	t.Helper()
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return nil, errors.New("signal-cli is not available in this test")
-	}
 }
 
 // preChangeLegacyQuoteArgs is signalQuoteArgs's row-to-arguments logic as it

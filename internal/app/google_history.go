@@ -181,10 +181,14 @@ func (c *googleCatchUp) record(err error) {
 	}
 	if !c.warned {
 		c.warned = true
+		msg := "Google catch-up could not hand fetched history to v2; the catch-up still writes it to the legacy store"
+		if c.reason == "pending_text" {
+			msg = "Google pending-text recovery could not hand fetched history to v2; it stops without writing the legacy store and retries the thread later"
+		}
 		c.app.Logger.Warn().
 			Err(err).
 			Str("reason", c.reason).
-			Msg("Google catch-up could not hand fetched history to v2; the catch-up still writes it to the legacy store")
+			Msg(msg)
 	}
 }
 

@@ -2,10 +2,11 @@ package signallive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -14,35 +15,42 @@ import (
 
 func TestBridgeDownloadMediaRefRoutesRemoteRecipientAndGroup(t *testing.T) {
 	tests := []struct {
-		name     string
-		target   string
-		isGroup  bool
-		wantTail []string
+		name       string
+		target     string
+		isGroup    bool
+		wantTarget map[string]any
 	}{
 		{
-			name:     "recipient",
-			target:   "+15551234567",
-			wantTail: []string{"--recipient", "+15551234567"},
+			name:   "recipient",
+			target: "+15551234567",
+			wantTarget: map[string]any{
+				"account":   "+15551230000",
+				"id":        "attachment-123",
+				"recipient": "+15551234567",
+			},
 		},
 		{
-			name:     "group",
-			target:   "group-token",
-			isGroup:  true,
-			wantTail: []string{"--group-id", "group-token"},
+			name:    "group",
+			target:  "group-token",
+			isGroup: true,
+			wantTarget: map[string]any{
+				"account": "+15551230000",
+				"id":      "attachment-123",
+				"groupId": "group-token",
+			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-			originalRun := runSignalCLI
-			t.Cleanup(func() { runSignalCLI = originalRun })
-
-			var captured []string
-			runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-				captured = append([]string{configDir}, args...)
-				return []byte("cmVtb3RlLWJ5dGVz"), nil
-			}
+			var capturedMethod string
+			var capturedParams map[string]any
+			installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+				capturedMethod = method
+				capturedParams = maps.Clone(params)
+				return json.RawMessage(`{"data":"cmVtb3RlLWJ5dGVz"}`), nil
+			})
 
 			data, mimeType, err := bridge.DownloadMediaRef(
 				"+15551230000",
@@ -58,32 +66,24 @@ func TestBridgeDownloadMediaRefRoutesRemoteRecipientAndGroup(t *testing.T) {
 			if string(data) != "remote-bytes" || mimeType != "" {
 				t.Fatalf("DownloadMediaRef(remote) = (%q, %q), want remote-bytes and empty transport MIME", data, mimeType)
 			}
-			want := []string{
-				bridge.configDir,
-				"-a", "+15551230000",
-				"getAttachment", "--id", "attachment-123",
-			}
-			want = append(want, tc.wantTail...)
-			if !slices.Equal(captured, want) {
-				t.Fatalf("signal-cli call = %q, want %q", captured, want)
+			if capturedMethod != "getAttachment" || !maps.Equal(capturedParams, tc.wantTarget) {
+				t.Fatalf("daemon call = (%q, %#v), want (getAttachment, %#v)", capturedMethod, capturedParams, tc.wantTarget)
 			}
 		})
 	}
 }
 
-func TestBridgeDownloadMediaRefRoutesLocalPathWithoutSignalCLI(t *testing.T) {
+func TestBridgeDownloadMediaRefRoutesLocalPathWithoutDaemon(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "local attachment.bin")
 	if err := os.WriteFile(path, []byte("local-bytes"), 0o600); err != nil {
 		t.Fatalf("write local attachment: %v", err)
 	}
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
 	called := false
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		called = true
-		return nil, errors.New("signal-cli must not run for local attachment")
-	}
+		return nil, errors.New("daemon must not run for local attachment")
+	})
 
 	data, mimeType, err := bridge.DownloadMediaRef(
 		"+15551230000",
@@ -100,17 +100,15 @@ func TestBridgeDownloadMediaRefRoutesLocalPathWithoutSignalCLI(t *testing.T) {
 		t.Fatalf("DownloadMediaRef(local) = (%q, %q), want local-bytes and empty transport MIME", data, mimeType)
 	}
 	if called {
-		t.Fatal("DownloadMediaRef(local) invoked signal-cli")
+		t.Fatal("DownloadMediaRef(local) invoked daemon")
 	}
 }
 
 func TestBridgeDownloadMediaRefClassifiesRemoteCommandFailure(t *testing.T) {
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("authorization failed"), errors.New("exit status 1")
-	}
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
+		return nil, errors.New("authorization failed")
+	})
 
 	_, _, err := bridge.DownloadMediaRef(
 		"+15551230000", "remote", "attachment-123", "", "+15551234567", false,
@@ -122,13 +120,11 @@ func TestBridgeDownloadMediaRefClassifiesRemoteCommandFailure(t *testing.T) {
 
 func TestBridgeDownloadMediaRefRejectsUnknownKindBeforeIO(t *testing.T) {
 	bridge := &Bridge{configDir: t.TempDir(), logger: zerolog.Nop()}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
 	called := false
-	runSignalCLI = func(context.Context, string, ...string) ([]byte, error) {
+	installDaemonCallForTest(bridge, func(context.Context, string, map[string]any) (json.RawMessage, error) {
 		called = true
 		return nil, nil
-	}
+	})
 
 	_, _, err := bridge.DownloadMediaRef(
 		"+15551230000", "archive", "attachment-123", "/tmp/a", "+15551234567", false,
@@ -137,7 +133,7 @@ func TestBridgeDownloadMediaRefRejectsUnknownKindBeforeIO(t *testing.T) {
 		t.Fatal("DownloadMediaRef(unknown kind) error = nil")
 	}
 	if called {
-		t.Fatal("DownloadMediaRef(unknown kind) invoked signal-cli")
+		t.Fatal("DownloadMediaRef(unknown kind) invoked daemon")
 	}
 }
 
@@ -148,15 +144,15 @@ func TestBridgeDownloadMediaLegacyGroupBehaviorSurvivesCoreExtraction(t *testing
 		configDir: t.TempDir(),
 		logger:    zerolog.Nop(),
 	}
-	originalRun := runSignalCLI
-	t.Cleanup(func() { runSignalCLI = originalRun })
-	var captured []string
-	runSignalCLI = func(ctx context.Context, configDir string, args ...string) ([]byte, error) {
-		captured = append([]string{configDir}, args...)
+	var capturedMethod string
+	var capturedParams map[string]any
+	installDaemonCallForTest(bridge, func(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		capturedMethod = method
+		capturedParams = maps.Clone(params)
 		// Raw, unpadded base64 preserves the legacy decoder fallback as well as
-		// the recipient/group command shape through the extracted core.
-		return []byte("bGVnYWN5LWdyb3VwIQ"), nil
-	}
+		// the recipient/group RPC shape through the extracted core.
+		return json.RawMessage(`{"data":"bGVnYWN5LWdyb3VwIQ"}`), nil
+	})
 
 	data, mimeType, err := bridge.DownloadMedia(&db.Message{
 		ConversationID: "signal-group:group-token",
@@ -169,13 +165,12 @@ func TestBridgeDownloadMediaLegacyGroupBehaviorSurvivesCoreExtraction(t *testing
 	if string(data) != "legacy-group!" || mimeType != "image/gif" {
 		t.Fatalf("DownloadMedia(legacy group) = (%q, %q), want legacy-group!/image-gif", data, mimeType)
 	}
-	want := []string{
-		bridge.configDir,
-		"-a", "+15551230000",
-		"getAttachment", "--id", "attachment-legacy",
-		"--group-id", "group-token",
+	wantParams := map[string]any{
+		"account": "+15551230000",
+		"id":      "attachment-legacy",
+		"groupId": "group-token",
 	}
-	if !slices.Equal(captured, want) {
-		t.Fatalf("legacy signal-cli call = %q, want %q", captured, want)
+	if capturedMethod != "getAttachment" || !maps.Equal(capturedParams, wantParams) {
+		t.Fatalf("legacy daemon call = (%q, %#v), want (getAttachment, %#v)", capturedMethod, capturedParams, wantParams)
 	}
 }

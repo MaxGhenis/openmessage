@@ -288,3 +288,96 @@ func projectV2TestMessage(t *testing.T, store *sqlite.Store, message sqlite.Mess
 		t.Fatalf("ProjectMessage(): %v", err)
 	}
 }
+
+func TestMirrorReplyTargetResolvesGooglePlaceholders(t *testing.T) {
+	legacy := openLegacyTestStore(t)
+	v2 := openV2TestStore(t)
+	const convID = "google-reply-placeholder-conv"
+	seedLegacyConversation(t, legacy, convID, "sms", false)
+	if _, _, err := MirrorConversation(legacy, v2, convID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. V2 projection placeholder tmp_v2_<reqID> resolves via V2 outbox to the existing V2 message.
+	clock := &projectorTestClock{now: time.UnixMilli(1_900_000_001_000)}
+	outbox := newProjectorTestOutbox(t, v2, clock)
+	const reqID = "v2-req-reply-1"
+	enqueueConfirmedProjectorMessage(t, v2, outbox, clock, projectorMessageSeed{
+		OutboxID: "outbox-reply-1", AccountID: googleAccountID, ConversationID: convID,
+		Kind: sqlite.OutboxKindText, LocalMessageID: "v2-local-msg-1", RequestID: reqID,
+		RemoteID: "canon-v2-reply-1", Body: "v2 target",
+	})
+
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: db.GoogleV2PlaceholderID(reqID), ConversationID: convID, Body: "v2 target", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1_900_000_001_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mirroredV2, err := MirrorReplyTarget(legacy, v2, db.GoogleV2PlaceholderID(reqID))
+	if err != nil || mirroredV2 != "v2-local-msg-1" {
+		t.Fatalf("MirrorReplyTarget(tmp_v2_) = (%q, %v), want v2-local-msg-1", mirroredV2, err)
+	}
+
+	// 2. Legacy tmp_mx_ placeholder with NO exact echo returns ErrReplyTargetUnavailable.
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_unconfirmed", ConversationID: convID, Body: "pending", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1_900_000_002_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MirrorReplyTarget(legacy, v2, "tmp_mx_unconfirmed"); !errors.Is(err, ErrReplyTargetUnavailable) {
+		t.Fatalf("MirrorReplyTarget(un-echoed tmp_) error = %v, want ErrReplyTargetUnavailable", err)
+	}
+
+	// 3. Once exact echo records canonical ID for tmp_mx_..., MirrorReplyTarget resolves canonical ID.
+	if err := legacy.RegisterOutgoingTmpAlias("wire-reply-echoed", "tmp_mx_echoed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: "canon-reply-echoed", ConversationID: convID, Body: "echoed", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1_900_000_003_000, SourcePlatform: "sms",
+	}, "wire-reply-echoed", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_echoed", ConversationID: convID, Body: "echoed", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1_900_000_002_500, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mirroredEchoed, err := MirrorReplyTarget(legacy, v2, "tmp_mx_echoed")
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(echoed tmp_) error = %v", err)
+	}
+	repo, err := sqlite.NewMessageRepository(v2, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMsg, err := repo.GetMessage(context.Background(), mirroredEchoed)
+	if err != nil || gotMsg.RemoteMessageID != "canon-reply-echoed" {
+		t.Fatalf("mirrored echoed target = (%+v, %v), want RemoteMessageID=canon-reply-echoed", gotMsg, err)
+	}
+
+	// 4. P3 #8: Exact echo reconciliation that already deleted the legacy tmp_ row still resolves via alias.
+	if err := legacy.RegisterOutgoingTmpAlias("wire-reply-deleted", "tmp_mx_deleted"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID: "tmp_mx_deleted", ConversationID: convID, Body: "deleted placeholder", IsFromMe: true, Status: "OUTGOING_SENDING", TimestampMS: 1_900_000_004_000, SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.StoreGoogleMessageAndReconcile(&db.Message{
+		MessageID: "canon-reply-deleted", ConversationID: convID, Body: "deleted placeholder", IsFromMe: true, Status: "OUTGOING_DELIVERED", TimestampMS: 1_900_000_004_500, SourcePlatform: "sms",
+	}, "wire-reply-deleted", false); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := legacy.GetMessageByID("tmp_mx_deleted"); m != nil {
+		t.Fatalf("tmp_mx_deleted should already be deleted on exact echo: %+v", m)
+	}
+	mirroredDeleted, err := MirrorReplyTarget(legacy, v2, "tmp_mx_deleted")
+	if err != nil {
+		t.Fatalf("MirrorReplyTarget(already-deleted exact tmp_) error = %v", err)
+	}
+	gotDeletedMsg, err := repo.GetMessage(context.Background(), mirroredDeleted)
+	if err != nil || gotDeletedMsg.RemoteMessageID != "canon-reply-deleted" {
+		t.Fatalf("mirrored deleted-tmp target = (%+v, %v), want RemoteMessageID=canon-reply-deleted", gotDeletedMsg, err)
+	}
+}

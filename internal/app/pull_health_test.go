@@ -208,7 +208,7 @@ func TestPullHealthMatchesReferenceModel(t *testing.T) {
 	}
 	errs := []error{nil, nil, nil, noPayloadErr(false), noPayloadErr(true), errors.New("transport")}
 	for iter := 0; iter < 400; iter++ {
-		a := newTestApp(t, &mockGMClient{})
+		a := &App{Logger: zerolog.Nop(), gmClient: &mockGMClient{}}
 		local := 0
 		a.SetGoogleConversationCounter(func() (int, error) { return local, nil })
 		var events []pullEvent

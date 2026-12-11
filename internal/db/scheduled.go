@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Scheduled-message statuses.
@@ -160,6 +161,24 @@ func (s *Store) ClaimScheduledMessage(id string) (bool, error) {
 
 // MarkScheduledMessageSent records a successful send.
 func (s *Store) MarkScheduledMessageSent(id, sentMessageID string) error {
+	if strings.HasPrefix(strings.TrimSpace(sentMessageID), "tmp_") {
+		_, err := s.db.Exec(`
+			UPDATE scheduled_messages
+			SET status = ?,
+			    sent_message_id = COALESCE((
+					SELECT echoed_message_id
+					FROM outgoing_tmp_aliases
+					WHERE local_message_id = ?
+						AND echoed_message_id != ''
+						AND match_kind = 'exact'
+					ORDER BY matched_at DESC, created_at DESC, rowid DESC
+					LIMIT 1
+				), ?),
+			    last_error = ''
+			WHERE id = ?
+		`, ScheduleStatusSent, strings.TrimSpace(sentMessageID), sentMessageID, id)
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE scheduled_messages SET status = ?, sent_message_id = ?, last_error = '' WHERE id = ?`,
 		ScheduleStatusSent, sentMessageID, id)
 	return err

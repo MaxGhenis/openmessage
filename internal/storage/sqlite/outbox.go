@@ -3222,6 +3222,47 @@ func (r *OutboxRepository) FindByTransportRequestID(
 	return item, nil
 }
 
+// FindPendingRowByTransportRequestID returns the enriched PendingRow carrying
+// the stable request ID supplied to the transport.
+func (r *OutboxRepository) FindPendingRowByTransportRequestID(
+	ctx context.Context,
+	accountID, requestID string,
+) (PendingRow, error) {
+	rows, err := r.store.db.QueryContext(ctx, `
+		SELECT `+prefixedOutboxColumns("o")+`,
+			m.body,
+			oa.filename,
+			oa.mime,
+			orx.emoji
+		FROM outbox o
+		LEFT JOIN messages m ON m.message_id = o.local_message_id
+		LEFT JOIN outbox_attachments oa ON oa.outbox_id = o.outbox_id AND oa.ordinal = 0
+		LEFT JOIN outbox_reactions orx ON orx.outbox_id = o.outbox_id
+		WHERE o.account_id = ? AND o.transport_request_id = ?
+	`, accountID, requestID)
+	if err != nil {
+		return PendingRow{}, fmt.Errorf(
+			"find outbox pending row for transport request %q (account %q): %w",
+			requestID,
+			accountID,
+			err,
+		)
+	}
+	items, err := collectRows(rows, scanPendingRow)
+	if err != nil {
+		return PendingRow{}, fmt.Errorf(
+			"scan outbox pending row for transport request %q (account %q): %w",
+			requestID,
+			accountID,
+			err,
+		)
+	}
+	if len(items) == 0 {
+		return PendingRow{}, notFound("outbox transport request", accountID+"/"+requestID)
+	}
+	return items[0], nil
+}
+
 const outboxColumns = `
 	outbox_id,
 	account_id,
