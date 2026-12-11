@@ -121,3 +121,11 @@ func SignalReceivedSourceID(conversationID, source string, receivedAt int64) str
 func SignalLocalAlias(conversationID string, timestamp int64) string {
 	return "local:" + SignalIncomingSourceID(conversationID, "me", timestamp)
 }
+
+// SignalSentLocalAlias returns the legacy source_id marker written by builds
+// that verified an authentic wire sent timestamp on a "signal:local:..."
+// outgoing row (such as a Desktop export with sent_at > 0 or a reconciled
+// SyncMessage echo), keeping it distinct from pre-PR "local:" rows.
+func SignalSentLocalAlias(conversationID string, timestamp int64) string {
+	return "sent-local:" + SignalIncomingSourceID(conversationID, "me", timestamp)
+}

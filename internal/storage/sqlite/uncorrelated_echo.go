@@ -345,7 +345,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	group echoGroup,
 	incoming *echoCandidate,
 	finalized *finalizedSend,
-) (int, bool, error) {
+) (int, bool, []string, error) {
 	// The last column is the type of the media a media send sent, for its
 	// class; a text group's sends and captions have none.
 	intentQuery := `
@@ -377,7 +377,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	}
 	rows, err := tx.QueryContext(ctx, intentQuery, intentArgs...)
 	if err != nil {
-		return 0, false, fmt.Errorf("list unbound intents: %w", err)
+		return 0, false, nil, fmt.Errorf("list unbound intents: %w", err)
 	}
 	var intents []echoIntent
 	for rows.Next() {
@@ -385,7 +385,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		var mime string
 		if err := rows.Scan(&intent.outboxID, &intent.transportRequestID, &intent.sentAtMS, &intent.captionOf, &intent.caption, &intent.state, &mime); err != nil {
 			rows.Close()
-			return 0, false, fmt.Errorf("scan unbound intent: %w", err)
+			return 0, false, nil, fmt.Errorf("scan unbound intent: %w", err)
 		}
 		intent.class = mediaClass(mime)
 		if intent.captionOf != "" && captionText(intent.caption) != group.body {
@@ -397,10 +397,10 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		intents = append(intents, intent)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, false, fmt.Errorf("list unbound intents: %w", err)
+		return 0, false, nil, fmt.Errorf("list unbound intents: %w", err)
 	}
 	if len(intents) == 0 {
-		return 0, false, nil
+		return 0, false, nil, nil
 	}
 	firstSent, lastSent := intents[0].sentAtMS, intents[0].sentAtMS
 	for _, intent := range intents[1:] {
@@ -454,7 +454,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		  )
 	`, echoArgs...)
 	if err != nil {
-		return 0, false, fmt.Errorf("list echo rows: %w", err)
+		return 0, false, nil, fmt.Errorf("list echo rows: %w", err)
 	}
 	var echoes []echoCandidate
 	incomingIsRow := false
@@ -463,7 +463,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		var mime string
 		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime); err != nil {
 			rows.Close()
-			return 0, false, fmt.Errorf("scan echo row: %w", err)
+			return 0, false, nil, fmt.Errorf("scan echo row: %w", err)
 		}
 		echo.class = mediaClass(mime)
 		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {
@@ -472,7 +472,7 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		echoes = append(echoes, echo)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return 0, false, fmt.Errorf("list echo rows: %w", err)
+		return 0, false, nil, fmt.Errorf("list echo rows: %w", err)
 	}
 	if incoming != nil && !incomingIsRow && stampFitsSeen(incoming.occurredAtMS, incoming.seenAtMS) {
 		// Not yet a row: either new, or a status re-delivery of a message
@@ -494,28 +494,32 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 		case errors.Is(err, sql.ErrNoRows):
 			echoes = append(echoes, *incoming)
 		case err != nil:
-			return 0, false, fmt.Errorf("read incoming echo row: %w", err)
+			return 0, false, nil, fmt.Errorf("read incoming echo row: %w", err)
 		}
 	}
 
 	changed := 0
 	incomingMatched := false
+	var reconciledMessageIDs []string
 	for _, pair := range pairEchoes(intents, echoes) {
 		if finalized != nil && (pair.intent.transportRequestID != finalized.requestID || pair.echo.seenAtMS < finalized.calledAtMS) {
 			continue
 		}
-		applied, err := r.applyEchoPairTx(ctx, tx, accountID, group, pair)
+		applied, reconciledID, err := r.applyEchoPairTx(ctx, tx, accountID, group, pair)
 		if err != nil {
-			return 0, false, err
+			return 0, false, nil, err
 		}
 		if applied {
 			changed++
+			if reconciledID != "" {
+				reconciledMessageIDs = append(reconciledMessageIDs, reconciledID)
+			}
 			if incoming != nil && pair.echo.remoteMessageID == incoming.remoteMessageID {
 				incomingMatched = true
 			}
 		}
 	}
-	return changed, incomingMatched, nil
+	return changed, incomingMatched, reconciledMessageIDs, nil
 }
 
 // applyEchoPairTx acts on one pair and reports whether it changed durable
@@ -530,31 +534,32 @@ func (r *OutboxRepository) applyEchoPairTx(
 	accountID string,
 	group echoGroup,
 	pair echoPair,
-) (bool, error) {
+) (bool, string, error) {
 	if pair.intent.captionOf == "" {
 		if pair.intent.awaitsCaption() {
-			return r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
+			applied, err := r.bindUncertainMediaTx(ctx, tx, accountID, pair.intent.transportRequestID, pair.echo.remoteMessageID)
+			return applied, "", err
 		}
 		confirmedAtMS := pair.echo.occurredAtMS
 		if confirmedAtMS <= 0 {
 			confirmedAtMS = pair.echo.seenAtMS
 		}
-		outcome, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
+		outcome, reconciledID, err := r.reconcileConfirmTx(ctx, tx, ReconcileRequest{
 			AccountID:          accountID,
 			TransportRequestID: pair.intent.transportRequestID,
 			ResultRemoteID:     pair.echo.remoteMessageID,
 			ConfirmedAtMS:      confirmedAtMS,
 		})
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
-		return outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched, nil
+		return outcome == ReconcileOutcomeReconciled || outcome == ReconcileOutcomeEnriched, reconciledID, nil
 	}
 	nowMS, err := r.nowMS("split caption")
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return r.splitCaptionTx(
+	applied, err := r.splitCaptionTx(
 		ctx,
 		tx,
 		nowMS,
@@ -563,6 +568,7 @@ func (r *OutboxRepository) applyEchoPairTx(
 		pair.intent.caption,
 		pair.echo.remoteMessageID,
 	)
+	return applied, "", err
 }
 
 // bindUncertainMediaTx binds the uncertain media send transportRequestID to
@@ -674,7 +680,7 @@ func (r *OutboxRepository) splitCaptionTx(
 			error_code = NULL,
 			error_detail = NULL,
 			next_attempt_at_ms = NULL,
-			confirmed_at_ms = COALESCE(confirmed_at_ms, ?),
+			confirmed_at_ms = CASE WHEN confirmed_at_ms > 0 THEN confirmed_at_ms ELSE ? END,
 			updated_at_ms = MAX(updated_at_ms, ?)
 		WHERE outbox_id = ?
 		  AND kind = 'media'
@@ -863,7 +869,7 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		return "", fmt.Errorf("reconcile uncorrelated echo: begin transaction: %w", err)
 	}
 	defer tx.Rollback()
-	changed, incomingMatched, err := r.reconcileEchoGroupTx(ctx, tx, req.AccountID, group, &echoCandidate{
+	changed, incomingMatched, reconciledMessageIDs, err := r.reconcileEchoGroupTx(ctx, tx, req.AccountID, group, &echoCandidate{
 		remoteMessageID: req.RemoteMessageID,
 		seenAtMS:        req.SeenAtMS,
 		occurredAtMS:    req.OccurredAtMS,
@@ -876,6 +882,7 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 		if err := tx.Commit(); err != nil {
 			return "", fmt.Errorf("reconcile uncorrelated echo: commit: %w", err)
 		}
+		r.reconcilePendingPeerReceiptsBatchBestEffort(ctx, req.AccountID, reconciledMessageIDs)
 	}
 	if incomingMatched {
 		return ReconcileOutcomeEnriched, nil
@@ -928,7 +935,7 @@ func (r *OutboxRepository) PairStoredMediaEchoes(
 		return 0, fmt.Errorf("pair stored media echoes of %q: begin transaction: %w", outboxID, err)
 	}
 	defer tx.Rollback()
-	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, echoGroup{
+	changed, _, reconciledMessageIDs, err := r.reconcileEchoGroupTx(ctx, tx, accountID, echoGroup{
 		conversationID: conversationID,
 		media:          true,
 	}, nil, &finalizedSend{
@@ -943,6 +950,7 @@ func (r *OutboxRepository) PairStoredMediaEchoes(
 		if err := tx.Commit(); err != nil {
 			return 0, fmt.Errorf("pair stored media echoes of %q: commit: %w", outboxID, err)
 		}
+		r.reconcilePendingPeerReceiptsBatchBestEffort(ctx, accountID, reconciledMessageIDs)
 	}
 	return changed, nil
 }
@@ -1049,7 +1057,7 @@ func (r *OutboxRepository) repairEchoGroup(ctx context.Context, accountID string
 		return 0, fmt.Errorf("repair echo duplicates in %q: begin transaction: %w", group.conversationID, err)
 	}
 	defer tx.Rollback()
-	changed, _, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil, nil)
+	changed, _, reconciledMessageIDs, err := r.reconcileEchoGroupTx(ctx, tx, accountID, group, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("repair echo duplicates in %q: %w", group.conversationID, err)
 	}
@@ -1057,6 +1065,7 @@ func (r *OutboxRepository) repairEchoGroup(ctx context.Context, accountID string
 		if err := tx.Commit(); err != nil {
 			return 0, fmt.Errorf("repair echo duplicates in %q: commit: %w", group.conversationID, err)
 		}
+		r.reconcilePendingPeerReceiptsBatchBestEffort(ctx, accountID, reconciledMessageIDs)
 	}
 	return changed, nil
 }

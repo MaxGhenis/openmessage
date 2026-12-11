@@ -10880,9 +10880,13 @@ body::after {
       s.includes('NOT_DELIVERED_YET');
   }
 
+  // Renders legacy/projected status values including plain 'sent', 'delivered',
+  // and 'read'. In v2_primary mode, v2read currently surfaces outbox-derived
+  // sending/sent/failed statuses until v2 adds delivery/read receipt tracking.
   function formatStatusIndicator(status) {
     if (!status) return '';
-    const s = String(status).toUpperCase();
+    const s = String(status).trim().toUpperCase();
+    if (!s) return '';
     // Failed states (checked before sending/delivered so error text cannot misclassify)
     if (isFailedMessageStatus(s)) {
       return '<span class="msg-status status-failed" title="Failed">!</span>';
@@ -10892,7 +10896,7 @@ body::after {
       return '<span class="msg-status status-sending" title="Sending">\u23F3</span>';
     }
     // Read/displayed
-    if (s.includes('DISPLAYED') || s.includes('READ') || s.includes('PLAYED')) {
+    if (s.includes('DISPLAYED') || s.includes('READ') || s.includes('PLAYED') || s.includes('VIEWED')) {
       return '<span class="msg-status status-read" title="Read">\u2713\u2713</span>';
     }
     // Delivered
@@ -10900,7 +10904,7 @@ body::after {
       return '<span class="msg-status status-delivered" title="Delivered">\u2713\u2713</span>';
     }
     // Sent/complete (default for outgoing)
-    if ((state.v2Primary === true && s === 'SENT') || s.includes('COMPLETE') || s.includes('OUTGOING')) {
+    if (s === 'SENT' || s.includes('COMPLETE') || s.includes('OUTGOING')) {
       return '<span class="msg-status status-sent" title="Sent">\u2713</span>';
     }
     return '';
@@ -12972,7 +12976,6 @@ body::after {
     const patchable = {
       timestampMS: Number(message && message.TimestampMS || 0),
       status: (message && message.Status) || '',
-      v2Sent: state.v2Primary === true && String(message && message.Status || '').toUpperCase() === 'SENT',
       senderName: (message && message.SenderName) || '',
       senderNumber: (message && message.SenderNumber) || '',
       reactions: (message && message.Reactions) || '',
@@ -13497,7 +13500,17 @@ body::after {
     lastRenderedWindowEnd = renderWindow.end;
     const showMixedSourceChips = new Set(allMsgs.map(m => sourcePlatformOf(m))).size > 1;
     const canSendActiveRoute = conversationSupportsOutbound(activeConversation);
-    const messagesByID = new Map(allMsgs.map(m => [messageIDString(m), m]));
+    const messagesByID = new Map();
+    for (const m of allMsgs) {
+      const id = messageIDString(m);
+      if (id) messagesByID.set(id, m);
+    }
+    for (const m of allMsgs) {
+      const src = m && m.SourceID ? String(m.SourceID) : '';
+      if (src && !messagesByID.has(src)) {
+        messagesByID.set(src, m);
+      }
+    }
     captureDraftEdits();
     const draftTextareasToAutosize = [];
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
@@ -14301,7 +14314,15 @@ body::after {
   function messageElementByID(messageID) {
     const id = String(messageID || '');
     if (!id || !$messagesArea) return null;
-    return Array.from($messagesArea.querySelectorAll('[data-msg-id]')).find(el => el.dataset.msgId === id) || null;
+    const elements = Array.from($messagesArea.querySelectorAll('[data-msg-id]'));
+    const direct = elements.find(el => el.dataset.msgId === id);
+    if (direct) return direct;
+    const matched = Array.isArray(loadedMessages)
+      ? loadedMessages.find(m => m && String(m.SourceID || '') === id)
+      : null;
+    if (!matched) return null;
+    const matchedID = messageIDString(matched);
+    return matchedID ? (elements.find(el => el.dataset.msgId === matchedID) || null) : null;
   }
 
   async function centerThreadOnMessage(messageID) {

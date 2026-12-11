@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 func TestSignalDesktopImportFromDB(t *testing.T) {
@@ -251,5 +252,283 @@ func TestSignalDesktopImportFromDB(t *testing.T) {
 	incomingAfter, err := store.GetMessageByID(incomingID)
 	if err != nil || incomingAfter == nil || incomingAfter.Body != "edited incoming body" || !incomingAfter.Edited {
 		t.Fatalf("incomingID after desktop re-import = %+v, err=%v; want edited incoming body/edited=true", incomingAfter, err)
+	}
+}
+
+func TestSignalDesktopImportPreservesCanonicalReadStatusAndSourceID(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "messages.db")
+	store, err := db.New(dbPath)
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000090000",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "canon read msg",
+		TimestampMS:    1700000090000,
+		Status:         "read",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000090000",
+	}); err != nil {
+		t.Fatalf("seed canonical read: %v", err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{{
+			ID: "priv-ashley", Type: "private", ProfileFullName: "Ashley N", E164: "+15551234567", ActiveAt: 1700000095000,
+		}},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "msg-canon",
+				ConversationID: "priv-ashley",
+				Type:           "outgoing",
+				Body:           "canon read msg",
+				SentAt:         1700000090000,
+				ReactionsJSON:  `[{"emoji":"🔥","fromId":"+15551234567"}]`,
+			},
+			{
+				ID:             "msg-desktop-only",
+				ConversationID: "priv-ashley",
+				Type:           "outgoing",
+				Body:           "desktop only msg",
+				SentAt:         1700000095000,
+			},
+		},
+	})
+
+	result, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Max",
+		MyAddress:  "+15550001111",
+		SinceMS:    -1,
+	}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	if result.MessagesImported != 1 || result.MessagesDuplicate != 1 {
+		t.Fatalf("ImportFromDB result = %+v, want imported=1 duplicate=1", result)
+	}
+
+	reopened := reopenStore(t, store, dbPath)
+	defer reopened.Close()
+
+	rows, err := reopened.GetMessagesByConversation("signal:+15551234567", 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows after reopen, want 2", len(rows))
+	}
+	canon, err := reopened.GetMessageByID("signal:1700000090000")
+	if err != nil || canon == nil {
+		t.Fatalf("GetMessageByID(canonical) = (%+v, %v)", canon, err)
+	}
+	if canon.Status != "read" || canon.SourceID != "1700000090000" || !strings.Contains(canon.Reactions, "🔥") {
+		t.Fatalf("canonical after Desktop merge + reopen = %+v, want read/1700000090000/reactions", canon)
+	}
+	desktopOnlyID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000095000, "desktop only msg", true)
+	wantLocalSourceID := v2keys.SignalSentLocalAlias("signal:+15551234567", 1700000095000)
+	desktopOnlyMsg, err := reopened.GetMessageByID(desktopOnlyID)
+	if err != nil || desktopOnlyMsg == nil || desktopOnlyMsg.SourceID != wantLocalSourceID {
+		t.Fatalf("desktop-only outgoing row = (%+v, %v), want confirmed sent-local source_id=%q", desktopOnlyMsg, err, wantLocalSourceID)
+	}
+	// Before canonical send arrives, Desktop-only SentAt > 0 rows are matched
+	// by Signal timestamp receipt lookups.
+	matchedBeforePromote, err := reopened.GetOutgoingMessagesByPlatformAtTimestamp("signal", 1700000095000)
+	if err != nil || len(matchedBeforePromote) != 1 || matchedBeforePromote[0].MessageID != desktopOnlyID {
+		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(desktopOnly) = (%+v, %v), want [%s]", matchedBeforePromote, err, desktopOnlyID)
+	}
+	// A subsequent canonical send/projection claiming ("signal", "1700000095000")
+	// atomically promotes the Desktop local row without leaving duplicates or
+	// hitting UNIQUE idx_messages_source collisions.
+	if err := reopened.UpsertMessage(&db.Message{
+		MessageID:      "signal:1700000095000",
+		ConversationID: "signal:+15551234567",
+		SenderName:     "Me",
+		SenderNumber:   "+15550001111",
+		Body:           "desktop only msg",
+		TimestampMS:    1700000095000,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       "1700000095000",
+	}); err != nil {
+		t.Fatalf("canonical write after desktop import failed: %v", err)
+	}
+	if oldDesktop, _ := reopened.GetMessageByID(desktopOnlyID); oldDesktop != nil {
+		t.Fatalf("expected %s to promote into canonical signal:1700000095000, still exists: %+v", desktopOnlyID, oldDesktop)
+	}
+}
+
+func TestSignalDesktopImportOutgoingMissingSentAtUsesReceivedPrefix(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{{
+			ID: "conv-1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 1700000096000,
+		}},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "out-no-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         0,
+				ReceivedAt:     1700000096000,
+				Body:           "no sent_at outgoing",
+			},
+			{
+				ID:             "out-with-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         1700000096000,
+				ReceivedAt:     1700000096000,
+				Body:           "sent_at outgoing",
+			},
+		},
+	})
+
+	if _, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Max",
+		MyAddress:  "+15550001111",
+		SinceMS:    -1,
+	}).ImportFromDB(store); err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+
+	_, localSourceID := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000096000, "no sent_at outgoing", true)
+	receivedMsgID := "signal:received:" + strings.TrimPrefix(localSourceID, "local:")
+	msg, err := store.GetMessageByID(receivedMsgID)
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID(%s) = (%+v, %v)", receivedMsgID, msg, err)
+	}
+	if !strings.HasPrefix(msg.SourceID, "received:") {
+		t.Fatalf("SourceID = %q, want received: prefix", msg.SourceID)
+	}
+	sentMsgID, _ := signalDesktopMessageIDs("signal:+15551234567", "+15550001111", 1700000096000, "sent_at outgoing", true)
+	sentMsg, err := store.GetMessageByID(sentMsgID)
+	if err != nil || sentMsg == nil || sentMsg.Body != "sent_at outgoing" {
+		t.Fatalf("sent_at outgoing row = (%+v, %v), want preserved separately from receive-only row", sentMsg, err)
+	}
+	matched, err := store.GetOutgoingMessagesByPlatformAtTimestamp("signal", 1700000096000)
+	if err != nil || len(matched) != 1 || matched[0].MessageID != sentMsgID {
+		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(1700000096000) = (%+v, %v), want only %s", matched, err, sentMsgID)
+	}
+}
+
+func TestSignalDesktopReimportLegacyReceiveOnlyOutgoingRow(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	const convID = "signal:+15551234567"
+	const legacyTS = int64(1700000097000)
+	const guardedTS = int64(1700000098000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "signal", LastMessageTS: guardedTS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	// Main's importer stored no-account SentAt=0 outgoing rows under signal:local:H.
+	legacyMsgID, legacySourceID := signalDesktopMessageIDs(convID, "", legacyTS, "legacy receive-only", true)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      legacyMsgID,
+		ConversationID: convID,
+		SenderName:     "Me",
+		SenderNumber:   "",
+		Body:           "legacy receive-only",
+		TimestampMS:    legacyTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       legacySourceID,
+	}); err != nil {
+		t.Fatalf("seed legacy receive-only row: %v", err)
+	}
+
+	// A confirmed sent-local: owner at signal:local:H2 must remain untouched when a
+	// SentAt=0 Desktop row happens to land on the same timestamp.
+	guardedMsgID, _ := signalDesktopMessageIDs(convID, "", guardedTS, "confirmed send", true)
+	guardedSourceID := v2keys.SignalSentLocalAlias(convID, guardedTS)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      guardedMsgID,
+		ConversationID: convID,
+		SenderName:     "Me",
+		SenderNumber:   "",
+		Body:           "confirmed send",
+		TimestampMS:    guardedTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       guardedSourceID,
+	}); err != nil {
+		t.Fatalf("seed confirmed sent-local row: %v", err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{{
+			ID: "conv-1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: guardedTS,
+		}},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "legacy-no-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         0,
+				ReceivedAt:     legacyTS,
+				Body:           "legacy receive-only",
+			},
+			{
+				ID:             "colliding-no-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         0,
+				ReceivedAt:     guardedTS,
+				Body:           "confirmed send",
+			},
+		},
+	})
+
+	result, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Max",
+		MyAddress:  "",
+		SinceMS:    -1,
+	}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	if result.MessagesDuplicate != 1 || result.MessagesImported != 1 {
+		t.Fatalf("ImportFromDB result = %+v, want duplicate=1 imported=1", result)
+	}
+
+	rows, err := store.GetMessagesByConversation(convID, 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("got %d rows after re-import, want 3 (1 migrated legacy + 1 preserved sent-local + 1 new received)", len(rows))
+	}
+	if oldLegacy, _ := store.GetMessageByID(legacyMsgID); oldLegacy != nil {
+		t.Fatalf("legacy row %s still exists after migration to received: %+v", legacyMsgID, oldLegacy)
+	}
+	receivedMsgID := "signal:received:" + strings.TrimPrefix(legacySourceID, "local:")
+	migrated, err := store.GetMessageByID(receivedMsgID)
+	if err != nil || migrated == nil || migrated.SourceID != "received:"+strings.TrimPrefix(legacySourceID, "local:") || migrated.Body != "legacy receive-only" {
+		t.Fatalf("migrated row = (%+v, %v), want %s with received: source", migrated, err, receivedMsgID)
+	}
+	guardedAfter, err := store.GetMessageByID(guardedMsgID)
+	if err != nil || guardedAfter == nil || guardedAfter.SourceID != guardedSourceID {
+		t.Fatalf("guarded sent-local row = (%+v, %v), want untouched source_id=%q", guardedAfter, err, guardedSourceID)
 	}
 }

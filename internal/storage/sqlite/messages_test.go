@@ -3,6 +3,7 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1178,8 +1179,8 @@ func TestMessagesInboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		t,
 		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
 	)
-	if len(embeddedMigrations) != 13 {
-		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
+	if len(embeddedMigrations) != 14 {
+		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 4)
@@ -1357,4 +1358,675 @@ func assertInboxUnprocessed(t *testing.T, store *Store, inboxID string) {
 
 func pointer(value string) *string {
 	return &value
+}
+
+func TestMessageReceiptStatusMigrationAndRepositoryMethods(t *testing.T) {
+	t.Run("migrates existing v13 rows with default empty receipt_status and strict check", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "store.sqlite3")
+		rawDB, err := sql.Open("sqlite", storeDSN(path))
+		if err != nil {
+			t.Fatalf("sql.Open(): %v", err)
+		}
+		if err := rawDB.Ping(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("Ping(): %v", err)
+		}
+		if err := enableWAL(context.Background(), rawDB); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("enableWAL(): %v", err)
+		}
+		if err := verifyConnectionPragmas(context.Background(), rawDB); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("verifyConnectionPragmas(): %v", err)
+		}
+		if err := runMigrations(context.Background(), rawDB, embeddedMigrations[:13]); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("runMigrations(v13): %v", err)
+		}
+		if _, err := rawDB.Exec(`
+			INSERT INTO accounts (account_id, bridge_key, mode, enabled, config_json, created_at_ms, updated_at_ms)
+			VALUES ('sig', 'signal_cli', 'live', 1, '{}', 1000, 1000);
+			INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, title, last_message_at_ms, created_at_ms, updated_at_ms)
+			VALUES ('conv-1', 'sig', '+15551234567', 'direct', 'Peer', 1000, 1000, 1000);
+			INSERT INTO messages (message_id, conversation_id, account_id, remote_message_id, direction, body, state, occurred_at_ms, created_at_ms, updated_at_ms)
+			VALUES ('m-v11', 'conv-1', 'sig', '1700000001000', 'outgoing', 'legacy v13', 'active', 1700000001000, 1000, 1000);
+		`); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v13 rows: %v", err)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close v13 db: %v", err)
+		}
+
+		store, err := Open(path)
+		if err != nil {
+			t.Fatalf("Open(v13->v14): %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		assertPragmaInt(t, store.db, "user_version", 14)
+		ledger := readLedgerRow(t, store.db, 14)
+		if ledger.name != "message_receipt_status" || ledger.checksum != embeddedMigrations[13].checksumSHA256 {
+			t.Fatalf("migration 0014 ledger = %+v, want message_receipt_status checksum %q", ledger, embeddedMigrations[13].checksumSHA256)
+		}
+
+		repo, err := NewMessageRepository(store, func() time.Time { return time.UnixMilli(messageTestTimeMS) })
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		got, err := repo.GetMessage(context.Background(), "m-v11")
+		if err != nil || got.ReceiptStatus != "" {
+			t.Fatalf("v11 row after migrate = (%+v, %v), want empty receipt_status", got, err)
+		}
+		if _, err := store.db.Exec(`UPDATE messages SET receipt_status = 'bogus' WHERE message_id = 'm-v11'`); err == nil {
+			t.Fatal("expected CHECK constraint error on invalid receipt_status")
+		}
+	})
+
+	t.Run("monotonic upgrade and MarkOutgoingReadBefore honor outbox states", func(t *testing.T) {
+		store, repo := openMessageTestRepository(t, func() time.Time { return time.UnixMilli(messageTestTimeMS) })
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-1", "acct")
+		outbox, err := NewOutboxRepository(store, func() time.Time { return time.UnixMilli(messageTestTimeMS) })
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+
+		// Seed confirmed + queued + rejected outbox sends and a historical non-outbox row.
+		enqueue := func(id, remoteReq string, ts int64) Lease {
+			_, _, err := outbox.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+				OutboxID:           "ob-" + id,
+				AccountID:          "acct",
+				ConversationID:     "conv-1",
+				Kind:               OutboxKindText,
+				IdempotencyKey:     "idem-" + id,
+				PayloadHash:        "hash-" + id,
+				Operation:          "send_text",
+				LocalMessageID:     id,
+				TransportRequestID: remoteReq,
+			}, Message{
+				MessageID: id, ConversationID: "conv-1", AccountID: "acct",
+				RemoteMessageID: remoteReq, Direction: MessageDirectionOutgoing,
+				Body: id, State: MessageStateActive, OccurredAtMS: ts,
+			})
+			if err != nil {
+				t.Fatalf("enqueue %s: %v", id, err)
+			}
+			leases, err := outbox.LeaseDue(ctx, LeaseRequest{
+				Owner: "w", Now: time.UnixMilli(messageTestTimeMS), Duration: time.Minute, Limit: 10,
+			})
+			if err != nil {
+				t.Fatalf("LeaseDue(%s): %v", id, err)
+			}
+			for _, l := range leases {
+				if l.OutboxID == "ob-"+id {
+					return l
+				}
+			}
+			t.Fatalf("missing lease for %s", id)
+			return Lease{}
+		}
+
+		confirmedLease := enqueue("m-conf", "req-conf", 1700000010000)
+		if err := outbox.MarkTransportCalled(ctx, Attempt{OutboxID: "ob-m-conf", LeaseToken: *confirmedLease.LeaseToken}); err != nil {
+			t.Fatalf("MarkTransportCalled: %v", err)
+		}
+		if err := outbox.Confirm(ctx, Confirmation{OutboxID: "ob-m-conf", LeaseToken: *confirmedLease.LeaseToken, ResultRemoteID: "1700000010000"}); err != nil {
+			t.Fatalf("Confirm: %v", err)
+		}
+
+		rejectedLease := enqueue("m-rej", "req-rej", 1700000011000)
+		if err := outbox.Reject(ctx, "ob-m-rej", *rejectedLease.LeaseToken, "err", "code", "failed"); err != nil {
+			t.Fatalf("Reject: %v", err)
+		}
+
+		_ = enqueue("m-queue", "req-queue", 1700000012000)
+
+		if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+			MessageID: "m-hist", ConversationID: "conv-1", AccountID: "acct",
+			RemoteMessageID: "1700000013000", Direction: MessageDirectionOutgoing,
+			Body: "hist", State: MessageStateActive, OccurredAtMS: 1700000099999,
+		}}); err != nil {
+			t.Fatalf("ImportMessage(m-hist): %v", err)
+		}
+
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-conf", "delivered"); err != nil || !changed {
+			t.Fatalf("upgrade m-conf -> delivered = (%v, %v), want (true, nil)", changed, err)
+		}
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-conf", "delivered"); err != nil || changed {
+			t.Fatalf("repeat delivered = (%v, %v), want (false, nil)", changed, err)
+		}
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-conf", "read"); err != nil || !changed {
+			t.Fatalf("upgrade m-conf -> read = (%v, %v), want (true, nil)", changed, err)
+		}
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-conf", "delivered"); err != nil || changed {
+			t.Fatalf("downgrade read -> delivered = (%v, %v), want (false, nil)", changed, err)
+		}
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-rej", "read"); err != nil || changed {
+			t.Fatalf("upgrade rejected outbox row = (%v, %v), want (false, nil)", changed, err)
+		}
+		if changed, err := repo.UpgradeOutgoingReceiptStatusByMessageID(ctx, "m-queue", "delivered"); err != nil || changed {
+			t.Fatalf("upgrade queued/leased outbox row = (%v, %v), want (false, nil)", changed, err)
+		}
+
+		// Cutoff uses numeric remote_message_id (1700000013000) even when occurred_at_ms is later.
+		marked, err := repo.MarkOutgoingReadBefore(ctx, "acct", "conv-1", 1700000014000)
+		if err != nil || marked != 1 {
+			t.Fatalf("MarkOutgoingReadBefore = (%d, %v), want (1, nil) (m-hist only)", marked, err)
+		}
+		hist, err := repo.GetMessage(ctx, "m-hist")
+		if err != nil || hist.ReceiptStatus != "read" {
+			t.Fatalf("m-hist after MarkOutgoingReadBefore = (%+v, %v), want receipt_status=read", hist, err)
+		}
+	})
+
+	t.Run("pending_peer_receipts survive restart, track multiple actors, reconcile in Outbox.Confirm, and echo merge preserves status", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "pending-receipts.sqlite3")
+		nowMS := messageTestTimeMS
+		now := func() time.Time { return time.UnixMilli(nowMS) }
+		store, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open(): %v", err)
+		}
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-1", "acct")
+		// Seed active peer participant for direct conv so pending receipt verification succeeds on Confirm.
+		mustExec(t, store.db, `
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-1', 'acct', 'phone', '+15551234567', '+15551234567', 'Peer 1', 0, '{}', ?, ?)
+		`, nowMS, nowMS)
+		mustExec(t, store.db, `
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct', 'conv-1', 'id-peer-1', 'member', 'Peer 1', 1)
+		`)
+		repo, err := NewMessageRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		outbox, err := NewOutboxRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository(): %v", err)
+		}
+
+		// Queue outgoing Signal send (EchoExpected=false equivalent: Outbox still leased waiting for Confirm).
+		_, _, err = outbox.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+			OutboxID: "ob-early", AccountID: "acct", ConversationID: "conv-1",
+			Kind: OutboxKindText, IdempotencyKey: "idem-early", PayloadHash: "hash-early",
+			Operation: "send_text", LocalMessageID: "m-early-local", TransportRequestID: "req-early",
+		}, Message{
+			MessageID: "m-early-local", ConversationID: "conv-1", AccountID: "acct",
+			RemoteMessageID: "req-early", Direction: MessageDirectionOutgoing,
+			Body: "early receipt", State: MessageStateActive, OccurredAtMS: nowMS,
+		})
+		if err != nil {
+			t.Fatalf("enqueue early: %v", err)
+		}
+		leases, err := outbox.LeaseDue(ctx, LeaseRequest{Owner: "w", Now: now(), Duration: time.Minute, Limit: 10})
+		if err != nil || len(leases) != 1 {
+			t.Fatalf("LeaseDue: (%+v, %v)", leases, err)
+		}
+		if err := outbox.MarkTransportCalled(ctx, Attempt{OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken}); err != nil {
+			t.Fatalf("MarkTransportCalled: %v", err)
+		}
+
+		// Store two pending receipts from different actors (read + delivered); neither overwrites the other.
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct", RemoteMessageID: "1700000901000", ActorRaw: "+15551234567", ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(read): %v", err)
+		}
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct", RemoteMessageID: "1700000901000", ActorRaw: "+15559998888", ReceiptStatus: "delivered",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(delivered): %v", err)
+		}
+
+		// Simulate process restart before Outbox.Confirm runs.
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+		store2, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen Open(): %v", err)
+		}
+		defer store2.Close()
+		repo2, _ := NewMessageRepository(store2, now)
+		outbox2, _ := NewOutboxRepository(store2, now)
+
+		if err := outbox2.Confirm(ctx, Confirmation{
+			OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken, ResultRemoteID: "1700000901000",
+		}); err != nil {
+			t.Fatalf("Confirm after restart: %v", err)
+		}
+		got, err := repo2.GetMessage(ctx, "m-early-local")
+		if err != nil || got.ReceiptStatus != "read" {
+			t.Fatalf("message after Confirm reconcile = (%+v, %v), want receipt_status=read", got, err)
+		}
+
+		// Outbox echo merge preserves monotonic receipt_status when survivor had "" and duplicate had "read".
+		_, _, err = outbox2.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+			OutboxID: "ob-echo-merge", AccountID: "acct", ConversationID: "conv-1",
+			Kind: OutboxKindText, IdempotencyKey: "idem-echo", PayloadHash: "hash-echo",
+			Operation: "send_text", LocalMessageID: "m-local-dup", TransportRequestID: "req-echo",
+		}, Message{
+			MessageID: "m-local-dup", ConversationID: "conv-1", AccountID: "acct",
+			RemoteMessageID: "req-echo", Direction: MessageDirectionOutgoing,
+			Body: "echo merge", State: MessageStateActive, OccurredAtMS: nowMS + 100,
+		})
+		if err != nil {
+			t.Fatalf("enqueue echo-merge: %v", err)
+		}
+		// Seed collision echo already ingested under remote ID 1700000902000 with receipt_status='read';
+		// Confirm keeps m-local-dup as survivor, deletes m-echo-dup, and preserves 'read' via mergeDuplicateMessage.
+		if err := repo2.ImportMessage(ctx, MessageProjection{Message: Message{
+			MessageID: "m-echo-dup", ConversationID: "conv-1", AccountID: "acct",
+			RemoteMessageID: "1700000902000", Direction: MessageDirectionOutgoing,
+			Body: "echo merge", State: MessageStateActive, ReceiptStatus: "read", OccurredAtMS: nowMS + 100,
+		}}); err != nil {
+			t.Fatalf("ImportMessage(echo-dup): %v", err)
+		}
+		leases2, err := outbox2.LeaseDue(ctx, LeaseRequest{Owner: "w", Now: now(), Duration: time.Minute, Limit: 10})
+		if err != nil || len(leases2) != 1 {
+			t.Fatalf("LeaseDue(echo): (%+v, %v)", leases2, err)
+		}
+		if err := outbox2.MarkTransportCalled(ctx, Attempt{OutboxID: leases2[0].OutboxID, LeaseToken: *leases2[0].LeaseToken}); err != nil {
+			t.Fatalf("MarkTransportCalled(echo): %v", err)
+		}
+		if err := outbox2.Confirm(ctx, Confirmation{
+			OutboxID: leases2[0].OutboxID, LeaseToken: *leases2[0].LeaseToken, ResultRemoteID: "1700000902000",
+		}); err != nil {
+			t.Fatalf("Confirm(echo-merge): %v", err)
+		}
+		if _, err := repo2.GetMessage(ctx, "m-echo-dup"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected merged duplicate m-echo-dup to be deleted, err=%v", err)
+		}
+		survivor, err := repo2.GetMessage(ctx, "m-local-dup")
+		if err != nil || survivor.ReceiptStatus != "read" {
+			t.Fatalf("echo survivor after merge = (%+v, %v), want receipt_status=read", survivor, err)
+		}
+
+		// Non-numeric req_/local: and 'failed' rows must never be promoted by MarkOutgoingReadBefore.
+		for _, m := range []Message{
+			{
+				MessageID: "m-nonnum", ConversationID: "conv-1", AccountID: "acct",
+				RemoteMessageID: "local:deadbeef", Direction: MessageDirectionOutgoing,
+				Body: "non-numeric", State: MessageStateActive, OccurredAtMS: 1,
+			},
+			{
+				MessageID: "m-failed", ConversationID: "conv-1", AccountID: "acct",
+				RemoteMessageID: "1700000900000", Direction: MessageDirectionOutgoing,
+				Body: "failed", State: MessageStateActive, ReceiptStatus: "failed", OccurredAtMS: 1700000900000,
+			},
+		} {
+			if err := repo2.ImportMessage(ctx, MessageProjection{Message: m}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", m.MessageID, err)
+			}
+		}
+		if marked, err := repo2.MarkOutgoingReadBefore(ctx, "acct", "conv-1", 1700000900500); err != nil || marked != 0 {
+			t.Fatalf("MarkOutgoingReadBefore(non-numeric+failed) = (%d, %v), want (0, nil)", marked, err)
+		}
+		failedRow, _ := repo2.GetMessage(ctx, "m-failed")
+		if failedRow.ReceiptStatus != "failed" {
+			t.Fatalf("failed row modified by MarkOutgoingReadBefore: %+v", failedRow)
+		}
+	})
+
+	t.Run("pending cap is scoped per account and actor", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct-1", "signal")
+		seedMessageAccount(t, store, "acct-2", "signal")
+
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct-1", RemoteMessageID: "peer-b-early", ActorRaw: "+15550000002", ReceiptStatus: "delivered",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(peer-b): %v", err)
+		}
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct-2", RemoteMessageID: "acct2-early", ActorRaw: "+15550000001", ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(acct-2): %v", err)
+		}
+		for i := 0; i < maxPendingPeerReceipts+3; i++ {
+			clock.Set(messageTestTimeMS + int64(i+1))
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID: "acct-1", RemoteMessageID: fmt.Sprintf("burst-%04d", i), ActorRaw: "+15550000001", ReceiptStatus: "delivered",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(burst-%d): %v", i, err)
+			}
+		}
+
+		var acct1PeerACount, peerBCount, acct2Count int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE account_id = 'acct-1' AND actor_raw = '+15550000001'`).Scan(&acct1PeerACount); err != nil {
+			t.Fatalf("count acct-1/peer-a: %v", err)
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE account_id = 'acct-1' AND actor_raw = '+15550000002'`).Scan(&peerBCount); err != nil {
+			t.Fatalf("count acct-1/peer-b: %v", err)
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE account_id = 'acct-2'`).Scan(&acct2Count); err != nil {
+			t.Fatalf("count acct-2: %v", err)
+		}
+		if acct1PeerACount != maxPendingPeerReceipts || peerBCount != 1 || acct2Count != 1 {
+			t.Fatalf("pending counts = (acct1PeerA=%d, peerB=%d, acct2=%d), want (%d, 1, 1)", acct1PeerACount, peerBCount, acct2Count, maxPendingPeerReceipts)
+		}
+	})
+
+	t.Run("Confirm commits accepted send even if receipt reconciliation fails", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		outbox, err := NewOutboxRepository(store, clock.Now)
+		if err != nil {
+			t.Fatalf("NewOutboxRepository: %v", err)
+		}
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-1", "acct")
+		_, _, err = outbox.EnqueueOutgoingMessage(ctx, NewOutboxItem{
+			OutboxID: "ob-confirm-err", AccountID: "acct", ConversationID: "conv-1",
+			Kind: OutboxKindText, IdempotencyKey: "idem-ce", PayloadHash: "hash-ce",
+			Operation: "send_text", LocalMessageID: "m-confirm-err", TransportRequestID: "req-ce",
+		}, Message{
+			MessageID: "m-confirm-err", ConversationID: "conv-1", AccountID: "acct",
+			RemoteMessageID: "req-ce", Direction: MessageDirectionOutgoing,
+			Body: "accepted even if pending fails", State: MessageStateActive, OccurredAtMS: messageTestTimeMS,
+		})
+		if err != nil {
+			t.Fatalf("EnqueueOutgoingMessage: %v", err)
+		}
+		leases, err := outbox.LeaseDue(ctx, LeaseRequest{Owner: "w", Now: clock.Now(), Duration: time.Minute, Limit: 10})
+		if err != nil || len(leases) != 1 {
+			t.Fatalf("LeaseDue: (%+v, %v)", leases, err)
+		}
+		if err := outbox.MarkTransportCalled(ctx, Attempt{OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken}); err != nil {
+			t.Fatalf("MarkTransportCalled: %v", err)
+		}
+		// Break pending_peer_receipts so best-effort reconciliation fails after Confirm.
+		if _, err := store.db.ExecContext(ctx, `DROP TABLE pending_peer_receipts`); err != nil {
+			t.Fatalf("DROP TABLE pending_peer_receipts: %v", err)
+		}
+		if err := outbox.Confirm(ctx, Confirmation{
+			OutboxID: leases[0].OutboxID, LeaseToken: *leases[0].LeaseToken, ResultRemoteID: "1700000999999",
+		}); err != nil {
+			t.Fatalf("Confirm unexpectedly failed when pending receipt reconciliation errored: %v", err)
+		}
+		item, err := outbox.FindByID(ctx, leases[0].OutboxID)
+		if err != nil || item.State != OutboxConfirmed || item.ResultRemoteID == nil || *item.ResultRemoteID != "1700000999999" {
+			t.Fatalf("outbox item after Confirm = (%+v, %v), want confirmed with remote ID", item, err)
+		}
+		msg, err := repo.GetMessage(ctx, "m-confirm-err")
+		if err != nil || msg.RemoteMessageID != "1700000999999" {
+			t.Fatalf("local message after Confirm = (%+v, %v), want repointed remote_message_id", msg, err)
+		}
+	})
+
+	t.Run("pending aggregate cap bounds total table size", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+
+		tx, err := store.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO pending_peer_receipts (account_id, remote_message_id, actor_raw, remote_conversation_id, receipt_status, created_at_ms, updated_at_ms)
+			VALUES (?, ?, ?, '', 'delivered', ?, ?)
+		`)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("PrepareContext: %v", err)
+		}
+		for i := 0; i < maxTotalPendingPeerReceipts; i++ {
+			ts := messageTestTimeMS + int64(i+1)
+			actor := fmt.Sprintf("+1555%07d", i/8)
+			remoteID := fmt.Sprintf("bulk-%04d", i)
+			if _, err := stmt.ExecContext(ctx, "acct", remoteID, actor, ts, ts); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				t.Fatalf("seed bulk pending row %d: %v", i, err)
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+
+		clock.Set(messageTestTimeMS + int64(maxTotalPendingPeerReceipts+10))
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct", RemoteMessageID: "newest-over-total", ActorRaw: "+15559990001", ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt: %v", err)
+		}
+
+		var totalCount, oldestPresent, newestPresent int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts`).Scan(&totalCount); err != nil {
+			t.Fatalf("count total pending: %v", err)
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = 'bulk-0000'`).Scan(&oldestPresent); err != nil {
+			t.Fatalf("check oldest evicted: %v", err)
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = 'newest-over-total'`).Scan(&newestPresent); err != nil {
+			t.Fatalf("check newest kept: %v", err)
+		}
+		if totalCount != maxTotalPendingPeerReceipts || oldestPresent != 0 || newestPresent != 1 {
+			t.Fatalf("total=%d oldestPresent=%d newestPresent=%d, want (%d, 0, 1)", totalCount, oldestPresent, newestPresent, maxTotalPendingPeerReceipts)
+		}
+	})
+
+	t.Run("startup DrainPendingPeerReceipts drops rosterless group and applies confirmed sends", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-direct", "acct")
+		mustExec(t, store.db, `
+			INSERT INTO conversations (conversation_id, account_id, remote_conversation_id, kind, title, last_message_at_ms, created_at_ms, updated_at_ms)
+			VALUES ('conv-grp-empty', 'acct', 'signal-group:empty', 'group', 'Empty Grp', 1000, 1000, 1000);
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-startup', 'acct', 'phone', '+15552223333', '+15552223333', 'Peer Startup', 0, '{}', ?, ?);
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct', 'conv-direct', 'id-peer-startup', 'member', 'Peer Startup', 1);
+		`, messageTestTimeMS, messageTestTimeMS)
+
+		for _, m := range []Message{
+			{
+				MessageID: "m-grp-drop", ConversationID: "conv-grp-empty", AccountID: "acct",
+				RemoteMessageID: "1700000950000", Direction: MessageDirectionOutgoing,
+				Body: "grp", State: MessageStateActive, OccurredAtMS: 1700000950000,
+			},
+			{
+				MessageID: "m-startup-drain", ConversationID: "conv-direct", AccountID: "acct",
+				RemoteMessageID: "1700000951000", Direction: MessageDirectionOutgoing,
+				Body: "direct startup", State: MessageStateActive, OccurredAtMS: 1700000951000,
+			},
+		} {
+			if err := repo.ImportMessage(ctx, MessageProjection{Message: m}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", m.MessageID, err)
+			}
+		}
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct", RemoteMessageID: "1700000950000", ActorRaw: "+15552223333", ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(grp): %v", err)
+		}
+		if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+			AccountID: "acct", RemoteMessageID: "1700000951000", ActorRaw: "+15552223333", ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("SavePendingPeerReceipt(direct): %v", err)
+		}
+
+		applied, err := repo.DrainPendingPeerReceipts(ctx)
+		if err != nil || applied != 1 {
+			t.Fatalf("DrainPendingPeerReceipts = (%d, %v), want (1, nil)", applied, err)
+		}
+		grpRow, _ := repo.GetMessage(ctx, "m-grp-drop")
+		directRow, _ := repo.GetMessage(ctx, "m-startup-drain")
+		if grpRow.ReceiptStatus != "" {
+			t.Fatalf("rosterless grp row status = %q, want empty", grpRow.ReceiptStatus)
+		}
+		if directRow.ReceiptStatus != "read" {
+			t.Fatalf("direct startup row status = %q, want read", directRow.ReceiptStatus)
+		}
+		var remaining int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts`).Scan(&remaining); err != nil || remaining != 0 {
+			t.Fatalf("remaining pending rows = (%d, %v), want 0", remaining, err)
+		}
+	})
+
+	t.Run("startup DrainPendingPeerReceipts drains more than one batch cleanly", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv-direct", "acct")
+		mustExec(t, store.db, `
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-batch', 'acct', 'phone', '+15552223333', '+15552223333', 'Peer Batch', 0, '{}', ?, ?);
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct', 'conv-direct', 'id-peer-batch', 'member', 'Peer Batch', 1);
+		`, messageTestTimeMS, messageTestTimeMS)
+
+		const total = drainPendingBatchSize + 45
+		for i := 0; i < total; i++ {
+			remoteID := fmt.Sprintf("1700009%06d", i)
+			if i%3 != 0 {
+				if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+					MessageID:       "m-batch-" + remoteID,
+					ConversationID:  "conv-direct",
+					AccountID:       "acct",
+					RemoteMessageID: remoteID,
+					Direction:       MessageDirectionOutgoing,
+					Body:            "msg " + remoteID,
+					State:           MessageStateActive,
+					OccurredAtMS:    1700009000000 + int64(i),
+				}}); err != nil {
+					t.Fatalf("ImportMessage(%d): %v", i, err)
+				}
+			}
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       "acct",
+				RemoteMessageID: remoteID,
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%d): %v", i, err)
+			}
+		}
+
+		applied, err := repo.DrainPendingPeerReceipts(ctx)
+		wantApplied := total - ((total + 2) / 3)
+		if err != nil || applied != wantApplied {
+			t.Fatalf("DrainPendingPeerReceipts = (%d, %v), want (%d, nil)", applied, err, wantApplied)
+		}
+		var remaining int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts`).Scan(&remaining); err != nil || remaining != total-wantApplied {
+			t.Fatalf("remaining pending rows = (%d, %v), want %d", remaining, err, total-wantApplied)
+		}
+	})
+
+	t.Run("startup DrainPendingPeerReceipts cursor includes account_id on tied timestamps", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct-a", "signal")
+		seedMessageAccount(t, store, "acct-b", "signal")
+		seedMessageConversation(t, store, "conv-a", "acct-a")
+		seedMessageConversation(t, store, "conv-b", "acct-b")
+		mustExec(t, store.db, `
+			INSERT INTO identities (identity_id, account_id, kind, raw_value, canonical_value, display_name, is_self, metadata_json, created_at_ms, updated_at_ms)
+			VALUES ('id-peer-a', 'acct-a', 'phone', '+15552223333', '+15552223333', 'Peer A', 0, '{}', ?, ?),
+			       ('id-peer-b', 'acct-b', 'phone', '+15552223333', '+15552223333', 'Peer B', 0, '{}', ?, ?);
+			INSERT INTO conversation_participants (account_id, conversation_id, identity_id, role, display_name, is_active)
+			VALUES ('acct-a', 'conv-a', 'id-peer-a', 'member', 'Peer A', 1),
+			       ('acct-b', 'conv-b', 'id-peer-b', 'member', 'Peer B', 1);
+		`, messageTestTimeMS, messageTestTimeMS, messageTestTimeMS, messageTestTimeMS)
+
+		// Fill page 1 with (drainPendingBatchSize - 1) earlier rows, then two rows that tie on
+		// created_at_ms, updated_at_ms, remote_message_id, and actor_raw, differing only by account_id.
+		for i := 0; i < drainPendingBatchSize-1; i++ {
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       "acct-a",
+				RemoteMessageID: fmt.Sprintf("1700010%06d", i),
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%d): %v", i, err)
+			}
+		}
+		const tiedRemoteID = "1700019999999"
+		for _, spec := range []struct {
+			acctID string
+			convID string
+			msgID  string
+		}{
+			{"acct-a", "conv-a", "m-tied-a"},
+			{"acct-b", "conv-b", "m-tied-b"},
+		} {
+			if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+				MessageID: spec.msgID, ConversationID: spec.convID, AccountID: spec.acctID,
+				RemoteMessageID: tiedRemoteID, Direction: MessageDirectionOutgoing,
+				Body: "tied", State: MessageStateActive, OccurredAtMS: 1700019999999,
+			}}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", spec.msgID, err)
+			}
+			if err := repo.SavePendingPeerReceipt(ctx, PendingPeerReceipt{
+				AccountID:       spec.acctID,
+				RemoteMessageID: tiedRemoteID,
+				ActorRaw:        "+15552223333",
+				ReceiptStatus:   "read",
+			}); err != nil {
+				t.Fatalf("SavePendingPeerReceipt(%s): %v", spec.acctID, err)
+			}
+		}
+
+		applied, err := repo.DrainPendingPeerReceipts(ctx)
+		if err != nil || applied != 2 {
+			t.Fatalf("DrainPendingPeerReceipts = (%d, %v), want (2, nil)", applied, err)
+		}
+		for _, msgID := range []string{"m-tied-a", "m-tied-b"} {
+			got, err := repo.GetMessage(ctx, msgID)
+			if err != nil || got.ReceiptStatus != "read" {
+				t.Fatalf("%s receipt_status = (%+v, %v), want read", msgID, got, err)
+			}
+		}
+	})
+
+	t.Run("FindOutgoingMessagesByRemoteIDs chunks beyond SQLite variable limit", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv", "acct")
+		for _, spec := range []struct {
+			msgID    string
+			remoteID string
+			ts       int64
+		}{
+			{msgID: "m-chunk-late", remoteID: "chunk-remote-32999", ts: 1700020002000},
+			{msgID: "m-chunk-early", remoteID: "chunk-remote-00001", ts: 1700020001000},
+		} {
+			if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+				MessageID: spec.msgID, ConversationID: "conv", AccountID: "acct",
+				RemoteMessageID: spec.remoteID, Direction: MessageDirectionOutgoing,
+				Body: "chunk", State: MessageStateActive, OccurredAtMS: spec.ts,
+			}}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", spec.msgID, err)
+			}
+		}
+
+		remoteIDs := make([]string, 33000)
+		for i := range remoteIDs {
+			remoteIDs[i] = fmt.Sprintf("chunk-remote-%05d", i)
+		}
+		found, err := repo.FindOutgoingMessagesByRemoteIDs(ctx, "acct", remoteIDs)
+		if err != nil {
+			t.Fatalf("FindOutgoingMessagesByRemoteIDs(33000): %v", err)
+		}
+		if len(found) != 2 || found[0].MessageID != "m-chunk-early" || found[1].MessageID != "m-chunk-late" {
+			t.Fatalf("FindOutgoingMessagesByRemoteIDs(33000) = %+v, want [m-chunk-early, m-chunk-late]", found)
+		}
+	})
 }

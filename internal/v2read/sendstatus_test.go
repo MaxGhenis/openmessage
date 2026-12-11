@@ -187,6 +187,43 @@ func TestV2ReadOutgoingMessageStatusReflectsOutbox(t *testing.T) {
 		t.Fatalf("incoming status = %q, want empty", got)
 	}
 
+	// Delivery and read receipts advance confirmed sends and historical outgoing
+	// rows monotonically without overriding queued or rejected outbox states.
+	if changed, err := messages.UpgradeOutgoingReceiptStatusByMessageID(ctx, "confirmed-msg", "delivered"); err != nil || !changed {
+		t.Fatalf("upgrade confirmed-msg delivered = (%v, %v), want (true, nil)", changed, err)
+	}
+	if got := statusFor(t, "confirmed-msg").Status; got != "delivered" {
+		t.Fatalf("confirmed delivered status = %q, want delivered", got)
+	}
+	if changed, err := messages.UpgradeOutgoingReceiptStatusByMessageID(ctx, "confirmed-msg", "read"); err != nil || !changed {
+		t.Fatalf("upgrade confirmed-msg read = (%v, %v), want (true, nil)", changed, err)
+	}
+	if got := statusFor(t, "confirmed-msg").Status; got != "read" {
+		t.Fatalf("confirmed read status = %q, want read", got)
+	}
+
+	importSourceMessage(t, messages, sqlite.Message{
+		MessageID: "hist-read-msg", ConversationID: "conv", AccountID: "acct",
+		RemoteMessageID: "1700000001111", Direction: sqlite.MessageDirectionOutgoing,
+		Body: "hist", State: sqlite.MessageStateActive, ReceiptStatus: "delivered",
+		OccurredAtMS: sourceTestTimeMS,
+	})
+	if got := statusFor(t, "hist-read-msg").Status; got != "delivered" {
+		t.Fatalf("historical outgoing status = %q, want delivered", got)
+	}
+	// Attempting receipt upgrade on queued/rejected messages refuses without overriding live state.
+	for _, id := range []string{"queued-msg", "rejected-msg"} {
+		if changed, err := messages.UpgradeOutgoingReceiptStatusByMessageID(ctx, id, "read"); err != nil || changed {
+			t.Fatalf("UpgradeOutgoingReceiptStatusByMessageID(%s) = (%v, %v), want (false, nil)", id, changed, err)
+		}
+	}
+	if got := statusFor(t, "queued-msg").Status; got != db.OutgoingSendStatusSending {
+		t.Fatalf("queued status after receipt attempt = %q, want sending", got)
+	}
+	if got := statusFor(t, "rejected-msg").Status; got != db.OutgoingSendStatusFailed {
+		t.Fatalf("rejected status after receipt attempt = %q, want failed", got)
+	}
+
 	// Late ReconcileConfirm on store_failed must keep SentAtMS at the first
 	// confirmation time rather than advancing to the repair timestamp.
 	repairMS := sfUpdatedMS + 20*60*1000

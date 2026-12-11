@@ -35,6 +35,8 @@ CREATE TABLE messages_rebuilt (
     ),
     state               TEXT NOT NULL DEFAULT 'active'
                         CHECK (state IN ('active', 'edited', 'deleted')),
+    receipt_status      TEXT NOT NULL DEFAULT ''
+                        CHECK (receipt_status IN ('', 'delivered', 'read', 'failed')),
     occurred_at_ms      INTEGER NOT NULL CHECK (occurred_at_ms > 0),
     created_at_ms       INTEGER NOT NULL CHECK (created_at_ms > 0),
     updated_at_ms       INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
@@ -49,12 +51,12 @@ CREATE TABLE messages_rebuilt (
 INSERT INTO messages_rebuilt (
     message_id, conversation_id, account_id, remote_message_id,
     sender_identity_id, direction, body, reply_to_remote_id, state,
-    occurred_at_ms, created_at_ms, updated_at_ms
+    receipt_status, occurred_at_ms, created_at_ms, updated_at_ms
 )
 SELECT
     message_id, conversation_id, account_id, remote_message_id,
     sender_identity_id, direction, body, reply_to_remote_id, state,
-    occurred_at_ms, created_at_ms, updated_at_ms
+    receipt_status, occurred_at_ms, created_at_ms, updated_at_ms
 FROM messages;
 
 DROP TABLE messages;
@@ -73,6 +75,10 @@ CREATE UNIQUE INDEX messages_conversation_message_uq
 
 CREATE INDEX messages_account_direction_time_idx
     ON messages(account_id, direction, occurred_at_ms);
+
+CREATE INDEX messages_account_remote_outgoing_idx
+    ON messages(account_id, remote_message_id)
+    WHERE direction = 'outgoing';
 
 CREATE INDEX messages_time_idx
     ON messages(occurred_at_ms, message_id);

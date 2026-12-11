@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -2404,6 +2405,9 @@ func (r *OutboxRepository) Confirm(
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("confirm outbox item %q: commit: %w", confirmation.OutboxID, err)
 	}
+	if localMessageID.Valid {
+		r.reconcilePendingPeerReceiptsBestEffort(ctx, accountID, localMessageID.String, nowMS)
+	}
 	return nil
 }
 
@@ -2434,14 +2438,60 @@ func (r *OutboxRepository) ReconcileConfirm(
 	}
 	defer tx.Rollback()
 
-	outcome, err := r.reconcileConfirmTx(ctx, tx, req)
+	outcome, reconciledMessageID, err := r.reconcileConfirmTx(ctx, tx, req)
 	if err != nil {
 		return "", err
 	}
 	if err := commitReconcile(tx, outcome, req.TransportRequestID); err != nil {
 		return "", err
 	}
+	if reconciledMessageID != "" {
+		r.reconcilePendingPeerReceiptsBestEffort(ctx, req.AccountID, reconciledMessageID, 0)
+	}
 	return outcome, nil
+}
+
+func (r *OutboxRepository) reconcilePendingPeerReceiptsBestEffort(
+	ctx context.Context,
+	accountID, localMessageID string,
+	nowMS int64,
+) {
+	if r == nil || r.store == nil || r.store.db == nil || strings.TrimSpace(localMessageID) == "" {
+		return
+	}
+	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(busyTimeoutMS)*time.Millisecond)
+	defer cancel()
+	if nowMS <= 0 {
+		var err error
+		nowMS, err = r.nowMS("reconcile pending receipts")
+		if err != nil {
+			slog.Default().Warn("sqlite: reconcile pending peer receipts clock error", "account_id", accountID, "message_id", localMessageID, "err", err)
+			return
+		}
+	}
+	tx, err := r.store.db.BeginTx(reconcileCtx, nil)
+	if err != nil {
+		slog.Default().Warn("sqlite: reconcile pending peer receipts begin error", "account_id", accountID, "message_id", localMessageID, "err", err)
+		return
+	}
+	defer tx.Rollback()
+	if _, err := r.store.reconcilePendingPeerReceiptsForMessageTx(reconcileCtx, tx, accountID, localMessageID, nowMS); err != nil {
+		slog.Default().Warn("sqlite: reconcile pending peer receipts failed", "account_id", accountID, "message_id", localMessageID, "err", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Default().Warn("sqlite: reconcile pending peer receipts commit error", "account_id", accountID, "message_id", localMessageID, "err", err)
+	}
+}
+
+func (r *OutboxRepository) reconcilePendingPeerReceiptsBatchBestEffort(
+	ctx context.Context,
+	accountID string,
+	localMessageIDs []string,
+) {
+	for _, id := range localMessageIDs {
+		r.reconcilePendingPeerReceiptsBestEffort(ctx, accountID, id, 0)
+	}
 }
 
 // commitReconcile commits a reconcile that changed durable state. NotFound and
@@ -2462,7 +2512,7 @@ func (r *OutboxRepository) reconcileConfirmTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	req ReconcileRequest,
-) (ReconcileOutcome, error) {
+) (ReconcileOutcome, string, error) {
 	var (
 		outboxID                string
 		state                   OutboxState
@@ -2488,17 +2538,17 @@ func (r *OutboxRepository) reconcileConfirmTx(
 		&localRemoteMessageID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ReconcileOutcomeNotFound, nil
+		return ReconcileOutcomeNotFound, "", nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("reconcile transport result: read correlated outbox item: %w", err)
+		return "", "", fmt.Errorf("reconcile transport result: read correlated outbox item: %w", err)
 	}
 
 	switch state {
 	case OutboxUncertain, OutboxStoreFailed:
 		nowMS, err := r.nowMS("reconcile transport result")
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		confirmedAtMS := req.ConfirmedAtMS
 		if confirmedAtMS <= 0 {
@@ -2518,10 +2568,10 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			  AND state IN ('uncertain', 'store_failed')
 		`, req.ResultRemoteID, confirmedAtMS, nowMS, outboxID)
 		if err != nil {
-			return "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
+			return "", "", fmt.Errorf("reconcile outbox item %q: confirm: %w", outboxID, err)
 		}
 		if err := requireSingleReconcileMutation(result, outboxID); err != nil {
-			return "", err
+			return "", "", err
 		}
 		if localMessageID.Valid &&
 			localRemoteMessageID.Valid &&
@@ -2535,25 +2585,25 @@ func (r *OutboxRepository) reconcileConfirmTx(
 				req.TransportRequestID,
 				req.ResultRemoteID,
 			); err != nil {
-				return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
+				return "", "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
 			}
 		}
-		return ReconcileOutcomeReconciled, nil
+		return ReconcileOutcomeReconciled, localMessageID.String, nil
 
 	case OutboxConfirmed:
 		if persistedResultRemoteID.Valid && persistedResultRemoteID.String == req.ResultRemoteID {
-			return ReconcileOutcomeNoop, nil
+			return ReconcileOutcomeNoop, "", nil
 		}
 		if !localMessageID.Valid ||
 			!localRemoteMessageID.Valid ||
 			localRemoteMessageID.String != req.TransportRequestID ||
 			req.ResultRemoteID == req.TransportRequestID {
-			return ReconcileOutcomeNoop, nil
+			return ReconcileOutcomeNoop, "", nil
 		}
 
 		nowMS, err := r.nowMS("reconcile transport result")
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		result, err := tx.ExecContext(ctx, `
 			UPDATE outbox
@@ -2567,21 +2617,21 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			  AND result_remote_id = transport_request_id
 		`, req.ResultRemoteID, nowMS, outboxID)
 		if err != nil {
-			return "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
+			return "", "", fmt.Errorf("reconcile outbox item %q: enrich: %w", outboxID, err)
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return "", fmt.Errorf(
+			return "", "", fmt.Errorf(
 				"reconcile outbox item %q: read enrich rows affected: %w",
 				outboxID,
 				err,
 			)
 		}
 		if affected == 0 {
-			return ReconcileOutcomeNoop, nil
+			return ReconcileOutcomeNoop, "", nil
 		}
 		if affected != 1 {
-			return "", fmt.Errorf(
+			return "", "", fmt.Errorf(
 				"reconcile outbox item %q: enrich affected %d rows, want 1",
 				outboxID,
 				affected,
@@ -2595,12 +2645,12 @@ func (r *OutboxRepository) reconcileConfirmTx(
 			req.TransportRequestID,
 			req.ResultRemoteID,
 		); err != nil {
-			return "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
+			return "", "", fmt.Errorf("reconcile outbox item %q: %w", outboxID, err)
 		}
-		return ReconcileOutcomeEnriched, nil
+		return ReconcileOutcomeEnriched, localMessageID.String, nil
 
 	default:
-		return ReconcileOutcomeNoop, nil
+		return ReconcileOutcomeNoop, "", nil
 	}
 }
 

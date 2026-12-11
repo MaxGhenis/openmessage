@@ -208,10 +208,8 @@ type repairMessageRow struct {
 	ConversationID, Content string
 }
 
-func readRepairDamageState(t *testing.T, path string) repairDamageState {
+func readRepairDamageStateDB(t *testing.T, database *sql.DB) repairDamageState {
 	t.Helper()
-	database := i01OpenInspector(t, path)
-	defer database.Close()
 	state := repairDamageState{
 		Messages:    map[string]repairMessageRow{},
 		Reactions:   map[[2]string]repairReactionRow{},
@@ -300,10 +298,8 @@ func readRepairDamageState(t *testing.T, path string) repairDamageState {
 // resetRepairDamage clears what a scenario seeds and a repair writes, keeping
 // the account, identities and device. The inspector connection doesn't
 // enforce foreign keys, so each table is cleared explicitly.
-func resetRepairDamage(t *testing.T, path string) {
+func resetRepairDamageDB(t *testing.T, database *sql.DB) {
 	t.Helper()
-	database := openRepairSeeder(t, path)
-	defer database.Close()
 	for _, table := range []string{
 		"outbox_reactions", "outbox_read_receipts", "outbox", "read_cursors", "reactions",
 		"reaction_snapshot_fences", "message_attachments", "messages", "conversation_participants", "conversations",
@@ -327,7 +323,7 @@ func openRepairSeeder(t *testing.T, path string) *sql.DB {
 	return database
 }
 
-func seedRepairDamage(t *testing.T, fixture repairMergeFixture, scenario repairDamageScenario) {
+func seedRepairDamageDB(t *testing.T, database *sql.DB, fixture repairMergeFixture, scenario repairDamageScenario) {
 	t.Helper()
 	harness := fixture.harness
 	before := repairWindowMS - 10_000_000
@@ -359,8 +355,6 @@ func seedRepairDamage(t *testing.T, fixture repairMergeFixture, scenario repairD
 		seed(row, inWindow+int64(index))
 	}
 
-	database := openRepairSeeder(t, harness.path)
-	defer database.Close()
 	exec := func(statement string, arguments ...any) {
 		if _, err := database.Exec(statement, arguments...); err != nil {
 			t.Fatalf("seed (%s): %v", statement, err)
@@ -440,321 +434,353 @@ func seedRepairDamage(t *testing.T, fixture repairMergeFixture, scenario repairD
 //     content is on its survivor and each reactor's state still follows the
 //     original snapshots of every copy either repair merged.
 func TestGoogleIDSpaceRepairInvariantsProperty(t *testing.T) {
-	coverage := map[string]int{}
-	ctx := context.Background()
-	fixture := newRepairMergeFixture(t)
-	harness := fixture.harness
-	property := func(scenario repairDamageScenario) bool {
-		resetRepairDamage(t, harness.path)
-		seedRepairDamage(t, fixture, scenario)
-		before := readRepairDamageState(t, harness.path)
-		windowRows := map[string]bool{}
-		for _, row := range harness.mustListWindowRows(t) {
-			windowRows[row] = true
+	cfg := repairPropertyConfig(t, 200, 40)
+	scenarios := make([]repairDamageScenario, cfg.MaxCount)
+	typ := reflect.TypeOf(repairDamageScenario{})
+	for i := range scenarios {
+		val, ok := quick.Value(typ, cfg.Rand)
+		if !ok {
+			t.Fatal("quick.Value(repairDamageScenario) failed")
 		}
-		options := IDSpaceRepairOptions{AccountID: i01AccountID, SinceMS: repairWindowMS, Now: func() time.Time { return i01TestTime }}
-		report, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
-		if err != nil {
-			t.Errorf("scenario %+v: plan: %v", scenario, err)
-			return false
-		}
-		// The repair runs after every snapshot was written, as a real one
-		// does. A tombstone stamped with the repair's time would then
-		// outrank every stored reaction.
-		appliedAt := i01TestTime.Add(time.Hour)
-		if err := ApplyGoogleIDSpaceRepair(ctx, harness.store, report, appliedAt); err != nil {
-			t.Errorf("scenario %+v: apply: %v\nplan %+v", scenario, err, report.Steps)
-			return false
-		}
-		after := readRepairDamageState(t, harness.path)
-		fixture.assertForeignKeysClean(t)
-		fail := func(format string, arguments ...any) bool {
-			t.Errorf("scenario %+v: %s\nsteps %+v", scenario, fmt.Sprintf(format, arguments...), report.Steps)
-			return false
-		}
-
-		survivorOf := map[string]string{}
-		for _, step := range report.Steps {
-			if step.Op != "delete" {
-				continue
-			}
-			survivorOf[step.MessageID] = step.SurvivorMessageID
-			coverage["delete"]++
-			// "duplicate of <id>..." names the row the planner matched; the
-			// step's survivor differs when that row is itself deleted.
-			if fields := strings.Fields(step.Reason); len(fields) > 2 && fields[2] != "content" &&
-				strings.TrimSuffix(fields[2], ",") != step.SurvivorMessageID {
-				coverage["delete through a survivor chain"]++
-			}
-			if strings.Contains(step.Reason, "same remote id") {
-				coverage["remote id taken: same content"]++
-			}
-			if before.Messages[step.MessageID].ConversationID != before.Messages[step.SurvivorMessageID].ConversationID {
-				coverage["delete across conversations"]++
-			}
-		}
-		for _, group := range report.Groups {
-			if strings.Contains(group.Detail, "for other content") {
-				coverage["remote id taken: other content"]++
-			}
-		}
-		root := func(messageID string) string {
-			if survivor, deleted := survivorOf[messageID]; deleted {
-				return survivor
-			}
-			return messageID
-		}
-
-		for messageID, row := range before.Messages {
-			survivor, deleted := survivorOf[messageID]
-			kept, exists := after.Messages[messageID]
-			switch {
-			case deleted && exists:
-				return fail("deleted message %s still exists", messageID)
-			case deleted:
-				if _, alsoDeleted := survivorOf[survivor]; alsoDeleted {
-					return fail("survivor %s of %s is itself deleted", survivor, messageID)
-				}
-				if after.Messages[survivor].Content != row.Content {
-					return fail("survivor %s holds %q, deleted %s held %q", survivor, after.Messages[survivor].Content, messageID, row.Content)
-				}
-			case !exists:
-				return fail("message %s vanished without a delete step", messageID)
-			case kept.Content != row.Content:
-				return fail("message %s content changed %q -> %q", messageID, row.Content, kept.Content)
-			}
-		}
-		if len(after.Messages) != len(before.Messages)-len(survivorOf) {
-			return fail("messages %d -> %d with %d deletes", len(before.Messages), len(after.Messages), len(survivorOf))
-		}
-
-		if len(after.Intents) != len(before.Intents) {
-			return fail("intents %d -> %d", len(before.Intents), len(after.Intents))
-		}
-		for outboxID, intent := range before.Intents {
-			got := after.Intents[outboxID]
-			if got[0] != root(intent[0]) || got[1] != after.Messages[got[0]].ConversationID {
-				return fail("intent %s = %v, want target %s in its conversation", outboxID, got, root(intent[0]))
-			}
-			if got[1] != intent[1] {
-				coverage["intent changed conversation"]++
-			}
-			if root(intent[0]) != intent[0] {
-				coverage["intent on a deleted duplicate"]++
-			}
-		}
-
-		// Reactions and fences, from the copies' original snapshot rows: a
-		// group is a root and the copies merged into it, and F its largest
-		// fence. Each reactor keeps the group's row with the largest
-		// (source_seq_ms, occurred_at_ms), whatever order the copies merged
-		// in. A reactor still active below F is tombstoned at F, since no
-		// snapshot at F listed it. One a snapshot at F lists stays active,
-		// unless another copy holds a tombstone for it written later at F.
-		wantFences := map[string]int64{}
-		for message, seq := range before.Fences {
-			wantFences[root(message)] = max(wantFences[root(message)], seq)
-		}
-		merged := map[string]bool{}
-		for _, survivor := range survivorOf {
-			merged[survivor] = true
-		}
-		wantReactions := map[[2]string]repairReactionRow{}
-		for key, row := range before.Reactions {
-			grouped := [2]string{root(key[0]), key[1]}
-			best, seen := wantReactions[grouped]
-			if seen {
-				coverage["reaction groups merged"]++
-			}
-			if !seen || row.SourceSeqMS > best.SourceSeqMS ||
-				(row.SourceSeqMS == best.SourceSeqMS && row.OccurredAtMS > best.OccurredAtMS) {
-				wantReactions[grouped] = row
-			}
-		}
-		for grouped, row := range wantReactions {
-			if fence := wantFences[grouped[0]]; merged[grouped[0]] && row.State == "active" && row.SourceSeqMS < fence {
-				// The merge infers this removal; it stamps the earliest time.
-				row.State, row.OccurredAtMS, row.SourceSeqMS = "removed", 1, fence
-				coverage["reaction tombstoned below the largest fence"]++
-			} else if merged[grouped[0]] && row.State == "active" {
-				coverage["reaction active at the largest fence"]++
-			}
-			row.ConversationID = after.Messages[grouped[0]].ConversationID
-			wantReactions[grouped] = row
-		}
-		if !reflect.DeepEqual(after.Reactions, wantReactions) {
-			return fail("reactions\n got %v\nwant %v", after.Reactions, wantReactions)
-		}
-		if !reflect.DeepEqual(after.Fences, wantFences) {
-			return fail("fences\n got %v\nwant %v", after.Fences, wantFences)
-		}
-		wantAttachments := map[string]string{}
-		for message, attachmentState := range before.Attachments {
-			if wantAttachments[root(message)] != "downloaded" {
-				wantAttachments[root(message)] = attachmentState
-			}
-		}
-		if !reflect.DeepEqual(after.Attachments, wantAttachments) {
-			return fail("attachments\n got %v\nwant %v", after.Attachments, wantAttachments)
-		}
-		wantCursors := map[[2]string]string{}
-		for key, message := range before.Cursors {
-			if message == "" {
-				// A cursor naming no message goes with its thread when a
-				// repair drops the emptied thread.
-				if after.Threads[key[1]] {
-					wantCursors[key] = ""
-				} else {
-					coverage["empty cursor dropped with its thread"]++
-				}
-				continue
-			}
-			wantCursors[key] = root(message)
-			if root(message) != message {
-				coverage["cursor on a deleted duplicate"]++
-			}
-		}
-		if !reflect.DeepEqual(after.Cursors, wantCursors) {
-			return fail("cursors\n got %v\nwant %v", after.Cursors, wantCursors)
-		}
-		if !reflect.DeepEqual(after.Sends, before.Sends) {
-			return fail("sends changed\n got %v\nwant %v", after.Sends, before.Sends)
-		}
-		for outboxID, send := range after.Sends {
-			if !repairOpenSendStates[sqlite.OutboxState(send[2])] {
-				continue
-			}
-			coverage["open send"]++
-			if row, kept := after.Messages[send[0]]; !kept || row.ConversationID != send[1] {
-				return fail("open send %s lost its local message %s in %s", outboxID, send[0], send[1])
-			}
-		}
-
-		again, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
-		if err != nil {
-			return fail("second plan: %v", err)
-		}
-		// Duplicates are merged on the first pass: no conversation still
-		// holds two copies of a window row's content, unless an unfinished
-		// send pins one of them.
-		pinned := map[string]bool{}
-		for _, send := range before.Sends {
-			if repairOpenSendStates[sqlite.OutboxState(send[2])] {
-				pinned[send[0]] = true
-			}
-		}
-		copies := map[[2]string]string{}
-		for messageID, row := range after.Messages {
-			key := [2]string{row.ConversationID, row.Content}
-			if strings.HasSuffix(row.Content, "|") || pinned[messageID] {
-				continue // the repair never matches a blank body on content
-			}
-			if other, seen := copies[key]; seen && (windowRows[messageID] || windowRows[other]) {
-				return fail("conversation %s still holds %s and %s with content %q", row.ConversationID, other, messageID, row.Content)
-			}
-			copies[key] = messageID
-		}
-		// A row left in place (a cursor names it, or the target holds its
-		// remote id) can leave its thread with senders that disagree, so the
-		// next plan may route the thread again. Otherwise it finds nothing.
-		leftInPlace := false
-		for _, group := range report.Groups {
-			leftInPlace = leftInPlace || strings.Contains(group.Detail, "left message")
-		}
-		if !leftInPlace && again.Moves+again.Deletes+again.Rebinds+again.Mints+again.Drops != 0 {
-			return fail("second plan is not a no-op: %+v", again.Steps)
-		}
-		coverage["plan applied"]++
-
-		// A later repair, once nothing pins a row any more: the devices read
-		// on and the sends finish. Copies the first repair had to leave are
-		// merged now, into survivors that may carry tombstones the first
-		// repair inferred. A reactor's state must still follow the original
-		// snapshots of every copy merged by either repair.
-		seeder := openRepairSeeder(t, harness.path)
-		for _, statement := range []string{
-			`DELETE FROM read_cursors`,
-			`UPDATE outbox SET state = 'confirmed' WHERE local_message_id IS NOT NULL`,
-		} {
-			if _, err := seeder.Exec(statement); err != nil {
-				_ = seeder.Close()
-				t.Fatalf("unpin rows (%s): %v", statement, err)
-			}
-		}
-		if err := seeder.Close(); err != nil {
-			t.Fatalf("close seeder: %v", err)
-		}
-		later, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
-		if err != nil {
-			return fail("later plan: %v", err)
-		}
-		if err := ApplyGoogleIDSpaceRepair(ctx, harness.store, later, appliedAt.Add(time.Hour)); err != nil {
-			return fail("later apply: %v\nlater steps %+v", err, later.Steps)
-		}
-		final := readRepairDamageState(t, harness.path)
-		fixture.assertForeignKeysClean(t)
-		laterSurvivorOf := map[string]string{}
-		for _, step := range later.Steps {
-			if step.Op == "delete" {
-				laterSurvivorOf[step.MessageID] = step.SurvivorMessageID
-				coverage["later repair delete"]++
-			}
-		}
-		finalRoot := func(messageID string) string {
-			messageID = root(messageID)
-			if survivor, deleted := laterSurvivorOf[messageID]; deleted {
-				return survivor
-			}
-			return messageID
-		}
-		for messageID, row := range before.Messages {
-			if kept, exists := final.Messages[finalRoot(messageID)]; !exists || kept.Content != row.Content {
-				return fail("after the later repair, %s's content %q is not on its survivor %s", messageID, row.Content, finalRoot(messageID))
-			}
-		}
-		finalFence := map[string]int64{}
-		for message, seq := range before.Fences {
-			finalFence[finalRoot(message)] = max(finalFence[finalRoot(message)], seq)
-		}
-		mergedByEither := map[string]bool{}
-		for message := range before.Messages {
-			if finalRoot(message) != message {
-				mergedByEither[finalRoot(message)] = true
-			}
-		}
-		best := map[[2]string]repairReactionRow{}
-		for key, row := range before.Reactions {
-			grouped := [2]string{finalRoot(key[0]), key[1]}
-			if current, seen := best[grouped]; !seen || row.SourceSeqMS > current.SourceSeqMS ||
-				(row.SourceSeqMS == current.SourceSeqMS && row.OccurredAtMS > current.OccurredAtMS) {
-				best[grouped] = row
-			}
-		}
-		if len(final.Reactions) != len(best) {
-			return fail("after the later repair, reactions = %v, want one per group in %v", final.Reactions, best)
-		}
-		for grouped, row := range best {
-			got := final.Reactions[grouped]
-			wantActive := row.State == "active" && !(mergedByEither[grouped[0]] && row.SourceSeqMS < finalFence[grouped[0]])
-			switch {
-			case wantActive && (got.State != "active" || got.SourceSeqMS != row.SourceSeqMS || got.OccurredAtMS != row.OccurredAtMS):
-				return fail("after the later repair, reaction %v = %+v, want the active row %+v", grouped, got, row)
-			case !wantActive && got.State != "removed":
-				return fail("after the later repair, reaction %v = %+v, want it removed", grouped, got)
-			case got.ConversationID != final.Messages[grouped[0]].ConversationID:
-				return fail("after the later repair, reaction %v is in %s, not its message's conversation", grouped, got.ConversationID)
-			}
-			if wantActive && mergedByEither[grouped[0]] {
-				coverage["reaction active after both repairs"]++
-			}
-		}
-		if !reflect.DeepEqual(final.Fences, finalFence) {
-			return fail("after the later repair, fences\n got %v\nwant %v", final.Fences, finalFence)
-		}
-		return true
+		scenarios[i] = val.Interface().(repairDamageScenario)
 	}
-	if err := quick.Check(property, repairPropertyConfig(t, 200, 40)); err != nil {
-		t.Fatal(err)
+	const shards = 4
+	shardCoverages := make([]map[string]int, shards)
+	t.Run("shards", func(t *testing.T) {
+		for shard := 0; shard < shards; shard++ {
+			shard := shard
+			t.Run(fmt.Sprintf("shard-%d", shard), func(t *testing.T) {
+				t.Parallel()
+				cov := map[string]int{}
+				shardCoverages[shard] = cov
+				ctx := context.Background()
+				fixture := newRepairMergeFixture(t)
+				harness := fixture.harness
+				seeder := openRepairSeeder(t, harness.path)
+				seeder.SetMaxOpenConns(1)
+				t.Cleanup(func() { _ = seeder.Close() })
+				inspector := i01OpenInspector(t, harness.path)
+				inspector.SetMaxOpenConns(1)
+				t.Cleanup(func() { _ = inspector.Close() })
+
+				runScenario := func(scenario repairDamageScenario) bool {
+					coverage := cov
+					resetRepairDamageDB(t, seeder)
+					seedRepairDamageDB(t, seeder, fixture, scenario)
+					before := readRepairDamageStateDB(t, inspector)
+					windowRows := map[string]bool{}
+					for _, row := range harness.mustListWindowRows(t) {
+						windowRows[row] = true
+					}
+					options := IDSpaceRepairOptions{AccountID: i01AccountID, SinceMS: repairWindowMS, Now: func() time.Time { return i01TestTime }}
+					report, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
+					if err != nil {
+						t.Errorf("scenario %+v: plan: %v", scenario, err)
+						return false
+					}
+					// The repair runs after every snapshot was written, as a real one
+					// does. A tombstone stamped with the repair's time would then
+					// outrank every stored reaction.
+					appliedAt := i01TestTime.Add(time.Hour)
+					if err := ApplyGoogleIDSpaceRepair(ctx, harness.store, report, appliedAt); err != nil {
+						t.Errorf("scenario %+v: apply: %v\nplan %+v", scenario, err, report.Steps)
+						return false
+					}
+					after := readRepairDamageStateDB(t, inspector)
+					fixture.assertForeignKeysClean(t)
+					fail := func(format string, arguments ...any) bool {
+						t.Errorf("scenario %+v: %s\nsteps %+v", scenario, fmt.Sprintf(format, arguments...), report.Steps)
+						return false
+					}
+
+					survivorOf := map[string]string{}
+					for _, step := range report.Steps {
+						if step.Op != "delete" {
+							continue
+						}
+						survivorOf[step.MessageID] = step.SurvivorMessageID
+						coverage["delete"]++
+						// "duplicate of <id>..." names the row the planner matched; the
+						// step's survivor differs when that row is itself deleted.
+						if fields := strings.Fields(step.Reason); len(fields) > 2 && fields[2] != "content" &&
+							strings.TrimSuffix(fields[2], ",") != step.SurvivorMessageID {
+							coverage["delete through a survivor chain"]++
+						}
+						if strings.Contains(step.Reason, "same remote id") {
+							coverage["remote id taken: same content"]++
+						}
+						if before.Messages[step.MessageID].ConversationID != before.Messages[step.SurvivorMessageID].ConversationID {
+							coverage["delete across conversations"]++
+						}
+					}
+					for _, group := range report.Groups {
+						if strings.Contains(group.Detail, "for other content") {
+							coverage["remote id taken: other content"]++
+						}
+					}
+					root := func(messageID string) string {
+						if survivor, deleted := survivorOf[messageID]; deleted {
+							return survivor
+						}
+						return messageID
+					}
+
+					for messageID, row := range before.Messages {
+						survivor, deleted := survivorOf[messageID]
+						kept, exists := after.Messages[messageID]
+						switch {
+						case deleted && exists:
+							return fail("deleted message %s still exists", messageID)
+						case deleted:
+							if _, alsoDeleted := survivorOf[survivor]; alsoDeleted {
+								return fail("survivor %s of %s is itself deleted", survivor, messageID)
+							}
+							if after.Messages[survivor].Content != row.Content {
+								return fail("survivor %s holds %q, deleted %s held %q", survivor, after.Messages[survivor].Content, messageID, row.Content)
+							}
+						case !exists:
+							return fail("message %s vanished without a delete step", messageID)
+						case kept.Content != row.Content:
+							return fail("message %s content changed %q -> %q", messageID, row.Content, kept.Content)
+						}
+					}
+					if len(after.Messages) != len(before.Messages)-len(survivorOf) {
+						return fail("messages %d -> %d with %d deletes", len(before.Messages), len(after.Messages), len(survivorOf))
+					}
+
+					if len(after.Intents) != len(before.Intents) {
+						return fail("intents %d -> %d", len(before.Intents), len(after.Intents))
+					}
+					for outboxID, intent := range before.Intents {
+						got := after.Intents[outboxID]
+						if got[0] != root(intent[0]) || got[1] != after.Messages[got[0]].ConversationID {
+							return fail("intent %s = %v, want target %s in its conversation", outboxID, got, root(intent[0]))
+						}
+						if got[1] != intent[1] {
+							coverage["intent changed conversation"]++
+						}
+						if root(intent[0]) != intent[0] {
+							coverage["intent on a deleted duplicate"]++
+						}
+					}
+
+					// Reactions and fences, from the copies' original snapshot rows: a
+					// group is a root and the copies merged into it, and F its largest
+					// fence. Each reactor keeps the group's row with the largest
+					// (source_seq_ms, occurred_at_ms), whatever order the copies merged
+					// in. A reactor still active below F is tombstoned at F, since no
+					// snapshot at F listed it. One a snapshot at F lists stays active,
+					// unless another copy holds a tombstone for it written later at F.
+					wantFences := map[string]int64{}
+					for message, seq := range before.Fences {
+						wantFences[root(message)] = max(wantFences[root(message)], seq)
+					}
+					merged := map[string]bool{}
+					for _, survivor := range survivorOf {
+						merged[survivor] = true
+					}
+					wantReactions := map[[2]string]repairReactionRow{}
+					for key, row := range before.Reactions {
+						grouped := [2]string{root(key[0]), key[1]}
+						best, seen := wantReactions[grouped]
+						if seen {
+							coverage["reaction groups merged"]++
+						}
+						if !seen || row.SourceSeqMS > best.SourceSeqMS ||
+							(row.SourceSeqMS == best.SourceSeqMS && row.OccurredAtMS > best.OccurredAtMS) {
+							wantReactions[grouped] = row
+						}
+					}
+					for grouped, row := range wantReactions {
+						if fence := wantFences[grouped[0]]; merged[grouped[0]] && row.State == "active" && row.SourceSeqMS < fence {
+							// The merge infers this removal; it stamps the earliest time.
+							row.State, row.OccurredAtMS, row.SourceSeqMS = "removed", 1, fence
+							coverage["reaction tombstoned below the largest fence"]++
+						} else if merged[grouped[0]] && row.State == "active" {
+							coverage["reaction active at the largest fence"]++
+						}
+						row.ConversationID = after.Messages[grouped[0]].ConversationID
+						wantReactions[grouped] = row
+					}
+					if !reflect.DeepEqual(after.Reactions, wantReactions) {
+						return fail("reactions\n got %v\nwant %v", after.Reactions, wantReactions)
+					}
+					if !reflect.DeepEqual(after.Fences, wantFences) {
+						return fail("fences\n got %v\nwant %v", after.Fences, wantFences)
+					}
+					wantAttachments := map[string]string{}
+					for message, attachmentState := range before.Attachments {
+						if wantAttachments[root(message)] != "downloaded" {
+							wantAttachments[root(message)] = attachmentState
+						}
+					}
+					if !reflect.DeepEqual(after.Attachments, wantAttachments) {
+						return fail("attachments\n got %v\nwant %v", after.Attachments, wantAttachments)
+					}
+					wantCursors := map[[2]string]string{}
+					for key, message := range before.Cursors {
+						if message == "" {
+							// A cursor naming no message goes with its thread when a
+							// repair drops the emptied thread.
+							if after.Threads[key[1]] {
+								wantCursors[key] = ""
+							} else {
+								coverage["empty cursor dropped with its thread"]++
+							}
+							continue
+						}
+						wantCursors[key] = root(message)
+						if root(message) != message {
+							coverage["cursor on a deleted duplicate"]++
+						}
+					}
+					if !reflect.DeepEqual(after.Cursors, wantCursors) {
+						return fail("cursors\n got %v\nwant %v", after.Cursors, wantCursors)
+					}
+					if !reflect.DeepEqual(after.Sends, before.Sends) {
+						return fail("sends changed\n got %v\nwant %v", after.Sends, before.Sends)
+					}
+					for outboxID, send := range after.Sends {
+						if !repairOpenSendStates[sqlite.OutboxState(send[2])] {
+							continue
+						}
+						coverage["open send"]++
+						if row, kept := after.Messages[send[0]]; !kept || row.ConversationID != send[1] {
+							return fail("open send %s lost its local message %s in %s", outboxID, send[0], send[1])
+						}
+					}
+
+					again, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
+					if err != nil {
+						return fail("second plan: %v", err)
+					}
+					// Duplicates are merged on the first pass: no conversation still
+					// holds two copies of a window row's content, unless an unfinished
+					// send pins one of them.
+					pinned := map[string]bool{}
+					for _, send := range before.Sends {
+						if repairOpenSendStates[sqlite.OutboxState(send[2])] {
+							pinned[send[0]] = true
+						}
+					}
+					copies := map[[2]string]string{}
+					for messageID, row := range after.Messages {
+						key := [2]string{row.ConversationID, row.Content}
+						if strings.HasSuffix(row.Content, "|") || pinned[messageID] {
+							continue // the repair never matches a blank body on content
+						}
+						if other, seen := copies[key]; seen && (windowRows[messageID] || windowRows[other]) {
+							return fail("conversation %s still holds %s and %s with content %q", row.ConversationID, other, messageID, row.Content)
+						}
+						copies[key] = messageID
+					}
+					// A row left in place (a cursor names it, or the target holds its
+					// remote id) can leave its thread with senders that disagree, so the
+					// next plan may route the thread again. Otherwise it finds nothing.
+					leftInPlace := false
+					for _, group := range report.Groups {
+						leftInPlace = leftInPlace || strings.Contains(group.Detail, "left message")
+					}
+					if !leftInPlace && again.Moves+again.Deletes+again.Rebinds+again.Mints+again.Drops != 0 {
+						return fail("second plan is not a no-op: %+v", again.Steps)
+					}
+					coverage["plan applied"]++
+
+					// A later repair, once nothing pins a row any more: the devices read
+					// on and the sends finish. Copies the first repair had to leave are
+					// merged now, into survivors that may carry tombstones the first
+					// repair inferred. A reactor's state must still follow the original
+					// snapshots of every copy merged by either repair.
+					for _, statement := range []string{
+						`DELETE FROM read_cursors`,
+						`UPDATE outbox SET state = 'confirmed' WHERE local_message_id IS NOT NULL`,
+					} {
+						if _, err := seeder.Exec(statement); err != nil {
+							t.Fatalf("unpin rows (%s): %v", statement, err)
+						}
+					}
+					later, err := PlanGoogleIDSpaceRepair(ctx, harness.store, harness.messages, options)
+					if err != nil {
+						return fail("later plan: %v", err)
+					}
+					if err := ApplyGoogleIDSpaceRepair(ctx, harness.store, later, appliedAt.Add(time.Hour)); err != nil {
+						return fail("later apply: %v\nlater steps %+v", err, later.Steps)
+					}
+					final := readRepairDamageStateDB(t, inspector)
+					fixture.assertForeignKeysClean(t)
+					laterSurvivorOf := map[string]string{}
+					for _, step := range later.Steps {
+						if step.Op == "delete" {
+							laterSurvivorOf[step.MessageID] = step.SurvivorMessageID
+							coverage["later repair delete"]++
+						}
+					}
+					finalRoot := func(messageID string) string {
+						messageID = root(messageID)
+						if survivor, deleted := laterSurvivorOf[messageID]; deleted {
+							return survivor
+						}
+						return messageID
+					}
+					for messageID, row := range before.Messages {
+						if kept, exists := final.Messages[finalRoot(messageID)]; !exists || kept.Content != row.Content {
+							return fail("after the later repair, %s's content %q is not on its survivor %s", messageID, row.Content, finalRoot(messageID))
+						}
+					}
+					finalFence := map[string]int64{}
+					for message, seq := range before.Fences {
+						finalFence[finalRoot(message)] = max(finalFence[finalRoot(message)], seq)
+					}
+					mergedByEither := map[string]bool{}
+					for message := range before.Messages {
+						if finalRoot(message) != message {
+							mergedByEither[finalRoot(message)] = true
+						}
+					}
+					best := map[[2]string]repairReactionRow{}
+					for key, row := range before.Reactions {
+						grouped := [2]string{finalRoot(key[0]), key[1]}
+						if current, seen := best[grouped]; !seen || row.SourceSeqMS > current.SourceSeqMS ||
+							(row.SourceSeqMS == current.SourceSeqMS && row.OccurredAtMS > current.OccurredAtMS) {
+							best[grouped] = row
+						}
+					}
+					if len(final.Reactions) != len(best) {
+						return fail("after the later repair, reactions = %v, want one per group in %v", final.Reactions, best)
+					}
+					for grouped, row := range best {
+						got := final.Reactions[grouped]
+						wantActive := row.State == "active" && !(mergedByEither[grouped[0]] && row.SourceSeqMS < finalFence[grouped[0]])
+						switch {
+						case wantActive && (got.State != "active" || got.SourceSeqMS != row.SourceSeqMS || got.OccurredAtMS != row.OccurredAtMS):
+							return fail("after the later repair, reaction %v = %+v, want the active row %+v", grouped, got, row)
+						case !wantActive && got.State != "removed":
+							return fail("after the later repair, reaction %v = %+v, want it removed", grouped, got)
+						case got.ConversationID != final.Messages[grouped[0]].ConversationID:
+							return fail("after the later repair, reaction %v is in %s, not its message's conversation", grouped, got.ConversationID)
+						}
+						if wantActive && mergedByEither[grouped[0]] {
+							coverage["reaction active after both repairs"]++
+						}
+					}
+					if !reflect.DeepEqual(final.Fences, finalFence) {
+						return fail("after the later repair, fences\n got %v\nwant %v", final.Fences, finalFence)
+					}
+					return true
+				}
+				for i := shard; i < len(scenarios); i += shards {
+					if !runScenario(scenarios[i]) {
+						t.Fatalf("case %d failed", i)
+					}
+				}
+			})
+		}
+	})
+	coverage := map[string]int{}
+	for _, cov := range shardCoverages {
+		for k, v := range cov {
+			coverage[k] += v
+		}
 	}
 	t.Logf("coverage: %v", coverage)
 	for _, name := range []string{

@@ -207,7 +207,16 @@ func signalDedupeKey(line []byte) string {
 			// Dedupe deliberately uses the raw envelope address. Contact resolution
 			// can drift between live delivery and WAL recovery; the raw key absorbs
 			// an exact replay before that drift can mint a divergent projection.
-			return "env:" + source + ":" + strconv.FormatInt(envelope.Timestamp, 10)
+			key := "env:" + source + ":" + strconv.FormatInt(envelope.Timestamp, 10)
+			if envelope.ReceiptMessage != nil &&
+				envelope.DataMessage == nil &&
+				envelope.EditMessage == nil &&
+				(envelope.SyncMessage == nil || envelope.SyncMessage.SentMessage == nil) {
+				if status, ok := envelope.ReceiptMessage.NormalizedStatus(); ok {
+					return key + ":receipt:" + status
+				}
+			}
+			return key
 		}
 	}
 	sum := sha256.Sum256(line)
@@ -287,7 +296,103 @@ func (d *SignalDecoder) Decode(
 			events = append(events, *event)
 		}
 	}
+	if env.ReceiptMessage != nil {
+		if event := decodeSignalReceipt(account, &env, source, record.ReceivedAt); event != nil {
+			events = append(events, *event)
+		}
+	}
 	return events, nil
+}
+
+func decodeSignalReceipt(
+	account string,
+	env *signallive.Envelope,
+	source string,
+	receivedAt time.Time,
+) *bridge.Event {
+	if env == nil || env.ReceiptMessage == nil {
+		return nil
+	}
+	status, ok := env.ReceiptMessage.NormalizedStatus()
+	if !ok {
+		return nil
+	}
+	timestamps := env.ReceiptMessage.ValidTimestamps()
+	if len(timestamps) == 0 {
+		return nil
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil
+	}
+	occurredMS := env.ReceiptMessage.OccurredAtMS()
+	if occurredMS <= 0 {
+		occurredMS = env.Timestamp
+	}
+	var occurredAt time.Time
+	if occurredMS > 0 {
+		occurredAt = time.UnixMilli(occurredMS)
+	} else if !receivedAt.IsZero() && receivedAt.UnixMilli() > 0 {
+		occurredAt = receivedAt
+	} else {
+		return nil
+	}
+	messageIDs := make([]string, 0, len(timestamps))
+	for _, ts := range timestamps {
+		messageIDs = append(messageIDs, strconv.FormatInt(ts, 10))
+	}
+	isSelf := signallive.AddressesMatch(source, account)
+	return &bridge.Event{
+		Kind: bridge.EventReceipt,
+		Receipt: &bridge.ReceiptEvent{
+			RemoteConversationID: signallive.SignalConversationID(source, ""),
+			RemoteMessageIDs:     messageIDs,
+			Actor: bridge.IdentityRef{
+				Raw:    source,
+				Name:   strings.TrimSpace(env.SourceName),
+				IsSelf: isSelf,
+			},
+			Status:     status,
+			OccurredAt: occurredAt,
+		},
+	}
+}
+
+func signalQuoteFields(account, conversationID string, quote interface {
+	TargetTimestamp() int64
+	AuthorCandidates() []string
+}) (string, int64) {
+	replyToRemoteID := signalQuoteReplyRemoteID(account, conversationID, quote)
+	if replyToRemoteID != "" || quote == nil {
+		return replyToRemoteID, 0
+	}
+	if quoteTS := quote.TargetTimestamp(); quoteTS > 0 && len(quote.AuthorCandidates()) == 0 {
+		return "", quoteTS
+	}
+	return "", 0
+}
+
+func signalQuoteReplyRemoteID(account, conversationID string, quote interface {
+	TargetTimestamp() int64
+	AuthorCandidates() []string
+}) string {
+	if quote == nil {
+		return ""
+	}
+	quoteTS := quote.TargetTimestamp()
+	if quoteTS <= 0 {
+		return ""
+	}
+	candidates := quote.AuthorCandidates()
+	if len(candidates) == 0 {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if signallive.AddressesMatch(candidate, account) {
+			return strconv.FormatInt(quoteTS, 10)
+		}
+	}
+	return v2keys.SignalIncomingSourceID(conversationID, candidates[0], quoteTS)
 }
 
 func decodeSignalData(
@@ -327,6 +432,7 @@ func decodeSignalData(
 	if err != nil {
 		return nil, err
 	}
+	replyToRemoteID, quoteTimestampMS := signalQuoteFields(account, conversationID, message.Quote)
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
@@ -336,10 +442,12 @@ func decodeSignalData(
 				Raw:  source,
 				Name: strings.TrimSpace(env.SourceName),
 			},
-			Direction:   "incoming",
-			Body:        message.DisplayBody(),
-			Attachments: attachments,
-			OccurredAt:  time.UnixMilli(timestamp),
+			Direction:        "incoming",
+			Body:             message.DisplayBody(),
+			ReplyToRemoteID:  replyToRemoteID,
+			QuoteTimestampMS: quoteTimestampMS,
+			Attachments:      attachments,
+			OccurredAt:       time.UnixMilli(timestamp),
 		},
 	}, nil
 }
@@ -425,6 +533,7 @@ func decodeSignalSent(
 	if err != nil {
 		return nil, err
 	}
+	replyToRemoteID, quoteTimestampMS := signalQuoteFields(account, conversationID, sent.Quote)
 	return &bridge.Event{
 		Kind: bridge.EventMessage,
 		Message: &bridge.MessageEvent{
@@ -433,6 +542,8 @@ func decodeSignalSent(
 			Sender:               bridge.IdentityRef{Raw: account, IsSelf: true},
 			Direction:            "outgoing",
 			Body:                 sent.DisplayBody(),
+			ReplyToRemoteID:      replyToRemoteID,
+			QuoteTimestampMS:     quoteTimestampMS,
 			Attachments:          attachments,
 			OccurredAt:           time.UnixMilli(timestamp),
 		},

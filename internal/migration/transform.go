@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -778,8 +779,14 @@ func writeHistory(
 			}
 		}
 		direction := sqlite.MessageDirectionIncoming
+		receiptStatus := ""
 		if legacy.IsFromMe {
 			direction = sqlite.MessageDirectionOutgoing
+			if normalized, ok := sqlite.NormalizeReceiptStatus(legacy.Status); ok {
+				receiptStatus = normalized
+			} else if isLegacyFailedOutgoingStatus(legacy.Status) {
+				receiptStatus = "failed"
+			}
 		}
 		msgState := sqlite.MessageStateActive
 		if legacy.Edited {
@@ -795,8 +802,11 @@ func writeHistory(
 			MessageID: messageID, ConversationID: conversation.V2ID,
 			AccountID: conversation.Account.AccountID, RemoteMessageID: remoteID,
 			SenderIdentityID: senderID, Direction: direction, Body: legacy.Body,
-			ReplyToRemoteID: replyTo, LegacySendStatus: legacySendStatus, State: msgState,
-			OccurredAtMS: legacy.TimestampMS,
+			ReplyToRemoteID:  replyTo,
+			LegacySendStatus: legacySendStatus,
+			ReceiptStatus:    receiptStatus,
+			State:            msgState,
+			OccurredAtMS:     legacy.TimestampMS,
 		}}
 		if strings.TrimSpace(legacy.MediaID) != "" {
 			attachment, err := packLegacyAttachment(legacy, report)
@@ -1135,6 +1145,16 @@ func identityID(key identityKey) string {
 
 func deriveRemoteMessageID(message legacyMessage) string {
 	if message.SourceID != "" {
+		if normalizeLegacyPlatform(message.Platform) == "signal" {
+			if strings.HasPrefix(message.SourceID, "sent:") {
+				return strings.TrimPrefix(message.SourceID, "sent:")
+			}
+			if strings.HasPrefix(message.SourceID, "sent-local:") &&
+				message.TimestampMS > 0 &&
+				message.SourceID == v2keys.SignalSentLocalAlias(message.ConversationID, message.TimestampMS) {
+				return strconv.FormatInt(message.TimestampMS, 10)
+			}
+		}
 		return message.SourceID
 	}
 	return stripPlatformPrefix(message.ID)
@@ -1147,6 +1167,14 @@ func stripPlatformPrefix(value string) string {
 		}
 	}
 	return value
+}
+
+func isLegacyFailedOutgoingStatus(status string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(status))
+	if upper == "" {
+		return false
+	}
+	return strings.Contains(upper, "FAILED") || strings.Contains(upper, "CANCELED")
 }
 
 func normalizeLegacyPlatform(value string) string {

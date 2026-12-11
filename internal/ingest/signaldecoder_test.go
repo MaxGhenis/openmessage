@@ -955,10 +955,7 @@ type signalWorkerHarness struct {
 func newSignalWorkerHarness(t *testing.T, filename string) *signalWorkerHarness {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), filename)
-	store, err := sqlite.Open(path)
-	if err != nil {
-		t.Fatalf("sqlite.Open(): %v", err)
-	}
+	store := openCachedV2TestStore(t, path)
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Errorf("Store.Close(): %v", err)
@@ -1200,4 +1197,50 @@ func migratedSignalMessageKeys(
 		t.Fatalf("query migrated Signal message: %v", err)
 	}
 	return remoteMessageID, messageID
+}
+
+func TestSignalDecoderDecodesReceiptsAndSeparatesDedupeKeys(t *testing.T) {
+	decoder := NewSignalDecoder()
+	const (
+		account   = "+15551230000"
+		senderACI = "11111111-2222-3333-4444-555555555555"
+	)
+	deliveryLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","sourceName":"Taylor","timestamp":1700000010000,"receiptMessage":{"when":1700000010000,"type":"DELIVERY","isDelivery":true,"timestamps":[1700000001000,1700000002000,1700000001000]}}}`)
+	readLine := []byte(`{"account":"+15551230000","envelope":{"sourceNumber":"+15551234567","sourceName":"Taylor","timestamp":1700000010000,"receiptMessage":{"when":1700000010000,"isViewed":true,"timestamps":[1700000002000]}}}`)
+	aciReadLine := []byte(`{"account":"+15551230000","envelope":{"sourceServiceId":"` + senderACI + `","timestamp":1700000011000,"receiptMessage":{"type":"READ","timestamps":[1700000003000]}}}`)
+
+	delivRec, eph, err := BuildSignalIngress(signalDecoderAccountID, 1, account, deliveryLine, "+15551234567", "", signalDecoderReceivedAt)
+	if err != nil || eph != nil || delivRec == nil {
+		t.Fatalf("BuildSignalIngress(delivery) = (%+v, %+v, %v)", delivRec, eph, err)
+	}
+	readRec, eph, err := BuildSignalIngress(signalDecoderAccountID, 1, account, readLine, "+15551234567", "", signalDecoderReceivedAt)
+	if err != nil || eph != nil || readRec == nil {
+		t.Fatalf("BuildSignalIngress(read) = (%+v, %+v, %v)", readRec, eph, err)
+	}
+	if delivRec.DedupeKey == readRec.DedupeKey {
+		t.Fatalf("same-timestamp delivery and read receipts shared DedupeKey %q", delivRec.DedupeKey)
+	}
+
+	delivEvents, err := decoder.Decode(context.Background(), *delivRec)
+	if err != nil || len(delivEvents) != 1 || delivEvents[0].Kind != bridge.EventReceipt || delivEvents[0].Receipt == nil {
+		t.Fatalf("Decode(delivery) = (%+v, %v)", delivEvents, err)
+	}
+	gotDeliv := delivEvents[0].Receipt
+	if gotDeliv.Status != "delivered" || gotDeliv.Actor.IsSelf || gotDeliv.Actor.Raw != "+15551234567" ||
+		gotDeliv.RemoteConversationID != "signal:+15551234567" ||
+		!reflect.DeepEqual(gotDeliv.RemoteMessageIDs, []string{"1700000001000", "1700000002000"}) {
+		t.Fatalf("decoded delivery receipt = %+v", gotDeliv)
+	}
+
+	aciRec, _, err := BuildSignalIngress(signalDecoderAccountID, 1, account, aciReadLine, "", "", signalDecoderReceivedAt)
+	if err != nil || aciRec == nil {
+		t.Fatalf("BuildSignalIngress(aci) = (%+v, %v)", aciRec, err)
+	}
+	aciEvents, err := decoder.Decode(context.Background(), *aciRec)
+	if err != nil || len(aciEvents) != 1 || aciEvents[0].Receipt == nil {
+		t.Fatalf("Decode(aci read) = (%+v, %v)", aciEvents, err)
+	}
+	if aciEvents[0].Receipt.Status != "read" || aciEvents[0].Receipt.Actor.Raw != senderACI || aciEvents[0].Receipt.Actor.IsSelf {
+		t.Fatalf("decoded ACI read receipt = %+v", aciEvents[0].Receipt)
+	}
 }

@@ -226,15 +226,36 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			continue
 		}
 		existing, _ := store.GetMessageByID(msg.MessageID)
-		if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
-			canonID := "signal:" + strconv.FormatInt(msg.TimestampMS, 10)
-			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
+		if msg.IsFromMe && row.SentAt > 0 {
+			tsStr := strconv.FormatInt(row.SentAt, 10)
+			canon, _ := store.GetMessageByPlatformSourceID("signal", tsStr)
+			if canon == nil {
+				canon, _ = store.GetMessageByID("signal:" + tsStr)
+			}
+			if canon != nil && canon.MessageID != msg.MessageID &&
 				canon.ConversationID == msg.ConversationID &&
 				canon.SourcePlatform == "signal" &&
 				canon.IsFromMe {
-				existing = canon
 				msg.MessageID = canon.MessageID
-				msg.SourceID = canon.SourceID
+				if strings.TrimSpace(canon.SourceID) != "" {
+					msg.SourceID = canon.SourceID
+				}
+				existing = canon
+			}
+		}
+		var promoteFromID string
+		if existing == nil && msg.IsFromMe && row.SentAt <= 0 && strings.HasPrefix(msg.SourceID, "received:") {
+			legacySourceID := "local:" + strings.TrimPrefix(msg.SourceID, "received:")
+			legacyMessageID := "signal:" + legacySourceID
+			if legacy, err := store.GetMessageByID(legacyMessageID); err == nil && legacy != nil &&
+				legacy.ConversationID == msg.ConversationID &&
+				legacy.SourcePlatform == "signal" &&
+				legacy.IsFromMe &&
+				(legacy.SourceID == legacySourceID || legacy.SourceID == msg.SourceID) &&
+				strings.TrimSpace(legacy.Body) == strings.TrimSpace(msg.Body) &&
+				strings.TrimSpace(legacy.MediaID) == strings.TrimSpace(msg.MediaID) {
+				promoteFromID = legacy.MessageID
+				existing = legacy
 			}
 		}
 		if existing == nil {
@@ -251,7 +272,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else {
 			result.MessagesDuplicate++
 		}
-		if err := store.UpsertMessage(msg); err != nil {
+		if promoteFromID != "" {
+			if _, err := store.PromoteSignalLocalMessage(promoteFromID, msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			}
+		} else if err := store.UpsertMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 		}
 	}
@@ -437,6 +462,19 @@ func (s *SignalDesktop) openMessageMessage(supportDir string, rawConvo signalDes
 		// as it was, so a re-import rewrites the row an earlier import stored
 		// under the unmarked hash instead of adding a second one.
 		sourceID = v2keys.SignalReceivedSourceID(conversationID, senderAddress, timestamp)
+	} else if isOutgoing {
+		if row.SentAt <= 0 {
+			// Outgoing Desktop rows missing sent_at lack an authentic wire timestamp;
+			// give them their own received: message/source ID so reply-read inference
+			// and sent-local: merges never treat received_at as a send timestamp.
+			sourceID = "received:" + strings.TrimPrefix(sourceID, "local:")
+			messageID = "signal:" + sourceID
+		} else {
+			// Mark confirmed SentAt > 0 Desktop outgoing rows distinctly from
+			// older "local:" rows so receipt/reaction/quote matching only trusts
+			// rows whose wire send time this build proved.
+			sourceID = v2keys.SignalSentLocalAlias(conversationID, timestamp)
+		}
 	}
 	msg := &db.Message{
 		MessageID:      messageID,
