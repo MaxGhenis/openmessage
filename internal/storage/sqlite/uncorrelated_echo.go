@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/maxghenis/openmessage/internal/bridge"
 )
 
 // Google Messages normally echoes a sent message with the TmpID it was sent
@@ -74,6 +76,7 @@ type UncorrelatedEchoRequest struct {
 	AccountID            string
 	RemoteConversationID string
 	RemoteMessageID      string
+	Status               string
 	Body                 string
 	Media                bool
 	MIME                 string
@@ -425,10 +428,11 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	if !group.media {
 		echoArgs = append(echoArgs, group.body)
 	}
-	// The last column is the type of the echo's attachment, for its class; a
-	// text echo has none.
+	// The last two columns are the echo's stored send status (so failed
+	// outgoing echoes are never paired by content) and the type of the echo's
+	// attachment, for its class; a text echo has none.
 	rows, err = tx.QueryContext(ctx, `
-		SELECT e.remote_message_id, e.created_at_ms,
+		SELECT e.remote_message_id, e.created_at_ms, COALESCE(e.legacy_send_status, ''),
 			COALESCE((
 				SELECT a.mime FROM message_attachments AS a
 				WHERE a.message_id = e.message_id
@@ -460,15 +464,18 @@ func (r *OutboxRepository) reconcileEchoGroupTx(
 	incomingIsRow := false
 	for rows.Next() {
 		var echo echoCandidate
-		var mime string
-		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &mime); err != nil {
+		var legacySendStatus, mime string
+		if err := rows.Scan(&echo.remoteMessageID, &echo.seenAtMS, &legacySendStatus, &mime); err != nil {
 			rows.Close()
 			return 0, false, fmt.Errorf("scan echo row: %w", err)
 		}
-		echo.class = mediaClass(mime)
 		if incoming != nil && echo.remoteMessageID == incoming.remoteMessageID {
 			incomingIsRow = true
 		}
+		if bridge.IsFailedSendStatus(legacySendStatus) {
+			continue
+		}
+		echo.class = mediaClass(mime)
 		echoes = append(echoes, echo)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
@@ -801,6 +808,9 @@ func (r *OutboxRepository) ReconcileUncorrelatedEcho(
 	}
 	if req.SeenAtMS <= 0 || req.OccurredAtMS <= 0 {
 		return "", fmt.Errorf("reconcile uncorrelated echo: receipt or occurrence time is not positive")
+	}
+	if bridge.IsFailedSendStatus(req.Status) {
+		return ReconcileOutcomeNotFound, nil
 	}
 	if req.Media && strings.TrimSpace(req.Body) != "" {
 		return ReconcileOutcomeNotFound, nil

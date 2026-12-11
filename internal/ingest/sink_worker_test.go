@@ -292,6 +292,13 @@ func TestI01WorkerPassesMessageStatusToObserveTransportEcho(t *testing.T) {
 	if len(calls) != 1 || calls[0] != want {
 		t.Fatalf("ObserveTransportEcho calls = %+v, want %+v", calls, want)
 	}
+	stored, err := i01GetMessage(harness.messages, remoteMessageID)
+	if err != nil {
+		t.Fatalf("GetMessageByRemote(%q): %v", remoteMessageID, err)
+	}
+	if stored.LegacySendStatus == nil || *stored.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
+		t.Fatalf("stored LegacySendStatus = %v, want OUTGOING_FAILED_GENERIC", stored.LegacySendStatus)
+	}
 }
 
 func TestI01WorkerStartupDrainsDurableFramesAfterCrash(t *testing.T) {

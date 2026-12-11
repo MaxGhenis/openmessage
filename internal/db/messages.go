@@ -816,6 +816,7 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 	if m.TimestampMS < conv.LastMessageTS ||
 		beforeBaseline ||
 		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
+		(sendWallTS > 0 && lockedByFolderLock(conv, sendWallTS, 0)) ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
 		return false, nil
 	}

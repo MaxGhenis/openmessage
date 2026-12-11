@@ -130,6 +130,7 @@ type UncorrelatedEcho struct {
 	AccountID            string
 	RemoteConversationID string
 	RemoteMessageID      string
+	Status               string
 	Body                 string
 	// Media is whether the frame carries an attachment, and MIME is that
 	// attachment's type (empty when it names none): a send is never paired
