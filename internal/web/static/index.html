@@ -6651,6 +6651,9 @@ body::after {
   // each rebuilds the connection banner + header chrome and visibly flickers.
   // applyAppStatus skips the render pass when this signature is unchanged.
   let lastStatusRenderSig = null;
+  const GOOGLE_DISCONNECT_GRACE_MS = 1200;
+  let googleWasHealthy = false;
+  let googleDisconnectTimer = null;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
@@ -16812,6 +16815,29 @@ body::after {
     };
   }
 
+  function updateGoogleDisconnectGrace() {
+    const online = !browserIsOffline();
+    const healthy = online && googleStatus.connected && googleStatus.paired
+      && googleStatus.phone_responding && !googleStatus.needs_repair && !googleStatus.needs_pairing;
+    const canRecover = online && !googleStatus.connected && googleStatus.paired
+      && !googleStatus.needs_pairing && !googleStatus.needs_repair
+      && !googleStatus.repair_failing && !googleRetryIsWaiting();
+
+    // Give automatic reconnects time to finish before changing the inbox.
+    // Check the current status when the grace period ends. Sending and the
+    // Platforms dialog always use the current status.
+    if (canRecover && googleWasHealthy) {
+      googleDisconnectTimer = setTimeout(() => {
+        googleDisconnectTimer = null;
+        setConnectionState();
+      }, GOOGLE_DISCONNECT_GRACE_MS);
+    } else if (!canRecover && googleDisconnectTimer !== null) {
+      clearTimeout(googleDisconnectTimer);
+      googleDisconnectTimer = null;
+    }
+    googleWasHealthy = healthy;
+  }
+
   function updateConnectionBanner() {
     if (!$connectionBanner) return;
     if (browserIsOffline()) {
@@ -16842,7 +16868,7 @@ body::after {
       $connectionBannerAction.style.display = 'none';
       return;
     }
-    if (googleStatus.connected) {
+    if (googleStatus.connected || googleDisconnectTimer !== null) {
       $connectionBanner.style.display = 'none';
       return;
     }
@@ -16876,7 +16902,9 @@ body::after {
   }
 
   function setConnectionState() {
+    updateGoogleDisconnectGrace();
     updateConnectionBanner();
+    renderEmptyState();
     refreshOpenComposePopoverBounds();
   }
 
@@ -16974,7 +17002,6 @@ body::after {
     lastStatusRenderSig = sig;
     setConnectionState();
     renderWhatsAppButton();
-    renderEmptyState();
     if ($waOverlay && $waOverlay.classList.contains('show')) {
       renderWhatsAppOverlay();
     }
@@ -17005,7 +17032,8 @@ body::after {
 
     const noConversations = allConversations.length === 0;
     const noPlatforms = !googleStatus.paired && !whatsAppStatus.paired && !whatsAppStatus.connected && !signalStatus.paired && !signalStatus.connected;
-    const googleDisconnected = !googleStatus.connected && googleStatus.paired && !googleStatus.needs_pairing;
+    const googleDisconnected = googleDisconnectTimer === null && !googleStatus.connected
+      && googleStatus.paired && !googleStatus.needs_pairing;
     let title = 'No conversations yet';
     let copy = 'Start a new conversation or wait for your linked platforms to finish syncing recent history.';
     let notes = [];
