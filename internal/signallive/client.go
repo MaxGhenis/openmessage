@@ -492,6 +492,7 @@ type Bridge struct {
 	typingWatchStop        chan struct{}
 	typingDeferredSemOnce  sync.Once
 	typingDeferredSem      chan struct{}
+	testAfterTypingWait    func()
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
@@ -1025,6 +1026,11 @@ func (b *Bridge) UnpairContext(ctx context.Context) error {
 	}{}
 	b.lastReceiveRecoveryAt = 0
 	b.mu.Unlock()
+	b.typingMu.Lock()
+	clear(b.typingLanes)
+	clear(b.typingTargetWrittenGen)
+	clear(b.typingRecentLateStarts)
+	b.typingMu.Unlock()
 	b.emitStatusChange()
 	return nil
 }
@@ -2987,6 +2993,10 @@ func (b *Bridge) PendingTypingConversationIDs() []string {
 	if b == nil {
 		return nil
 	}
+	currentAccount, err := b.usableAccount()
+	if err != nil || currentAccount == "" {
+		return nil
+	}
 	b.typingMu.Lock()
 	defer b.typingMu.Unlock()
 	daemon := b.activeDaemon()
@@ -3001,13 +3011,16 @@ func (b *Bridge) PendingTypingConversationIDs() []string {
 		if lane == nil || lane.daemon != daemon || !lane.inFlight || !lane.inFlightTyping || lane.inFlightConvID == "" {
 			continue
 		}
+		if !addressesMatch(lane.inFlightAccount, currentAccount) {
+			continue
+		}
 		if _, ok := seen[lane.inFlightConvID]; !ok {
 			seen[lane.inFlightConvID] = struct{}{}
 			out = append(out, lane.inFlightConvID)
 		}
 	}
 	for _, rec := range b.typingRecentLateStarts {
-		if rec.conversationID == "" {
+		if rec.conversationID == "" || !addressesMatch(rec.account, currentAccount) {
 			continue
 		}
 		if _, ok := seen[rec.conversationID]; !ok {
@@ -3023,6 +3036,10 @@ func (b *Bridge) PendingTypingConversationIDs() []string {
 // late-completing starts whose lanes are idle.
 func (b *Bridge) QueuePendingTypingClears() {
 	if b == nil || !b.isTypingConnected() {
+		return
+	}
+	currentAccount, err := b.usableAccount()
+	if err != nil || currentAccount == "" {
 		return
 	}
 	type pendingLaunch struct {
@@ -3048,7 +3065,7 @@ func (b *Bridge) QueuePendingTypingClears() {
 		if lane == nil || lane.daemon != daemon || !lane.inFlight || !lane.inFlightTyping || lane.deferredClear {
 			continue
 		}
-		if lane.inFlightAccount == "" || lane.inFlightRecipient == "" {
+		if lane.inFlightAccount == "" || lane.inFlightRecipient == "" || !addressesMatch(lane.inFlightAccount, currentAccount) {
 			continue
 		}
 		if b.typingTargetWrittenGen[laneKey] > lane.inFlightGen {
@@ -3061,7 +3078,7 @@ func (b *Bridge) QueuePendingTypingClears() {
 		lane.deferredIsGroup = lane.inFlightIsGroup
 	}
 	for laneKey, rec := range b.typingRecentLateStarts {
-		if rec.account == "" || rec.recipient == "" || b.typingTargetWrittenGen[laneKey] > rec.gen {
+		if rec.account == "" || rec.recipient == "" || !addressesMatch(rec.account, currentAccount) || b.typingTargetWrittenGen[laneKey] > rec.gen {
 			continue
 		}
 		lane := b.typingLanes[laneKey]
@@ -3101,6 +3118,7 @@ type signalTypingLane struct {
 	daemon            SignalDaemon
 	inFlight          bool
 	inFlightTyping    bool
+	inFlightQueued    bool
 	inFlightGen       uint64
 	inFlightConvID    string
 	inFlightAccount   string
@@ -3157,6 +3175,7 @@ func (b *Bridge) armDeferredClearLaneLocked(lane *signalTypingLane, account, rec
 	clearDone := make(chan struct{})
 	lane.inFlight = true
 	lane.inFlightTyping = false
+	lane.inFlightQueued = true
 	lane.inFlightGen = 0
 	lane.inFlightConvID = signalLaneConvID(recipient, isGroup)
 	lane.inFlightAccount = account
@@ -3289,6 +3308,7 @@ func (b *Bridge) finishSignalTypingLane(daemon SignalDaemon, laneKey string, don
 	}
 	lane.inFlight = false
 	lane.inFlightTyping = false
+	lane.inFlightQueued = false
 	lane.inFlightGen = 0
 	lane.inFlightConvID = ""
 	lane.inFlightAccount = ""
@@ -3398,7 +3418,13 @@ func (b *Bridge) launchDeferredSignalTypingClear(
 			return
 		}
 		b.typingMu.Lock()
-		staleOrStopped := b.activeDaemon() != daemon || b.typingTargetWrittenGen[laneKey] > expectedGen
+		lane := b.typingLanes[laneKey]
+		staleOrStopped := b.activeDaemon() != daemon ||
+			lane == nil || lane.daemon != daemon || lane.inFlightDone != clearDone ||
+			b.typingTargetWrittenGen[laneKey] > expectedGen
+		if !staleOrStopped {
+			lane.inFlightQueued = false
+		}
 		b.typingMu.Unlock()
 		if staleOrStopped {
 			b.finishSignalTypingLane(daemon, laneKey, clearDone, false, false, false)
@@ -3470,6 +3496,8 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 		done             chan struct{}
 		laneGen          uint64
 		expectedClearGen uint64
+		maxClearGen      uint64
+		haveClearBounds  bool
 	)
 	b.typingMu.Lock()
 	for {
@@ -3486,14 +3514,23 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 			}
 			b.typingLanes[laneKey] = lane
 		}
-		if !typing && expectedClearGen == 0 {
-			if lane.inFlight && lane.inFlightTyping {
-				expectedClearGen = lane.inFlightGen
-			} else {
-				expectedClearGen = b.typingTargetWrittenGen[laneKey]
+		if !typing {
+			if !haveClearBounds {
+				maxClearGen = b.nextTypingStartGen
+				if lane.inFlight && lane.inFlightTyping {
+					expectedClearGen = lane.inFlightGen
+				} else {
+					expectedClearGen = b.typingTargetWrittenGen[laneKey]
+				}
+				haveClearBounds = true
+			}
+			if b.typingTargetWrittenGen[laneKey] > maxClearGen ||
+				(lane.inFlight && lane.inFlightTyping && lane.inFlightGen > maxClearGen) {
+				b.typingMu.Unlock()
+				return &typingSkipError{reason: "superseded"}
 			}
 		}
-		if !lane.inFlight {
+		if !lane.inFlight || (typing && lane.inFlightQueued && callCtx.Err() == nil) {
 			if callErr := callCtx.Err(); callErr != nil {
 				b.typingMu.Unlock()
 				if !typing && (deferStopOnFailure || ctx.Err() == nil) {
@@ -3504,9 +3541,14 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 				}
 				return &typingSkipError{reason: "busy", err: callErr}
 			}
+			var replacedDone chan struct{}
+			if lane.inFlight {
+				replacedDone = lane.inFlightDone
+			}
 			done = make(chan struct{})
 			lane.inFlight = true
 			lane.inFlightTyping = typing
+			lane.inFlightQueued = false
 			if typing {
 				b.nextTypingStartGen++
 				laneGen = b.nextTypingStartGen
@@ -3525,6 +3567,9 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 			lane.deferredRecipient = ""
 			lane.deferredIsGroup = false
 			b.typingMu.Unlock()
+			if replacedDone != nil {
+				close(replacedDone)
+			}
 			break
 		}
 		waitDone := lane.inFlightDone
@@ -3537,7 +3582,7 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 			if callErr := callCtx.Err(); callErr != nil {
 				if !typing && (deferStopOnFailure || ctx.Err() == nil) {
 					clearGen := expectedClearGen
-					if inFlightIsStart && waitGen != 0 {
+					if inFlightIsStart && waitGen != 0 && waitGen <= maxClearGen {
 						clearGen = waitGen
 					}
 					b.queueDeferredSignalTypingClear(daemon, laneKey, waitDone, clearGen, account, recipient, isGroup)
@@ -3547,12 +3592,15 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 				}
 				return &typingSkipError{reason: "busy", err: callErr}
 			}
+			if !typing && b.testAfterTypingWait != nil {
+				b.testAfterTypingWait()
+			}
 			b.typingMu.Lock()
 			continue
 		case <-callCtx.Done():
 			if !typing && (inFlightIsStart || deferStopOnFailure || ctx.Err() == nil) {
 				clearGen := expectedClearGen
-				if inFlightIsStart && waitGen != 0 {
+				if inFlightIsStart && waitGen != 0 && waitGen <= maxClearGen {
 					clearGen = waitGen
 				}
 				b.queueDeferredSignalTypingClear(daemon, laneKey, waitDone, clearGen, account, recipient, isGroup)

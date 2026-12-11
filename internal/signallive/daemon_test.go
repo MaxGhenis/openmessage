@@ -4327,13 +4327,21 @@ func TestErrNoDeadlineWriteSemHandoffAndAbortSafety(t *testing.T) {
 			_, _ = io.Copy(io.Discard, stdinR)
 		}()
 
-		errA := <-errACh
-		if errA == nil {
-			t.Fatal("expected send A to fail on timeout/abort")
+		select {
+		case errA := <-errACh:
+			if errA == nil {
+				t.Fatal("expected send A to fail on timeout/abort")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for send A")
 		}
-		errB := <-errBCh
-		if !isDaemonPreWriteError(errB) {
-			t.Fatalf("concurrent send B err = %v, want pre-write error (not maybe-sent)", errB)
+		select {
+		case errB := <-errBCh:
+			if !isDaemonPreWriteError(errB) {
+				t.Fatalf("concurrent send B err = %v, want pre-write error (not maybe-sent)", errB)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for send B")
 		}
 		if !rpc.writeClosed.Load() {
 			t.Fatal("expected writeClosed=true after non-typing abort")
@@ -4373,6 +4381,10 @@ func TestErrNoDeadlineWriteSemHandoffAndAbortSafety(t *testing.T) {
 		}
 		if !rpc.writeClosed.Load() {
 			t.Fatal("handed-off typing write failure did not abort stdin (writeClosed=false)")
+		}
+		semDeadline := time.Now().Add(time.Second)
+		for len(rpc.writeSem) != 0 && time.Now().Before(semDeadline) {
+			time.Sleep(time.Millisecond)
 		}
 		if len(rpc.writeSem) != 0 {
 			t.Fatalf("writeSem len = %d after handed-off write failure, want 0", len(rpc.writeSem))

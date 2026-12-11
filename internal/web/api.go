@@ -3353,7 +3353,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 					return
 				}
 				if !*req.SendTypingIndicators {
-					optOutCtx, optOutCancel := context.WithTimeout(r.Context(), typingOptOutTotalTimeout)
+					optOutCtx, optOutCancel := context.WithTimeout(context.WithoutCancel(r.Context()), typingOptOutTotalTimeout)
 					clearTargets := typingCoord.CancelAll(optOutCtx)
 					if opts.PendingTypingTargets != nil {
 						seenTargets := make(map[string]struct{}, len(clearTargets))
@@ -3427,6 +3427,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 						}()
 						select {
 						case <-clearsDone:
+							if optOutCtx.Err() != nil && opts.DeferPendingTypingClears != nil {
+								opts.DeferPendingTypingClears()
+							}
 							for _, res := range results {
 								if res.err == nil {
 									continue
@@ -3455,6 +3458,8 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 								Int("target_count", len(clearTargets)).
 								Msg("Opt-out typing clears hit overall settings deadline")
 						}
+					} else if optOutCtx.Err() != nil && opts.DeferPendingTypingClears != nil {
+						opts.DeferPendingTypingClears()
 					}
 					optOutCancel()
 				}

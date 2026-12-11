@@ -1530,13 +1530,15 @@ func TestTypingOptOutClearsPossiblyDeliveredStartAfterTimeout(t *testing.T) {
 
 func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefersOnDeadline(t *testing.T) {
 	origTimeout := typingOptOutTotalTimeout
-	typingOptOutTotalTimeout = 60 * time.Millisecond
+	typingOptOutTotalTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
 
 	var (
 		mu             sync.Mutex
 		clearCalls     []app.TypingTargetRequest
 		deferredCalled atomic.Bool
+		clearEntered   = make(chan struct{})
+		enteredOnce    sync.Once
 		releaseClear   = make(chan struct{})
 	)
 	t.Cleanup(func() { close(releaseClear) })
@@ -1547,6 +1549,7 @@ func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefer
 			mu.Lock()
 			clearCalls = append(clearCalls, req)
 			mu.Unlock()
+			enteredOnce.Do(func() { close(clearEntered) })
 			<-releaseClear
 			return nil
 		},
@@ -1564,13 +1567,37 @@ func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefer
 		},
 	})
 
-	resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
-	if err != nil {
-		t.Fatal(err)
+	type postRes struct {
+		status int
+		err    error
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+	postDone := make(chan postRes, 1)
+	go func() {
+		resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+		if err != nil {
+			postDone <- postRes{err: err}
+			return
+		}
+		resp.Body.Close()
+		postDone <- postRes{status: resp.StatusCode}
+	}()
+
+	select {
+	case <-clearEntered:
+	case <-time.After(time.Second):
+		t.Fatal("ClearTypingTarget stub was not entered before timeout")
+	}
+
+	select {
+	case res := <-postDone:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.status != http.StatusOK {
+			t.Fatalf("opt-out status = %d, want 200", res.status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for opt-out POST to finish")
 	}
 	mu.Lock()
 	got := append([]app.TypingTargetRequest(nil), clearCalls...)
@@ -1580,5 +1607,121 @@ func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefer
 	}
 	if !deferredCalled.Load() {
 		t.Fatal("expected DeferPendingTypingClears to be called when opt-out hit overall deadline")
+	}
+}
+
+func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.T) {
+	origTimeout := typingOptOutTotalTimeout
+	typingOptOutTotalTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
+
+	// 1. When workers exit immediately on optOutCtx.Done() (so clearsDone and optOutCtx.Done()
+	// are both ready simultaneously), DeferPendingTypingClears must still be invoked every time.
+	for iter := 0; iter < 10; iter++ {
+		var deferredCalled atomic.Bool
+		clearEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		ts := newTestServerWithOptions(t, APIOptions{
+			ClearTypingTarget: func(ctx context.Context, _ app.TypingTargetRequest) error {
+				enteredOnce.Do(func() { close(clearEntered) })
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			PendingTypingTargets: func() []app.TypingTargetRequest {
+				return []app.TypingTargetRequest{{
+					ConversationID: "signal:+15558889999",
+					Platform:       "signal",
+					RemoteID:       "signal:+15558889999",
+				}}
+			},
+			DeferPendingTypingClears: func() {
+				deferredCalled.Store(true)
+			},
+		})
+		postDone := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+			if err != nil {
+				postDone <- err
+				return
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				postDone <- fmt.Errorf("status = %d, want 200", resp.StatusCode)
+				return
+			}
+			postDone <- nil
+		}()
+		select {
+		case <-clearEntered:
+		case <-time.After(time.Second):
+			t.Fatalf("iter %d: ClearTypingTarget never entered", iter)
+		}
+		select {
+		case err := <-postDone:
+			if err != nil {
+				t.Fatalf("iter %d: %v", iter, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("iter %d: POST timed out", iter)
+		}
+		if !deferredCalled.Load() {
+			t.Fatalf("iter %d: DeferPendingTypingClears skipped when clearsDone and optOutCtx.Done raced", iter)
+		}
+	}
+
+	// 2. Client HTTP disconnect right after saving false does not cancel server-side opt-out clears.
+	typingOptOutTotalTimeout = 500 * time.Millisecond
+	clearFinished := make(chan struct{}, 1)
+	allowFinish := make(chan struct{})
+	ts := newTestServerWithOptions(t, APIOptions{
+		ClearTypingTarget: func(ctx context.Context, _ app.TypingTargetRequest) error {
+			<-allowFinish
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			select {
+			case clearFinished <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+		PendingTypingTargets: func() []app.TypingTargetRequest {
+			return []app.TypingTargetRequest{{
+				ConversationID: "signal:+15558889999",
+				Platform:       "signal",
+				RemoteID:       "signal:+15558889999",
+			}}
+		},
+	})
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.server.URL+"/api/settings", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	clientErrCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		clientErrCh <- reqErr
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		enabled, _ := ts.store.SendTypingIndicatorsEnabled()
+		if !enabled {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	cancelReq()
+	<-clientErrCh
+	close(allowFinish)
+	select {
+	case <-clearFinished:
+	case <-time.After(time.Second):
+		t.Fatal("client disconnect canceled server-side opt-out clear")
 	}
 }
