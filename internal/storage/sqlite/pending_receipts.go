@@ -545,6 +545,7 @@ func applyPeerReceiptTx(
 	}
 	var verified []Message
 	hasGroupCandidate := false
+	hasUnverifiedGroupCandidate := false
 	for _, candidate := range candidates {
 		conv, convErr := getConversationTx(ctx, q, candidate.ConversationID)
 		if errors.Is(convErr, ErrNotFound) {
@@ -564,9 +565,11 @@ func applyPeerReceiptTx(
 		}
 		if ok {
 			verified = append(verified, candidate)
+		} else if conv.Kind == ConversationKindGroup {
+			hasUnverifiedGroupCandidate = true
 		}
 	}
-	if len(verified) > 1 {
+	if hasUnverifiedGroupCandidate || len(verified) > 1 {
 		return false, false, true, nil
 	}
 	if len(verified) != 1 {

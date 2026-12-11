@@ -243,6 +243,21 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				existing = canon
 			}
 		}
+		var promoteFromID string
+		if existing == nil && msg.IsFromMe && row.SentAt <= 0 && strings.HasPrefix(msg.SourceID, "received:") {
+			legacySourceID := "local:" + strings.TrimPrefix(msg.SourceID, "received:")
+			legacyMessageID := "signal:" + legacySourceID
+			if legacy, err := store.GetMessageByID(legacyMessageID); err == nil && legacy != nil &&
+				legacy.ConversationID == msg.ConversationID &&
+				legacy.SourcePlatform == "signal" &&
+				legacy.IsFromMe &&
+				(legacy.SourceID == legacySourceID || legacy.SourceID == msg.SourceID) &&
+				strings.TrimSpace(legacy.Body) == strings.TrimSpace(msg.Body) &&
+				strings.TrimSpace(legacy.MediaID) == strings.TrimSpace(msg.MediaID) {
+				promoteFromID = legacy.MessageID
+				existing = legacy
+			}
+		}
 		if existing == nil {
 			dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 			if err != nil {
@@ -257,7 +272,11 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else {
 			result.MessagesDuplicate++
 		}
-		if err := store.UpsertMessage(msg); err != nil {
+		if promoteFromID != "" {
+			if _, err := store.PromoteSignalLocalMessage(promoteFromID, msg); err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+			}
+		} else if err := store.UpsertMessage(msg); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
 		}
 	}

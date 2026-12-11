@@ -880,6 +880,74 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 		t.Fatalf("m-direct-local-ambig after pending drain = (%+v, %v), want empty receipt_status", directAmbigRow, err)
 	}
 
+	// 10. Round 10 P2-2: If a group candidate G at timestamp T lacks an active roster
+	// row for peer P (either rosterless group or active roster missing P), a colliding
+	// direct send D to P at the same timestamp T must NOT be upgraded on either live
+	// ingest or pending replay.
+	type groupDirectCollisionCase struct {
+		name    string
+		groupID string
+		ts      int64
+		tsStr   string
+		msgPref string
+	}
+	groupDirectCollisions := []groupDirectCollisionCase{
+		{
+			name:    "rosterless group",
+			groupID: groupEmptyCID,
+			ts:      1700001054000,
+			tsStr:   "1700001054000",
+			msgPref: "rosterless",
+		},
+		{
+			name:    "active group roster missing peer",
+			groupID: groupActiveCID,
+			ts:      1700001055000,
+			tsStr:   "1700001055000",
+			msgPref: "missing-peer",
+		},
+	}
+	for _, tc := range groupDirectCollisions {
+		grpMsgID := "m-grp-" + tc.msgPref
+		dirMsgID := "m-dir-" + tc.msgPref
+		if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
+			MessageID: grpMsgID, ConversationID: tc.groupID, AccountID: accountID,
+			RemoteMessageID: tc.tsStr, Direction: sqlite.MessageDirectionOutgoing,
+			Body: "group send", State: sqlite.MessageStateActive, OccurredAtMS: tc.ts,
+		}}); err != nil {
+			t.Fatalf("ImportMessage(%s): %v", grpMsgID, err)
+		}
+		if err := msgs2.ImportMessage(ctx, sqlite.MessageProjection{Message: sqlite.Message{
+			MessageID: dirMsgID, ConversationID: directCID, AccountID: accountID,
+			RemoteMessageID: tc.tsStr, Direction: sqlite.MessageDirectionOutgoing,
+			Body: "direct send", State: sqlite.MessageStateActive, OccurredAtMS: tc.ts,
+		}}); err != nil {
+			t.Fatalf("ImportMessage(%s): %v", dirMsgID, err)
+		}
+
+		// Live worker path.
+		ingest2(fmt.Sprintf(`{"account":"%s","envelope":{"sourceNumber":"%s","timestamp":%d,"receiptMessage":{"when":%d,"isRead":true,"timestamps":[%s]}}}`, selfNum, peerNum, tc.ts+500, tc.ts+500, tc.tsStr))
+		if dirRow, err := msgs2.GetMessage(ctx, dirMsgID); err != nil || dirRow.ReceiptStatus != "" {
+			t.Fatalf("%s live: %s receipt_status = (%+v, %v), want empty", tc.name, dirMsgID, dirRow, err)
+		}
+		if grpRow, err := msgs2.GetMessage(ctx, grpMsgID); err != nil || grpRow.ReceiptStatus != "" {
+			t.Fatalf("%s live: %s receipt_status = (%+v, %v), want empty", tc.name, grpMsgID, grpRow, err)
+		}
+
+		// Pending replay path (DrainPendingPeerReceipts).
+		if err := msgs2.SavePendingPeerReceipt(ctx, sqlite.PendingPeerReceipt{
+			AccountID: accountID, RemoteMessageID: tc.tsStr, ActorRaw: peerNum, ReceiptStatus: "read",
+		}); err != nil {
+			t.Fatalf("%s SavePendingPeerReceipt: %v", tc.name, err)
+		}
+		if applied, err := msgs2.DrainPendingPeerReceipts(ctx); err != nil || applied != 0 {
+			t.Fatalf("%s DrainPendingPeerReceipts = (%d, %v), want (0, nil)", tc.name, applied, err)
+		}
+		if dirRow, err := msgs2.GetMessage(ctx, dirMsgID); err != nil || dirRow.ReceiptStatus != "" {
+			t.Fatalf("%s replay: %s receipt_status = (%+v, %v), want empty", tc.name, dirMsgID, dirRow, err)
+		}
+	}
+
 	_ = reopened.Close()
 	rawDB2, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -898,5 +966,11 @@ func TestWorkerSignalReceiptsPendingPersistSecurityAndAuthorlessQuote(t *testing
 	}
 	if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, aliasAmbigTSStr).Scan(&leftAmbig); err != nil || leftAmbig != 0 {
 		t.Fatalf("pending rows for ambiguous group-alias receipt = (%d, %v), want 0", leftAmbig, err)
+	}
+	for _, tc := range groupDirectCollisions {
+		var pending int
+		if err := rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_peer_receipts WHERE remote_message_id = ?`, tc.tsStr).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("%s pending_peer_receipts count = (%d, %v), want 0", tc.name, pending, err)
+		}
 	}
 }

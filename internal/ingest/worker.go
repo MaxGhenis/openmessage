@@ -1123,10 +1123,10 @@ func (w *Worker) applyPeerReceipt(
 	}
 
 	convCache := make(map[string]sqlite.Conversation)
-	resolveSignalTarget := func(trimmedID string) (candidates []sqlite.Message, verified []sqlite.Message, hasGroupCandidate bool, err error) {
+	resolveSignalTarget := func(trimmedID string) (candidates []sqlite.Message, verified []sqlite.Message, hasGroupCandidate bool, hasUnverifiedGroupCandidate bool, err error) {
 		candidates, err = w.store.FindOutgoingSignalCandidatesForRemoteID(ctx, accountID, trimmedID)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, false, false, err
 		}
 		for _, candidate := range candidates {
 			conv, ok := convCache[candidate.ConversationID]
@@ -1136,7 +1136,7 @@ func (w *Worker) applyPeerReceipt(
 					if errors.Is(convErr, sqlite.ErrNotFound) {
 						continue
 					}
-					return nil, nil, false, convErr
+					return nil, nil, false, false, convErr
 				}
 				conv = loaded
 				convCache[candidate.ConversationID] = conv
@@ -1153,20 +1153,28 @@ func (w *Worker) applyPeerReceipt(
 				receipt.Actor.Raw,
 			)
 			if verifyErr != nil {
-				return nil, nil, false, verifyErr
+				return nil, nil, false, false, verifyErr
 			}
 			if verifiedSender {
 				verified = append(verified, candidate)
+			} else if conv.Kind == sqlite.ConversationKindGroup {
+				hasUnverifiedGroupCandidate = true
 			}
 		}
-		return candidates, verified, hasGroupCandidate, nil
+		return candidates, verified, hasGroupCandidate, hasUnverifiedGroupCandidate, nil
 	}
 
 	tryApplySignalTarget := func(trimmedID string) (didApply bool, didMatch bool, skipPending bool, err error) {
 		for attempt := 0; attempt < 2; attempt++ {
-			_, verified, hasGroupCandidate, resolveErr := resolveSignalTarget(trimmedID)
+			_, verified, hasGroupCandidate, hasUnverifiedGroupCandidate, resolveErr := resolveSignalTarget(trimmedID)
 			if resolveErr != nil {
 				return false, false, false, resolveErr
+			}
+			if hasUnverifiedGroupCandidate {
+				// Any group candidate at T that fails sender verification (e.g.
+				// rosterless group or missing active member) makes the receipt
+				// ambiguous across group vs direct chats sharing timestamp T.
+				return false, false, true, nil
 			}
 			if len(verified) == 1 {
 				if sqlite.IsSignalLocalAliasRemoteID(verified[0].RemoteMessageID) {

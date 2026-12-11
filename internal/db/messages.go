@@ -321,6 +321,40 @@ func shouldTrackIngestSeq(m *Message) bool {
 	return plat == "" || plat == "sms"
 }
 
+const (
+	signalCanonLocalPromotionQuery = `
+		SELECT message_id, source_id, body, media_id, sender_number
+		FROM messages
+		WHERE conversation_id = ?
+		  AND source_platform = 'signal'
+		  AND is_from_me = 1
+		  AND substr(message_id, 1, 13) = 'signal:local:'
+		  AND source_id IN (?, ?, ?, ?)
+		  AND source_id != ''
+		ORDER BY message_id ASC
+		LIMIT 1
+	`
+	signalSentLocalPKLookupQuery = `
+		SELECT message_id, source_id
+		FROM messages
+		WHERE message_id = ?
+		  AND conversation_id = ?
+		  AND source_platform = 'signal'
+		  AND is_from_me = 1
+	`
+	signalSentLocalSourceLookupQuery = `
+		SELECT message_id, source_id
+		FROM messages
+		WHERE source_platform = 'signal'
+		  AND source_id = ?
+		  AND source_id != ''
+		  AND conversation_id = ?
+		  AND is_from_me = 1
+		ORDER BY message_id ASC
+		LIMIT 1
+	`
+)
+
 // upsertMessageAndIndexTx stores m and brings the search index in line with
 // the body that ends up stored.
 func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
@@ -332,18 +366,7 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 					alias := v2keys.SignalLocalAlias(m.ConversationID, ts)
 					sentAlias := v2keys.SignalSentLocalAlias(m.ConversationID, ts)
 					var existingLocalID, existingSourceID, existingBody, existingMediaID, existingSenderNumber string
-					err := tx.QueryRow(`
-						SELECT message_id, source_id, body, media_id, sender_number
-						FROM messages
-						WHERE conversation_id = ?
-						  AND source_platform = 'signal'
-						  AND is_from_me = 1
-						  AND substr(message_id, 1, 13) = 'signal:local:'
-						  AND source_id IN (?, ?, ?, ?)
-						  AND source_id != ''
-						ORDER BY message_id ASC
-						LIMIT 1
-					`, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID, &existingSenderNumber)
+					err := tx.QueryRow(signalCanonLocalPromotionQuery, m.ConversationID, suffix, "sent:"+suffix, sentAlias, alias).Scan(&existingLocalID, &existingSourceID, &existingBody, &existingMediaID, &existingSenderNumber)
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err
 					}
@@ -368,42 +391,37 @@ func (s *Store) upsertMessageAndIndexTx(tx *sql.Tx, m *Message) error {
 			if strings.HasPrefix(trimmedSource, "sent-local:") && trimmedSource == v2keys.SignalSentLocalAlias(m.ConversationID, m.TimestampMS) {
 				tsStr := strconv.FormatInt(m.TimestampMS, 10)
 				var canonID, canonSourceID string
-				err := tx.QueryRow(`
-					SELECT message_id, source_id
-					FROM messages
-					WHERE message_id = ?
-					  AND conversation_id = ?
-					  AND source_platform = 'signal'
-					  AND is_from_me = 1
-				`, "signal:"+tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
+				err := tx.QueryRow(signalSentLocalPKLookupQuery, "signal:"+tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
 				if errors.Is(err, sql.ErrNoRows) {
-					err = tx.QueryRow(`
-						SELECT message_id, source_id
-						FROM messages
-						WHERE source_platform = 'signal'
-						  AND source_id = ?
-						  AND source_id != ''
-						  AND conversation_id = ?
-						  AND is_from_me = 1
-						ORDER BY message_id ASC
-						LIMIT 1
-					`, tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
+					err = tx.QueryRow(signalSentLocalSourceLookupQuery, tsStr, m.ConversationID).Scan(&canonID, &canonSourceID)
 				}
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
 				if err == nil && canonID != "" {
-					merged := *m
-					merged.MessageID = canonID
-					merged.SourceID = canonSourceID
-					promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, m.MessageID, &merged)
-					if promoteErr != nil {
-						return promoteErr
+					var storedSourceID string
+					storedErr := tx.QueryRow(`SELECT source_id FROM messages WHERE message_id = ?`, m.MessageID).Scan(&storedSourceID)
+					if storedErr != nil && !errors.Is(storedErr, sql.ErrNoRows) {
+						return storedErr
 					}
-					if promoted != nil {
-						*m = *promoted
+					if errors.Is(storedErr, sql.ErrNoRows) || strings.TrimSpace(storedSourceID) == trimmedSource {
+						merged := *m
+						merged.MessageID = canonID
+						merged.SourceID = canonSourceID
+						promoted, promoteErr := s.promoteSignalLocalMessageTx(tx, m.MessageID, &merged)
+						if promoteErr != nil {
+							return promoteErr
+						}
+						if promoted != nil {
+							*m = *promoted
+						}
+						return nil
 					}
-					return nil
+					// Stored row at signal:local:H belongs to another source (such as
+					// an older receive-only local:H row); leave it intact and write
+					// directly to the canonical row.
+					m.MessageID = canonID
+					m.SourceID = canonSourceID
 				}
 			}
 		}

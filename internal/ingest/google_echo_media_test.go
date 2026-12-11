@@ -1128,7 +1128,7 @@ func runMediaEchoScenario(t *testing.T, scenario mediaEchoScenario, viaRepair bo
 //     caption's echo is in, and
 //   - every message is one row: one per text or image, one per caption.
 //
-// It uses a fixed seed, so quick.Check draws the same inputs on every
+// It uses a fixed seed, so quick.Value draws the same inputs on every
 // run. To sweep other seeds, set OPENMESSAGE_PROPERTY_SEED and
 // OPENMESSAGE_PROPERTY_CASES.
 func TestUncorrelatedEchoPairsImagesAndCaptionsProperty(t *testing.T) {

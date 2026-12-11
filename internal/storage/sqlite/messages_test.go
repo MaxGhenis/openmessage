@@ -1993,4 +1993,40 @@ func TestMessageReceiptStatusMigrationAndRepositoryMethods(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("FindOutgoingMessagesByRemoteIDs chunks beyond SQLite variable limit", func(t *testing.T) {
+		clock := newMessageTestClock(messageTestTimeMS)
+		store, repo := openMessageTestRepository(t, clock.Now)
+		ctx := context.Background()
+		seedMessageAccount(t, store, "acct", "signal")
+		seedMessageConversation(t, store, "conv", "acct")
+		for _, spec := range []struct {
+			msgID    string
+			remoteID string
+			ts       int64
+		}{
+			{msgID: "m-chunk-late", remoteID: "chunk-remote-32999", ts: 1700020002000},
+			{msgID: "m-chunk-early", remoteID: "chunk-remote-00001", ts: 1700020001000},
+		} {
+			if err := repo.ImportMessage(ctx, MessageProjection{Message: Message{
+				MessageID: spec.msgID, ConversationID: "conv", AccountID: "acct",
+				RemoteMessageID: spec.remoteID, Direction: MessageDirectionOutgoing,
+				Body: "chunk", State: MessageStateActive, OccurredAtMS: spec.ts,
+			}}); err != nil {
+				t.Fatalf("ImportMessage(%s): %v", spec.msgID, err)
+			}
+		}
+
+		remoteIDs := make([]string, 33000)
+		for i := range remoteIDs {
+			remoteIDs[i] = fmt.Sprintf("chunk-remote-%05d", i)
+		}
+		found, err := repo.FindOutgoingMessagesByRemoteIDs(ctx, "acct", remoteIDs)
+		if err != nil {
+			t.Fatalf("FindOutgoingMessagesByRemoteIDs(33000): %v", err)
+		}
+		if len(found) != 2 || found[0].MessageID != "m-chunk-early" || found[1].MessageID != "m-chunk-late" {
+			t.Fatalf("FindOutgoingMessagesByRemoteIDs(33000) = %+v, want [m-chunk-early, m-chunk-late]", found)
+		}
+	})
 }

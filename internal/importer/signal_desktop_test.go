@@ -422,3 +422,113 @@ func TestSignalDesktopImportOutgoingMissingSentAtUsesReceivedPrefix(t *testing.T
 		t.Fatalf("GetOutgoingMessagesByPlatformAtTimestamp(1700000096000) = (%+v, %v), want only %s", matched, err, sentMsgID)
 	}
 }
+
+func TestSignalDesktopReimportLegacyReceiveOnlyOutgoingRow(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer store.Close()
+
+	const convID = "signal:+15551234567"
+	const legacyTS = int64(1700000097000)
+	const guardedTS = int64(1700000098000)
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID, Name: "Alice", SourcePlatform: "signal", LastMessageTS: guardedTS,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+
+	// Main's importer stored no-account SentAt=0 outgoing rows under signal:local:H.
+	legacyMsgID, legacySourceID := signalDesktopMessageIDs(convID, "", legacyTS, "legacy receive-only", true)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      legacyMsgID,
+		ConversationID: convID,
+		SenderName:     "Me",
+		SenderNumber:   "",
+		Body:           "legacy receive-only",
+		TimestampMS:    legacyTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       legacySourceID,
+	}); err != nil {
+		t.Fatalf("seed legacy receive-only row: %v", err)
+	}
+
+	// A confirmed sent-local: owner at signal:local:H2 must remain untouched when a
+	// SentAt=0 Desktop row happens to land on the same timestamp.
+	guardedMsgID, _ := signalDesktopMessageIDs(convID, "", guardedTS, "confirmed send", true)
+	guardedSourceID := v2keys.SignalSentLocalAlias(convID, guardedTS)
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      guardedMsgID,
+		ConversationID: convID,
+		SenderName:     "Me",
+		SenderNumber:   "",
+		Body:           "confirmed send",
+		TimestampMS:    guardedTS,
+		Status:         "sent",
+		IsFromMe:       true,
+		SourcePlatform: "signal",
+		SourceID:       guardedSourceID,
+	}); err != nil {
+		t.Fatalf("seed confirmed sent-local row: %v", err)
+	}
+
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{{
+			ID: "conv-1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: guardedTS,
+		}},
+		Messages: []signalDesktopMessageRow{
+			{
+				ID:             "legacy-no-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         0,
+				ReceivedAt:     legacyTS,
+				Body:           "legacy receive-only",
+			},
+			{
+				ID:             "colliding-no-sent-at",
+				ConversationID: "conv-1",
+				Type:           "outgoing",
+				SentAt:         0,
+				ReceivedAt:     guardedTS,
+				Body:           "confirmed send",
+			},
+		},
+	})
+
+	result, err := (&SignalDesktop{
+		SupportDir: supportDir,
+		MyName:     "Max",
+		MyAddress:  "",
+		SinceMS:    -1,
+	}).ImportFromDB(store)
+	if err != nil {
+		t.Fatalf("ImportFromDB: %v", err)
+	}
+	if result.MessagesDuplicate != 1 || result.MessagesImported != 1 {
+		t.Fatalf("ImportFromDB result = %+v, want duplicate=1 imported=1", result)
+	}
+
+	rows, err := store.GetMessagesByConversation(convID, 10)
+	if err != nil {
+		t.Fatalf("GetMessagesByConversation: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("got %d rows after re-import, want 3 (1 migrated legacy + 1 preserved sent-local + 1 new received)", len(rows))
+	}
+	if oldLegacy, _ := store.GetMessageByID(legacyMsgID); oldLegacy != nil {
+		t.Fatalf("legacy row %s still exists after migration to received: %+v", legacyMsgID, oldLegacy)
+	}
+	receivedMsgID := "signal:received:" + strings.TrimPrefix(legacySourceID, "local:")
+	migrated, err := store.GetMessageByID(receivedMsgID)
+	if err != nil || migrated == nil || migrated.SourceID != "received:"+strings.TrimPrefix(legacySourceID, "local:") || migrated.Body != "legacy receive-only" {
+		t.Fatalf("migrated row = (%+v, %v), want %s with received: source", migrated, err, receivedMsgID)
+	}
+	guardedAfter, err := store.GetMessageByID(guardedMsgID)
+	if err != nil || guardedAfter == nil || guardedAfter.SourceID != guardedSourceID {
+		t.Fatalf("guarded sent-local row = (%+v, %v), want untouched source_id=%q", guardedAfter, err, guardedSourceID)
+	}
+}

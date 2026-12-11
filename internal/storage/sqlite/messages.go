@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -1159,26 +1160,44 @@ func findOutgoingMessagesByRemoteIDsTx(
 	if len(unique) == 0 {
 		return nil, nil
 	}
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(unique)), ",")
-	args := make([]any, 0, 1+len(unique))
-	args = append(args, accountID)
-	for _, id := range unique {
-		args = append(args, id)
+	const maxRemoteIDChunk = 500
+	var messages []Message
+	for start := 0; start < len(unique); start += maxRemoteIDChunk {
+		end := start + maxRemoteIDChunk
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, accountID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := q.QueryContext(ctx, `
+			SELECT `+messageColumns+`
+			FROM messages
+			WHERE account_id = ?
+			  AND direction = 'outgoing'
+			  AND remote_message_id IN (`+placeholders+`)
+			ORDER BY occurred_at_ms ASC, message_id ASC
+		`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
+		}
+		chunkMessages, err := collectRows(rows, scanMessage)
+		if err != nil {
+			return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
+		}
+		messages = append(messages, chunkMessages...)
 	}
-	rows, err := q.QueryContext(ctx, `
-		SELECT `+messageColumns+`
-		FROM messages
-		WHERE account_id = ?
-		  AND direction = 'outgoing'
-		  AND remote_message_id IN (`+placeholders+`)
-		ORDER BY occurred_at_ms ASC, message_id ASC
-	`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
-	}
-	messages, err := collectRows(rows, scanMessage)
-	if err != nil {
-		return nil, fmt.Errorf("find outgoing messages by remote ids: %w", err)
+	if len(unique) > maxRemoteIDChunk && len(messages) > 1 {
+		sort.Slice(messages, func(i, j int) bool {
+			if messages[i].OccurredAtMS != messages[j].OccurredAtMS {
+				return messages[i].OccurredAtMS < messages[j].OccurredAtMS
+			}
+			return messages[i].MessageID < messages[j].MessageID
+		})
 	}
 	return messages, nil
 }

@@ -3211,7 +3211,7 @@ func TestRound4SignalLocalPromotionAndDedupeHardening(t *testing.T) {
 			t.Fatal("empty-sender projected row missing after dedupe")
 		}
 
-		// 6. Round 9 P2-3: Verify promotion lookups use idx_messages_source / primary key rather than chat scans.
+		// 6. Round 9 P2-3: Verify promotion lookups use idx_messages_source / primary key rather than scans.
 		checkPlan := func(label, query string, args ...any) {
 			t.Helper()
 			rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
@@ -3229,33 +3229,55 @@ func TestRound4SignalLocalPromotionAndDedupeHardening(t *testing.T) {
 				plans = append(plans, detail)
 			}
 			joined := strings.Join(plans, " | ")
-			if !strings.Contains(joined, "idx_messages_source") && !strings.Contains(joined, "sqlite_autoindex_messages_1") && !strings.Contains(joined, "USING PRIMARY KEY") {
-				t.Fatalf("%s query plan = %q, want idx_messages_source or primary-key index lookup", label, joined)
+			if strings.Contains(joined, "SCAN") {
+				t.Fatalf("%s query plan = %q, must not perform SCAN", label, joined)
+			}
+			if !strings.Contains(joined, "SEARCH") ||
+				(!strings.Contains(joined, "idx_messages_source") && !strings.Contains(joined, "sqlite_autoindex_messages_1") && !strings.Contains(joined, "USING PRIMARY KEY")) {
+				t.Fatalf("%s query plan = %q, want SEARCH via idx_messages_source or primary-key index", label, joined)
 			}
 		}
-		checkPlan("canonical->local promotion", `
-			SELECT message_id, source_id, body, media_id, sender_number
-			FROM messages
-			WHERE conversation_id = ?
-			  AND source_platform = 'signal'
-			  AND is_from_me = 1
-			  AND substr(message_id, 1, 13) = 'signal:local:'
-			  AND source_id IN (?, ?, ?, ?)
-			  AND source_id != ''
-			ORDER BY message_id ASC
-			LIMIT 1
-		`, convID, "1", "sent:1", "sent-local:1", "local:1")
-		checkPlan("sent-local->source promotion", `
-			SELECT message_id, source_id
-			FROM messages
-			WHERE source_platform = 'signal'
-			  AND source_id = ?
-			  AND source_id != ''
-			  AND conversation_id = ?
-			  AND is_from_me = 1
-			ORDER BY message_id ASC
-			LIMIT 1
-		`, "1", convID)
+		checkPlan("canonical->local promotion", signalCanonLocalPromotionQuery, convID, "1", "sent:1", "sent-local:1", "local:1")
+		checkPlan("sent-local->pk promotion", signalSentLocalPKLookupQuery, "signal:1", convID)
+		checkPlan("sent-local->source promotion", signalSentLocalSourceLookupQuery, "1", convID)
+
+		// 7. Round 10 P2-3: A sent-local: import racing live sync must not fold an
+		// unrelated legacy local:H row (e.g. receive-only photo A) into signal:T.
+		const sentLocalRaceTS = int64(1700010026000)
+		const sentLocalRaceTSStr = "1700010026000"
+		raceLocalHash := v2keys.SignalLocalAlias(convID, sentLocalRaceTS)
+		raceLocalMsgID := "signal:" + raceLocalHash
+		if err := store.UpsertMessage(&Message{
+			MessageID: raceLocalMsgID, ConversationID: convID, SenderNumber: "",
+			Body: "[Photo]", MediaID: "signallocal:photo-a", MimeType: "image/jpeg",
+			TimestampMS: sentLocalRaceTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: raceLocalHash,
+		}); err != nil {
+			t.Fatalf("UpsertMessage(raceLocalPhoto): %v", err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: "signal:" + sentLocalRaceTSStr, ConversationID: convID, SenderNumber: "",
+			Body: "text B", TimestampMS: sentLocalRaceTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: sentLocalRaceTSStr,
+		}); err != nil {
+			t.Fatalf("UpsertMessage(raceCanonicalText): %v", err)
+		}
+		sentLocalB := &Message{
+			MessageID: raceLocalMsgID, ConversationID: convID, SenderNumber: "",
+			Body: "text B", TimestampMS: sentLocalRaceTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: v2keys.SignalSentLocalAlias(convID, sentLocalRaceTS),
+		}
+		if err := store.UpsertMessage(sentLocalB); err != nil {
+			t.Fatalf("UpsertMessage(sentLocalB): %v", err)
+		}
+		keptOldPhoto, err := store.GetMessageByID(raceLocalMsgID)
+		if err != nil || keptOldPhoto == nil || keptOldPhoto.SourceID != raceLocalHash || keptOldPhoto.MediaID != "signallocal:photo-a" {
+			t.Fatalf("legacy local:H photo row after sent-local race = (%+v, %v), want untouched", keptOldPhoto, err)
+		}
+		keptCanonB, err := store.GetMessageByID("signal:" + sentLocalRaceTSStr)
+		if err != nil || keptCanonB == nil || keptCanonB.MediaID != "" || keptCanonB.Body != "text B" {
+			t.Fatalf("canonical signal:%s after sent-local race = (%+v, %v), want text B with empty MediaID", sentLocalRaceTSStr, keptCanonB, err)
+		}
 	})
 }
 
