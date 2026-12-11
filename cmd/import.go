@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/rs/zerolog"
 
@@ -124,7 +127,11 @@ func RunImport(logger zerolog.Logger, source string, args []string) error {
 		if hasFlag(args, "--full") {
 			imp.SinceMS = -1
 		}
-		result, err := imp.ImportFromDB(a.Store)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		afterStop := context.AfterFunc(ctx, stop)
+		defer afterStop()
+		result, err := imp.ImportFromDBContext(ctx, a.Store)
 		if err != nil {
 			return fmt.Errorf("import signal desktop: %w", err)
 		}

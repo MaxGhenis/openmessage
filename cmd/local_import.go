@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -48,6 +50,7 @@ func (s *imessageSyncScheduler) recordFullSync() {
 }
 
 type localImportRunner struct {
+	ctx                     context.Context
 	policy                  app.LocalImportPolicy
 	sandboxed               bool
 	isDemo                  bool
@@ -57,10 +60,17 @@ type localImportRunner struct {
 	signalAccount           func() (account string, paired bool)
 	iMessageSupported       func() bool
 	importWhatsApp          func() (*importer.ImportResult, error)
-	importSignalIncremental func(account string) (*importer.ImportResult, error)
-	importSignalFull        func(account string) (*importer.ImportResult, error)
+	importSignalIncremental func(ctx context.Context, account string) (*importer.ImportResult, error)
+	importSignalFull        func(ctx context.Context, account string) (*importer.ImportResult, error)
 	importIMessage          func() (*importer.ImportResult, error)
 	publish                 func()
+}
+
+func (r *localImportRunner) runContext() context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
 }
 
 func (r *localImportRunner) shouldStartIncremental() bool {
@@ -75,16 +85,27 @@ func (r *localImportRunner) syncIncremental() {
 	if r.sandboxed || r.isDemo {
 		return
 	}
+	ctx := r.runContext()
+	if ctx.Err() != nil {
+		return
+	}
 	if r.lastImportErr == nil {
 		r.lastImportErr = map[string]string{}
 	}
 	changed := false
 	syncPlatform := func(platform, successMsg string, run func() (*importer.ImportResult, error)) {
-		if !r.policy.Enabled(platform) || run == nil {
+		if ctx.Err() != nil || !r.policy.Enabled(platform) || run == nil {
 			return
 		}
 		result, err := run()
 		if err != nil {
+			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+				return
+			}
+			if errors.Is(err, importer.ErrSignalImportLocked) {
+				r.logger.Debug().Str("platform", platform).Msg("Local platform sync skipped while import lock is held")
+				return
+			}
 			logSyncError(r.logger, r.lastImportErr, platform, err)
 			return
 		}
@@ -110,7 +131,7 @@ func (r *localImportRunner) syncIncremental() {
 				if r.importSignalIncremental == nil {
 					return nil, nil
 				}
-				return r.importSignalIncremental(account)
+				return r.importSignalIncremental(ctx, account)
 			})
 		}
 	}
@@ -135,7 +156,8 @@ func (r *localImportRunner) safeSyncIncremental() {
 }
 
 func (r *localImportRunner) syncSignalFull() {
-	if r.isDemo || !r.policy.Enabled("signal") {
+	ctx := r.runContext()
+	if r.isDemo || !r.policy.Enabled("signal") || ctx.Err() != nil {
 		return
 	}
 	if r.signalAccount == nil || r.importSignalFull == nil {
@@ -145,8 +167,15 @@ func (r *localImportRunner) syncSignalFull() {
 	if !paired {
 		return
 	}
-	result, err := r.importSignalFull(account)
+	result, err := r.importSignalFull(ctx, account)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, importer.ErrSignalImportLocked) {
+			r.logger.Debug().Msg("Periodic Signal full rescan skipped while import lock is held")
+			return
+		}
 		r.logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")
 		return
 	}
