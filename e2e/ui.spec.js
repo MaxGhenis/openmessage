@@ -7563,6 +7563,72 @@ test('downloads images from hover actions, keyboard focus, and fullscreen viewer
   await expect(overlay).toHaveCount(0);
 });
 
+test('browses conversation photos by button, keyboard, and swipe', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const ids = ['carousel-first', 'carousel-middle', 'carousel-last', 'carousel-unavailable'];
+  const timestamp = Date.now();
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    for (const [index, id] of ids.entries()) {
+      messages.push({
+        MessageID: id,
+        ConversationID: threadID,
+        Body: `Photo caption ${index + 1}`,
+        IsFromMe: false,
+        TimestampMS: timestamp + index,
+        Status: 'RECEIVED',
+        MimeType: 'image/png',
+        MediaID: id,
+        ...(id === 'carousel-unavailable' ? { media_unavailable: 'Image unavailable' } : {}),
+      });
+    }
+    await route.fulfill({ response, json: messages });
+  });
+  await page.route(/\/api\/media\/carousel-(first|middle|last)(\?|$)/, route => route.fulfill({
+    contentType: 'image/png',
+    body: onePixelPNG,
+  }));
+
+  await openConversation(page, 'Sarah Chen');
+  const opener = page.locator('[data-msg-id="carousel-middle"]').getByRole('button', { name: 'Open photo viewer' });
+  await opener.click();
+  const viewer = page.getByRole('dialog', { name: 'Photo viewer' });
+  const counter = viewer.locator('.fullscreen-counter');
+  const photo = viewer.locator('.fullscreen-frame img');
+  await expect(counter).toHaveText('2 / 3');
+  await expect(photo).toHaveAttribute('src', /carousel-middle/);
+  await expect(viewer.locator('.fullscreen-caption')).toHaveText('Photo caption 2');
+
+  await viewer.getByRole('button', { name: 'Next photo' }).click();
+  await expect(counter).toHaveText('3 / 3');
+  await expect(viewer.getByRole('button', { name: 'Next photo' })).toBeDisabled();
+  await expect(photo).toHaveAttribute('src', /carousel-last/);
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    viewer.getByRole('button', { name: 'Download media' }).click(),
+  ]);
+  expect(download.url()).toContain('carousel-last');
+  expect(download.url()).toContain('download=1');
+
+  await page.keyboard.press('ArrowLeft');
+  await expect(counter).toHaveText('2 / 3');
+  await viewer.locator('.fullscreen-stage').evaluate(stage => {
+    const touch = x => new Touch({ identifier: 1, target: stage, clientX: x, clientY: 100 });
+    stage.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [touch(100)] }));
+    stage.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, changedTouches: [touch(180)] }));
+  });
+  await expect(counter).toHaveText('1 / 3');
+  await expect(viewer.getByRole('button', { name: 'Previous photo' })).toBeDisabled();
+  await expect(photo).toHaveAttribute('src', /carousel-first/);
+
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
 test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm, and disables unavailable/queued-GIF downloads', async ({ page }) => {
   // 1. Upload a real video so e2e-server stores it, then reload with IntersectionObserver
   // stubbed so the video stays deferred (no src hydrated) before download.
@@ -7744,8 +7810,17 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
   await page.keyboard.press('Escape');
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 
-  // 3. Queued file send (blob URL) downloads directly and stays downloadable in fullscreen even if send confirms & prunes while open.
+  // 3. A queued image remains downloadable even if it is confirmed while
+  // another photo is selected in the viewer.
   await openConversation(page, 'Sarah Chen');
+  await page.locator('#file-input').setInputFiles({
+    name: 'earlier-pic.png',
+    mimeType: 'image/png',
+    buffer: onePixelPNG,
+  });
+  await page.locator('#send-btn').click();
+  await expect(page.locator('#messages-area .msg').last().locator('img[src*="/api/media/"]')).toBeVisible();
+
   await page.evaluate(() => window.dispatchEvent(new Event('offline')));
   try {
     await page.locator('#file-input').setInputFiles({
@@ -7768,8 +7843,13 @@ test('downloads deferred videos, MP4 GIF videos, queued media surviving confirm,
     await pendingImg.click();
     const blobOverlay = page.locator('.msg-image-fullscreen');
     await expect(blobOverlay).toBeVisible();
+    await blobOverlay.getByRole('button', { name: 'Previous photo' }).click();
+    await expect(blobOverlay.locator('.fullscreen-frame img')).toHaveAttribute('src', /\/api\/media\//);
+
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await expect.poll(async () => page.evaluate(() => localStorage.getItem('openmessage.pending_sends.v1') || '[]')).not.toContain('queued-pic.png');
+    await blobOverlay.getByRole('button', { name: 'Next photo' }).click();
+    await expect(blobOverlay.locator('.fullscreen-frame img')).toHaveAttribute('src', /^blob:/);
 
     const [postConfirmFsDownload] = await Promise.all([
       page.waitForEvent('download'),
