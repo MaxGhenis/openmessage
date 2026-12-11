@@ -534,6 +534,38 @@ test('shows platform badges and filters threads by source', async ({ page }) => 
   await expect(page.locator('#chat-header-source')).toContainText('WhatsApp');
 });
 
+test('hides empty Google download placeholders until content arrives in a direct thread', async ({ page, request }) => {
+  const conversations = await (await request.get('/api/conversations?limit=200')).json();
+  const threadID = conversations.find(conversation => conversation.Name === 'Sarah Chen').ConversationID;
+  const placeholderID = 'empty-google-auto-download';
+  let body = '';
+  await page.route(new RegExp(`/api/conversations/${escapeRegExp(threadID)}/messages\\?`), async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    messages.push({
+      MessageID: placeholderID,
+      ConversationID: threadID,
+      Body: body,
+      SourcePlatform: 'sms',
+      IsFromMe: false,
+      TimestampMS: Date.now(),
+      Status: body ? 'INCOMING_COMPLETE' : 'INCOMING_AUTO_DOWNLOADING',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+
+  await openConversation(page, 'Sarah Chen');
+  const thread = page.locator('#messages-area');
+  await expect(thread.getByText('There is a new Thai place on Valencia')).toBeVisible();
+  const row = thread.locator(`[data-msg-id="${placeholderID}"]`);
+  await expect(row).toHaveCount(0);
+
+  body = 'The download finished';
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await expect(row).toContainText(body);
+});
+
 test('opens the platforms screen from the empty-state onboarding CTA', async ({ page }) => {
   await page.route('**/api/status', async route => {
     await route.fulfill({
