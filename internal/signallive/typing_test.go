@@ -1033,20 +1033,23 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		bridge, _, reqs, reply := newHarness(t)
 
 		// Start #1 completes (gen 1).
+		startErrCh := make(chan error, 1)
 		go func() {
-			r := recvReq(t, reqs, "start #1")
-			reply(r.ID)
+			startErrCh <- bridge.SendTyping(context.Background(), "signal:+15551234567", true)
 		}()
-		if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
+		r1 := recvReq(t, reqs, "start #1")
+		reply(r1.ID)
+		if err := <-startErrCh; err != nil {
 			t.Fatalf("start #1 err = %v", err)
 		}
 
 		// Start #2 after re-enable completes (gen 2), deleting the lane.
 		go func() {
-			r := recvReq(t, reqs, "start #2")
-			reply(r.ID)
+			startErrCh <- bridge.SendTyping(context.Background(), "signal:+15551234567", true)
 		}()
-		if err := bridge.SendTyping(context.Background(), "signal:+15551234567", true); err != nil {
+		r2 := recvReq(t, reqs, "start #2")
+		reply(r2.ID)
+		if err := <-startErrCh; err != nil {
 			t.Fatalf("start #2 err = %v", err)
 		}
 
@@ -1152,6 +1155,212 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		reply(lastReq.ID)
 		for _, req := range firstBatch[1:] {
 			reply(req.ID)
+		}
+	})
+
+	t.Run("P2 clear does not adopt newer start generation when lane changes mid-wait", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+
+		// Start #1 (gen 1) stays in flight while ClearTyping begins waiting on it.
+		err := bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		var uncertain interface{ TypingPossiblyDelivered() bool }
+		if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+			t.Fatalf("start #1 err = %v, want TypingPossiblyDelivered", err)
+		}
+		start1Req := recvReq(t, reqs, "start #1")
+
+		clearWoke := make(chan struct{})
+		releaseClearLoop := make(chan struct{})
+		var wokeOnce sync.Once
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseClearLoop) }) })
+		bridge.testAfterTypingWait = func() {
+			wokeOnce.Do(func() { close(clearWoke) })
+			<-releaseClearLoop
+		}
+
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		optOutCtx, cancelOptOut := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancelOptOut()
+		clearErrCh := make(chan error, 1)
+		go func() {
+			clearErrCh <- bridge.ClearTyping(optOutCtx, "signal:+15551234567")
+		}()
+
+		// Give ClearTyping a moment to enter select on start #1's waitDone, then finish start #1.
+		time.Sleep(15 * time.Millisecond)
+		reply(start1Req.ID)
+
+		select {
+		case <-clearWoke:
+		case <-time.After(time.Second):
+			t.Fatal("ClearTyping never woke from start #1 waitDone")
+		}
+
+		// While ClearTyping is paused after passing its context check, start #2 (gen 2)
+		// acquires the lane and holds it awaiting signal-cli's reply.
+		start2ErrCh := make(chan error, 1)
+		go func() {
+			start2ErrCh <- bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		}()
+		start2Req := recvReq(t, reqs, "start #2")
+		if start2Req.Params["stop"] != nil {
+			t.Fatalf("expected start #2 (no stop=true), got %+v", start2Req.Params)
+		}
+
+		// Resume ClearTyping: it must see start #2 holding the lane and drop as superseded
+		// rather than adopting start #2's generation or waiting for start #2.
+		releaseOnce.Do(func() { close(releaseClearLoop) })
+
+		select {
+		case clearErr := <-clearErrCh:
+			var skipper interface{ TypingSkipReason() string }
+			if !errors.As(clearErr, &skipper) || skipper.TypingSkipReason() != "superseded" {
+				t.Fatalf("ClearTyping err = %v, want TypingSkipReason=superseded", clearErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ClearTyping stalled behind start #2 instead of dropping as superseded")
+		}
+
+		reply(start2Req.ID)
+		select {
+		case err2 := <-start2ErrCh:
+			if err2 != nil {
+				t.Fatalf("start #2 err = %v", err2)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for start #2")
+		}
+
+		select {
+		case unexpected := <-reqs:
+			t.Fatalf("superseded clear unexpectedly sent %+v after start #2", unexpected)
+		case <-time.After(60 * time.Millisecond):
+		}
+	})
+
+	t.Run("P2 queued deferred clear does not block fresh start to 17th target", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+		const totalTargets = signalMaxConcurrentDeferredTypingClears + 1
+
+		startReqs := make([]rpcReq, 0, totalTargets)
+		for i := 0; i < totalTargets; i++ {
+			target := "signal:+1555000" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "00"
+			err := bridge.SendTyping(context.Background(), target, true)
+			var uncertain interface{ TypingPossiblyDelivered() bool }
+			if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+				t.Fatalf("target %d slow start err = %v, want TypingPossiblyDelivered", i, err)
+			}
+			startReqs = append(startReqs, recvReq(t, reqs, "slow start"))
+		}
+
+		bridge.QueuePendingTypingClears()
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		for _, r := range startReqs {
+			reply(r.ID)
+		}
+
+		// Collect all 16 held deferred clears so the 17th target's deferred clear is queued on sem.
+		firstBatch := make([]rpcReq, 0, signalMaxConcurrentDeferredTypingClears)
+		clearedTargets := make(map[string]bool, signalMaxConcurrentDeferredTypingClears)
+		for i := 0; i < signalMaxConcurrentDeferredTypingClears; i++ {
+			req := recvReq(t, reqs, "held deferred clear")
+			firstBatch = append(firstBatch, req)
+			if recip, _ := req.Params["recipients"].([]any); len(recip) > 0 {
+				if s, _ := recip[0].(string); s != "" {
+					clearedTargets[s] = true
+				}
+			}
+		}
+
+		// Find which target is still queued waiting for a sem slot.
+		var queuedTarget string
+		for i := 0; i < totalTargets; i++ {
+			recip := "+1555000" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "00"
+			if !clearedTargets[recip] {
+				queuedTarget = "signal:" + recip
+				break
+			}
+		}
+		if queuedTarget == "" {
+			t.Fatal("failed to identify queued 17th target")
+		}
+
+		// A fresh start to that 17th target must replace the queued clear instead of returning busy.
+		freshErrCh := make(chan error, 1)
+		go func() {
+			freshErrCh <- bridge.SendTyping(context.Background(), queuedTarget, true)
+		}()
+		freshReq := recvReq(t, reqs, "fresh start on 17th target")
+		if freshReq.Params["stop"] != nil {
+			t.Fatalf("expected fresh start (no stop=true), got %+v", freshReq.Params)
+		}
+		reply(freshReq.ID)
+		if err := <-freshErrCh; err != nil {
+			t.Fatalf("fresh start on 17th target err = %v, want nil", err)
+		}
+
+		// Unblock the 16 held slots; the replaced 17th clear must be dropped.
+		for _, req := range firstBatch {
+			reply(req.ID)
+		}
+		select {
+		case unexpected := <-reqs:
+			t.Fatalf("replaced queued clear unexpectedly dispatched %+v", unexpected)
+		case <-time.After(60 * time.Millisecond):
+		}
+	})
+
+	t.Run("P2 late-start records are scoped to current account and cleared on unpair", func(t *testing.T) {
+		bridge, _, _, _ := newHarness(t)
+		bridge.typingMu.Lock()
+		bridge.typingRecentLateStarts = map[string]signalLateStartRecord{
+			signalTypingLaneKey("+15551234567", false): {
+				conversationID: "signal:+15551234567",
+				account:        "+15550001111",
+				recipient:      "+15551234567",
+				completedAt:    time.Now(),
+				gen:            1,
+			},
+		}
+		bridge.typingMu.Unlock()
+
+		// Switching to account B must not list or clear account A's late-start record.
+		bridge.mu.Lock()
+		bridge.account = "+15550002222"
+		bridge.mu.Unlock()
+		if got := bridge.PendingTypingConversationIDs(); len(got) != 0 {
+			t.Fatalf("PendingTypingConversationIDs on account B = %v, want empty", got)
+		}
+		bridge.QueuePendingTypingClears()
+		bridge.typingMu.Lock()
+		laneCount := len(bridge.typingLanes)
+		bridge.typingMu.Unlock()
+		if laneCount != 0 {
+			t.Fatalf("QueuePendingTypingClears on account B armed %d lane(s), want 0", laneCount)
+		}
+
+		// UnpairContext clears late-start records completely even if account A later re-pairs.
+		bridge.mu.Lock()
+		bridge.account = "+15550001111"
+		bridge.mu.Unlock()
+		if err := bridge.UnpairContext(context.Background()); err != nil {
+			t.Fatalf("UnpairContext err = %v", err)
+		}
+		bridge.mu.Lock()
+		bridge.account = "+15550001111"
+		bridge.connected = true
+		bridge.mu.Unlock()
+		if got := bridge.PendingTypingConversationIDs(); len(got) != 0 {
+			t.Fatalf("PendingTypingConversationIDs after UnpairContext = %v, want empty", got)
 		}
 	})
 }
