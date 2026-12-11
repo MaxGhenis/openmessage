@@ -7892,6 +7892,15 @@ body::after {
     return 'Video codec not supported in this browser';
   }
 
+  function resetMediaRetryStateForCompat(el) {
+    el.dataset.mediaCompatTried = 'true';
+    delete el.dataset.mediaLoaded;
+    delete el.dataset.mediaRetries;
+    delete el.dataset.mediaHeadOk;
+    delete el.dataset.mediaLastHeadStatus;
+    delete el.dataset.mediaLastVideoError;
+  }
+
   async function tryVideoCompatFallback(el, baseSrc, { requireOriginalHeadOk = false } = {}) {
     if (!el || el.dataset.mediaFailed === 'true' || mediaRetriesInFlight.has(el)) return false;
     if (!baseSrc || !baseSrc.startsWith('/api/') || el.dataset.mediaCompatTried === 'true') {
@@ -7923,12 +7932,7 @@ body::after {
         el.dataset.mediaOriginalOk = 'true';
       }
 
-      el.dataset.mediaCompatTried = 'true';
-      delete el.dataset.mediaLoaded;
-      delete el.dataset.mediaRetries;
-      delete el.dataset.mediaHeadOk;
-      delete el.dataset.mediaLastHeadStatus;
-      delete el.dataset.mediaLastVideoError;
+      resetMediaRetryStateForCompat(el);
       el.style.display = 'none';
       const loader = ensureMediaLoader(el, 'video');
       clearMediaLoaderTimer(loader);
@@ -7974,6 +7978,7 @@ body::after {
       return false;
     } catch (_) {
       if (!el.isConnected) return true;
+      resetMediaRetryStateForCompat(el);
       el.src = compatSrc;
       el.load();
       return true;

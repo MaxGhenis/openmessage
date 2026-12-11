@@ -9993,6 +9993,53 @@ test('retries strict compat=h264 GET once after initial HEAD 200 before failing'
   expect(compatGetCount).toBe(2);
 });
 
+test('resets retry state when original HEAD rejects at network layer before compat=h264 fallback', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  let origHeadCount = 0;
+  const compatRequests = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head-network-reject', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      compatRequests.push({ method: request.method(), retry: url.searchParams.get('retry') || '' });
+      await route.abort('failed');
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      origHeadCount += 1;
+      if (origHeadCount <= 6) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'temporary' }),
+        });
+        return;
+      }
+      // 7th HEAD comes from tryVideoCompatFallback({ requireOriginalHeadOk: true }) after 6 retries exhaust.
+      await route.abort('failed');
+      return;
+    }
+    await route.abort('failed');
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video unavailable', { timeout: 20_000 });
+  await expect(loader.locator('a.msg-media-download-link')).toHaveCount(0);
+  const video = thread.message.locator('video');
+  await expect(video).toHaveAttribute('data-media-compat-tried', 'true');
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  expect(origHeadCount).toBe(7);
+  expect(compatRequests.some(r => r.method === 'GET' && r.retry === '')).toBe(true);
+  expect(compatRequests.some(r => r.method === 'GET' && r.retry === '1')).toBe(true);
+});
+
 test('keyboard PageUp then End restores thread bottom-follow when compose box grows', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
   const messagesArea = page.locator('#messages-area');
