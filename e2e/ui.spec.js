@@ -9087,6 +9087,11 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     });
     await older404Started;
 
+    // TEMPORARY repro (removed before merge): force the extra pre-flip latest refresh that the
+    // e2e notifier's 5 s fallback tick sometimes causes, so the old count-based gate hangs every run.
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 500);
+    await expect.poll(() => draftsFetchCount, { message: 'extra latest refresh fetched drafts' }).toBeGreaterThanOrEqual(2);
+
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
     phase = 'refresh1_seen_then_aborted';
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
