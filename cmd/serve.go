@@ -813,12 +813,15 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
 				DownloadWhatsAppMedia:               a.DownloadWhatsAppMedia,
+				DownloadWhatsAppMediaContext:        a.DownloadWhatsAppMediaContext,
 				DownloadSignalMedia:                 a.DownloadSignalMedia,
+				DownloadSignalMediaContext:          a.DownloadSignalMediaContext,
 				StartDeepBackfill:                   a.StartDeepBackfill,
 				StartWindowBackfill:                 a.StartGoogleWindowBackfill,
 				BackfillStatus:                      func() any { return a.GetBackfillProgress() },
 				BackfillPhone:                       a.BackfillConversationByPhone,
 				SyncGoogleContacts:                  a.SyncGoogleContacts,
+				MediaCompatCacheDir:                 filepath.Join(a.DataDir, "video-compat"),
 			})
 		} else {
 			httpHandler = web.ProtectLocalControl(controlAuth.Handler(mcpHTTPHandler))

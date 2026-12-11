@@ -35,6 +35,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/maxghenis/openmessage/internal/whatsappmedia"
 )
 
@@ -194,6 +195,129 @@ var uploadMedia = func(cli *whatsmeow.Client, ctx context.Context, plaintext []b
 
 var downloadMediaWithPath = func(cli *whatsmeow.Client, ctx context.Context, directPath string, encFileHash, fileHash, mediaKey []byte, mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool) ([]byte, error) {
 	return cli.DownloadMediaWithPath(ctx, directPath, encFileHash, fileHash, mediaKey, mediaType, mmsType, allowNoHash)
+}
+
+// boundedMediaWriteFile wraps *os.File without embedding it so io.Copy cannot
+// bypass Write bounds via promoted (*os.File).ReadFrom or SyscallConn.
+type boundedMediaWriteFile struct {
+	file     *os.File
+	maxBytes int64
+}
+
+var _ whatsmeow.File = (*boundedMediaWriteFile)(nil)
+
+func (w *boundedMediaWriteFile) checkBounds(end int64) error {
+	if w.maxBytes > 0 && end > w.maxBytes {
+		return media.ErrTooLarge
+	}
+	return nil
+}
+
+func (w *boundedMediaWriteFile) Read(p []byte) (int, error) {
+	return w.file.Read(p)
+}
+
+func (w *boundedMediaWriteFile) ReadAt(p []byte, off int64) (int, error) {
+	return w.file.ReadAt(p, off)
+}
+
+func (w *boundedMediaWriteFile) Seek(offset int64, whence int) (int64, error) {
+	return w.file.Seek(offset, whence)
+}
+
+func (w *boundedMediaWriteFile) Stat() (os.FileInfo, error) {
+	return w.file.Stat()
+}
+
+func (w *boundedMediaWriteFile) Truncate(size int64) error {
+	if err := w.checkBounds(size); err != nil {
+		return err
+	}
+	return w.file.Truncate(size)
+}
+
+func (w *boundedMediaWriteFile) Write(p []byte) (int, error) {
+	pos, err := w.file.Seek(0, io.SeekCurrent)
+	if err == nil {
+		if bErr := w.checkBounds(pos + int64(len(p))); bErr != nil {
+			return 0, bErr
+		}
+	}
+	return w.file.Write(p)
+}
+
+func (w *boundedMediaWriteFile) WriteAt(p []byte, off int64) (int, error) {
+	if bErr := w.checkBounds(off + int64(len(p))); bErr != nil {
+		return 0, bErr
+	}
+	return w.file.WriteAt(p, off)
+}
+
+func (w *boundedMediaWriteFile) ReadFrom(r io.Reader) (int64, error) {
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		nr, rErr := r.Read(buf)
+		if nr > 0 {
+			nw, wErr := w.Write(buf[:nr])
+			total += int64(nw)
+			if wErr != nil {
+				return total, wErr
+			}
+			if nw != nr {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return total, nil
+			}
+			return total, rErr
+		}
+	}
+}
+
+// whatsmeowEncryptedMediaSlackBytes accounts for AES-CBC PKCS7 padding (1-16
+// bytes) plus the 10-byte HMAC trailer when DownloadMediaWithPathToFile writes
+// encrypted bytes before decrypting and truncating to plaintext FileLength.
+const whatsmeowEncryptedMediaSlackBytes int64 = 64
+
+func boundedEncryptedMediaWriteLimit(maxBytes int64) int64 {
+	if maxBytes <= 0 || maxBytes > (1<<62) {
+		return maxBytes
+	}
+	return maxBytes + whatsmeowEncryptedMediaSlackBytes
+}
+
+var downloadMediaToFileWithPath = func(cli *whatsmeow.Client, ctx context.Context, directPath string, encFileHash, fileHash, mediaKey []byte, mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool, maxBytes int64) ([]byte, error) {
+	tmp, err := os.CreateTemp("", "openmessage-wa-dl-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
+	bw := &boundedMediaWriteFile{file: tmp, maxBytes: boundedEncryptedMediaWriteLimit(maxBytes)}
+	if err := cli.DownloadMediaWithPathToFile(ctx, directPath, encFileHash, fileHash, mediaKey, mediaType, mmsType, allowNoHash, bw); err != nil {
+		return nil, err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	var reader io.Reader = tmp
+	if maxBytes > 0 {
+		reader = io.LimitReader(tmp, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, media.ErrTooLarge
+	}
+	return data, nil
 }
 
 var connectClient = func(cli *whatsmeow.Client) error {
@@ -2297,15 +2421,30 @@ func (b *Bridge) LeaveGroup(conversationID string) error {
 }
 
 func (b *Bridge) DownloadStoredMedia(msg *db.Message) ([]byte, string, error) {
+	return b.DownloadStoredMediaContext(context.Background(), msg, -1)
+}
+
+// DownloadStoredMediaContext downloads WhatsApp media for msg while honoring ctx
+// cancellation and rejecting payloads exceeding maxBytes (when maxBytes > 0).
+func (b *Bridge) DownloadStoredMediaContext(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	if msg == nil {
 		return nil, "", errors.New("message not found")
 	}
 	if whatsappmedia.IsLocalMediaRef(msg.MediaID) {
-		return downloadLocalWhatsAppMedia(msg.MediaID, msg.MimeType)
+		return downloadLocalWhatsAppMediaBounded(msg.MediaID, msg.MimeType, maxBytes)
 	}
 	ref, err := decodeStoredMediaRef(msg.MediaID)
 	if err != nil {
 		return nil, "", err
+	}
+	if maxBytes > 0 && ref.FileLength > uint64(maxBytes) {
+		return nil, "", media.ErrTooLarge
 	}
 	mediaType, err := mediaTypeForMIME(msg.MimeType)
 	if err != nil {
@@ -2335,14 +2474,28 @@ func (b *Bridge) DownloadStoredMedia(msg *db.Message) ([]byte, string, error) {
 		return nil, "", errors.New("whatsapp media is missing a download path")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	dlCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	// allowNoHash preserves the pre-upgrade lenient behavior for stored refs
 	// that lack a plaintext hash; when the hash is present it is verified.
-	data, err := downloadMediaWithPath(cli, ctx, ref.DirectPath, fileEncSHA256, fileSHA256, mediaKey, mediaType, "", len(fileSHA256) == 0)
+	var data []byte
+	if maxBytes > 0 {
+		data, err = downloadMediaToFileWithPath(cli, dlCtx, ref.DirectPath, fileEncSHA256, fileSHA256, mediaKey, mediaType, "", len(fileSHA256) == 0, maxBytes)
+	} else {
+		data, err = downloadMediaWithPath(cli, dlCtx, ref.DirectPath, fileEncSHA256, fileSHA256, mediaKey, mediaType, "", len(fileSHA256) == 0)
+	}
 	if err != nil {
+		if errors.Is(err, media.ErrTooLarge) {
+			return nil, "", media.ErrTooLarge
+		}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
 		return nil, "", fmt.Errorf("download WhatsApp media: %w", err)
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, "", media.ErrTooLarge
 	}
 	return data, msg.MimeType, nil
 }
@@ -2401,13 +2554,34 @@ func (b *Bridge) DownloadMediaRef(kind string, ref storedMediaRef, mediaKeyHex, 
 }
 
 func downloadLocalWhatsAppMedia(mediaID, currentMIME string) ([]byte, string, error) {
+	return downloadLocalWhatsAppMediaBounded(mediaID, currentMIME, -1)
+}
+
+func downloadLocalWhatsAppMediaBounded(mediaID, currentMIME string, maxBytes int64) ([]byte, string, error) {
 	path, err := whatsappmedia.ResolveLocalMediaPath("", mediaID)
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, "", fmt.Errorf("read local WhatsApp media: %w", err)
+	}
+	defer f.Close()
+	if maxBytes > 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+			return nil, "", media.ErrTooLarge
+		}
+	}
+	var reader io.Reader = f
+	if maxBytes > 0 {
+		reader = io.LimitReader(f, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, "", fmt.Errorf("read local WhatsApp media: %w", err)
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, "", media.ErrTooLarge
 	}
 	mimeType := strings.TrimSpace(currentMIME)
 	if mimeType == "" {

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 	"github.com/rs/zerolog"
 )
 
@@ -172,5 +173,36 @@ func TestBridgeDownloadMediaLegacyGroupBehaviorSurvivesCoreExtraction(t *testing
 	}
 	if capturedMethod != "getAttachment" || !maps.Equal(capturedParams, wantParams) {
 		t.Fatalf("legacy daemon call = (%q, %#v), want (getAttachment, %#v)", capturedMethod, capturedParams, wantParams)
+	}
+}
+
+func TestDownloadMediaContextEnforcesCapAndCancel(t *testing.T) {
+	bridge := &Bridge{
+		configDir: t.TempDir(),
+		account:   "+15551230000",
+		connected: true,
+		logger:    zerolog.Nop(),
+	}
+	installDaemonCallForTest(bridge, func(ctx context.Context, _ string, _ map[string]any) (json.RawMessage, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Encodes 13 raw bytes ("legacy-group!").
+		return json.RawMessage(`{"data":"bGVnYWN5LWdyb3VwIQ"}`), nil
+	})
+
+	msg := &db.Message{
+		ConversationID: "signal-group:group-token",
+		MediaID:        "signalatt:attachment-legacy",
+		MimeType:       "video/mp4",
+	}
+	if _, _, err := bridge.DownloadMediaContext(context.Background(), msg, 8); !errors.Is(err, media.ErrTooLarge) {
+		t.Fatalf("remote signal cap err = %v, want media.ErrTooLarge", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := bridge.DownloadMediaContext(canceledCtx, msg, 64); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled signal ctx err = %v, want context.Canceled", err)
 	}
 }

@@ -163,11 +163,15 @@ func (a *App) LeaveWhatsAppGroup(conversationID string) error {
 }
 
 func (a *App) DownloadWhatsAppMedia(msg *db.Message) ([]byte, string, error) {
+	return a.DownloadWhatsAppMediaContext(context.Background(), msg, -1)
+}
+
+func (a *App) DownloadWhatsAppMediaContext(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
 	bridge, err := a.ensureWhatsApp()
 	if err != nil {
 		return nil, "", fmt.Errorf("init WhatsApp bridge: %w", err)
 	}
-	return bridge.DownloadStoredMedia(msg)
+	return bridge.DownloadStoredMediaContext(ctx, msg, maxBytes)
 }
 
 func (a *App) WhatsAppAvatar(conversationID string) ([]byte, string, error) {

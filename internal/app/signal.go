@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/maxghenis/openmessage/internal/db"
@@ -124,9 +125,13 @@ func (a *App) EditSignalMessage(conversationID, messageID, body string) (*db.Mes
 }
 
 func (a *App) DownloadSignalMedia(msg *db.Message) ([]byte, string, error) {
+	return a.DownloadSignalMediaContext(context.Background(), msg, -1)
+}
+
+func (a *App) DownloadSignalMediaContext(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
 	bridge, err := a.ensureSignal()
 	if err != nil {
 		return nil, "", fmt.Errorf("init Signal bridge: %w", err)
 	}
-	return bridge.DownloadMedia(msg)
+	return bridge.DownloadMediaContext(ctx, msg, maxBytes)
 }

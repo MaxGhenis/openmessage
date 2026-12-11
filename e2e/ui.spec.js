@@ -1425,6 +1425,8 @@ test('compose emoji drawer supports search/multi-pick and closes on typing or se
   await expect(panel).not.toHaveClass(/show/);
   await expect(btn).toHaveAttribute('aria-expanded', 'false');
   await expect(btn).not.toBeFocused();
+  await expect(page.locator('#messages-area .msg').last()).toContainText('🎉');
+  await expect(page.locator('#messages-area .msg').last().locator('.action-forward')).toBeEnabled();
 
   // Clicking message action triggers (.action-react, .action-reply, .action-forward) closes compose emoji drawer and syncs aria-expanded.
   const firstMsg = page.locator('#messages-area .msg').first();
@@ -9516,4 +9518,552 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     if (releaseDrafts) releaseDrafts();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
+});
+
+const tinyAudioOnlyMP4 = Buffer.from(
+  'AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAyZtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAZAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAACUXRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAZAAAAAAAAAAAAAAAAQEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAAGQAAAQAAAEAAAAAAcltZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAVOlXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAF0bWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAE4c3RibAAAAH5zdHNkAAAAAAAAAAEAAABubXA0YQAAAAAAAAABAAAAAAAAAAAAAQAQAAAAAKxEAAAAAAA2ZXNkcwAAAAADgICAJQABAASAgIAXQBUAAAAAAH0AAAAKZQWAgIAFEghW5QAGgICAAQIAAAAUYnRydAAAAAAAAH0AAAAKZQAAACBzdHRzAAAAAAAAAAIAAAAFAAAEAAAAAAEAAAE6AAAAHHN0c2MAAAAAAAAAAQAAAAEAAAAGAAAAAQAAACxzdHN6AAAAAAAAAAAAAAAGAAAAFQAAAAQAAAAEAAAABAAAAAQAAAAEAAAAFHN0Y28AAAAAAAAAAQAAA1IAAAAac2dwZAEAAAByb2xsAAAAAgAAAAH//wAAABxzYmdwAAAAAHJvbGwAAAABAAAABgAAAAEAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYyLjMuMTAwAAAACGZyZWUAAAAxbWRhdN4CAExhdmM2Mi4xMS4xMDAAAjBADgEYIAcBGCAHARggBwEYIAcBGCAH',
+  'base64',
+);
+
+const tinyH264MP4 = Buffer.from(
+  'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMtbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAGQAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAlh0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAGQAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAACAAAAAgAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAABkAAAAAAABAAAAAAHQbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAA8AAAABgBVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABe21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAATtzdGJsAAAAt3N0c2QAAAAAAAAAAQAAAKdhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAACAAIABIAAAASAAAAAAAAAABFUxhdmM2Mi4xMS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAALWF2Y0MBQsAp/+EAFWdCwCnZCWwEQAAAAwBAAAAPA8YMkgEABWjLg8sgAAAAEHBhc3AAAAABAAAAAQAAABRidHJ0AAAAAAAAzpAAAAAAAAAAGHN0dHMAAAAAAAAAAQAAAAMAAAIAAAAAFHN0c3MAAAAAAAAAAQAAAAEAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAMAAAABAAAAIHN0c3oAAAAAAAAAAAAAAAMAAAKBAAAACgAAAAoAAAAUc3RjbwAAAAAAAAABAAADXQAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjIuMy4xMDAAAAAIZnJlZQAAAp1tZGF0AAACYwYF//9f3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMgLSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0wIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDE6MHgxMTEgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTAgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MCB3ZWlnaHRwPTAga2V5aW50PTI1MCBrZXlpbnRfbWluPTI1IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAFmWIhAvxGKAAKHMcAATWo4AAg2yddeAAAAAGQZo4FeWAAAAABkGaVAT5YA==',
+  'base64',
+);
+
+async function compatMP4VideoThread(page, messageID, onMediaRequest) {
+  await page.locator('#conversation-list .convo-item').first().waitFor();
+  const convosResp = await page.request.get('/api/conversations?limit=200');
+  const convos = await convosResp.json();
+  const sarah = Array.isArray(convos) ? convos.find(c => c && c.Name === 'Sarah Chen') : null;
+  const sarahID = sarah ? sarah.ConversationID : '';
+  const other = Array.isArray(convos) ? convos.find(c => c && c.Name && c.Name !== 'Sarah Chen') : null;
+  if (other && (await page.locator('#chat-header-name').textContent()) === 'Sarah Chen') {
+    await openConversation(page, other.Name);
+  }
+  const timestampMS = Date.now();
+  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+    const url = new URL(route.request().url());
+    const response = await route.fetch();
+    const messages = await response.json();
+    const conversationID = decodeURIComponent(url.pathname.split('/')[3]);
+    if (!Array.isArray(messages) || url.searchParams.has('before') || (sarahID && conversationID !== sarahID)) {
+      await route.fulfill({ response, json: messages });
+      return;
+    }
+    messages.unshift({
+      MessageID: messageID,
+      ConversationID: conversationID,
+      SenderName: 'Sarah Chen',
+      SenderNumber: '',
+      Body: '',
+      TimestampMS: timestampMS,
+      Status: '',
+      IsFromMe: false,
+      MediaID: `v2msg:${messageID}:0`,
+      MimeType: 'video/mp4',
+      source_platform: 'sms',
+      media_version: '0123456789ab',
+    });
+    await route.fulfill({ response, json: messages });
+  });
+  const requests = [];
+  await page.route(new RegExp(`/api/media/${messageID}`), async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    requests.push({ method: request.method(), compat: url.searchParams.get('compat') || '' });
+    await onMediaRequest(route, request, url);
+  });
+  await openConversation(page, 'Sarah Chen');
+  return {
+    message: page.locator('#messages-area .msg').filter({ has: page.locator(`video[data-media-src*="/api/media/${messageID}"]`) }),
+    requests,
+  };
+}
+
+test('recovers video playback via compat=h264 when initial MP4 renders zero video dimensions', async ({ page }) => {
+  let releaseCompatHead;
+  const compatHeadGate = new Promise(resolve => {
+    releaseCompatHead = resolve;
+  });
+  let markCompatHeadSeen;
+  const compatHeadSeen = new Promise(resolve => {
+    markCompatHeadSeen = resolve;
+  });
+
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-fallback', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264' && request.method() === 'HEAD') {
+      markCompatHeadSeen();
+      await compatHeadGate;
+    }
+    const body = compat === 'h264' ? tinyH264MP4 : tinyAudioOnlyMP4;
+    const contentType = 'video/mp4';
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(body.length),
+        },
+      });
+      return;
+    }
+    const byteRange = parseByteRange(request.headers()['range'], body.length);
+    if (byteRange) {
+      const slice = body.subarray(byteRange.start, byteRange.end + 1);
+      await route.fulfill({
+        status: 206,
+        headers: {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${byteRange.start}-${byteRange.end}/${body.length}`,
+          'Content-Length': String(slice.length),
+        },
+        body: slice,
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(body.length),
+      },
+      body,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await compatHeadSeen;
+  await expect(thread.message.locator('.msg-media-loading.show-label')).toContainText('Converting video...');
+  await expect(video).toBeHidden();
+  const initialState = await video.evaluate(el => ({
+    readyState: el.readyState,
+    videoWidth: el.videoWidth,
+    videoHeight: el.videoHeight,
+    error: el.error,
+  }));
+  expect(initialState.readyState).toBeGreaterThanOrEqual(1);
+  expect(initialState.videoWidth).toBe(0);
+  expect(initialState.videoHeight).toBe(0);
+  expect(initialState.error).toBeNull();
+
+  releaseCompatHead();
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(thread.requests.some(r => r.compat === 'h264')).toBe(true);
+});
+
+test('preserves compat=h264 across v2 503 retries and keeps download link on terminal decode error', async ({ page }) => {
+  let compatGets = 0;
+  const seenCompatRequests = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-v2-retry', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const retry = url.searchParams.get('retry') || '';
+    if (compat === 'h264') {
+      seenCompatRequests.push({ method: request.method(), compat, retry });
+      if (request.method() === 'HEAD') {
+        if (compatGets === 0 || retry !== '') {
+          await route.fulfill({
+            status: 200,
+            headers: {
+              'Content-Type': 'video/mp4',
+              'Accept-Ranges': 'bytes',
+              'Content-Length': String(tinyH264MP4.length),
+            },
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      compatGets += 1;
+      if (compatGets === 1) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyH264MP4.length),
+        },
+        body: tinyH264MP4,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  expect(seenCompatRequests.some(r => r.method === 'GET' && r.compat === 'h264' && r.retry === '1')).toBe(true);
+
+  // Simulate post-load decode error on the compat=h264 stream while HEAD keeps answering 200.
+  await video.evaluate(el => {
+    let fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+    Object.defineProperty(el, 'error', { configurable: true, get: () => fakeError });
+    const origLoad = el.load.bind(el);
+    el.load = () => {
+      fakeError = null;
+      return origLoad();
+    };
+    el.__triggerDecodeError = () => {
+      fakeError = { code: 3, message: 'MEDIA_ERR_DECODE' };
+      el.dispatchEvent(new Event('error'));
+    };
+    el.dispatchEvent(new Event('error'));
+  });
+  await expect(video).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 10_000 });
+  await expect(video).toBeVisible({ timeout: 10_000 });
+  await video.evaluate(el => el.__triggerDecodeError());
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 10_000 });
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-v2-retry\?v=0123456789ab$/);
+});
+
+test('shows unsupported codec message and download link when video has no frames and compat=h264 is unavailable', async ({ page }) => {
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-unavailable', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      await route.fulfill({
+        status: 501,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'ffmpeg unavailable' }),
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  await expect(thread.message.locator('video')).toBeHidden();
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('download', '');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-unavailable\?v=0123456789ab$/);
+});
+
+test('retries initial 503 on strict compat=h264 HEAD and plays H.264 MP4', async ({ page }) => {
+  let compatHeadCalls = 0;
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head-503', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      if (request.method() === 'HEAD') {
+        compatHeadCalls += 1;
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transcoder busy' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyH264MP4.length),
+        },
+        body: tinyH264MP4,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(compatHeadCalls).toBe(1);
+});
+
+test('keeps original download link when strict compat=h264 503 retries exhaust', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  const compatRetries = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-503-exhaust', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    const retry = url.searchParams.get('retry') || '';
+    if (compat === 'h264') {
+      compatRetries.push({ method: request.method(), retry });
+      await route.fulfill({
+        status: 503,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+        body: JSON.stringify({ error: 'transcoder busy' }),
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video codec not supported in this browser', { timeout: 20_000 });
+  const downloadLink = loader.locator('a.msg-media-download-link');
+  await expect(downloadLink).toHaveText('Download video');
+  await expect(downloadLink).toHaveAttribute('href', /\/api\/media\/e2e-compat-503-exhaust\?v=0123456789ab$/);
+  expect(compatRetries.some(r => r.retry === '1')).toBe(true);
+});
+
+test('retries strict compat=h264 GET once after initial HEAD 200 before failing', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  let compatGetCount = 0;
+  let compatHeadCount = 0;
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head200-retry', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      if (request.method() === 'HEAD') {
+        compatHeadCount += 1;
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(tinyH264MP4.length),
+          },
+        });
+        return;
+      }
+      compatGetCount += 1;
+      if (compatGetCount === 1) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'transient compat eviction' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyH264MP4.length),
+        },
+        body: tinyH264MP4,
+      });
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(tinyAudioOnlyMP4.length),
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(tinyAudioOnlyMP4.length),
+      },
+      body: tinyAudioOnlyMP4,
+    });
+  });
+
+  const video = thread.message.locator('video');
+  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect
+    .poll(() => video.evaluate(el => ({ width: el.videoWidth, height: el.videoHeight })))
+    .toEqual({ width: 32, height: 32 });
+  expect(compatHeadCount).toBe(2);
+  expect(compatGetCount).toBe(2);
+});
+
+test('resets retry state when original HEAD rejects at network layer before compat=h264 fallback', async ({ page }) => {
+  await page.evaluate(() => {
+    const origSetTimeout = window.setTimeout.bind(window);
+    window.setTimeout = (fn, delay, ...args) => {
+      const isRetryTimer = typeof fn === 'function' && String(fn).includes('mediaRetrySrc');
+      const capped = isRetryTimer && typeof delay === 'number' && delay >= 1000 ? 15 : delay;
+      return origSetTimeout(fn, capped, ...args);
+    };
+  });
+
+  let origHeadCount = 0;
+  const compatRequests = [];
+  const thread = await compatMP4VideoThread(page, 'e2e-compat-head-network-reject', async (route, request, url) => {
+    const compat = url.searchParams.get('compat') || '';
+    if (compat === 'h264') {
+      compatRequests.push({ method: request.method(), retry: url.searchParams.get('retry') || '' });
+      await route.abort('failed');
+      return;
+    }
+    if (request.method() === 'HEAD') {
+      origHeadCount += 1;
+      if (origHeadCount <= 6) {
+        await route.fulfill({
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+          body: JSON.stringify({ error: 'temporary' }),
+        });
+        return;
+      }
+      // 7th HEAD comes from tryVideoCompatFallback({ requireOriginalHeadOk: true }) after 6 retries exhaust.
+      await route.abort('failed');
+      return;
+    }
+    await route.abort('failed');
+  });
+
+  const loader = thread.message.locator('.msg-media-loading.is-error');
+  await expect(loader).toContainText('Video unavailable', { timeout: 20_000 });
+  await expect(loader.locator('a.msg-media-download-link')).toHaveCount(0);
+  const video = thread.message.locator('video');
+  await expect(video).toHaveAttribute('data-media-compat-tried', 'true');
+  await expect(video).toHaveAttribute('src', /[?&]compat=h264(&|$)/);
+  expect(origHeadCount).toBe(7);
+  expect(compatRequests.some(r => r.method === 'GET' && r.retry === '')).toBe(true);
+  expect(compatRequests.some(r => r.method === 'GET' && r.retry === '1')).toBe(true);
+});
+
+test('keyboard PageUp then End restores thread bottom-follow when compose box grows', async ({ page }) => {
+  await openConversation(page, 'Paged Thread');
+  const messagesArea = page.locator('#messages-area');
+  const lastMsg = messagesArea.locator('.msg').last();
+  await expect(lastMsg).toBeVisible();
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  await messagesArea.focus();
+  await page.keyboard.press('PageUp');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeGreaterThan(80);
+
+  await page.keyboard.press('End');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  const compose = page.locator('#compose-input');
+  await compose.click();
+  await compose.fill('line 1\nline 2\nline 3\nline 4\nline 5\nline 6');
+  await expect.poll(() => messagesArea.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(32);
+
+  const lastMsgVisibleAtBottom = await lastMsg.evaluate((el) => {
+    const area = document.getElementById('messages-area');
+    const areaRect = area.getBoundingClientRect();
+    const msgRect = el.getBoundingClientRect();
+    return msgRect.bottom <= areaRect.bottom + 2 && msgRect.top >= areaRect.top - 2;
+  });
+  expect(lastMsgVisibleAtBottom).toBe(true);
 });

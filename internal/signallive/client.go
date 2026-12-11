@@ -32,6 +32,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/db"
+	"github.com/maxghenis/openmessage/internal/media"
 )
 
 const (
@@ -4549,13 +4550,57 @@ func decodeSignalLocalAttachmentRef(value string) (string, error) {
 }
 
 func (b *Bridge) DownloadMedia(msg *db.Message) ([]byte, string, error) {
+	return b.DownloadMediaContext(context.Background(), msg, -1)
+}
+
+// DownloadMediaContext downloads Signal media for msg while honoring caller
+// context cancellation and enforcing maxBytes (when maxBytes > 0).
+func (b *Bridge) DownloadMediaContext(ctx context.Context, msg *db.Message, maxBytes int64) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	if msg == nil {
 		return nil, "", errors.New("signal media message is required")
 	}
 	if localPath, err := decodeSignalLocalAttachmentRef(msg.MediaID); err == nil {
-		data, readErr := os.ReadFile(localPath)
+		statInfo, statErr := os.Stat(localPath)
+		if statErr != nil {
+			return nil, "", fmt.Errorf("read local Signal attachment: %w", statErr)
+		}
+		if !statInfo.Mode().IsRegular() {
+			return nil, "", fmt.Errorf("read local Signal attachment: %s is not a regular file", localPath)
+		}
+		if maxBytes > 0 && statInfo.Size() > maxBytes {
+			return nil, "", media.ErrTooLarge
+		}
+		f, openErr := os.Open(localPath)
+		if openErr != nil {
+			return nil, "", fmt.Errorf("read local Signal attachment: %w", openErr)
+		}
+		defer f.Close()
+		info, fStatErr := f.Stat()
+		if fStatErr != nil {
+			return nil, "", fmt.Errorf("read local Signal attachment: %w", fStatErr)
+		}
+		if !info.Mode().IsRegular() || !os.SameFile(statInfo, info) {
+			return nil, "", fmt.Errorf("read local Signal attachment: %s is not a regular file", localPath)
+		}
+		if maxBytes > 0 && info.Size() > maxBytes {
+			return nil, "", media.ErrTooLarge
+		}
+		var reader io.Reader = f
+		if maxBytes > 0 {
+			reader = io.LimitReader(f, maxBytes+1)
+		}
+		data, readErr := io.ReadAll(reader)
 		if readErr != nil {
 			return nil, "", fmt.Errorf("read local Signal attachment: %w", readErr)
+		}
+		if maxBytes > 0 && int64(len(data)) > maxBytes {
+			return nil, "", media.ErrTooLarge
 		}
 		mimeType := strings.TrimSpace(msg.MimeType)
 		if mimeType == "" {
@@ -4575,7 +4620,7 @@ func (b *Bridge) DownloadMedia(msg *db.Message) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := b.downloadSignalAttachment(account, attachmentID, target, isGroup)
+	data, err := b.downloadSignalAttachmentContext(ctx, account, attachmentID, target, isGroup, maxBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -4619,6 +4664,16 @@ func (b *Bridge) DownloadMediaRef(
 const maxConcurrentSignalAttachmentDownloads = 4
 
 func (b *Bridge) acquireAttachmentDownloadSlot(timeout time.Duration) (func(), error) {
+	return b.acquireAttachmentDownloadSlotContext(context.Background(), timeout)
+}
+
+func (b *Bridge) acquireAttachmentDownloadSlotContext(ctx context.Context, timeout time.Duration) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	b.attachmentSemOnce.Do(func() {
 		b.attachmentSem = make(chan struct{}, maxConcurrentSignalAttachmentDownloads)
 	})
@@ -4627,18 +4682,28 @@ func (b *Bridge) acquireAttachmentDownloadSlot(timeout time.Duration) (func(), e
 	select {
 	case b.attachmentSem <- struct{}{}:
 		return func() { <-b.attachmentSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-timer.C:
 		return nil, context.DeadlineExceeded
 	}
 }
 
 func (b *Bridge) readStoredLocalAttachment(attachmentID string) ([]byte, bool) {
-	if b == nil || strings.TrimSpace(b.configDir) == "" {
+	data, ok, err := b.readStoredLocalAttachmentWithLimit(attachmentID, -1)
+	if !ok || err != nil {
 		return nil, false
+	}
+	return data, true
+}
+
+func (b *Bridge) readStoredLocalAttachmentWithLimit(attachmentID string, maxBytes int64) ([]byte, bool, error) {
+	if b == nil || strings.TrimSpace(b.configDir) == "" {
+		return nil, false, nil
 	}
 	attachmentID = strings.TrimSpace(attachmentID)
 	if attachmentID == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	attachmentsDir := filepath.Join(b.configDir, "attachments")
 	for _, candidate := range []string{attachmentID, sanitizeSignalAttachmentID(attachmentID)} {
@@ -4647,16 +4712,41 @@ func (b *Bridge) readStoredLocalAttachment(attachmentID string) ([]byte, bool) {
 			continue
 		}
 		fullPath := filepath.Join(attachmentsDir, base)
-		info, err := os.Stat(fullPath)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		statInfo, statErr := os.Stat(fullPath)
+		if statErr != nil || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
 			continue
 		}
-		data, readErr := os.ReadFile(fullPath)
-		if readErr == nil {
-			return data, true
+		if maxBytes > 0 && statInfo.Size() > maxBytes {
+			return nil, true, media.ErrTooLarge
 		}
+		f, openErr := os.Open(fullPath)
+		if openErr != nil {
+			continue
+		}
+		info, fStatErr := f.Stat()
+		if fStatErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || !os.SameFile(statInfo, info) {
+			f.Close()
+			continue
+		}
+		if maxBytes > 0 && info.Size() > maxBytes {
+			f.Close()
+			return nil, true, media.ErrTooLarge
+		}
+		var reader io.Reader = f
+		if maxBytes > 0 {
+			reader = io.LimitReader(f, maxBytes+1)
+		}
+		data, readErr := io.ReadAll(reader)
+		f.Close()
+		if readErr != nil {
+			continue
+		}
+		if maxBytes > 0 && int64(len(data)) > maxBytes {
+			return nil, true, media.ErrTooLarge
+		}
+		return data, true, nil
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // downloadSignalAttachment is the store-free signal-cli getAttachment core
@@ -4665,15 +4755,33 @@ func (b *Bridge) downloadSignalAttachment(
 	account, attachmentID, target string,
 	isGroup bool,
 ) ([]byte, error) {
+	return b.downloadSignalAttachmentContext(context.Background(), account, attachmentID, target, isGroup, -1)
+}
+
+func (b *Bridge) downloadSignalAttachmentContext(
+	ctx context.Context,
+	account, attachmentID, target string,
+	isGroup bool,
+	maxBytes int64,
+) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if b.activeDaemon() == nil {
-		if data, ok := b.readStoredLocalAttachment(attachmentID); ok {
-			return data, nil
+		if data, ok, err := b.readStoredLocalAttachmentWithLimit(attachmentID, maxBytes); ok {
+			return data, err
 		}
 		return nil, commandError("download Signal attachment", errSignalDaemonNotRunning, nil)
 	}
 
-	release, slotErr := b.acquireAttachmentDownloadSlot(sendTimeout)
+	release, slotErr := b.acquireAttachmentDownloadSlotContext(ctx, sendTimeout)
 	if slotErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, commandError("download Signal attachment", slotErr, nil)
 	}
 	defer release()
@@ -4688,8 +4796,11 @@ func (b *Bridge) downloadSignalAttachment(
 		params["recipient"] = target
 	}
 
-	result, errData, err, _ := b.callDaemon(sendTimeout, "getAttachment", params)
+	result, errData, err, _ := b.callDaemonContext(ctx, sendTimeout, "getAttachment", params)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		failure := commandError("download Signal attachment", err, errData)
 		if isSignalAttachmentNotStored(errData) || isSignalAttachmentNotStored([]byte(err.Error())) {
 			return nil, fmt.Errorf("%w: %w", ErrAttachmentNotStored, failure)
@@ -4706,12 +4817,18 @@ func (b *Bridge) downloadSignalAttachment(
 	if payload == "" {
 		return nil, errors.New("signal attachment is empty")
 	}
+	if maxBytes > 0 && int64(base64.StdEncoding.DecodedLen(len(payload))) > maxBytes+4 {
+		return nil, media.ErrTooLarge
+	}
 	data, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
 		data, err = base64.RawStdEncoding.DecodeString(payload)
 		if err != nil {
 			return nil, fmt.Errorf("decode Signal attachment: %w", err)
 		}
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, media.ErrTooLarge
 	}
 	return data, nil
 }
