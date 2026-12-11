@@ -39,6 +39,7 @@ import (
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/story"
 	"github.com/maxghenis/openmessage/internal/v2keys"
+	"github.com/maxghenis/openmessage/internal/v2read"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 	"github.com/maxghenis/openmessage/internal/whatsapplive"
 )
@@ -159,6 +160,11 @@ type APIOptions struct {
 	SendSignalReaction                  func(conversationID, messageID, emoji, action string) error
 	SendWhatsAppMedia                   func(conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
 	SendWhatsAppMediaContext            func(ctx context.Context, conversationID string, data []byte, filename, mime, caption, replyToID string) (*db.Message, error)
+	SendTyping                          func(ctx context.Context, platform, conversationID string, typing bool) error
+	SendTypingTarget                    func(ctx context.Context, req app.TypingTargetRequest) error
+	ClearTypingTarget                   func(ctx context.Context, req app.TypingTargetRequest) error
+	PendingTypingTargets                func() []app.TypingTargetRequest
+	DeferPendingTypingClears            func()
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -405,10 +411,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				v2IngestPerAccount = snapshots
 			}
 		}
+		sendTypingEnabled := false
+		if store != nil {
+			if enabled, err := store.SendTypingIndicatorsEnabled(); err == nil {
+				sendTypingEnabled = enabled
+			} else {
+				logger.Warn().Err(err).Msg("Failed to read send_typing_indicators setting; failing closed")
+			}
+		}
 		payload := map[string]any{
-			"connected":  connected,
-			"v2_send":    opts.V2 != nil,
-			"v2_primary": opts.V2Primary,
+			"connected":              connected,
+			"v2_send":                opts.V2 != nil,
+			"v2_primary":             opts.V2Primary,
+			"send_typing_indicators": sendTypingEnabled,
 			"v2_ingest": map[string]any{
 				"enabled":     opts.V2IngestCounters != nil,
 				"per_account": v2IngestPerAccount,
@@ -504,9 +519,14 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				"sse":       opts.Events != nil,
 				"heartbeat": opts.EventHeartbeat > 0,
 			},
+			"typing": map[string]bool{
+				"send": opts.SendTyping != nil || opts.SendTypingTarget != nil,
+			},
 		}
 		return payload
 	}
+	typingCoord := newTypingDispatchCoordinator()
+	var typingSettingsMu sync.Mutex
 	diagnosticsPayload := func() map[string]any {
 		now := time.Now()
 		var mem runtime.MemStats
@@ -993,7 +1013,11 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		for {
 			select {
 			case evt := <-ch:
-				if err := writeSSEEvent(w, evt); err != nil {
+				prepared, keep := prepareTypingSSEEvent(evt, time.Now().UnixMilli())
+				if !keep {
+					continue
+				}
+				if err := writeSSEEvent(w, prepared); err != nil {
 					return
 				}
 				flusher.Flush()
@@ -3298,6 +3322,357 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		writeJSON(w, payload)
 	})
 
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			httpError(w, "settings store unavailable", 500)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			enabled, err := store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				httpError(w, "load settings: "+err.Error(), 500)
+				return
+			}
+			writeJSON(w, map[string]any{
+				"send_typing_indicators": enabled,
+			})
+		case http.MethodPost:
+			var req struct {
+				SendTypingIndicators *bool `json:"send_typing_indicators"`
+			}
+			if !decodeBoundedControlJSON(w, r, &req) {
+				return
+			}
+			if req.SendTypingIndicators != nil {
+				typingSettingsMu.Lock()
+				err := store.SetSendTypingIndicatorsEnabled(*req.SendTypingIndicators)
+				if err != nil {
+					typingSettingsMu.Unlock()
+					httpError(w, "save settings: "+err.Error(), 500)
+					return
+				}
+				if !*req.SendTypingIndicators {
+					optOutCtx, optOutCancel := context.WithTimeout(context.WithoutCancel(r.Context()), typingOptOutTotalTimeout)
+					clearTargets := typingCoord.CancelAll(optOutCtx)
+					if opts.PendingTypingTargets != nil {
+						seenTargets := make(map[string]struct{}, len(clearTargets))
+						for _, target := range clearTargets {
+							seenTargets[strings.ToLower(strings.TrimSpace(target.Platform))+"\x00"+strings.TrimSpace(target.RemoteID)] = struct{}{}
+						}
+						for _, pending := range opts.PendingTypingTargets() {
+							pending.Typing = false
+							remoteID := strings.TrimSpace(pending.RemoteID)
+							if remoteID == "" {
+								continue
+							}
+							key := strings.ToLower(strings.TrimSpace(pending.Platform)) + "\x00" + remoteID
+							if _, exists := seenTargets[key]; exists {
+								continue
+							}
+							seenTargets[key] = struct{}{}
+							clearTargets = append(clearTargets, pending)
+						}
+					}
+					if len(clearTargets) > 0 {
+						type clearAttempt struct {
+							target app.TypingTargetRequest
+							err    error
+						}
+						results := make([]clearAttempt, len(clearTargets))
+						type clearJob struct {
+							idx int
+							req app.TypingTargetRequest
+						}
+						jobs := make(chan clearJob, len(clearTargets))
+						for i, targetReq := range clearTargets {
+							targetReq.Typing = false
+							jobs <- clearJob{idx: i, req: targetReq}
+						}
+						close(jobs)
+
+						workers := len(clearTargets)
+						if workers > maxConcurrentTypingDispatch {
+							workers = maxConcurrentTypingDispatch
+						}
+						var clearWG sync.WaitGroup
+						for wIdx := 0; wIdx < workers; wIdx++ {
+							clearWG.Add(1)
+							go func() {
+								defer clearWG.Done()
+								for job := range jobs {
+									select {
+									case typingCoord.sem <- struct{}{}:
+									case <-optOutCtx.Done():
+										return
+									}
+									var clearErr error
+									switch {
+									case opts.ClearTypingTarget != nil:
+										clearErr = opts.ClearTypingTarget(optOutCtx, job.req)
+									case opts.SendTypingTarget != nil:
+										clearErr = opts.SendTypingTarget(optOutCtx, job.req)
+									case opts.SendTyping != nil:
+										clearErr = opts.SendTyping(optOutCtx, job.req.Platform, job.req.RemoteID, false)
+									}
+									<-typingCoord.sem
+									results[job.idx] = clearAttempt{target: job.req, err: clearErr}
+								}
+							}()
+						}
+						clearsDone := make(chan struct{})
+						go func() {
+							clearWG.Wait()
+							close(clearsDone)
+						}()
+						select {
+						case <-clearsDone:
+							if optOutCtx.Err() != nil && opts.DeferPendingTypingClears != nil {
+								opts.DeferPendingTypingClears()
+							}
+							for _, res := range results {
+								if res.err == nil {
+									continue
+								}
+								if reason, skipped := typingSkipReasonFromError(res.err); skipped {
+									logger.Debug().
+										Str("reason", reason).
+										Str("conversation_id", res.target.ConversationID).
+										Str("target_id", res.target.RemoteID).
+										Str("platform", res.target.Platform).
+										Msg("Opt-out typing clear skipped")
+								} else {
+									logger.Debug().
+										Err(res.err).
+										Str("conversation_id", res.target.ConversationID).
+										Str("target_id", res.target.RemoteID).
+										Str("platform", res.target.Platform).
+										Msg("Best-effort opt-out typing clear failed")
+								}
+							}
+						case <-optOutCtx.Done():
+							if opts.DeferPendingTypingClears != nil {
+								opts.DeferPendingTypingClears()
+							}
+							logger.Debug().
+								Int("target_count", len(clearTargets)).
+								Msg("Opt-out typing clears hit overall settings deadline")
+						}
+					} else if optOutCtx.Err() != nil && opts.DeferPendingTypingClears != nil {
+						opts.DeferPendingTypingClears()
+					}
+					optOutCancel()
+				}
+				typingSettingsMu.Unlock()
+			}
+			enabled, err := store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				httpError(w, "load settings: "+err.Error(), 500)
+				return
+			}
+			publishStatus(currentConnected())
+			writeJSON(w, map[string]any{
+				"send_typing_indicators": enabled,
+			})
+		default:
+			httpError(w, "method not allowed", 405)
+		}
+	})
+
+	mux.HandleFunc("/api/typing", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			httpError(w, "method not allowed", 405)
+			return
+		}
+		var req struct {
+			ConversationID string `json:"conversation_id"`
+			Typing         bool   `json:"typing"`
+		}
+		if !decodeBoundedControlJSON(w, r, &req) {
+			return
+		}
+		convID := strings.TrimSpace(req.ConversationID)
+		if convID == "" {
+			httpError(w, "conversation_id is required", 400)
+			return
+		}
+		if store == nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+			return
+		}
+		if opts.SendTyping == nil && opts.SendTypingTarget == nil {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "unavailable"})
+			return
+		}
+
+		resolveEligibleTarget := func() (dispatchReq app.TypingTargetRequest, targetKey string, skipReason string) {
+			if opts.V2Primary {
+				if opts.V2 == nil || opts.V2.V2Store == nil {
+					return app.TypingTargetRequest{}, "", "unavailable"
+				}
+				target, err := v2read.ResolveTypingTarget(opts.V2.V2Store, convID)
+				if err != nil {
+					if errors.Is(err, sqlite.ErrNotFound) {
+						return app.TypingTargetRequest{}, "", "not_found"
+					}
+					logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve v2 conversation for typing")
+					return app.TypingTargetRequest{}, "", "error"
+				}
+				if target.Displaced {
+					return app.TypingTargetRequest{}, "", "displaced"
+				}
+				if target.Archived {
+					return app.TypingTargetRequest{}, "", "archived"
+				}
+				if target.AccountMode != sqlite.AccountModeLive {
+					return app.TypingTargetRequest{}, "", "account_archive"
+				}
+				if !target.AccountEnabled {
+					return app.TypingTargetRequest{}, "", "account_disabled"
+				}
+				if !isSupportedV2TypingKind(target.Kind) {
+					return app.TypingTargetRequest{}, "", "unsupported"
+				}
+				if !isSupportedTypingPlatform(target.Platform) || target.RemoteConversationID == "" {
+					return app.TypingTargetRequest{}, "", "unsupported"
+				}
+				if opts.V2.Registry != nil {
+					if _, registered := opts.V2.Registry.Snapshot(target.AccountID); !registered {
+						return app.TypingTargetRequest{}, "", "unavailable"
+					}
+				}
+				return app.TypingTargetRequest{
+					AccountID:      target.AccountID,
+					ConversationID: target.ConversationID,
+					Platform:       target.Platform,
+					RemoteID:       target.RemoteConversationID,
+					Conversation:   target.ConversationRef,
+					Typing:         req.Typing,
+				}, target.AccountID + "\x00" + target.Platform + "\x00" + target.RemoteConversationID, ""
+			}
+
+			legacyConv, err := store.GetConversation(convID)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return app.TypingTargetRequest{}, "", "not_found"
+				}
+				logger.Debug().Err(err).Str("conversation_id", convID).Msg("Failed to resolve legacy conversation for typing")
+				return app.TypingTargetRequest{}, "", "error"
+			}
+			if legacyConv == nil {
+				return app.TypingTargetRequest{}, "", "not_found"
+			}
+			if strings.EqualFold(strings.TrimSpace(legacyConv.Tab), db.TabArchive) {
+				return app.TypingTargetRequest{}, "", "archived"
+			}
+			platform, ok := isLegacyTypingPlatform(legacyConv)
+			if !ok {
+				return app.TypingTargetRequest{}, "", "unsupported"
+			}
+			return app.TypingTargetRequest{
+				ConversationID: legacyConv.ConversationID,
+				Platform:       platform,
+				RemoteID:       legacyConv.ConversationID,
+				Typing:         req.Typing,
+			}, "legacy\x00" + platform + "\x00" + legacyConv.ConversationID, ""
+		}
+
+		epoch := typingCoord.currentEpoch()
+		enabled, err := store.SendTypingIndicatorsEnabled()
+		if err != nil {
+			logger.Warn().Err(err).Msg("Failed to check send_typing_indicators setting; failing closed")
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
+			return
+		}
+		if !enabled {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+			return
+		}
+
+		dispatchReq, targetKey, skipReason := resolveEligibleTarget()
+		if skipReason != "" {
+			writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": skipReason})
+			return
+		}
+
+		var lease typingDispatchLease
+		var leaseAcquired bool
+		outcome := typingOutcomeFailed
+		defer func() {
+			if leaseAcquired {
+				lease.finishOutcome(outcome)
+			}
+		}()
+
+		const maxTypingTargetReacquires = 2
+		for attempt := 0; attempt <= maxTypingTargetReacquires; attempt++ {
+			var acquireSkip string
+			lease, acquireSkip = typingCoord.acquire(r.Context(), targetKey, dispatchReq, epoch)
+			if acquireSkip != "" {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": acquireSkip})
+				return
+			}
+			leaseAcquired = true
+
+			// Re-check opt-out fence and conversation eligibility after acquiring the
+			// per-target slot so concurrent settings opt-out or archive/displacement wins.
+			enabled, err = store.SendTypingIndicatorsEnabled()
+			if err != nil {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "error"})
+				return
+			}
+			if !enabled || typingCoord.currentEpoch() != lease.epoch {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "disabled"})
+				return
+			}
+			recheckedReq, newTargetKey, recheckSkip := resolveEligibleTarget()
+			if recheckSkip != "" {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": recheckSkip})
+				return
+			}
+			dispatchReq = recheckedReq
+			if newTargetKey == targetKey {
+				break
+			}
+			// A v2 rebind changed the target key while waiting for the lease; release the
+			// stale lease without marking delivered and re-acquire under the new key.
+			lease.finish(false)
+			leaseAcquired = false
+			targetKey = newTargetKey
+			if attempt == maxTypingTargetReacquires {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": "superseded"})
+				return
+			}
+		}
+
+		var sendErr error
+		if opts.SendTypingTarget != nil {
+			sendErr = opts.SendTypingTarget(lease.ctx, dispatchReq)
+		} else {
+			sendErr = opts.SendTyping(lease.ctx, dispatchReq.Platform, dispatchReq.RemoteID, dispatchReq.Typing)
+		}
+		if sendErr != nil {
+			if typingPossiblyDeliveredFromError(sendErr) {
+				outcome = typingOutcomePossiblyDelivered
+			}
+			if reason, ok := typingSkipReasonFromError(sendErr); ok {
+				writeJSON(w, map[string]any{"ok": true, "sent": false, "skipped": reason})
+				return
+			}
+			logger.Debug().
+				Err(sendErr).
+				Str("conversation_id", convID).
+				Str("target_id", dispatchReq.RemoteID).
+				Str("platform", dispatchReq.Platform).
+				Bool("typing", dispatchReq.Typing).
+				Msg("Best-effort outbound typing notification failed")
+			writeJSON(w, map[string]any{"ok": true, "sent": false})
+			return
+		}
+		outcome = typingOutcomeDelivered
+		writeJSON(w, map[string]any{"ok": true, "sent": true})
+	})
+
 	mux.HandleFunc("/api/diagnostics", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, diagnosticsPayload())
 	})
@@ -3836,6 +4211,10 @@ type conversationParticipant struct {
 	IsMeCamel bool   `json:"isMe"`
 }
 
+type conversationSummarySource interface {
+	LatestConversationSummaries(ids []string) (map[string]db.ConversationSummary, error)
+}
+
 func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conversation) error {
 	ids := make([]string, 0, len(convos))
 	for _, conv := range convos {
@@ -3843,6 +4222,25 @@ func enrichConversationPreviews(reads readsource.ReadSource, convos []*db.Conver
 			continue
 		}
 		ids = append(ids, conv.ConversationID)
+	}
+	if summarySource, ok := reads.(conversationSummarySource); ok {
+		summaries, err := summarySource.LatestConversationSummaries(ids)
+		if err != nil {
+			return err
+		}
+		for _, conv := range convos {
+			if conv == nil {
+				continue
+			}
+			if summary, exists := summaries[conv.ConversationID]; exists {
+				conv.LastMessagePreview = summary.Preview
+				flag := summary.IsFromMe
+				conv.LastMessageIsFromMe = &flag
+			} else {
+				conv.LastMessagePreview = ""
+			}
+		}
+		return nil
 	}
 	previews, err := reads.LatestConversationPreviews(ids)
 	if err != nil {

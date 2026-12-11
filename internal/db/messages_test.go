@@ -1482,6 +1482,23 @@ func TestLatestConversationPreviews(t *testing.T) {
 	if _, ok := previews["missing"]; ok {
 		t.Fatalf("missing conversation should not have a preview: %#v", previews)
 	}
+
+	summaries, err := store.LatestConversationSummaries([]string{"c1", "c2", "c3", "c1", "", "missing"})
+	if err != nil {
+		t.Fatalf("LatestConversationSummaries: %v", err)
+	}
+	if summaries["c1"] != (ConversationSummary{Preview: "You: Latest sent message", IsFromMe: true}) {
+		t.Fatalf("c1 summary = %+v, want IsFromMe=true preview", summaries["c1"])
+	}
+	if summaries["c2"] != (ConversationSummary{Preview: "Photo", IsFromMe: false}) {
+		t.Fatalf("c2 summary = %+v, want IsFromMe=false photo", summaries["c2"])
+	}
+	if summaries["c3"] != (ConversationSummary{Preview: "You: Audio", IsFromMe: true}) {
+		t.Fatalf("c3 summary = %+v, want IsFromMe=true audio", summaries["c3"])
+	}
+	if _, ok := summaries["missing"]; ok {
+		t.Fatalf("missing conversation should not have a summary: %#v", summaries)
+	}
 }
 
 func TestSearchMessagesFiltered_DateWindow(t *testing.T) {

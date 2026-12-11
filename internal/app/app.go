@@ -149,8 +149,11 @@ type App struct {
 	OnMessagesChange       func(string)
 	OnStatusChange         func(bool)
 	OnTypingChange         func(conversationID, senderName, senderNumber string, typing bool)
+	OnTypingState          func(conversationID, senderName, senderNumber string, typing bool, media string)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
+	googleClientVersion    atomic.Uint64
+	googleTyping           googleTypingCache
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
@@ -610,8 +613,9 @@ func (a *App) GetClient() *client.Client {
 
 func (a *App) setClient(cli *client.Client) {
 	a.clientMu.Lock()
-	defer a.clientMu.Unlock()
 	a.Client = cli
+	a.bumpGoogleTypingGenerationLocked()
+	a.clientMu.Unlock()
 }
 
 func (a *App) LoadAndConnect() error {
@@ -643,7 +647,8 @@ func (a *App) LoadAndConnect() error {
 		OnMessagesChange: func(conversationID string) {
 			a.emitMessagesChange(conversationID)
 		},
-		OnTypingChange:           a.OnTypingChange,
+		OnTypingChange:           a.emitLegacyTypingChange,
+		OnGoogleConversationMeta: a.SetGoogleConversationMeta,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)

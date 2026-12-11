@@ -316,6 +316,14 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		},
 		mime: "image/png",
 	})
+	type e2eSentTyping struct {
+		Platform       string `json:"platform"`
+		ConversationID string `json:"conversation_id"`
+		Typing         bool   `json:"typing"`
+	}
+	var sentTypingMu sync.Mutex
+	var sentTyping []e2eSentTyping
+
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
 		Auth:      controlAuth,
 		Reads:     v2read.New(v2Store),
@@ -325,7 +333,17 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		},
 		Events:       events,
 		IdentityName: "Max Ghenis",
-		IsConnected:  func() bool { return true },
+		SendTyping: func(_ context.Context, platform, conversationID string, typing bool) error {
+			sentTypingMu.Lock()
+			sentTyping = append(sentTyping, e2eSentTyping{
+				Platform:       platform,
+				ConversationID: conversationID,
+				Typing:         typing,
+			})
+			sentTypingMu.Unlock()
+			return nil
+		},
+		IsConnected: func() bool { return true },
 		FetchLinkPreview: func(ctx context.Context, rawURL string) (*web.LinkPreview, error) {
 			switch rawURL {
 			case "https://example.com/story":
@@ -500,6 +518,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			syntheticReadReceipts.Store(v2MessageID, struct{}{})
 		}
 		events.PublishMessages(v2ConversationID)
+		if !req.IsFromMe {
+			events.PublishTypingWithMedia(v2ConversationID, req.SenderName, req.SenderNumber, false, "")
+		}
 		events.PublishConversations()
 		select {
 		case e2eChanges <- struct{}{}:
@@ -549,6 +570,26 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		})
 	})
 
+	mux.HandleFunc("/_e2e/sent-typing", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			sentTypingMu.Lock()
+			out := append([]e2eSentTyping(nil), sentTyping...)
+			sentTypingMu.Unlock()
+			if out == nil {
+				out = []e2eSentTyping{}
+			}
+			writeJSON(w, out)
+		case http.MethodDelete:
+			sentTypingMu.Lock()
+			sentTyping = nil
+			sentTypingMu.Unlock()
+			writeJSON(w, map[string]bool{"ok": true})
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
 	mux.HandleFunc("/_e2e/typing", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -559,6 +600,9 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			SenderName     string `json:"sender_name"`
 			SenderNumber   string `json:"sender_number"`
 			Typing         bool   `json:"typing"`
+			Media          string `json:"media"`
+			Timestamp      int64  `json:"timestamp"`
+			ExpiresAt      int64  `json:"expires_at"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -568,7 +612,12 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, "conversation_id is required", http.StatusBadRequest)
 			return
 		}
-		events.PublishTyping(v2ConversationIDForLegacy(store, req.ConversationID), req.SenderName, req.SenderNumber, req.Typing)
+		convID := v2ConversationIDForLegacy(store, req.ConversationID)
+		if req.Timestamp != 0 || req.ExpiresAt != 0 {
+			events.PublishTypingState(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media, req.Timestamp, req.ExpiresAt)
+		} else {
+			events.PublishTypingWithMedia(convID, req.SenderName, req.SenderNumber, req.Typing, req.Media)
+		}
 		writeJSON(w, map[string]any{"success": true})
 	})
 

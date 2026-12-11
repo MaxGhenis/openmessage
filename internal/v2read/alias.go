@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -59,4 +60,83 @@ func (s *Source) resolveConversationID(id string) string {
 		return best.ConversationID
 	}
 	return trimmed
+}
+
+// TypingTarget describes a resolved v2 conversation's underlying transport
+// remote conversation ID, account state, eligibility metadata, and bound roster.
+type TypingTarget struct {
+	AccountID            string
+	ConversationID       string
+	RemoteConversationID string
+	Platform             string
+	Kind                 string
+	Archived             bool
+	AccountMode          sqlite.AccountMode
+	AccountEnabled       bool
+	Displaced            bool
+	ConversationRef      bridge.ConversationRef
+}
+
+// ResolveTypingTarget resolves either a v2 conversation ID or legacy/remote
+// conversation alias in store to its underlying remote ID, account state, and roster.
+func ResolveTypingTarget(store *sqlite.Store, id string) (TypingTarget, error) {
+	if store == nil {
+		return TypingTarget{}, sqlite.ErrNotFound
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return TypingTarget{}, sqlite.ErrNotFound
+	}
+	source := &Source{store: store}
+	resolvedID := source.resolveConversationID(trimmed)
+	conv, err := store.GetConversation(resolvedID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	account, err := store.GetAccount(conv.AccountID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	remoteID := strings.TrimSpace(conv.RemoteConversationID)
+	target := TypingTarget{
+		AccountID:            conv.AccountID,
+		ConversationID:       conv.ConversationID,
+		RemoteConversationID: remoteID,
+		Platform:             strings.TrimSpace(account.BridgeKey),
+		Kind:                 strings.TrimSpace(string(conv.Kind)),
+		Archived:             conv.ArchivedAtMS != nil,
+		AccountMode:          account.Mode,
+		AccountEnabled:       account.Enabled,
+		Displaced:            strings.HasPrefix(remoteID, sqlite.DisplacedRemoteIDPrefix),
+	}
+	peers, err := store.ListConversationPeerIdentities(conv.AccountID, conv.ConversationID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	self, err := store.ListSelfIdentities(conv.AccountID)
+	if err != nil {
+		return TypingTarget{}, err
+	}
+	target.ConversationRef = bridge.ConversationRef{
+		RemoteID: remoteID,
+		Kind:     target.Kind,
+		Peers:    typingIdentityRefs(peers),
+		Self:     typingIdentityRefs(self),
+	}
+	return target, nil
+}
+
+func typingIdentityRefs(identities []sqlite.Identity) []bridge.IdentityRef {
+	if len(identities) == 0 {
+		return nil
+	}
+	refs := make([]bridge.IdentityRef, 0, len(identities))
+	for _, identity := range identities {
+		refs = append(refs, bridge.IdentityRef{
+			Kind:      string(identity.Kind),
+			Canonical: identity.CanonicalValue,
+			IsSelf:    identity.IsSelf,
+		})
+	}
+	return refs
 }

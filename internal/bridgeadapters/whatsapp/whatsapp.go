@@ -46,6 +46,7 @@ type Adapter struct {
 	downloadMediaRef        func(string, whatsapplive.StoredMediaRef, string, string, string) ([]byte, string, error)
 	observeIngress          func(func(whatsapplive.IngressFrame) error, bool) func()
 	logIngressError         func(error, string, uint64)
+	resolveChatPresence     func(*waevents.ChatPresence) (string, string, string, bool, string, bool)
 
 	mu       sync.Mutex
 	current  *run
@@ -80,6 +81,7 @@ func New(accountID string, host *whatsapplive.Bridge) *Adapter {
 		a.downloadMediaRef = host.DownloadMediaRef
 		a.observeIngress = host.ObserveIngress
 		a.logIngressError = host.LogIngressError
+		a.resolveChatPresence = host.ResolveChatPresence
 		host.ObserveLifecycle(a.handleLifecycleEvent)
 	}
 	return a
@@ -1011,6 +1013,25 @@ func (r *run) handleEvent(event whatsapplive.LifecycleEvent) {
 	}
 	if event.Paired && eventProvidesLiveness(event.Raw) && r.sink != nil {
 		r.sink.Beat(r.request.Generation, event.At, fmt.Sprintf("event:%T", event.Raw))
+		if chatPresence, ok := event.Raw.(*waevents.ChatPresence); ok && r.adapter != nil && r.adapter.resolveChatPresence != nil {
+			if convID, senderName, senderNumber, typing, media, valid := r.adapter.resolveChatPresence(chatPresence); valid {
+				_ = r.sink.EmitEphemeral(context.Background(), bridge.EphemeralEvent{
+					AccountID:  r.request.AccountID,
+					Generation: r.request.Generation,
+					Typing: &bridge.TypingEvent{
+						RemoteConversationID: convID,
+						Actor: bridge.IdentityRef{
+							Raw:  senderNumber,
+							Name: senderName,
+						},
+						Typing:     typing,
+						Media:      media,
+						OccurredAt: event.At,
+						ExpiresAt:  event.At.Add(15 * time.Second),
+					},
+				})
+			}
+		}
 	}
 	if failure, terminal := r.adapter.classifyEvent(event); terminal {
 		r.requestFinish(failure)

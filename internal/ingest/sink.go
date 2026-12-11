@@ -18,19 +18,21 @@ const defaultWorkerQueueCapacity = 64
 // SinkConfig contains the durable repository and asynchronous worker used by
 // a ConnectionSink. IDs defaults to messaging.CryptoIDSource.
 type SinkConfig struct {
-	Messages *sqlite.MessageRepository
-	Worker   *Worker
-	Counters *Counters
-	IDs      messaging.IDSource
+	Messages    *sqlite.MessageRepository
+	Worker      *Worker
+	Counters    *Counters
+	IDs         messaging.IDSource
+	OnEphemeral func(bridge.EphemeralEvent)
 }
 
 // Sink durably appends raw ingress and only then notifies the projection
 // worker. It deliberately performs no decoding or projection inline.
 type Sink struct {
-	messages *sqlite.MessageRepository
-	worker   *Worker
-	counters *Counters
-	ids      messaging.IDSource
+	messages    *sqlite.MessageRepository
+	worker      *Worker
+	counters    *Counters
+	ids         messaging.IDSource
+	onEphemeral func(bridge.EphemeralEvent)
 }
 
 var (
@@ -66,10 +68,11 @@ func NewSink(config SinkConfig) (*Sink, error) {
 		config.IDs = messaging.CryptoIDSource{}
 	}
 	return &Sink{
-		messages: config.Messages,
-		worker:   config.Worker,
-		counters: config.Counters,
-		ids:      config.IDs,
+		messages:    config.Messages,
+		worker:      config.Worker,
+		counters:    config.Counters,
+		ids:         config.IDs,
+		onEphemeral: config.OnEphemeral,
 	}, nil
 }
 
@@ -142,10 +145,12 @@ func (s *Sink) append(ctx context.Context, record bridge.RawIngressRecord, histo
 	return nil
 }
 
-// EmitEphemeral counts ephemeral activity. Legacy remains the sole typing UI
-// publisher for this slice.
+// EmitEphemeral records ephemeral activity and notifies any live listener.
 func (s *Sink) EmitEphemeral(_ context.Context, event bridge.EphemeralEvent) error {
 	s.counters.account(event.AccountID).ephemeral.Add(1)
+	if s.onEphemeral != nil {
+		s.onEphemeral(event)
+	}
 	return nil
 }
 

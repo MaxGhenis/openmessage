@@ -1,8 +1,11 @@
 package v2read
 
 import (
+	"errors"
+	"reflect"
 	"testing"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -244,5 +247,224 @@ func TestDirectPeerNameFallsBackToAddress(t *testing.T) {
 		{dto: participantDTO{Name: "Me", Number: "+15550000001"}, isSelf: true},
 	}); got != "" {
 		t.Fatalf("directPeerName() with only self = %q, want empty", got)
+	}
+}
+
+func TestResolveTypingTargetDirectAliasDisplacedAndErrors(t *testing.T) {
+	if _, err := ResolveTypingTarget(nil, "any"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("nil store err = %v, want ErrNotFound", err)
+	}
+
+	store, _, _ := openSourceTestStore(t)
+	if _, err := ResolveTypingTarget(store, "   "); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("blank id err = %v, want ErrNotFound", err)
+	}
+
+	seedSourceAccount(t, store, "signal-account", "signal_cli")
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	seedSourceAccount(t, store, "google-older", "google_messages")
+
+	archivedAt := int64(420)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   "signal-disabled",
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal Disabled",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     false,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 100,
+		UpdatedAtMS: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   "signal-archive",
+		BridgeKey:   "signal_cli",
+		DisplayName: "Signal Archive",
+		Mode:        sqlite.AccountModeArchive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 100,
+		UpdatedAtMS: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-signal",
+		AccountID:            "signal-account",
+		RemoteConversationID: "signal:+15551112222",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Signal Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      500,
+	})
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "sig-self",
+		AccountID:      "signal-account",
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15550001111",
+		RawValue:       "+15550001111",
+		IsSelf:         true,
+		MetadataJSON:   "{}",
+		CreatedAtMS:    100,
+		UpdatedAtMS:    100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertIdentity(sqlite.Identity{
+		IdentityID:     "sig-peer",
+		AccountID:      "signal-account",
+		Kind:           sqlite.IdentityKind("e164"),
+		CanonicalValue: "+15551112222",
+		RawValue:       "+15551112222",
+		DisplayName:    "Signal Peer",
+		MetadataJSON:   "{}",
+		CreatedAtMS:    100,
+		UpdatedAtMS:    100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceConversationParticipants("v2-signal", []sqlite.ConversationParticipant{{
+		AccountID:      "signal-account",
+		ConversationID: "v2-signal",
+		IdentityID:     "sig-peer",
+		Role:           sqlite.ParticipantRoleMember,
+		DisplayName:    "Signal Peer",
+		IsActive:       true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-archived",
+		AccountID:            "signal-account",
+		RemoteConversationID: "signal:+15554443333",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Archived Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		ArchivedAtMS:         &archivedAt,
+		LastMessageAtMS:      450,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-disabled-acct-conv",
+		AccountID:            "signal-disabled",
+		RemoteConversationID: "signal:+15558887777",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Disabled Acct Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      450,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-archive-acct-conv",
+		AccountID:            "signal-archive",
+		RemoteConversationID: "signal:+15559990000",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Archive Acct Peer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      450,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-google-old",
+		AccountID:            "google-older",
+		RemoteConversationID: "42",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Google Older",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      100,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-google-new",
+		AccountID:            "google-account",
+		RemoteConversationID: "42",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Google Newer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      900,
+	})
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "v2-displaced",
+		AccountID:            "google-account",
+		RemoteConversationID: sqlite.DisplacedRemoteIDPrefix + "old-99",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Displaced",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      50,
+	})
+
+	// Direct v2 conversation ID resolves cleanly including account eligibility and roster.
+	gotDirect, err := ResolveTypingTarget(store, "v2-signal")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(v2-signal): %v", err)
+	}
+	wantDirect := TypingTarget{
+		AccountID:            "signal-account",
+		ConversationID:       "v2-signal",
+		RemoteConversationID: "signal:+15551112222",
+		Platform:             "signal_cli",
+		Kind:                 string(sqlite.ConversationKindDirect),
+		Archived:             false,
+		AccountMode:          sqlite.AccountModeLive,
+		AccountEnabled:       true,
+		Displaced:            false,
+		ConversationRef: bridge.ConversationRef{
+			RemoteID: "signal:+15551112222",
+			Kind:     string(sqlite.ConversationKindDirect),
+			Peers: []bridge.IdentityRef{{
+				Kind:      "e164",
+				Canonical: "+15551112222",
+			}},
+			Self: []bridge.IdentityRef{{
+				Kind:      "e164",
+				Canonical: "+15550001111",
+				IsSelf:    true,
+			}},
+		},
+	}
+	if !reflect.DeepEqual(gotDirect, wantDirect) {
+		t.Fatalf("direct target = %+v, want %+v", gotDirect, wantDirect)
+	}
+
+	gotArchived, err := ResolveTypingTarget(store, "v2-archived")
+	if err != nil || !gotArchived.Archived {
+		t.Fatalf("archived target = (%+v, %v), want Archived=true", gotArchived, err)
+	}
+	gotDisabledAcct, err := ResolveTypingTarget(store, "v2-disabled-acct-conv")
+	if err != nil || gotDisabledAcct.AccountEnabled {
+		t.Fatalf("disabled account target = (%+v, %v), want AccountEnabled=false", gotDisabledAcct, err)
+	}
+	gotArchiveAcct, err := ResolveTypingTarget(store, "v2-archive-acct-conv")
+	if err != nil || gotArchiveAcct.AccountMode != sqlite.AccountModeArchive {
+		t.Fatalf("archive account target = (%+v, %v), want AccountMode=archive", gotArchiveAcct, err)
+	}
+
+	// Legacy Signal whitespace alias normalizes via v2keys and resolves.
+	gotSignalAlias, err := ResolveTypingTarget(store, " signal:  +15551112222 ")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(signal alias): %v", err)
+	}
+	if gotSignalAlias.ConversationID != "v2-signal" || gotSignalAlias.RemoteConversationID != "signal:+15551112222" {
+		t.Fatalf("signal alias target = %+v", gotSignalAlias)
+	}
+
+	// Shared remote ID across accounts deterministically picks most recent.
+	gotGoogle, err := ResolveTypingTarget(store, "42")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(42): %v", err)
+	}
+	if gotGoogle.ConversationID != "v2-google-new" || gotGoogle.AccountID != "google-account" || gotGoogle.Platform != "google_messages" {
+		t.Fatalf("shared remote target = %+v, want v2-google-new", gotGoogle)
+	}
+
+	// Displaced binding returns Displaced=true for caller fail-closed check.
+	gotDisplaced, err := ResolveTypingTarget(store, "v2-displaced")
+	if err != nil {
+		t.Fatalf("ResolveTypingTarget(v2-displaced): %v", err)
+	}
+	if !gotDisplaced.Displaced || gotDisplaced.RemoteConversationID != sqlite.DisplacedRemoteIDPrefix+"old-99" {
+		t.Fatalf("displaced target = %+v", gotDisplaced)
+	}
+
+	if _, err := ResolveTypingTarget(store, "nonexistent"); !errors.Is(err, sqlite.ErrNotFound) {
+		t.Fatalf("unknown target err = %v, want ErrNotFound", err)
 	}
 }

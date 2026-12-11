@@ -184,6 +184,14 @@ var sendTextMessage = func(cli *whatsmeow.Client, ctx context.Context, to watype
 	return cli.SendMessage(ctx, to, message, extra...)
 }
 
+var sendPresence = func(cli *whatsmeow.Client, ctx context.Context, state watypes.Presence) error {
+	return cli.SendPresence(ctx, state)
+}
+
+var sendChatPresence = func(cli *whatsmeow.Client, ctx context.Context, jid watypes.JID, state watypes.ChatPresence, media watypes.ChatPresenceMedia) error {
+	return cli.SendChatPresence(ctx, jid, state, media)
+}
+
 var markReadMessages = func(cli *whatsmeow.Client, ctx context.Context, ids []watypes.MessageID, timestamp time.Time, chat, sender watypes.JID, receiptTypeExtra ...watypes.ReceiptType) error {
 	return cli.MarkRead(ctx, ids, timestamp, chat, sender, receiptTypeExtra...)
 }
@@ -332,6 +340,7 @@ type Callbacks struct {
 	OnConnectionError     func(error)
 	OnStatusChange        func()
 	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
+	OnTypingState         func(conversationID, senderName, senderNumber string, typing bool, media string)
 }
 
 // TemporaryBanError prevents every connection and pairing entry point from
@@ -544,6 +553,7 @@ type Bridge struct {
 	connected                 bool
 	connecting                bool
 	pairing                   bool
+	presenceAvailableSent     bool
 	lastError                 string
 	qr                        QRSnapshot
 	avatars                   map[string]avatarCacheEntry
@@ -2899,6 +2909,8 @@ func (b *Bridge) applyEvent(raw any) bool {
 		b.handleReceipt(evt)
 	case *waevents.ChatPresence:
 		b.handleChatPresence(evt)
+	case *waevents.PushNameSetting, *waevents.OfflineSyncCompleted, *waevents.AppStateSyncComplete:
+		b.ensurePresenceAvailable(context.Background(), b.currentConnectedClient())
 	case *waevents.GroupInfo:
 		b.handleGroupInfo(evt)
 	case *waevents.JoinedGroup:
@@ -2928,20 +2940,56 @@ func (b *Bridge) handleConnected() {
 	b.connected = true
 	b.connecting = false
 	b.pairing = false
+	b.presenceAvailableSent = false
 	b.lastError = ""
 	b.qr = QRSnapshot{}
 	cli := b.client
 	b.mu.Unlock()
 
-	if cli != nil {
-		if err := cli.SendPresence(context.Background(), watypes.PresenceAvailable); err != nil {
-			b.logger.Debug().Err(err).Msg("Failed to mark WhatsApp bridge as online for typing updates")
-		}
-	}
+	b.ensurePresenceAvailable(context.Background(), cli)
 	go b.reconcileStoredDirectChats()
 	b.spawnReconcileStoredGroupChats()
 	go b.repairUnavailableMediaPlaceholdersAsync()
 	b.emitStatusChange()
+}
+
+func (b *Bridge) currentConnectedClient() *whatsmeow.Client {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if !b.connected {
+		return nil
+	}
+	return b.client
+}
+
+func (b *Bridge) ensurePresenceAvailable(ctx context.Context, cli *whatsmeow.Client) {
+	if b == nil || cli == nil || cli.Store == nil {
+		return
+	}
+	if strings.TrimSpace(cli.Store.PushName) == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.presenceAvailableSent || !b.connected || b.client != cli {
+		b.mu.Unlock()
+		return
+	}
+	b.presenceAvailableSent = true
+	b.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	presenceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := sendPresence(cli, presenceCtx, watypes.PresenceAvailable); err != nil {
+		b.mu.Lock()
+		if b.client == cli {
+			b.presenceAvailableSent = false
+		}
+		b.mu.Unlock()
+		b.logger.Debug().Err(err).Msg("Failed to mark WhatsApp bridge as online for typing updates")
+	}
 }
 
 func (b *Bridge) handleDisconnected(reason string) {
@@ -2949,6 +2997,7 @@ func (b *Bridge) handleDisconnected(reason string) {
 	b.connected = false
 	b.connecting = false
 	b.stopGroupSyncLocked()
+	b.presenceAvailableSent = false
 	if b.client != nil && b.client.Store != nil && b.client.Store.ID == nil {
 		b.pairing = false
 	}
@@ -3363,19 +3412,80 @@ func statusRank(status string) int {
 	}
 }
 
+// ResolveChatPresence normalizes a WhatsApp ChatPresence event into a UI/v2
+// typing tuple. Returns ok=false for nil or self-originated presence events.
+func (b *Bridge) ResolveChatPresence(evt *waevents.ChatPresence) (conversationID, senderName, senderNumber string, typing bool, media string, ok bool) {
+	if b == nil || evt == nil {
+		return "", "", "", false, "", false
+	}
+	if evt.IsFromMe || b.matchesAnyJID(b.ownIdentityJIDs(), evt.Sender) {
+		return "", "", "", false, "", false
+	}
+	conversationID = waConversationID(b.canonicalJID(evt.Chat))
+	senderJID := b.canonicalJID(evt.Sender)
+	senderNumber = b.addressForJID(senderJID)
+	senderName = b.contactStoredDisplayName(senderJID, false)
+	typing = evt.State == watypes.ChatPresenceComposing
+	if typing && evt.Media == watypes.ChatPresenceMediaAudio {
+		media = "audio"
+	}
+	return conversationID, senderName, senderNumber, typing, media, true
+}
+
 func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
-	if evt == nil || b.callbacks.OnTypingChange == nil {
+	if evt == nil || (b.callbacks.OnTypingChange == nil && b.callbacks.OnTypingState == nil) {
 		return
 	}
-	conversationID := waConversationID(b.canonicalJID(evt.Chat))
-	senderJID := b.canonicalJID(evt.Sender)
-	senderNumber := b.addressForJID(senderJID)
-	senderName := b.contactDisplayName(senderJID, "")
-	if senderName == "" {
-		senderName = strings.TrimSpace(senderJID.User)
+	conversationID, senderName, senderNumber, typing, media, ok := b.ResolveChatPresence(evt)
+	if !ok {
+		return
 	}
-	typing := evt.State == watypes.ChatPresenceComposing
+	if b.callbacks.OnTypingState != nil {
+		b.callbacks.OnTypingState(conversationID, senderName, senderNumber, typing, media)
+		return
+	}
 	b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
+}
+
+type typingSkipError struct {
+	reason string
+}
+
+func (e typingSkipError) Error() string {
+	return fmt.Sprintf("whatsapp typing skipped (%s)", e.reason)
+}
+
+func (e typingSkipError) TypingSkipReason() string {
+	return e.reason
+}
+
+// SendTyping sends an outbound WhatsApp composing/paused chat presence update.
+// Reports a typed skip error if the WhatsApp session is not currently connected.
+func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
+	if b == nil {
+		return typingSkipError{reason: "not_connected"}
+	}
+	chatJID, err := parseConversationJID(conversationID)
+	if err != nil {
+		return err
+	}
+	cli := b.currentSendClient()
+	if cli == nil {
+		return typingSkipError{reason: "not_connected"}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	state := watypes.ChatPresencePaused
+	if typing {
+		state = watypes.ChatPresenceComposing
+	}
+	return sendChatPresence(cli, callCtx, chatJID, state, watypes.ChatPresenceMediaText)
 }
 
 func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
@@ -5843,15 +5953,29 @@ func shortMentionName(value string) string {
 	return fields[0]
 }
 
-func (b *Bridge) contactDisplayName(jid watypes.JID, pushName string) string {
+func (b *Bridge) contactStoredDisplayName(jid watypes.JID, includeRedacted bool) string {
 	jid = b.canonicalJID(jid)
 	b.mu.RLock()
 	cli := b.client
 	b.mu.RUnlock()
 	if cli != nil && cli.Store != nil && cli.Store.Contacts != nil {
 		if contact, err := cli.Store.Contacts.GetContact(context.Background(), jid); err == nil && contact.Found {
-			return firstNonEmpty(strings.TrimSpace(contact.FullName), strings.TrimSpace(contact.FirstName), strings.TrimSpace(contact.PushName), strings.TrimSpace(contact.BusinessName), strings.TrimSpace(contact.RedactedPhone))
+			name := firstNonEmpty(strings.TrimSpace(contact.FullName), strings.TrimSpace(contact.FirstName), strings.TrimSpace(contact.PushName), strings.TrimSpace(contact.BusinessName))
+			if name != "" {
+				return name
+			}
+			if includeRedacted {
+				return strings.TrimSpace(contact.RedactedPhone)
+			}
 		}
+	}
+	return ""
+}
+
+func (b *Bridge) contactDisplayName(jid watypes.JID, pushName string) string {
+	jid = b.canonicalJID(jid)
+	if name := b.contactStoredDisplayName(jid, true); name != "" {
+		return name
 	}
 	return firstNonEmpty(strings.TrimSpace(pushName), b.phoneForJID(jid))
 }
@@ -5937,6 +6061,9 @@ func (b *Bridge) ownIdentityJIDs() []watypes.JID {
 			if lid, err := cli.Store.LIDs.GetLIDForPN(context.Background(), own); err == nil && !lid.IsEmpty() {
 				ids = append(ids, lid.ToNonAD())
 			}
+		}
+		if mapped := b.lookupLIDFromSessionStore(own.User); !mapped.IsEmpty() {
+			ids = append(ids, mapped.ToNonAD())
 		}
 	}
 	if !cli.Store.LID.IsEmpty() {
@@ -6044,6 +6171,9 @@ func (b *Bridge) normalizeConversationJID(jid watypes.JID) watypes.JID {
 }
 
 func (b *Bridge) reconcileStoredDirectChats() {
+	if b == nil || b.store == nil {
+		return
+	}
 	conversations, err := b.store.ListConversationsByPlatform("whatsapp", 1000000)
 	if err != nil {
 		b.logger.Debug().Err(err).Msg("Failed to list WhatsApp conversations for reconciliation")
@@ -6290,6 +6420,9 @@ func parseExistingParticipantNames(rawJSON string) map[string]string {
 }
 
 func (b *Bridge) RepairUnavailableMediaPlaceholders(limit int) error {
+	if b == nil || b.store == nil {
+		return nil
+	}
 	if limit <= 0 {
 		limit = maxUnavailablePlaceholderRepairs
 	}

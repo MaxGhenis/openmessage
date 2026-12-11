@@ -1365,6 +1365,11 @@ func (e *jsonRPCError) Error() string {
 	return fmt.Sprintf("signal-cli JSON-RPC error %d", e.Code)
 }
 
+type pendingRPCCall struct {
+	ch   chan rpcCallResult
+	done chan struct{}
+}
+
 type rpcCallResult struct {
 	result json.RawMessage
 	err    error
@@ -1385,7 +1390,7 @@ type jsonRPCConn struct {
 	writeClosed atomic.Bool
 	nextID      atomic.Uint64
 	pendingMu   sync.Mutex
-	pending     map[string]chan rpcCallResult
+	pending     map[string]*pendingRPCCall
 
 	// Decouple reading from receiveCh/stderr waits so bursty receive traffic
 	// never blocks concurrent RPC responses on readLoop.
@@ -1414,7 +1419,7 @@ func newJSONRPCConnWithLogger(conn rpcTransport, configDir string, tracker *daem
 		tracker:           tracker,
 		logger:            logger,
 		writeSem:          make(chan struct{}, 1),
-		pending:           make(map[string]chan rpcCallResult),
+		pending:           make(map[string]*pendingRPCCall),
 		queueWake:         make(chan struct{}, 1),
 		receiveCh:         make(chan daemonReceiveNotification, 64),
 		readerDoneCh:      make(chan struct{}),
@@ -1434,8 +1439,9 @@ func (c *jsonRPCConn) failPending(err error) {
 	pending := c.pending
 	c.pending = nil
 	c.pendingMu.Unlock()
-	for _, ch := range pending {
-		ch <- rpcCallResult{err: err}
+	for _, p := range pending {
+		p.ch <- rpcCallResult{err: err}
+		close(p.done)
 	}
 }
 
@@ -1579,103 +1585,177 @@ func (c *jsonRPCConn) Close() error {
 	return err
 }
 
+func (c *jsonRPCConn) removePending(id string) {
+	c.pendingMu.Lock()
+	var p *pendingRPCCall
+	if c.pending != nil {
+		p = c.pending[id]
+		delete(c.pending, id)
+	}
+	c.pendingMu.Unlock()
+	if p != nil {
+		close(p.done)
+	}
+}
+
+func (c *jsonRPCConn) removePendingWithError(id string, err error) {
+	c.pendingMu.Lock()
+	var p *pendingRPCCall
+	if c.pending != nil {
+		p = c.pending[id]
+		delete(c.pending, id)
+	}
+	c.pendingMu.Unlock()
+	if p != nil {
+		p.ch <- rpcCallResult{err: err}
+		close(p.done)
+	}
+}
+
 func (c *jsonRPCConn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	res, _, err := c.callInternal(ctx, method, params, false)
+	return res, err
+}
+
+// CallTracked behaves like Call, except when ctx expires/cancels after the
+// request write has started (or remains in flight on a non-deadline pipe): it
+// keeps the pending reply waiter registered and returns a done channel that
+// closes once the JSON-RPC reply arrives, the write fails, or the connection
+// closes.
+func (c *jsonRPCConn) CallTracked(ctx context.Context, method string, params any) (json.RawMessage, <-chan struct{}, error) {
+	return c.callInternal(ctx, method, params, true)
+}
+
+func (c *jsonRPCConn) callInternal(ctx context.Context, method string, params any, keepWaiterOnTimeout bool) (json.RawMessage, <-chan struct{}, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, wrapDaemonPreWriteError(err)
+		return nil, nil, wrapDaemonPreWriteError(err)
 	}
 	if c.writeClosed.Load() {
-		return nil, wrapDaemonPreWriteError(net.ErrClosed)
+		return nil, nil, wrapDaemonPreWriteError(net.ErrClosed)
 	}
 
 	id := strconv.FormatUint(c.nextID.Add(1), 10)
-	respCh := make(chan rpcCallResult, 1)
+	entry := &pendingRPCCall{
+		ch:   make(chan rpcCallResult, 1),
+		done: make(chan struct{}),
+	}
 	c.pendingMu.Lock()
 	if c.pending == nil || c.writeClosed.Load() {
 		c.pendingMu.Unlock()
-		return nil, wrapDaemonPreWriteError(net.ErrClosed)
+		return nil, nil, wrapDaemonPreWriteError(net.ErrClosed)
 	}
-	c.pending[id] = respCh
+	c.pending[id] = entry
 	c.pendingMu.Unlock()
-
-	removePending := func() {
-		c.pendingMu.Lock()
-		if c.pending != nil {
-			delete(c.pending, id)
-		}
-		c.pendingMu.Unlock()
-	}
 
 	reqBytes, err := json.Marshal(jsonRPCRequest{JSONRPC: "2.0", Method: method, Params: params, ID: id})
 	if err != nil {
-		removePending()
-		return nil, wrapDaemonPreWriteError(err)
+		c.removePending(id)
+		return nil, nil, wrapDaemonPreWriteError(err)
 	}
-	if writeErr := c.writeRequest(ctx, reqBytes); writeErr != nil {
-		removePending()
-		return nil, writeErr
+	keepOpenOnZeroTimeout := method == "sendTyping"
+	var onAsyncWriteErr func(error)
+	if keepWaiterOnTimeout {
+		onAsyncWriteErr = func(werr error) {
+			c.removePendingWithError(id, werr)
+		}
+	}
+	writeInFlight, writeErr := c.writeRequest(ctx, reqBytes, keepOpenOnZeroTimeout, onAsyncWriteErr)
+	if writeErr != nil {
+		if writeInFlight && keepWaiterOnTimeout {
+			return nil, entry.done, writeErr
+		}
+		c.removePending(id)
+		return nil, nil, writeErr
 	}
 
 	select {
-	case res := <-respCh:
-		return res.result, res.err
+	case res := <-entry.ch:
+		return res.result, nil, res.err
 	case <-ctx.Done():
 		select {
-		case res := <-respCh:
-			return res.result, res.err
+		case res := <-entry.ch:
+			return res.result, nil, res.err
 		default:
 		}
-		removePending()
-		return nil, ctx.Err()
+		if keepWaiterOnTimeout {
+			return nil, entry.done, ctx.Err()
+		}
+		c.removePending(id)
+		return nil, nil, ctx.Err()
 	case <-c.readerDoneCh:
 		select {
-		case res := <-respCh:
-			return res.result, res.err
+		case res := <-entry.ch:
+			return res.result, nil, res.err
 		default:
 		}
-		removePending()
-		return nil, net.ErrClosed
+		c.removePending(id)
+		return nil, nil, net.ErrClosed
 	case <-c.closedCh:
 		select {
-		case res := <-respCh:
-			return res.result, res.err
+		case res := <-entry.ch:
+			return res.result, nil, res.err
 		default:
 		}
-		removePending()
-		return nil, net.ErrClosed
+		c.removePending(id)
+		return nil, nil, net.ErrClosed
 	}
 }
 
-func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
+func isWriteDeadlineError(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func resolveWriteRequestError(ctx context.Context, timedOut, hasDeadline bool, writeErr error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if timedOut {
+		if hasDeadline {
+			return context.DeadlineExceeded
+		}
+		return os.ErrDeadlineExceeded
+	}
+	if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return writeErr
+}
+
+func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte, keepOpenOnZeroTimeout bool, onAsyncWriteErr func(error)) (bool, error) {
 	if c.writeClosed.Load() {
-		return wrapDaemonPreWriteError(net.ErrClosed)
+		return false, wrapDaemonPreWriteError(net.ErrClosed)
 	}
 	payload := append(bytes.Clone(reqBytes), '\n')
 	select {
 	case c.writeSem <- struct{}{}:
 	case <-ctx.Done():
-		return wrapDaemonPreWriteError(ctx.Err())
+		return false, wrapDaemonPreWriteError(ctx.Err())
 	case <-c.readerDoneCh:
-		return wrapDaemonPreWriteError(net.ErrClosed)
+		return false, wrapDaemonPreWriteError(net.ErrClosed)
 	case <-c.closedCh:
-		return wrapDaemonPreWriteError(net.ErrClosed)
+		return false, wrapDaemonPreWriteError(net.ErrClosed)
 	}
+	var semOnce sync.Once
 	semHeld := true
 	releaseSem := func() {
-		if semHeld {
-			semHeld = false
+		semOnce.Do(func() {
 			<-c.writeSem
-		}
+		})
 	}
-	defer releaseSem()
+	defer func() {
+		if semHeld {
+			releaseSem()
+		}
+	}()
 
 	if c.writeClosed.Load() {
-		return wrapDaemonPreWriteError(net.ErrClosed)
+		return false, wrapDaemonPreWriteError(net.ErrClosed)
 	}
 	if err := ctx.Err(); err != nil {
-		return wrapDaemonPreWriteError(err)
+		return false, wrapDaemonPreWriteError(err)
 	}
 	deadline, hasDeadline := ctx.Deadline()
 	if !hasDeadline {
@@ -1706,7 +1786,13 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 		}
 		if writeErr == nil {
 			_ = c.conn.SetWriteDeadline(time.Time{})
-			return nil
+			return false, nil
+		}
+		// Best-effort typing requests time out or cancel often when signal-cli falls behind;
+		// if nothing was written before the deadline/cancel, keep shared stdin open so ordinary sends survive.
+		if n == 0 && keepOpenOnZeroTimeout && isWriteDeadlineError(writeErr) {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			return false, wrapDaemonPreWriteError(resolveWriteRequestError(ctx, false, hasDeadline, writeErr))
 		}
 	} else {
 		type writeRes struct {
@@ -1714,9 +1800,23 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 			err error
 		}
 		writeCh := make(chan writeRes, 1)
+		var asyncMu sync.Mutex
+		asyncHandedOff := false
 		go func() {
 			wn, werr := c.conn.Write(payload)
+			asyncMu.Lock()
+			handedOff := asyncHandedOff
 			writeCh <- writeRes{n: wn, err: werr}
+			asyncMu.Unlock()
+			if handedOff {
+				if werr != nil {
+					c.abortWriteStream()
+					if onAsyncWriteErr != nil {
+						onAsyncWriteErr(werr)
+					}
+				}
+				releaseSem()
+			}
 		}()
 		var timer *time.Timer
 		var timerC <-chan time.Time
@@ -1739,7 +1839,7 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 			stopTimer()
 			n, writeErr = res.n, res.err
 			if writeErr == nil {
-				return nil
+				return false, nil
 			}
 		case <-ctx.Done():
 			stopTimer()
@@ -1749,34 +1849,57 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 		}
 		if canceled || timedOut {
 			// Check whether Write finished right as timeout/cancel fired before
-			// tearing down the write stream, and release writeSem before closing
-			// so a synchronous pipe blocked on a full buffer cannot stall callers.
+			// either handing off the typing write or aborting the write stream.
 			select {
 			case res := <-writeCh:
 				n, writeErr = res.n, res.err
 				if writeErr == nil {
 					if !timedOut || hasDeadline {
-						return nil
+						return false, nil
 					}
 					writeErr = os.ErrDeadlineExceeded
 				}
 			default:
-				c.writeClosed.Store(true)
-				releaseSem()
-				skipAbort = true
-				c.abortWriteStream()
-				abortWait := time.NewTimer(daemonPipeAbortWait)
-				select {
-				case res := <-writeCh:
-					abortWait.Stop()
-					n, writeErr = res.n, res.err
-					if writeErr == nil && (!timedOut || hasDeadline) && ctx.Err() == nil {
-						return nil
+				if keepOpenOnZeroTimeout {
+					// On transports without write deadlines (e.g. Windows os.Pipe fallback),
+					// let a typing write finish rather than closing daemon stdin; hand writeSem
+					// over to the writer goroutine only when arming the async handoff.
+					asyncMu.Lock()
+					select {
+					case res := <-writeCh:
+						asyncMu.Unlock()
+						n, writeErr = res.n, res.err
+						if writeErr == nil {
+							if !timedOut || hasDeadline {
+								return false, nil
+							}
+							writeErr = os.ErrDeadlineExceeded
+						}
+					default:
+						asyncHandedOff = true
+						semHeld = false
+						asyncMu.Unlock()
+						return true, resolveWriteRequestError(ctx, timedOut, hasDeadline, nil)
 					}
-				case <-abortWait.C:
-					// Blocked synchronous pipe WriteFile: unknown bytes in flight
-					// must not be reported as pre-write.
-					n = -1
+				} else {
+					c.writeClosed.Store(true)
+					semHeld = false
+					releaseSem()
+					skipAbort = true
+					c.abortWriteStream()
+					abortWait := time.NewTimer(daemonPipeAbortWait)
+					select {
+					case res := <-writeCh:
+						abortWait.Stop()
+						n, writeErr = res.n, res.err
+						if writeErr == nil && (!timedOut || hasDeadline) && ctx.Err() == nil {
+							return false, nil
+						}
+					case <-abortWait.C:
+						// Blocked synchronous pipe WriteFile: unknown bytes in flight
+						// must not be reported as pre-write.
+						n = -1
+					}
 				}
 			}
 		}
@@ -1787,24 +1910,11 @@ func (c *jsonRPCConn) writeRequest(ctx context.Context, reqBytes []byte) error {
 	if !skipAbort {
 		c.abortWriteStream()
 	}
-	var resolvedErr error
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		resolvedErr = ctxErr
-	} else if timedOut {
-		if hasDeadline {
-			resolvedErr = context.DeadlineExceeded
-		} else {
-			resolvedErr = os.ErrDeadlineExceeded
-		}
-	} else if hasDeadline && errors.Is(writeErr, os.ErrDeadlineExceeded) {
-		resolvedErr = context.DeadlineExceeded
-	} else {
-		resolvedErr = writeErr
-	}
+	resolvedErr := resolveWriteRequestError(ctx, timedOut, hasDeadline, writeErr)
 	if n == 0 {
-		return wrapDaemonPreWriteError(resolvedErr)
+		return false, wrapDaemonPreWriteError(resolvedErr)
 	}
-	return resolvedErr
+	return false, resolvedErr
 }
 
 func (c *jsonRPCConn) readLoop() {
@@ -1889,20 +1999,21 @@ func (c *jsonRPCConn) dispatchLine(line []byte) {
 	}
 	if id, ok := decodeJSONRPCID(msg.ID); ok {
 		c.pendingMu.Lock()
-		var respCh chan rpcCallResult
+		var p *pendingRPCCall
 		if c.pending != nil {
-			respCh = c.pending[id]
+			p = c.pending[id]
 			delete(c.pending, id)
 		}
 		c.pendingMu.Unlock()
-		if respCh == nil {
+		if p == nil {
 			return
 		}
 		if msg.Error != nil {
-			respCh <- rpcCallResult{err: msg.Error}
-			return
+			p.ch <- rpcCallResult{err: msg.Error}
+		} else {
+			p.ch <- rpcCallResult{result: msg.Result}
 		}
-		respCh <- rpcCallResult{result: msg.Result}
+		close(p.done)
 		return
 	}
 	if msg.Method == "receive" && len(msg.Params) > 0 {

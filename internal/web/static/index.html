@@ -5537,6 +5537,232 @@ body::after {
   transform: none;
 }
 
+/* Compact header buttons so all sidebar action toggles fit cleanly at 336px and narrow viewports. */
+.sidebar-header-main {
+  min-width: 0;
+  gap: 8px;
+}
+.sidebar-header h1 {
+  min-width: 0;
+  font-size: clamp(20px, 2vw, 24px);
+  white-space: nowrap;
+}
+.sidebar-actions {
+  gap: 6px;
+  flex-shrink: 0;
+}
+.sidebar-actions .new-msg-btn,
+.sidebar-actions .notif-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+.sidebar-actions .new-msg-btn svg,
+.sidebar-actions .notif-btn svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 390px) {
+  .sidebar-actions { gap: 4px; }
+  .sidebar-actions .new-msg-btn,
+  .sidebar-actions .notif-btn { width: 32px; height: 32px; }
+}
+
+.chat-header-main {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.chat-header-status.typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(61, 110, 240, 0.14);
+  border: 1px solid rgba(61, 110, 240, 0.28);
+  color: var(--accent-strong);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-header-status.typing::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: 0 0 auto;
+  animation: typing-pulse 1.2s ease-in-out infinite;
+}
+.chat-header-status.typing.cross-route {
+  cursor: pointer;
+}
+.chat-header-status.typing.cross-route:hover {
+  background: rgba(61, 110, 240, 0.22);
+}
+
+.chat-route-tab-typing {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-strong);
+  flex: 0 0 auto;
+  animation: typing-pulse 1.2s ease-in-out infinite;
+}
+.chat-route-tab.is-typing .chat-route-tab-typing {
+  display: inline-block;
+}
+
+.convo-preview.is-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.convo-preview-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.typing-dots-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  flex: 0 0 auto;
+}
+.typing-dots-inline span {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.45;
+  animation: typing-dot-bounce 1.15s ease-in-out infinite;
+}
+.typing-dots-inline span:nth-child(2) { animation-delay: 0.16s; }
+.typing-dots-inline span:nth-child(3) { animation-delay: 0.32s; }
+
+.msg.typing-indicator {
+  align-self: flex-start;
+  max-width: min(320px, 78%);
+  padding: 12px 15px;
+  border-radius: 18px 18px 18px 6px;
+  background: var(--received-bg);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+.msg.typing-indicator .msg-sender {
+  margin-bottom: 5px;
+}
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 14px;
+}
+.typing-dots span {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--text-secondary);
+  opacity: 0.55;
+  animation: typing-dot-bounce 1.2s ease-in-out infinite;
+}
+.typing-dots span:nth-child(2) { animation-delay: 0.18s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.36s; }
+
+.typing-audio-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--accent-strong);
+  font-weight: 500;
+}
+.typing-audio-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+}
+.typing-audio-bars span {
+  width: 2.5px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: typing-audio-bar 0.9s ease-in-out infinite;
+}
+.typing-audio-bars span:nth-child(2) { animation-delay: 0.15s; height: 12px; }
+.typing-audio-bars span:nth-child(3) { animation-delay: 0.3s; height: 8px; }
+.typing-audio-bars span:nth-child(4) { animation-delay: 0.45s; height: 13px; }
+
+.platforms-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.platforms-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 44px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.22);
+  cursor: pointer;
+  flex: 0 0 auto;
+  padding: 2px;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.platforms-switch.active {
+  background: var(--accent);
+  border-color: var(--accent-strong);
+}
+.platforms-switch-knob {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #fff;
+  transition: transform 0.16s ease;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+.platforms-switch.active .platforms-switch-knob {
+  transform: translateX(18px);
+}
+
+@keyframes typing-dot-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+@keyframes typing-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+@keyframes typing-audio-bar {
+  0%, 100% { transform: scaleY(0.45); opacity: 0.6; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-dots span,
+  .typing-dots-inline span,
+  .typing-audio-bars span,
+  .chat-header-status.typing::before,
+  .chat-route-tab-typing {
+    animation: none !important;
+  }
+}
+
 @media (max-width: 1120px) {
   .chat-header {
     flex-wrap: wrap;
@@ -5914,6 +6140,18 @@ body::after {
 }
 
 @container chat-pane (max-width: 580px) {
+  .chat-header {
+    flex-wrap: wrap;
+  }
+
+  .chat-header-tools {
+    order: 3;
+    flex: 1 0 100%;
+    min-width: 0;
+    max-width: none;
+    margin-left: 0;
+  }
+
   .chat-header,
   .messages-area {
     padding-left: 14px;
@@ -6154,6 +6392,9 @@ body::after {
             </div>
           </div>
         <div class="sidebar-actions">
+          <button class="new-msg-btn notif-btn active" id="typing-indicators-btn" type="button" title="Typing indicators enabled (click to turn off)" aria-label="Typing indicators enabled (click to turn off)" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="12" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/></svg>
+          </button>
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
@@ -6343,6 +6584,17 @@ body::after {
               <div class="wa-helper" id="signal-history-note"></div>
               <div class="new-msg-error wa-error" id="signal-error"></div>
             </div>
+            <div class="wa-section" id="platforms-privacy-section">
+              <div class="platforms-setting-row">
+                <div class="platform-card-copy">
+                  <div class="platform-card-title">Send typing indicators</div>
+                  <div class="platform-card-meta">Let contacts know while you are typing on RCS, WhatsApp, and Signal.</div>
+                </div>
+                <button type="button" class="platforms-switch active" id="platforms-typing-toggle" role="switch" aria-checked="true" aria-label="Send typing indicators">
+                  <span class="platforms-switch-knob"></span>
+                </button>
+              </div>
+            </div>
           </div>
           <div class="platforms-support">
             <div class="platforms-support-head">
@@ -6517,7 +6769,9 @@ body::after {
   const STREAM_STALE_CHECK_MS = 5000;
   const KNOWN_MESSAGE_CACHE_LIMIT = 500;
   const NOTIFICATION_PREF_KEY = 'openmessage.notifications.enabled';
-  const TYPING_IDLE_MS = 6000;
+  const TYPING_IDLE_MS = 12000;
+  const OUTBOUND_TYPING_REFRESH_MS = 4000;
+  const OUTBOUND_TYPING_IDLE_MS = 5000;
   const URL_CONVERSATION_KEY = 'conversation';
   const URL_MATCH_REGEX = /(https?:\/\/(?:[a-z0-9]|\[[0-9a-f:.]+\])[^\s<>"]*|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?![a-z0-9_@-])(?::\d+)?(?:[/?#][^\s<>"]*)?)/ig;
   const NOTIFICATION_MODE_ALL = 'all';
@@ -6604,8 +6858,628 @@ body::after {
     v2Primary: null,
     whatsappGifSend: true,
     whatsappAnimatedWebP: false,
+    sendTypingIndicators: true,
+    canSendTyping: true,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
+  let $typingIndicatorsBtn = null;
+  let $platformsTypingToggle = null;
+  const outboundTypingState = {
+    convoId: '',
+    active: false,
+    lastSentAt: 0,
+    idleTimer: null,
+  };
+  const typingEntriesByConversation = new Map();
+  const typingTimerByEntry = new Map();
+  const typingClearedAtByActor = new Map();
+  const typingClearedAtByConvo = new Map();
+  let typingGlobalClearedAt = 0;
+
+  function recordTypingClear(map, key, eventTS) {
+    if (!key || !(eventTS > 0)) return;
+    const prev = map.get(key);
+    if (!prev || eventTS > prev.ts) {
+      map.set(key, { ts: eventTS, localAt: Date.now() });
+    }
+    if (map.size > 256) {
+      const cutoff = Date.now() - 60000;
+      for (const [k, entry] of map.entries()) {
+        if (entry.localAt < cutoff) map.delete(k);
+      }
+    }
+  }
+
+  function typingClearedBefore(eventTS, convoID, actorKey) {
+    if (!(eventTS > 0)) return false;
+    if (typingGlobalClearedAt > 0 && eventTS < typingGlobalClearedAt) return true;
+    const convoClear = convoID ? typingClearedAtByConvo.get(convoID) : null;
+    if (convoClear && eventTS < convoClear.ts) return true;
+    const actorClear = (convoID && actorKey) ? typingClearedAtByActor.get(`${convoID}::${actorKey}`) : null;
+    if (actorClear && eventTS < actorClear.ts) return true;
+    return false;
+  }
+
+  function deleteTypingTimer(convoID, senderKey) {
+    const timerKey = `${convoID}::${senderKey}`;
+    const timer = typingTimerByEntry.get(timerKey);
+    if (timer) {
+      clearTimeout(timer);
+      typingTimerByEntry.delete(timerKey);
+    }
+  }
+
+  function stripNumericTypingDevice(value) {
+    const idx = value.indexOf(':');
+    if (idx === -1) return value;
+    const suffix = value.slice(idx + 1);
+    return /^[0-9]+$/.test(suffix) ? value.slice(0, idx) : value;
+  }
+
+  function typingPhoneDigits(value) {
+    const raw = String(value || '').trim();
+    if (!raw || looksLikeUuidIdentifier(raw)) {
+      return '';
+    }
+    const lower = raw.toLowerCase();
+    let head = lower;
+    if (lower.includes('@')) {
+      const atIdx = lower.indexOf('@');
+      const user = lower.slice(0, atIdx);
+      const domain = lower.slice(atIdx + 1);
+      if (domain !== 's.whatsapp.net' && domain !== 'c.us') {
+        return '';
+      }
+      head = stripNumericTypingDevice(user);
+    } else {
+      head = stripNumericTypingDevice(lower);
+    }
+    if (/[a-z]/i.test(head)) return '';
+    const norm = normalizeParticipantIdentifier(head);
+    if (!/^[0-9]{7,}$/.test(norm)) return '';
+    return norm.length === 11 && norm.startsWith('1') ? norm.slice(1) : norm;
+  }
+
+  function normalizeTypingSenderKey(senderName, senderNumber) {
+    const rawNum = String(senderNumber || '').trim();
+    if (rawNum) {
+      const lower = rawNum.toLowerCase();
+      if (lower.includes('@')) {
+        const atIdx = lower.indexOf('@');
+        const user = stripNumericTypingDevice(lower.slice(0, atIdx));
+        const domain = lower.slice(atIdx + 1);
+        if (domain !== 's.whatsapp.net' && domain !== 'c.us') {
+          return `id:${user}@${domain}`;
+        }
+      }
+      const digits = typingPhoneDigits(lower);
+      if (digits) return `phone:${digits}`;
+      return `raw:${lower}`;
+    }
+    const name = String(senderName || '').trim().toLowerCase();
+    return name ? `name:${name}` : '__peer__';
+  }
+
+  function pruneExpiredTypersForConversation(convoID) {
+    const map = typingEntriesByConversation.get(convoID);
+    if (!map || !map.size) return null;
+    const now = Date.now();
+    for (const [key, entry] of map.entries()) {
+      if (!entry || now - entry.updatedAt > TYPING_IDLE_MS || (entry.expiresAtLocal > 0 && now >= entry.expiresAtLocal)) {
+        map.delete(key);
+        deleteTypingTimer(convoID, key);
+      }
+    }
+    if (!map.size) {
+      typingEntriesByConversation.delete(convoID);
+      return null;
+    }
+    return map;
+  }
+
+  function activeTypersForConversation(convoID) {
+    if (!convoID) return [];
+    const map = pruneExpiredTypersForConversation(convoID);
+    if (!map) return [];
+    return Array.from(map.values()).sort((a, b) => (a.startedAt || a.updatedAt) - (b.startedAt || b.updatedAt));
+  }
+
+  function hasActiveTyping(convoID) {
+    return activeTypersForConversation(convoID).length > 0;
+  }
+
+  function typingStateSignatureForConvo(convoID) {
+    const typers = activeTypersForConversation(convoID);
+    if (!typers.length) return '';
+    return typers.map(t => `${t.senderKey}:${t.senderName}:${t.media || ''}`).join('|');
+  }
+
+  function typingStateSignatureForRoutes(routes = []) {
+    return (routes || []).map(r => `${r.ConversationID || ''}=${typingStateSignatureForConvo(r.ConversationID)}`).join(';');
+  }
+
+  function typingIdentifierMatches(a, b) {
+    const rawA = String(a || '').trim().toLowerCase();
+    const rawB = String(b || '').trim().toLowerCase();
+    if (!rawA || !rawB) return false;
+    if (rawA === rawB) return true;
+    const digitsA = typingPhoneDigits(rawA);
+    const digitsB = typingPhoneDigits(rawB);
+    return Boolean(digitsA && digitsB && digitsA === digitsB);
+  }
+
+  function formatTypingDisplayName(typer, convo) {
+    if (!typer) return '';
+    const explicit = String(typer.senderName || '').trim();
+    if (explicit) return explicit;
+    const rawNum = String(typer.senderNumber || '').trim();
+    if (!rawNum) return '';
+    if (convo) {
+      for (const p of conversationParticipants(convo)) {
+        if (!p || p.is_me || p.isMe) continue;
+        const pName = String(p.name || '').trim();
+        if (!pName) continue;
+        for (const candidate of [p.number, p.phone, p.id, p.email]) {
+          if (typingIdentifierMatches(rawNum, candidate)) return pName;
+        }
+      }
+    }
+    return rawNum;
+  }
+
+  function typingHeaderText(convo, activeTypers) {
+    const typers = activeTypers || (convo ? activeTypersForConversation(convo.ConversationID) : []);
+    if (!typers.length) return '';
+    const anyAudio = typers.some(t => t.media === 'audio');
+    if (typers.length === 1) {
+      if (!convo || !convo.IsGroup) {
+        return anyAudio ? 'Recording audio...' : 'Typing...';
+      }
+      const who = formatTypingDisplayName(typers[0], convo);
+      if (who) {
+        return anyAudio ? `${who} is recording audio...` : `${who} is typing...`;
+      }
+      return anyAudio ? 'Recording audio...' : 'Typing...';
+    }
+    const names = typers.map(t => formatTypingDisplayName(t, convo)).filter(Boolean);
+    if (names.length >= 3) {
+      return `${names[0]}, ${names[1]} + ${names.length - 2} typing...`;
+    }
+    if (names.length === 2) {
+      return `${names[0]} & ${names[1]} typing...`;
+    }
+    return `${typers.length} typing...`;
+  }
+
+  function crossRouteTypingState(convo) {
+    if (!convo || convo.IsGroup) return null;
+    const routes = sortRouteConversations(linkedRoutesForConversation(convo));
+    for (const route of routes) {
+      if (!route || route.ConversationID === convo.ConversationID) continue;
+      const typers = activeTypersForConversation(route.ConversationID);
+      if (typers.length) {
+        return {
+          route,
+          typers,
+          platformLabel: routeDisplayLabel(route),
+          hasAudio: typers.some(t => t.media === 'audio'),
+        };
+      }
+    }
+    return null;
+  }
+
+  function sidebarTypingSummaryForConversation(convo) {
+    if (!convo) return null;
+    const typers = activeTypersForConversation(convo.ConversationID);
+    if (!typers.length) return null;
+    return {
+      active: true,
+      text: typingHeaderText(convo, typers),
+    };
+  }
+
+  function sidebarTypingSummaryForRoutes(routes = []) {
+    const ordered = sortRouteConversations(routes || []);
+    for (const route of ordered) {
+      const typers = activeTypersForConversation(route.ConversationID);
+      if (!typers.length) continue;
+      if (ordered.length > 1) {
+        const label = routeDisplayLabel(route);
+        const hasAudio = typers.some(t => t.media === 'audio');
+        return {
+          active: true,
+          text: hasAudio ? `Recording audio on ${label}...` : `Typing on ${label}...`,
+        };
+      }
+      return {
+        active: true,
+        text: typingHeaderText(route, typers),
+      };
+    }
+    return null;
+  }
+
+  function affectsActiveConversationTyping(convoID) {
+    if (!convoID || !activeConversation) return false;
+    if (activeConversation.ConversationID === convoID) return true;
+    if (activeConversation.IsGroup) return false;
+    return linkedRoutesForConversation(activeConversation).some(route => route.ConversationID === convoID);
+  }
+
+  function typingEntriesMatchSender(entry, senderName, senderNumber) {
+    if (!entry) return false;
+    const targetName = String(senderName || '').trim().toLowerCase();
+    const targetRawNum = String(senderNumber || '').trim().toLowerCase();
+    const entryName = String(entry.senderName || '').trim().toLowerCase();
+    const entryRawNum = String(entry.senderNumber || '').trim().toLowerCase();
+    if (targetRawNum && entryRawNum) {
+      return typingIdentifierMatches(targetRawNum, entryRawNum);
+    }
+    if (targetName && entryName && targetName === entryName) return true;
+    if (targetName && entryRawNum && targetName === entryRawNum) return true;
+    if (targetRawNum && entryName && targetRawNum === entryName) return true;
+    return false;
+  }
+
+  function clearAllTypingStates(eventTS = 0) {
+    if (eventTS > typingGlobalClearedAt) {
+      typingGlobalClearedAt = eventTS;
+    }
+    const prevConvoIDs = [];
+    for (const [convoID, map] of Array.from(typingEntriesByConversation.entries())) {
+      let changed = false;
+      for (const [key, entry] of Array.from(map.entries())) {
+        if (eventTS > 0 && entry && entry.eventTimestamp > 0 && eventTS < entry.eventTimestamp) {
+          continue;
+        }
+        map.delete(key);
+        deleteTypingTimer(convoID, key);
+        changed = true;
+      }
+      if (changed) prevConvoIDs.push(convoID);
+      if (!map.size) typingEntriesByConversation.delete(convoID);
+    }
+    prevConvoIDs.forEach(convoID => patchSidebarTypingRows(convoID));
+    if (prevConvoIDs.some(affectsActiveConversationTyping)) {
+      refreshConversationChrome();
+      syncThreadTypingIndicator({ scrollIfAtBottom: false });
+    }
+  }
+
+  function clearTypingState(convoID, senderName = '', senderNumber = '', eventTS = 0) {
+    if (!convoID) return;
+    const convo = conversationByID(convoID) || (activeConversation && activeConversation.ConversationID === convoID ? activeConversation : null);
+    const hasSpecificSender = Boolean(String(senderNumber || '').trim() || String(senderName || '').trim());
+    const clearWholeConversation = !hasSpecificSender || (convo && !convo.IsGroup);
+    const senderKey = normalizeTypingSenderKey(senderName, senderNumber);
+    if (eventTS > 0) {
+      if (clearWholeConversation) {
+        recordTypingClear(typingClearedAtByConvo, convoID, eventTS);
+      }
+      if (hasSpecificSender) {
+        recordTypingClear(typingClearedAtByActor, `${convoID}::${senderKey}`, eventTS);
+      }
+    }
+    const map = typingEntriesByConversation.get(convoID);
+    if (clearWholeConversation) {
+      if (map) {
+        for (const [key, entry] of Array.from(map.entries())) {
+          if (eventTS > 0 && entry && entry.eventTimestamp > 0 && eventTS < entry.eventTimestamp) {
+            continue;
+          }
+          map.delete(key);
+          deleteTypingTimer(convoID, key);
+        }
+        if (!map.size) typingEntriesByConversation.delete(convoID);
+      }
+    } else if (map) {
+      for (const [key, entry] of Array.from(map.entries())) {
+        if (key === senderKey || typingEntriesMatchSender(entry, senderName, senderNumber)) {
+          if (eventTS > 0 && entry && entry.eventTimestamp > 0 && eventTS < entry.eventTimestamp) {
+            continue;
+          }
+          map.delete(key);
+          deleteTypingTimer(convoID, key);
+        }
+      }
+      if (!map.size) typingEntriesByConversation.delete(convoID);
+    }
+    patchSidebarTypingRows(convoID);
+    if (affectsActiveConversationTyping(convoID)) {
+      refreshConversationChrome();
+      syncThreadTypingIndicator({ scrollIfAtBottom: false });
+    }
+  }
+
+  function applyTypingEventState(payload) {
+    const convoID = payload && (payload.conversation_id || payload.ConversationID);
+    const typing = !!(payload && payload.typing);
+    const eventTS = Number((payload && (payload.timestamp || payload.Timestamp)) || 0);
+    const expiresAt = Number((payload && (payload.expires_at || payload.ExpiresAt)) || 0);
+    const hasTTL = payload && (payload.ttl_ms !== undefined || payload.TTLMS !== undefined);
+    const ttlMsRaw = Number((payload && (payload.ttl_ms || payload.TTLMS)) || 0);
+    if (!convoID) {
+      if (!typing) clearAllTypingStates(eventTS);
+      return;
+    }
+    const senderName = String((payload && (payload.sender_name || payload.SenderName)) || '').trim();
+    const senderNumber = String((payload && (payload.sender_number || payload.SenderNumber)) || '').trim();
+    const media = String((payload && (payload.media || payload.Media)) || '').trim().toLowerCase();
+    if (!typing) {
+      clearTypingState(convoID, senderName, senderNumber, eventTS);
+      return;
+    }
+    const now = Date.now();
+    if (hasTTL && ttlMsRaw <= 0) {
+      return;
+    }
+    if (expiresAt > 0 && eventTS > 0) {
+      if (expiresAt <= eventTS) return;
+      if (Math.abs(now - eventTS) < 60000 && now >= expiresAt) return;
+    }
+    const senderKey = normalizeTypingSenderKey(senderName, senderNumber);
+    if (typingClearedBefore(eventTS, convoID, senderKey)) {
+      return;
+    }
+
+    let map = typingEntriesByConversation.get(convoID);
+    let existing = map ? map.get(senderKey) : null;
+    if (map && !existing) {
+      for (const [oldKey, candidate] of Array.from(map.entries())) {
+        if (typingEntriesMatchSender(candidate, senderName, senderNumber)) {
+          existing = candidate;
+          if (eventTS > 0 && candidate && candidate.eventTimestamp > 0 && eventTS < candidate.eventTimestamp) {
+            return;
+          }
+          map.delete(oldKey);
+          deleteTypingTimer(convoID, oldKey);
+          break;
+        }
+      }
+    }
+    if (existing && eventTS > 0 && existing.eventTimestamp > 0 && eventTS < existing.eventTimestamp) {
+      return;
+    }
+    let idleMs = TYPING_IDLE_MS;
+    if (ttlMsRaw > 0) {
+      idleMs = Math.min(TYPING_IDLE_MS, ttlMsRaw);
+    } else if (expiresAt > 0 && eventTS > 0) {
+      idleMs = Math.min(TYPING_IDLE_MS, Math.max(0, expiresAt - eventTS));
+    }
+    if (idleMs <= 0) {
+      return;
+    }
+    if (!map) {
+      map = new Map();
+      typingEntriesByConversation.set(convoID, map);
+    }
+    map.set(senderKey, {
+      senderKey,
+      senderName: senderName || (existing && existing.senderName) || '',
+      senderNumber: senderNumber || (existing && existing.senderNumber) || '',
+      media,
+      startedAt: (existing && existing.startedAt) || now,
+      updatedAt: now,
+      eventTimestamp: eventTS || (existing && existing.eventTimestamp) || 0,
+      expiresAtLocal: now + idleMs,
+    });
+    deleteTypingTimer(convoID, senderKey);
+    const timerKey = `${convoID}::${senderKey}`;
+    typingTimerByEntry.set(timerKey, setTimeout(() => {
+      typingTimerByEntry.delete(timerKey);
+      const curMap = typingEntriesByConversation.get(convoID);
+      if (curMap) {
+        curMap.delete(senderKey);
+        if (!curMap.size) typingEntriesByConversation.delete(convoID);
+      }
+      patchSidebarTypingRows(convoID);
+      if (affectsActiveConversationTyping(convoID)) {
+        refreshConversationChrome();
+        syncThreadTypingIndicator({ scrollIfAtBottom: false });
+      }
+    }, idleMs));
+    patchSidebarTypingRows(convoID);
+    if (affectsActiveConversationTyping(convoID)) {
+      refreshConversationChrome();
+      syncThreadTypingIndicator({ scrollIfAtBottom: true });
+    }
+  }
+
+  function patchSidebarTypingRows(convoID) {
+    if (!$convoList || !convoID) return;
+    Array.from($convoList.children).forEach((el) => {
+      if (el._convoData && el._convoData.ConversationID === convoID) {
+        const clustered = el.classList.contains('convo-item--clustered');
+        patchConversationRowSummary(el, {
+          previewHostSelector: clustered ? '.convo-meta' : '.convo-subline',
+          previewConvo: el._convoData,
+          timestampMS: el._convoData.LastMessageTS,
+          unreadCount: Number(el._convoData.UnreadCount || 0),
+          typingSummary: sidebarTypingSummaryForConversation(el._convoData),
+        });
+      } else if (el._contactData && Array.isArray(el._contactData.routes) && el._contactData.routes.some(r => r.ConversationID === convoID)) {
+        const { routes, primary } = el._contactData;
+        patchConversationRowSummary(el, {
+          previewHostSelector: '.convo-meta',
+          previewConvo: primary,
+          timestampMS: primary && primary.LastMessageTS,
+          unreadCount: aggregateUnreadCount(routes),
+          typingSummary: sidebarTypingSummaryForRoutes(routes),
+        });
+      }
+    });
+  }
+
+  function syncThreadTypingIndicator({ scrollIfAtBottom = true } = {}) {
+    if (!$messagesArea) return;
+    const typers = activeConvoId ? activeTypersForConversation(activeConvoId) : [];
+    let bubble = document.getElementById('thread-typing-indicator');
+    if (!typers.length || !activeConvoId || $messagesArea.style.display === 'none') {
+      if (bubble) bubble.remove();
+      return;
+    }
+    const wasNearBottom = scrollIfAtBottom && (threadShouldFollowBottom || isThreadNearBottom());
+    const existed = !!bubble;
+    if (!bubble) {
+      bubble = document.createElement('div');
+      bubble.id = 'thread-typing-indicator';
+      bubble.className = 'msg received typing-indicator';
+      bubble.dataset.ephemeral = 'true';
+      bubble.setAttribute('role', 'status');
+      bubble.setAttribute('aria-live', 'polite');
+    }
+    const isGroup = !!(activeConversation && activeConversation.IsGroup);
+    const senderLabel = isGroup
+      ? typers.map(t => formatTypingDisplayName(t, activeConversation)).filter(Boolean).join(', ')
+      : '';
+    const isAudio = typers.some(t => t.media === 'audio');
+    const ariaText = typingHeaderText(activeConversation, typers) || 'Typing...';
+    bubble.setAttribute('aria-label', ariaText);
+    const sig = `${senderLabel}::${isAudio ? 'audio' : 'dots'}`;
+    if (bubble.dataset.typingSignature !== sig) {
+      bubble.dataset.typingSignature = sig;
+      const senderHTML = senderLabel ? `<div class="msg-sender">${escapeHtml(senderLabel)}</div>` : '';
+      const contentHTML = isAudio
+        ? `<div class="typing-audio-indicator"><span class="typing-audio-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span><span>Recording audio...</span></div>`
+        : `<div class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></div>`;
+      bubble.innerHTML = `${senderHTML}${contentHTML}`;
+    }
+    if (bubble.parentNode !== $messagesArea || $messagesArea.lastElementChild !== bubble) {
+      $messagesArea.appendChild(bubble);
+    }
+    if (wasNearBottom && (!existed || threadShouldFollowBottom)) {
+      $messagesArea.scrollTop = $messagesArea.scrollHeight;
+    }
+  }
+
+  function isOutboundTypingEnabled() {
+    return state.canSendTyping !== false && state.sendTypingIndicators !== false;
+  }
+
+  function syncTypingIndicatorsToggleUI() {
+    const supported = state.canSendTyping !== false;
+    const enabled = supported && state.sendTypingIndicators !== false;
+    if (!$typingIndicatorsBtn) $typingIndicatorsBtn = document.getElementById('typing-indicators-btn');
+    if (!$platformsTypingToggle) $platformsTypingToggle = document.getElementById('platforms-typing-toggle');
+    if ($typingIndicatorsBtn) {
+      $typingIndicatorsBtn.style.display = supported ? '' : 'none';
+      $typingIndicatorsBtn.disabled = !supported;
+      $typingIndicatorsBtn.classList.toggle('active', enabled);
+      $typingIndicatorsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+      const label = enabled
+        ? 'Typing indicators enabled (click to turn off)'
+        : 'Typing indicators disabled (click to turn on)';
+      $typingIndicatorsBtn.title = label;
+      $typingIndicatorsBtn.setAttribute('aria-label', label);
+    }
+    if ($platformsTypingToggle) {
+      $platformsTypingToggle.disabled = !supported;
+      $platformsTypingToggle.classList.toggle('active', enabled);
+      $platformsTypingToggle.setAttribute('aria-checked', enabled ? 'true' : 'false');
+    }
+  }
+
+  async function setSendTypingIndicatorsEnabled(nextEnabled) {
+    const prevEnabled = state.sendTypingIndicators;
+    const desired = !!nextEnabled;
+    if (!desired) {
+      stopOutboundTyping();
+    }
+    state.sendTypingIndicators = desired;
+    syncTypingIndicatorsToggleUI();
+    try {
+      const updated = await postJSON('/api/settings', { send_typing_indicators: desired });
+      if (updated && typeof updated.send_typing_indicators === 'boolean') {
+        state.sendTypingIndicators = updated.send_typing_indicators;
+      }
+    } catch (err) {
+      state.sendTypingIndicators = prevEnabled;
+      console.warn('Failed to update typing indicator setting:', err);
+    } finally {
+      syncTypingIndicatorsToggleUI();
+    }
+  }
+
+  function postOutboundTyping(conversationID, typing) {
+    if (!conversationID) return;
+    if (typing && !isOutboundTypingEnabled()) return;
+    fetch(API + '/api/typing', {
+      method: 'POST',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: conversationID, typing: !!typing }),
+    }).catch(() => {});
+  }
+
+  function stopOutboundTyping({ convoId = '' } = {}) {
+    if (outboundTypingState.idleTimer) {
+      clearTimeout(outboundTypingState.idleTimer);
+      outboundTypingState.idleTimer = null;
+    }
+    const targetId = convoId || outboundTypingState.convoId;
+    const wasActive = outboundTypingState.active && targetId && (!convoId || outboundTypingState.convoId === convoId);
+    if (!convoId || outboundTypingState.convoId === convoId) {
+      outboundTypingState.active = false;
+      outboundTypingState.convoId = '';
+      outboundTypingState.lastSentAt = 0;
+    }
+    if (wasActive && isOutboundTypingEnabled()) {
+      postOutboundTyping(targetId, false);
+    }
+  }
+
+  function handleComposeTypingActivity() {
+    if (!activeConvoId || !activeConversation) return;
+    if (typeof editingMsg !== 'undefined' && editingMsg) {
+      stopOutboundTyping({ convoId: activeConvoId });
+      return;
+    }
+    if (String(activeConversation.Tab || activeConversation.tab || '').toLowerCase() === TAB_ARCHIVE) {
+      stopOutboundTyping();
+      return;
+    }
+    if (!isOutboundTypingEnabled() || !conversationCanQueueOutbound(activeConversation)) {
+      stopOutboundTyping();
+      return;
+    }
+    const hasText = ($composeInput.value || '').trim().length > 0;
+    if (!hasText) {
+      stopOutboundTyping({ convoId: activeConvoId });
+      return;
+    }
+    if (outboundTypingState.convoId && outboundTypingState.convoId !== activeConvoId) {
+      stopOutboundTyping();
+    }
+    if (outboundTypingState.idleTimer) {
+      clearTimeout(outboundTypingState.idleTimer);
+    }
+    outboundTypingState.idleTimer = setTimeout(() => {
+      stopOutboundTyping({ convoId: activeConvoId });
+    }, OUTBOUND_TYPING_IDLE_MS);
+
+    const now = Date.now();
+    if (!outboundTypingState.active || outboundTypingState.convoId !== activeConvoId || (now - outboundTypingState.lastSentAt) >= OUTBOUND_TYPING_REFRESH_MS) {
+      outboundTypingState.convoId = activeConvoId;
+      outboundTypingState.active = true;
+      outboundTypingState.lastSentAt = now;
+      postOutboundTyping(activeConvoId, true);
+    }
+  }
+
+  function clearTypingForIncomingMessages(convoID, messages = []) {
+    if (!convoID || !messages || !messages.length) return;
+    if (!typingEntriesByConversation.has(convoID)) return;
+    const convo = conversationByID(convoID) || (activeConversation && activeConversation.ConversationID === convoID ? activeConversation : null);
+    for (const msg of messages) {
+      if (!msg || msg.IsFromMe || msg.is_from_me) continue;
+      if (convo && !convo.IsGroup) {
+        clearTypingState(convoID);
+        return;
+      }
+      clearTypingState(convoID, msg.SenderName || msg.sender_name || '', msg.SenderNumber || msg.sender_number || '');
+    }
+  }
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -6654,8 +7528,6 @@ body::after {
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
-  const typingStateByConversation = new Map();
-  const typingClearTimers = new Map();
   const LINK_PREVIEW_CACHE_LIMIT = 256;
   const NATIVE_AVATAR_CACHE_LIMIT = 256;
   const WHATSAPP_AVATAR_CACHE_LIMIT = 128;
@@ -8554,6 +9426,7 @@ body::after {
         displayPlatformForRoute(route),
         conversationCanQueueOutbound(route) ? '1' : '0',
         route.UnreadCount || 0,
+        hasActiveTyping(route.ConversationID) ? '1' : '0',
         routeDisplayLabel(route),
       ].join(':')),
     ].join('::');
@@ -8566,16 +9439,18 @@ body::after {
         const platform = displayPlatformForRoute(route);
         const active = route.ConversationID === activeID;
         const unread = route.UnreadCount || 0;
+        const typingHere = hasActiveTyping(route.ConversationID);
         return `
           <button
             type="button"
-            class="chat-route-tab${active ? ' active' : ''}${conversationCanQueueOutbound(route) ? '' : ' read-only'}"
+            class="chat-route-tab${active ? ' active' : ''}${conversationCanQueueOutbound(route) ? '' : ' read-only'}${typingHere ? ' is-typing' : ''}"
             data-route-id="${escapeHtml(route.ConversationID)}"
             title="${escapeHtml(routeDisplayLabel(route))}"
             ${active ? 'aria-current="page"' : ''}
           >
             ${routeTabIconHTML(platform)}
             <span class="chat-route-tab-label">${escapeHtml(routeDisplayLabel(route))}</span>
+            <span class="chat-route-tab-typing" aria-hidden="true"></span>
             ${unread ? `<span class="chat-route-tab-unread">${unread}</span>` : ''}
           </button>
         `;
@@ -9348,7 +10223,19 @@ body::after {
     return String((convo && (convo._searchPreview || convo.LastMessagePreview || convo.last_message_preview)) || '').trim();
   }
 
-  function conversationPreviewHTML(convo) {
+  function typingPreviewInnerHTML(text) {
+    return `<span class="typing-dots-inline" aria-hidden="true"><span></span><span></span><span></span></span><span class="convo-preview-text">${escapeHtml(text)}</span>`;
+  }
+
+  function typingPreviewHTML(typingSummary) {
+    if (!typingSummary || !typingSummary.active) return '';
+    return `<div class="convo-preview is-typing" data-typing-text="${escapeHtml(typingSummary.text)}">${typingPreviewInnerHTML(typingSummary.text)}</div>`;
+  }
+
+  function conversationPreviewHTML(convo, typingSummary = null) {
+    if (typingSummary && typingSummary.active) {
+      return typingPreviewHTML(typingSummary);
+    }
     const previewText = conversationPreviewText(convo);
     if (!previewText) return '';
     return `<div class="convo-preview">${escapeHtml(previewText.substring(0, 90))}</div>`;
@@ -9426,18 +10313,32 @@ body::after {
     }
   }
 
-  function patchConversationRowSummary(el, { previewHostSelector, previewConvo, timestampMS, unreadCount }) {
+  function patchConversationRowSummary(el, { previewHostSelector, previewConvo, timestampMS, unreadCount, typingSummary = null }) {
     const previewHost = el.querySelector(previewHostSelector);
     if (previewHost) {
       const previewText = conversationPreviewText(previewConvo).substring(0, 90);
       let previewEl = previewHost.querySelector(':scope > .convo-preview');
-      if (previewText) {
+      if (typingSummary && typingSummary.active) {
+        if (!previewEl) {
+          previewEl = document.createElement('div');
+          previewHost.appendChild(previewEl);
+        }
+        if (!previewEl.classList.contains('is-typing') || previewEl.dataset.typingText !== typingSummary.text) {
+          previewEl.className = 'convo-preview is-typing';
+          previewEl.dataset.typingText = typingSummary.text;
+          previewEl.innerHTML = typingPreviewInnerHTML(typingSummary.text);
+        }
+      } else if (previewText) {
         if (!previewEl) {
           previewEl = document.createElement('div');
           previewEl.className = 'convo-preview';
           previewHost.appendChild(previewEl);
         }
-        if (previewEl.textContent !== previewText) {
+        if (previewEl.classList.contains('is-typing')) {
+          previewEl.className = 'convo-preview';
+          delete previewEl.dataset.typingText;
+          previewEl.textContent = previewText;
+        } else if (previewEl.textContent !== previewText) {
           previewEl.textContent = previewText;
         }
       } else if (previewEl) {
@@ -9479,7 +10380,7 @@ body::after {
     const hasUnread = c.UnreadCount > 0;
     const platform = displayPlatformForRoute(c);
     const notificationBadge = notificationModeBadgeHTML(notificationModeOf(c));
-    const preview = conversationPreviewHTML(c);
+    const preview = conversationPreviewHTML(c, sidebarTypingSummaryForConversation(c));
     const clustered = !!options.clustered;
     el.className = 'convo-item'
       + (clustered ? ' convo-item--clustered' : '')
@@ -9573,6 +10474,7 @@ body::after {
       previewConvo: c,
       timestampMS: c.LastMessageTS,
       unreadCount,
+      typingSummary: sidebarTypingSummaryForConversation(c),
     });
     return existing;
   }
@@ -9597,7 +10499,7 @@ body::after {
       }))}
       <div class="convo-meta">
         <div class="convo-name">${escapeHtml(identity.displayName)}</div>
-        ${conversationPreviewHTML(primary)}
+        ${conversationPreviewHTML(primary, sidebarTypingSummaryForRoutes(routes))}
       </div>
       <div class="convo-time">${formatTime(primary.LastMessageTS)}</div>
       ${unreadCount ? '<div class="convo-unread">' + unreadCount + '</div>' : ''}
@@ -9632,6 +10534,7 @@ body::after {
       previewConvo: primary,
       timestampMS: primary.LastMessageTS,
       unreadCount,
+      typingSummary: sidebarTypingSummaryForRoutes(routes),
     });
     return existing;
   }
@@ -9737,7 +10640,8 @@ body::after {
         $chatHeaderActions.innerHTML = '';
       }
       if ($chatHeaderStatus.textContent !== '') $chatHeaderStatus.textContent = '';
-      $chatHeaderStatus.classList.remove('typing');
+      $chatHeaderStatus.classList.remove('typing', 'cross-route');
+      delete $chatHeaderStatus.dataset.typingRouteId;
       return;
     }
     const routes = activeConversation.IsGroup ? [activeConversation] : linkedRoutesForConversation(activeConversation);
@@ -9820,28 +10724,50 @@ body::after {
       const memberCount = groupMemberEntries(activeConversation).length;
       details.push(memberCount ? `${memberCount} member${memberCount === 1 ? '' : 's'}` : 'Group chat');
     }
-    const typingText = typingStatusText(activeConversation);
+    const activeTypers = activeTypersForConversation(activeConversation.ConversationID);
+    const siblingTyping = !activeTypers.length ? crossRouteTypingState(activeConversation) : null;
+    let typingText = typingHeaderText(activeConversation, activeTypers);
+    let crossRouteID = '';
+    let crossRouteLabel = '';
+    if (!typingText && siblingTyping) {
+      typingText = siblingTyping.hasAudio
+        ? `Recording audio on ${siblingTyping.platformLabel}...`
+        : `Typing on ${siblingTyping.platformLabel}...`;
+      crossRouteID = siblingTyping.route.ConversationID || '';
+      crossRouteLabel = siblingTyping.platformLabel || '';
+    }
     const nextStatusText = typingText || details.join(' • ');
     if ($chatHeaderStatus.textContent !== nextStatusText) {
       $chatHeaderStatus.textContent = nextStatusText;
     }
     $chatHeaderStatus.classList.toggle('typing', !!typingText);
-    const membersLink = !!activeConversation.IsGroup;
+    $chatHeaderStatus.classList.toggle('cross-route', !!crossRouteID);
+    const membersLink = !crossRouteID && !!activeConversation.IsGroup;
     $chatHeaderStatus.classList.toggle('members-link', membersLink);
-    if (membersLink) {
+    if (crossRouteID) {
+      $chatHeaderStatus.dataset.typingRouteId = crossRouteID;
       $chatHeaderStatus.setAttribute('role', 'button');
       $chatHeaderStatus.setAttribute('tabindex', '0');
-      $chatHeaderStatus.setAttribute('aria-haspopup', 'dialog');
-      $chatHeaderStatus.setAttribute('title', 'View group members');
-      if (!$chatHeaderStatus.hasAttribute('aria-expanded')) {
-        $chatHeaderStatus.setAttribute('aria-expanded', $contactPopover && !$contactPopover.hidden ? 'true' : 'false');
-      }
-    } else {
-      $chatHeaderStatus.removeAttribute('role');
-      $chatHeaderStatus.removeAttribute('tabindex');
+      $chatHeaderStatus.setAttribute('title', `Switch to ${crossRouteLabel}`);
       $chatHeaderStatus.removeAttribute('aria-haspopup');
-      $chatHeaderStatus.removeAttribute('title');
       $chatHeaderStatus.removeAttribute('aria-expanded');
+    } else {
+      delete $chatHeaderStatus.dataset.typingRouteId;
+      if (membersLink) {
+        $chatHeaderStatus.setAttribute('role', 'button');
+        $chatHeaderStatus.setAttribute('tabindex', '0');
+        $chatHeaderStatus.setAttribute('aria-haspopup', 'dialog');
+        $chatHeaderStatus.setAttribute('title', 'View group members');
+        if (!$chatHeaderStatus.hasAttribute('aria-expanded')) {
+          $chatHeaderStatus.setAttribute('aria-expanded', $contactPopover && !$contactPopover.hidden ? 'true' : 'false');
+        }
+      } else {
+        $chatHeaderStatus.removeAttribute('role');
+        $chatHeaderStatus.removeAttribute('tabindex');
+        $chatHeaderStatus.removeAttribute('aria-haspopup');
+        $chatHeaderStatus.removeAttribute('title');
+        $chatHeaderStatus.removeAttribute('aria-expanded');
+      }
     }
   }
 
@@ -9965,54 +10891,31 @@ body::after {
     } catch {}
   }
 
-  function clearTypingTimer(conversationID) {
-    const timer = typingClearTimers.get(conversationID);
-    if (timer) {
-      clearTimeout(timer);
-      typingClearTimers.delete(conversationID);
-    }
-  }
-
   function currentTypingState(convo = activeConversation) {
     if (!convo) return null;
-    return typingStateByConversation.get(convo.ConversationID) || null;
+    const typers = activeTypersForConversation(convo.ConversationID);
+    if (!typers.length) return null;
+    return {
+      typing: true,
+      typers,
+      senderName: typers[0].senderName || '',
+      senderNumber: typers[0].senderNumber || '',
+      media: typers.some(t => t.media === 'audio') ? 'audio' : '',
+    };
   }
 
   function typingStatusText(convo = activeConversation) {
-    const state = currentTypingState(convo);
-    if (!state || !state.typing) return '';
-    if (!convo || !convo.IsGroup) return 'Typing...';
-    const sender = state.senderName || state.senderNumber || 'Someone';
-    return `${sender} is typing...`;
+    return typingHeaderText(convo);
   }
 
-  function clearTypingState(conversationID) {
-    if (!conversationID) return;
-    clearTypingTimer(conversationID);
-    typingStateByConversation.delete(conversationID);
-    if (activeConvoId === conversationID) {
-      refreshConversationChrome();
-    }
-  }
-
-  function setTypingState(conversationID, typing, senderName, senderNumber) {
-    if (!conversationID) return;
-    clearTypingTimer(conversationID);
-    if (!typing) {
-      typingStateByConversation.delete(conversationID);
-    } else {
-      typingStateByConversation.set(conversationID, {
-        typing: true,
-        senderName: senderName || '',
-        senderNumber: senderNumber || '',
-      });
-      typingClearTimers.set(conversationID, setTimeout(() => {
-        clearTypingState(conversationID);
-      }, TYPING_IDLE_MS));
-    }
-    if (activeConvoId === conversationID) {
-      refreshConversationChrome();
-    }
+  function setTypingState(conversationID, typing, senderName, senderNumber, media = '') {
+    applyTypingEventState({
+      conversation_id: conversationID,
+      typing,
+      sender_name: senderName,
+      sender_number: senderNumber,
+      media,
+    });
   }
 
   function readNotificationPreference() {
@@ -11943,6 +12846,7 @@ body::after {
       container.insertBefore(node, cursor);
     });
     Array.from(container.children).forEach(child => {
+      if (child.dataset && child.dataset.ephemeral === 'true') return;
       if (!desiredSet.has(child)) {
         cleanupPDFPreviewURLs(child);
         child.remove();
@@ -12008,6 +12912,7 @@ body::after {
           activeConversationIdentityKey(),
           selectionMode ? 'selecting' : 'normal',
           isSearch ? 'search' : 'list',
+          typingStateSignatureForRoutes(routes),
           JSON.stringify(item.identity || {}),
           JSON.stringify(routes || []),
         ].join('::'),
@@ -12026,6 +12931,7 @@ body::after {
         selectionMode ? 'selecting' : 'normal',
         selectedIds.has(convo.ConversationID) ? 'selected' : 'unselected',
         isSearch ? 'search' : 'list',
+        typingStateSignatureForConvo(convo.ConversationID),
         JSON.stringify(convo),
       ].join('::'),
       create: () => createConversationRow(convo),
@@ -12207,6 +13113,7 @@ body::after {
     const previousConvoId = activeConvoId;
     const isConversationSwitch = previousConvoId !== convo.ConversationID;
     if (isConversationSwitch) {
+      stopOutboundTyping({ convoId: previousConvoId });
       rememberEditedComposeText(previousConvoId);
     }
     activeConvoId = convo.ConversationID;
@@ -13660,6 +14567,7 @@ body::after {
       });
     }
     reconcileKeyedChildren($messagesArea, renderItems);
+    syncThreadTypingIndicator({ scrollIfAtBottom: !older });
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
 
     // Update protocol indicator in header from most recent tombstone.
@@ -14057,7 +14965,13 @@ body::after {
         }
 
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
+        const newIncomingMessages = activeThreadHasCommitted
+          ? latestMsgs.filter(m => !prevLatestIDs.has(messageIDString(m)) && !(m.IsFromMe || m.is_from_me))
+          : [];
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
+        if (newIncomingMessages.length) {
+          clearTypingForIncomingMessages(convoId, newIncomingMessages);
+        }
         const latestIDs = new Set(latestMsgs.map(messageIDString));
         const missingCandidates = pruneMissingLatestTempMessages(loadedMessages, latestMsgs).filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
@@ -14553,6 +15467,7 @@ body::after {
     const initialScheduleSessionID = scheduleCustomSessionID;
     const queuedItems = [];
     composeSendInFlight = true;
+    stopOutboundTyping({ convoId: sendConvoId });
     clearThreadFeedback();
     $composeInput.value = '';
     forgetComposeText(sendConvoId);
@@ -14801,6 +15716,7 @@ body::after {
       forgetComposeText(sendConvoId);
     }
     if (sameCompose) {
+      stopOutboundTyping({ convoId: sendConvoId });
       $composeInput.value = '';
       rememberComposeText(sendConvoId, '');
       if (scheduledFile) clearAttachment();
@@ -15081,6 +15997,7 @@ body::after {
   $composeInput.addEventListener('input', (e) => {
     if (!editingMsg) rememberActiveComposeText();
     autoResize();
+    handleComposeTypingActivity();
     if (composeEmojiPointerActive || insertingComposeEmoji) return;
     if (pendingHoverEmojiCloseTimer &&
         (e.inputType === 'insertFromComposition' || Date.now() <= hoverEmojiCommitInputGraceUntil)) {
@@ -15093,6 +16010,9 @@ body::after {
     if (!e.isComposing && e.inputType !== 'deleteCompositionText' && e.inputType !== 'insertCompositionText') {
       closeComposeEmojiPanel();
     }
+  });
+  $composeInput.addEventListener('blur', () => {
+    stopOutboundTyping({ convoId: activeConvoId });
   });
   async function startEditingLatestFromSearchTail() {
     if (!activeConvoId || !activeConversation || !conversationSupportsEdit(activeConversation)) {
@@ -15910,6 +16830,7 @@ body::after {
       const nextPos = start + emoji.length;
       if (!editingMsg) rememberActiveComposeText();
       autoResize();
+      handleComposeTypingActivity();
       $composeInput.focus();
       $composeInput.setSelectionRange(nextPos, nextPos);
     } finally {
@@ -16414,6 +17335,7 @@ body::after {
 	    clearThreadFeedback();
 	    gifSending = true;
 	    const initialScheduleSessionID = scheduleCustomSessionID;
+	    stopOutboundTyping({ convoId: sendConvoId });
 	    $composeInput.value = '';
 	    forgetComposeText(sendConvoId);
 	    clearReply();
@@ -16514,17 +17436,30 @@ body::after {
     });
   }
 
+  function handleChatHeaderStatusActivation(event, { preventDefault = false } = {}) {
+    const targetRouteID = $chatHeaderStatus.dataset.typingRouteId || '';
+    if (targetRouteID && activeConversation && !activeConversation.IsGroup) {
+      const route = linkedRoutesForConversation(activeConversation).find(r => r.ConversationID === targetRouteID);
+      if (route) {
+        if (preventDefault) event.preventDefault();
+        event.stopPropagation();
+        selectConversation(route);
+        return;
+      }
+    }
+    if (!activeConversation || !activeConversation.IsGroup) return;
+    if (preventDefault) event.preventDefault();
+    event.stopPropagation();
+    toggleContactPopover();
+  }
+
   if ($chatHeaderStatus) {
     $chatHeaderStatus.addEventListener('click', (event) => {
-      if (!activeConversation || !activeConversation.IsGroup) return;
-      event.stopPropagation();
-      toggleContactPopover();
+      handleChatHeaderStatusActivation(event);
     });
     $chatHeaderStatus.addEventListener('keydown', (event) => {
-      if (!activeConversation || !activeConversation.IsGroup) return;
       if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        toggleContactPopover();
+        handleChatHeaderStatusActivation(event, { preventDefault: true });
       }
     });
   }
@@ -17824,6 +18759,13 @@ body::after {
         whatsapp: whatsappCaps ? (whatsappCaps.edit_message !== false) : true,
         signal: signalCaps ? (signalCaps.edit_message !== false) : true,
       };
+      if (typeof status.send_typing_indicators === 'boolean') {
+        state.sendTypingIndicators = status.send_typing_indicators;
+      }
+      if (status.capabilities && status.capabilities.typing) {
+        state.canSendTyping = status.capabilities.typing.send !== false;
+      }
+      syncTypingIndicatorsToggleUI();
       const capabilitiesChanged = state.whatsappGifSend !== nextWhatsAppGifSend
         || state.whatsappAnimatedWebP !== nextWhatsAppAnimatedWebP
         || state.editCapabilities.google !== nextEditCaps.google
@@ -17989,12 +18931,7 @@ body::after {
     source.addEventListener('typing', (evt) => {
       markHealthy();
       const payload = parseStreamEvent(evt.data);
-      setTypingState(
-        payload.conversation_id || '',
-        !!payload.typing,
-        payload.sender_name || '',
-        payload.sender_number || ''
-      );
+      applyTypingEventState(payload);
     });
     source.addEventListener('heartbeat', () => {
       markHealthy();
@@ -18047,6 +18984,26 @@ body::after {
         return;
       }
       conversationsRefreshPendingAfterSearch = false;
+      const previousById = new Map((allConversations || []).map(c => [c.ConversationID, c]));
+      const usingFallbackPolling = !!fallbackConversationsTimer || !eventSource;
+      if (usingFallbackPolling) {
+        for (const c of convos) {
+          if (!typingEntriesByConversation.has(c.ConversationID)) continue;
+          const prev = previousById.get(c.ConversationID);
+          if (!prev) continue;
+          const prevUnread = Number(prev.UnreadCount || 0);
+          const curUnread = Number(c.UnreadCount || 0);
+          const prevTS = Number(prev.LastMessageTS || 0);
+          const curTS = Number(c.LastMessageTS || 0);
+          if (
+            curUnread > prevUnread
+            || (curUnread > 0 && curTS > prevTS)
+            || (c.last_message_is_from_me === false && curTS > prevTS)
+          ) {
+            clearTypingState(c.ConversationID);
+          }
+        }
+      }
       renderConversations(convos);
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
@@ -18387,6 +19344,7 @@ body::after {
       clearAttachment();
     }
     closeComposePopovers();
+    stopOutboundTyping({ convoId: activeConvoId });
     editingMsg = msg;
     $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
     $editIndicator.classList.add('show');
@@ -18580,6 +19538,7 @@ body::after {
   // Helper: deselect current conversation and return to empty state
   function deselectConversation() {
     const previousConvoId = activeConvoId;
+    stopOutboundTyping({ convoId: previousConvoId });
     rememberEditedComposeText(previousConvoId);
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item || entry.item.conversation_id === previousConvoId) {
@@ -19218,6 +20177,21 @@ body::after {
   // ─── Init ───
   registerServiceWorker();
   syncNotificationButton();
+  $typingIndicatorsBtn = document.getElementById('typing-indicators-btn');
+  $platformsTypingToggle = document.getElementById('platforms-typing-toggle');
+  if ($typingIndicatorsBtn) {
+    $typingIndicatorsBtn.addEventListener('click', () => {
+      setSendTypingIndicatorsEnabled(!isOutboundTypingEnabled());
+    });
+  }
+  if ($platformsTypingToggle) {
+    $platformsTypingToggle.addEventListener('click', () => {
+      setSendTypingIndicatorsEnabled(!isOutboundTypingEnabled());
+    });
+  }
+  window.addEventListener('pagehide', () => stopOutboundTyping());
+  window.addEventListener('beforeunload', () => stopOutboundTyping());
+  syncTypingIndicatorsToggleUI();
   refreshNativeNotificationState()
     .then(() => syncNotificationButton())
     .catch(err => console.error('Failed to initialize native notifications:', err));

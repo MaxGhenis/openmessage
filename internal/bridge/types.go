@@ -112,6 +112,8 @@ type TypingEvent struct {
 	RemoteConversationID string
 	Actor                IdentityRef
 	Typing               bool
+	Media                string
+	OccurredAt           time.Time
 	ExpiresAt            time.Time
 }
 
