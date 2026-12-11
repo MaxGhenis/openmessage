@@ -210,3 +210,97 @@ func TestSendTextToConversationGoogleAuthErrorMarksDisconnected(t *testing.T) {
 		t.Fatalf("last error = %q, want %q", got, googleAuthExpiredStatusMessage)
 	}
 }
+
+func TestSendTextToConversationSMSSyncsDisplayProtocol(t *testing.T) {
+	a := testSendApp(t)
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "sms-conv-rcs",
+		Name:              "Oliver",
+		LastMessageTS:     time.Now().UnixMilli(),
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	origGet := getGoogleConversationForSend
+	origSend := sendGoogleTextPayload
+	t.Cleanup(func() {
+		getGoogleConversationForSend = origGet
+		sendGoogleTextPayload = origSend
+	})
+	getGoogleConversationForSend = func(_ *App, conversationID string) (*gmproto.Conversation, error) {
+		return &gmproto.Conversation{
+			ConversationID:       conversationID,
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 2000 * 1000,
+		}, nil
+	}
+	sendGoogleTextPayload = func(_ *App, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+		return &gmproto.SendMessageResponse{Status: gmproto.SendMessageResponse_SUCCESS}, nil
+	}
+
+	sentConv, sentMsg, err := a.SendTextToConversation("sms-conv-rcs", "hello rcs")
+	if err != nil {
+		t.Fatalf("SendTextToConversation(): %v", err)
+	}
+	if sentMsg == nil || sentConv == nil || sentConv.DisplayProtocol != "RCS" || sentConv.DisplayProtocolTS != 2000 {
+		t.Fatalf("returned conv = %+v, want DisplayProtocol=RCS@2000", sentConv)
+	}
+	stored, err := a.Store.GetConversation("sms-conv-rcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.DisplayProtocol != "RCS" || stored.DisplayProtocolTS != 2000 {
+		t.Fatalf("stored = %+v, want RCS@2000", stored)
+	}
+
+	// Scheduled sendSMSText and sendSMSMedia also sync conversation display protocol.
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "sms-sched-rcs",
+		Name:              "Scheduled",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.sendSMSText("sms-sched-rcs", "scheduled rcs", ""); err != nil {
+		t.Fatalf("sendSMSText(): %v", err)
+	}
+	schedStored, err := a.Store.GetConversation("sms-sched-rcs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if schedStored.DisplayProtocol != "RCS" || schedStored.DisplayProtocolTS != 2000 {
+		t.Fatalf("after scheduled send = %+v, want RCS@2000", schedStored)
+	}
+
+	origUpload := uploadGoogleMedia
+	t.Cleanup(func() { uploadGoogleMedia = origUpload })
+	uploadGoogleMedia = func(_ *App, _ []byte, _, _ string) (*gmproto.MediaContent, error) {
+		return &gmproto.MediaContent{MediaID: "sched-media-1", MimeType: "image/png"}, nil
+	}
+	if err := a.Store.UpsertConversation(&db.Conversation{
+		ConversationID:    "sms-sched-media",
+		Name:              "SchedMedia",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.sendSMSMedia("sms-sched-media", []byte("png"), "pic.png", "image/png", "", ""); err != nil {
+		t.Fatalf("sendSMSMedia(): %v", err)
+	}
+	schedMediaStored, err := a.Store.GetConversation("sms-sched-media")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if schedMediaStored.DisplayProtocol != "RCS" || schedMediaStored.DisplayProtocolTS != 2000 {
+		t.Fatalf("after scheduled media send = %+v, want RCS@2000", schedMediaStored)
+	}
+}

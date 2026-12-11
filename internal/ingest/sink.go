@@ -104,7 +104,7 @@ func (s *Sink) append(ctx context.Context, record bridge.RawIngressRecord, histo
 		payload = []byte{}
 	}
 	record.Payload = payload
-	effectiveID, err := s.messages.AppendInbox(ctx, sqlite.InboxRecord{
+	effectiveID, seqRowID, err := s.messages.AppendInboxWithSeq(ctx, sqlite.InboxRecord{
 		InboxID:      inboxID,
 		AccountID:    record.AccountID,
 		Generation:   int64(record.Generation),
@@ -134,10 +134,15 @@ func (s *Sink) append(ctx context.Context, record bridge.RawIngressRecord, histo
 	default:
 		counters.appended.Add(1)
 	}
+	var replayAfterRowID int64
+	if replay {
+		replayAfterRowID = seqRowID
+	}
 	s.worker.enqueue(workItem{
-		inboxID: effectiveID,
-		record:  record,
-		replay:  replay,
+		inboxID:          effectiveID,
+		record:           record,
+		replay:           replay,
+		replayAfterRowID: replayAfterRowID,
 	})
 	return nil
 }

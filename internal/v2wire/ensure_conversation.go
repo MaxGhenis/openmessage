@@ -31,6 +31,8 @@ type ConversationSeed struct {
 	Title                string
 	IsGroup              bool
 	RosterIncomplete     bool
+	DisplayProtocol      string
+	DisplayProtocolTS    int64
 	Participants         []ParticipantSeed
 }
 
@@ -111,6 +113,8 @@ func EnsureConversationContext(
 
 	return v2.EnsureSeededConversation(ctx, sqlite.SeedConversationRequest{
 		AccountID:            accountID,
+		DisplayProtocol:      seed.DisplayProtocol,
+		DisplayProtocolTS:    seed.DisplayProtocolTS,
 		BridgeKey:            bridgeKey,
 		RemoteConversationID: remoteID,
 		Kind:                 kind,

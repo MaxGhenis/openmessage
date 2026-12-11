@@ -351,6 +351,95 @@ func TestGoogleRefreshThatKeepsFailingAsksForAttentionAndStillHeals(t *testing.T
 	}
 }
 
+func TestGoogleSupervisorReconnectObserverFiresOncePerGeneration(t *testing.T) {
+	lifecycle := &googleRepairTestLifecycle{}
+	policy := googleSupervisorPolicy()
+	policy.ProbeEvery = 10 * time.Millisecond
+	policy.LivenessTimeout = 20 * time.Millisecond
+	policy.ProbeTimeout = 500 * time.Millisecond
+	policy.MinBackoff = 5 * time.Millisecond
+	policy.MaxBackoff = 20 * time.Millisecond
+
+	var reconnectCalls atomic.Int32
+	var probeObserved atomic.Bool
+	observer := googleSupervisorReconnectObserver(zerolog.Nop(), nil, func() {
+		reconnectCalls.Add(1)
+	})
+
+	supervisor, err := bridge.NewSupervisor(
+		googleAccountID,
+		bridge.PlatformGoogle,
+		lifecycle,
+		policy,
+		googleWallClock{},
+		googleRandom{},
+		bridge.WithSnapshotObserver(func(previous, current bridge.Snapshot) {
+			if current.Generation == 2 && previous.State == bridge.StateDegraded && current.State == bridge.StateOnline {
+				probeObserved.Store(true)
+			}
+			observer(previous, current)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewSupervisor() error = %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = supervisor.Stop(ctx)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	if err := supervisor.Start(ctx, bridge.StartRequest{}); err != nil {
+		cancel()
+		t.Fatalf("Start() error = %v", err)
+	}
+	cancel()
+
+	awaitGoogleSupervisorGenerationState(t, supervisor, bridge.StateOnline, 1)
+	if got := reconnectCalls.Load(); got != 0 {
+		t.Fatalf("reconnect calls on generation 1 = %d, want 0", got)
+	}
+
+	// Drop generation 1 with a transient error -> generation 2 connects.
+	lifecycle.Run(0).Fail(bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Fingerprint: "socket_reset",
+		Cause:       errors.New("eof"),
+	})
+	awaitGoogleSupervisorGenerationStateWithin(t, supervisor, bridge.StateOnline, 2, 2*time.Second)
+
+	// Wait for at least one Degraded -> Online liveness probe recovery in gen 2.
+	deadline := time.Now().Add(2 * time.Second)
+	for !probeObserved.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for generation 2 liveness probe recovery")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := reconnectCalls.Load(); got != 1 {
+		t.Fatalf("reconnect calls after generation 2 + probe recovery = %d, want 1", got)
+	}
+
+	// Drop generation 2 -> generation 3 connects and fires exactly once more.
+	lifecycle.Run(1).Fail(bridge.OpError{
+		Class:       bridge.FailureTransient,
+		Fingerprint: "socket_reset",
+		Cause:       errors.New("eof"),
+	})
+	awaitGoogleSupervisorGenerationStateWithin(t, supervisor, bridge.StateOnline, 3, 2*time.Second)
+	gen3Deadline := time.Now().Add(2 * time.Second)
+	for reconnectCalls.Load() < 2 {
+		if time.Now().After(gen3Deadline) {
+			t.Fatalf("reconnect calls after generation 3 = %d, want 2", reconnectCalls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := reconnectCalls.Load(); got != 2 {
+		t.Fatalf("reconnect calls after generation 3 = %d, want 2", got)
+	}
+}
+
 func TestGoogleSupervisorTransitionLoggerRecordsEveryRepairAttemptAndResult(t *testing.T) {
 	var logs bytes.Buffer
 	var logsMu sync.Mutex

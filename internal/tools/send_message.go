@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 	"github.com/maxghenis/openmessage/internal/v2wire"
 )
@@ -363,46 +364,23 @@ func ensureDirectConversationExists(a *app.App, conversationID, platform, name, 
 }
 
 func upsertGoogleConversation(a *app.App, conv *gmproto.Conversation) error {
-	if conv == nil {
+	dbConv, avatarCandidates := client.BuildConversationSnapshot(conv, "send")
+	if dbConv == nil {
 		return fmt.Errorf("conversation is nil")
 	}
-	type participantInfo struct {
-		Name   string `json:"name"`
-		Number string `json:"number"`
-		IsMe   bool   `json:"is_me,omitempty"`
+	if dbConv.Name == "" {
+		dbConv.Name = dbConv.ConversationID
 	}
-	participantsJSON := "[]"
-	if ps := conv.GetParticipants(); len(ps) > 0 {
-		infos := make([]participantInfo, 0, len(ps))
-		for _, p := range ps {
-			info := participantInfo{
-				Name: p.GetFullName(),
-				IsMe: p.GetIsMe(),
-			}
-			if id := p.GetID(); id != nil {
-				info.Number = id.GetNumber()
-			}
-			if info.Number == "" {
-				info.Number = p.GetFormattedNumber()
-			}
-			infos = append(infos, info)
-		}
-		if b, err := json.Marshal(infos); err == nil {
-			participantsJSON = string(b)
+	if err := a.Store.ApplyConversationSnapshot(dbConv); err != nil {
+		return err
+	}
+	if dbConv.LastMessageTS == 0 {
+		if cur, err := a.Store.GetConversation(dbConv.ConversationID); err == nil && cur != nil && cur.LastMessageTS == 0 {
+			_ = a.Store.BumpConversationTimestamp(dbConv.ConversationID, time.Now().UnixMilli())
 		}
 	}
-	lastTS := conv.GetLastMessageTimestamp() / 1000
-	if lastTS == 0 {
-		lastTS = time.Now().UnixMilli()
-	}
-	return a.Store.UpsertConversation(&db.Conversation{
-		ConversationID: conv.GetConversationID(),
-		Name:           firstNonEmpty(conv.GetName(), conv.GetConversationID()),
-		IsGroup:        conv.GetIsGroupChat(),
-		Participants:   participantsJSON,
-		LastMessageTS:  lastTS,
-		SourcePlatform: "sms",
-	})
+	a.QueueGoogleAvatarCandidates(avatarCandidates)
+	return nil
 }
 
 func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *gmproto.Conversation, fallbackPhones ...string) (string, error) {
@@ -492,14 +470,21 @@ func ensureV2GoogleConversation(ctx context.Context, v2 *V2Dependencies, conv *g
 	if !hasPeer {
 		return "", fmt.Errorf("Google Messages returned no verified participant identity")
 	}
+	displayProtocol := client.ConversationDisplayProtocol(conv.GetType())
+	displayProtocolTS := int64(0)
+	if displayProtocol != "" {
+		displayProtocolTS = conv.GetLastMessageTimestamp() / 1000
+	}
 	ensured, err := v2wire.EnsureConversationContext(ctx, v2.V2Store, v2wire.ConversationSeed{
 		Platform:             "sms",
 		RemoteConversationID: conv.GetConversationID(),
 		Title:                title,
 		IsGroup:              conv.GetIsGroupChat(),
 		// Never let an unverified caller fallback reactivate a displaced thread.
-		RosterIncomplete: !hasProviderPeer,
-		Participants:     participants,
+		RosterIncomplete:  !hasProviderPeer,
+		DisplayProtocol:   displayProtocol,
+		DisplayProtocolTS: displayProtocolTS,
+		Participants:      participants,
 	})
 	if err != nil {
 		return "", err

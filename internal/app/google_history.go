@@ -38,6 +38,13 @@ type GoogleHistoryIngress interface {
 	) error
 }
 
+// GoogleAuthoritativeHistoryIngress is optionally implemented by history
+// ingress owners whose fresh connect/reconcile conversation listings resolve
+// equal-timestamp display_protocol ties while remaining on the history codec.
+type GoogleAuthoritativeHistoryIngress interface {
+	AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error
+}
+
 // googleCatchUp is one catch-up's view of Google: the client it fetches with,
 // the token that detects a client change, and the history ingress of the same
 // generation, all captured together. Every fetched conversation and message is
@@ -124,6 +131,56 @@ func (c *googleCatchUp) storeConversation(conversation *gmproto.Conversation) er
 		}
 	}
 	return c.app.storeConversation(conversation)
+}
+
+func (c *googleCatchUp) storeReconciledConversation(conversation *gmproto.Conversation, watchID uint64) error {
+	if c.closed {
+		return ErrGoogleHistoryClosed
+	}
+	if conversation == nil {
+		return c.app.storeConversationWithAuthority(nil, false)
+	}
+	convID := conversation.GetConversationID()
+	listingTS := conversation.GetLastMessageTimestamp() / 1000
+	if listingTS < 0 {
+		listingTS = 0
+	}
+	if !c.app.hasLiveConversationSince(watchID, convID, listingTS) {
+		var closedErr error
+		var legacyErr error
+		var wroteAuthoritative bool
+		c.app.WithLiveConversationApply(func() {
+			if c.app.hasLiveConversationSince(watchID, convID, listingTS) {
+				return
+			}
+			wroteAuthoritative = true
+			if c.history != nil {
+				if authHistory, ok := c.history.(GoogleAuthoritativeHistoryIngress); ok {
+					c.record(authHistory.AppendReconciledConversation(context.Background(), conversation))
+				} else {
+					c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+				}
+				if c.closed {
+					closedErr = ErrGoogleHistoryClosed
+					return
+				}
+			}
+			legacyErr = c.app.storeConversationWithAuthority(conversation, true)
+		})
+		if wroteAuthoritative {
+			if closedErr != nil {
+				return closedErr
+			}
+			return legacyErr
+		}
+	}
+	if c.history != nil {
+		c.record(c.history.AppendHistoryConversation(context.Background(), conversation))
+		if c.closed {
+			return ErrGoogleHistoryClosed
+		}
+	}
+	return c.app.storeConversationWithAuthority(conversation, false)
 }
 
 // storeMessage offers the message to v2, together with the snapshot of the

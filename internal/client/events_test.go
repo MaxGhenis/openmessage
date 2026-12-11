@@ -843,3 +843,401 @@ func TestStoreAndReconcileGoogleMessage_AtomicProvisionalReassignment(t *testing
 		t.Fatalf("tmp_om_A should be deleted when 18902 arrives, got %+v", m)
 	}
 }
+
+func TestHandleConversationSetsAndTransitionsDisplayProtocol(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	handler.Handle(&events.ClientReady{
+		SessionID: "sess-1",
+		Conversations: []*gmproto.Conversation{
+			{
+				ConversationID:       "conv-rcs",
+				Name:                 "Oliver",
+				Type:                 gmproto.ConversationType_RCS,
+				LastMessageTimestamp: 2000 * 1000,
+			},
+			{
+				ConversationID:       "conv-sms",
+				Name:                 "Bank",
+				Type:                 gmproto.ConversationType_SMS,
+				LastMessageTimestamp: 1000 * 1000,
+			},
+		},
+	})
+
+	rcsConv, err := store.GetConversation("conv-rcs")
+	if err != nil {
+		t.Fatalf("get conv-rcs: %v", err)
+	}
+	if rcsConv.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-rcs display_protocol = %q, want RCS", rcsConv.DisplayProtocol)
+	}
+
+	smsConv, err := store.GetConversation("conv-sms")
+	if err != nil {
+		t.Fatalf("get conv-sms: %v", err)
+	}
+	if smsConv.DisplayProtocol != "Text" {
+		t.Fatalf("conv-sms display_protocol = %q, want Text", smsConv.DisplayProtocol)
+	}
+
+	// Explicit transition Text -> RCS -> Text, and unknown preserves existing.
+	handler.Handle(&gmproto.Conversation{
+		ConversationID:       "conv-sms",
+		Name:                 "Bank",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 3000 * 1000,
+	})
+	smsConv, _ = store.GetConversation("conv-sms")
+	if smsConv.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-sms after RCS event = %q, want RCS", smsConv.DisplayProtocol)
+	}
+
+	handler.Handle(&gmproto.Conversation{
+		ConversationID:       "conv-sms",
+		Name:                 "Bank",
+		Type:                 gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE,
+		LastMessageTimestamp: 4000 * 1000,
+	})
+	smsConv, _ = store.GetConversation("conv-sms")
+	if smsConv.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-sms after unknown type event = %q, want RCS", smsConv.DisplayProtocol)
+	}
+
+	handler.Handle(&gmproto.Conversation{
+		ConversationID:       "conv-sms",
+		Name:                 "Bank",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	})
+	smsConv, _ = store.GetConversation("conv-sms")
+	if smsConv.DisplayProtocol != "Text" {
+		t.Fatalf("conv-sms after SMS event = %q, want Text", smsConv.DisplayProtocol)
+	}
+}
+
+func TestHandleMessageInfersRCSFromMessageTypeWithoutClobberingFallback(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-unknown",
+		Name:           "Friend",
+		LastMessageTS:  1000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID:    "c-text",
+		Name:              "Fallback",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 5000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Message Type 4 (RCS) fills blank display_protocol even with INCOMING_COMPLETE status.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-rcs-in",
+			ConversationID: "c-unknown",
+			Timestamp:      2000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello over rcs"},
+				},
+			}},
+		},
+	})
+	cUnknown, _ := store.GetConversation("c-unknown")
+	if cUnknown.DisplayProtocol != "RCS" {
+		t.Fatalf("c-unknown display_protocol = %q, want RCS", cUnknown.DisplayProtocol)
+	}
+
+	// Single SMS fallback (Type 1) in an RCS thread does NOT downgrade RCS to Text.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-sms-fallback",
+			ConversationID: "c-unknown",
+			Timestamp:      3000 * 1000,
+			Type:           1,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "sent as sms fallback"},
+				},
+			}},
+		},
+	})
+	cUnknown, _ = store.GetConversation("c-unknown")
+	if cUnknown.DisplayProtocol != "RCS" {
+		t.Fatalf("c-unknown after SMS fallback = %q, want RCS", cUnknown.DisplayProtocol)
+	}
+
+	// Historical Type 4 message older than Text conversation's DisplayProtocolTS does not overwrite Text.
+	handler.handleMessage(&libgm.WrappedMessage{
+		IsOld: true,
+		Message: &gmproto.Message{
+			MessageID:      "m-old-rcs",
+			ConversationID: "c-text",
+			Timestamp:      1000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "older rcs"},
+				},
+			}},
+		},
+	})
+	cText, _ := store.GetConversation("c-text")
+	if cText.DisplayProtocol != "Text" {
+		t.Fatalf("c-text after older Type 4 = %q, want Text", cText.DisplayProtocol)
+	}
+
+	// Type 4 with OUTGOING_FAILED_RECIPIENT_LOST_RCS must NOT promote blank or Text threads to RCS.
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: "c-lost-rcs",
+		Name:           "LostRCS",
+		LastMessageTS:  1000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		convID       string
+		msgID        string
+		ts           int64
+		wantProtocol string
+	}{
+		{"c-lost-rcs", "m-lost-1", 6000, ""},
+		{"c-text", "m-lost-2", 6000, "Text"},
+	} {
+		handler.handleMessage(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      tc.msgID,
+				ConversationID: tc.convID,
+				Timestamp:      tc.ts * 1000,
+				Type:           4,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_FAILED_RECIPIENT_LOST_RCS},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{
+						MessageContent: &gmproto.MessageContent{Content: "failed rcs"},
+					},
+				}},
+			},
+		})
+		conv, _ := store.GetConversation(tc.convID)
+		if conv.DisplayProtocol != tc.wantProtocol {
+			t.Fatalf("%s after RECIPIENT_LOST_RCS Type 4 = %q, want %q", tc.convID, conv.DisplayProtocol, tc.wantProtocol)
+		}
+	}
+}
+
+func TestSyncConversationDisplayProtocol(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID:    "c-sync",
+		Name:              "Oliver",
+		LastMessageTS:     4000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale snapshot (1500 < 2000) is ignored.
+	if changed := SyncConversationDisplayProtocol(store, zerolog.Nop(), &gmproto.Conversation{
+		ConversationID:       "c-sync",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 1500 * 1000,
+	}); changed {
+		t.Fatal("stale sync reported changed = true")
+	}
+	got, _ := store.GetConversation("c-sync")
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("stale sync changed protocol = %q, want Text", got.DisplayProtocol)
+	}
+
+	// Unknown type does not overwrite existing protocol.
+	if changed := SyncConversationDisplayProtocol(store, zerolog.Nop(), &gmproto.Conversation{
+		ConversationID:       "c-sync",
+		Type:                 gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE,
+		LastMessageTimestamp: 5000 * 1000,
+	}); changed {
+		t.Fatal("unknown type sync reported changed = true")
+	}
+	got, _ = store.GetConversation("c-sync")
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("unknown type sync changed protocol = %q, want Text", got.DisplayProtocol)
+	}
+
+	// Newer RCS conversation upgrades Text -> RCS even when LastMessageTS is higher.
+	if changed := SyncConversationDisplayProtocol(store, zerolog.Nop(), &gmproto.Conversation{
+		ConversationID:       "c-sync",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 3000 * 1000,
+	}); !changed {
+		t.Fatal("newer RCS sync reported changed = false")
+	}
+	got, _ = store.GetConversation("c-sync")
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 3000 {
+		t.Fatalf("after RCS sync = %+v, want RCS@3000", got)
+	}
+	// Repeating exact same snapshot reports changed = false.
+	if changed := SyncConversationDisplayProtocol(store, zerolog.Nop(), &gmproto.Conversation{
+		ConversationID:       "c-sync",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 3000 * 1000,
+	}); changed {
+		t.Fatal("idempotent repeat sync reported changed = true")
+	}
+}
+
+func TestHandleMessageStubsInferProtocolWithoutEmptyStubOrIncomingNotify(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, id := range []string{"c-stub-tombstone", "c-stub-displayed", "c-sms-inc-disp"} {
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: id,
+			Name:           id,
+			LastMessageTS:  1000,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	incomingCalls := 0
+	convChanges := 0
+	handler := &EventHandler{
+		Store:  store,
+		Logger: zerolog.Nop(),
+		OnIncomingMessage: func(*db.Message) {
+			incomingCalls++
+		},
+		OnConversationsChange: func() {
+			convChanges++
+		},
+	}
+
+	// Empty incoming RCS protocol tombstone infers RCS and fires conversation
+	// change, without storing an "Empty message" stub or firing OnIncomingMessage.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-tombstone-rcs",
+			ConversationID: "c-stub-tombstone",
+			Timestamp:      2000 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("c-stub-tombstone", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("tombstone stub stored messages = (%+v, %v), want 0", msgs, err)
+	}
+	convTomb, _ := store.GetConversation("c-stub-tombstone")
+	if convTomb.DisplayProtocol != "RCS" {
+		t.Fatalf("tombstone stub protocol = %q, want RCS", convTomb.DisplayProtocol)
+	}
+	if incomingCalls != 0 {
+		t.Fatalf("OnIncomingMessage calls = %d, want 0", incomingCalls)
+	}
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange calls = %d, want 1", convChanges)
+	}
+
+	// Contentless non-tombstone OUTGOING_DISPLAYED stub is skipped without
+	// inferring DisplayProtocol or storing a stub row.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-out-disp-empty",
+			ConversationID: "c-stub-displayed",
+			Timestamp:      2500 * 1000,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			SenderParticipant: &gmproto.Participant{
+				IsMe: true,
+			},
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("c-stub-displayed", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("OUTGOING_DISPLAYED stub stored messages = (%+v, %v), want 0", msgs, err)
+	}
+	convDisp, _ := store.GetConversation("c-stub-displayed")
+	if convDisp.DisplayProtocol != "" {
+		t.Fatalf("OUTGOING_DISPLAYED non-tombstone stub protocol = %q, want empty", convDisp.DisplayProtocol)
+	}
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange calls = %d, want 1", convChanges)
+	}
+
+	// INCOMING_DISPLAYED alone on Type == 1 SMS must NOT infer RCS.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-in-disp-sms",
+			ConversationID: "c-sms-inc-disp",
+			Timestamp:      3000 * 1000,
+			Type:           1,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "sms body"},
+				},
+			}},
+		},
+	})
+	convSMS, _ := store.GetConversation("c-sms-inc-disp")
+	if convSMS.DisplayProtocol != "" {
+		t.Fatalf("Type=1 INCOMING_DISPLAYED protocol = %q, want empty", convSMS.DisplayProtocol)
+	}
+
+	// Type == 4 with INCOMING_DISPLAYED infers RCS.
+	handler.handleMessage(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-in-disp-rcs",
+			ConversationID: "c-sms-inc-disp",
+			Timestamp:      3500 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "rcs body"},
+				},
+			}},
+		},
+	})
+	convSMS, _ = store.GetConversation("c-sms-inc-disp")
+	if convSMS.DisplayProtocol != "RCS" {
+		t.Fatalf("Type=4 INCOMING_DISPLAYED protocol = %q, want RCS", convSMS.DisplayProtocol)
+	}
+}

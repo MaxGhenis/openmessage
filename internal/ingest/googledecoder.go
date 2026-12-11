@@ -52,6 +52,7 @@ type googleFrameEnvelope struct {
 	ProtoB64        []byte `json:"proto_b64"`
 	IsOld           *bool  `json:"is_old,omitempty"`
 	ConversationB64 []byte `json:"conversation_b64,omitempty"`
+	Authoritative   bool   `json:"authoritative,omitempty"`
 }
 
 // GoogleIngressDedupeKey is the inbox dedupe key of a Google frame: the kind,
@@ -98,7 +99,7 @@ func GoogleConversationRecord(
 	conversation *gmproto.Conversation,
 	receivedAt time.Time,
 ) (bridge.RawIngressRecord, error) {
-	return googleConversationRecord(accountID, generation, GoogleCodec, conversation, receivedAt)
+	return googleConversationRecord(accountID, generation, GoogleCodec, conversation, receivedAt, false)
 }
 
 // GoogleHistoryConversationRecord builds the history-codec record for one
@@ -109,7 +110,19 @@ func GoogleHistoryConversationRecord(
 	conversation *gmproto.Conversation,
 	receivedAt time.Time,
 ) (bridge.RawIngressRecord, error) {
-	return googleConversationRecord(accountID, generation, GoogleHistoryCodec, conversation, receivedAt)
+	return googleConversationRecord(accountID, generation, GoogleHistoryCodec, conversation, receivedAt, false)
+}
+
+// GoogleAuthoritativeHistoryConversationRecord builds a history-codec record
+// whose fresh connect/reconcile conversation listing resolves equal-timestamp
+// display_protocol ties while still staying off the live-delivery codec.
+func GoogleAuthoritativeHistoryConversationRecord(
+	accountID string,
+	generation bridge.Generation,
+	conversation *gmproto.Conversation,
+	receivedAt time.Time,
+) (bridge.RawIngressRecord, error) {
+	return googleConversationRecord(accountID, generation, GoogleHistoryCodec, conversation, receivedAt, true)
 }
 
 func googleConversationRecord(
@@ -118,19 +131,20 @@ func googleConversationRecord(
 	codec string,
 	conversation *gmproto.Conversation,
 	receivedAt time.Time,
+	authoritative bool,
 ) (bridge.RawIngressRecord, error) {
-	payload, protoBytes, err := MarshalGoogleConversationFrame(conversation)
+	payload, protoBytes, err := marshalGoogleConversationFrameWithAuthority(conversation, authoritative)
 	if err != nil {
 		return bridge.RawIngressRecord{}, err
 	}
-	kind := "conv"
-	if codec == GoogleHistoryCodec {
-		kind = "hconv"
+	dedupeKey := ""
+	if codec == GoogleHistoryCodec && !authoritative {
+		dedupeKey = GoogleIngressDedupeKey("hconv", googleConversationID(conversation), protoBytes)
 	}
 	return bridge.RawIngressRecord{
 		AccountID:    accountID,
 		Generation:   generation,
-		DedupeKey:    GoogleIngressDedupeKey(kind, googleConversationID(conversation), protoBytes),
+		DedupeKey:    dedupeKey,
 		Codec:        codec,
 		CodecVersion: GoogleCodecVersion,
 		ReceivedAt:   receivedAt,
@@ -235,6 +249,13 @@ func marshalGoogleMessageEnvelope(
 func MarshalGoogleConversationFrame(
 	conversation *gmproto.Conversation,
 ) (payload, protoBytes []byte, err error) {
+	return marshalGoogleConversationFrameWithAuthority(conversation, false)
+}
+
+func marshalGoogleConversationFrameWithAuthority(
+	conversation *gmproto.Conversation,
+	authoritative bool,
+) (payload, protoBytes []byte, err error) {
 	if conversation == nil {
 		return nil, nil, fmt.Errorf("marshal Google conversation frame: conversation is nil")
 	}
@@ -243,8 +264,9 @@ func MarshalGoogleConversationFrame(
 		return nil, nil, fmt.Errorf("marshal Google conversation protobuf: %w", err)
 	}
 	payload, err = json.Marshal(googleFrameEnvelope{
-		Kind:     googleFrameConversation,
-		ProtoB64: protoBytes,
+		Kind:          googleFrameConversation,
+		ProtoB64:      protoBytes,
+		Authoritative: authoritative,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal Google conversation envelope: %w", err)
@@ -317,8 +339,18 @@ func (d *GoogleDecoder) Decode(
 			return nil, fmt.Errorf("decode Google message protobuf: %w", err)
 		}
 		events, err := d.decodeMessage(record.AccountID, &message)
-		if err != nil || len(envelope.ConversationB64) == 0 {
-			return events, err
+		if err != nil {
+			return nil, err
+		}
+		var protocolEvent *bridge.Event
+		if len(events) > 0 || client.IsTombstoneStatus(client.MessageStatusString(&message)) {
+			protocolEvent = googleMessageProtocolEvent(&message)
+		}
+		if len(envelope.ConversationB64) == 0 {
+			if protocolEvent != nil {
+				events = append(events, *protocolEvent)
+			}
+			return events, nil
 		}
 		var conversation gmproto.Conversation
 		if err := proto.Unmarshal(envelope.ConversationB64, &conversation); err != nil {
@@ -333,13 +365,17 @@ func (d *GoogleDecoder) Decode(
 		}
 		// The conversation leads even when the message itself is an empty stub:
 		// the snapshot is still the phone's view of a thread v2 may lack.
-		return append([]bridge.Event{googleConversationEvent(&conversation)}, events...), nil
+		result := append([]bridge.Event{googleConversationEventWithAuthority(&conversation, !history)}, events...)
+		if protocolEvent != nil {
+			result = append(result, *protocolEvent)
+		}
+		return result, nil
 	case googleFrameConversation:
 		var conversation gmproto.Conversation
 		if err := proto.Unmarshal(envelope.ProtoB64, &conversation); err != nil {
 			return nil, fmt.Errorf("decode Google conversation protobuf: %w", err)
 		}
-		return []bridge.Event{googleConversationEvent(&conversation)}, nil
+		return []bridge.Event{googleConversationEventWithAuthority(&conversation, !history || envelope.Authoritative)}, nil
 	default:
 		return nil, fmt.Errorf("decode Google ingress envelope: kind %q is unsupported", envelope.Kind)
 	}
@@ -440,6 +476,10 @@ func (d *GoogleDecoder) decodeMessage(
 }
 
 func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
+	return googleConversationEventWithAuthority(conversation, true)
+}
+
+func googleConversationEventWithAuthority(conversation *gmproto.Conversation, authoritative bool) bridge.Event {
 	kind := "direct"
 	if conversation.GetIsGroupChat() {
 		kind = "group"
@@ -467,13 +507,65 @@ func googleConversationEvent(conversation *gmproto.Conversation) bridge.Event {
 		})
 	}
 
+	displayProtocol := client.ConversationDisplayProtocol(conversation.GetType())
+	displayProtocolTS := int64(0)
+	if displayProtocol != "" {
+		if ts := conversation.GetLastMessageTimestamp() / 1000; ts > 0 {
+			displayProtocolTS = ts
+		}
+	}
+
 	return bridge.Event{
 		Kind: bridge.EventConversation,
 		Conversation: &bridge.ConversationEvent{
-			RemoteConversationID: googleConversationID(conversation),
-			Kind:                 kind,
-			Title:                conversation.GetName(),
-			Participants:         participants,
+			RemoteConversationID:         googleConversationID(conversation),
+			Kind:                         kind,
+			Title:                        conversation.GetName(),
+			Participants:                 participants,
+			DisplayProtocol:              displayProtocol,
+			DisplayProtocolTS:            displayProtocolTS,
+			DisplayProtocolAuthoritative: displayProtocol != "" && authoritative,
+		},
+	}
+}
+
+func googleMessageProtocolEvent(message *gmproto.Message) *bridge.Event {
+	if message == nil {
+		return nil
+	}
+	convID := googleMessageConversationID(message)
+	if convID == "" {
+		return nil
+	}
+	proto := client.MessageDisplayProtocol(message, client.MessageStatusString(message))
+	if proto == "" {
+		return nil
+	}
+	ts := message.GetTimestamp() / 1000
+	if ts < 0 {
+		ts = 0
+	}
+	var protocolSender *bridge.IdentityRef
+	if !client.MessageIsFromMe(message) {
+		senderName, senderNumber := client.ExtractSenderInfo(message)
+		if strings.TrimSpace(senderNumber) != "" {
+			protocolSender = &bridge.IdentityRef{
+				Raw:  senderNumber,
+				Name: senderName,
+			}
+		}
+	}
+	return &bridge.Event{
+		Kind: bridge.EventConversation,
+		Conversation: &bridge.ConversationEvent{
+			RemoteConversationID:         convID,
+			UpdateOnlyIfExists:           true,
+			KeepParticipantsIfEmpty:      true,
+			KeepTitleIfEmpty:             true,
+			DisplayProtocol:              proto,
+			DisplayProtocolTS:            ts,
+			DisplayProtocolAuthoritative: false,
+			ProtocolSender:               protocolSender,
 		},
 	}
 }

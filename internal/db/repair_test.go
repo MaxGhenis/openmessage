@@ -393,3 +393,138 @@ func TestRepairLegacyArtifactsFixesOutgoingGoogleMessageAttribution(t *testing.T
 		t.Fatal("expected incoming message to remain not-from-me")
 	}
 }
+
+func TestRepairLegacyArtifactsBackfillsBlankDisplayProtocol(t *testing.T) {
+	store := newTestStore(t)
+
+	seedConv := func(id, protocol, platform string) {
+		t.Helper()
+		if err := store.UpsertConversation(&Conversation{
+			ConversationID:  id,
+			Name:            id,
+			LastMessageTS:   5000,
+			SourcePlatform:  platform,
+			DisplayProtocol: protocol,
+		}); err != nil {
+			t.Fatalf("seed conv %s: %v", id, err)
+		}
+	}
+	seedMsg := func(id, convID, status string, ts int64, platform string) {
+		t.Helper()
+		if _, err := store.db.Exec(`
+			INSERT INTO messages (message_id, conversation_id, body, timestamp_ms, status, is_from_me, source_platform)
+			VALUES (?, ?, 'hi', ?, ?, 1, ?)
+		`, id, convID, ts, status, platform); err != nil {
+			t.Fatalf("insert raw msg %s: %v", id, err)
+		}
+	}
+
+	// Oliver-style RCS thread with OUTGOING_DISPLAYED and no tombstones.
+	seedConv("sms:oliver", "", "sms")
+	seedMsg("m-oliver-1", "sms:oliver", "INCOMING_COMPLETE", 1000, "sms")
+	seedMsg("m-oliver-2", "sms:oliver", "OUTGOING_DISPLAYED", 2000, "sms")
+
+	// RBM thread (Royal Bank of Canada) with RBM tombstone + OUTGOING_DELIVERED.
+	seedConv("sms:rbc", "", "sms")
+	seedMsg("m-rbc-1", "sms:rbc", "MESSAGE_STATUS_TOMBSTONE_RBM_INCOMING_CONVERSATION_CREATED", 1000, "sms")
+	seedMsg("m-rbc-2", "sms:rbc", "OUTGOING_DELIVERED", 2000, "sms")
+
+	// Thread with older SMS tombstone then newer OUTGOING_DISPLAYED -> newest wins (RCS).
+	seedConv("sms:upgraded", "", "sms")
+	seedMsg("m-upg-1", "sms:upgraded", "TOMBSTONE_ONE_ON_ONE_SMS_CREATED", 1000, "sms")
+	seedMsg("m-upg-2", "sms:upgraded", "OUTGOING_DISPLAYED", 2000, "sms")
+	seedMsg("m-upg-3", "sms:upgraded", "TOMBSTONE_SHOW_LINK_PREVIEWS", 3000, "sms")
+
+	// Thread with only OUTGOING_DELIVERED stays blank (SMS delivery reports exist).
+	seedConv("sms:delivered-only", "", "sms")
+	seedMsg("m-del-1", "sms:delivered-only", "OUTGOING_DELIVERED", 1000, "sms")
+
+	// Already-populated Text conversation must not be overwritten.
+	seedConv("sms:already-text", "Text", "sms")
+	seedMsg("m-text-1", "sms:already-text", "OUTGOING_DISPLAYED", 1000, "sms")
+
+	// Non-SMS conversation stays blank.
+	seedConv("whatsapp:1", "", "whatsapp")
+	seedMsg("m-wa-1", "whatsapp:1", "OUTGOING_DISPLAYED", 1000, "whatsapp")
+
+	// SMS conversation containing only a mis-tagged whatsapp message stays blank.
+	seedConv("sms:mixed-wa", "", "sms")
+	seedMsg("m-mixed-wa-1", "sms:mixed-wa", "OUTGOING_DISPLAYED", 1000, "whatsapp")
+
+	// Recipient-lost-RCS status does not mark blank thread as RCS; decryption error does.
+	seedConv("sms:lost-rcs", "", "sms")
+	seedMsg("m-lost-1", "sms:lost-rcs", "OUTGOING_FAILED_RECIPIENT_LOST_RCS", 1000, "sms")
+
+	seedConv("sms:decrypt-err", "", "sms")
+	seedMsg("m-dec-1", "sms:decrypt-err", "INCOMING_FAILED_TO_DECRYPT", 3000, "sms")
+
+	// Pre-migration Text row (display_protocol='Text', display_protocol_ts=0, host last_message_ts=9999)
+	// gets display_protocol_ts seeded from its matching SMS tombstone (1000) so newer RCS upgrades it.
+	if _, err := store.db.Exec(`
+		INSERT INTO conversations (conversation_id, name, last_message_ts, source_platform, display_protocol, display_protocol_ts)
+		VALUES ('sms:premig-text', 'PreMigText', 9999, 'sms', 'Text', 0)
+	`); err != nil {
+		t.Fatalf("seed premig-text: %v", err)
+	}
+	seedMsg("m-pre-1", "sms:premig-text", "TOMBSTONE_ONE_ON_ONE_SMS_CREATED", 1000, "sms")
+
+	report, err := store.RepairLegacyArtifacts()
+	if err != nil {
+		t.Fatalf("RepairLegacyArtifacts(): %v", err)
+	}
+	if report.FixedConversationDisplayProtocols != 4 {
+		t.Fatalf("FixedConversationDisplayProtocols = %d, want 4", report.FixedConversationDisplayProtocols)
+	}
+
+	want := map[string]struct {
+		protocol string
+		ts       int64
+	}{
+		"sms:oliver":         {"RCS", 2000},
+		"sms:rbc":            {"RCS", 1000},
+		"sms:upgraded":       {"RCS", 2000},
+		"sms:decrypt-err":    {"RCS", 3000},
+		"sms:premig-text":    {"Text", 1000},
+		"sms:delivered-only": {"", 0},
+		"sms:already-text":   {"Text", 0},
+		"whatsapp:1":         {"", 0},
+		"sms:mixed-wa":       {"", 0},
+		"sms:lost-rcs":       {"", 0},
+	}
+	for id, w := range want {
+		conv, err := store.GetConversation(id)
+		if err != nil {
+			t.Fatalf("GetConversation(%s): %v", id, err)
+		}
+		if conv.DisplayProtocol != w.protocol || conv.DisplayProtocolTS != w.ts {
+			t.Errorf("%s = (%q, ts=%d), want (%q, ts=%d)", id, conv.DisplayProtocol, conv.DisplayProtocolTS, w.protocol, w.ts)
+		}
+	}
+
+	// Phone RCS message at 2000 (< host LastMessageTS 9999, > repaired DisplayProtocolTS 1000) upgrades premig-text.
+	if err := store.InferConversationDisplayProtocol("sms:premig-text", "RCS", 2000); err != nil {
+		t.Fatalf("upgrade premig-text: %v", err)
+	}
+	preMig, _ := store.GetConversation("sms:premig-text")
+	if preMig.DisplayProtocol != "RCS" || preMig.DisplayProtocolTS != 2000 {
+		t.Fatalf("premig-text after upgrade = %+v, want RCS@2000", preMig)
+	}
+
+	// Historical backfill older than the repaired timestamp (2000) must not clobber Oliver's RCS.
+	if err := store.InferConversationDisplayProtocol("sms:oliver", "Text", 1500); err != nil {
+		t.Fatalf("InferConversationDisplayProtocol: %v", err)
+	}
+	oliver, _ := store.GetConversation("sms:oliver")
+	if oliver.DisplayProtocol != "RCS" {
+		t.Fatalf("older backfill clobbered repaired Oliver protocol = %q, want RCS", oliver.DisplayProtocol)
+	}
+
+	// Second run must be an idempotent no-op.
+	second, err := store.RepairLegacyArtifacts()
+	if err != nil {
+		t.Fatalf("second RepairLegacyArtifacts(): %v", err)
+	}
+	if second.FixedConversationDisplayProtocols != 0 {
+		t.Fatalf("second run FixedConversationDisplayProtocols = %d, want 0", second.FixedConversationDisplayProtocols)
+	}
+}

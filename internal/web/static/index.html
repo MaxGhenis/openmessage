@@ -6596,6 +6596,7 @@ body::after {
   let scheduledMessagesRefreshFailures = 0;
   let scheduledStripConvoId = '';
   let activeProtocolDetail = '';
+  const transientProtocolHints = new Map();
   let notificationsEnabled = readNotificationPreference();
   let nativeNotificationState = null;
   let pendingDeepLinkConversationID = conversationIDFromURL();
@@ -6946,12 +6947,33 @@ body::after {
     return '';
   }
 
+  function isTombstoneStatus(status) {
+    const upper = String(status || '').trim().toUpperCase();
+    return upper.startsWith('TOMBSTONE') || upper.startsWith('MESSAGE_STATUS_TOMBSTONE');
+  }
+
+  function isHiddenTombstoneMessage(message) {
+    return isTombstoneStatus(message && message.Status) && !String((message && message.Body) || '').trim();
+  }
+
+  function messageProtocolHint(status) {
+    const upper = String(status || '').trim().toUpperCase();
+    if (!upper) return '';
+    if (/_TO_(TEXT|SMS|MMS|GROUP_MMS|BROADCAST_SMS)/.test(upper)) return 'Text';
+    if (/_TO_(RCS|ENCRYPTED_RCS|E2EE)/.test(upper) || upper === 'OUTGOING_DISPLAYED') return 'RCS';
+    if (upper.includes('RECIPIENT_LOST_RCS')) return '';
+    if (upper.includes('RCS') || upper.includes('E2EE') || upper.includes('ENCRYPT') || upper.includes('DECRYPT') || upper.includes('TOMBSTONE_RBM_')) return 'RCS';
+    if (upper.includes('TEXT') || upper.includes('SMS') || upper.includes('MMS')) return 'Text';
+    return '';
+  }
+
   function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
+    const protocol = displayProtocolOf(route)
+      || (route && route.ConversationID === activeConvoId ? activeProtocolDetail : '')
+      || (route && transientProtocolHints.get(route.ConversationID))
+      || '';
     return protocol === 'RCS' ? 'rcs' : 'sms';
   }
 
@@ -9728,8 +9750,7 @@ body::after {
     hydrateNativeAvatars($favoritesRail);
   }
 
-  function updateChatHeaderPlatform(protocolDetail = '') {
-    activeProtocolDetail = protocolDetail || displayProtocolOf(activeConversation);
+  function updateChatHeaderPlatform() {
     if (!activeConversation) {
       renderHeaderRouteTabs($chatHeaderSource, [], '', null);
       if ($chatHeaderActions.dataset.headerActionsSignature !== 'empty') {
@@ -9906,8 +9927,8 @@ body::after {
     autoResize();
   }
 
-  function refreshConversationChrome(protocolDetail = activeProtocolDetail) {
-    updateChatHeaderPlatform(protocolDetail);
+  function refreshConversationChrome() {
+    updateChatHeaderPlatform();
     renderFavoritesRail();
     refreshComposeRouteUI();
   }
@@ -11869,11 +11890,7 @@ body::after {
   function refreshFromStreamReconnect() {
     checkStatus();
     scheduleOutboxRefresh(0);
-    if ($searchInput.value.trim()) {
-      conversationsRefreshPendingAfterSearch = true;
-    } else {
-      loadConversations();
-    }
+    loadConversations();
     if (activeConvoId) {
       loadMessages(activeConvoId, {poll: true});
     }
@@ -12869,10 +12886,11 @@ body::after {
       create: () => {
         const sysEl = document.createElement('div');
         sysEl.className = 'system-msg';
+        const protoHint = messageProtocolHint(status);
         let sysText = body;
-        if (status.includes('RCS')) {
+        if (protoHint === 'RCS') {
           sysText = '\uD83D\uDD12 ' + sysText;
-        } else if (status.includes('TEXT') || status.includes('SMS')) {
+        } else if (protoHint === 'Text') {
           sysText = '\uD83D\uDCAC ' + sysText;
         }
         sysEl.textContent = sysText;
@@ -12890,7 +12908,7 @@ body::after {
     return !nextMessage
       || nextMessage.IsFromMe
       || nextMessage.SenderName !== message.SenderName
-      || (nextMessage.Status || '').startsWith('TOMBSTONE_')
+      || isTombstoneStatus(nextMessage.Status)
       || !isSameDay(message.TimestampMS, nextMessage.TimestampMS);
   }
 
@@ -13411,20 +13429,28 @@ body::after {
     let lastDate = 0;
     renderWindow.messages.forEach((message, index) => {
       const absoluteMessageIndex = renderWindow.start + index;
+      const tombstone = isTombstoneStatus(message.Status);
+      if (isHiddenTombstoneMessage(message)) {
+        return;
+      }
       if (!isSameDay(message.TimestampMS, lastDate)) {
         items.push(threadDateDividerRenderItem(message.TimestampMS));
         lastDate = message.TimestampMS;
       }
-      if ((message.Status || '').startsWith('TOMBSTONE_')) {
+      if (tombstone) {
         items.push(threadSystemRenderItem(message, absoluteMessageIndex));
         return;
+      }
+      let nextIndex = absoluteMessageIndex + 1;
+      while (nextIndex < allMsgs.length && isHiddenTombstoneMessage(allMsgs[nextIndex])) {
+        nextIndex += 1;
       }
       const context = {
         allMsgs,
         absoluteMessageIndex,
         messagesByID,
         showMixedSourceChips,
-        nextMessage: allMsgs[absoluteMessageIndex + 1],
+        nextMessage: allMsgs[nextIndex],
       };
       const key = threadMessageRenderKey(message, absoluteMessageIndex);
       const model = threadMessageRenderModel(message, context);
@@ -13495,7 +13521,13 @@ body::after {
     const msgs = renderWindow.messages;
     lastRenderedWindowStart = renderWindow.start;
     lastRenderedWindowEnd = renderWindow.end;
-    const showMixedSourceChips = new Set(allMsgs.map(m => sourcePlatformOf(m))).size > 1;
+    const showMixedSourceChips = new Set(
+      allMsgs.filter(m => !isHiddenTombstoneMessage(m)).map(m => sourcePlatformOf(m))
+    ).size > 1;
+    const lastProtocolMsg = allMsgs.findLast(m => messageProtocolHint(m.Status));
+    const nextProtocolFallback = lastProtocolMsg ? messageProtocolHint(lastProtocolMsg.Status) : '';
+    const protocolFallbackChanged = nextProtocolFallback !== activeProtocolDetail;
+    activeProtocolDetail = nextProtocolFallback;
     const canSendActiveRoute = conversationSupportsOutbound(activeConversation);
     const messagesByID = new Map(allMsgs.map(m => [messageIDString(m), m]));
     captureDraftEdits();
@@ -13503,6 +13535,9 @@ body::after {
     const renderItems = buildThreadRenderItems(renderWindow, allMsgs, drafts, showMixedSourceChips, canSendActiveRoute, messagesByID, draftTextareasToAutosize);
     const sig = threadRenderItemsSignature(renderItems, renderWindow, allMsgs.length);
     if (!older && sig === lastThreadSignature) {
+      if (protocolFallbackChanged && activeConversation && !displayProtocolOf(activeConversation)) {
+        refreshConversationChrome();
+      }
       if (stickToBottom) {
         scheduleThreadBottomScroll(true);
       }
@@ -13661,18 +13696,9 @@ body::after {
     }
     reconcileKeyedChildren($messagesArea, renderItems);
     draftTextareasToAutosize.forEach(autosizeDraftTextarea);
-
-    // Update protocol indicator in header from most recent tombstone.
-    const lastTombstone = allMsgs.findLast(m => (m.Status || '').startsWith('TOMBSTONE_'));
-    let protocolDetail = '';
-    if (lastTombstone) {
-      if (lastTombstone.Status.includes('RCS')) {
-        protocolDetail = 'RCS';
-      } else if (lastTombstone.Status.includes('TEXT') || lastTombstone.Status.includes('SMS')) {
-        protocolDetail = 'Text';
-      }
+    if (activeConversation && !displayProtocolOf(activeConversation)) {
+      refreshConversationChrome();
     }
-    refreshConversationChrome(protocolDetail);
     hydrateLinkPreviews();
     hydrateNativeAvatars($messagesArea);
     hydrateMediaElements($messagesArea);
@@ -16648,32 +16674,83 @@ body::after {
   // ─── Search ───
   let searchTimeout;
   let searchRequestID = 0;
+  let activeSearchQuery = '';
+  let activeSearchPromise = null;
+  let pendingSearchRefreshQuery = '';
 
   function cancelSidebarSearch() {
     clearTimeout(searchTimeout);
     searchRequestID++;
+    activeSearchQuery = '';
+    activeSearchPromise = null;
+    pendingSearchRefreshQuery = '';
   }
 
-  async function renderSearchResults(query) {
+  async function renderSearchResults(query, { coalesce = false } = {}) {
+    if (coalesce && activeSearchPromise && activeSearchQuery === query) {
+      pendingSearchRefreshQuery = query;
+      return activeSearchPromise;
+    }
     const requestID = ++searchRequestID;
-    const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
-    if (requestID !== searchRequestID || !$searchInput.value.trim()) return;
-    const searchConvos = results.map(result => ({
-      ConversationID: result.ConversationID,
-      Name: result.Name || 'Unknown',
-      LastMessageTS: result.LastMessageTS,
-      IsGroup: !!result.IsGroup,
-      Participants: result.Participants || result.participants || '',
-      UnreadCount: result.UnreadCount || 0,
-      source_platform: result.SourcePlatform || result.source_platform,
-      DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
-      IsFavorite: !!(result.IsFavorite || result.is_favorite),
-      is_favorite: !!(result.IsFavorite || result.is_favorite),
-      UnifiedID: result.UnifiedID || result.unified_id || '',
-      UnifiedName: result.UnifiedName || result.unified_name || '',
-      _searchPreview: result.preview || '',
-    }));
-    renderConversations(searchConvos, true);
+    pendingSearchRefreshQuery = '';
+    const run = (async () => {
+      const results = await fetchJSON(`/api/search?q=${encodeURIComponent(query)}&limit=30`);
+      if (requestID !== searchRequestID || $searchInput.value.trim() !== query) return false;
+      const searchConvos = results.map(result => ({
+        ConversationID: result.ConversationID,
+        Name: result.Name || 'Unknown',
+        LastMessageTS: result.LastMessageTS,
+        IsGroup: !!result.IsGroup,
+        Participants: result.Participants || result.participants || '',
+        UnreadCount: result.UnreadCount || 0,
+        SourcePlatform: result.SourcePlatform || result.source_platform || '',
+        source_platform: result.SourcePlatform || result.source_platform,
+        DisplayProtocol: result.DisplayProtocol || result.display_protocol || '',
+        DisplayProtocolTS: result.DisplayProtocolTS || result.display_protocol_ts || 0,
+        IsFavorite: !!(result.IsFavorite || result.is_favorite),
+        is_favorite: !!(result.IsFavorite || result.is_favorite),
+        UnifiedID: result.UnifiedID || result.unified_id || '',
+        UnifiedName: result.UnifiedName || result.unified_name || '',
+        _searchPreview: result.preview || '',
+      }));
+      let matchedActive = false;
+      if (activeConversation) {
+        const refreshedSearchActive = searchConvos.find(c => c.ConversationID === activeConversation.ConversationID);
+        if (refreshedSearchActive) {
+          activeConversation = Object.assign({}, activeConversation, refreshedSearchActive, {
+            DisplayProtocol: refreshedSearchActive.DisplayProtocol || activeConversation.DisplayProtocol || '',
+          });
+          matchedActive = true;
+          if (activeConvoId === activeConversation.ConversationID) {
+            refreshConversationChrome();
+          }
+        }
+      }
+      renderConversations(searchConvos, true);
+      return matchedActive;
+    })();
+    activeSearchQuery = query;
+    activeSearchPromise = run;
+    try {
+      return await run;
+    } finally {
+      const followUpQuery = (
+        activeSearchPromise === run &&
+        pendingSearchRefreshQuery === query &&
+        $searchInput.value.trim() === query &&
+        requestID === searchRequestID
+      ) ? query : '';
+      if (activeSearchPromise === run) {
+        activeSearchPromise = null;
+        activeSearchQuery = '';
+        if (pendingSearchRefreshQuery === query) {
+          pendingSearchRefreshQuery = '';
+        }
+      }
+      if (followUpQuery) {
+        renderSearchResults(followUpQuery).catch(err => console.error('Search refresh failed:', err));
+      }
+    }
   }
 
   async function renderConversationListPreservingSearch() {
@@ -17855,10 +17932,6 @@ body::after {
 
   function scheduleConversationsRefresh(delay = 120, { isRetry = false } = {}) {
     if (!isRetry) conversationsRefreshNeedSeq += 1;
-    if ($searchInput.value.trim()) {
-      conversationsRefreshPendingAfterSearch = true;
-      return;
-    }
     const now = Date.now();
     if (!isRetry && conversationsRefreshTimer && (conversationsRefreshTimerIsRetry || conversationsRetryUntil > now)) return;
     const effectiveDelay = (!isRetry && conversationsRetryUntil > now)
@@ -17869,10 +17942,6 @@ body::after {
     conversationsRefreshTimer = setTimeout(() => {
       conversationsRefreshTimer = null;
       conversationsRefreshTimerIsRetry = false;
-      if ($searchInput.value.trim()) {
-        conversationsRefreshPendingAfterSearch = true;
-        return;
-      }
       loadConversations();
     }, effectiveDelay);
   }
@@ -17915,7 +17984,7 @@ body::after {
     if (fallbackStatusTimer || fallbackConversationsTimer || fallbackThreadTimer) return;
     fallbackStatusTimer = setInterval(checkStatus, 10000);
     fallbackConversationsTimer = setInterval(() => {
-      if (!$searchInput.value.trim()) loadConversations();
+      loadConversations();
       scheduleOutboxRefresh();
     }, 5000);
     fallbackThreadTimer = setInterval(() => {
@@ -18009,11 +18078,27 @@ body::after {
   }
 
   // ─── Load Conversations ───
+  async function refreshActiveConversationById(conversationId, fetchGeneration) {
+    if (!conversationId) return;
+    try {
+      const refreshed = await fetchJSON(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+        timeoutMs: REFRESH_FETCH_TIMEOUT_MS,
+      });
+      if (fetchGeneration !== conversationsCommittedGeneration) return;
+      if (!refreshed || activeConvoId !== conversationId) return;
+      activeConversation = refreshed;
+      refreshConversationChrome();
+    } catch (err) {
+      console.error('Failed to refresh active conversation:', err);
+    }
+  }
+
   async function loadConversations() {
     const fetchGeneration = ++conversationsFetchGeneration;
     const startedNeedSeq = conversationsRefreshNeedSeq;
+    let convos;
     try {
-      const convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
+      convos = await fetchJSON('/api/conversations?limit=200', { timeoutMs: REFRESH_FETCH_TIMEOUT_MS });
       if (fetchGeneration <= conversationsCommittedGeneration) {
         return;
       }
@@ -18031,51 +18116,6 @@ body::after {
           }
         }
       }
-      if ($searchInput.value.trim()) {
-        allConversations = convos;
-        conversationsRefreshPendingAfterSearch = true;
-        renderTabs();
-        if (activeConversation) {
-          const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-          if (refreshedActive) {
-            activeConversation = refreshedActive;
-            if (activeConvoId === refreshedActive.ConversationID) {
-              refreshConversationChrome();
-            }
-          }
-        }
-        return;
-      }
-      conversationsRefreshPendingAfterSearch = false;
-      renderConversations(convos);
-      if (activeConversation) {
-        const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
-        if (refreshedActive) {
-          activeConversation = refreshedActive;
-          if (activeConvoId === refreshedActive.ConversationID) {
-            refreshConversationChrome();
-          }
-        }
-      }
-      const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
-      if (requestedConversationID && requestedConversationID !== activeConvoId) {
-        const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
-        if (requestedConvo) {
-          pendingDeepLinkConversationID = '';
-          await revealAndSelectConversation(requestedConvo);
-          return;
-        }
-        pendingDeepLinkConversationID = requestedConversationID;
-      }
-      // Auto-select the most recent conversation when none is specified —
-      // but not in the narrow single-pane layout, where the right landing
-      // surface is the list itself, not a thread with the list hidden
-      // behind it.
-      const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
-      if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
-        const first = document.querySelector('.convo-item');
-        if (first) first.click();
-      }
     } catch (err) {
       console.error('Failed to load conversations:', err);
       if (fetchGeneration === conversationsFetchGeneration) {
@@ -18086,6 +18126,62 @@ body::after {
         conversationsRetryUntil = Date.now() + retryDelay;
         scheduleConversationsRefresh(retryDelay, { isRetry: true });
       }
+      return;
+    }
+
+    let activeUpdated = false;
+    if (activeConversation) {
+      const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
+      if (refreshedActive) {
+        activeConversation = refreshedActive;
+        activeUpdated = true;
+      }
+    }
+    conversationsRefreshPendingAfterSearch = false;
+    const searchQuery = $searchInput.value.trim();
+    if (searchQuery) {
+      allConversations = convos;
+      renderTabs();
+      renderFavoritesRail(allConversations);
+      if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+        refreshConversationChrome();
+      }
+      try {
+        if (await renderSearchResults(searchQuery, { coalesce: true })) {
+          activeUpdated = true;
+        }
+      } catch (err) {
+        console.error('Search refresh failed:', err);
+      }
+      if (!activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+        await refreshActiveConversationById(activeConversation.ConversationID, fetchGeneration);
+      }
+      return;
+    }
+    renderConversations(convos);
+    if (activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+      refreshConversationChrome();
+    } else if (!activeUpdated && activeConversation && activeConvoId === activeConversation.ConversationID) {
+      await refreshActiveConversationById(activeConversation.ConversationID, fetchGeneration);
+    }
+    const requestedConversationID = conversationIDFromURL() || pendingDeepLinkConversationID;
+    if (requestedConversationID && requestedConversationID !== activeConvoId) {
+      const requestedConvo = convos.find(c => c.ConversationID === requestedConversationID);
+      if (requestedConvo) {
+        pendingDeepLinkConversationID = '';
+        await revealAndSelectConversation(requestedConvo);
+        return;
+      }
+      pendingDeepLinkConversationID = requestedConversationID;
+    }
+    // Auto-select the most recent conversation when none is specified —
+    // but not in the narrow single-pane layout, where the right landing
+    // surface is the list itself, not a thread with the list hidden
+    // behind it.
+    const narrowLayout = window.matchMedia('(max-width: 768px)').matches;
+    if (!requestedConversationID && !activeConvoId && conversations.length > 0 && !narrowLayout) {
+      const first = document.querySelector('.convo-item');
+      if (first) first.click();
     }
   }
 
@@ -19032,10 +19128,16 @@ body::after {
       }
       const data = await resp.json();
       closeNewMsg();
+      if (data.display_protocol) {
+        transientProtocolHints.set(data.conversation_id, data.display_protocol);
+      }
       // Refresh conversation list and select the new one
       await loadConversations();
       const convo = conversations.find(c => c.ConversationID === data.conversation_id);
       if (convo) {
+        if (!displayProtocolOf(convo) && data.display_protocol) {
+          convo.DisplayProtocol = data.display_protocol;
+        }
         revealAndSelectConversation(convo);
       } else {
         // Conversation might not be in the list yet, create a minimal one
@@ -19043,6 +19145,8 @@ body::after {
           ConversationID: data.conversation_id,
           Name: data.name || phone,
           SourcePlatform: data.source_platform || newMsgPlatform,
+          DisplayProtocol: data.display_protocol || '',
+          LastMessageTS: data.last_message_ts || 0,
         });
       }
     } catch (err) {

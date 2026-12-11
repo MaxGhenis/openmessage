@@ -9,6 +9,7 @@ type LegacyRepairReport struct {
 	FixedSignalBlankMessages            int
 	RemainingWhatsAppMediaPlaceholders  int
 	FixedGoogleOutgoingAttributionRows  int
+	FixedConversationDisplayProtocols   int
 }
 
 const legacyWhatsAppReactionPlaceholderWhere = `
@@ -162,6 +163,12 @@ func (s *Store) RepairLegacyArtifacts() (LegacyRepairReport, error) {
 		report.FixedGoogleOutgoingAttributionRows = int(repaired)
 	}
 
+	fixedProtocols, err := repairBlankConversationDisplayProtocolsTx(tx)
+	if err != nil {
+		return report, err
+	}
+	report.FixedConversationDisplayProtocols = fixedProtocols
+
 	for _, conversationID := range affectedConversationIDs {
 		if _, err := tx.Exec(`
 			UPDATE conversations
@@ -246,4 +253,77 @@ func selectStringColumnTx(tx *sql.Tx, query string, args ...any) ([]string, erro
 		values = append(values, value)
 	}
 	return values, rows.Err()
+}
+
+func repairBlankConversationDisplayProtocolsTx(tx *sql.Tx) (int, error) {
+	rows, err := tx.Query(`
+		SELECT m.conversation_id, c.display_protocol, m.status, m.timestamp_ms
+		FROM messages m
+		JOIN conversations c ON c.conversation_id = m.conversation_id
+		WHERE IFNULL(c.source_platform, 'sms') IN ('', 'sms')
+			AND IFNULL(m.source_platform, 'sms') IN ('', 'sms')
+			AND (IFNULL(c.display_protocol, '') = '' OR c.display_protocol_ts = 0)
+			AND m.status NOT IN ('', 'INCOMING_COMPLETE', 'INCOMING_DISPLAYED', 'OUTGOING_COMPLETE', 'OUTGOING_SENDING', 'OUTGOING_SENT', 'OUTGOING_DELIVERED', 'READ', 'SENT', 'DELIVERED')
+		ORDER BY m.conversation_id, m.timestamp_ms DESC, m.message_id DESC
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	type protocolUpdate struct {
+		protocol    string
+		timestampMS int64
+		wasBlank    bool
+	}
+	updates := make(map[string]protocolUpdate)
+	resolved := make(map[string]struct{})
+	for rows.Next() {
+		var convID, convProtocol, status string
+		var timestampMS int64
+		if err := rows.Scan(&convID, &convProtocol, &status, &timestampMS); err != nil {
+			return 0, err
+		}
+		if _, done := resolved[convID]; done {
+			continue
+		}
+		existingProtocol := normalizeDisplayProtocol(convProtocol)
+		protocol := DisplayProtocolFromStatus(status)
+		if protocol == "" {
+			continue
+		}
+		if existingProtocol == "" {
+			updates[convID] = protocolUpdate{protocol: protocol, timestampMS: timestampMS, wasBlank: true}
+			resolved[convID] = struct{}{}
+		} else if protocol == existingProtocol && timestampMS > 0 {
+			updates[convID] = protocolUpdate{protocol: existingProtocol, timestampMS: timestampMS, wasBlank: false}
+			resolved[convID] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(updates) == 0 {
+		return 0, nil
+	}
+
+	stmt, err := tx.Prepare(`UPDATE conversations SET display_protocol = ?, display_protocol_ts = ? WHERE conversation_id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	fixed := 0
+	for convID, upd := range updates {
+		res, err := stmt.Exec(upd.protocol, upd.timestampMS, convID)
+		if err != nil {
+			return 0, err
+		}
+		if upd.wasBlank {
+			if n, err := res.RowsAffected(); err == nil {
+				fixed += int(n)
+			}
+		}
+	}
+	return fixed, nil
 }

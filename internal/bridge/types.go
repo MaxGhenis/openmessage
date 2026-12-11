@@ -58,9 +58,14 @@ type ConversationEvent struct {
 	// KeepParticipantsIfEmpty preserves existing participants when Participants
 	// is empty, and TitleProvenance ("history", "explicit", "cleared",
 	// "derived") prevents stale snapshots from overwriting newer titles.
-	UpdateOnlyIfExists      bool
-	KeepParticipantsIfEmpty bool
-	TitleProvenance         string
+	UpdateOnlyIfExists           bool
+	KeepParticipantsIfEmpty      bool
+	KeepTitleIfEmpty             bool
+	TitleProvenance              string
+	DisplayProtocol              string
+	DisplayProtocolTS            int64
+	DisplayProtocolAuthoritative bool
+	ProtocolSender               *IdentityRef
 }
 
 type MessageEvent struct {

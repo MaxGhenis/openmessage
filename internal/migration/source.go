@@ -19,17 +19,18 @@ import (
 )
 
 type legacyConversation struct {
-	ID               string
-	Name             string
-	IsGroup          bool
-	ParticipantsJSON string
-	LastMessageMS    int64
-	UnreadCount      int64
-	Platform         string
-	DisplayProtocol  string
-	NotificationMode string
-	IsFavorite       bool
-	Tab              string
+	ID                string
+	Name              string
+	IsGroup           bool
+	ParticipantsJSON  string
+	LastMessageMS     int64
+	UnreadCount       int64
+	Platform          string
+	DisplayProtocol   string
+	DisplayProtocolTS int64
+	NotificationMode  string
+	IsFavorite        bool
+	Tab               string
 }
 
 type legacyMessage struct {
@@ -216,9 +217,17 @@ func loadLegacySource(
 }
 
 func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDataset) error {
+	convCols, err := legacyTableColumns(ctx, database, "conversations")
+	if err != nil {
+		return fmt.Errorf("inspect legacy conversations columns: %w", err)
+	}
+	displayProtocolTSExpr := "0"
+	if convCols["display_protocol_ts"] {
+		displayProtocolTSExpr = "COALESCE(display_protocol_ts, 0)"
+	}
 	rows, err := database.QueryContext(ctx, `
 		SELECT conversation_id, name, is_group, participants, last_message_ts,
-		       unread_count, source_platform, display_protocol, notification_mode,
+		       unread_count, source_platform, display_protocol, `+displayProtocolTSExpr+`, notification_mode,
 		       is_favorite, tab
 		FROM conversations
 		ORDER BY conversation_id
@@ -231,7 +240,7 @@ func loadLegacyRows(ctx context.Context, database *sql.DB, dataset *legacyDatase
 		if err := rows.Scan(
 			&row.ID, &row.Name, &row.IsGroup, &row.ParticipantsJSON,
 			&row.LastMessageMS, &row.UnreadCount, &row.Platform,
-			&row.DisplayProtocol, &row.NotificationMode, &row.IsFavorite, &row.Tab,
+			&row.DisplayProtocol, &row.DisplayProtocolTS, &row.NotificationMode, &row.IsFavorite, &row.Tab,
 		); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan conversation: %w", err)
@@ -492,28 +501,6 @@ func validateLegacyRelationships(dataset *legacyDataset) error {
 	return nil
 }
 
-func legacyTableColumns(ctx context.Context, database *sql.DB, table string) (map[string]bool, error) {
-	rows, err := database.QueryContext(ctx, "PRAGMA table_info("+table+")")
-	if err != nil {
-		return nil, err
-	}
-	columns := map[string]bool{}
-	for rows.Next() {
-		var cid, notNull, primaryKey int64
-		var name, dataType string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		columns[name] = true
-	}
-	if err := closeRows(rows); err != nil {
-		return nil, err
-	}
-	return columns, nil
-}
-
 func validateLegacySchema(ctx context.Context, database *sql.DB) error {
 	tables := make([]string, 0, len(requiredLegacyColumns))
 	for table := range requiredLegacyColumns {
@@ -535,6 +522,28 @@ func validateLegacySchema(ctx context.Context, database *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func legacyTableColumns(ctx context.Context, database *sql.DB, table string) (map[string]bool, error) {
+	rows, err := database.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, err
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var cid, notNull, primaryKey int64
+		var name, dataType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		columns[name] = true
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+	return columns, nil
 }
 
 func quickCheck(ctx context.Context, database *sql.DB) (string, error) {

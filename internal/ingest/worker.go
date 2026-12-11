@@ -86,10 +86,11 @@ type syncRequest struct {
 }
 
 type workItem struct {
-	inboxID string
-	record  bridge.RawIngressRecord
-	replay  bool
-	sync    *syncRequest
+	inboxID          string
+	record           bridge.RawIngressRecord
+	replay           bool
+	replayAfterRowID int64
+	sync             *syncRequest
 }
 
 type googleReactionSnapshot struct {
@@ -118,6 +119,11 @@ type Worker struct {
 
 	changeMu sync.Mutex
 	changed  chan struct{}
+
+	// latestProtoRowID tracks the highest durable inbox rowid that supplied a
+	// display_protocol candidate for each v2 conversation, so a replayed live
+	// push only loses tie authority when a competing write arrived after it.
+	latestProtoRowID map[string]int64
 
 	// fault lets tests inject a storage failure at a named point between two
 	// of a frame's commits (see faultAt). Nil outside tests.
@@ -248,9 +254,11 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
-			// dedupe-equivalent frame to exercise stale-replay classification.
+			// dedupe-equivalent frame using row-order tie authority: it keeps
+			// equal-timestamp tie authority unless a competing write with a
+			// higher durable inbox rowid landed after replayAfterRowID.
 			if item.replay {
-				w.handleRecord(ctx, item.inboxID, item.record)
+				w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID)
 			}
 			w.drain(ctx)
 		}
@@ -367,7 +375,7 @@ func (w *Worker) drainWithError(ctx context.Context) error {
 			}
 			return ctx.Err()
 		}
-		if w.handleRecord(ctx, record.InboxID, rawIngressRecord(record)) {
+		if w.handleRecordWithOptions(ctx, record.InboxID, rawIngressRecord(record), false, record.RowID) {
 			changed = true
 		}
 	}
@@ -397,6 +405,16 @@ func (w *Worker) handleRecord(
 	inboxID string,
 	record bridge.RawIngressRecord,
 ) (changed bool) {
+	return w.handleRecordWithOptions(ctx, inboxID, record, false, 0)
+}
+
+func (w *Worker) handleRecordWithOptions(
+	ctx context.Context,
+	inboxID string,
+	record bridge.RawIngressRecord,
+	replay bool,
+	frameRowID int64,
+) (changed bool) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			changed = false
@@ -412,7 +430,7 @@ func (w *Worker) handleRecord(
 	progress := &historyFrameProgress{}
 	err := retryTransient(ctx, func() error {
 		var err error
-		changed, err = w.processRecordAttempt(ctx, inboxID, record, progress)
+		changed, err = w.processRecordAttemptWithOptions(ctx, inboxID, record, progress, replay, frameRowID)
 		return err
 	})
 	if err == nil || ctx.Err() != nil {
@@ -556,6 +574,17 @@ func (w *Worker) processRecordAttempt(
 	record bridge.RawIngressRecord,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	return w.processRecordAttemptWithOptions(ctx, inboxID, record, progress, false, 0)
+}
+
+func (w *Worker) processRecordAttemptWithOptions(
+	ctx context.Context,
+	inboxID string,
+	record bridge.RawIngressRecord,
+	progress *historyFrameProgress,
+	replay bool,
+	frameRowID int64,
+) (bool, error) {
 	registration, exists := w.decoders[record.Codec]
 	if !exists {
 		return false, quarantine(fmt.Errorf("unknown ingress codec %q", record.Codec))
@@ -572,7 +601,7 @@ func (w *Worker) processRecordAttempt(
 		}
 	}
 	w.counters.account(record.AccountID).decodedEvents.Add(uint64(len(events)))
-	changed, err := w.applyEvents(ctx, registration.platform, registration.history, record, inboxID, events, progress)
+	changed, err := w.applyEventsWithRowID(ctx, registration.platform, registration.history, record, inboxID, events, progress, replay, frameRowID)
 	return changed, classifyApplyError(err)
 }
 
@@ -637,6 +666,67 @@ func validateDecodedEvent(event bridge.Event) error {
 	return nil
 }
 
+func (w *Worker) effectiveDisplayProtocolAuthority(
+	conversationID string,
+	authoritative bool,
+	replay bool,
+	frameRowID int64,
+) bool {
+	if !authoritative {
+		return false
+	}
+	if replay && conversationID != "" && w.latestProtoRowID[conversationID] > frameRowID {
+		return false
+	}
+	return true
+}
+
+func (w *Worker) noteProtocolRowID(
+	conversationID string,
+	protocol string,
+	replay bool,
+	frameRowID int64,
+) {
+	if replay || frameRowID <= 0 || conversationID == "" || sqlite.NormalizeDisplayProtocol(protocol) == "" {
+		return
+	}
+	if w.latestProtoRowID == nil {
+		w.latestProtoRowID = make(map[string]int64)
+	}
+	if frameRowID > w.latestProtoRowID[conversationID] {
+		w.latestProtoRowID[conversationID] = frameRowID
+	}
+}
+
+func (w *Worker) applyDisplayProtocolEvent(
+	ctx context.Context,
+	conversationID string,
+	event bridge.ConversationEvent,
+	replay bool,
+	frameRowID int64,
+) (bool, error) {
+	authoritative := w.effectiveDisplayProtocolAuthority(
+		conversationID,
+		event.DisplayProtocolAuthoritative,
+		replay,
+		frameRowID,
+	)
+	updated, competing, err := w.store.UpdateConversationDisplayProtocolWithOutcome(
+		ctx,
+		conversationID,
+		event.DisplayProtocol,
+		event.DisplayProtocolTS,
+		authoritative,
+	)
+	if err != nil {
+		return false, err
+	}
+	if competing {
+		w.noteProtocolRowID(conversationID, event.DisplayProtocol, replay, frameRowID)
+	}
+	return updated, nil
+}
+
 func (w *Worker) applyEvents(
 	ctx context.Context,
 	platform bridge.Platform,
@@ -645,6 +735,21 @@ func (w *Worker) applyEvents(
 	inboxID string,
 	events []bridge.Event,
 	progress *historyFrameProgress,
+	replay bool,
+) (bool, error) {
+	return w.applyEventsWithRowID(ctx, platform, history, record, inboxID, events, progress, replay, 0)
+}
+
+func (w *Worker) applyEventsWithRowID(
+	ctx context.Context,
+	platform bridge.Platform,
+	history bool,
+	record bridge.RawIngressRecord,
+	inboxID string,
+	events []bridge.Event,
+	progress *historyFrameProgress,
+	replay bool,
+	frameRowID int64,
 ) (bool, error) {
 	accountID := record.AccountID
 	changed := false
@@ -654,22 +759,39 @@ func (w *Worker) applyEvents(
 	// says the bound thread is a different thread now; history files nothing
 	// under them.
 	contradicted := make(map[string]bool)
+	var protocolEvents []bridge.ConversationEvent
+	var deferredSnapshotProtocols []bridge.ConversationEvent
+	resolvedMessageConvs := make(map[string]string)
 	for _, event := range events {
 		if event.Kind != bridge.EventConversation {
 			continue
 		}
+		if isProtocolOnlyConversationEvent(*event.Conversation) {
+			// Apply protocol-only updates after message routing so live phone-swap
+			// messages target the routed/minted thread and history skips contradicted IDs.
+			protocolEvents = append(protocolEvents, *event.Conversation)
+			continue
+		}
 		if history {
-			created, err := w.applyHistoryConversation(accountID, platform, *event.Conversation, progress)
+			normRemote := v2keys.NormalizeRemoteConversationID(string(platform), event.Conversation.RemoteConversationID)
+			if contradicted[normRemote] {
+				w.counters.account(accountID).historySkipped.Add(1)
+				continue
+			}
+			created, deferredProto, err := w.applyHistoryConversationOutcome(accountID, platform, *event.Conversation, progress, events, replay, frameRowID)
 			switch {
 			case err == nil:
 				if created {
 					w.counters.account(accountID).historyConversations.Add(1)
 					changed = true
 				}
+				if deferredProto != nil {
+					deferredSnapshotProtocols = append(deferredSnapshotProtocols, *deferredProto)
+				}
 			case isTransientDBError(err):
 				return false, err
 			case errors.Is(err, errHistoryContradicted):
-				contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Conversation.RemoteConversationID)] = true
+				contradicted[normRemote] = true
 				w.counters.account(accountID).historySkipped.Add(1)
 				// Debug: after a phone swap a deep backfill can hit this once
 				// per fetched message of every stale thread; history_skipped
@@ -693,7 +815,7 @@ func (w *Worker) applyEvents(
 			}
 			continue
 		}
-		refreshed, err := w.refreshConversation(accountID, platform, *event.Conversation, true)
+		refreshed, err := w.refreshConversationWithRowID(accountID, platform, *event.Conversation, true, replay, frameRowID)
 		if err != nil {
 			return false, err
 		}
@@ -702,6 +824,7 @@ func (w *Worker) applyEvents(
 		}
 	}
 
+	appliedProto := make([]bool, len(protocolEvents))
 	messageCount := 0
 	projected := false
 	for _, event := range events {
@@ -709,12 +832,13 @@ func (w *Worker) applyEvents(
 			continue
 		}
 		var projection sqlite.MessageProjection
-		if history && contradicted[v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID)] {
+		normRemote := v2keys.NormalizeRemoteConversationID(string(platform), event.Message.RemoteConversationID)
+		if history && contradicted[normRemote] {
 			w.counters.account(accountID).historySkipped.Add(1)
 			continue
 		}
 		if history {
-			message, inserted, err := w.historyMessage(
+			message, inserted, unplaceable, err := w.historyMessageOutcome(
 				ctx,
 				accountID,
 				platform,
@@ -726,9 +850,14 @@ func (w *Worker) applyEvents(
 			if err != nil {
 				return false, err
 			}
+			if unplaceable {
+				contradicted[normRemote] = true
+				continue
+			}
 			if !inserted {
 				continue
 			}
+			resolvedMessageConvs[normRemote] = message.ConversationID
 			projection.Message = message
 		} else {
 			var duplicateOf *sqlite.Message
@@ -747,6 +876,7 @@ func (w *Worker) applyEvents(
 				return false, err
 			}
 			if duplicateOf != nil {
+				resolvedMessageConvs[normRemote] = duplicateOf.ConversationID
 				// A re-delivery under a re-keyed remote ID: the message already
 				// exists in its thread under the old ID. Do not project a second
 				// row, but let the frame's reaction snapshot refresh the original.
@@ -767,15 +897,52 @@ func (w *Worker) applyEvents(
 				}
 				continue
 			}
+			resolvedMessageConvs[normRemote] = projection.Message.ConversationID
+			var pendingProtoIndices []int
+			for idx, pe := range protocolEvents {
+				if appliedProto[idx] {
+					continue
+				}
+				if v2keys.NormalizeRemoteConversationID(string(platform), pe.RemoteConversationID) != normRemote {
+					continue
+				}
+				projection.DisplayProtocols = append(projection.DisplayProtocols, sqlite.DisplayProtocolUpdate{
+					ConversationID: projection.Message.ConversationID,
+					Protocol:       pe.DisplayProtocol,
+					TimestampMS:    pe.DisplayProtocolTS,
+					Authoritative: w.effectiveDisplayProtocolAuthority(
+						projection.Message.ConversationID,
+						pe.DisplayProtocolAuthoritative,
+						replay,
+						frameRowID,
+					),
+				})
+				pendingProtoIndices = append(pendingProtoIndices, idx)
+			}
 			if messageCount == 0 {
-				if err := w.messages.ProjectMessage(ctx, projection); err != nil {
+				replayed, err := w.messages.ProjectMessageOutcome(ctx, projection)
+				if err != nil {
 					return false, err
+				}
+				if !replayed {
+					for i, idx := range pendingProtoIndices {
+						appliedProto[idx] = true
+						if projection.DisplayProtocols[i].Competing {
+							w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+						}
+					}
 				}
 				projected = true
 				w.counters.account(accountID).projected.Add(1)
 			} else {
 				if err := w.messages.ImportMessage(ctx, projection); err != nil {
 					return false, err
+				}
+				for i, idx := range pendingProtoIndices {
+					appliedProto[idx] = true
+					if projection.DisplayProtocols[i].Competing {
+						w.noteProtocolRowID(projection.Message.ConversationID, protocolEvents[idx].DisplayProtocol, replay, frameRowID)
+					}
 				}
 				w.counters.account(accountID).imported.Add(1)
 			}
@@ -821,6 +988,72 @@ func (w *Worker) applyEvents(
 			}
 		}
 		messageCount++
+	}
+	if history {
+		// Pre-check message-derived protocol senders before applying deferred
+		// snapshot updates so an un-placed or empty-stub contradicting sender
+		// blocks the frame's zero-peer snapshot as well.
+		for _, pe := range protocolEvents {
+			normRemote := v2keys.NormalizeRemoteConversationID(string(platform), pe.RemoteConversationID)
+			if contradicted[normRemote] {
+				continue
+			}
+			contradicts, err := w.protocolEventContradictsBound(accountID, platform, pe)
+			if err != nil {
+				return false, err
+			}
+			if contradicts {
+				contradicted[normRemote] = true
+			}
+		}
+	}
+	type deferredProtoItem struct {
+		event   bridge.ConversationEvent
+		applied bool
+	}
+	// Apply deferred conversation snapshots before message-derived protocol
+	// updates so a thread's newer snapshot wins equal-timestamp ties over an
+	// older message on the same history frame.
+	allProtocolEvents := make([]deferredProtoItem, 0, len(deferredSnapshotProtocols)+len(protocolEvents))
+	for _, pe := range deferredSnapshotProtocols {
+		allProtocolEvents = append(allProtocolEvents, deferredProtoItem{event: pe})
+	}
+	for idx, pe := range protocolEvents {
+		allProtocolEvents = append(allProtocolEvents, deferredProtoItem{
+			event:   pe,
+			applied: appliedProto[idx],
+		})
+	}
+	for _, item := range allProtocolEvents {
+		if item.applied {
+			continue
+		}
+		pe := item.event
+		normRemote := v2keys.NormalizeRemoteConversationID(string(platform), pe.RemoteConversationID)
+		if history && contradicted[normRemote] {
+			continue
+		}
+		if targetConvID, ok := resolvedMessageConvs[normRemote]; ok {
+			updated, err := w.applyDisplayProtocolEvent(ctx, targetConvID, pe, replay, frameRowID)
+			if err != nil {
+				return false, err
+			}
+			if updated {
+				changed = true
+			}
+			continue
+		}
+		updated, isContradicted, err := w.updateBoundProtocolSafelyWithRowID(accountID, platform, pe, !history, replay, frameRowID)
+		if err != nil {
+			return false, err
+		}
+		if history && isContradicted {
+			contradicted[normRemote] = true
+			continue
+		}
+		if updated {
+			changed = true
+		}
 	}
 
 	for _, event := range events {
@@ -1018,6 +1251,17 @@ func (w *Worker) refreshConversation(
 	event bridge.ConversationEvent,
 	rebind bool,
 ) (sqlite.Conversation, error) {
+	return w.refreshConversationWithRowID(accountID, platform, event, rebind, false, 0)
+}
+
+func (w *Worker) refreshConversationWithRowID(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	rebind bool,
+	replay bool,
+	frameRowID int64,
+) (sqlite.Conversation, error) {
 	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 	if strings.TrimSpace(remoteID) == "" {
 		return sqlite.Conversation{}, fmt.Errorf("conversation remote ID is empty")
@@ -1127,6 +1371,14 @@ func (w *Worker) refreshConversation(
 			event.TitleProvenance,
 			false,
 		)
+		if mergedProtoMeta, protoChanged := sqlite.MergeConversationDisplayProtocolMetadata(
+			metadataJSON,
+			event.DisplayProtocol,
+			event.DisplayProtocolTS,
+			event.DisplayProtocolAuthoritative,
+		); protoChanged {
+			metadataJSON = mergedProtoMeta
+		}
 		conversation = sqlite.Conversation{
 			ConversationID:       conversationID,
 			AccountID:            accountID,
@@ -1142,6 +1394,19 @@ func (w *Worker) refreshConversation(
 	} else if err != nil {
 		return sqlite.Conversation{}, err
 	} else {
+		if isProtocolOnlyConversationEvent(event) {
+			updated, protoErr := w.applyDisplayProtocolEvent(
+				context.Background(),
+				conversation.ConversationID,
+				event,
+				replay,
+				frameRowID,
+			)
+			if protoErr != nil || !updated {
+				return sqlite.Conversation{}, protoErr
+			}
+			return w.store.GetConversation(conversation.ConversationID)
+		}
 		if strings.TrimSpace(event.Kind) != "" {
 			kind, kindErr := conversationKind(event.Kind, conversation.Kind)
 			if kindErr != nil {
@@ -1149,24 +1414,43 @@ func (w *Worker) refreshConversation(
 			}
 			conversation.Kind = kind
 		}
-		title, metadataJSON := mergeConversationTitleAndMetadata(
-			remoteID,
-			conversation.Title,
-			conversation.MetadataJSON,
-			event.Title,
-			event.TitleProvenance,
-			existingTitleDerived,
-		)
+		title := conversation.Title
+		metadataJSON := conversation.MetadataJSON
+		if !event.KeepTitleIfEmpty || strings.TrimSpace(event.Title) != "" {
+			title, metadataJSON = mergeConversationTitleAndMetadata(
+				remoteID,
+				conversation.Title,
+				conversation.MetadataJSON,
+				event.Title,
+				event.TitleProvenance,
+				existingTitleDerived,
+			)
+		}
 		conversation.Title = title
 		conversation.MetadataJSON = metadataJSON
 		if event.TitleProvenance == "" {
-			conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+			if !event.KeepTitleIfEmpty || strings.TrimSpace(event.RemoteRevision) != "" {
+				conversation.RemoteRevision = optionalTrimmed(event.RemoteRevision)
+			}
 		} else if rev := optionalTrimmed(event.RemoteRevision); rev != nil {
 			conversation.RemoteRevision = rev
 		}
 		conversation.UpdatedAtMS = nowMS
 	}
-	if err := w.store.UpsertConversation(conversation); err != nil {
+	authoritative := w.effectiveDisplayProtocolAuthority(
+		conversation.ConversationID,
+		event.DisplayProtocolAuthoritative,
+		replay,
+		frameRowID,
+	)
+	competing, err := w.store.UpsertConversationMergingDisplayProtocolWithOutcome(
+		context.Background(),
+		conversation,
+		event.DisplayProtocol,
+		event.DisplayProtocolTS,
+		authoritative,
+	)
+	if err != nil {
 		return sqlite.Conversation{}, err
 	}
 	if err := w.faultAt("conversation-upserted"); err != nil {
@@ -1175,6 +1459,9 @@ func (w *Worker) refreshConversation(
 	conversation, err = w.store.GetConversationByRemote(accountID, remoteID)
 	if err != nil {
 		return sqlite.Conversation{}, err
+	}
+	if competing {
+		w.noteProtocolRowID(conversation.ConversationID, event.DisplayProtocol, replay, frameRowID)
 	}
 
 	isHistorySnapshot := event.TitleProvenance == "history" &&
@@ -1420,6 +1707,19 @@ func (w *Worker) applyHistoryConversation(
 	event bridge.ConversationEvent,
 	progress *historyFrameProgress,
 ) (bool, error) {
+	created, _, err := w.applyHistoryConversationOutcome(accountID, platform, event, progress, nil, false, 0)
+	return created, err
+}
+
+func (w *Worker) applyHistoryConversationOutcome(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	progress *historyFrameProgress,
+	frameEvents []bridge.Event,
+	replay bool,
+	frameRowID int64,
+) (bool, *bridge.ConversationEvent, error) {
 	usable := make([]bridge.Participant, 0, len(event.Participants))
 	for _, participant := range event.Participants {
 		raw := identityRaw(participant.Identity)
@@ -1434,48 +1734,235 @@ func (w *Worker) applyHistoryConversation(
 	event.Participants = usable
 	remoteID := v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID)
 
+	if isProtocolOnlyConversationEvent(event) {
+		deferred := event
+		return false, &deferred, nil
+	}
+
 	started, finished := progress.conversationState(remoteID)
 	if finished {
-		return false, nil
+		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return false, nil, nil
+		}
+		if err != nil {
+			return false, nil, err
+		}
+		return w.boundHistorySnapshotOutcome(accountID, platform, event, bound, frameEvents)
 	}
 	if !started {
 		bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
 		if err == nil {
-			contradicts, err := w.historySnapshotContradicts(accountID, platform, event, bound)
-			if err != nil {
-				return false, err
-			}
-			if contradicts {
-				return false, errHistoryContradicted
-			}
-			return false, nil
+			return w.boundHistorySnapshotOutcome(accountID, platform, event, bound, frameEvents)
 		}
 		if !errors.Is(err, sqlite.ErrNotFound) {
-			return false, err
+			return false, nil, err
 		}
 		peers, err := w.resolveEventPeers(accountID, platform, event, true)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if len(peers) > 0 {
 			direct := event.Kind != string(sqlite.ConversationKindGroup)
 			_, findErr := w.findThreadByRoster(accountID, direct, peers)
 			if findErr == nil {
-				return false, errHistoryUnplaceable
+				return false, nil, errHistoryUnplaceable
 			}
 			if !errors.Is(findErr, sqlite.ErrNotFound) {
-				return false, findErr
+				return false, nil, findErr
 			}
 		}
 		progress.setConversation(remoteID, false)
 	}
 	// Either a fresh mint, or an earlier attempt of this frame committed the
 	// thread row and failed before its roster: write both again.
-	if _, err := w.refreshConversation(accountID, platform, event, false); err != nil {
-		return false, err
+	if _, err := w.refreshConversationWithRowID(accountID, platform, event, false, replay, frameRowID); err != nil {
+		return false, nil, err
 	}
 	progress.setConversation(remoteID, true)
-	return true, nil
+	return true, nil, nil
+}
+
+func deferredSnapshotProtocolEvent(event bridge.ConversationEvent) *bridge.ConversationEvent {
+	if sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) == "" {
+		return nil
+	}
+	return &bridge.ConversationEvent{
+		RemoteConversationID:         event.RemoteConversationID,
+		UpdateOnlyIfExists:           true,
+		KeepParticipantsIfEmpty:      true,
+		KeepTitleIfEmpty:             true,
+		DisplayProtocol:              event.DisplayProtocol,
+		DisplayProtocolTS:            event.DisplayProtocolTS,
+		DisplayProtocolAuthoritative: event.DisplayProtocolAuthoritative,
+	}
+}
+
+func isProtocolOnlyConversationEvent(event bridge.ConversationEvent) bool {
+	kind := strings.TrimSpace(event.Kind)
+	return event.UpdateOnlyIfExists &&
+		event.KeepTitleIfEmpty &&
+		event.KeepParticipantsIfEmpty &&
+		(kind == "" || kind == string(sqlite.ConversationKindDirect) || kind == string(sqlite.ConversationKindGroup)) &&
+		strings.TrimSpace(event.Title) == "" &&
+		len(event.Participants) == 0 &&
+		sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) != ""
+}
+
+func (w *Worker) protocolEventContradictsBound(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+) (bool, error) {
+	if event.ProtocolSender == nil || identityRaw(*event.ProtocolSender) == "" {
+		return false, nil
+	}
+	bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if bound.Kind != sqlite.ConversationKindDirect {
+		return false, nil
+	}
+	sender, senderErr := w.resolveIdentityFor(accountID, platform, *event.ProtocolSender, true)
+	if errors.Is(senderErr, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	if senderErr != nil {
+		return false, senderErr
+	}
+	if sender.IsSelf {
+		return false, nil
+	}
+	return w.boundDirectSenderContradicts(accountID, bound, sender.IdentityID)
+}
+
+func (w *Worker) boundDirectSenderContradicts(
+	accountID string,
+	bound sqlite.Conversation,
+	senderIdentityID string,
+) (bool, error) {
+	if bound.Kind != sqlite.ConversationKindDirect {
+		return false, nil
+	}
+	peers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	return len(peers) > 0 && !identitiesContain(peers, senderIdentityID), nil
+}
+
+func (w *Worker) updateBoundProtocolSafely(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	allowSenderFallback bool,
+) (bool, bool, error) {
+	return w.updateBoundProtocolSafelyWithRowID(accountID, platform, event, allowSenderFallback, false, 0)
+}
+
+func (w *Worker) updateBoundProtocolSafelyWithRowID(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	allowSenderFallback bool,
+	replay bool,
+	frameRowID int64,
+) (bool, bool, error) {
+	if sqlite.NormalizeDisplayProtocol(event.DisplayProtocol) == "" {
+		return false, false, nil
+	}
+	bound, _, err := w.existingConversation(accountID, platform, event.RemoteConversationID)
+	if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+		return false, false, err
+	}
+	boundFound := err == nil
+
+	if event.ProtocolSender != nil && identityRaw(*event.ProtocolSender) != "" {
+		sender, senderErr := w.resolveIdentityFor(accountID, platform, *event.ProtocolSender, true)
+		if senderErr != nil && !errors.Is(senderErr, sqlite.ErrNotFound) {
+			return false, false, senderErr
+		}
+		if senderErr == nil && !sender.IsSelf {
+			if boundFound && bound.Kind == sqlite.ConversationKindDirect {
+				contradicts, peersErr := w.boundDirectSenderContradicts(accountID, bound, sender.IdentityID)
+				if peersErr != nil {
+					return false, false, peersErr
+				}
+				if contradicts {
+					if !allowSenderFallback || strings.TrimSpace(event.Kind) == string(sqlite.ConversationKindGroup) {
+						return false, true, nil
+					}
+					target, findErr := w.store.FindDirectConversationBySolePeer(accountID, sender.IdentityID)
+					if errors.Is(findErr, sqlite.ErrNotFound) {
+						return false, true, nil
+					}
+					if findErr != nil {
+						return false, false, findErr
+					}
+					updated, err := w.applyDisplayProtocolEvent(
+						context.Background(),
+						target.ConversationID,
+						event,
+						replay,
+						frameRowID,
+					)
+					return updated, true, err
+				}
+			} else if !boundFound && allowSenderFallback && strings.TrimSpace(event.Kind) == string(sqlite.ConversationKindDirect) {
+				target, findErr := w.store.FindDirectConversationBySolePeer(accountID, sender.IdentityID)
+				if errors.Is(findErr, sqlite.ErrNotFound) {
+					return false, false, nil
+				}
+				if findErr != nil {
+					return false, false, findErr
+				}
+				updated, err := w.applyDisplayProtocolEvent(
+					context.Background(),
+					target.ConversationID,
+					event,
+					replay,
+					frameRowID,
+				)
+				return updated, false, err
+			}
+		}
+	}
+
+	if !boundFound {
+		return false, false, nil
+	}
+	updated, err := w.applyDisplayProtocolEvent(
+		context.Background(),
+		bound.ConversationID,
+		event,
+		replay,
+		frameRowID,
+	)
+	return updated, false, err
+}
+
+func (w *Worker) boundHistorySnapshotOutcome(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	bound sqlite.Conversation,
+	frameEvents []bridge.Event,
+) (bool, *bridge.ConversationEvent, error) {
+	contradicts, verifiedPeers, err := w.historySnapshotVerify(accountID, platform, event, bound, frameEvents)
+	if err != nil {
+		return false, nil, err
+	}
+	if contradicts {
+		return false, nil, errHistoryContradicted
+	}
+	if !verifiedPeers {
+		return false, nil, nil
+	}
+	return false, deferredSnapshotProtocolEvent(event), nil
 }
 
 // historySnapshotContradicts reports whether a fetched snapshot names a
@@ -1492,19 +1979,44 @@ func (w *Worker) historySnapshotContradicts(
 	event bridge.ConversationEvent,
 	bound sqlite.Conversation,
 ) (bool, error) {
+	contradicts, _, err := w.historySnapshotVerify(accountID, platform, event, bound, nil)
+	return contradicts, err
+}
+
+func (w *Worker) historySnapshotVerify(
+	accountID string,
+	platform bridge.Platform,
+	event bridge.ConversationEvent,
+	bound sqlite.Conversation,
+	frameEvents []bridge.Event,
+) (contradicts bool, verifiedPeers bool, err error) {
 	storedPeers, err := w.store.ListConversationPeerIdentities(accountID, bound.ConversationID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if len(storedPeers) == 0 {
-		return false, nil
+		for _, participant := range event.Participants {
+			if participant.Identity.IsSelf || identityRaw(participant.Identity) == "" {
+				continue
+			}
+			key, keyErr := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
+			if keyErr != nil {
+				continue
+			}
+			identity, idErr := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
+			if idErr == nil && identity.IsSelf {
+				continue
+			}
+			return false, true, nil
+		}
+		return false, false, nil
 	}
 	kind := sqlite.ConversationKindDirect
 	if event.Kind == string(sqlite.ConversationKindGroup) {
 		kind = sqlite.ConversationKindGroup
 	}
 	if kind != bound.Kind {
-		return true, nil
+		return true, false, nil
 	}
 	eventPeers := make([]sqlite.Identity, 0, len(event.Participants))
 	seen := make(map[string]struct{}, len(event.Participants))
@@ -1514,7 +2026,7 @@ func (w *Worker) historySnapshotContradicts(
 		}
 		key, err := v2keys.IdentityKey(accountID, string(platform), identityRaw(participant.Identity))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		identityID := v2keys.DeriveID("identity", accountID, key.Kind+"\x1f"+key.Canonical)
 		identity, err := w.store.GetIdentityByCanonical(accountID, sqlite.IdentityKind(key.Kind), key.Canonical)
@@ -1525,7 +2037,7 @@ func (w *Worker) historySnapshotContradicts(
 			}
 			identityID = identity.IdentityID
 		case !errors.Is(err, sqlite.ErrNotFound):
-			return false, err
+			return false, false, err
 		}
 		if _, duplicate := seen[identityID]; duplicate {
 			continue
@@ -1534,9 +2046,61 @@ func (w *Worker) historySnapshotContradicts(
 		eventPeers = append(eventPeers, sqlite.Identity{IdentityID: identityID})
 	}
 	if len(eventPeers) == 0 {
-		return false, nil
+		if kind == sqlite.ConversationKindDirect && len(storedPeers) == 1 && len(frameEvents) > 0 {
+			matchedSolePeer, frameErr := w.frameMessagesMatchBoundSolePeer(
+				accountID,
+				platform,
+				event.RemoteConversationID,
+				storedPeers[0].IdentityID,
+				frameEvents,
+			)
+			if frameErr != nil {
+				return false, false, frameErr
+			}
+			if matchedSolePeer {
+				return false, true, nil
+			}
+		}
+		return false, false, nil
 	}
-	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), nil
+	return !rostersConsistent(kind == sqlite.ConversationKindDirect, eventPeers, storedPeers), true, nil
+}
+
+func (w *Worker) frameMessagesMatchBoundSolePeer(
+	accountID string,
+	platform bridge.Platform,
+	remoteConversationID string,
+	solePeerIdentityID string,
+	frameEvents []bridge.Event,
+) (bool, error) {
+	normRemote := v2keys.NormalizeRemoteConversationID(string(platform), remoteConversationID)
+	matched := false
+	for _, ev := range frameEvents {
+		if ev.Kind != bridge.EventMessage || ev.Message == nil {
+			continue
+		}
+		if v2keys.NormalizeRemoteConversationID(string(platform), ev.Message.RemoteConversationID) != normRemote {
+			continue
+		}
+		if ev.Message.Sender.IsSelf || identityRaw(ev.Message.Sender) == "" {
+			continue
+		}
+		sender, senderErr := w.resolveIdentityFor(accountID, platform, ev.Message.Sender, true)
+		if errors.Is(senderErr, sqlite.ErrNotFound) {
+			return false, nil
+		}
+		if senderErr != nil {
+			return false, senderErr
+		}
+		if sender.IsSelf {
+			continue
+		}
+		if sender.IdentityID != solePeerIdentityID {
+			return false, nil
+		}
+		matched = true
+	}
+	return matched, nil
 }
 
 // historyMessage places and inserts one fetched message under the history
@@ -1552,19 +2116,32 @@ func (w *Worker) historyMessage(
 	routeEcho bool,
 	progress *historyFrameProgress,
 ) (sqlite.Message, bool, error) {
+	msg, inserted, _, err := w.historyMessageOutcome(ctx, accountID, platform, inboxID, event, routeEcho, progress)
+	return msg, inserted, err
+}
+
+func (w *Worker) historyMessageOutcome(
+	ctx context.Context,
+	accountID string,
+	platform bridge.Platform,
+	inboxID string,
+	event bridge.MessageEvent,
+	routeEcho bool,
+	progress *historyFrameProgress,
+) (sqlite.Message, bool, bool, error) {
 	key := reactionRemoteTargetKey(platform, event.RemoteConversationID, event.RemoteMessageID)
 	if message, ok := progress.insertedMessage(key); ok {
-		return message, true, nil
+		return message, true, false, nil
 	}
 	exists, err := w.historyMessageExists(ctx, accountID, platform, event)
 	if err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
 	if exists {
 		// Skip before projection so a re-fetch has no side effects: no
 		// identity rewrite, no echo reconcile.
 		w.counters.account(accountID).historyExisting.Add(1)
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	projection, duplicateOf, err := w.messageProjection(ctx, accountID, platform, inboxID, event, routeEcho, true, time.Time{})
 	if errors.Is(err, errHistoryUnplaceable) {
@@ -1575,33 +2152,33 @@ func (w *Worker) historyMessage(
 			Str("remote_conversation_id", event.RemoteConversationID).
 			Str("remote_message_id", event.RemoteMessageID).
 			Msg("ingest: skipped history message whose thread binding is missing or contradicts its sender")
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, true, nil
 	}
 	if err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
 	if duplicateOf != nil {
 		// History never refreshes an existing row, including its reactions;
 		// the stored copy stays as the live channel left it.
 		w.counters.account(accountID).historyExisting.Add(1)
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	inserted, err := w.messages.InsertHistoricalMessage(ctx, projection)
 	if err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
 	if !inserted {
 		// Another row already holds this message's primary or natural key
 		// (for example under a thread a repair moved it to).
 		w.counters.account(accountID).historyExisting.Add(1)
-		return sqlite.Message{}, false, nil
+		return sqlite.Message{}, false, false, nil
 	}
 	w.counters.account(accountID).historyImported.Add(1)
 	progress.setInsertedMessage(key, projection.Message)
 	if err := w.faultAt("history-message-inserted"); err != nil {
-		return sqlite.Message{}, false, err
+		return sqlite.Message{}, false, false, err
 	}
-	return projection.Message, true, nil
+	return projection.Message, true, false, nil
 }
 
 // historyMessageConversation returns the thread a fetched message belongs to

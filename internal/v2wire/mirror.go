@@ -148,19 +148,25 @@ func mirrorConversation(
 	if conversation.IsGroup {
 		kind = sqlite.ConversationKindGroup
 	}
-	if err := v2.UpsertOwnedConversation(sqlite.Conversation{
-		ConversationID:       legacyConversationID,
-		AccountID:            accountID,
-		RemoteConversationID: remoteID,
-		Kind:                 kind,
-		Title:                conversation.Name,
-		NotificationMode:     sqlite.NotificationModeAll,
-		IsFavorite:           conversation.IsFavorite,
-		LastMessageAtMS:      max(conversation.LastMessageTS, 0),
-		MetadataJSON:         "{}",
-		CreatedAtMS:          nowMS,
-		UpdatedAtMS:          nowMS,
-	}); err != nil {
+	if err := v2.UpsertOwnedConversationMergingDisplayProtocol(
+		context.Background(),
+		sqlite.Conversation{
+			ConversationID:       legacyConversationID,
+			AccountID:            accountID,
+			RemoteConversationID: remoteID,
+			Kind:                 kind,
+			Title:                conversation.Name,
+			NotificationMode:     sqlite.NotificationModeAll,
+			IsFavorite:           conversation.IsFavorite,
+			LastMessageAtMS:      max(conversation.LastMessageTS, 0),
+			MetadataJSON:         "{}",
+			CreatedAtMS:          nowMS,
+			UpdatedAtMS:          nowMS,
+		},
+		conversation.DisplayProtocol,
+		conversation.DisplayProtocolTS,
+		true,
+	); err != nil {
 		if errors.Is(err, sqlite.ErrConversationIdentityConflict) {
 			if owner, lookupErr := v2.GetConversationByRemote(accountID, remoteID); lookupErr == nil {
 				return mirroredConversation{}, naturalKeyOwnedElsewhere(legacyConversationID, owner.ConversationID, err)

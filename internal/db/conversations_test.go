@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -852,5 +853,519 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 	state, err := store.GetConversationSubjectState("whatsapp:120363000000000001@g.us")
 	if err != nil || state != "cleared" {
 		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
+	}
+}
+
+func TestDisplayProtocolFromStatus(t *testing.T) {
+	cases := []struct {
+		status string
+		want   string
+	}{
+		{"TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS"},
+		{"TOMBSTONE_PROTOCOL_SWITCH_TO_RCS", "RCS"},
+		{"MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE", "RCS"},
+		{"MESSAGE_STATUS_TOMBSTONE_RBM_INCOMING_CONVERSATION_CREATED", "RCS"},
+		{"MESSAGE_STATUS_TOMBSTONE_ENCRYPTED_GROUP_CREATED", "RCS"},
+		{"OUTGOING_DISPLAYED", "RCS"},
+		{"INCOMING_DISPLAYED", ""},
+		{"TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "Text"},
+		{"TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT", "Text"},
+		{"MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT", "Text"},
+		{"TOMBSTONE_MMS_GROUP_CREATED", "Text"},
+		{"MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_MMS", "Text"},
+		{"INCOMING_FAILED_TO_DECRYPT", "RCS"},
+		{"INCOMING_DECRYPTION_ABORTED", "RCS"},
+		{"OUTGOING_FAILED_RECIPIENT_LOST_RCS", ""},
+		{"OUTGOING_DELIVERED", ""},
+		{"OUTGOING_COMPLETE", ""},
+		{"INCOMING_COMPLETE", ""},
+		{"TOMBSTONE_SHOW_LINK_PREVIEWS", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := DisplayProtocolFromStatus(tc.status); got != tc.want {
+			t.Errorf("DisplayProtocolFromStatus(%q) = %q, want %q", tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestDisplayProtocolPrecedenceAndBackfillProtection(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:  "c-rcs",
+		Name:            "Oliver",
+		LastMessageTS:   500,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "Text",
+	}); err != nil {
+		t.Fatalf("seed Text snapshot: %v", err)
+	}
+
+	// Explicit RCS snapshot overrides Text.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:  "c-rcs",
+		Name:            "Oliver",
+		LastMessageTS:   500,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "RCS",
+	}); err != nil {
+		t.Fatalf("upgrade to RCS: %v", err)
+	}
+	got, err := store.GetConversation("c-rcs")
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if got.DisplayProtocol != "RCS" {
+		t.Fatalf("after RCS snapshot = %q, want RCS", got.DisplayProtocol)
+	}
+
+	// Historical SMS tombstone older than last_message_ts must not clobber RCS.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-old-sms-tombstone",
+		ConversationID: "c-rcs",
+		TimestampMS:    100,
+		Status:         "TOMBSTONE_ONE_ON_ONE_SMS_CREATED",
+	}); err != nil {
+		t.Fatalf("upsert old SMS tombstone: %v", err)
+	}
+	got, _ = store.GetConversation("c-rcs")
+	if got.DisplayProtocol != "RCS" {
+		t.Fatalf("old tombstone clobbered display protocol = %q, want RCS", got.DisplayProtocol)
+	}
+
+	// Empty snapshot preserves existing RCS.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID: "c-rcs",
+		Name:           "Oliver",
+		LastMessageTS:  500,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatalf("empty snapshot: %v", err)
+	}
+	got, _ = store.GetConversation("c-rcs")
+	if got.DisplayProtocol != "RCS" {
+		t.Fatalf("empty snapshot clobbered display protocol = %q, want RCS", got.DisplayProtocol)
+	}
+
+	// Newer live switch tombstone transitions RCS -> Text, and explicit Text snapshot also works.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-new-text-switch",
+		ConversationID: "c-rcs",
+		TimestampMS:    600,
+		Status:         "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT",
+	}); err != nil {
+		t.Fatalf("upsert newer switch tombstone: %v", err)
+	}
+	got, _ = store.GetConversation("c-rcs")
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("newer Text switch = %q, want Text", got.DisplayProtocol)
+	}
+
+	// Non-SMS conversation protocol must never be touched by status inference.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "whatsapp:123@s.whatsapp.net",
+		Name:           "WA",
+		LastMessageTS:  100,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("seed wa: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "wa-m1",
+		ConversationID: "whatsapp:123@s.whatsapp.net",
+		TimestampMS:    200,
+		Status:         "OUTGOING_DISPLAYED",
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatalf("upsert wa msg: %v", err)
+	}
+	wa, _ := store.GetConversation("whatsapp:123@s.whatsapp.net")
+	if wa.DisplayProtocol != "" {
+		t.Fatalf("whatsapp display_protocol = %q, want empty", wa.DisplayProtocol)
+	}
+}
+
+func TestDisplayProtocolTimestampPrecedenceAndHostClockIsolation(t *testing.T) {
+	store := newTestStore(t)
+
+	// Seed a Text conversation at phone timestamp 1000.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:  "c-host",
+		Name:            "Oliver",
+		LastMessageTS:   1000,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "Text",
+	}); err != nil {
+		t.Fatalf("seed Text snapshot: %v", err)
+	}
+
+	// Host-clock outgoing send bumps last_message_ts far ahead of phone clock,
+	// leaving display_protocol_ts at 1000.
+	if err := store.RecordOutgoingMessage(&Message{
+		MessageID:      "tmp_out_1",
+		ConversationID: "c-host",
+		Body:           "hi",
+		TimestampMS:    9999,
+		Status:         "OUTGOING_SENDING",
+		IsFromMe:       true,
+		SourcePlatform: "sms",
+	}, ""); err != nil {
+		t.Fatalf("RecordOutgoingMessage: %v", err)
+	}
+
+	// Phone-clock RCS inference at 2000 must still upgrade Text -> RCS even though
+	// host-clock last_message_ts is 9999.
+	if err := store.InferConversationDisplayProtocol("c-host", "RCS", 2000); err != nil {
+		t.Fatalf("InferConversationDisplayProtocol: %v", err)
+	}
+	got, err := store.GetConversation("c-host")
+	if err != nil {
+		t.Fatalf("GetConversation: %v", err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 2000 || got.LastMessageTS != 9999 {
+		t.Fatalf("after upgrade = %+v, want DisplayProtocol=RCS DisplayProtocolTS=2000 LastMessageTS=9999", got)
+	}
+
+	// Stale Text snapshot at 1500 (< DisplayProtocolTS 2000) must not clobber RCS.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:  "c-host",
+		Name:            "Oliver",
+		LastMessageTS:   1500,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "Text",
+	}); err != nil {
+		t.Fatalf("stale snapshot: %v", err)
+	}
+	got, _ = store.GetConversation("c-host")
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 2000 {
+		t.Fatalf("after stale snapshot = %+v, want RCS@2000", got)
+	}
+
+	// Same-millisecond message-level SMS tombstone (allowEqual=false) must NOT
+	// overwrite an authoritative RCS snapshot at timestamp 3000.
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:  "c-host",
+		Name:            "Oliver",
+		LastMessageTS:   3000,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "RCS",
+	}); err != nil {
+		t.Fatalf("RCS snapshot at 3000: %v", err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "m-same-ms-sms-tombstone",
+		ConversationID: "c-host",
+		TimestampMS:    3000,
+		Status:         "TOMBSTONE_ONE_ON_ONE_SMS_CREATED",
+	}); err != nil {
+		t.Fatalf("same-ms SMS tombstone: %v", err)
+	}
+	got, _ = store.GetConversation("c-host")
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 3000 {
+		t.Fatalf("same-ms tombstone clobbered RCS: %+v", got)
+	}
+
+	// Pre-migration non-blank row (DisplayProtocol="Text", DisplayProtocolTS=0,
+	// host LastMessageTS=9999) is not trapped by host-clock LastMessageTS.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:  "c-premig",
+		Name:            "PreMig",
+		LastMessageTS:   9999,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "Text",
+	}); err != nil {
+		t.Fatalf("seed pre-migration row: %v", err)
+	}
+	if err := store.InferConversationDisplayProtocol("c-premig", "RCS", 2000); err != nil {
+		t.Fatalf("upgrade pre-migration row: %v", err)
+	}
+	preMig, _ := store.GetConversation("c-premig")
+	if preMig.DisplayProtocol != "RCS" || preMig.DisplayProtocolTS != 2000 {
+		t.Fatalf("pre-migration upgrade = %+v, want RCS@2000", preMig)
+	}
+
+	// Explicit authoritative snapshot / UpdateConversationDisplayProtocolIfNewer
+	// (allowEqual=true) still honors same-millisecond protocol updates, and rejects older.
+	updated, err := store.UpdateConversationDisplayProtocolIfNewer("c-host", "Text", 3000)
+	if err != nil {
+		t.Fatalf("UpdateConversationDisplayProtocolIfNewer(equal): %v", err)
+	}
+	if !updated {
+		t.Fatalf("expected UpdateConversationDisplayProtocolIfNewer(equal) to report updated")
+	}
+	got, _ = store.GetConversation("c-host")
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("after equal authoritative update = %q, want Text", got.DisplayProtocol)
+	}
+	updatedNoop, err := store.UpdateConversationDisplayProtocolIfNewer("c-host", "Text", 3000)
+	if err != nil || updatedNoop {
+		t.Fatalf("expected idempotent repeat to return (false, nil), got (%v, %v)", updatedNoop, err)
+	}
+	updatedStale, err := store.UpdateConversationDisplayProtocolIfNewer("c-host", "RCS", 2500)
+	if err != nil {
+		t.Fatalf("UpdateConversationDisplayProtocolIfNewer(stale): %v", err)
+	}
+	if updatedStale {
+		t.Fatalf("expected stale update to return false")
+	}
+	got, _ = store.GetConversation("c-host")
+	if got.DisplayProtocol != "Text" {
+		t.Fatalf("stale authoritative update overwrote Text: %+v", got)
+	}
+
+	// SetConversationDisplayProtocol records DisplayProtocolTS = LastMessageTS.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c-set",
+		Name:           "SetProto",
+		LastMessageTS:  7000,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetConversationDisplayProtocol("c-set", "RCS"); err != nil {
+		t.Fatal(err)
+	}
+	setConv, _ := store.GetConversation("c-set")
+	if setConv.DisplayProtocol != "RCS" || setConv.DisplayProtocolTS != 7000 {
+		t.Fatalf("SetConversationDisplayProtocol = %+v, want RCS@7000", setConv)
+	}
+
+	// New threads with LastMessageTS == 0 (DisplayProtocolTS == 0) allow authoritative
+	// protocol transitions (Text@0 -> RCS@0 and back) before the first message arrives,
+	// while non-authoritative message inference (ts == 0) cannot overwrite existing protocol
+	// and ts == 0 never overwrites a timestamped thread (DisplayProtocolTS > 0).
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "c-zero-guard",
+		Name:              "ZeroGuard",
+		LastMessageTS:     0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "c-zero-guard",
+		Name:              "ZeroGuard",
+		LastMessageTS:     0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zeroGuard, _ := store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" || zeroGuard.DisplayProtocolTS != 0 {
+		t.Fatalf("authoritative snapshot Text@0 -> RCS@0 failed: %+v", zeroGuard)
+	}
+	if updatedZero, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "Text", 0); err != nil || !updatedZero {
+		t.Fatalf("authoritative UpdateConversationDisplayProtocolIfNewer RCS@0 -> Text@0 = (%v, %v), want (true, nil)", updatedZero, err)
+	}
+	if updatedZeroRCS, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "RCS", 0); err != nil || !updatedZeroRCS {
+		t.Fatalf("authoritative UpdateConversationDisplayProtocolIfNewer Text@0 -> RCS@0 = (%v, %v), want (true, nil)", updatedZeroRCS, err)
+	}
+	if err := store.InferConversationDisplayProtocol("c-zero-guard", "Text", 0); err != nil {
+		t.Fatal(err)
+	}
+	zeroGuard, _ = store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" {
+		t.Fatalf("non-authoritative InferConversationDisplayProtocol(0) overwrote RCS@0: %+v", zeroGuard)
+	}
+	if updatedTS, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "RCS", 8000); err != nil || !updatedTS {
+		t.Fatalf("UpdateConversationDisplayProtocolIfNewer(8000) = (%v, %v), want (true, nil)", updatedTS, err)
+	}
+	if updatedZero, err := store.UpdateConversationDisplayProtocolIfNewer("c-zero-guard", "Text", 0); err != nil || updatedZero {
+		t.Fatalf("untimestamped UpdateConversationDisplayProtocolIfNewer(0) overwrote RCS@8000: (%v, %v)", updatedZero, err)
+	}
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "c-zero-guard",
+		Name:              "ZeroGuard",
+		LastMessageTS:     0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zeroGuard, _ = store.GetConversation("c-zero-guard")
+	if zeroGuard.DisplayProtocol != "RCS" || zeroGuard.DisplayProtocolTS != 8000 {
+		t.Fatalf("untimestamped ApplyConversationSnapshot clobbered RCS@8000: %+v", zeroGuard)
+	}
+}
+
+func TestMergeConversationIDsDisplayProtocolTS(t *testing.T) {
+	store := newTestStore(t)
+
+	// Target has higher host-clock LastMessageTS (5000) but older Text protocol (1000);
+	// source has newer RCS protocol (2000).
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:    "target",
+		Name:              "Target",
+		LastMessageTS:     5000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:    "source",
+		Name:              "Source",
+		LastMessageTS:     2000,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.MergeConversationIDs("source", "target"); err != nil {
+		t.Fatalf("MergeConversationIDs: %v", err)
+	}
+	merged, err := store.GetConversation("target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.DisplayProtocol != "RCS" || merged.DisplayProtocolTS != 2000 || merged.LastMessageTS != 5000 {
+		t.Fatalf("merged = %+v, want RCS@2000 LastMessageTS=5000", merged)
+	}
+
+	// Merge an older source Text (1500) into newer target RCS (2000) -> keeps RCS.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:    "older-source",
+		Name:              "Older",
+		LastMessageTS:     1500,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MergeConversationIDs("older-source", "target"); err != nil {
+		t.Fatalf("MergeConversationIDs(older): %v", err)
+	}
+	merged, _ = store.GetConversation("target")
+	if merged.DisplayProtocol != "RCS" || merged.DisplayProtocolTS != 2000 {
+		t.Fatalf("older source overwrote target protocol: %+v", merged)
+	}
+
+	// Merge an un-timestamped (DisplayProtocolTS=0) protocol with another thread's high
+	// LastMessageTS must not inflate DisplayProtocolTS to the other thread's LastMessageTS.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:    "zero-proto-source",
+		Name:              "ZeroProto",
+		LastMessageTS:     100,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID:  "blank-proto-target",
+		Name:            "BlankTarget",
+		LastMessageTS:   9000,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MergeConversationIDs("zero-proto-source", "blank-proto-target"); err != nil {
+		t.Fatalf("MergeConversationIDs(zero-proto): %v", err)
+	}
+	mergedZero, _ := store.GetConversation("blank-proto-target")
+	if mergedZero.DisplayProtocol != "RCS" || mergedZero.DisplayProtocolTS != 0 || mergedZero.LastMessageTS != 9000 {
+		t.Fatalf("zero-proto merge = %+v, want RCS@0 LastMessageTS=9000", mergedZero)
+	}
+}
+
+func TestApplyConversationSnapshotConcurrentNoTOCTOU(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.ApplyConversationSnapshot(&Conversation{
+		ConversationID:    "race-conv",
+		Name:              "Oliver",
+		LastMessageTS:     2000,
+		UnreadCount:       0,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	callerStale := &Conversation{
+		ConversationID:    "race-conv",
+		Name:              "Oliver",
+		LastMessageTS:     1000,
+		UnreadCount:       3,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "Text",
+		DisplayProtocolTS: 1000,
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 80)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				staleCopy := *callerStale
+				if err := store.ApplyConversationSnapshot(&staleCopy); err != nil {
+					errs <- err
+					return
+				}
+				if err := store.ApplyConversationSnapshot(&Conversation{
+					ConversationID: "race-conv",
+					Name:           "Oliver",
+					LastMessageTS:  1500,
+					SourcePlatform: "sms",
+				}); err != nil {
+					errs <- err
+					return
+				}
+				if err := store.InferConversationDisplayProtocol("race-conv", "Text", 1500); err != nil {
+					errs <- err
+					return
+				}
+				if err := store.MarkConversationRead("race-conv"); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent error: %v", err)
+	}
+
+	got, err := store.GetConversation("race-conv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 2000 {
+		t.Fatalf("concurrent stale snapshots clobbered RCS@2000: %+v", got)
+	}
+	if got.LastMessageTS != 2000 || got.UnreadCount != 0 {
+		t.Fatalf("concurrent stale snapshots regressed recency/unread: %+v", got)
+	}
+
+	// Verify caller input struct was not mutated by ApplyConversationSnapshot.
+	noMut := &Conversation{
+		ConversationID:  "race-conv",
+		Name:            "Oliver",
+		LastMessageTS:   500,
+		UnreadCount:     5,
+		SourcePlatform:  "sms",
+		DisplayProtocol: "text",
+	}
+	if err := store.ApplyConversationSnapshot(noMut); err != nil {
+		t.Fatal(err)
+	}
+	if noMut.LastMessageTS != 500 || noMut.UnreadCount != 5 || noMut.DisplayProtocol != "text" || noMut.DisplayProtocolTS != 0 {
+		t.Fatalf("ApplyConversationSnapshot mutated caller struct: %+v", noMut)
 	}
 }

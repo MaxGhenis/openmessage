@@ -43,20 +43,22 @@ func (s *Store) SetLogger(logger zerolog.Logger) {
 }
 
 type Conversation struct {
-	ConversationID     string
-	Name               string
-	IsGroup            bool
-	Participants       string // JSON array
-	LastMessageTS      int64
-	UnreadCount        int
-	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
-	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
-	LastMessagePreview string `json:"last_message_preview,omitempty"`
-	UnifiedID          string `json:"unified_id,omitempty"`
-	UnifiedName        string `json:"unified_name,omitempty"`
-	IsFavorite         bool   `json:"is_favorite,omitempty"`
-	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
-	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+	ConversationID           string
+	Name                     string
+	IsGroup                  bool
+	Participants             string // JSON array
+	LastMessageTS            int64
+	UnreadCount              int
+	SourcePlatform           string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
+	DisplayProtocol          string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
+	DisplayProtocolTS        int64  `json:"-"`                          // latest timestampMS that updated display_protocol
+	NonAuthoritativeProtocol bool   `json:"-"`                          // skip equal-timestamp overwrites on snapshot replay
+	LastMessagePreview       string `json:"last_message_preview,omitempty"`
+	UnifiedID                string `json:"unified_id,omitempty"`
+	UnifiedName              string `json:"unified_name,omitempty"`
+	IsFavorite               bool   `json:"is_favorite,omitempty"`
+	NotificationMode         string `json:"notification_mode,omitempty"` // all, mentions, muted
+	Tab                      string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
 }
 
 type Message struct {
@@ -661,6 +663,7 @@ func (s *Store) migrate() error {
 		"ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN source_platform TEXT NOT NULL DEFAULT 'sms'",
 		"ALTER TABLE conversations ADD COLUMN display_protocol TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE conversations ADD COLUMN display_protocol_ts INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN notification_mode TEXT NOT NULL DEFAULT 'all'",
 		"ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",

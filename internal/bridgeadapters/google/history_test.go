@@ -415,8 +415,8 @@ func TestHistoryConversationAppendsHistoryConversationFrame(t *testing.T) {
 	if len(live) != 1 || live[0].Codec != ingest.GoogleCodec {
 		t.Fatalf("live conversation records = %+v, want one google.protobuf frame", live)
 	}
-	if live[0].DedupeKey != historyTeeKey(t, "conv", "listed-conversation", conversation) || live[0].DedupeKey == record.DedupeKey {
-		t.Fatalf("live conversation key %q, history key %q: want the live conv: key, distinct from the history key", live[0].DedupeKey, record.DedupeKey)
+	if live[0].DedupeKey != "" || live[0].DedupeKey == record.DedupeKey {
+		t.Fatalf("live conversation key %q, history key %q: want empty live key (own durable inbox row), distinct from history key", live[0].DedupeKey, record.DedupeKey)
 	}
 	// Codec and key namespace differ: the conversation envelope is the same bytes.
 	if !bytes.Equal(live[0].Payload, record.Payload) {

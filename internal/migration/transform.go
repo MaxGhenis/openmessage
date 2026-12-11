@@ -698,12 +698,21 @@ func writeConversations(target *sqlite.Store, state *transformState) error {
 			}
 			archivedAt = &value
 		}
+		metadataJSON := "{}"
+		if merged, changed := sqlite.MergeConversationDisplayProtocolMetadata(
+			metadataJSON,
+			plan.Legacy.DisplayProtocol,
+			plan.Legacy.DisplayProtocolTS,
+			true,
+		); changed {
+			metadataJSON = merged
+		}
 		if err := target.UpsertConversation(sqlite.Conversation{
 			ConversationID: plan.V2ID, AccountID: plan.Account.AccountID,
 			RemoteConversationID: v2keys.NormalizeRemoteConversationID(plan.Account.Platform, plan.Legacy.ID),
 			Kind:                 kind, Title: plan.Legacy.Name, NotificationMode: notification,
 			IsFavorite: plan.Legacy.IsFavorite, ArchivedAtMS: archivedAt,
-			LastMessageAtMS: lastMessageAt, MetadataJSON: "{}",
+			LastMessageAtMS: lastMessageAt, MetadataJSON: metadataJSON,
 			CreatedAtMS: createdAt, UpdatedAtMS: maxInt64(createdAt, lastMessageAt),
 		}); err != nil {
 			return fmt.Errorf("upsert conversation %q: %w", legacyID, err)

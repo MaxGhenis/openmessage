@@ -7,6 +7,7 @@ import (
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
+	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/db"
 )
 
@@ -37,6 +38,9 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 		if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
 			return conv, nil, fmt.Errorf("persist sent message: %w", err)
 		}
+		if refreshed, err := a.Store.GetConversation(conversationID); err == nil && refreshed != nil {
+			conv = refreshed
+		}
 		return conv, msg, nil
 	case "signal":
 		msg, err := sendSignalConversationText(a, conversationID, body, "")
@@ -45,6 +49,9 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 		}
 		if err := a.Store.RecordOutgoingMessage(msg, ""); err != nil {
 			return conv, nil, fmt.Errorf("persist sent message: %w", err)
+		}
+		if refreshed, err := a.Store.GetConversation(conversationID); err == nil && refreshed != nil {
+			conv = refreshed
 		}
 		return conv, msg, nil
 	case "sms":
@@ -58,6 +65,7 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 		if gmConv == nil {
 			return conv, nil, fmt.Errorf("get Google conversation: no conversation returned")
 		}
+		client.SyncConversationDisplayProtocol(a.Store, a.Logger, gmConv)
 		myParticipantID, simPayload := ExtractSIMAndParticipant(gmConv)
 		dispatch, resp, err := DispatchGoogleWithTmpAlias(a.Store, a.Logger, conversationID, "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := BuildSendPayloadWithTmpID(conversationID, body, "", myParticipantID, simPayload, wireTmpID)
@@ -93,6 +101,9 @@ func (a *App) SendTextToConversation(conversationID, body string) (*db.Conversat
 			} else {
 				msg.MessageID = resolvedID
 			}
+		}
+		if refreshed, err := a.Store.GetConversation(conversationID); err == nil && refreshed != nil {
+			conv = refreshed
 		}
 		return conv, msg, nil
 	default:

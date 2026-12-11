@@ -624,13 +624,30 @@ func (r *run) handleEvent(evt any) {
 	}
 	if eventMakesReady(evt) {
 		r.readyOnce.Do(func() {
+			if isGapRecoveryEvent(evt) {
+				r.generation.MarkInitialGapReady()
+			}
 			if r.generation.Ready() {
 				close(r.ready)
 			}
 		})
 	}
 
-	r.teeIngress(evt, eventAt)
+	// Bump the live conversation sequence and tee live conversation snapshots
+	// atomically with respect to reconcile's authoritative tie-breaking writes,
+	// so a live update arriving after reconcile's initial fetch cannot be
+	// overwritten by the older listing in either store.
+	recordLiveAndTee := func() {
+		if r.generation != nil && r.generation.Handler != nil {
+			r.generation.Handler.RecordLiveConversations(evt)
+		}
+		r.teeIngress(evt, eventAt)
+	}
+	if r.adapter != nil && r.adapter.host != nil && isLiveConversationEvent(evt) {
+		r.adapter.host.WithLiveConversationApply(recordLiveAndTee)
+	} else {
+		recordLiveAndTee()
+	}
 	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {
 		if failure.Class == bridge.FailureCredentialsExpired ||
@@ -638,6 +655,15 @@ func (r *run) handleEvent(evt any) {
 			r.applyFailureStatus(failure)
 		}
 		r.requestFinish(failure)
+	}
+}
+
+func isLiveConversationEvent(rawEvt any) bool {
+	switch rawEvt.(type) {
+	case *gmproto.Conversation, *events.ClientReady:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -668,6 +694,22 @@ func (r *run) teeIngress(evt any, receivedAt time.Time) {
 		record, err = ingest.GoogleConversationRecord(r.request.AccountID, r.request.Generation, event, receivedAt)
 		if err == nil {
 			err = r.sink.AppendIngress(context.Background(), record)
+		}
+	case *events.ClientReady:
+		for _, conv := range event.Conversations {
+			if conv == nil {
+				continue
+			}
+			record, recErr := ingest.GoogleConversationRecord(r.request.AccountID, r.request.Generation, conv, receivedAt)
+			if recErr != nil {
+				if err == nil {
+					err = recErr
+				}
+				continue
+			}
+			if appendErr := r.sink.AppendIngress(context.Background(), record); appendErr != nil && err == nil {
+				err = appendErr
+			}
 		}
 	case *gmproto.TypingData:
 		number := event.GetUser().GetNumber()
@@ -710,6 +752,20 @@ func (r *run) recordIngressError(evt any, err error) {
 func (r *run) AppendHistoryConversation(ctx context.Context, conversation *gmproto.Conversation) error {
 	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
 		return ingest.GoogleHistoryConversationRecord(
+			r.request.AccountID,
+			r.request.Generation,
+			conversation,
+			receivedAt,
+		)
+	})
+}
+
+// AppendReconciledConversation commits one fresh connect/reconcile
+// conversation listing on the history codec with authoritative equal-timestamp
+// display_protocol resolution.
+func (r *run) AppendReconciledConversation(ctx context.Context, conversation *gmproto.Conversation) error {
+	return r.appendHistory(ctx, func(receivedAt time.Time) (bridge.RawIngressRecord, error) {
+		return ingest.GoogleAuthoritativeHistoryConversationRecord(
 			r.request.AccountID,
 			r.request.Generation,
 			conversation,
@@ -842,6 +898,15 @@ func eventMakesReady(evt any) bool {
 	case *events.ListenRecovered, *events.PhoneNotResponding,
 		*events.PhoneRespondingAgain, *events.NoDataReceived,
 		*libgm.WrappedMessage, *gmproto.Conversation, *gmproto.TypingData:
+		return true
+	default:
+		return false
+	}
+}
+
+func isGapRecoveryEvent(evt any) bool {
+	switch evt.(type) {
+	case *events.ListenRecovered, *events.PhoneRespondingAgain:
 		return true
 	default:
 		return false

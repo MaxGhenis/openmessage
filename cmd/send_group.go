@@ -9,6 +9,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 )
 
 func RunSendGroup(logger zerolog.Logger, phones []string, message string) error {
@@ -45,6 +46,7 @@ func runLegacySendGroup(logger zerolog.Logger, phones []string, message string) 
 	if conv == nil {
 		return fmt.Errorf("no conversation returned")
 	}
+	client.SyncConversationDisplayProtocol(a.Store, logger, conv)
 
 	payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, app.NewGoogleWireTmpID())
 	_, err = cli.GM.SendMessage(context.Background(), payload)

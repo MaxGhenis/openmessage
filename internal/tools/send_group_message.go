@@ -160,6 +160,9 @@ func sendGroupMessageHandler(a *app.App, v2Options ...*V2Dependencies) server.To
 		if !conv.GetIsGroupChat() {
 			return errorResult("Google Messages returned a direct conversation instead of a group"), nil
 		}
+		if err := upsertGoogleConversation(a, conv); err != nil {
+			return errorResult(fmt.Sprintf("failed to persist conversation: %v", err)), nil
+		}
 
 		dispatch, resp, err := app.DispatchGoogleWithTmpAlias(a.Store, a.Logger, conv.GetConversationID(), "", func(wireTmpID string) (*gmproto.SendMessageResponse, error) {
 			payload := app.BuildSendPayloadWithTmpID(conv.GetConversationID(), message, "", "", nil, wireTmpID)

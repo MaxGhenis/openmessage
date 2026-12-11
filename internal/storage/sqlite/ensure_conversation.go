@@ -29,6 +29,8 @@ type SeedConversationRequest struct {
 	RequireVerifiedPeers bool
 	RosterIncomplete     bool
 	Identities           []Identity
+	DisplayProtocol      string
+	DisplayProtocolTS    int64
 	MintConversationID   func(salt int) string
 }
 
@@ -140,6 +142,11 @@ func (s *Store) EnsureSeededConversation(
 					return Conversation{}, err
 				}
 			}
+			if updated, protoErr := applySeedDisplayProtocolTx(ctx, tx, existing, req); protoErr != nil {
+				return Conversation{}, protoErr
+			} else {
+				existing = updated
+			}
 			if err := tx.Commit(); err != nil {
 				return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
 			}
@@ -156,6 +163,11 @@ func (s *Store) EnsureSeededConversation(
 			if err := insertConversationParticipantIfAbsentTx(ctx, tx, accountID, existing.ConversationID, identity); err != nil {
 				return Conversation{}, err
 			}
+		}
+		if updated, protoErr := applySeedDisplayProtocolTx(ctx, tx, existing, req); protoErr != nil {
+			return Conversation{}, protoErr
+		} else {
+			existing = updated
 		}
 		if err := tx.Commit(); err != nil {
 			return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
@@ -182,6 +194,11 @@ func (s *Store) EnsureSeededConversation(
 			rebound, loadErr := getConversationTx(ctx, tx, matched.ConversationID)
 			if loadErr != nil {
 				return Conversation{}, loadErr
+			}
+			if updated, protoErr := applySeedDisplayProtocolTx(ctx, tx, rebound, req); protoErr != nil {
+				return Conversation{}, protoErr
+			} else {
+				rebound = updated
 			}
 			if err := tx.Commit(); err != nil {
 				return Conversation{}, fmt.Errorf("ensure seeded conversation %q: commit: %w", remoteID, err)
@@ -562,6 +579,15 @@ func createSeededConversationTx(
 	if err != nil {
 		return Conversation{}, err
 	}
+	metadataJSON := "{}"
+	if merged, changed := MergeConversationDisplayProtocolMetadata(
+		"{}",
+		req.DisplayProtocol,
+		req.DisplayProtocolTS,
+		true,
+	); changed {
+		metadataJSON = merged
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO conversations (
 			conversation_id,
@@ -577,7 +603,7 @@ func createSeededConversationTx(
 			metadata_json,
 			created_at_ms,
 			updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, NULL, ?, 0, NULL, 0, '{}', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, NULL, ?, 0, NULL, 0, ?, ?, ?)
 	`,
 		conversationID,
 		accountID,
@@ -585,6 +611,7 @@ func createSeededConversationTx(
 		req.Kind,
 		strings.TrimSpace(req.Title),
 		NotificationModeAll,
+		metadataJSON,
 		nowMS,
 		nowMS,
 	)
@@ -597,6 +624,29 @@ func createSeededConversationTx(
 		}
 	}
 	return getConversationTx(ctx, tx, conversationID)
+}
+
+func applySeedDisplayProtocolTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	conversation Conversation,
+	req SeedConversationRequest,
+) (Conversation, error) {
+	if NormalizeDisplayProtocol(req.DisplayProtocol) == "" {
+		return conversation, nil
+	}
+	changed, _, err := applyConversationDisplayProtocolTx(
+		ctx,
+		tx,
+		conversation.ConversationID,
+		req.DisplayProtocol,
+		req.DisplayProtocolTS,
+		true,
+	)
+	if err != nil || !changed {
+		return conversation, err
+	}
+	return getConversationTx(ctx, tx, conversation.ConversationID)
 }
 
 func insertConversationParticipantIfAbsentTx(

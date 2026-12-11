@@ -47,9 +47,12 @@ type CounterSnapshot struct {
 	// Appended/Deduped; HistoryImported counts messages a history frame
 	// inserted; HistoryExisting counts history messages skipped because v2
 	// already held them; HistoryConversations counts conversations a history
-	// snapshot created; HistorySkipped counts history snapshots and messages
-	// v2 could only have placed by moving a thread binding (or whose snapshot
-	// was unusable), which history never does.
+	// snapshot created; HistorySkipped counts skipped history snapshots and
+	// messages v2 could only have placed by moving a thread binding (or whose
+	// snapshot was unusable), which history never does. Deferred protocol-only
+	// skips do not increment HistorySkipped on their own (for example, a history
+	// frame whose zero-peer snapshot deferred its protocol update and whose
+	// contradicting message fails increments HistorySkipped once for the message).
 	HistoryAppended      uint64 `json:"history_appended"`
 	HistoryDeduped       uint64 `json:"history_deduped"`
 	HistoryImported      uint64 `json:"history_imported"`

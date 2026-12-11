@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/app"
+	"github.com/maxghenis/openmessage/internal/client"
 )
 
 var (
@@ -108,6 +109,7 @@ func reactToMessageHandler(a *app.App, configured ...Options) server.ToolHandler
 				a.HandleGoogleAuthExpiredError(err)
 				return errorResult(fmt.Sprintf("get conversation: %v", err)), nil
 			}
+			client.SyncConversationDisplayProtocol(a.Store, a.Logger, gmConv)
 			_, simPayload := app.ExtractSIMAndParticipant(gmConv)
 			payload := app.BuildReactionPayload(messageID, emoji, action, simPayload)
 			resp, err := sendGoogleReaction(a, payload)

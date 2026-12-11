@@ -28,22 +28,24 @@ type OnSessionInvalid func()
 type OnConnectionLost func()
 
 type EventHandler struct {
-	Store                    *db.Store
-	Logger                   zerolog.Logger
-	SessionPath              string
-	Client                   *Client
-	Now                      func() time.Time
-	PersistCookiesEvery      time.Duration
-	OnConversationsChange    func()
-	OnSessionInvalid         OnSessionInvalid
-	OnConnectionLost         OnConnectionLost
-	OnIncomingMessage        func(*db.Message)
-	OnPendingMedia           func(conversationID, messageID string)
-	OnMessagesChange         func(string)
-	OnRealtimeGapRecovered   func(string)
-	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
-	OnPhoneRespondingChange  func(bool)
+	Store                     *db.Store
+	Logger                    zerolog.Logger
+	SessionPath               string
+	Client                    *Client
+	Now                       func() time.Time
+	PersistCookiesEvery       time.Duration
+	OnConversationsChange     func()
+	OnSessionInvalid          OnSessionInvalid
+	OnConnectionLost          OnConnectionLost
+	OnIncomingMessage         func(*db.Message)
+	OnPendingMedia            func(conversationID, messageID string)
+	OnMessagesChange          func(string)
+	OnRealtimeGapRecovered    func(string)
+	OnTypingChange            func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleAvatarCandidates  func([]db.ContactAvatarCandidate)
+	OnPhoneRespondingChange   func(bool)
+	OnLiveConversation        func(convID string, protocolTS int64)
+	WithLiveConversationWrite func(func())
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -129,6 +131,64 @@ func (h *EventHandler) Handle(rawEvt any) {
 	}
 }
 
+// RecordLiveConversations notifies OnLiveConversation for any live
+// conversation update before ingest teeing or legacy storage runs. Status-only
+// and message events, as well as snapshots without a display protocol, are
+// excluded because they never win equal-timestamp ties and must not strip a
+// concurrent listing's authority.
+func (h *EventHandler) RecordLiveConversations(rawEvt any) {
+	if h == nil || h.OnLiveConversation == nil {
+		return
+	}
+	switch evt := rawEvt.(type) {
+	case *gmproto.Conversation:
+		if convID, protocolTS, ok := liveConversationProtocol(evt); ok {
+			h.OnLiveConversation(convID, protocolTS)
+		}
+	case *events.ClientReady:
+		if evt != nil {
+			for _, conv := range evt.Conversations {
+				if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
+					h.OnLiveConversation(convID, protocolTS)
+				}
+			}
+		}
+	}
+}
+
+func (h *EventHandler) withLiveConversationWrite(fn func()) {
+	if h != nil && h.WithLiveConversationWrite != nil {
+		h.WithLiveConversationWrite(fn)
+		return
+	}
+	fn()
+}
+
+func liveConversationID(conv *gmproto.Conversation) string {
+	if conv == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(conv.GetConversationID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
+}
+
+func liveConversationProtocol(conv *gmproto.Conversation) (string, int64, bool) {
+	if conv == nil {
+		return "", 0, false
+	}
+	convID := liveConversationID(conv)
+	if convID == "" || ConversationDisplayProtocol(conv.GetType()) == "" {
+		return "", 0, false
+	}
+	ts := conv.GetLastMessageTimestamp() / 1000
+	if ts < 0 {
+		ts = 0
+	}
+	return convID, ts, true
+}
+
 func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	h.Logger.Info().
 		Str("session_id", evt.SessionID).
@@ -137,10 +197,12 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
 	}
-
-	for _, conv := range evt.Conversations {
-		h.storeConversation(conv)
-	}
+	h.withLiveConversationWrite(func() {
+		h.RecordLiveConversations(evt)
+		for _, conv := range evt.Conversations {
+			h.storeConversation(conv)
+		}
+	})
 	if len(evt.Conversations) > 0 && h.OnConversationsChange != nil {
 		h.OnConversationsChange()
 	}
@@ -193,8 +255,16 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 
 	// Drop completed contentless stubs (e.g. an empty message that group
 	// activity leaks into a 1:1 thread). They would render as "Empty message"
-	// and wrongly surface the conversation in recents.
+	// and wrongly surface the conversation in recents. Only tombstone stubs
+	// carry standalone thread-level protocol transitions here; non-tombstone
+	// stubs are skipped without inferring protocol (matching main) so a leaked
+	// or phone-swapped stub cannot relabel an unrelated thread.
 	if db.IsEmptyStubMessage(dbMsg) {
+		if IsTombstoneStatus(dbMsg.Status) {
+			if inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg) && h.OnConversationsChange != nil {
+				h.OnConversationsChange()
+			}
+		}
 		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Skipped empty stub message")
 		return
 	}
@@ -203,6 +273,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		h.Logger.Error().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to store message")
 		return
 	}
+	_ = inferDisplayProtocolFromMessageChanged(h.Store, h.Logger, msg, dbMsg)
 
 	h.Logger.Debug().
 		Str("msg_id", dbMsg.MessageID).
@@ -210,7 +281,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 		Bool("is_old", evt.IsOld).
 		Msg("Stored message")
 
-	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil {
+	if !dbMsg.IsFromMe && !evt.IsOld && h.OnIncomingMessage != nil && !isContentlessTombstoneMessage(dbMsg) {
 		h.OnIncomingMessage(dbMsg)
 	}
 	if !dbMsg.IsFromMe && !evt.IsOld && h.OnPhoneRespondingChange != nil {
@@ -252,7 +323,16 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 }
 
 func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
-	if !h.storeConversation(conv) {
+	var stored bool
+	h.withLiveConversationWrite(func() {
+		if h.OnLiveConversation != nil && conv != nil {
+			if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
+				h.OnLiveConversation(convID, protocolTS)
+			}
+		}
+		stored = h.storeConversation(conv)
+	})
+	if !stored {
 		return
 	}
 	if h.OnConversationsChange != nil {
@@ -260,7 +340,100 @@ func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
 	}
 }
 
-func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+// ConversationDisplayProtocol maps a Google Messages conversation type to the
+// stored display_protocol label ("RCS", "Text", or "" when unknown).
+func ConversationDisplayProtocol(convType gmproto.ConversationType) string {
+	switch convType {
+	case gmproto.ConversationType_RCS:
+		return "RCS"
+	case gmproto.ConversationType_SMS:
+		return "Text"
+	default:
+		return ""
+	}
+}
+
+// SyncConversationDisplayProtocol persists a Google Messages conversation's
+// authoritative display protocol when the conversation snapshot includes one,
+// reporting whether stored protocol state changed.
+func SyncConversationDisplayProtocol(store *db.Store, logger zerolog.Logger, conv *gmproto.Conversation) bool {
+	if store == nil || conv == nil {
+		return false
+	}
+	convID := strings.TrimSpace(conv.GetConversationID())
+	protocol := ConversationDisplayProtocol(conv.GetType())
+	if convID == "" || protocol == "" {
+		return false
+	}
+	updated, err := store.UpdateConversationDisplayProtocolIfNewer(convID, protocol, conv.GetLastMessageTimestamp()/1000)
+	if err != nil {
+		logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to sync conversation display protocol")
+		return false
+	}
+	return updated
+}
+
+// InferDisplayProtocolFromMessage infers RCS/Text from a message's status string
+// or protobuf Type (for example msg.GetType() == 4 when status is generic).
+func InferDisplayProtocolFromMessage(store *db.Store, logger zerolog.Logger, msg *gmproto.Message, dbMsg *db.Message) {
+	inferDisplayProtocolFromMessageChanged(store, logger, msg, dbMsg)
+}
+
+func inferDisplayProtocolFromMessageChanged(store *db.Store, logger zerolog.Logger, msg *gmproto.Message, dbMsg *db.Message) bool {
+	if store == nil || msg == nil || dbMsg == nil {
+		return false
+	}
+	convID := strings.TrimSpace(dbMsg.ConversationID)
+	if convID == "" {
+		return false
+	}
+	protocol := MessageDisplayProtocol(msg, dbMsg.Status)
+	if protocol == "" {
+		return false
+	}
+	updated, err := store.InferConversationDisplayProtocolChanged(convID, protocol, dbMsg.TimestampMS)
+	if err != nil {
+		logger.Warn().Err(err).Str("conv_id", convID).Msg("Failed to infer RCS display protocol from message type")
+		return false
+	}
+	return updated
+}
+
+// MessageDisplayProtocol extracts display_protocol evidence ("RCS", "Text", or "")
+// from a Google Messages message's status string and protobuf Type.
+func MessageDisplayProtocol(msg *gmproto.Message, status string) string {
+	if protocol := db.DisplayProtocolFromStatus(status); protocol != "" {
+		return protocol
+	}
+	if msg != nil && msg.GetType() == 4 && !strings.Contains(strings.ToUpper(status), "RECIPIENT_LOST_RCS") {
+		return "RCS"
+	}
+	return ""
+}
+
+// IsTombstoneStatus reports whether a Google Messages message status names a
+// system/protocol tombstone rather than a delivery/read status on an existing message.
+func IsTombstoneStatus(status string) bool {
+	status = strings.ToUpper(strings.TrimSpace(status))
+	return strings.HasPrefix(status, "TOMBSTONE") || strings.HasPrefix(status, "MESSAGE_STATUS_TOMBSTONE")
+}
+
+func isContentlessTombstoneMessage(m *db.Message) bool {
+	if m == nil {
+		return false
+	}
+	if strings.TrimSpace(m.Body) != "" || strings.TrimSpace(m.MediaID) != "" || strings.TrimSpace(m.Reactions) != "" {
+		return false
+	}
+	return IsTombstoneStatus(m.Status)
+}
+
+// BuildConversationSnapshot converts a Google Messages protobuf conversation
+// into a store snapshot and avatar candidates while preserving display protocol.
+func BuildConversationSnapshot(conv *gmproto.Conversation, avatarSource string) (*db.Conversation, []db.ContactAvatarCandidate) {
+	if conv == nil {
+		return nil, nil
+	}
 	participantsJSON := "[]"
 	var avatarCandidates []db.ContactAvatarCandidate
 	if ps := conv.GetParticipants(); len(ps) > 0 {
@@ -271,7 +444,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 			ID        string `json:"id,omitempty"` // participant ID, used to resolve reaction actors to names
 			ContactID string `json:"contact_id,omitempty"`
 		}
-		var infos []pInfo
+		infos := make([]pInfo, 0, len(ps))
 		for _, p := range ps {
 			info := pInfo{
 				Name:      p.GetFullName(),
@@ -292,7 +465,7 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 					ContactID:      info.ContactID,
 					PhoneNumber:    info.Number,
 					DisplayName:    info.Name,
-					Source:         "live",
+					Source:         avatarSource,
 				})
 			}
 			infos = append(infos, info)
@@ -306,14 +479,30 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 	if conv.GetUnread() {
 		unread = 1
 	}
+	lastTS := conv.GetLastMessageTimestamp() / 1000 // microseconds to milliseconds
+	displayProtocol := ConversationDisplayProtocol(conv.GetType())
+	var displayProtocolTS int64
+	if displayProtocol != "" {
+		displayProtocolTS = lastTS
+	}
 
-	dbConv := &db.Conversation{
-		ConversationID: conv.GetConversationID(),
-		Name:           conv.GetName(),
-		IsGroup:        conv.GetIsGroupChat(),
-		Participants:   participantsJSON,
-		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
-		UnreadCount:    unread,
+	return &db.Conversation{
+		ConversationID:    conv.GetConversationID(),
+		Name:              conv.GetName(),
+		IsGroup:           conv.GetIsGroupChat(),
+		Participants:      participantsJSON,
+		LastMessageTS:     lastTS,
+		UnreadCount:       unread,
+		SourcePlatform:    "sms",
+		DisplayProtocol:   displayProtocol,
+		DisplayProtocolTS: displayProtocolTS,
+	}, avatarCandidates
+}
+
+func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
+	dbConv, avatarCandidates := BuildConversationSnapshot(conv, "live")
+	if dbConv == nil {
+		return false
 	}
 
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {

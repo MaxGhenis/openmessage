@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2100,5 +2101,587 @@ func TestConcurrentStoreMessageAndEventHandlerAtomicExistence(t *testing.T) {
 		if row, err := store.GetMessageByID(tmpID); err != nil || row == nil {
 			t.Fatalf("iter %d: pending %s falsely deleted (row=%+v err=%v)", i, tmpID, row, err)
 		}
+	}
+}
+
+func TestBackfillPopulatesDisplayProtocolFromConversationAndMessages(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-rcs",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation RCS: %v", err)
+	}
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-sms",
+		Name:                 "Bank",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation SMS: %v", err)
+	}
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-unknown",
+		Name:                 "Unknown",
+		Type:                 gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("storeConversation Unknown: %v", err)
+	}
+
+	// Historical SMS tombstone must not clobber conv-rcs's RCS display protocol.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-old-tombstone",
+		ConversationID: "conv-rcs",
+		Timestamp:      1000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_TOMBSTONE_ONE_ON_ONE_SMS_CREATED},
+	})
+	// Unknown conversation gets RCS inferred from Type 4 message.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-type4",
+		ConversationID: "conv-unknown",
+		Timestamp:      5000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "rcs body"},
+			},
+		}},
+	})
+	// Older Type 4 message must not overwrite conv-sms's Text protocol.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "m-old-type4",
+		ConversationID: "conv-sms",
+		Timestamp:      1000 * 1000,
+		Type:           4,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "old rcs body"},
+			},
+		}},
+	})
+
+	want := map[string]string{
+		"conv-rcs":     "RCS",
+		"conv-sms":     "Text",
+		"conv-unknown": "RCS",
+	}
+	for id, wantProtocol := range want {
+		conv, err := store.GetConversation(id)
+		if err != nil {
+			t.Fatalf("GetConversation(%s): %v", id, err)
+		}
+		if conv.DisplayProtocol != wantProtocol {
+			t.Errorf("%s display_protocol = %q, want %q", id, conv.DisplayProtocol, wantProtocol)
+		}
+	}
+}
+
+func TestBackfillInfersRCSFromEmptyStubAndOutgoingDisplayedWithoutInsertingStub(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	for _, tc := range []struct {
+		id       string
+		convType gmproto.ConversationType
+	}{
+		{"conv-stub-tomb", gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE},
+		{"conv-stub-disp", gmproto.ConversationType_SMS},
+		{"conv-sms-indisp", gmproto.ConversationType_SMS},
+	} {
+		if err := a.storeConversation(&gmproto.Conversation{
+			ConversationID:       tc.id,
+			Name:                 tc.id,
+			Type:                 tc.convType,
+			LastMessageTimestamp: 2000 * 1000,
+		}); err != nil {
+			t.Fatalf("storeConversation(%s): %v", tc.id, err)
+		}
+	}
+
+	// Empty MESSAGE_STATUS_TOMBSTONE_* updates protocol without storing stub row.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-tomb-rcs",
+		ConversationID: "conv-stub-tomb",
+		Timestamp:      3000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_RCS_NORM_PARTICIPANT_UPGRADED},
+	})
+	if msgs, err := store.GetMessagesByConversation("conv-stub-tomb", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("conv-stub-tomb messages = (%+v, %v), want 0", msgs, err)
+	}
+	convTomb, _ := store.GetConversation("conv-stub-tomb")
+	if convTomb.DisplayProtocol != "RCS" {
+		t.Fatalf("conv-stub-tomb display_protocol = %q, want RCS", convTomb.DisplayProtocol)
+	}
+
+	// Contentless non-tombstone OUTGOING_DISPLAYED stub is skipped without
+	// relabeling the thread or storing a stub row.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-out-disp-empty",
+		ConversationID: "conv-stub-disp",
+		Timestamp:      4000 * 1000,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+		SenderParticipant: &gmproto.Participant{
+			IsMe: true,
+		},
+	})
+	if msgs, err := store.GetMessagesByConversation("conv-stub-disp", 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("conv-stub-disp messages = (%+v, %v), want 0", msgs, err)
+	}
+	convDisp, _ := store.GetConversation("conv-stub-disp")
+	if convDisp.DisplayProtocol != "Text" {
+		t.Fatalf("conv-stub-disp display_protocol = %q, want Text", convDisp.DisplayProtocol)
+	}
+
+	// Newer Type=1 INCOMING_DISPLAYED must keep SMS/Text rather than marking RCS.
+	a.storeMessage(&gmproto.Message{
+		MessageID:      "bf-in-disp-sms",
+		ConversationID: "conv-sms-indisp",
+		Timestamp:      4500 * 1000,
+		Type:           1,
+		MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_DISPLAYED},
+		MessageInfo: []*gmproto.MessageInfo{{
+			Data: &gmproto.MessageInfo_MessageContent{
+				MessageContent: &gmproto.MessageContent{Content: "sms"},
+			},
+		}},
+	})
+	convInDisp, _ := store.GetConversation("conv-sms-indisp")
+	if convInDisp.DisplayProtocol != "Text" {
+		t.Fatalf("conv-sms-indisp display_protocol = %q, want Text", convInDisp.DisplayProtocol)
+	}
+}
+
+func TestBackfillReplayDoesNotDowngradeLiveProtocolOnTimestampTie(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	a := &App{
+		Store:  store,
+		Logger: zerolog.Nop(),
+	}
+
+	// Live snapshot sets RCS@5000 before a delayed SMS backfill snapshot at the
+	// same LastMessageTimestamp arrives.
+	if err := store.ApplyConversationSnapshot(&db.Conversation{
+		ConversationID:    "conv-tie",
+		Name:              "Oliver",
+		SourcePlatform:    "sms",
+		DisplayProtocol:   "RCS",
+		DisplayProtocolTS: 5000,
+		LastMessageTS:     5000,
+	}); err != nil {
+		t.Fatalf("live ApplyConversationSnapshot: %v", err)
+	}
+
+	if err := a.storeConversation(&gmproto.Conversation{
+		ConversationID:       "conv-tie",
+		Name:                 "Oliver",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+	}); err != nil {
+		t.Fatalf("backfill storeConversation: %v", err)
+	}
+
+	got, err := store.GetConversation("conv-tie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 5000 {
+		t.Fatalf("backfill tie overwrote live RCS: %+v", got)
+	}
+}
+
+type blockingListGMClient struct {
+	*mockGMClient
+	onList func() (*gmproto.ListConversationsResponse, error)
+}
+
+func (c *blockingListGMClient) ListConversationsWithCursor(count int, folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor) (*gmproto.ListConversationsResponse, error) {
+	if c.onList != nil {
+		return c.onList()
+	}
+	return c.mockGMClient.ListConversationsWithCursor(count, folder, cursor)
+}
+
+func TestStartRecentReconcileRetriesQueuedRequestWhenPriorRunAborts(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	gen1Started := make(chan struct{})
+	releaseGen1 := make(chan struct{})
+	gen1Client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			close(gen1Started)
+			<-releaseGen1
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{
+					ConversationID:       "stale-gen1",
+					Name:                 "Stale",
+					Type:                 gmproto.ConversationType_SMS,
+					LastMessageTimestamp: 1000 * 1000,
+				}},
+			}, nil
+		},
+	}
+
+	gen2Done := make(chan struct{})
+	gen2Client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{
+			conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+				gmproto.ListConversationsRequest_INBOX: {{
+					{
+						ConversationID:       "fresh-gen2",
+						Name:                 "Fresh",
+						Type:                 gmproto.ConversationType_RCS,
+						LastMessageTimestamp: 2000 * 1000,
+					},
+				}},
+			},
+		},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			defer close(gen2Done)
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{
+					ConversationID:       "fresh-gen2",
+					Name:                 "Fresh",
+					Type:                 gmproto.ConversationType_RCS,
+					LastMessageTimestamp: 2000 * 1000,
+				}},
+			}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: gen1Client,
+	}
+
+	if !a.StartRecentReconcile("gen1") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-gen1Started
+
+	// Swap client to generation 2 while generation 1's reconcile is blocked
+	// on the phone, then request a reconnect reconcile.
+	a.gmClient = gen2Client
+	if a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("concurrent StartRecentReconcile() = true, want false while queued")
+	}
+
+	// Unblock generation 1; it aborts on !catchUp.stillCurrent() and must
+	// automatically run the queued generation 2 reconcile.
+	close(releaseGen1)
+
+	select {
+	case <-gen2Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued generation 2 reconcile to run")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		conv, err := store.GetConversation("fresh-gen2")
+		if err == nil && conv.DisplayProtocol == "RCS" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fresh-gen2 not reconciled after queued retry: (%+v, %v)", conv, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := store.GetConversation("stale-gen1"); err == nil {
+		t.Fatal("aborted generation 1 conversation unexpectedly stored")
+	}
+}
+
+func TestStartRecentReconcileQueuesSameClientGapAndMergesInitialListenRecovered(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Part 1: A second gap request on the same client while a pass is active
+	// must queue and run afterward.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+
+	if !a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-started
+
+	if a.StartRecentReconcile("listen_recovered") {
+		t.Fatal("second StartRecentReconcile() while running = true, want false")
+	}
+	a.reconcileMu.Lock()
+	queued := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if !queued {
+		t.Fatal("reconcilePending = false while second gap queued, want true")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for queued reconcile to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("ListConversationsWithCursor calls after same-client second gap = %d, want 2", got)
+	}
+	a.reconcileMu.Lock()
+	pendingAfter := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if pendingAfter {
+		t.Fatal("reconcilePending = true after passes finished, want false")
+	}
+
+	// Part 2: Merging the two calls from one ListenRecovered event (both
+	// handler-first after completion and observer-first while running).
+	for _, tc := range []struct {
+		name         string
+		handlerFirst bool
+	}{
+		{name: "handler_finishes_before_observer", handlerFirst: true},
+		{name: "observer_before_handler", handlerFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			passStarted := make(chan struct{})
+			passRelease := make(chan struct{})
+			c := &blockingListGMClient{
+				mockGMClient: &mockGMClient{},
+				onList: func() (*gmproto.ListConversationsResponse, error) {
+					if calls.Add(1) == 1 {
+						close(passStarted)
+						<-passRelease
+					}
+					return &gmproto.ListConversationsResponse{}, nil
+				},
+			}
+			app := &App{
+				Store:    store,
+				Logger:   zerolog.Nop(),
+				gmClient: c,
+			}
+			gen := app.BeginGoogleGeneration(nil)
+			gen.MarkInitialGapReady()
+
+			if tc.handlerFirst {
+				close(passRelease)
+				gen.Handler.OnRealtimeGapRecovered("listen_recovered")
+				handlerDeadline := time.Now().Add(2 * time.Second)
+				for app.reconcileRunning.Load() {
+					if time.Now().After(handlerDeadline) {
+						t.Fatal("timed out waiting for handler-first reconcile to finish")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if app.StartRecentReconcile("supervisor_reconnected") {
+					t.Fatal("supervisor_reconnected started second pass after handler already reconciled initial ListenRecovered")
+				}
+			} else {
+				if !app.StartRecentReconcile("supervisor_reconnected") {
+					t.Fatal("supervisor_reconnected = false, want true")
+				}
+				<-passStarted
+				gen.Handler.OnRealtimeGapRecovered("listen_recovered")
+				close(passRelease)
+			}
+
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for app.reconcileRunning.Load() {
+				if time.Now().After(waitDeadline) {
+					t.Fatal("timed out waiting for merged reconcile to finish")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			app.reconcileMu.Lock()
+			pending := app.reconcilePending
+			app.reconcileMu.Unlock()
+			if pending {
+				t.Fatal("reconcilePending = true after merged ListenRecovered, want false")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestStartRecentReconcileQueuesDuringBackfillAndRunsAfterEndBackfill(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	done := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(done)
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+	if !a.beginBackfill() {
+		t.Fatal("beginBackfill() = false")
+	}
+
+	if a.StartRecentReconcile("supervisor_reconnected") {
+		t.Fatal("StartRecentReconcile() during backfill = true, want false")
+	}
+	a.reconcileMu.Lock()
+	queued := a.reconcilePending
+	a.reconcileMu.Unlock()
+	if !queued {
+		t.Fatal("reconcilePending = false during backfill, want true")
+	}
+
+	a.endBackfill()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queued reconcile to run after endBackfill")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for post-backfill reconcile to finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("ListConversationsWithCursor calls = %d, want 1", got)
+	}
+}
+
+func TestRunRecentReconcileLoopPreservesPendingWhenBackfillStarts(t *testing.T) {
+	store, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var listCalls atomic.Int32
+	client := &blockingListGMClient{
+		mockGMClient: &mockGMClient{},
+		onList: func() (*gmproto.ListConversationsResponse, error) {
+			if listCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return &gmproto.ListConversationsResponse{}, nil
+		},
+	}
+
+	a := &App{
+		Store:    store,
+		Logger:   zerolog.Nop(),
+		gmClient: client,
+	}
+
+	if !a.StartRecentReconcile("gen1") {
+		t.Fatal("first StartRecentReconcile() = false, want true")
+	}
+	<-started
+
+	// If a backfill starts and a reconcile is queued while the current
+	// reconcile pass is in flight, runRecentReconcileLoop exits without
+	// dropping reconcilePending, and endBackfill() runs it afterward.
+	if !a.beginBackfill() {
+		t.Fatal("beginBackfill() = false")
+	}
+	if a.StartRecentReconcile("gen3_reconnect") {
+		t.Fatal("StartRecentReconcile() during backfill = true, want false")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for active reconcile pass to yield to backfill")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	a.reconcileMu.Lock()
+	pending := a.reconcilePending
+	reason := a.reconcilePendingReason
+	a.reconcileMu.Unlock()
+	if !pending || reason != "gen3_reconnect" {
+		t.Fatalf("reconcilePending while backfill active = (%v, %q), want (true, gen3_reconnect)", pending, reason)
+	}
+
+	a.endBackfill()
+	deadline = time.Now().Add(2 * time.Second)
+	for listCalls.Load() < 2 || a.reconcileRunning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for queued reconcile after endBackfill (calls=%d)", listCalls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

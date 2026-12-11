@@ -30,6 +30,7 @@ const (
 // ProcessedAtMS are populated on reads; AppendInbox stamps ReceivedAtMS with
 // the repository's injected clock and always stores ProcessedAtMS as NULL.
 type InboxRecord struct {
+	RowID         int64
 	InboxID       string
 	AccountID     string
 	Generation    int64
@@ -71,13 +72,27 @@ type SearchQuery struct {
 	Limit                int
 }
 
+// DisplayProtocolUpdate describes a monotonic conversation display_protocol
+// transition applied atomically inside a message projection/import tx.
+type DisplayProtocolUpdate struct {
+	ConversationID string
+	Protocol       string
+	TimestampMS    int64
+	Authoritative  bool
+	// Competing is populated by ProjectMessageOutcome/ImportMessage when the
+	// protocol update was applied by v2 or held tie authority at the stored
+	// timestamp.
+	Competing bool
+}
+
 // MessageProjection describes a normalized message and its attachments.
 // ProjectMessage requires InboxID to identify the durable frame from which the
 // message was decoded; ImportMessage ignores InboxID for historical imports.
 type MessageProjection struct {
-	InboxID     string
-	Message     Message
-	Attachments []MessageAttachment
+	InboxID          string
+	Message          Message
+	Attachments      []MessageAttachment
+	DisplayProtocols []DisplayProtocolUpdate
 }
 
 // MessageRepository owns durable inbox ingestion and normalized projection.
@@ -108,9 +123,21 @@ func (r *MessageRepository) AppendInbox(
 	ctx context.Context,
 	record InboxRecord,
 ) (string, error) {
+	effectiveID, _, err := r.AppendInboxWithSeq(ctx, record)
+	return effectiveID, err
+}
+
+// AppendInboxWithSeq commits a raw transport frame before decoding and returns
+// the effective inbox ID plus a monotonic inbox sequence (the inserted row's
+// rowid on a fresh append, or the highest committed inbox rowid at the time a
+// deduplicated replay was observed).
+func (r *MessageRepository) AppendInboxWithSeq(
+	ctx context.Context,
+	record InboxRecord,
+) (string, int64, error) {
 	receivedAtMS, err := r.nowMS("append inbox")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	result, err := r.store.db.ExecContext(ctx, `
@@ -136,17 +163,21 @@ func (r *MessageRepository) AppendInbox(
 		record.Payload,
 	)
 	if err != nil {
-		return "", invalidInboxConstraintError(err, record.InboxID)
+		return "", 0, invalidInboxConstraintError(err, record.InboxID)
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return "", fmt.Errorf("append inbox %q: read rows affected: %w", record.InboxID, err)
+		return "", 0, fmt.Errorf("append inbox %q: read rows affected: %w", record.InboxID, err)
 	}
 	if affected == 1 {
-		return record.InboxID, nil
+		rowID, err := result.LastInsertId()
+		if err != nil {
+			return "", 0, fmt.Errorf("append inbox %q: read inserted rowid: %w", record.InboxID, err)
+		}
+		return record.InboxID, rowID, nil
 	}
 	if affected != 0 || record.DedupeKey == "" {
-		return "", fmt.Errorf(
+		return "", 0, fmt.Errorf(
 			"append inbox %q: unexpected rows affected: %d",
 			record.InboxID,
 			affected,
@@ -154,21 +185,22 @@ func (r *MessageRepository) AppendInbox(
 	}
 
 	var existingID string
+	var maxRowID int64
 	if err := r.store.db.QueryRowContext(ctx, `
-		SELECT inbox_id
+		SELECT inbox_id, COALESCE((SELECT MAX(rowid) FROM inbox), 0)
 		FROM inbox
 		WHERE account_id = ? AND dedupe_key = ?
-	`, record.AccountID, record.DedupeKey).Scan(&existingID); err != nil {
-		return "", fmt.Errorf(
+	`, record.AccountID, record.DedupeKey).Scan(&existingID, &maxRowID); err != nil {
+		return "", 0, fmt.Errorf(
 			"append inbox %q: read existing deduplicated row: %w",
 			record.InboxID,
 			err,
 		)
 	}
-	return existingID, nil
+	return existingID, maxRowID, nil
 }
 
-// Unprocessed returns durable frames in receipt order. Multiple workers may
+// Unprocessed returns durable frames in append order. Multiple workers may
 // observe the same row; ProjectMessage provides the idempotent serialization
 // boundary.
 func (r *MessageRepository) Unprocessed(ctx context.Context) ([]InboxRecord, error) {
@@ -176,7 +208,7 @@ func (r *MessageRepository) Unprocessed(ctx context.Context) ([]InboxRecord, err
 		SELECT `+inboxColumns+`
 		FROM inbox
 		WHERE processed_at_ms IS NULL
-		ORDER BY received_at_ms, inbox_id
+		ORDER BY rowid
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list unprocessed inbox records: %w", err)
@@ -582,6 +614,9 @@ func (r *MessageRepository) ImportMessage(
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "import message"); err != nil {
 		return err
 	}
+	if err := applyMessageDisplayProtocolsTx(ctx, tx, message.ConversationID, projection.DisplayProtocols); err != nil {
+		return fmt.Errorf("import message %q: %w", message.MessageID, err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		if isSQLiteConstraint(err) {
@@ -687,9 +722,20 @@ func (r *MessageRepository) ProjectMessage(
 	ctx context.Context,
 	projection MessageProjection,
 ) error {
+	_, err := r.ProjectMessageOutcome(ctx, projection)
+	return err
+}
+
+// ProjectMessageOutcome behaves like ProjectMessage and reports whether the
+// projection took the already-processed inbox replay path without writing
+// DisplayProtocols inside this transaction.
+func (r *MessageRepository) ProjectMessageOutcome(
+	ctx context.Context,
+	projection MessageProjection,
+) (replayed bool, err error) {
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("project message %q: begin transaction: %w", projection.Message.MessageID, err)
+		return false, fmt.Errorf("project message %q: begin transaction: %w", projection.Message.MessageID, err)
 	}
 	defer tx.Rollback()
 
@@ -707,13 +753,13 @@ func (r *MessageRepository) ProjectMessage(
 		&receivedAtMS,
 		&processedAtMS,
 	); errors.Is(err, sql.ErrNoRows) {
-		return invalidMessageError(
+		return false, invalidMessageError(
 			orphanMessageError(ErrOrphanMessageInbox),
 			"source inbox %q does not exist",
 			projection.InboxID,
 		)
 	} else if err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: read inbox %q: %w",
 			projection.Message.MessageID,
 			projection.InboxID,
@@ -721,7 +767,7 @@ func (r *MessageRepository) ProjectMessage(
 		)
 	}
 	if inboxAccountID != projection.Message.AccountID {
-		return invalidMessageError(
+		return false, invalidMessageError(
 			ErrCrossAccountMessage,
 			"source inbox %q account %q does not match message account %q",
 			projection.InboxID,
@@ -733,7 +779,7 @@ func (r *MessageRepository) ProjectMessage(
 	// Before the replay check, so that a replayed image frame is compared with
 	// the row as its first projection left it.
 	if err := keepSentCaption(ctx, tx, &message); err != nil {
-		return fmt.Errorf("project message %q: %w", message.MessageID, err)
+		return false, fmt.Errorf("project message %q: %w", message.MessageID, err)
 	}
 	if processedAtMS.Valid {
 		existing, err := scanMessage(tx.QueryRowContext(ctx, `
@@ -751,7 +797,7 @@ func (r *MessageRepository) ProjectMessage(
 		if errors.Is(err, sql.ErrNoRows) {
 			naturalKeyExists = false
 		} else if err != nil {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"project message %q: read processed inbox natural key: %w",
 				message.MessageID,
 				err,
@@ -761,10 +807,10 @@ func (r *MessageRepository) ProjectMessage(
 		// rolled back. This keeps SQLite authoritative for orphan/cross-account
 		// validation even when the source inbox has already been processed.
 		if err := r.upsertMessage(ctx, tx, message, processedAtMS.Int64); err != nil {
-			return err
+			return false, err
 		}
 		if !naturalKeyExists || !sameProjectedMessage(existing, message) {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"%w: %w: processed inbox %q does not match message natural key/content (%q, %q, %q)",
 				ErrInvalidMessage,
 				ErrInboxProjectionConflict,
@@ -774,18 +820,18 @@ func (r *MessageRepository) ProjectMessage(
 				message.RemoteMessageID,
 			)
 		}
-		return nil
+		return true, nil
 	}
 
 	nowMS, err := r.nowMS("project message")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := r.upsertMessage(ctx, tx, message, nowMS); err != nil {
-		return err
+		return false, err
 	}
 	if err := r.recordProjectionAttachments(ctx, tx, message, projection.Attachments, "project message"); err != nil {
-		return err
+		return false, err
 	}
 
 	result, err := tx.ExecContext(ctx, `
@@ -795,7 +841,7 @@ func (r *MessageRepository) ProjectMessage(
 	`, nowMS, projection.InboxID, message.AccountID)
 	if err != nil {
 		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(
+			return false, invalidMessageConstraintError(
 				nil,
 				err,
 				"mark source inbox %q processed at %d after receipt at %d",
@@ -804,7 +850,7 @@ func (r *MessageRepository) ProjectMessage(
 				receivedAtMS,
 			)
 		}
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: mark inbox %q processed: %w",
 			message.MessageID,
 			projection.InboxID,
@@ -813,26 +859,57 @@ func (r *MessageRepository) ProjectMessage(
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: read processed inbox rows affected: %w",
 			message.MessageID,
 			err,
 		)
 	}
 	if affected != 1 {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"project message %q: mark inbox %q processed: affected %d rows, want 1",
 			message.MessageID,
 			projection.InboxID,
 			affected,
 		)
 	}
+	if err := applyMessageDisplayProtocolsTx(ctx, tx, message.ConversationID, projection.DisplayProtocols); err != nil {
+		return false, fmt.Errorf("project message %q: %w", message.MessageID, err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		if isSQLiteConstraint(err) {
-			return invalidMessageConstraintError(nil, err, "commit message projection")
+			return false, invalidMessageConstraintError(nil, err, "commit message projection")
 		}
-		return fmt.Errorf("project message %q: commit: %w", message.MessageID, err)
+		return false, fmt.Errorf("project message %q: commit: %w", message.MessageID, err)
+	}
+	return false, nil
+}
+
+func applyMessageDisplayProtocolsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	defaultConversationID string,
+	updates []DisplayProtocolUpdate,
+) error {
+	for i := range updates {
+		update := &updates[i]
+		convID := strings.TrimSpace(update.ConversationID)
+		if convID == "" {
+			convID = defaultConversationID
+		}
+		_, competing, err := applyConversationDisplayProtocolTx(
+			ctx,
+			tx,
+			convID,
+			update.Protocol,
+			update.TimestampMS,
+			update.Authoritative,
+		)
+		if err != nil {
+			return fmt.Errorf("update conversation %q display protocol: %w", convID, err)
+		}
+		update.Competing = competing
 	}
 	return nil
 }
@@ -990,6 +1067,7 @@ func (r *MessageRepository) recordProjectionAttachments(
 }
 
 const inboxColumns = `
+	rowid,
 	inbox_id,
 	account_id,
 	generation,
@@ -1003,6 +1081,7 @@ const inboxColumns = `
 func scanInboxRecord(row rowScanner) (InboxRecord, error) {
 	var record InboxRecord
 	err := row.Scan(
+		&record.RowID,
 		&record.InboxID,
 		&record.AccountID,
 		&record.Generation,

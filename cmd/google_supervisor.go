@@ -295,11 +295,37 @@ func googleSupervisorTransitionLogger(logger zerolog.Logger) bridge.SnapshotObse
 // of #260). statusChanged runs off the run loop: publishing reads other
 // platforms' status, which may wait on their locks.
 func googleSupervisorObserver(logger zerolog.Logger, statusChanged func()) bridge.SnapshotObserver {
+	return googleSupervisorReconnectObserver(logger, statusChanged, nil)
+}
+
+func googleSupervisorReconnectObserver(
+	logger zerolog.Logger,
+	statusChanged func(),
+	onReconnect func(),
+) bridge.SnapshotObserver {
 	logTransition := googleSupervisorTransitionLogger(logger)
+	var lastReconciledGeneration atomic.Uint64
 	return func(previous, current bridge.Snapshot) {
 		logTransition(previous, current)
 		if statusChanged != nil {
 			go statusChanged()
+		}
+		if onReconnect == nil || current.Generation <= 1 {
+			return
+		}
+		if previous.State == bridge.StateOnline || current.State != bridge.StateOnline {
+			return
+		}
+		gen := uint64(current.Generation)
+		for {
+			prev := lastReconciledGeneration.Load()
+			if gen <= prev {
+				return
+			}
+			if lastReconciledGeneration.CompareAndSwap(prev, gen) {
+				onReconnect()
+				return
+			}
 		}
 	}
 }

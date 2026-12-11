@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -676,11 +678,511 @@ func TestIngressTeeConversationEnvelope(t *testing.T) {
 	if !proto.Equal(&roundTrip, conversation) {
 		t.Fatalf("teed proto = %v, want %v", &roundTrip, conversation)
 	}
-	digest := sha256.Sum256(envelope.Proto)
-	wantKey := "conv:conversation-1:" + hex.EncodeToString(digest[:4])
-	if records[0].DedupeKey != wantKey {
-		t.Fatalf("dedupe key = %q, want %q", records[0].DedupeKey, wantKey)
+	if records[0].DedupeKey != "" {
+		t.Fatalf("dedupe key = %q, want empty (each live conversation snapshot gets its own durable inbox row)", records[0].DedupeKey)
 	}
+}
+
+func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
+	t.Run("forwards non-nil conversations to sink", func(t *testing.T) {
+		host := newTestApp(t)
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+		sink := &recordingSink{}
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 11,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		conv1 := &gmproto.Conversation{
+			ConversationID:       "conv-1",
+			Name:                 "SMS Peer",
+			Type:                 gmproto.ConversationType_SMS,
+			LastMessageTimestamp: 4000 * 1000,
+		}
+		conv2 := &gmproto.Conversation{
+			ConversationID:       "conv-2",
+			Name:                 "RCS Peer",
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 5000 * 1000,
+		}
+		fake.emit(&events.ClientReady{
+			SessionID:     "sess-1",
+			Conversations: []*gmproto.Conversation{nil, conv1, conv2},
+		})
+
+		records := sink.ingressRecords()
+		if len(records) != 2 {
+			t.Fatalf("AppendIngress calls = %d, want 2", len(records))
+		}
+		for i, wantConv := range []*gmproto.Conversation{conv1, conv2} {
+			if records[i].Codec != ingest.GoogleCodec {
+				t.Fatalf("records[%d].Codec = %q, want %q", i, records[i].Codec, ingest.GoogleCodec)
+			}
+			var envelope struct {
+				Kind  string `json:"kind"`
+				Proto []byte `json:"proto_b64"`
+			}
+			if err := json.Unmarshal(records[i].Payload, &envelope); err != nil {
+				t.Fatalf("decode records[%d]: %v", i, err)
+			}
+			if envelope.Kind != "conversation" {
+				t.Fatalf("records[%d] envelope kind = %q, want conversation", i, envelope.Kind)
+			}
+			var got gmproto.Conversation
+			if err := proto.Unmarshal(envelope.Proto, &got); err != nil {
+				t.Fatalf("unmarshal records[%d] proto: %v", i, err)
+			}
+			if !proto.Equal(&got, wantConv) {
+				t.Fatalf("records[%d] proto = %v, want %v", i, &got, wantConv)
+			}
+		}
+	})
+
+	t.Run("recovers equal-ts protocol switch missed while offline", func(t *testing.T) {
+		host := newTestApp(t)
+		storePath := filepath.Join(t.TempDir(), "v2-client-ready.sqlite3")
+		store, err := sqlite.Open(storePath)
+		if err != nil {
+			t.Fatalf("sqlite.Open(): %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		now := time.Now
+		nowMS := now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID:   "google-primary",
+			BridgeKey:   "google_messages",
+			DisplayName: "Google Messages",
+			Mode:        sqlite.AccountModeLive,
+			Enabled:     true,
+			ConfigJSON:  "{}",
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		messages, err := sqlite.NewMessageRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		reactions, err := sqlite.NewReactionRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewReactionRepository(): %v", err)
+		}
+		counters := &ingest.Counters{}
+		decoder := ingest.NewGoogleDecoder(counters)
+		worker, err := ingest.NewWorker(ingest.WorkerConfig{
+			Store:     store,
+			Messages:  messages,
+			Reactions: reactions,
+			Counters:  counters,
+			Logger:    zerolog.Nop(),
+			Decoders: []ingest.DecoderRegistration{
+				{Codec: ingest.GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: decoder},
+				{Codec: ingest.GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: decoder},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker(): %v", err)
+		}
+		sink, err := ingest.NewSink(ingest.SinkConfig{
+			Messages: messages,
+			Worker:   worker,
+			Counters: counters,
+		})
+		if err != nil {
+			t.Fatalf("NewSink(): %v", err)
+		}
+		workerCtx, cancelWorker := context.WithCancel(context.Background())
+		workerDone := make(chan error, 1)
+		go func() { workerDone <- worker.Run(workerCtx) }()
+		t.Cleanup(func() {
+			cancelWorker()
+			select {
+			case runErr := <-workerDone:
+				if runErr != nil {
+					t.Errorf("Worker.Run(): %v", runErr)
+				}
+			case <-time.After(time.Second):
+				t.Error("Worker.Run() did not stop")
+			}
+		})
+
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 22,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		waitProcessed := func(wantInboxCount int) {
+			t.Helper()
+			inspection, err := sql.Open("sqlite", storePath)
+			if err != nil {
+				t.Fatalf("sql.Open(): %v", err)
+			}
+			defer inspection.Close()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				var total, pending int
+				if err := inspection.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN processed_at_ms IS NULL THEN 1 ELSE 0 END), 0) FROM inbox`).Scan(&total, &pending); err == nil && total == wantInboxCount && pending == 0 {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %d processed inbox rows", wantInboxCount)
+		}
+
+		smsConv := &gmproto.Conversation{
+			ConversationID:       "oliver-thread",
+			Name:                 "Oliver",
+			Type:                 gmproto.ConversationType_SMS,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Oliver",
+				ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+				FormattedNumber: "+1 555-555-0101",
+			}},
+		}
+		fake.emit(smsConv)
+		waitProcessed(1)
+
+		rcsConv := proto.Clone(smsConv).(*gmproto.Conversation)
+		rcsConv.Type = gmproto.ConversationType_RCS
+		histRec, err := ingest.GoogleHistoryConversationRecord("google-primary", 22, rcsConv, now())
+		if err != nil {
+			t.Fatalf("GoogleHistoryConversationRecord(): %v", err)
+		}
+		if err := sink.AppendIngress(context.Background(), histRec); err != nil {
+			t.Fatalf("AppendIngress(history): %v", err)
+		}
+		waitProcessed(2)
+
+		beforeReconnect, err := store.GetConversationByRemote("google-primary", "oliver-thread")
+		if err != nil {
+			t.Fatalf("GetConversationByRemote(before reconnect): %v", err)
+		}
+		if proto, ts := sqlite.ParseConversationDisplayProtocol(beforeReconnect.MetadataJSON); proto != "Text" || ts != 5000 {
+			t.Fatalf("before ClientReady protocol = (%q, %d), want (Text, 5000)", proto, ts)
+		}
+
+		fake2 := &fakeTransport{}
+		a2 := newTestAdapter(t, host, fake2)
+		run2, err := a2.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 23,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start(reconnect) error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run2) })
+
+		fake2.emit(&events.ClientReady{
+			SessionID:     "sess-reconnect",
+			Conversations: []*gmproto.Conversation{rcsConv},
+		})
+		waitProcessed(3)
+
+		afterReconnect, err := store.GetConversationByRemote("google-primary", "oliver-thread")
+		if err != nil {
+			t.Fatalf("GetConversationByRemote(after reconnect): %v", err)
+		}
+		if proto, ts := sqlite.ParseConversationDisplayProtocol(afterReconnect.MetadataJSON); proto != "RCS" || ts != 5000 {
+			t.Fatalf("after ClientReady protocol = (%q, %d), want (RCS, 5000)", proto, ts)
+		}
+	})
+
+	t.Run("AppendReconciledConversation recovers equal-ts switch on history codec", func(t *testing.T) {
+		host := newTestApp(t)
+		storePath := filepath.Join(t.TempDir(), "v2-reconcile.sqlite3")
+		store, err := sqlite.Open(storePath)
+		if err != nil {
+			t.Fatalf("sqlite.Open(): %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		now := time.Now
+		nowMS := now().UnixMilli()
+		if err := store.UpsertAccount(sqlite.Account{
+			AccountID:   "google-primary",
+			BridgeKey:   "google_messages",
+			DisplayName: "Google Messages",
+			Mode:        sqlite.AccountModeLive,
+			Enabled:     true,
+			ConfigJSON:  "{}",
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("UpsertAccount(): %v", err)
+		}
+		messages, err := sqlite.NewMessageRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewMessageRepository(): %v", err)
+		}
+		reactions, err := sqlite.NewReactionRepository(store, now)
+		if err != nil {
+			t.Fatalf("NewReactionRepository(): %v", err)
+		}
+		counters := &ingest.Counters{}
+		decoder := ingest.NewGoogleDecoder(counters)
+		worker, err := ingest.NewWorker(ingest.WorkerConfig{
+			Store:     store,
+			Messages:  messages,
+			Reactions: reactions,
+			Counters:  counters,
+			Logger:    zerolog.Nop(),
+			Decoders: []ingest.DecoderRegistration{
+				{Codec: ingest.GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: decoder},
+				{Codec: ingest.GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: decoder},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker(): %v", err)
+		}
+		sink, err := ingest.NewSink(ingest.SinkConfig{
+			Messages: messages,
+			Worker:   worker,
+			Counters: counters,
+		})
+		if err != nil {
+			t.Fatalf("NewSink(): %v", err)
+		}
+		workerCtx, cancelWorker := context.WithCancel(context.Background())
+		workerDone := make(chan error, 1)
+		go func() { workerDone <- worker.Run(workerCtx) }()
+		t.Cleanup(func() {
+			cancelWorker()
+			select {
+			case runErr := <-workerDone:
+				if runErr != nil {
+					t.Errorf("Worker.Run(): %v", runErr)
+				}
+			case <-time.After(time.Second):
+				t.Error("Worker.Run() did not stop")
+			}
+		})
+
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 24,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		waitProcessed := func(wantInboxCount int) {
+			t.Helper()
+			inspection, err := sql.Open("sqlite", storePath)
+			if err != nil {
+				t.Fatalf("sql.Open(): %v", err)
+			}
+			defer inspection.Close()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				var total, pending int
+				if err := inspection.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN processed_at_ms IS NULL THEN 1 ELSE 0 END), 0) FROM inbox`).Scan(&total, &pending); err == nil && total == wantInboxCount && pending == 0 {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %d processed inbox rows", wantInboxCount)
+		}
+
+		smsConv := &gmproto.Conversation{
+			ConversationID:       "reconcile-thread",
+			Name:                 "Oliver",
+			Type:                 gmproto.ConversationType_SMS,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Oliver",
+				ID:              &gmproto.SmallInfo{Number: "+15555550101"},
+				FormattedNumber: "+1 555-555-0101",
+			}},
+		}
+		fake.emit(smsConv)
+		waitProcessed(1)
+
+		rcsConv := proto.Clone(smsConv).(*gmproto.Conversation)
+		rcsConv.Type = gmproto.ConversationType_RCS
+		authIngress, ok := run.(app.GoogleAuthoritativeHistoryIngress)
+		if !ok {
+			t.Fatal("adapter run does not implement GoogleAuthoritativeHistoryIngress")
+		}
+		if err := authIngress.AppendReconciledConversation(context.Background(), rcsConv); err != nil {
+			t.Fatalf("AppendReconciledConversation(): %v", err)
+		}
+		waitProcessed(2)
+
+		afterReconcile, err := store.GetConversationByRemote("google-primary", "reconcile-thread")
+		if err != nil {
+			t.Fatalf("GetConversationByRemote(): %v", err)
+		}
+		if proto, ts := sqlite.ParseConversationDisplayProtocol(afterReconcile.MetadataJSON); proto != "RCS" || ts != 5000 {
+			t.Fatalf("after AppendReconciledConversation protocol = (%q, %d), want (RCS, 5000)", proto, ts)
+		}
+		snap := counters.Snapshot("google-primary")
+		if snap.Appended != 1 || snap.HistoryAppended != 1 {
+			t.Fatalf("counters = %+v, want Appended=1 (initial live) and HistoryAppended=1", snap)
+		}
+	})
+
+	t.Run("LiveEventBumpsSequenceBeforeIngressTeeWrites", func(t *testing.T) {
+		host := newTestApp(t)
+		fake := &fakeTransport{}
+		a := newTestAdapter(t, host, fake)
+
+		var eventsSeen []string
+		var mu sync.Mutex
+
+		// Wrap sink to record when AppendIngress runs relative to OnLiveConversation.
+		baseSink := &recordingSink{}
+		orderSink := &hookedSink{
+			inner: baseSink,
+			onAppend: func(record bridge.RawIngressRecord) {
+				mu.Lock()
+				eventsSeen = append(eventsSeen, "tee:"+record.Codec)
+				mu.Unlock()
+			},
+		}
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 3,
+		}, orderSink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		host.EventHandler.OnLiveConversation = func(convID string, _ int64) {
+			mu.Lock()
+			eventsSeen = append(eventsSeen, "seq:"+convID)
+			mu.Unlock()
+		}
+
+		// Status-only message updates must NOT bump OnLiveConversation so they
+		// cannot strip authority from an in-flight reconcile listing.
+		fake.emit(&libgm.WrappedMessage{
+			Message: &gmproto.Message{
+				MessageID:      "msg-seq-status",
+				ConversationID: "conv-seq-1",
+				Timestamp:      5000 * 1000,
+				Type:           4,
+				MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_DISPLAYED},
+			},
+		})
+
+		mu.Lock()
+		gotAfterStatus := append([]string(nil), eventsSeen...)
+		mu.Unlock()
+		if len(gotAfterStatus) != 1 || gotAfterStatus[0] != "tee:"+ingest.GoogleCodec {
+			t.Fatalf("event order after status-only message = %v, want only [tee:%s]", gotAfterStatus, ingest.GoogleCodec)
+		}
+
+		// Conversation updates MUST bump OnLiveConversation before teeing.
+		fake.emit(&gmproto.Conversation{
+			ConversationID:       "conv-seq-1",
+			Type:                 gmproto.ConversationType_RCS,
+			LastMessageTimestamp: 5000 * 1000,
+		})
+
+		mu.Lock()
+		got := append([]string(nil), eventsSeen...)
+		mu.Unlock()
+		if len(got) < 3 || got[1] != "seq:conv-seq-1" || got[2] != "tee:"+ingest.GoogleCodec {
+			t.Fatalf("event order = %v, want seq:conv-seq-1 before tee:%s", got, ingest.GoogleCodec)
+		}
+	})
+
+	t.Run("initial ListenRecovered merges observer and handler while second gap runs", func(t *testing.T) {
+		host := newTestApp(t)
+		fake := &fakeTransport{}
+		var listCalls atomic.Int32
+		gmCli := newRealTestGMClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_, action := decodeOutgoingRPC(t, req)
+			if action == gmproto.ActionType_LIST_CONVERSATIONS {
+				listCalls.Add(1)
+			}
+			return nil, errors.New("mock list failure")
+		}))
+		t.Cleanup(gmCli.Disconnect)
+		a := New("google-primary", host, func() bool { return true })
+		a.newClient = func() (*client.Client, transportClient, error) {
+			return &client.Client{GM: gmCli, Logger: zerolog.Nop()}, fake, nil
+		}
+		sink := &recordingSink{}
+
+		run, err := a.Start(context.Background(), bridge.StartRequest{
+			AccountID:  "google-primary",
+			Generation: 2,
+		}, sink)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		t.Cleanup(func() { stopRun(t, run) })
+
+		// Emitting ListenRecovered as the first ready event closes run.Ready()
+		// and also invokes the handler; MarkInitialGapReady merges both calls
+		// into a single ListConversations reconcile RPC.
+		fake.emit(&events.ListenRecovered{})
+		<-run.Ready()
+		deadline := time.Now().Add(2 * time.Second)
+		for listCalls.Load() < 1 || host.RecentReconcileRunning() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for initial ListenRecovered pass to finish (calls=%d running=%v)", listCalls.Load(), host.RecentReconcileRunning())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := listCalls.Load(); got != 1 {
+			t.Fatalf("ListConversations RPC calls after initial ListenRecovered = %d, want 1", got)
+		}
+		if host.StartRecentReconcile("supervisor_reconnected") {
+			t.Fatal("supervisor_reconnected started a second reconcile after initial ListenRecovered")
+		}
+
+		// A subsequent ListenRecovered on the same generation is not suppressed
+		// and triggers a second ListConversations RPC.
+		host.EventHandler.OnRealtimeGapRecovered("listen_recovered")
+		deadline = time.Now().Add(2 * time.Second)
+		for listCalls.Load() < 2 || host.RecentReconcileRunning() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for second ListenRecovered pass to finish (calls=%d running=%v)", listCalls.Load(), host.RecentReconcileRunning())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := listCalls.Load(); got != 2 {
+			t.Fatalf("ListConversations RPC calls = %d, want 2", got)
+		}
+	})
+}
+
+type hookedSink struct {
+	inner    *recordingSink
+	onAppend func(bridge.RawIngressRecord)
+}
+
+func (s *hookedSink) AppendIngress(ctx context.Context, record bridge.RawIngressRecord) error {
+	if s.onAppend != nil {
+		s.onAppend(record)
+	}
+	return s.inner.AppendIngress(ctx, record)
+}
+
+func (s *hookedSink) EmitEphemeral(ctx context.Context, event bridge.EphemeralEvent) error {
+	return s.inner.EmitEphemeral(ctx, event)
+}
+
+func (s *hookedSink) Beat(gen bridge.Generation, at time.Time, detail string) {
+	s.inner.Beat(gen, at, detail)
 }
 
 func TestIngressTeeRoutesTypingButNotLifecycleEvents(t *testing.T) {

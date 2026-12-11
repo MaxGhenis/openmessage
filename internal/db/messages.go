@@ -223,9 +223,11 @@ func upsertMessageTx(tx *sql.Tx, m *Message) error {
 	if err != nil {
 		return err
 	}
-	if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
-		if _, err := tx.Exec(`UPDATE conversations SET display_protocol = ? WHERE conversation_id = ?`, protocol, m.ConversationID); err != nil {
-			return err
+	if m.SourcePlatform == "sms" {
+		if protocol := DisplayProtocolFromStatus(m.Status); protocol != "" && strings.TrimSpace(m.ConversationID) != "" {
+			if err := inferConversationDisplayProtocolTx(tx, m.ConversationID, protocol, m.TimestampMS); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -236,10 +238,37 @@ func DisplayProtocolFromStatus(status string) string {
 	if upper == "" {
 		return ""
 	}
-	if strings.Contains(upper, "RCS") {
+	// Resolve explicit switch targets before general substring checks so
+	// statuses like PROTOCOL_SWITCH_TEXT_TO_E2EE or GROUP_PROTOCOL_SWITCH_E2EE_TO_MMS
+	// pick the destination protocol rather than the source.
+	switch {
+	case strings.Contains(upper, "_TO_TEXT"),
+		strings.Contains(upper, "_TO_SMS"),
+		strings.Contains(upper, "_TO_MMS"),
+		strings.Contains(upper, "_TO_GROUP_MMS"),
+		strings.Contains(upper, "_TO_BROADCAST_SMS"):
+		return "Text"
+	case strings.Contains(upper, "_TO_RCS"),
+		strings.Contains(upper, "_TO_ENCRYPTED_RCS"),
+		strings.Contains(upper, "_TO_E2EE"):
 		return "RCS"
 	}
-	if strings.Contains(upper, "TEXT") || strings.Contains(upper, "SMS") {
+	if strings.Contains(upper, "RECIPIENT_LOST_RCS") {
+		return ""
+	}
+	if strings.Contains(upper, "RCS") ||
+		upper == "OUTGOING_DISPLAYED" ||
+		strings.Contains(upper, "TOMBSTONE_RBM_") ||
+		strings.Contains(upper, "ENCRYPTED_GROUP") ||
+		strings.Contains(upper, "TOMBSTONE_ENCRYPTED") ||
+		strings.Contains(upper, "LOST_ENCRYPTION") ||
+		strings.Contains(upper, "DID_NOT_DECRYPT") ||
+		strings.Contains(upper, "FAILED_TO_DECRYPT") ||
+		strings.Contains(upper, "DECRYPTION_ABORTED") ||
+		strings.Contains(upper, "FAILED_TO_ENCRYPT") {
+		return "RCS"
+	}
+	if strings.Contains(upper, "TEXT") || strings.Contains(upper, "SMS") || strings.Contains(upper, "MMS") {
 		return "Text"
 	}
 	return ""

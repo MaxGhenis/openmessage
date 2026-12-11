@@ -681,3 +681,46 @@ func TestSourceMarksAttachmentsThePlatformNeverDelivered(t *testing.T) {
 		t.Fatalf("MediaUnavailable after the mark's window = %#v, want %#v", got, want)
 	}
 }
+
+func TestSourceMapsAndSearchesDisplayProtocol(t *testing.T) {
+	store, _, source := openSourceTestStore(t)
+	seedSourceAccount(t, store, "google-account", "google_messages")
+	metaJSON, changed := sqlite.MergeConversationDisplayProtocolMetadata("{}", "RCS", 5000, true)
+	if !changed {
+		t.Fatal("expected metadata change")
+	}
+	seedSourceConversation(t, store, sqlite.Conversation{
+		ConversationID:       "conversation-200",
+		AccountID:            "google-account",
+		RemoteConversationID: "200",
+		Kind:                 sqlite.ConversationKindDirect,
+		Title:                "Oliver Backer",
+		NotificationMode:     sqlite.NotificationModeAll,
+		LastMessageAtMS:      5000,
+		MetadataJSON:         metaJSON,
+	})
+
+	got, err := source.GetConversation("conversation-200")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.DisplayProtocol != "RCS" || got.DisplayProtocolTS != 5000 {
+		t.Fatalf("GetConversation DisplayProtocol = (%q, %d), want (RCS, 5000)", got.DisplayProtocol, got.DisplayProtocolTS)
+	}
+
+	listed, err := source.ListConversations(10)
+	if err != nil {
+		t.Fatalf("ListConversations(): %v", err)
+	}
+	if len(listed) != 1 || listed[0].DisplayProtocol != "RCS" || listed[0].DisplayProtocolTS != 5000 {
+		t.Fatalf("ListConversations() = %+v, want DisplayProtocol=RCS TS=5000", listed)
+	}
+
+	searched, err := source.SearchConversationsByMetadata("Oliver", 10)
+	if err != nil {
+		t.Fatalf("SearchConversationsByMetadata(): %v", err)
+	}
+	if len(searched) != 1 || searched[0].DisplayProtocol != "RCS" || searched[0].DisplayProtocolTS != 5000 {
+		t.Fatalf("SearchConversationsByMetadata() = %+v, want DisplayProtocol=RCS TS=5000", searched)
+	}
+}
