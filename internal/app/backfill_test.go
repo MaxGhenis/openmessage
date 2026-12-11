@@ -37,8 +37,9 @@ type mockGMClient struct {
 	listContactsErr error
 	getOrCreateErrs map[string]error // phone -> error
 
-	afterFetchMessages func(conversationID string, pageIdx int)
-	fetchCalls         map[string]int
+	beforeListConversations func()
+	afterFetchMessages      func(conversationID string, pageIdx int)
+	fetchCalls              map[string]int
 
 	mu                    sync.Mutex
 	participantThumbnails map[string][]byte
@@ -48,6 +49,9 @@ type mockGMClient struct {
 }
 
 func (m *mockGMClient) ListConversationsWithCursor(count int, folder gmproto.ListConversationsRequest_Folder, cursor *gmproto.Cursor) (*gmproto.ListConversationsResponse, error) {
+	if m.beforeListConversations != nil {
+		m.beforeListConversations()
+	}
 	if err, ok := m.listConvErrors[folder]; ok && err != nil {
 		return nil, err
 	}
@@ -1046,6 +1050,42 @@ func TestRecentReconcileStoresRecentMessagesAndPublishesChanges(t *testing.T) {
 	if messagesChangedFor != "" {
 		t.Fatalf("messages change callback conversation = %q, want global refresh", messagesChangedFor)
 	}
+}
+
+func TestRecentReconcileDoesNotOverwriteNewerGoogleProtocol(t *testing.T) {
+	sms := makeConv("c1", "Example")
+	sms.Type = gmproto.ConversationType_SMS
+	rcs := makeConv("c1", "Example")
+	rcs.Type = gmproto.ConversationType_RCS
+
+	mock := &mockGMClient{conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+		gmproto.ListConversationsRequest_INBOX: {{sms}},
+	}}
+	a := newTestApp(t, mock)
+	handler := client.EventHandler{Store: a.Store, Logger: zerolog.Nop()}
+	mock.beforeListConversations = func() { handler.Handle(rcs) }
+
+	assertProtocol := func(want string) {
+		t.Helper()
+		conversation, err := a.Store.GetConversation("c1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conversation.GoogleProtocol != want {
+			t.Fatalf("Google protocol = %q, want %q", conversation.GoogleProtocol, want)
+		}
+	}
+
+	// The live RCS event arrives during the SMS listing request. Both types
+	// have the same last-message timestamp.
+	a.reconcileRecentConversations("listen_recovered")
+	assertProtocol("RCS")
+
+	// A new listing with no intervening live update can discover a change
+	// that happened while offline, even without a new message.
+	mock.beforeListConversations = nil
+	a.reconcileRecentConversations("listen_recovered")
+	assertProtocol("Text")
 }
 
 func TestRecentReconcilePagesUntilItCrossesLocalBoundary(t *testing.T) {

@@ -6920,6 +6920,7 @@ body::after {
 
   const PLATFORM_META = {
     sms: { label: 'SMS', short: 'SMS', css: 'sms' },
+    google_messages: { label: 'Google Messages', short: 'GM', css: 'default' },
     rcs: { label: 'RCS', short: 'RCS', css: 'rcs' },
     whatsapp: { label: 'WhatsApp', short: 'WHATSAPP', css: 'whatsapp', chipAsset: '/platform-whatsapp.svg' },
     imessage: { label: 'iMessage', short: 'IM', css: 'imessage' },
@@ -6928,7 +6929,7 @@ body::after {
     telegram: { label: 'Telegram', short: 'TG', css: 'telegram' },
   };
 
-  const PLATFORM_ORDER = ['sms', 'rcs', 'whatsapp', 'imessage', 'gchat', 'signal', 'telegram'];
+  const PLATFORM_ORDER = ['sms', 'rcs', 'google_messages', 'whatsapp', 'imessage', 'gchat', 'signal', 'telegram'];
 
   function normalizePlatform(platform) {
     return String(platform || 'sms').trim().toLowerCase() || 'sms';
@@ -6949,10 +6950,12 @@ body::after {
   function displayPlatformForRoute(route) {
     const source = sourcePlatformOf(route);
     if (source !== 'sms') return source;
-    const protocol = route && route.ConversationID === activeConvoId
-      ? (activeProtocolDetail || displayProtocolOf(route))
-      : displayProtocolOf(route);
-    return protocol === 'RCS' ? 'rcs' : 'sms';
+    const protocol = (route && route.google_protocol)
+      || (route && route.ConversationID === activeConvoId ? activeProtocolDetail : '')
+      || displayProtocolOf(route);
+    if (protocol === 'RCS') return 'rcs';
+    if (protocol === 'Text') return 'sms';
+    return 'google_messages';
   }
 
   function platformMeta(platform) {

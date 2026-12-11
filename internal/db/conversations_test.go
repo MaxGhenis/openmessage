@@ -854,3 +854,36 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
 	}
 }
+
+func TestGoogleProtocolBoundarySurvivesDeletion(t *testing.T) {
+	store := newTestStore(t)
+	a := &Conversation{ConversationID: "a"}
+	b := &Conversation{ConversationID: "b"}
+	if err := store.ApplyGoogleConversationSnapshot(a, "Text", LiveGoogleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyGoogleConversationSnapshot(b, "Text", LiveGoogleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	boundary, err := store.GoogleProtocolBoundary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteConversation("b"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.ApplyGoogleConversationSnapshot(a, "RCS", LiveGoogleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyGoogleConversationSnapshot(a, "Text", boundary); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetConversation("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GoogleProtocol != "RCS" {
+		t.Fatalf("delayed snapshot after deletion changed the protocol to %q", got.GoogleProtocol)
+	}
+}

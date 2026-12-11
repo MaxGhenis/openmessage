@@ -50,7 +50,9 @@ type Conversation struct {
 	LastMessageTS      int64
 	UnreadCount        int
 	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
-	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
+	DisplayProtocol    string `json:"display_protocol,omitempty"` // display detail inferred from message events
+	GoogleProtocol     string `json:"google_protocol,omitempty"`  // conversation type reported by Google Messages
+	googleRevision     int64
 	LastMessagePreview string `json:"last_message_preview,omitempty"`
 	UnifiedID          string `json:"unified_id,omitempty"`
 	UnifiedName        string `json:"unified_name,omitempty"`
@@ -667,6 +669,23 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
 	} {
 		s.db.Exec(col) // ignore "duplicate column" errors
+	}
+	for _, column := range []string{
+		"ALTER TABLE conversations ADD COLUMN google_protocol TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE conversations ADD COLUMN google_protocol_revision INTEGER NOT NULL DEFAULT 0",
+	} {
+		if _, err := s.db.Exec(column); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate Google conversation protocol: %w", err)
+		}
+	}
+	if _, err := s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS google_protocol_clock (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			revision INTEGER NOT NULL
+		);
+		INSERT OR IGNORE INTO google_protocol_clock (id, revision) VALUES (1, 0);
+	`); err != nil {
+		return fmt.Errorf("initialize Google protocol observation clock: %w", err)
 	}
 	if hadAliasesTable {
 		for _, col := range []string{

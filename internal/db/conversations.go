@@ -4,11 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
 // conversationColumns is the canonical column list for SELECT queries on conversations.
-const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode, tab`
+const conversationColumns = `conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, google_protocol, google_protocol_revision, is_favorite, notification_mode, tab`
 
 const (
 	NotificationModeAll      = "all"
@@ -52,15 +53,53 @@ func parseNotificationMode(mode string) (string, error) {
 	}
 }
 
+// SeedGoogleProtocol permits a listing or history snapshot to fill unknown types.
+const SeedGoogleProtocol int64 = -1
+
+// LiveGoogleProtocol gives a live push precedence over earlier observations.
+const LiveGoogleProtocol int64 = math.MaxInt64
+
+// GoogleProtocolBoundary captures the last applied observation before a phone
+// request. The response may update a type only if no newer observation won.
+func (s *Store) GoogleProtocolBoundary() (int64, error) {
+	var revision int64
+	err := s.db.QueryRow("SELECT revision FROM google_protocol_clock WHERE id = 1").Scan(&revision)
+	return revision, err
+}
+
 func (s *Store) UpsertConversation(c *Conversation) error {
+	return s.upsertConversation(c, "", SeedGoogleProtocol)
+}
+
+func (s *Store) upsertConversation(c *Conversation, googleProtocol string, boundary int64) error {
 	if c.SourcePlatform == "" {
 		c.SourcePlatform = "sms"
 	}
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
-	_, err := s.db.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+	var revision int64
+	var tx *sql.Tx
+	exec := s.db.Exec
+	if googleProtocol != "" && c.SourcePlatform == "sms" {
+		var err error
+		tx, err = s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := tx.QueryRow(
+			"UPDATE google_protocol_clock SET revision = revision + 1 WHERE id = 1 RETURNING revision",
+		).Scan(&revision); err != nil {
+			return err
+		}
+		exec = tx.Exec
+	} else {
+		googleProtocol = ""
+	}
+
+	_, err := exec(`
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, google_protocol, google_protocol_revision, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
 				name=excluded.name,
 				is_group=excluded.is_group,
@@ -69,10 +108,19 @@ func (s *Store) UpsertConversation(c *Conversation) error {
 				unread_count=excluded.unread_count,
 				source_platform=excluded.source_platform,
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
+				google_protocol=CASE
+					WHEN excluded.google_protocol != '' AND (conversations.google_protocol = '' OR conversations.google_protocol_revision <= ?) THEN excluded.google_protocol
+					ELSE conversations.google_protocol END,
+				google_protocol_revision=CASE
+					WHEN excluded.google_protocol != '' AND (conversations.google_protocol = '' OR conversations.google_protocol_revision <= ?) THEN excluded.google_protocol_revision
+					ELSE conversations.google_protocol_revision END,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
-	return err
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, googleProtocol, revision, c.IsFavorite, notificationMode, boundary, boundary, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+	if err != nil || tx == nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // InsertConversationIfAbsent inserts a legacy conversation only when no row
@@ -104,7 +152,7 @@ func (s *Store) GetConversation(id string) (*Conversation, error) {
 	err := s.db.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
-		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
+		`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.GoogleProtocol, &c.googleRevision, &c.IsFavorite, &c.NotificationMode, &c.Tab)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +507,7 @@ func scanConversations(rows interface {
 	var convs []*Conversation
 	for rows.Next() {
 		c := &Conversation{}
-		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab); err != nil {
+		if err := rows.Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.GoogleProtocol, &c.googleRevision, &c.IsFavorite, &c.NotificationMode, &c.Tab); err != nil {
 			return nil, err
 		}
 		c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
@@ -474,7 +522,7 @@ func getConversationTx(tx *sql.Tx, id string) (*Conversation, error) {
 	err := tx.QueryRow(`
 		SELECT `+conversationColumns+`
 		FROM conversations WHERE conversation_id = ?
-	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.IsFavorite, &c.NotificationMode, &c.Tab)
+	`, id).Scan(&c.ConversationID, &c.Name, &c.IsGroup, &c.Participants, &c.LastMessageTS, &c.UnreadCount, &c.SourcePlatform, &c.DisplayProtocol, &c.GoogleProtocol, &c.googleRevision, &c.IsFavorite, &c.NotificationMode, &c.Tab)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -493,8 +541,8 @@ func upsertConversationTx(tx *sql.Tx, c *Conversation) error {
 	c.DisplayProtocol = normalizeDisplayProtocol(c.DisplayProtocol)
 	notificationMode, hasNotificationMode := explicitNotificationMode(c.NotificationMode)
 	_, err := tx.Exec(`
-			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, is_favorite, notification_mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
+			INSERT INTO conversations (conversation_id, name, is_group, participants, last_message_ts, unread_count, source_platform, display_protocol, google_protocol, google_protocol_revision, is_favorite, notification_mode)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'all'))
 			ON CONFLICT(conversation_id) DO UPDATE SET
 				name=excluded.name,
 				is_group=excluded.is_group,
@@ -503,9 +551,11 @@ func upsertConversationTx(tx *sql.Tx, c *Conversation) error {
 				unread_count=excluded.unread_count,
 				source_platform=excluded.source_platform,
 				display_protocol=CASE WHEN excluded.display_protocol != '' THEN excluded.display_protocol ELSE conversations.display_protocol END,
+				google_protocol=excluded.google_protocol,
+				google_protocol_revision=excluded.google_protocol_revision,
 				is_favorite=CASE WHEN excluded.is_favorite THEN 1 ELSE conversations.is_favorite END,
 				notification_mode=CASE WHEN ? != '' THEN ? ELSE conversations.notification_mode END
-		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
+		`, c.ConversationID, c.Name, c.IsGroup, c.Participants, c.LastMessageTS, c.UnreadCount, c.SourcePlatform, c.DisplayProtocol, c.GoogleProtocol, c.googleRevision, c.IsFavorite, notificationMode, maybeNotificationModeArg(hasNotificationMode, notificationMode), maybeNotificationModeArg(hasNotificationMode, notificationMode))
 	return err
 }
 
@@ -535,6 +585,10 @@ func mergeConversationRecords(source, target *Conversation, targetID string) *Co
 	merged.IsFavorite = merged.IsFavorite || source.IsFavorite
 	if merged.SourcePlatform == "" {
 		merged.SourcePlatform = source.SourcePlatform
+	}
+	if merged.GoogleProtocol == "" {
+		merged.GoogleProtocol = source.GoogleProtocol
+		merged.googleRevision = source.googleRevision
 	}
 	if merged.DisplayProtocol == "" {
 		merged.DisplayProtocol = normalizeDisplayProtocol(source.DisplayProtocol)
@@ -571,6 +625,12 @@ func maybeNotificationModeArg(hasMode bool, mode string) string {
 // Live-transport handlers that compute unread deltas themselves (WhatsApp,
 // Signal) should keep using UpsertConversation directly.
 func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
+	return s.ApplyGoogleConversationSnapshot(c, "", SeedGoogleProtocol)
+}
+
+// ApplyGoogleConversationSnapshot stores an explicit conversation type independently
+// of message-derived hints. Its observation order is unrelated to message recency.
+func (s *Store) ApplyGoogleConversationSnapshot(c *Conversation, protocol string, boundary int64) error {
 	existing, err := s.GetConversation(c.ConversationID)
 	if err == nil && existing != nil {
 		snapshotTS := c.LastMessageTS
@@ -581,5 +641,5 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 			c.UnreadCount = 0
 		}
 	}
-	return s.UpsertConversation(c)
+	return s.upsertConversation(c, normalizeDisplayProtocol(protocol), boundary)
 }
