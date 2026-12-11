@@ -75,6 +75,7 @@ const (
 	defaultVideoCompatMaxPass      = 1024
 	defaultMaxOutputBytes          = 128 << 20
 	defaultMinCacheFreeBytes       = 256 << 20
+	freeSpaceWriteChunk            = 256 << 10
 	maxConcurrentVideoTranscodes   = 2
 	maxQueuedVideoJobs             = 8
 	maxConcurrentLegacyFetches     = 4
@@ -419,6 +420,13 @@ func (c *VideoCompatCache) SetMaxCacheBytesForTest(n int64) {
 	}
 }
 
+// SetMaxOutputBytesForTest overrides the output size cap in unit tests.
+func (c *VideoCompatCache) SetMaxOutputBytesForTest(n int64) {
+	if c != nil && n > 0 {
+		c.maxOutputBytes = n
+	}
+}
+
 // SetFreeSpaceCheckForTest overrides the cache volume free-space margin and
 // stat function in unit tests.
 func (c *VideoCompatCache) SetFreeSpaceCheckForTest(minFree int64, fn func(string) (uint64, error)) {
@@ -478,6 +486,89 @@ func (c *VideoCompatCache) releaseCacheFreeMargin(reserved int64) {
 		c.pendingFreeSpaceBytes = 0
 	}
 	c.spaceMu.Unlock()
+}
+
+func compatFreeSpaceShortfall(mode VideoCompatMode) (VideoCompatResult, error) {
+	if mode == VideoCompatAuto {
+		return VideoCompatResult{Passthrough: true, TransientFallback: true}, nil
+	}
+	return VideoCompatResult{}, ErrInsufficientCacheSpace
+}
+
+func (c *VideoCompatCache) writeChunkedReleasingFreeSpace(w io.Writer, data []byte, reservedSpace *int64) (int64, error) {
+	var total int64
+	for len(data) > 0 {
+		chunk := data
+		if len(chunk) > freeSpaceWriteChunk {
+			chunk = chunk[:freeSpaceWriteChunk]
+		}
+		n, err := w.Write(chunk)
+		if n > 0 {
+			total += int64(n)
+			if reservedSpace != nil && *reservedSpace > 0 {
+				release := min(int64(n), *reservedSpace)
+				c.releaseCacheFreeMargin(release)
+				*reservedSpace -= release
+			}
+		}
+		if err != nil {
+			return total, err
+		}
+		if n != len(chunk) {
+			return total, io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return total, nil
+}
+
+func (c *VideoCompatCache) copyReaderReleasingFreeSpace(
+	ctx context.Context,
+	dst io.Writer,
+	src io.Reader,
+	cacheDir string,
+	remainingCap int64,
+	reservedSpace *int64,
+) (int64, error) {
+	buf := make([]byte, freeSpaceWriteChunk)
+	var copied int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return copied, err
+		}
+		maxRead := (remainingCap - copied) + 1
+		if maxRead > int64(len(buf)) {
+			maxRead = int64(len(buf))
+		}
+		nr, rErr := src.Read(buf[:maxRead])
+		if nr > 0 {
+			if copied+int64(nr) > remainingCap {
+				return copied + int64(nr), ErrTooLarge
+			}
+			if int64(nr) > *reservedSpace {
+				need := int64(nr) - *reservedSpace
+				chunkSpace, ok := c.reserveCacheFreeMargin(cacheDir, need)
+				if !ok {
+					return copied, ErrInsufficientCacheSpace
+				}
+				*reservedSpace += chunkSpace
+				if beforeFreeSpaceWriteHook != nil {
+					beforeFreeSpaceWriteHook(*reservedSpace)
+				}
+			}
+			nw, wErr := c.writeChunkedReleasingFreeSpace(dst, buf[:nr], reservedSpace)
+			copied += nw
+			if wErr != nil {
+				return copied, wErr
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				return copied, nil
+			}
+			return copied, rErr
+		}
+	}
 }
 
 // HasVideoTranscoder reports whether ffmpeg with libx264 encoding is available.
@@ -1834,10 +1925,12 @@ func (c *VideoCompatCache) StoreLegacyRawPinned(sourceHash string, data []byte) 
 	tmpPath := tmpOut.Name()
 	defer os.Remove(tmpPath)
 	_ = tmpOut.Chmod(videoCompatFileMode)
-	_, writeErr := tmpOut.Write(data)
+	_, writeErr := c.writeChunkedReleasingFreeSpace(tmpOut, data, &reservedSpace)
 	closeErr := tmpOut.Close()
-	c.releaseCacheFreeMargin(reservedSpace)
-	reservedSpace = 0
+	if reservedSpace > 0 {
+		c.releaseCacheFreeMargin(reservedSpace)
+		reservedSpace = 0
+	}
 	if writeErr != nil {
 		return nil, writeErr
 	}
@@ -1935,17 +2028,15 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 	h := sha256.New()
 	mw := io.MultiWriter(tmpOut, h)
 	if len(prefix) > 0 {
-		n, wErr := mw.Write(prefix)
-		c.releaseCacheFreeMargin(prefixSpace)
-		reservedSpace -= prefixSpace
-		totalSize += int64(n)
+		n, wErr := c.writeChunkedReleasingFreeSpace(mw, prefix, &reservedSpace)
+		totalSize += n
 		if wErr != nil {
 			_ = tmpOut.Close()
 			return "", 0, nil, wErr
 		}
 	}
 	if rest != nil {
-		buf := make([]byte, 256<<10)
+		buf := make([]byte, freeSpaceWriteChunk)
 		for {
 			if err := ctx.Err(); err != nil {
 				_ = tmpOut.Close()
@@ -1974,10 +2065,8 @@ func (c *VideoCompatCache) StoreLegacyRawStreamPinned(ctx context.Context, prefi
 				if beforeFreeSpaceWriteHook != nil {
 					beforeFreeSpaceWriteHook(chunkSpace)
 				}
-				nw, wErr := mw.Write(buf[:nr])
-				c.releaseCacheFreeMargin(chunkSpace)
-				reservedSpace -= chunkSpace
-				totalSize += int64(nw)
+				nw, wErr := c.writeChunkedReleasingFreeSpace(mw, buf[:nr], &reservedSpace)
+				totalSize += nw
 				if wErr != nil {
 					_ = tmpOut.Close()
 					return "", 0, nil, wErr
@@ -2371,6 +2460,28 @@ func (c *VideoCompatCache) resolveUncached(
 		}
 	}()
 
+	var inSpaceReserve int64
+	defer func() {
+		if inSpaceReserve > 0 {
+			c.releaseCacheFreeMargin(inSpaceReserve)
+		}
+	}()
+	initialSpaceNeed := int64(headN)
+	if sourceSizeHint > 0 {
+		initialSpaceNeed = inReserve
+	}
+	if initialSpaceNeed > 0 {
+		reservedSpace, ok := c.reserveCacheFreeMargin(cacheDir, initialSpaceNeed)
+		if !ok {
+			_ = rc.Close()
+			return compatFreeSpaceShortfall(mode)
+		}
+		inSpaceReserve = reservedSpace
+		if beforeFreeSpaceWriteHook != nil {
+			beforeFreeSpaceWriteHook(inSpaceReserve)
+		}
+	}
+
 	tmpIn, err := os.CreateTemp(cacheDir, ".compat-in-*.tmp")
 	if err != nil {
 		_ = rc.Close()
@@ -2380,31 +2491,39 @@ func (c *VideoCompatCache) resolveUncached(
 	defer os.Remove(inPath)
 
 	_ = tmpIn.Chmod(videoCompatFileMode)
-	if _, err := tmpIn.Write(headBuf[:headN]); err != nil {
-		_ = tmpIn.Close()
-		_ = rc.Close()
-		return VideoCompatResult{}, err
+	if headN > 0 {
+		if _, err := c.writeChunkedReleasingFreeSpace(tmpIn, headBuf[:headN], &inSpaceReserve); err != nil {
+			_ = tmpIn.Close()
+			_ = rc.Close()
+			return VideoCompatResult{}, err
+		}
 	}
 	remainingCap := c.maxInputBytes - int64(headN)
 	if remainingCap < 0 {
 		remainingCap = 0
 	}
-	limited := io.LimitReader(rc, remainingCap+1)
-	copied, copyErr := io.Copy(tmpIn, limited)
+	copied, copyErr := c.copyReaderReleasingFreeSpace(ctx, tmpIn, rc, cacheDir, remainingCap, &inSpaceReserve)
 	closeErr := tmpIn.Close()
 	_ = rc.Close()
+	if inSpaceReserve > 0 {
+		c.releaseCacheFreeMargin(inSpaceReserve)
+		inSpaceReserve = 0
+	}
 	if copyErr != nil {
+		if errors.Is(copyErr, ErrTooLarge) {
+			if mode == VideoCompatAuto {
+				c.markPassthrough(sourceHash, mode, normMIME)
+				return VideoCompatResult{Passthrough: true}, nil
+			}
+			return VideoCompatResult{}, ErrTooLarge
+		}
+		if errors.Is(copyErr, ErrInsufficientCacheSpace) {
+			return compatFreeSpaceShortfall(mode)
+		}
 		return VideoCompatResult{}, copyErr
 	}
 	if closeErr != nil {
 		return VideoCompatResult{}, closeErr
-	}
-	if copied > remainingCap {
-		if mode == VideoCompatAuto {
-			c.markPassthrough(sourceHash, mode, normMIME)
-			return VideoCompatResult{Passthrough: true}, nil
-		}
-		return VideoCompatResult{}, ErrTooLarge
 	}
 
 	actualInSize := int64(headN) + copied
@@ -2454,6 +2573,19 @@ func (c *VideoCompatCache) resolveUncached(
 			c.releaseReservation(outReserve)
 		}
 	}()
+
+	outSpaceReserve, ok := c.reserveCacheFreeMargin(cacheDir, outBudgetCap)
+	if !ok {
+		return compatFreeSpaceShortfall(mode)
+	}
+	defer func() {
+		if outSpaceReserve > 0 {
+			c.releaseCacheFreeMargin(outSpaceReserve)
+		}
+	}()
+	if beforeFreeSpaceWriteHook != nil && outSpaceReserve > 0 {
+		beforeFreeSpaceWriteHook(outSpaceReserve)
+	}
 
 	tmpOut, err := os.CreateTemp(cacheDir, ".compat-out-*.tmp")
 	if err != nil {
@@ -2533,6 +2665,8 @@ func (c *VideoCompatCache) resolveUncached(
 		c.removeCacheEntry(cacheDir, prevBase)
 	}
 	_ = os.Remove(inPath)
+	c.releaseCacheFreeMargin(outSpaceReserve)
+	outSpaceReserve = 0
 	c.releaseReservation(inReserve)
 	inReserve = 0
 	c.releaseReservation(outReserve)
