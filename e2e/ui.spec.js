@@ -8960,6 +8960,21 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
   }
 });
 
+// Bounds a wait on a hand-rolled route gate, so a gate that never opens fails
+// at its own step, with the gate state in the error, instead of surfacing only
+// as the 30 s test timeout.
+async function waitForRouteGate(gate, describeStall, timeoutMs = 10_000) {
+  let timer;
+  const stalled = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${describeStall()} (waited ${timeoutMs} ms)`)), timeoutMs);
+  });
+  try {
+    await Promise.race([gate, stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page, request }) => {
   const olderDeletedID = 'tmp_r5_aborted_seen_404';
   let holdOlder404 = true;
@@ -8972,7 +8987,15 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
+  // The drafts hold is keyed to which latest page the app has been served, not
+  // to a request count. Any `messages` SSE event (the e2e notifier's 5 s
+  // fallback tick after beforeEach's /_e2e/drafts write is one) starts an extra
+  // latest refresh with its own /api/drafts fetch, so a count from the open is
+  // not a stable way to find Refresh 1. draftsFetchCount is kept for the error.
   let draftsFetchCount = 0;
+  let heldDraftsCount = 0;
+  let refresh1PagesServed = 0;
+  let refresh2PagesServed = 0;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8983,6 +9006,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   let phase = 'initial';
+  const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, `
+    + `refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
 
   try {
     await useLegacyPrimaryMode(page);
@@ -8993,7 +9018,12 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       async route => {
         try {
           draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          // Hold every drafts fetch made after a Refresh 1 page (which still
+          // lists olderDeletedID) was served and before a Refresh 2 page was.
+          // Each comes from Refresh 1 or another refresh older than Refresh 2,
+          // so none may commit before Refresh 2 does.
+          if (refresh1PagesServed > 0 && refresh2PagesServed === 0) {
+            heldDraftsCount += 1;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -9048,6 +9078,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
       if (phase === 'refresh1_seen_then_aborted') {
+        refresh1PagesServed += 1;
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,
@@ -9065,6 +9096,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         return { response, payload, messages: [marker1, staleSeen, ...list.slice(0, 98)] };
       }
       if (phase === 'refresh2_committed') {
+        refresh2PagesServed += 1;
         const marker2 = syntheticOutgoingMessage({
           id: 'e2e-r5-committed-refresh-marker',
           conversationID: pagedConversationID,
@@ -9085,12 +9117,23 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
     });
-    await older404Started;
+    await waitForRouteGate(
+      older404Started,
+      () => `older pagination never sent the /messages-around probe for ${olderDeletedID} (${gateState()})`,
+    );
+
+    // TEMPORARY repro (removed before merge): force the extra pre-flip latest refresh that the
+    // e2e notifier's 5 s fallback tick sometimes causes, so the old count-based gate hangs every run.
+    await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 500);
+    await expect.poll(() => draftsFetchCount, { message: 'extra latest refresh fetched drafts' }).toBeGreaterThanOrEqual(2);
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
     phase = 'refresh1_seen_then_aborted';
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
-    await abortedDraftsStarted;
+    await waitForRouteGate(
+      abortedDraftsStarted,
+      () => `Refresh 1 never reached /api/drafts after its latest page was served (${gateState()})`,
+    );
 
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
     phase = 'refresh2_committed';
