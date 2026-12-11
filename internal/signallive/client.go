@@ -2896,6 +2896,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 		isNewConv bool
 		isNewMsg  bool
 	)
+	replyToID := signalQuoteReplyID(conversationID, env.DataMessage.Quote)
 	if err := b.store.InTx(func(tx *db.StoreTx) error {
 		body := env.DataMessage.displayBody()
 		hasUserContent := env.DataMessage.hasConversationalContent()
@@ -2978,7 +2979,7 @@ func (b *Bridge) handleDataMessage(account string, env *signalEnvelope) error {
 			Status:         "received",
 			IsFromMe:       false,
 			MentionsMe:     signalMentionsMe(env.DataMessage.Mentions, account),
-			ReplyToID:      signalQuoteReplyID(conversationID, env.DataMessage.Quote),
+			ReplyToID:      replyToID,
 			SourcePlatform: "signal",
 			SourceID:       sourceID,
 		}
@@ -3095,6 +3096,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 		isNewMsg       bool
 		cleanupMediaID string
 	)
+	initialReplyToID := signalQuoteReplyID(conversationID, sent.Quote)
 	if err := b.store.InTx(func(tx *db.StoreTx) error {
 		body := sent.displayBody()
 		hasUserContent := sent.hasConversationalContent()
@@ -3119,7 +3121,7 @@ func (b *Bridge) handleSentMessage(account string, env *signalEnvelope, synthesi
 			messageID = "signal:" + strconv.FormatInt(timestamp, 10)
 		}
 		messageTimestamp := timestamp
-		replyToID := signalQuoteReplyID(conversationID, sent.Quote)
+		replyToID := initialReplyToID
 		if existingMsg != nil {
 			messageID = existingMsg.MessageID
 			if existingMsg.TimestampMS > 0 {
