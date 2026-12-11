@@ -1009,6 +1009,7 @@ func (s *MessageService) ObserveUncorrelatedEcho(
 		AccountID:            echo.AccountID,
 		RemoteConversationID: echo.RemoteConversationID,
 		RemoteMessageID:      echo.RemoteMessageID,
+		Status:               echo.Status,
 		Body:                 echo.Body,
 		Media:                echo.Media,
 		MIME:                 echo.MIME,

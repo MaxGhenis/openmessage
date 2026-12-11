@@ -1963,6 +1963,7 @@ func (w *Worker) observeUncorrelatedEcho(
 		AccountID:            accountID,
 		RemoteConversationID: v2keys.NormalizeRemoteConversationID(string(platform), event.RemoteConversationID),
 		RemoteMessageID:      remoteMessageID,
+		Status:               event.Status,
 		Body:                 event.Body,
 		Media:                media,
 		MIME:                 mime,
@@ -2187,6 +2188,13 @@ func (w *Worker) messageProjection(
 		})
 	}
 
+	var legacySendStatus *string
+	if direction == sqlite.MessageDirectionOutgoing && bridge.IsFailedSendStatus(event.Status) {
+		if status := strings.TrimSpace(event.Status); status != "" {
+			legacySendStatus = &status
+		}
+	}
+
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
@@ -2198,6 +2206,7 @@ func (w *Worker) messageProjection(
 			Direction:        direction,
 			Body:             event.Body,
 			ReplyToRemoteID:  replyToRemoteID,
+			LegacySendStatus: legacySendStatus,
 			State:            sqlite.MessageStateActive,
 			OccurredAtMS:     occurredAtMS,
 		},

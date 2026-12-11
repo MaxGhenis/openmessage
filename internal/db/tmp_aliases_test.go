@@ -2587,6 +2587,12 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 			projTS:         2000,
 		},
 		{
+			name:           "projection_before_echo_confirmation_after_lock",
+			storeEcho:      false,
+			resultRemoteID: "canon-locked-after-lock",
+			projTS:         5000,
+		},
+		{
 			name:          "outOfOrder_stored_echo_locked",
 			storeEcho:     true,
 			preClaimAlias: true,
