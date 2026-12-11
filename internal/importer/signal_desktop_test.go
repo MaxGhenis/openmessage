@@ -2682,7 +2682,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("folds pre-upgrade encrypted empty-ref alias matching Desktop editHistory body", func(t *testing.T) {
+	t.Run("pre-upgrade empty-ref alias matching only older Desktop editHistory stays distinct when canonical exists", func(t *testing.T) {
 		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 		if err != nil {
 			t.Fatalf("db.New: %v", err)
@@ -2690,9 +2690,11 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		defer store.Close()
 
 		const convoID = "signal:+15551234567"
-		const ts = int64(1700000775000)
+		const tsKeepCanon = int64(1700000775000)
+		const tsKeepCanonPreUpgrade = int64(1700000775500)
+		const tsNoCanon = int64(1700000776000)
 		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: ts, Participants: "[]",
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: tsNoCanon, Participants: "[]",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
@@ -2700,29 +2702,62 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		const relAtt = "enc/hist-caption.jpg"
 		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
-				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: ts,
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: tsNoCanon,
 			}},
-			Messages: []signalDesktopMessageRow{{
-				ID: "desktop-enc-hist", ConversationID: "priv-peer", Type: "outgoing",
-				Body: "new caption", SentAt: ts, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
-				EditHistoryJSON: fmt.Sprintf(`[{"body":"old caption","timestamp":%d},{"body":"new caption","timestamp":%d}]`, ts, ts+300),
-			}},
+			Messages: []signalDesktopMessageRow{
+				{
+					ID: "desktop-enc-hist-canon", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "new caption", SentAt: tsKeepCanon, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"old caption","timestamp":%d}]`, tsKeepCanon),
+				},
+				{
+					ID: "desktop-enc-hist-canon-preupgrade", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "new caption", SentAt: tsKeepCanonPreUpgrade, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"old caption","timestamp":%d}]`, tsKeepCanonPreUpgrade),
+				},
+				{
+					ID: "desktop-enc-hist-nocanon", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "new caption", SentAt: tsNoCanon, AttachmentPath: relAtt, AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"old caption","timestamp":%d}]`, tsNoCanon),
+				},
+			},
 		})
 
-		localID, localSrc := signalDesktopMessageIDs(convoID, "+15550001111", ts, "", true)
-		canonID := fmt.Sprintf("signal:%d", ts)
+		localKeepID, localKeepSrc := signalDesktopMessageIDs(convoID, "+15550001111", tsKeepCanon, "", true)
+		canonID := fmt.Sprintf("signal:%d", tsKeepCanon)
+		localKeepPreID, localKeepPreSrc := signalDesktopMessageIDs(convoID, "+15550001111", tsKeepCanonPreUpgrade, "", true)
+		canonPreID := fmt.Sprintf("signal:%d", tsKeepCanonPreUpgrade)
+		localUpdateID, localUpdateSrc := signalDesktopMessageIDs(convoID, "+15550001111", tsNoCanon, "", true)
 		for _, m := range []*db.Message{
 			{
-				MessageID: localID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
-				Body: "old caption", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				MessageID: localKeepID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "old caption", TimestampMS: tsKeepCanon, Status: "sent", IsFromMe: true, Edited: true,
 				MediaID: "", MimeType: "",
-				SourcePlatform: "signal", SourceID: localSrc,
+				SourcePlatform: "signal", SourceID: localKeepSrc,
 			},
 			{
 				MessageID: canonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
-				Body: "new caption", TimestampMS: ts, Status: "sent", IsFromMe: true,
+				Body: "new caption", TimestampMS: tsKeepCanon, Status: "sent", IsFromMe: true,
 				MediaID: "v2blob:canon-hist", MimeType: "image/jpeg",
-				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", ts),
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsKeepCanon),
+			},
+			{
+				MessageID: localKeepPreID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "old caption", TimestampMS: tsKeepCanonPreUpgrade, Status: "sent", IsFromMe: true, Edited: false,
+				MediaID: "", MimeType: "",
+				SourcePlatform: "signal", SourceID: localKeepPreSrc,
+			},
+			{
+				MessageID: canonPreID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "new caption", TimestampMS: tsKeepCanonPreUpgrade, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:canon-hist-pre", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsKeepCanonPreUpgrade),
+			},
+			{
+				MessageID: localUpdateID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "old caption", TimestampMS: tsNoCanon, Status: "sent", IsFromMe: true,
+				MediaID: "", MimeType: "",
+				SourcePlatform: "signal", SourceID: localUpdateSrc,
 			},
 		} {
 			if err := store.UpsertMessage(m); err != nil {
@@ -2735,12 +2770,29 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}).ImportFromDB(store); err != nil || len(res.Errors) != 0 {
 			t.Fatalf("ImportFromDB = %+v, %v", res, err)
 		}
-		if gone, _ := store.GetMessageByID(localID); gone != nil {
-			t.Fatalf("empty-ref alias matching editHistory not folded: %+v", gone)
+		if keptAlias, _ := store.GetMessageByID(localKeepID); keptAlias == nil || keptAlias.Body != "old caption" {
+			t.Fatalf("edited alias matching only older Desktop revision was deleted or altered: %+v", keptAlias)
+		}
+		if keptPreAlias, _ := store.GetMessageByID(localKeepPreID); keptPreAlias == nil || keptPreAlias.Body != "old caption" {
+			t.Fatalf("pre-upgrade alias matching only older Desktop revision was deleted or altered: %+v", keptPreAlias)
 		}
 		gotCanon, _ := store.GetMessageByID(canonID)
 		if gotCanon == nil || gotCanon.Body != "new caption" || gotCanon.MediaID != "v2blob:canon-hist" {
-			t.Fatalf("canonical after editHistory-matched fold = %+v", gotCanon)
+			t.Fatalf("canonical after older-revision collision = %+v", gotCanon)
+		}
+		gotCanonPre, _ := store.GetMessageByID(canonPreID)
+		if gotCanonPre == nil || gotCanonPre.Body != "new caption" || gotCanonPre.MediaID != "v2blob:canon-hist-pre" {
+			t.Fatalf("canonical after pre-upgrade older-revision collision = %+v", gotCanonPre)
+		}
+		msgs, err := store.GetMessagesByConversation(convoID, 20)
+		if err != nil {
+			t.Fatalf("GetMessagesByConversation: %v", err)
+		}
+		if len(msgs) != 5 {
+			t.Fatalf("got %d messages, want 5 (2 kept+canon pairs + 1 updated no-canon row): %+v", len(msgs), msgs)
+		}
+		if updatedLocal, _ := store.GetMessageByID(localUpdateID); updatedLocal == nil || updatedLocal.Body != "new caption" {
+			t.Fatalf("unedited pre-upgrade local row without canonical = %+v, want new caption", updatedLocal)
 		}
 	})
 
@@ -2832,7 +2884,7 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-upgrade empty-ref [Photo] gets first caption without duplicating, and edited alias colliding with photo caption stays distinct", func(t *testing.T) {
+	t.Run("pre-upgrade empty-ref [Photo] gets first caption without duplicating, and edited alias or mismatched audio stays distinct", func(t *testing.T) {
 		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 		if err != nil {
 			t.Fatalf("db.New: %v", err)
@@ -2841,9 +2893,12 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 
 		const convoID = "signal:+15551234567"
 		const photoTS = int64(1700000810000)
+		const pathlessPhotoTS = int64(1700000815000)
 		const collideTS = int64(1700000820000)
+		const audioCollideTS = int64(1700000825000)
+		const audioTranscriptTS = int64(1700000830000)
 		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: collideTS, Participants: "[]",
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: audioTranscriptTS, Participants: "[]",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
@@ -2858,6 +2913,16 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("seed photoLocalID: %v", err)
 		}
 
+		// 1b) Pre-upgrade captionless [Photo] stored without MediaID where Desktop exports ContentType only (no AttachmentPath).
+		pathlessPhotoID, pathlessPhotoSrc := signalDesktopMessageIDs(convoID, "+15550001111", pathlessPhotoTS, "", true)
+		if err := store.UpsertMessage(&db.Message{
+			MessageID: pathlessPhotoID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "[Photo]", TimestampMS: pathlessPhotoTS, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: pathlessPhotoSrc,
+		}); err != nil {
+			t.Fatalf("seed pathlessPhotoID: %v", err)
+		}
+
 		// 2) Pre-upgrade edited text A carrying received time == collideTS, colliding with unedited photo B sent at collideTS with caption == A.Body.
 		collideLocalID, collideLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", collideTS, "", true)
 		if err := store.UpsertMessage(&db.Message{
@@ -2868,21 +2933,94 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("seed collideLocalID: %v", err)
 		}
 
+		// 3) Pre-upgrade [Audio] with transcript colliding with canonical photo receiving its first caption.
+		audioLocalID, audioLocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", audioCollideTS, "", true)
+		photoCanonID := fmt.Sprintf("signal:%d", audioCollideTS)
+		model := "whisper-tiny"
+		for _, m := range []*db.Message{
+			{
+				MessageID: audioLocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Audio]", TimestampMS: audioCollideTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: audioLocalSrc,
+			},
+			{
+				MessageID: photoCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Photo]", TimestampMS: audioCollideTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:photo-collide", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", audioCollideTS),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed audio/photo collision %s: %v", m.MessageID, err)
+			}
+		}
+		if err := store.SetMessageTranscript(audioLocalID, "audio A transcript", &model); err != nil {
+			t.Fatalf("SetMessageTranscript(audioLocal): %v", err)
+		}
+		if err := store.SetMessageTranscript(photoCanonID, "photo B transcript", &model); err != nil {
+			t.Fatalf("SetMessageTranscript(photoCanon): %v", err)
+		}
+
+		// 4) Pre-upgrade [Audio] with transcript A colliding with distinct canonical [Audio] holding transcript B.
+		audio2LocalID, audio2LocalSrc := signalDesktopMessageIDs(convoID, "+15550001111", audioTranscriptTS, "", true)
+		audio2CanonID := fmt.Sprintf("signal:%d", audioTranscriptTS)
+		for _, m := range []*db.Message{
+			{
+				MessageID: audio2LocalID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Audio]", TimestampMS: audioTranscriptTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: audio2LocalSrc,
+			},
+			{
+				MessageID: audio2CanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "[Audio]", TimestampMS: audioTranscriptTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:audio-collide", MimeType: "audio/ogg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", audioTranscriptTS),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed audio2 collision %s: %v", m.MessageID, err)
+			}
+		}
+		if err := store.SetMessageTranscript(audio2LocalID, "voice note A", &model); err != nil {
+			t.Fatalf("SetMessageTranscript(audio2Local): %v", err)
+		}
+		if err := store.SetMessageTranscript(audio2CanonID, "voice note B", &model); err != nil {
+			t.Fatalf("SetMessageTranscript(audio2Canon): %v", err)
+		}
+
 		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
-				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: collideTS,
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: audioTranscriptTS,
 			}},
 			Messages: []signalDesktopMessageRow{
 				{
 					ID: "desktop-photo-first-caption", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "vacation", SentAt: photoTS,
 					AttachmentPath: "enc/vacation.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
-					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d},{"body":"vacation","timestamp":%d}]`, photoTS, photoTS+500),
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, photoTS),
+				},
+				{
+					ID: "desktop-pathless-photo-first-caption", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "pathless vacation", SentAt: pathlessPhotoTS,
+					ContentType:     "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, pathlessPhotoTS),
 				},
 				{
 					ID: "desktop-collide-photo", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "shared caption", SentAt: collideTS,
 					AttachmentPath: "enc/collide.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+				},
+				{
+					ID: "desktop-photo-audio-collide", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "sunset caption", SentAt: audioCollideTS,
+					AttachmentPath: "enc/sunset.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, audioCollideTS),
+				},
+				{
+					ID: "desktop-audio-transcript-collide", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "memo caption", SentAt: audioTranscriptTS,
+					AttachmentPath: "enc/memo.ogg", AttachmentEncrypted: true, ContentType: "audio/ogg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, audioTranscriptTS),
 				},
 			},
 		})
@@ -2892,21 +3030,38 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("ImportFromDB = %+v, %v", res, err)
 		}
 
-		msgs, err := store.GetMessagesByConversation(convoID, 10)
+		msgs, err := store.GetMessagesByConversation(convoID, 20)
 		if err != nil {
 			t.Fatalf("GetMessagesByConversation: %v", err)
 		}
-		// Expect 3 messages total: 1 updated photoLocalID ("vacation") + 2 distinct at collideTS (collideLocalID edited text + signal:sent: photo).
-		if len(msgs) != 3 {
-			t.Fatalf("got %d messages, want 3 (%+v)", len(msgs), msgs)
+		// Expect 8 messages total:
+		// 1 (photoLocalID) + 1 (pathlessPhotoID) + 2 (collideLocalID + photo) + 2 (audioLocalID + photoCanonID) + 2 (audio2LocalID + audio2CanonID).
+		if len(msgs) != 8 {
+			t.Fatalf("got %d messages, want 8 (%+v)", len(msgs), msgs)
 		}
 		gotPhoto, _ := store.GetMessageByID(photoLocalID)
 		if gotPhoto == nil || gotPhoto.Body != "vacation" || !gotPhoto.Edited {
 			t.Fatalf("updated captionless photo = %+v, want Body=vacation Edited=true", gotPhoto)
 		}
+		gotPathless, _ := store.GetMessageByID(pathlessPhotoID)
+		if gotPathless == nil || gotPathless.Body != "pathless vacation" || !gotPathless.Edited {
+			t.Fatalf("updated pathless captionless photo = %+v, want Body=pathless vacation Edited=true", gotPathless)
+		}
 		gotEditedAlias, _ := store.GetMessageByID(collideLocalID)
 		if gotEditedAlias == nil || gotEditedAlias.Body != "shared caption" || !gotEditedAlias.Edited {
 			t.Fatalf("edited colliding alias = %+v, want preserved", gotEditedAlias)
+		}
+		gotAudio, _ := store.GetMessageByID(audioLocalID)
+		if gotAudio == nil || gotAudio.Body != "[Audio]" || gotAudio.Transcript != "audio A transcript" {
+			t.Fatalf("unrelated audio A altered or deleted = %+v, want [Audio] with transcript", gotAudio)
+		}
+		gotAudio2Local, _ := store.GetMessageByID(audio2LocalID)
+		gotAudio2Canon, _ := store.GetMessageByID(audio2CanonID)
+		if gotAudio2Local == nil || gotAudio2Local.Transcript != "voice note A" {
+			t.Fatalf("audio2 local transcript lost = %+v, want voice note A", gotAudio2Local)
+		}
+		if gotAudio2Canon == nil || gotAudio2Canon.Body != "memo caption" || gotAudio2Canon.Transcript != "voice note B" {
+			t.Fatalf("audio2 canonical = %+v, want memo caption + voice note B", gotAudio2Canon)
 		}
 	})
 }

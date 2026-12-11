@@ -610,6 +610,11 @@ func (s *Store) recordOutgoingMessage(m *Message, wireTmpID, deleteDraftID strin
 			}
 			if editedAtMS > st.LiveEditedAtMS {
 				st.LiveEditedAtMS = editedAtMS
+			} else if editedAtMS == 0 && v2EditedApplied && st.LiveEditedAtMS > 0 {
+				// A pre-upgrade v2 edit carries no Signal edit timestamp; if
+				// clock skew caused it to overwrite a newer body, clear the
+				// stored Signal edit time so live/WAL replay can restore it.
+				st.LiveEditedAtMS = 0
 			}
 			st.BodySynthesized = false
 			st.BodySynthesizedKnown = true

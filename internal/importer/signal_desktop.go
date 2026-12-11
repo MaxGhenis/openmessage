@@ -261,16 +261,18 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			BodySynthesizedKnown: true,
 			Reactions:            desktopReactionStateMap(desktopReactions),
 		}
+		hasDesktopMedia := matchMediaRef != "" || strings.TrimSpace(row.ContentType) != ""
 		imported, updated, err := store.ReconcileSignalDesktopMessageWithOptions(
 			msg,
 			db.SignalDesktopReconcileOptions{
-				MatchMediaID:      matchMediaRef,
-				DesktopEditBodies: editBodies,
-				HasSentAt:         row.SentAt > 0,
-				InitialState:      initialState,
+				MatchMediaID:       matchMediaRef,
+				DesktopEditBodies:  editBodies,
+				HasSentAt:          row.SentAt > 0,
+				HasDesktopMedia:    hasDesktopMedia,
+				DesktopContentType: strings.TrimSpace(row.ContentType),
+				InitialState:       initialState,
 			},
 			func(existing, canonical *db.Message, existingState, canonicalState, state *db.SignalSyncState, hasMessage func(string) bool) (bool, string, *db.SignalSyncState) {
-				hasDesktopMedia := matchMediaRef != "" || strings.TrimSpace(row.ContentType) != ""
 				if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
 					merged := *canonical
 					mergedState := cloneSignalSyncStateLocal(state, canonical.MessageID)
@@ -1407,17 +1409,7 @@ func signalDesktopMessageIDs(conversationID, sender string, timestamp int64, bod
 }
 
 func signalDesktopAttachmentPlaceholder(mimeType string) string {
-	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
-	switch {
-	case strings.HasPrefix(mimeType, "image/"):
-		return "[Photo]"
-	case strings.HasPrefix(mimeType, "video/"):
-		return "[Video]"
-	case strings.HasPrefix(mimeType, "audio/"):
-		return "[Audio]"
-	default:
-		return "[Attachment]"
-	}
+	return db.SignalAttachmentPlaceholderForMIME(mimeType)
 }
 
 func encodeSignalDesktopLocalAttachment(path string) string {

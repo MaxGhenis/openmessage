@@ -1780,10 +1780,28 @@ func (s *Store) UpdateSignalMessageReactions(messageID, reactions, actorID, stor
 // SignalDesktopReconcileOptions configures optional matching hints when
 // reconciling a Signal Desktop message inside ReconcileSignalDesktopMessageWithOptions.
 type SignalDesktopReconcileOptions struct {
-	MatchMediaID      string
-	DesktopEditBodies []string
-	HasSentAt         bool
-	InitialState      *SignalSyncState
+	MatchMediaID       string
+	DesktopEditBodies  []string
+	HasSentAt          bool
+	HasDesktopMedia    bool
+	DesktopContentType string
+	InitialState       *SignalSyncState
+}
+
+// SignalAttachmentPlaceholderForMIME returns Signal's fallback placeholder body
+// for the given attachment MIME content type.
+func SignalAttachmentPlaceholderForMIME(mimeType string) string {
+	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.HasPrefix(mimeType, "image/"):
+		return "[Photo]"
+	case strings.HasPrefix(mimeType, "video/"):
+		return "[Video]"
+	case strings.HasPrefix(mimeType, "audio/"):
+		return "[Audio]"
+	default:
+		return "[Attachment]"
+	}
 }
 
 func isSignalMediaPlaceholderBody(body string) bool {
@@ -1795,7 +1813,34 @@ func isSignalMediaPlaceholderBody(body string) bool {
 	}
 }
 
-func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncState, desktopBody string, desktopEditBodies []string, desktopBodySynthesized bool) bool {
+func expectedDesktopPlaceholder(desktopContentType, desktopBody string, desktopBodySynthesized bool) string {
+	if ct := strings.TrimSpace(desktopContentType); ct != "" {
+		return SignalAttachmentPlaceholderForMIME(ct)
+	}
+	if desktopBodySynthesized && isSignalMediaPlaceholderBody(desktopBody) {
+		return strings.TrimSpace(desktopBody)
+	}
+	return ""
+}
+
+func signalRowsHoldDifferentTranscripts(a, b *Message) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta := strings.TrimSpace(a.Transcript)
+	tb := strings.TrimSpace(b.Transcript)
+	return ta != "" && tb != "" && ta != tb
+}
+
+func emptyRefBodyMatchesDesktop(
+	existing *Message,
+	existingState *SignalSyncState,
+	desktopBody string,
+	desktopEditBodies []string,
+	desktopBodySynthesized bool,
+	desktopContentType string,
+	hasCanonical bool,
+) bool {
 	if existing == nil {
 		return false
 	}
@@ -1804,30 +1849,47 @@ func emptyRefBodyMatchesDesktop(existing *Message, existingState *SignalSyncStat
 	if aliasHasEdit && len(desktopEditBodies) == 0 {
 		return false
 	}
+	if ct := strings.TrimSpace(desktopContentType); ct != "" && strings.TrimSpace(existing.MimeType) != "" {
+		if SignalAttachmentPlaceholderForMIME(existing.MimeType) != SignalAttachmentPlaceholderForMIME(ct) {
+			return false
+		}
+	}
 	trimmedExisting := strings.TrimSpace(existing.Body)
 	if trimmedExisting == "" {
-		return true
+		return !aliasHasEdit || (existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized)
 	}
 	if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
 		return true
 	}
 	hasEmptyHistory := false
+	matchedHistoryRevision := false
 	for _, histBody := range desktopEditBodies {
 		trimmedHist := strings.TrimSpace(histBody)
 		if trimmedHist == "" {
 			hasEmptyHistory = true
+			continue
 		}
 		if trimmedExisting == trimmedHist {
-			return true
+			matchedHistoryRevision = true
 		}
 	}
-	if aliasHasEdit {
-		return existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized && (desktopBodySynthesized || hasEmptyHistory)
+	if matchedHistoryRevision && !hasCanonical && !aliasHasEdit {
+		return true
 	}
+	existingIsPlaceholder := false
 	if existingState != nil && existingState.BodySynthesizedKnown {
-		return existingState.BodySynthesized
+		existingIsPlaceholder = existingState.BodySynthesized
+	} else if !aliasHasEdit {
+		existingIsPlaceholder = isSignalMediaPlaceholderBody(trimmedExisting)
 	}
-	return isSignalMediaPlaceholderBody(trimmedExisting) && (desktopBodySynthesized || hasEmptyHistory)
+	if !existingIsPlaceholder || (!desktopBodySynthesized && !hasEmptyHistory) {
+		return false
+	}
+	expectedPlaceholder := expectedDesktopPlaceholder(desktopContentType, desktopBody, desktopBodySynthesized)
+	if expectedPlaceholder == "" {
+		return trimmedExisting == "[Attachment]"
+	}
+	return trimmedExisting == expectedPlaceholder
 }
 
 // ReconcileSignalDesktopMessage atomically checks for existing local/canonical
@@ -1912,21 +1974,40 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 			if effectiveDesktopMedia == "" {
 				effectiveDesktopMedia = strings.TrimSpace(msg.MediaID)
 			}
-			hasDesktopAttachment := strings.HasPrefix(effectiveDesktopMedia, "signallocal:")
-			sameDesktopAttachment := hasDesktopAttachment &&
+			desktopContentType := strings.TrimSpace(opts.DesktopContentType)
+			if desktopContentType == "" {
+				desktopContentType = strings.TrimSpace(msg.MimeType)
+			}
+			hasDesktopPathMedia := strings.HasPrefix(effectiveDesktopMedia, "signallocal:")
+			hasDesktopAttachment := hasDesktopPathMedia || opts.HasDesktopMedia || desktopContentType != ""
+			sameDesktopAttachment := hasDesktopPathMedia &&
 				strings.TrimSpace(existing.MediaID) == effectiveDesktopMedia
+			mismatchedAttachmentType := hasDesktopAttachment &&
+				desktopContentType != "" &&
+				strings.TrimSpace(existing.MimeType) != "" &&
+				SignalAttachmentPlaceholderForMIME(existing.MimeType) != SignalAttachmentPlaceholderForMIME(desktopContentType)
 			desktopBodySynthesized := initialState != nil && initialState.BodySynthesizedKnown && initialState.BodySynthesized
 			emptyRefForAttachment := hasDesktopAttachment &&
-				strings.TrimSpace(existing.MediaID) == "" &&
-				emptyRefBodyMatchesDesktop(existing, existingState, msg.Body, opts.DesktopEditBodies, desktopBodySynthesized)
+				!mismatchedAttachmentType &&
+				(strings.TrimSpace(existing.MediaID) == "" || (!hasDesktopPathMedia && canonical == nil)) &&
+				emptyRefBodyMatchesDesktop(
+					existing,
+					existingState,
+					msg.Body,
+					opts.DesktopEditBodies,
+					desktopBodySynthesized,
+					desktopContentType,
+					canonical != nil,
+				)
 			if canonical != nil {
-				if !sameDesktopAttachment && !emptyRefForAttachment {
+				if (!sameDesktopAttachment && !emptyRefForAttachment) || signalRowsHoldDifferentTranscripts(existing, canonical) {
 					// Never fold or delete an unverified legacy signal:local row when
 					// a canonical sent row already exists; it may be a receive-time collision.
 					existing = nil
 				}
 			} else if !sameDesktopAttachment && !emptyRefForAttachment &&
-				((hasDesktopAttachment && strings.TrimSpace(existing.MediaID) == "") ||
+				(mismatchedAttachmentType ||
+					(hasDesktopAttachment && strings.TrimSpace(existing.MediaID) == "") ||
 					(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body))) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.

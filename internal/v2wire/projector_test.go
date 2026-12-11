@@ -502,6 +502,7 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 	const sentTSReplay = sentTS + 20000
 	const tsPreV2Update = sentTSReplay + 500
 	const tsLinkedAfterV2 = sentTSReplay + 1000
+	clock.now = time.UnixMilli(sentTSReplay)
 	enqueueConfirmedProjectorMessage(
 		t, v2, outbox, clock, projectorMessageSeed{
 			OutboxID: "outbox-pre-upgrade-replay", AccountID: signalAccountID,
@@ -530,6 +531,9 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 	if err := projector.projectConfirmedSince(context.Background(), &restartCursor); err != nil {
 		t.Fatalf("projectConfirmedSince(restart replay): %v", err)
 	}
+	if restartCursor.processedCountAt(sentTSReplay) != 1 {
+		t.Fatalf("restart replay processed count at %d = %d, want 1", sentTSReplay, restartCursor.processedCountAt(sentTSReplay))
+	}
 	replayCanonID := fmt.Sprintf("signal:%d", sentTSReplay)
 	afterRestart, _ := legacy.GetMessageByID(replayCanonID)
 	if afterRestart == nil || afterRestart.Body != "C" || !afterRestart.Edited {
@@ -537,6 +541,62 @@ func TestProjectorRecordsEditedTimestampInLegacySyncState(t *testing.T) {
 	}
 	if st, err := legacy.GetSignalSyncState(replayCanonID); err != nil || st.LiveEditedAtMS != tsLinkedAfterV2 {
 		t.Fatalf("sync state after restart replay = (%+v, %v), want LiveEditedAtMS=%d", st, err, tsLinkedAfterV2)
+	}
+
+	// When the local computer clock ran ahead of Signal's server clock, a replayed pre-upgrade
+	// v2 edit (editedAtMS=0) may overwrite C with B; it must clear LiveEditedAtMS so WAL/live
+	// replay of C at tsLinkedEarlier still restores C.
+	const sentTSReplayAhead = sentTS + 30000
+	const tsPreAheadUpdate = sentTSReplayAhead + 5000
+	const tsLinkedEarlier = sentTSReplayAhead + 1000
+	clock.now = time.UnixMilli(sentTSReplayAhead)
+	enqueueConfirmedProjectorMessage(
+		t, v2, outbox, clock, projectorMessageSeed{
+			OutboxID: "outbox-pre-upgrade-ahead", AccountID: signalAccountID,
+			ConversationID: convoID, Kind: sqlite.OutboxKindText,
+			LocalMessageID: "local-pre-upgrade-ahead", RequestID: "req-pre-upgrade-ahead",
+			RemoteID: fmt.Sprintf("%d", sentTSReplayAhead), Body: "A",
+		},
+	)
+	aheadRepo, err := sqlite.NewMessageRepository(v2, func() time.Time { return time.UnixMilli(tsPreAheadUpdate) })
+	if err != nil {
+		t.Fatalf("NewMessageRepository(ahead): %v", err)
+	}
+	if err := aheadRepo.ApplyOutboundEdit(context.Background(), signalAccountID, convoID, "local-pre-upgrade-ahead", "A", "B"); err != nil {
+		t.Fatalf("ApplyOutboundEdit(ahead): %v", err)
+	}
+	if err := projector.projectConfirmedSince(context.Background(), &cursor); err != nil {
+		t.Fatalf("projectConfirmedSince(initial ahead seed): %v", err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplayAhead,
+		Body: "C", EditedAtMS: tsLinkedEarlier, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(linked earlier clock): %v", err)
+	}
+	restartAheadCursor := newProjectorCursor(sentTSReplayAhead - 1)
+	if err := projector.projectConfirmedSince(context.Background(), &restartAheadCursor); err != nil {
+		t.Fatalf("projectConfirmedSince(restart ahead replay): %v", err)
+	}
+	if restartAheadCursor.processedCountAt(sentTSReplayAhead) != 1 {
+		t.Fatalf("restart ahead replay processed count at %d = %d, want 1", sentTSReplayAhead, restartAheadCursor.processedCountAt(sentTSReplayAhead))
+	}
+	aheadCanonID := fmt.Sprintf("signal:%d", sentTSReplayAhead)
+	if st, err := legacy.GetSignalSyncState(aheadCanonID); err != nil || st.LiveEditedAtMS != 0 {
+		t.Fatalf("sync state after ahead overwrite = (%+v, %v), want LiveEditedAtMS=0", st, err)
+	}
+	if _, err := legacy.ApplySignalEdit(db.SignalEditParams{
+		ConversationID: convoID, TargetTimestamp: sentTSReplayAhead,
+		Body: "C", EditedAtMS: tsLinkedEarlier, WindowMS: 1000,
+	}); err != nil {
+		t.Fatalf("ApplySignalEdit(replay C after ahead overwrite): %v", err)
+	}
+	restoredC, _ := legacy.GetMessageByID(aheadCanonID)
+	if restoredC == nil || restoredC.Body != "C" || !restoredC.Edited {
+		t.Fatalf("after replay C = %+v, want C restored", restoredC)
+	}
+	if st, err := legacy.GetSignalSyncState(aheadCanonID); err != nil || st.LiveEditedAtMS != tsLinkedEarlier {
+		t.Fatalf("sync state after replay C = (%+v, %v), want LiveEditedAtMS=%d", st, err, tsLinkedEarlier)
 	}
 }
 
