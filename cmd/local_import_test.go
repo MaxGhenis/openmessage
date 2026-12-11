@@ -268,3 +268,39 @@ func TestLocalImportRunnerPropagatesShutdownContext(t *testing.T) {
 		t.Fatalf("expected no shutdown error logs on context cancellation, got %q", logs.String())
 	}
 }
+
+func TestLocalImportRunnerSkipsLockedSignalWithoutStallingOtherSyncs(t *testing.T) {
+	var logs bytes.Buffer
+	var imessageCalls, publishes int
+	runner := &localImportRunner{
+		policy:            app.ParseLocalImportPolicy(""),
+		logger:            zerolog.New(&logs).Level(zerolog.InfoLevel),
+		usesWhatsAppLive:  func() bool { return true },
+		signalAccount:     func() (string, bool) { return "+15550100100", true },
+		iMessageSupported: func() bool { return true },
+		importSignalIncremental: func(context.Context, string) (*importer.ImportResult, error) {
+			return nil, importer.ErrSignalImportLocked
+		},
+		importSignalFull: func(context.Context, string) (*importer.ImportResult, error) {
+			return nil, importer.ErrSignalImportLocked
+		},
+		importIMessage: func() (*importer.ImportResult, error) {
+			imessageCalls++
+			return &importer.ImportResult{MessagesImported: 1}, nil
+		},
+		publish: func() { publishes++ },
+	}
+
+	runner.safeSyncIncremental()
+	runner.safeSyncSignalFull()
+
+	if imessageCalls != 1 {
+		t.Fatalf("imessage calls = %d, want 1 when Signal import lock is held", imessageCalls)
+	}
+	if publishes != 1 {
+		t.Fatalf("publish calls = %d, want 1 when iMessage imported while Signal was locked", publishes)
+	}
+	if bytes.Contains(logs.Bytes(), []byte(`"platform":"signal"`)) || bytes.Contains(logs.Bytes(), []byte(`unavailable`)) || bytes.Contains(logs.Bytes(), []byte(`failed`)) {
+		t.Fatalf("expected no Signal warn/error logs when skipping locked Signal poll, got %q", logs.String())
+	}
+}

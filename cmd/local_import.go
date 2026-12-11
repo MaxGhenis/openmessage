@@ -102,6 +102,10 @@ func (r *localImportRunner) syncIncremental() {
 			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 				return
 			}
+			if errors.Is(err, importer.ErrSignalImportLocked) {
+				r.logger.Debug().Str("platform", platform).Msg("Local platform sync skipped while import lock is held")
+				return
+			}
 			logSyncError(r.logger, r.lastImportErr, platform, err)
 			return
 		}
@@ -166,6 +170,10 @@ func (r *localImportRunner) syncSignalFull() {
 	result, err := r.importSignalFull(ctx, account)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, importer.ErrSignalImportLocked) {
+			r.logger.Debug().Msg("Periodic Signal full rescan skipped while import lock is held")
 			return
 		}
 		r.logger.Debug().Err(err).Msg("Periodic Signal full rescan failed")

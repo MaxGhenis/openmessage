@@ -854,3 +854,79 @@ func TestUpdateConversationMetadataPreservesStateAndTimestamps(t *testing.T) {
 		t.Fatalf("GetConversationSubjectState() = (%q, %v), want (cleared, nil)", state, err)
 	}
 }
+
+func TestUpsertImportedConversationPreservesNewerTimestampAndUnread(t *testing.T) {
+	store := newTestStore(t)
+
+	if err := store.UpsertImportedConversation(&Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15551234567"}]`,
+		LastMessageTS:  2000,
+		UnreadCount:    0,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("initial UpsertImportedConversation(): %v", err)
+	}
+
+	// Simulate newer live traffic advancing recency and unread count.
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice",
+		Participants:   `[{"name":"Alice","number":"+15551234567"}]`,
+		LastMessageTS:  5000,
+		UnreadCount:    2,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("live UpsertConversation(): %v", err)
+	}
+
+	// Stale snapshot import must not regress last_message_ts or clear unread_count.
+	if err := store.UpsertImportedConversation(&Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice Updated",
+		Participants:   `[{"name":"Alice Updated","number":"+15551234567"}]`,
+		LastMessageTS:  3000,
+		UnreadCount:    0,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("stale UpsertImportedConversation(): %v", err)
+	}
+
+	got, err := store.GetConversation("signal:+15551234567")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.LastMessageTS != 5000 {
+		t.Fatalf("LastMessageTS = %d, want preserved 5000", got.LastMessageTS)
+	}
+	if got.UnreadCount != 2 {
+		t.Fatalf("UnreadCount = %d, want preserved 2", got.UnreadCount)
+	}
+	if got.Name != "Alice Updated" {
+		t.Fatalf("Name = %q, want Alice Updated", got.Name)
+	}
+
+	// Newer snapshot import advances last_message_ts while preserving unread_count.
+	if err := store.UpsertImportedConversation(&Conversation{
+		ConversationID: "signal:+15551234567",
+		Name:           "Alice Updated",
+		Participants:   `[{"name":"Alice Updated","number":"+15551234567"}]`,
+		LastMessageTS:  7000,
+		UnreadCount:    0,
+		SourcePlatform: "signal",
+	}); err != nil {
+		t.Fatalf("newer UpsertImportedConversation(): %v", err)
+	}
+
+	got, err = store.GetConversation("signal:+15551234567")
+	if err != nil {
+		t.Fatalf("GetConversation(): %v", err)
+	}
+	if got.LastMessageTS != 7000 {
+		t.Fatalf("LastMessageTS = %d, want 7000", got.LastMessageTS)
+	}
+	if got.UnreadCount != 2 {
+		t.Fatalf("UnreadCount = %d, want preserved 2", got.UnreadCount)
+	}
+}

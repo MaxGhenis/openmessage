@@ -33,6 +33,7 @@ func setTestTempRoot(t *testing.T, dir string) {
 	t.Setenv("TMPDIR", dir)
 	t.Setenv("TMP", dir)
 	t.Setenv("TEMP", dir)
+	setTestCacheDir(t, t.TempDir())
 }
 
 func setTestCacheDir(t *testing.T, dir string) {
@@ -1040,7 +1041,9 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 	t.Run("stops copy mid-stream when volume free space drops below reserve", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "db.sqlite")
-		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 1024), 0o600); err != nil {
+		// Fixture exceeds copyFileChecked's 128 KiB buffer so at least one chunk
+		// is written before the mid-copy free-space check triggers.
+		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 256<<10), 0o600); err != nil {
 			t.Fatalf("write db: %v", err)
 		}
 		origMax := signalSnapshotMaxBytes
@@ -1053,15 +1056,15 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		})
 		signalSnapshotMaxBytes = 0
 		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "")
-		snapshotFreeSpaceCheckInterval = 128
+		snapshotFreeSpaceCheckInterval = 192 << 10
 
 		var calls atomic.Int32
 		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
 			if calls.Add(1) == 1 {
-				return 4096, true, nil
+				return 4 << 20, true, nil
 			}
-			// Simulate another writer consuming space down to the 512-byte reserve.
-			return 400, true, nil
+			// Simulate another writer consuming space below the 1 MiB reserve floor.
+			return 512 << 10, true, nil
 		}
 
 		snapTempRoot := t.TempDir()
@@ -1069,10 +1072,58 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "reserve") {
 			t.Fatalf("expected free-space reserve error mid-copy, got %v", err)
 		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected preflight + mid-copy space check (2 calls), got %d", got)
+		}
 		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
 			t.Fatal(err)
 		} else if count != 0 {
 			t.Fatalf("expected partial snapshot dir removed on mid-copy reserve stop, found %d", count)
+		}
+	})
+
+	t.Run("enforces temp free-space preflight and mid-copy reserve even with explicit byte cap", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "db.sqlite")
+		if err := os.WriteFile(dbPath, bytes.Repeat([]byte("a"), 256<<10), 0o600); err != nil {
+			t.Fatalf("write db: %v", err)
+		}
+		origMax := signalSnapshotMaxBytes
+		origAvail := tempDirAvailableBytesFn
+		origInterval := snapshotFreeSpaceCheckInterval
+		t.Cleanup(func() {
+			signalSnapshotMaxBytes = origMax
+			tempDirAvailableBytesFn = origAvail
+			snapshotFreeSpaceCheckInterval = origInterval
+		})
+		signalSnapshotMaxBytes = 0
+		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "1048576")
+
+		snapTempRoot := t.TempDir()
+		setTestTempRoot(t, snapTempRoot)
+
+		// Preflight must still reject when temp free space is below the 1 MiB reserve floor.
+		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
+			return 768 << 10, true, nil
+		}
+		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "available temp space") {
+			t.Fatalf("expected available temp space error with explicit cap, got %v", err)
+		}
+
+		// Live guard must still stop mid-copy when free space drops below reserve under the cap.
+		snapshotFreeSpaceCheckInterval = 192 << 10
+		var calls atomic.Int32
+		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
+			if calls.Add(1) == 1 {
+				return 4 << 20, true, nil
+			}
+			return 512 << 10, true, nil
+		}
+		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "reserve") {
+			t.Fatalf("expected mid-copy reserve error with explicit cap, got %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected preflight + mid-copy space check (2 calls), got %d", got)
 		}
 	})
 
@@ -2747,29 +2798,7 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 		})
 	}
 
-	t.Run("cancels during conversation write loop", func(t *testing.T) {
-		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
-		if err != nil {
-			t.Fatalf("db.New: %v", err)
-		}
-		defer store.Close()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		signalDesktopWriteStepHook = func(phase string) {
-			if phase == "conversation" {
-				cancel()
-			}
-		}
-		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true}
-		if _, err := imp.ImportFromDBContext(ctx, store); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled during conversation loop, got %v", err)
-		}
-		if convo, _ := store.GetConversation("signal:+15551234567"); convo != nil {
-			t.Fatalf("expected no conversation written after cancel, got %+v", convo)
-		}
-	})
-
-	t.Run("cancels during message write loop without caching lastSync", func(t *testing.T) {
+	t.Run("cancels during message write loop, flushes summaries for written chats without caching lastSync", func(t *testing.T) {
 		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
 		if err != nil {
 			t.Fatalf("db.New: %v", err)
@@ -2791,8 +2820,13 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 			t.Fatalf("expected context.Canceled during message loop, got %v", err)
 		}
 		signalDesktopWriteStepHook = nil
-		if convo, _ := store.GetConversation("signal:+15551234567"); convo != nil {
-			t.Fatalf("expected no conversation summary before all its messages land, got %+v", convo)
+		// c1 received m1 (ts=1000) before cancel, so its summary must exist with ts=1000 (not unwritten ActiveAt=2000).
+		convo, err := store.GetConversation("signal:+15551234567")
+		if err != nil || convo == nil {
+			t.Fatalf("expected conversation summary flushed for written messages on cancel, err=%v convo=%+v", err, convo)
+		}
+		if convo.LastMessageTS != 1000 {
+			t.Fatalf("flushed LastMessageTS = %d, want 1000 (newest written message)", convo.LastMessageTS)
 		}
 		msgs, err := store.GetMessagesByConversation("signal:+15551234567", 10)
 		if err != nil {
@@ -2801,7 +2835,7 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 		if len(msgs) != 1 {
 			t.Fatalf("expected only 1 message written before cancel, got %d", len(msgs))
 		}
-		// Subsequent non-canceled import must not be skipped via SkipUnchanged.
+		// Subsequent non-canceled import must not be skipped via SkipUnchanged and must advance timestamp to 2000.
 		res, err := imp.ImportFromDBContext(context.Background(), store)
 		if err != nil {
 			t.Fatalf("follow-up ImportFromDBContext: %v", err)
@@ -2809,26 +2843,57 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 		if res.MessagesImported != 1 {
 			t.Fatalf("expected remaining message imported after interrupted run, got res=%+v", res)
 		}
-		if convo, _ := store.GetConversation("signal:+15551234567"); convo == nil {
-			t.Fatal("expected conversation summary written after follow-up import")
+		if convo, _ := store.GetConversation("signal:+15551234567"); convo == nil || convo.LastMessageTS != 2000 {
+			t.Fatalf("expected conversation summary updated to 2000 after follow-up import, got %+v", convo)
 		}
 	})
 
-	t.Run("writes completed conversation summary before canceling on next conversation messages", func(t *testing.T) {
+	t.Run("cancels during conversation summary step still flushes written chat summary", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		signalDesktopWriteStepHook = func(phase string) {
+			if phase == "conversation" {
+				cancel()
+			}
+		}
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true}
+		if _, err := imp.ImportFromDBContext(ctx, store); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during conversation step, got %v", err)
+		}
+		signalDesktopWriteStepHook = nil
+		convo, err := store.GetConversation("signal:+15551234567")
+		if err != nil || convo == nil {
+			t.Fatalf("expected written conversation flushed on cancel, got %+v (err=%v)", convo, err)
+		}
+		if convo.LastMessageTS != 2000 {
+			t.Fatalf("LastMessageTS = %d, want 2000", convo.LastMessageTS)
+		}
+	})
+
+	t.Run("writes in export timestamp order and upserts each summary after its last exported message", func(t *testing.T) {
 		origHelper := runSignalDesktopHelper
 		t.Cleanup(func() { runSignalDesktopHelper = origHelper })
 		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
 			return json.Marshal(signalDesktopExport{
 				SelfNumber: "+15550001111",
 				Conversations: []signalDesktopConversationRow{
+					// Most active chat listed first, as in signal_desktop_export.cjs.
 					{ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 2000},
 					{ID: "c2", Type: "private", ProfileFullName: "Bob", E164: "+15557654321", ActiveAt: 1500},
+					{ID: "c3", Type: "private", ProfileFullName: "Carol", E164: "+15559990000", ActiveAt: 3000},
 				},
+				// Exported in chronological order across all chats.
 				Messages: []signalDesktopMessageRow{
 					{ID: "m1", ConversationID: "c1", Type: "incoming", Body: "a1", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567"},
-					{ID: "m2", ConversationID: "c1", Type: "incoming", Body: "a2", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567"},
-					{ID: "m3", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 1200, ReceivedAt: 1200, Source: "+15557654321"},
-					{ID: "m4", ConversationID: "c2", Type: "incoming", Body: "b2", SentAt: 1500, ReceivedAt: 1500, Source: "+15557654321"},
+					{ID: "m2", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 1200, ReceivedAt: 1200, Source: "+15557654321"},
+					{ID: "m3", ConversationID: "c2", Type: "incoming", Body: "b2", SentAt: 1500, ReceivedAt: 1500, Source: "+15557654321"},
+					{ID: "m4", ConversationID: "c1", Type: "incoming", Body: "a2", SentAt: 2000, ReceivedAt: 2000, Source: "+15551234567"},
+					{ID: "m5", ConversationID: "c3", Type: "incoming", Body: "c1", SentAt: 3000, ReceivedAt: 3000, Source: "+15559990000"},
 				},
 			})
 		}
@@ -2841,25 +2906,75 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		msgSteps := 0
+		var c2ReadyBeforeNextMsg bool
 		signalDesktopWriteStepHook = func(phase string) {
 			if phase == "message" {
 				msgSteps++
 				if msgSteps == 4 {
+					// After m3 (c2's last exported message), c2's summary must already exist before m4 lands.
+					if c2, _ := store.GetConversation("signal:+15557654321"); c2 != nil && c2.LastMessageTS == 1500 {
+						c2ReadyBeforeNextMsg = true
+					}
 					cancel()
 				}
 			}
 		}
 		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1, SkipUnchanged: true}
 		if _, err := imp.ImportFromDBContext(ctx, store); !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled during second conversation messages, got %v", err)
+			t.Fatalf("expected context.Canceled before m4, got %v", err)
 		}
 		signalDesktopWriteStepHook = nil
 
-		if c1, _ := store.GetConversation("signal:+15551234567"); c1 == nil {
-			t.Fatal("expected completed conversation c1 summary to be written")
+		if !c2ReadyBeforeNextMsg {
+			t.Fatal("expected c2 summary to be upserted right after its last exported message m3 landed")
 		}
-		if c2, _ := store.GetConversation("signal:+15557654321"); c2 != nil {
-			t.Fatalf("expected incomplete conversation c2 summary NOT to be written, got %+v", c2)
+		c1, _ := store.GetConversation("signal:+15551234567")
+		if c1 == nil || c1.LastMessageTS != 1000 {
+			t.Fatalf("expected c1 summary flushed with newest written timestamp 1000, got %+v", c1)
+		}
+		if c3, _ := store.GetConversation("signal:+15559990000"); c3 != nil {
+			t.Fatalf("expected c3 (0 written messages) not to have a summary row, got %+v", c3)
+		}
+		latestRecv, err := store.LatestReceivedTimestamp("signal")
+		if err != nil {
+			t.Fatalf("LatestReceivedTimestamp: %v", err)
+		}
+		if latestRecv != 1500 {
+			t.Fatalf("LatestReceivedTimestamp = %d, want 1500 (chronological write order prevents skipping earlier history)", latestRecv)
+		}
+	})
+
+	t.Run("full rescan preserves newer live conversation timestamp and unread count", func(t *testing.T) {
+		store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+		if err != nil {
+			t.Fatalf("db.New: %v", err)
+		}
+		defer store.Close()
+
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: "signal:+15551234567",
+			Name:           "Alice",
+			Participants:   `[{"name":"Alice","number":"+15551234567"}]`,
+			LastMessageTS:  9000,
+			UnreadCount:    2,
+			SourcePlatform: "signal",
+		}); err != nil {
+			t.Fatalf("seed live conversation: %v", err)
+		}
+
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+		if _, err := imp.ImportFromDBContext(context.Background(), store); err != nil {
+			t.Fatalf("ImportFromDBContext: %v", err)
+		}
+		convo, err := store.GetConversation("signal:+15551234567")
+		if err != nil {
+			t.Fatalf("GetConversation: %v", err)
+		}
+		if convo.LastMessageTS != 9000 {
+			t.Fatalf("LastMessageTS = %d, want preserved live 9000", convo.LastMessageTS)
+		}
+		if convo.UnreadCount != 2 {
+			t.Fatalf("UnreadCount = %d, want preserved 2", convo.UnreadCount)
 		}
 	})
 }

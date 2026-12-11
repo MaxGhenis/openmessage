@@ -64,6 +64,7 @@ var (
 	snapshotCopyTimeout            = signalDesktopSnapshotTimeout
 	snapshotFreeSpaceCheckInterval = uint64(4 << 20)
 	isOwnedLockFileFn              = isOwnedTempDir
+	openSignalImportLockFileFn     = openSignalImportLockFile
 	signalSnapshotWarnf            = log.Printf
 )
 
@@ -71,13 +72,18 @@ var (
 var signalDesktopExportFS embed.FS
 
 const (
-	signalDesktopSnapshotTimeout   = 60 * time.Second
-	signalDesktopHelperTimeout     = 30 * time.Second
-	signalSnapshotFreeSpaceReserve = 64 << 20
-	signalSnapshotTempPrefix       = "openmessage-signal-db-"
-	signalSnapshotMarkerFile       = ".openmessage-signal-snapshot"
-	signalAttachmentPrefix         = "signallocal:"
+	signalDesktopSnapshotTimeout      = 60 * time.Second
+	signalDesktopHelperTimeout        = 30 * time.Second
+	signalSnapshotFreeSpaceReserve    = 64 << 20
+	signalSnapshotMinFreeSpaceReserve = 1 << 20
+	signalSnapshotTempPrefix          = "openmessage-signal-db-"
+	signalSnapshotMarkerFile          = ".openmessage-signal-snapshot"
+	signalAttachmentPrefix            = "signallocal:"
 )
+
+// ErrSignalImportLocked is returned when SkipIfLocked is set and another import
+// currently holds the per-store or shared temp-snapshot lock.
+var ErrSignalImportLocked = errors.New("Signal Desktop import lock held by another import")
 
 // signalDesktopImportLock serializes Signal Desktop imports across all callers
 // (incremental loop, periodic full rescan, MCP tool, CLI) so overlapping runs
@@ -114,6 +120,11 @@ type SignalDesktop struct {
 	// from transient failures (such as temp disk space exhaustion) even when all
 	// profiles remain idle on disk.
 	RetryFailed bool
+	// SkipIfLocked returns ErrSignalImportLocked immediately instead of waiting
+	// when another import holds the per-store or shared temp-snapshot lock.
+	// Background daemon pollers set this so suspended CLI imports cannot stall
+	// other platform syncs or publishing; manual imports leave it false.
+	SkipIfLocked bool
 
 	mu       sync.Mutex
 	lastSync *signalDesktopSyncState
@@ -293,13 +304,22 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	select {
-	case signalDesktopImportLock <- struct{}{}:
-		defer func() { <-signalDesktopImportLock }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if s.SkipIfLocked {
+		select {
+		case signalDesktopImportLock <- struct{}{}:
+			defer func() { <-signalDesktopImportLock }()
+		default:
+			return nil, ErrSignalImportLocked
+		}
+	} else {
+		select {
+		case signalDesktopImportLock <- struct{}{}:
+			defer func() { <-signalDesktopImportLock }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	fileLock, err := acquireSignalImportFileLock(ctx, store)
+	fileLock, err := acquireSignalImportFileLockWithMode(ctx, store, s.SkipIfLocked)
 	if err != nil {
 		return nil, err
 	}
@@ -363,9 +383,9 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		}
 	}
 
-	messagesByConvo := make(map[string][]signalDesktopMessageRow)
-	latestByConversation := map[string]int64{}
-	for _, row := range exported.Messages {
+	lastMsgIdxByConvo := make(map[string]int, len(exported.Conversations))
+	latestByConversation := make(map[string]int64, len(exported.Conversations))
+	for i, row := range exported.Messages {
 		rawConvoID := strings.TrimSpace(row.ConversationID)
 		if rawConvoID == "" {
 			continue
@@ -373,50 +393,66 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 		if _, ok := byConversation[rawConvoID]; !ok {
 			continue
 		}
-		messagesByConvo[rawConvoID] = append(messagesByConvo[rawConvoID], row)
+		lastMsgIdxByConvo[rawConvoID] = i
 		ts := signalDesktopMessageTimestamp(row)
 		if ts > latestByConversation[rawConvoID] {
 			latestByConversation[rawConvoID] = ts
 		}
 	}
 
-	convoOrder := make([]string, 0, len(messagesByConvo))
-	seenConvo := make(map[string]struct{}, len(messagesByConvo))
-	for _, convo := range exported.Conversations {
-		if len(messagesByConvo[convo.ID]) == 0 {
-			continue
-		}
-		if _, dup := seenConvo[convo.ID]; dup {
-			continue
-		}
-		seenConvo[convo.ID] = struct{}{}
-		convoOrder = append(convoOrder, convo.ID)
-	}
-	for rawConvoID := range messagesByConvo {
-		if _, dup := seenConvo[rawConvoID]; !dup {
-			convoOrder = append(convoOrder, rawConvoID)
-		}
-	}
-
 	result := &ImportResult{}
 	var missingAttachments []string
 	missingSeen := map[string]struct{}{}
-	for _, rawConvoID := range convoOrder {
+	writtenLatestByConvo := make(map[string]int64, len(lastMsgIdxByConvo))
+	writtenOrder := make([]string, 0, len(lastMsgIdxByConvo))
+	summarizedConvo := make(map[string]bool, len(lastMsgIdxByConvo))
+
+	upsertSummary := func(rawConvoID string, latestTS int64, includeActiveAt bool) {
 		rawConvo := byConversation[rawConvoID]
-		for _, row := range messagesByConvo[rawConvoID] {
-			if signalDesktopWriteStepHook != nil {
-				signalDesktopWriteStepHook("message")
+		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestTS, byServiceID, byE164, includeActiveAt)
+		if !ok {
+			return
+		}
+		existing, _ := store.GetConversation(conversationID)
+		if existing == nil {
+			result.ConversationsCreated++
+		}
+		if err := store.UpsertImportedConversation(conversation); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
+		}
+		summarizedConvo[rawConvoID] = true
+	}
+
+	flushWrittenSummaries := func() {
+		for _, rawConvoID := range writtenOrder {
+			if summarizedConvo[rawConvoID] {
+				continue
 			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+			upsertSummary(rawConvoID, writtenLatestByConvo[rawConvoID], false)
+		}
+	}
+
+	for i, row := range exported.Messages {
+		rawConvoID := strings.TrimSpace(row.ConversationID)
+		rawConvo, ok := byConversation[rawConvoID]
+		if !ok {
+			continue
+		}
+		if signalDesktopWriteStepHook != nil {
+			signalDesktopWriteStepHook("message")
+		}
+		if err := ctx.Err(); err != nil {
+			flushWrittenSummaries()
+			return nil, err
+		}
+		func() {
 			msg, missingAttachment, err := s.openMessageMessage(supportDir, rawConvo, row, byServiceID, byE164)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-				continue
+				return
 			}
 			if msg == nil {
-				continue
+				return
 			}
 			existing, _ := store.GetMessageByID(msg.MessageID)
 			if existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {
@@ -434,11 +470,11 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 				dropped, err := store.SignalDuplicateWouldBeDropped(msg)
 				if err != nil {
 					result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
-					continue
+					return
 				}
 				if dropped {
 					result.MessagesDuplicate++
-					continue
+					return
 				}
 				result.MessagesImported++
 			} else {
@@ -452,28 +488,30 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 			}
 			if err := store.UpsertMessage(msg); err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("message %s: %v", row.ID, err))
+				return
 			}
-		}
-		if signalDesktopWriteStepHook != nil {
-			signalDesktopWriteStepHook("conversation")
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestByConversation[rawConvoID], byServiceID, byE164)
-		if !ok {
-			continue
-		}
-		existing, _ := store.GetConversation(conversationID)
-		if existing == nil {
-			result.ConversationsCreated++
-		}
-		if err := store.UpsertConversation(conversation); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
+			if _, seen := writtenLatestByConvo[rawConvoID]; !seen {
+				writtenOrder = append(writtenOrder, rawConvoID)
+			}
+			if msg.TimestampMS > writtenLatestByConvo[rawConvoID] {
+				writtenLatestByConvo[rawConvoID] = msg.TimestampMS
+			}
+		}()
+
+		if i == lastMsgIdxByConvo[rawConvoID] {
+			if signalDesktopWriteStepHook != nil {
+				signalDesktopWriteStepHook("conversation")
+			}
+			if err := ctx.Err(); err != nil {
+				flushWrittenSummaries()
+				return nil, err
+			}
+			upsertSummary(rawConvoID, latestByConversation[rawConvoID], true)
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
+		flushWrittenSummaries()
 		return nil, err
 	}
 	if s.SkipUnchanged && len(result.Errors) == 0 {
@@ -574,6 +612,9 @@ func (s *SignalDesktop) exportMatchingDesktopProfile(ctx context.Context, explic
 		}
 		exported, check, err := s.exportDesktopArchiveWithMeta(ctx, dir, dbPath, sinceMS)
 		if err != nil {
+			if errors.Is(err, ErrSignalImportLocked) {
+				return "", nil, nil, err
+			}
 			if ctx.Err() != nil {
 				return "", nil, nil, ctx.Err()
 			}
@@ -728,7 +769,7 @@ func (s *SignalDesktop) exportDesktopArchiveWithMeta(ctx context.Context, suppor
 	// and delete source -wal/-shm files. Always export from an isolated snapshot copy
 	// using a dedicated snapshot deadline that starts after acquiring the snapshot lock
 	// so waiting on another process or copying large archives never starves the helper.
-	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithMeta(ctx, dbPath)
+	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithOptions(ctx, dbPath, snapshotCopyTimeout, s.SkipIfLocked)
 	if err != nil {
 		return nil, zeroCheck, err
 	}
@@ -790,7 +831,7 @@ func signalDesktopHelperStderr(err error) string {
 	return ": " + stderr
 }
 
-func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, byServiceID, byE164 map[string]signalDesktopIdentity) (string, *db.Conversation, bool) {
+func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow, latestTS int64, byServiceID, byE164 map[string]signalDesktopIdentity, includeActiveAt bool) (string, *db.Conversation, bool) {
 	openID := signalDesktopConversationID(raw)
 	if openID == "" {
 		return "", nil, false
@@ -830,7 +871,7 @@ func (s *SignalDesktop) openMessageConversation(raw signalDesktopConversationRow
 		}
 	}
 	lastTS := latestTS
-	if raw.ActiveAt > lastTS {
+	if includeActiveAt && raw.ActiveAt > lastTS {
 		lastTS = raw.ActiveAt
 	}
 	return openID, &db.Conversation{
@@ -1308,27 +1349,33 @@ func resolveSnapshotCopyBudget(tmpRoot string, metas [len(sqliteSnapshotSuffixes
 	if err != nil {
 		return snapshotSpaceBudget{}, err
 	}
-	if explicitCap > 0 {
-		if total > explicitCap {
-			return snapshotSpaceBudget{}, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, explicitCap)
-		}
-		return snapshotSpaceBudget{limit: explicitCap}, nil
+	if explicitCap > 0 && total > explicitCap {
+		return snapshotSpaceBudget{}, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds temp byte budget (%d bytes)", total, explicitCap)
 	}
 	avail, ok, err := tempDirAvailableBytesFn(tmpRoot)
 	if err != nil {
 		return snapshotSpaceBudget{}, fmt.Errorf("check temp dir free space for %s: %w", tmpRoot, err)
 	}
 	if !ok {
+		if explicitCap > 0 {
+			return snapshotSpaceBudget{limit: explicitCap}, nil
+		}
 		return snapshotSpaceBudget{limit: -1}, nil
 	}
-	reserve := min(avail/8, uint64(signalSnapshotFreeSpaceReserve))
-	usable := avail - reserve
-	if uint64(total) > usable {
+	reserve := min(max(avail/8, uint64(signalSnapshotMinFreeSpaceReserve)), uint64(signalSnapshotFreeSpaceReserve))
+	var usable uint64
+	if avail > reserve {
+		usable = avail - reserve
+	}
+	if avail <= reserve || uint64(total) > usable {
 		return snapshotSpaceBudget{}, fmt.Errorf("Signal Desktop database snapshot (%d bytes) exceeds available temp space (%d bytes free)", total, avail)
 	}
 	limit := int64(math.MaxInt64)
 	if usable <= math.MaxInt64 {
 		limit = int64(usable)
+	}
+	if explicitCap > 0 && explicitCap < limit {
+		limit = explicitCap
 	}
 	return snapshotSpaceBudget{
 		limit:      limit,
@@ -1402,18 +1449,31 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 }
 
 func snapshotSQLiteFilesWithTimeout(ctx context.Context, dbPath string, copyTimeout time.Duration) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
+	return snapshotSQLiteFilesWithOptions(ctx, dbPath, copyTimeout, false)
+}
+
+func snapshotSQLiteFilesWithOptions(ctx context.Context, dbPath string, copyTimeout time.Duration, tryOnce bool) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
 	var zeroMetas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
 	if err := ctx.Err(); err != nil {
 		return "", zeroMetas, nil, err
 	}
-	select {
-	case signalSnapshotTempLock <- struct{}{}:
-		defer func() { <-signalSnapshotTempLock }()
-	case <-ctx.Done():
-		return "", zeroMetas, nil, ctx.Err()
+	if tryOnce {
+		select {
+		case signalSnapshotTempLock <- struct{}{}:
+			defer func() { <-signalSnapshotTempLock }()
+		default:
+			return "", zeroMetas, nil, ErrSignalImportLocked
+		}
+	} else {
+		select {
+		case signalSnapshotTempLock <- struct{}{}:
+			defer func() { <-signalSnapshotTempLock }()
+		case <-ctx.Done():
+			return "", zeroMetas, nil, ctx.Err()
+		}
 	}
 	tmpRoot := os.TempDir()
-	tempLock, err := acquireSignalTempSnapshotLock(ctx, tmpRoot)
+	tempLock, err := acquireSignalTempSnapshotLockWithMode(ctx, tmpRoot, tryOnce)
 	if err != nil {
 		return "", zeroMetas, nil, err
 	}
@@ -2399,30 +2459,52 @@ func signalTempSnapshotFallbackLockPath(tmpRoot string) string {
 	return filepath.Join(tmpRoot, ".openmessage-signal-snapshot.lock")
 }
 
+type signalLockOpenError struct {
+	err error
+}
+
+func (e *signalLockOpenError) Error() string {
+	return e.err.Error()
+}
+
+func (e *signalLockOpenError) Unwrap() error {
+	return e.err
+}
+
 func acquireSignalImportFileLock(ctx context.Context, store *db.Store) (io.Closer, error) {
-	return acquireSignalLockFile(ctx, signalImportLockPath(store), "Signal import")
+	return acquireSignalImportFileLockWithMode(ctx, store, false)
+}
+
+func acquireSignalImportFileLockWithMode(ctx context.Context, store *db.Store, tryOnce bool) (io.Closer, error) {
+	return acquireSignalLockFileWithMode(ctx, signalImportLockPath(store), "Signal import", tryOnce)
 }
 
 func acquireSignalTempSnapshotLock(ctx context.Context, tmpRoot string) (io.Closer, error) {
+	return acquireSignalTempSnapshotLockWithMode(ctx, tmpRoot, false)
+}
+
+func acquireSignalTempSnapshotLockWithMode(ctx context.Context, tmpRoot string, tryOnce bool) (io.Closer, error) {
 	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
 		lockDir := filepath.Join(cacheDir, "openmessage")
 		if err := os.MkdirAll(lockDir, 0o700); err == nil {
 			if info, statErr := os.Lstat(lockDir); statErr == nil && info.IsDir() && isOwnedLockFileFn(info) {
 				lockPath := filepath.Join(lockDir, ".signal-desktop-snapshot.lock")
-				closer, lockErr := acquireSignalLockFile(ctx, lockPath, "Signal temp snapshot")
+				closer, lockErr := acquireSignalLockFileWithMode(ctx, lockPath, "Signal temp snapshot", tryOnce)
 				if lockErr == nil {
 					return closer, nil
 				}
-				if errors.Is(lockErr, errSignalLockNotOwned) {
-					signalSnapshotWarnf("warning: skipping shared Signal temp snapshot lock %s: %v", lockPath, lockErr)
-					return nil, nil
+				var openErr *signalLockOpenError
+				if !errors.As(lockErr, &openErr) {
+					return nil, lockErr
 				}
-				return nil, lockErr
+				if errors.Is(lockErr, errSignalLockNotOwned) {
+					signalSnapshotWarnf("warning: falling back from shared Signal temp snapshot lock %s: %v", lockPath, lockErr)
+				}
 			}
 		}
 	}
 	fallbackPath := signalTempSnapshotFallbackLockPath(tmpRoot)
-	closer, err := acquireSignalLockFile(ctx, fallbackPath, "Signal temp snapshot")
+	closer, err := acquireSignalLockFileWithMode(ctx, fallbackPath, "Signal temp snapshot", tryOnce)
 	if errors.Is(err, errSignalLockNotOwned) {
 		signalSnapshotWarnf("warning: skipping shared Signal temp snapshot lock %s: %v", fallbackPath, err)
 		return nil, nil
@@ -2431,12 +2513,16 @@ func acquireSignalTempSnapshotLock(ctx context.Context, tmpRoot string) (io.Clos
 }
 
 func acquireSignalLockFile(ctx context.Context, lockPath, label string) (io.Closer, error) {
+	return acquireSignalLockFileWithMode(ctx, lockPath, label, false)
+}
+
+func acquireSignalLockFileWithMode(ctx context.Context, lockPath, label string, tryOnce bool) (io.Closer, error) {
 	if lockPath == "" {
 		return nil, nil
 	}
-	f, err := openSignalImportLockFile(lockPath)
+	f, err := openSignalImportLockFileFn(lockPath)
 	if err != nil {
-		return nil, fmt.Errorf("open %s lock %s: %w", label, lockPath, err)
+		return nil, &signalLockOpenError{err: fmt.Errorf("open %s lock %s: %w", label, lockPath, err)}
 	}
 	if f == nil {
 		return nil, nil
@@ -2449,6 +2535,10 @@ func acquireSignalLockFile(ctx context.Context, lockPath, label string) (io.Clos
 		if !errors.Is(err, errSignalImportLockBusy) {
 			_ = f.Close()
 			return nil, fmt.Errorf("lock %s %s: %w", label, lockPath, err)
+		}
+		if tryOnce {
+			_ = f.Close()
+			return nil, ErrSignalImportLocked
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
 		select {
