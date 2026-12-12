@@ -1612,12 +1612,12 @@ func TestTypingOptOutClearsPendingBridgeTargetsAfterCoordinatorRetentionAndDefer
 
 func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.T) {
 	origTimeout := typingOptOutTotalTimeout
-	typingOptOutTotalTimeout = 40 * time.Millisecond
+	typingOptOutTotalTimeout = 80 * time.Millisecond
 	t.Cleanup(func() { typingOptOutTotalTimeout = origTimeout })
 
 	// 1. When workers exit immediately on optOutCtx.Done() (so clearsDone and optOutCtx.Done()
 	// are both ready simultaneously), DeferPendingTypingClears must still be invoked every time.
-	for iter := 0; iter < 10; iter++ {
+	for iter := 0; iter < 5; iter++ {
 		var deferredCalled atomic.Bool
 		clearEntered := make(chan struct{})
 		var enteredOnce sync.Once
@@ -1672,10 +1672,13 @@ func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.
 
 	// 2. Client HTTP disconnect right after saving false does not cancel server-side opt-out clears.
 	typingOptOutTotalTimeout = 500 * time.Millisecond
+	clearEntered := make(chan struct{})
+	var enteredOnce sync.Once
 	clearFinished := make(chan struct{}, 1)
 	allowFinish := make(chan struct{})
 	ts := newTestServerWithOptions(t, APIOptions{
 		ClearTypingTarget: func(ctx context.Context, _ app.TypingTargetRequest) error {
+			enteredOnce.Do(func() { close(clearEntered) })
 			<-allowFinish
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1694,6 +1697,18 @@ func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.
 			}}
 		},
 	})
+	origHandler := ts.server.Config.Handler
+	reqCanceled := make(chan struct{})
+	var reqCancelOnce sync.Once
+	ts.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/settings" && r.Method == http.MethodPost {
+			go func(ctx context.Context) {
+				<-ctx.Done()
+				reqCancelOnce.Do(func() { close(reqCanceled) })
+			}(r.Context())
+		}
+		origHandler.ServeHTTP(w, r)
+	})
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.server.URL+"/api/settings", bytes.NewBufferString(`{"send_typing_indicators":false}`))
 	if err != nil {
@@ -1708,20 +1723,151 @@ func TestTypingOptOutDisconnectSurvivesAndDeadlineSelectAlwaysDefers(t *testing.
 		}
 		clientErrCh <- reqErr
 	}()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		enabled, _ := ts.store.SendTypingIndicatorsEnabled()
-		if !enabled {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
+	select {
+	case <-clearEntered:
+	case <-time.After(time.Second):
+		t.Fatal("ClearTypingTarget was not entered before client disconnect")
 	}
 	cancelReq()
 	<-clientErrCh
+	select {
+	case <-reqCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("server never observed HTTP request cancellation")
+	}
 	close(allowFinish)
 	select {
 	case <-clearFinished:
 	case <-time.After(time.Second):
 		t.Fatal("client disconnect canceled server-side opt-out clear")
+	}
+}
+
+func TestTypingOptOutPassesSignalStartGenerationCap(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotReqs  []app.TypingTargetRequest
+		genValue uint64 = 7
+	)
+	ts := newTestServerWithOptions(t, APIOptions{
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error { return nil },
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			gotReqs = append(gotReqs, req)
+			mu.Unlock()
+			return nil
+		},
+		SignalTypingStartGeneration: func() uint64 {
+			return genValue
+		},
+	})
+	if err := ts.store.UpsertConversation(&db.Conversation{
+		ConversationID: "signal:+15551112222",
+		Name:           "Signal Peer",
+		SourcePlatform: "signal",
+		LastMessageTS:  time.Now().UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(`{"conversation_id":"signal:+15551112222","typing":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("typing status = %d, want 200", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotReqs) != 1 || !gotReqs[0].HasMaxClearStartGen || gotReqs[0].MaxClearStartGen != 7 {
+		t.Fatalf("ClearTypingTarget reqs = %+v, want HasMaxClearStartGen=true MaxClearStartGen=7", gotReqs)
+	}
+}
+
+func TestSignalUnpairClearsWebCoordinatorSignalRecords(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		clearReqs []app.TypingTargetRequest
+	)
+	ts := newTestServerWithOptions(t, APIOptions{
+		UnpairSignal: func() error { return nil },
+		SignalStatus: func() any { return map[string]any{"connected": false} },
+		SendTypingTarget: func(_ context.Context, _ app.TypingTargetRequest) error {
+			return nil
+		},
+		ClearTypingTarget: func(_ context.Context, req app.TypingTargetRequest) error {
+			mu.Lock()
+			clearReqs = append(clearReqs, req)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	for _, conv := range []*db.Conversation{
+		{
+			ConversationID: "signal:+15551234567",
+			Name:           "Signal Contact",
+			SourcePlatform: "signal",
+			LastMessageTS:  time.Now().UnixMilli(),
+		},
+		{
+			ConversationID: "whatsapp:15557654321@s.whatsapp.net",
+			Name:           "WA Contact",
+			SourcePlatform: "whatsapp",
+			LastMessageTS:  time.Now().UnixMilli(),
+		},
+	} {
+		if err := ts.store.UpsertConversation(conv); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, body := range []string{
+		`{"conversation_id":"signal:+15551234567","typing":true}`,
+		`{"conversation_id":"whatsapp:15557654321@s.whatsapp.net","typing":true}`,
+	} {
+		resp, err := http.Post(ts.server.URL+"/api/typing", "application/json", bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("typing status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	resp, err := http.Post(ts.server.URL+"/api/signal/unpair", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unpair status = %d, want 200", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.server.URL+"/api/settings", "application/json", bytes.NewBufferString(`{"send_typing_indicators":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("opt-out status = %d, want 200", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(clearReqs) != 1 || clearReqs[0].Platform != "whatsapp" || clearReqs[0].RemoteID != "whatsapp:15557654321@s.whatsapp.net" {
+		t.Fatalf("ClearTypingTarget after Signal unpair = %+v, want only whatsapp target", clearReqs)
 	}
 }

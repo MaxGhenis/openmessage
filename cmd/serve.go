@@ -839,6 +839,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				ClearTypingTarget:                   a.ClearTypingTarget,
 				PendingTypingTargets:                a.PendingTypingTargets,
 				DeferPendingTypingClears:            a.DeferPendingTypingClears,
+				SignalTypingStartGeneration:         a.SignalTypingStartGeneration,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,

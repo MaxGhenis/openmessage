@@ -165,6 +165,7 @@ type APIOptions struct {
 	ClearTypingTarget                   func(ctx context.Context, req app.TypingTargetRequest) error
 	PendingTypingTargets                func() []app.TypingTargetRequest
 	DeferPendingTypingClears            func()
+	SignalTypingStartGeneration         func() uint64
 	WhatsAppGIFTranscoderReady          func() bool
 	WhatsAppAnimatedWebPTranscoderReady func() bool
 	DownloadWhatsAppMedia               func(msg *db.Message) ([]byte, string, error)
@@ -3375,6 +3376,12 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 						}
 					}
 					if len(clearTargets) > 0 {
+						var signalMaxClearGen uint64
+						var hasSignalMaxClearGen bool
+						if opts.SignalTypingStartGeneration != nil {
+							signalMaxClearGen = opts.SignalTypingStartGeneration()
+							hasSignalMaxClearGen = true
+						}
 						type clearAttempt struct {
 							target app.TypingTargetRequest
 							err    error
@@ -3387,6 +3394,10 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 						jobs := make(chan clearJob, len(clearTargets))
 						for i, targetReq := range clearTargets {
 							targetReq.Typing = false
+							if hasSignalMaxClearGen {
+								targetReq.HasMaxClearStartGen = true
+								targetReq.MaxClearStartGen = signalMaxClearGen
+							}
 							jobs <- clearJob{idx: i, req: targetReq}
 						}
 						close(jobs)
@@ -3770,6 +3781,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, "unpair signal: "+err.Error(), 500)
 			return
 		}
+		typingCoord.ClearPlatform("signal")
 		publishStatus(currentConnected())
 		writeJSON(w, opts.SignalStatus())
 	})

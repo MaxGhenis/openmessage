@@ -1174,10 +1174,15 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		start1Req := recvReq(t, reqs, "start #1")
 
 		clearWoke := make(chan struct{})
+		waitEntered := make(chan struct{})
 		releaseClearLoop := make(chan struct{})
+		var waitOnce sync.Once
 		var wokeOnce sync.Once
 		var releaseOnce sync.Once
 		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseClearLoop) }) })
+		bridge.testBeforeTypingWait = func() {
+			waitOnce.Do(func() { close(waitEntered) })
+		}
 		bridge.testAfterTypingWait = func() {
 			wokeOnce.Do(func() { close(clearWoke) })
 			<-releaseClearLoop
@@ -1191,8 +1196,11 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 			clearErrCh <- bridge.ClearTyping(optOutCtx, "signal:+15551234567")
 		}()
 
-		// Give ClearTyping a moment to enter select on start #1's waitDone, then finish start #1.
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-waitEntered:
+		case <-time.After(time.Second):
+			t.Fatal("ClearTyping never entered wait on start #1")
+		}
 		reply(start1Req.ID)
 
 		select {
@@ -1294,7 +1302,13 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 			t.Fatal("failed to identify queued 17th target")
 		}
 
-		// A fresh start to that 17th target must replace the queued clear instead of returning busy.
+		// A fresh start to that 17th target must replace the queued clear instead of returning busy,
+		// and the replaced deferred clear worker must exit immediately without waiting for a slot.
+		abandonedCh := make(chan struct{})
+		var abandonedOnce sync.Once
+		bridge.testDeferredClearAbandoned = func() {
+			abandonedOnce.Do(func() { close(abandonedCh) })
+		}
 		freshErrCh := make(chan error, 1)
 		go func() {
 			freshErrCh <- bridge.SendTyping(context.Background(), queuedTarget, true)
@@ -1302,6 +1316,11 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		freshReq := recvReq(t, reqs, "fresh start on 17th target")
 		if freshReq.Params["stop"] != nil {
 			t.Fatalf("expected fresh start (no stop=true), got %+v", freshReq.Params)
+		}
+		select {
+		case <-abandonedCh:
+		case <-time.After(time.Second):
+			t.Fatal("replaced deferred clear remained parked waiting for semaphore slot")
 		}
 		reply(freshReq.ID)
 		if err := <-freshErrCh; err != nil {
@@ -1362,5 +1381,156 @@ func TestSendTypingRound7ReviewRegressionFixes(t *testing.T) {
 		if got := bridge.PendingTypingConversationIDs(); len(got) != 0 {
 			t.Fatalf("PendingTypingConversationIDs after UnpairContext = %v, want empty", got)
 		}
+	})
+
+	t.Run("P2 ClearTypingBefore does not adopt newer start generation when stalled before lock", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, _, reqs, reply := newHarness(t)
+
+		// Start #1 (gen 1) completes.
+		start1ErrCh := make(chan error, 1)
+		go func() {
+			start1ErrCh <- bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		}()
+		start1Req := recvReq(t, reqs, "start #1")
+		reply(start1Req.ID)
+		if err := <-start1ErrCh; err != nil {
+			t.Fatalf("start #1 err = %v", err)
+		}
+		maxClearGen := bridge.TypingStartGeneration()
+
+		// Simulate an opt-out clear worker passing ctx.Err() and stalling before typingMu.Lock().
+		lockReached := make(chan struct{})
+		releaseLock := make(chan struct{})
+		var reachedOnce, releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseLock) }) })
+		bridge.testBeforeTypingLock = func() {
+			reachedOnce.Do(func() { close(lockReached) })
+			<-releaseLock
+		}
+
+		optOutCtx, cancelOptOut := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancelOptOut()
+		clearErrCh := make(chan error, 1)
+		go func() {
+			clearErrCh <- bridge.ClearTypingBefore(optOutCtx, "signal:+15551234567", maxClearGen)
+		}()
+
+		select {
+		case <-lockReached:
+		case <-time.After(time.Second):
+			t.Fatal("ClearTypingBefore never reached pre-lock hook")
+		}
+
+		// Opt-out expires, user re-enables, and start #2 (gen 2) acquires the lane.
+		cancelOptOut()
+		start2ErrCh := make(chan error, 1)
+		go func() {
+			start2ErrCh <- bridge.SendTyping(context.Background(), "signal:+15551234567", true)
+		}()
+		start2Req := recvReq(t, reqs, "start #2")
+		if start2Req.Params["stop"] != nil {
+			t.Fatalf("expected start #2 (no stop=true), got %+v", start2Req.Params)
+		}
+
+		// Resume the expired clear: it must drop as superseded rather than adopting start #2.
+		releaseOnce.Do(func() { close(releaseLock) })
+		select {
+		case clearErr := <-clearErrCh:
+			var skipper interface{ TypingSkipReason() string }
+			if !errors.As(clearErr, &skipper) || skipper.TypingSkipReason() != "superseded" {
+				t.Fatalf("ClearTypingBefore err = %v, want TypingSkipReason=superseded", clearErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ClearTypingBefore stalled behind start #2")
+		}
+
+		reply(start2Req.ID)
+		if err := <-start2ErrCh; err != nil {
+			t.Fatalf("start #2 err = %v", err)
+		}
+		select {
+		case unexpected := <-reqs:
+			t.Fatalf("expired ClearTypingBefore unexpectedly sent %+v after start #2", unexpected)
+		case <-time.After(60 * time.Millisecond):
+		}
+	})
+
+	t.Run("P3 replacing start failing pre-write re-arms replaced deferred clear", func(t *testing.T) {
+		origTimeout := signalTypingCommandTimeout
+		signalTypingCommandTimeout = 35 * time.Millisecond
+		t.Cleanup(func() { signalTypingCommandTimeout = origTimeout })
+
+		bridge, rpc, reqs, reply := newHarness(t)
+		const totalTargets = signalMaxConcurrentDeferredTypingClears + 1
+
+		startReqs := make([]rpcReq, 0, totalTargets)
+		for i := 0; i < totalTargets; i++ {
+			target := "signal:+1555100" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "00"
+			err := bridge.SendTyping(context.Background(), target, true)
+			var uncertain interface{ TypingPossiblyDelivered() bool }
+			if !errors.As(err, &uncertain) || !uncertain.TypingPossiblyDelivered() {
+				t.Fatalf("target %d slow start err = %v, want TypingPossiblyDelivered", i, err)
+			}
+			startReqs = append(startReqs, recvReq(t, reqs, "slow start"))
+		}
+
+		bridge.QueuePendingTypingClears()
+		signalTypingCommandTimeout = 500 * time.Millisecond
+		for _, r := range startReqs {
+			reply(r.ID)
+		}
+
+		firstBatch := make([]rpcReq, 0, signalMaxConcurrentDeferredTypingClears)
+		clearedTargets := make(map[string]bool, signalMaxConcurrentDeferredTypingClears)
+		for i := 0; i < signalMaxConcurrentDeferredTypingClears; i++ {
+			req := recvReq(t, reqs, "held deferred clear")
+			firstBatch = append(firstBatch, req)
+			if recip, _ := req.Params["recipients"].([]any); len(recip) > 0 {
+				if s, _ := recip[0].(string); s != "" {
+					clearedTargets[s] = true
+				}
+			}
+		}
+
+		var queuedRecip, queuedTarget string
+		for i := 0; i < totalTargets; i++ {
+			recip := "+1555100" + string(rune('0'+i/10)) + string(rune('0'+i%10)) + "00"
+			if !clearedTargets[recip] {
+				queuedRecip = recip
+				queuedTarget = "signal:" + recip
+				break
+			}
+		}
+		if queuedTarget == "" {
+			t.Fatal("failed to identify queued 17th target")
+		}
+
+		// Hold writeSem so the replacing start fails pre-write without writing to the daemon.
+		rpc.writeSem <- struct{}{}
+		startCtx, cancelStart := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancelStart()
+		freshErr := bridge.SendTyping(startCtx, queuedTarget, true)
+		<-rpc.writeSem
+		if !errors.Is(freshErr, context.DeadlineExceeded) {
+			t.Fatalf("replacing pre-write failed start err = %v, want context.DeadlineExceeded", freshErr)
+		}
+
+		// Unblock the 16 held slots: the re-armed deferred stop for queuedTarget must still fire.
+		for _, req := range firstBatch {
+			reply(req.ID)
+		}
+		rearmedReq := recvReq(t, reqs, "re-armed deferred clear")
+		if rearmedReq.Params["stop"] != true {
+			t.Fatalf("re-armed clear stop = %v, want true", rearmedReq.Params["stop"])
+		}
+		recips, _ := rearmedReq.Params["recipients"].([]any)
+		if len(recips) != 1 || recips[0] != queuedRecip {
+			t.Fatalf("re-armed clear recipients = %v, want [%s]", recips, queuedRecip)
+		}
+		reply(rearmedReq.ID)
 	})
 }

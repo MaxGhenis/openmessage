@@ -45,12 +45,14 @@ func (e *TypingSkipError) TypingSkipReason() string {
 // TypingTargetRequest describes a target- and binding-aware outbound typing
 // notification.
 type TypingTargetRequest struct {
-	AccountID      string
-	ConversationID string
-	Platform       string
-	RemoteID       string
-	Conversation   bridge.ConversationRef
-	Typing         bool
+	AccountID           string
+	ConversationID      string
+	Platform            string
+	RemoteID            string
+	Conversation        bridge.ConversationRef
+	Typing              bool
+	HasMaxClearStartGen bool
+	MaxClearStartGen    uint64
 }
 
 type googleTypingMeta struct {
@@ -316,6 +318,20 @@ func (a *App) DeferPendingTypingClears() {
 	}
 }
 
+// SignalTypingStartGeneration returns the Signal bridge's current outbound
+// typing start generation counter so opt-out clears cannot adopt starts
+// initiated after re-enable.
+func (a *App) SignalTypingStartGeneration() uint64 {
+	if a == nil {
+		return 0
+	}
+	sigBridge := a.GetSignal()
+	if sigBridge == nil {
+		return 0
+	}
+	return sigBridge.TypingStartGeneration()
+}
+
 func (a *App) sendTypingTarget(ctx context.Context, req TypingTargetRequest, allowStopWhenDisabled bool) error {
 	if a == nil {
 		return fmt.Errorf("app is nil")
@@ -343,6 +359,9 @@ func (a *App) sendTypingTarget(ctx context.Context, req TypingTargetRequest, all
 	case "signal":
 		if !req.Typing && allowStopWhenDisabled {
 			if sigBridge := a.GetSignal(); sigBridge != nil {
+				if req.HasMaxClearStartGen {
+					return sigBridge.ClearTypingBefore(ctx, id, req.MaxClearStartGen)
+				}
 				return sigBridge.ClearTyping(ctx, id)
 			}
 		}

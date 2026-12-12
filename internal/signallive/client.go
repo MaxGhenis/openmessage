@@ -484,15 +484,18 @@ type Bridge struct {
 	lastReceiveRecoveryAt int64
 	lastTmpSweep          time.Time
 
-	typingMu               sync.Mutex
-	typingLanes            map[string]*signalTypingLane
-	typingTargetWrittenGen map[string]uint64
-	typingRecentLateStarts map[string]signalLateStartRecord
-	nextTypingStartGen     uint64
-	typingWatchStop        chan struct{}
-	typingDeferredSemOnce  sync.Once
-	typingDeferredSem      chan struct{}
-	testAfterTypingWait    func()
+	typingMu                   sync.Mutex
+	typingLanes                map[string]*signalTypingLane
+	typingTargetWrittenGen     map[string]uint64
+	typingRecentLateStarts     map[string]signalLateStartRecord
+	nextTypingStartGen         uint64
+	typingWatchStop            chan struct{}
+	typingDeferredSemOnce      sync.Once
+	typingDeferredSem          chan struct{}
+	testBeforeTypingLock       func()
+	testBeforeTypingWait       func()
+	testAfterTypingWait        func()
+	testDeferredClearAbandoned func()
 
 	// wg tracks background goroutines (link, receive loop, metadata refresh,
 	// sweeps, sync requests) so Close can wait for them to finish. Without
@@ -2974,16 +2977,34 @@ type signalLateStartRecord struct {
 	gen            uint64
 }
 
+// TypingStartGeneration returns the current monotonic outbound typing start
+// generation counter, used to bound opt-out clear stops.
+func (b *Bridge) TypingStartGeneration() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.typingMu.Lock()
+	gen := b.nextTypingStartGen
+	b.typingMu.Unlock()
+	return gen
+}
+
 // SendTyping sends an outbound Signal typing start/stop indicator via the
 // persistent Signal JSON-RPC daemon.
 func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
-	return b.sendTyping(ctx, conversationID, typing, false)
+	return b.sendTyping(ctx, conversationID, typing, false, 0, false)
 }
 
 // ClearTyping sends a one-off opt-out typing stop via the persistent Signal
 // JSON-RPC daemon, honoring ctx's deadline.
 func (b *Bridge) ClearTyping(ctx context.Context, conversationID string) error {
-	return b.sendTyping(ctx, conversationID, false, true)
+	return b.sendTyping(ctx, conversationID, false, true, 0, false)
+}
+
+// ClearTypingBefore sends a one-off opt-out typing stop capped at maxStartGen
+// so stalled opt-out clears cannot adopt starts initiated after re-enable.
+func (b *Bridge) ClearTypingBefore(ctx context.Context, conversationID string, maxStartGen uint64) error {
+	return b.sendTyping(ctx, conversationID, false, true, maxStartGen, true)
 }
 
 // PendingTypingConversationIDs returns Signal conversation IDs whose typing
@@ -3092,7 +3113,7 @@ func (b *Bridge) QueuePendingTypingClears() {
 			}
 			b.typingLanes[laneKey] = lane
 		}
-		clearDone := b.armDeferredClearLaneLocked(lane, rec.account, rec.recipient, rec.isGroup)
+		clearDone := b.armDeferredClearLaneLocked(lane, rec.account, rec.recipient, rec.isGroup, rec.gen)
 		launches = append(launches, pendingLaunch{
 			daemon:    daemon,
 			laneKey:   laneKey,
@@ -3120,6 +3141,7 @@ type signalTypingLane struct {
 	inFlightTyping    bool
 	inFlightQueued    bool
 	inFlightGen       uint64
+	inFlightClearGen  uint64
 	inFlightConvID    string
 	inFlightAccount   string
 	inFlightRecipient string
@@ -3171,12 +3193,13 @@ func (b *Bridge) pruneRecentLateStartsLocked(now time.Time) {
 	}
 }
 
-func (b *Bridge) armDeferredClearLaneLocked(lane *signalTypingLane, account, recipient string, isGroup bool) chan struct{} {
+func (b *Bridge) armDeferredClearLaneLocked(lane *signalTypingLane, account, recipient string, isGroup bool, expectedGen uint64) chan struct{} {
 	clearDone := make(chan struct{})
 	lane.inFlight = true
 	lane.inFlightTyping = false
 	lane.inFlightQueued = true
 	lane.inFlightGen = 0
+	lane.inFlightClearGen = expectedGen
 	lane.inFlightConvID = signalLaneConvID(recipient, isGroup)
 	lane.inFlightAccount = account
 	lane.inFlightRecipient = recipient
@@ -3286,7 +3309,7 @@ func (b *Bridge) finishSignalTypingLane(daemon SignalDaemon, laneKey string, don
 		recipient := lane.deferredRecipient
 		isGroup := lane.deferredIsGroup
 		deferredGen := lane.deferredGen
-		clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup)
+		clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup, deferredGen)
 		b.typingMu.Unlock()
 
 		close(done)
@@ -3310,6 +3333,7 @@ func (b *Bridge) finishSignalTypingLane(daemon SignalDaemon, laneKey string, don
 	lane.inFlightTyping = false
 	lane.inFlightQueued = false
 	lane.inFlightGen = 0
+	lane.inFlightClearGen = 0
 	lane.inFlightConvID = ""
 	lane.inFlightAccount = ""
 	lane.inFlightRecipient = ""
@@ -3343,7 +3367,7 @@ func (b *Bridge) deferFailedSignalTypingStop(
 		b.typingMu.Unlock()
 		return false
 	}
-	clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup)
+	clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup, expectedGen)
 	b.typingMu.Unlock()
 
 	close(done)
@@ -3389,7 +3413,7 @@ func (b *Bridge) queueDeferredSignalTypingClear(
 		}
 		b.typingLanes[laneKey] = lane
 	}
-	clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup)
+	clearDone := b.armDeferredClearLaneLocked(lane, account, recipient, isGroup, expectedGen)
 	b.typingMu.Unlock()
 
 	b.launchDeferredSignalTypingClear(daemon, laneKey, clearDone, expectedGen, account, recipient, isGroup)
@@ -3409,6 +3433,11 @@ func (b *Bridge) launchDeferredSignalTypingClear(
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
+		case <-clearDone:
+			if b.testDeferredClearAbandoned != nil {
+				b.testDeferredClearAbandoned()
+			}
+			return
 		case <-stopWatchCh:
 			b.finishSignalTypingLane(daemon, laneKey, clearDone, false, false, false)
 			return
@@ -3465,7 +3494,13 @@ func (b *Bridge) launchDeferredSignalTypingClear(
 	})
 }
 
-func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, deferStopOnFailure bool) error {
+func (b *Bridge) sendTyping(
+	ctx context.Context,
+	conversationID string,
+	typing, deferStopOnFailure bool,
+	maxClearGenCap uint64,
+	hasMaxClearGen bool,
+) error {
 	if !b.isTypingConnected() {
 		return &typingSkipError{reason: "not_connected"}
 	}
@@ -3491,13 +3526,21 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 	defer cancel()
 
 	laneKey := signalTypingLaneKey(recipient, isGroup)
+	if !typing && b.testBeforeTypingLock != nil {
+		b.testBeforeTypingLock()
+	}
 	var (
-		daemon           SignalDaemon
-		done             chan struct{}
-		laneGen          uint64
-		expectedClearGen uint64
-		maxClearGen      uint64
-		haveClearBounds  bool
+		daemon                 SignalDaemon
+		done                   chan struct{}
+		laneGen                uint64
+		expectedClearGen       uint64
+		maxClearGen            uint64
+		haveClearBounds        bool
+		replacedQueuedClear    bool
+		replacedClearGen       uint64
+		replacedClearAccount   string
+		replacedClearRecipient string
+		replacedClearIsGroup   bool
 	)
 	b.typingMu.Lock()
 	for {
@@ -3516,7 +3559,11 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 		}
 		if !typing {
 			if !haveClearBounds {
-				maxClearGen = b.nextTypingStartGen
+				if hasMaxClearGen {
+					maxClearGen = maxClearGenCap
+				} else {
+					maxClearGen = b.nextTypingStartGen
+				}
 				if lane.inFlight && lane.inFlightTyping {
 					expectedClearGen = lane.inFlightGen
 				} else {
@@ -3544,6 +3591,13 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 			var replacedDone chan struct{}
 			if lane.inFlight {
 				replacedDone = lane.inFlightDone
+				if typing && lane.inFlightQueued && lane.inFlightAccount != "" && lane.inFlightRecipient != "" {
+					replacedQueuedClear = true
+					replacedClearGen = lane.inFlightClearGen
+					replacedClearAccount = lane.inFlightAccount
+					replacedClearRecipient = lane.inFlightRecipient
+					replacedClearIsGroup = lane.inFlightIsGroup
+				}
 			}
 			done = make(chan struct{})
 			lane.inFlight = true
@@ -3556,6 +3610,7 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 				laneGen = 0
 			}
 			lane.inFlightGen = laneGen
+			lane.inFlightClearGen = 0
 			lane.inFlightConvID = signalLaneConvID(recipient, isGroup)
 			lane.inFlightAccount = account
 			lane.inFlightRecipient = recipient
@@ -3576,6 +3631,10 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 		inFlightIsStart := lane.inFlightTyping
 		waitGen := lane.inFlightGen
 		b.typingMu.Unlock()
+
+		if !typing && b.testBeforeTypingWait != nil {
+			b.testBeforeTypingWait()
+		}
 
 		select {
 		case <-waitDone:
@@ -3636,6 +3695,10 @@ func (b *Bridge) sendTyping(ctx context.Context, conversationID string, typing, 
 		})
 	} else if !typing && err != nil && isDaemonPreWriteError(err) && shouldDeferStopPreWrite(err) && (deferStopOnFailure || ctx.Err() == nil) {
 		if !b.deferFailedSignalTypingStop(daemon, laneKey, done, expectedClearGen, account, recipient, isGroup) {
+			b.finishSignalTypingLane(daemon, laneKey, done, false, false, false)
+		}
+	} else if typing && replacedQueuedClear && !wrote {
+		if !b.deferFailedSignalTypingStop(daemon, laneKey, done, replacedClearGen, replacedClearAccount, replacedClearRecipient, replacedClearIsGroup) {
 			b.finishSignalTypingLane(daemon, laneKey, done, false, false, false)
 		}
 	} else {

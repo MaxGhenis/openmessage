@@ -479,4 +479,7 @@ func TestClearTypingTargetSendsStopWhileDisabled(t *testing.T) {
 	if len(got) != 2 || got[0] != "wa:15551234567@s.whatsapp.net" || got[1] != "sig:signal:+15559998888" {
 		t.Fatalf("ClearTypingTarget calls = %v", got)
 	}
+	if gen := a.SignalTypingStartGeneration(); gen != 0 {
+		t.Fatalf("SignalTypingStartGeneration() without bridge = %d, want 0", gen)
+	}
 }

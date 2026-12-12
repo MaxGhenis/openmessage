@@ -58,20 +58,22 @@ type typingTargetState struct {
 }
 
 type typingDispatchCoordinator struct {
-	mu        sync.Mutex
-	nextID    uint64
-	nextSeq   uint64
-	epoch     uint64
-	inFlight  map[uint64]inFlightTypingLease
-	perTarget map[string]*typingTargetState
-	sem       chan struct{}
+	mu                 sync.Mutex
+	nextID             uint64
+	nextSeq            uint64
+	epoch              uint64
+	platformResetEpoch map[string]uint64
+	inFlight           map[uint64]inFlightTypingLease
+	perTarget          map[string]*typingTargetState
+	sem                chan struct{}
 }
 
 func newTypingDispatchCoordinator() *typingDispatchCoordinator {
 	return &typingDispatchCoordinator{
-		inFlight:  make(map[uint64]inFlightTypingLease),
-		perTarget: make(map[string]*typingTargetState),
-		sem:       make(chan struct{}, maxConcurrentTypingDispatch),
+		platformResetEpoch: make(map[string]uint64),
+		inFlight:           make(map[uint64]inFlightTypingLease),
+		perTarget:          make(map[string]*typingTargetState),
+		sem:                make(chan struct{}, maxConcurrentTypingDispatch),
 	}
 }
 
@@ -260,6 +262,42 @@ func (c *typingDispatchCoordinator) currentEpoch() uint64 {
 	return epoch
 }
 
+// ClearPlatform drops retained target records and cancels active dispatches for
+// the given normalized platform (for example, on Signal unpair).
+func (c *typingDispatchCoordinator) ClearPlatform(platform string) {
+	targetPlatform := normalizeTypingPlatform(platform)
+	if targetPlatform == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.platformResetEpoch == nil {
+		c.platformResetEpoch = make(map[string]uint64)
+	}
+	c.platformResetEpoch[targetPlatform]++
+	for key, entry := range c.perTarget {
+		if normalizeTypingPlatform(entry.lastReq.Platform) != targetPlatform {
+			continue
+		}
+		if entry.active {
+			entry.activeCanceled = true
+			if entry.cancelActive != nil {
+				entry.cancelActive()
+			}
+		}
+		entry.lastDelivered = false
+		entry.lastTyping = false
+		entry.lastUncertainStart = false
+		entry.lastUncertainAt = time.Time{}
+		entry.lastDeliveredEpoch = 0
+		entry.lastDispatchedAt = time.Time{}
+		entry.lastReq = app.TypingTargetRequest{}
+		if !entry.active && entry.waiters == 0 {
+			delete(c.perTarget, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
 func (c *typingDispatchCoordinator) acquire(
 	parent context.Context,
 	targetKey string,
@@ -409,6 +447,8 @@ func (c *typingDispatchCoordinator) acquire(
 		entry.done = done
 		entry.lastReq = req
 		entry.lastActivityAt = now
+		platform := normalizeTypingPlatform(req.Platform)
+		leasePlatformEpoch := c.platformResetEpoch[platform]
 		c.inFlight[id] = inFlightTypingLease{
 			cancel: cancel,
 			done:   done,
@@ -430,9 +470,10 @@ func (c *typingDispatchCoordinator) acquire(
 					entry.cancelActive = nil
 					entry.done = nil
 					entry.lastActivityAt = doneNow
+					platformCurrent := c.platformResetEpoch[platform] == leasePlatformEpoch
 					switch outcome {
 					case typingOutcomeDelivered:
-						if c.epoch == expectedEpoch || !typing {
+						if platformCurrent && (c.epoch == expectedEpoch || !typing) {
 							entry.lastDelivered = true
 							entry.lastTyping = typing
 							entry.lastUncertainStart = false
@@ -442,7 +483,7 @@ func (c *typingDispatchCoordinator) acquire(
 							entry.lastReq = req
 						}
 					case typingOutcomePossiblyDelivered:
-						if typing && c.epoch == expectedEpoch {
+						if platformCurrent && typing && c.epoch == expectedEpoch {
 							entry.lastUncertainStart = true
 							entry.lastUncertainAt = doneNow
 							entry.lastDeliveredEpoch = expectedEpoch
@@ -520,13 +561,21 @@ func typingPossiblyDeliveredFromError(err error) bool {
 	return errors.As(err, &marker) && marker.TypingPossiblyDelivered()
 }
 
-func isSupportedTypingPlatform(raw string) bool {
+func normalizeTypingPlatform(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "sms", "rcs", "google", "google_messages", "whatsapp", "whatsmeow", "signal", "signal_cli":
-		return true
+	case "sms", "rcs", "google", "google_messages":
+		return "sms"
+	case "whatsapp", "whatsmeow":
+		return "whatsapp"
+	case "signal", "signal_cli":
+		return "signal"
 	default:
-		return false
+		return ""
 	}
+}
+
+func isSupportedTypingPlatform(raw string) bool {
+	return normalizeTypingPlatform(raw) != ""
 }
 
 func isSupportedV2TypingKind(kind string) bool {
