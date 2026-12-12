@@ -2897,8 +2897,12 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		const collideTS = int64(1700000820000)
 		const audioCollideTS = int64(1700000825000)
 		const audioTranscriptTS = int64(1700000830000)
+		const editedNoRefTS = int64(1700000835000)
+		const editedSignalAttTS = int64(1700000840000)
+		const editedPathlessTS = int64(1700000845000)
+		const pathlessCaptionCollideTS = int64(1700000850000)
 		if err := store.UpsertConversation(&db.Conversation{
-			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: audioTranscriptTS, Participants: "[]",
+			ConversationID: convoID, Name: "Peer", SourcePlatform: "signal", LastMessageTS: pathlessCaptionCollideTS, Participants: "[]",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
@@ -2988,22 +2992,90 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 			t.Fatalf("SetMessageTranscript(audio2Canon): %v", err)
 		}
 
+		// 5) Pre-upgrade photo aliases with live edit B (with and without signalatt: ref) before missed edit C.
+		editedNoRefID, editedNoRefSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedNoRefTS, "", true)
+		editedAttID, editedAttSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedSignalAttTS, "", true)
+		editedPathlessID, editedPathlessSrc := signalDesktopMessageIDs(convoID, "+15550001111", editedPathlessTS, "", true)
+		for _, m := range []*db.Message{
+			{
+				MessageID: editedNoRefID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "A", TimestampMS: editedNoRefTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: editedNoRefSrc,
+			},
+			{
+				MessageID: editedAttID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "A", TimestampMS: editedSignalAttTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: editedAttSrc,
+			},
+			{
+				MessageID: editedPathlessID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "A", TimestampMS: editedPathlessTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: editedPathlessSrc,
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed edited alias %s: %v", m.MessageID, err)
+			}
+		}
+		for _, p := range []db.SignalEditParams{
+			{
+				ConversationID: convoID, TargetTimestamp: editedNoRefTS, TargetAuthor: "+15550001111",
+				Body: "B", EditedAtMS: editedNoRefTS + 500, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+			{
+				ConversationID: convoID, TargetTimestamp: editedSignalAttTS, TargetAuthor: "+15550001111",
+				Body: "B", MediaID: "signalatt:live-b", MimeType: "image/jpeg", EditedAtMS: editedSignalAttTS + 500, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+			{
+				ConversationID: convoID, TargetTimestamp: editedPathlessTS, TargetAuthor: "+15550001111",
+				Body: "B", MediaID: "signalatt:live-pathless-b", MimeType: "image/jpeg", EditedAtMS: editedPathlessTS + 500, WindowMS: 1000,
+				AddressesMatch: func(a, b string) bool { return a == b },
+			},
+		} {
+			if _, err := store.ApplySignalEdit(p); err != nil {
+				t.Fatalf("ApplySignalEdit(%d): %v", p.TargetTimestamp, err)
+			}
+		}
+
+		// 6) Pre-upgrade text A ("vacation", no sent time) colliding with canonical photo B ("vacation", pathless image/jpeg).
+		vacTextID, vacTextSrc := signalDesktopMessageIDs(convoID, "+15550001111", pathlessCaptionCollideTS, "", true)
+		vacCanonID := fmt.Sprintf("signal:%d", pathlessCaptionCollideTS)
+		for _, m := range []*db.Message{
+			{
+				MessageID: vacTextID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "vacation", TimestampMS: pathlessCaptionCollideTS, Status: "sent", IsFromMe: true,
+				SourcePlatform: "signal", SourceID: vacTextSrc,
+			},
+			{
+				MessageID: vacCanonID, ConversationID: convoID, SenderName: "Me", SenderNumber: "+15550001111",
+				Body: "vacation", TimestampMS: pathlessCaptionCollideTS, Status: "sent", IsFromMe: true,
+				MediaID: "v2blob:vac-photo", MimeType: "image/jpeg",
+				SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", pathlessCaptionCollideTS),
+			},
+		} {
+			if err := store.UpsertMessage(m); err != nil {
+				t.Fatalf("seed pathless caption collision %s: %v", m.MessageID, err)
+			}
+		}
+
 		supportDir := stubSignalDesktopExport(t, signalDesktopExport{
 			Conversations: []signalDesktopConversationRow{{
-				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: audioTranscriptTS,
+				ID: "priv-peer", Type: "private", ProfileFullName: "Peer", E164: "+15551234567", ActiveAt: pathlessCaptionCollideTS,
 			}},
 			Messages: []signalDesktopMessageRow{
 				{
 					ID: "desktop-photo-first-caption", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "vacation", SentAt: photoTS,
 					AttachmentPath: "enc/vacation.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
-					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, photoTS),
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"vacation","timestamp":%d},{"body":"","timestamp":%d}]`, photoTS+500, photoTS),
 				},
 				{
 					ID: "desktop-pathless-photo-first-caption", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "pathless vacation", SentAt: pathlessPhotoTS,
 					ContentType:     "image/jpeg",
-					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, pathlessPhotoTS),
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"pathless vacation","timestamp":%d},{"body":"","timestamp":%d}]`, pathlessPhotoTS+500, pathlessPhotoTS),
 				},
 				{
 					ID: "desktop-collide-photo", ConversationID: "priv-peer", Type: "outgoing",
@@ -3014,13 +3086,36 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 					ID: "desktop-photo-audio-collide", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "sunset caption", SentAt: audioCollideTS,
 					AttachmentPath: "enc/sunset.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
-					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, audioCollideTS),
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"sunset caption","timestamp":%d},{"body":"","timestamp":%d}]`, audioCollideTS+500, audioCollideTS),
 				},
 				{
 					ID: "desktop-audio-transcript-collide", ConversationID: "priv-peer", Type: "outgoing",
 					Body: "memo caption", SentAt: audioTranscriptTS,
 					AttachmentPath: "enc/memo.ogg", AttachmentEncrypted: true, ContentType: "audio/ogg",
-					EditHistoryJSON: fmt.Sprintf(`[{"body":"","timestamp":%d}]`, audioTranscriptTS),
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"memo caption","timestamp":%d},{"body":"","timestamp":%d}]`, audioTranscriptTS+500, audioTranscriptTS),
+				},
+				{
+					ID: "desktop-edited-noref-c", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "C", SentAt: editedNoRefTS,
+					AttachmentPath: "enc/edited-noref.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedNoRefTS+1000, editedNoRefTS, editedNoRefTS+500),
+				},
+				{
+					ID: "desktop-edited-att-c", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "C", SentAt: editedSignalAttTS,
+					AttachmentPath: "enc/edited-att.jpg", AttachmentEncrypted: true, ContentType: "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedSignalAttTS+1000, editedSignalAttTS, editedSignalAttTS+500),
+				},
+				{
+					ID: "desktop-edited-pathless-c", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "C", SentAt: editedPathlessTS,
+					ContentType:     "image/jpeg",
+					EditHistoryJSON: fmt.Sprintf(`[{"body":"C","timestamp":%d},{"body":"A","timestamp":%d},{"body":"B","timestamp":%d}]`, editedPathlessTS+1000, editedPathlessTS, editedPathlessTS+500),
+				},
+				{
+					ID: "desktop-pathless-caption-collide", ConversationID: "priv-peer", Type: "outgoing",
+					Body: "vacation", SentAt: pathlessCaptionCollideTS,
+					ContentType: "image/jpeg",
 				},
 			},
 		})
@@ -3034,10 +3129,11 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetMessagesByConversation: %v", err)
 		}
-		// Expect 8 messages total:
-		// 1 (photoLocalID) + 1 (pathlessPhotoID) + 2 (collideLocalID + photo) + 2 (audioLocalID + photoCanonID) + 2 (audio2LocalID + audio2CanonID).
-		if len(msgs) != 8 {
-			t.Fatalf("got %d messages, want 8 (%+v)", len(msgs), msgs)
+		// Expect 13 messages total:
+		// 1 (photoLocalID) + 1 (pathlessPhotoID) + 2 (collideLocalID + photo) + 2 (audioLocalID + photoCanonID) +
+		// 2 (audio2LocalID + audio2CanonID) + 1 (editedNoRefID) + 1 (editedAttID) + 1 (editedPathlessID) + 2 (vacTextID + vacCanonID).
+		if len(msgs) != 13 {
+			t.Fatalf("got %d messages, want 13 (%+v)", len(msgs), msgs)
 		}
 		gotPhoto, _ := store.GetMessageByID(photoLocalID)
 		if gotPhoto == nil || gotPhoto.Body != "vacation" || !gotPhoto.Edited {
@@ -3062,6 +3158,27 @@ func TestSignalDesktopRound7Regressions(t *testing.T) {
 		}
 		if gotAudio2Canon == nil || gotAudio2Canon.Body != "memo caption" || gotAudio2Canon.Transcript != "voice note B" {
 			t.Fatalf("audio2 canonical = %+v, want memo caption + voice note B", gotAudio2Canon)
+		}
+		for _, tc := range []struct {
+			name string
+			id   string
+		}{
+			{name: "editedNoRefID", id: editedNoRefID},
+			{name: "editedAttID", id: editedAttID},
+			{name: "editedPathlessID", id: editedPathlessID},
+		} {
+			got, _ := store.GetMessageByID(tc.id)
+			if got == nil || got.Body != "C" || !got.Edited {
+				t.Fatalf("%s = %+v, want Body=C Edited=true", tc.name, got)
+			}
+		}
+		gotVacText, _ := store.GetMessageByID(vacTextID)
+		gotVacCanon, _ := store.GetMessageByID(vacCanonID)
+		if gotVacText == nil || gotVacText.Body != "vacation" || gotVacText.MediaID != "" {
+			t.Fatalf("distinct text row on pathless caption match = %+v, want preserved", gotVacText)
+		}
+		if gotVacCanon == nil || gotVacCanon.Body != "vacation" || gotVacCanon.MediaID != "v2blob:vac-photo" {
+			t.Fatalf("canonical photo row on pathless caption match = %+v, want preserved", gotVacCanon)
 		}
 	})
 }

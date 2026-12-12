@@ -1840,6 +1840,7 @@ func emptyRefBodyMatchesDesktop(
 	desktopBodySynthesized bool,
 	desktopContentType string,
 	hasCanonical bool,
+	hasDesktopPathMedia bool,
 ) bool {
 	if existing == nil {
 		return false
@@ -1855,12 +1856,6 @@ func emptyRefBodyMatchesDesktop(
 		}
 	}
 	trimmedExisting := strings.TrimSpace(existing.Body)
-	if trimmedExisting == "" {
-		return !aliasHasEdit || (existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized)
-	}
-	if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
-		return true
-	}
 	hasEmptyHistory := false
 	matchedHistoryRevision := false
 	for _, histBody := range desktopEditBodies {
@@ -1873,8 +1868,19 @@ func emptyRefBodyMatchesDesktop(
 			matchedHistoryRevision = true
 		}
 	}
-	if matchedHistoryRevision && !hasCanonical && !aliasHasEdit {
-		return true
+	// With a canonical row and a pathless Desktop attachment, only fold a
+	// matching placeholder alias whose Desktop original was empty.
+	placeholderOnly := hasCanonical && !hasDesktopPathMedia
+	if !placeholderOnly {
+		if trimmedExisting == "" {
+			return !aliasHasEdit || (existingState != nil && existingState.BodySynthesizedKnown && existingState.BodySynthesized)
+		}
+		if !desktopBodySynthesized && trimmedExisting == strings.TrimSpace(desktopBody) {
+			return true
+		}
+		if matchedHistoryRevision && !hasCanonical {
+			return true
+		}
 	}
 	existingIsPlaceholder := false
 	if existingState != nil && existingState.BodySynthesizedKnown {
@@ -1882,7 +1888,8 @@ func emptyRefBodyMatchesDesktop(
 	} else if !aliasHasEdit {
 		existingIsPlaceholder = isSignalMediaPlaceholderBody(trimmedExisting)
 	}
-	if !existingIsPlaceholder || (!desktopBodySynthesized && !hasEmptyHistory) {
+	desktopHasEmptyOriginal := (desktopBodySynthesized && len(desktopEditBodies) == 0) || hasEmptyHistory
+	if !existingIsPlaceholder || !desktopHasEmptyOriginal {
 		return false
 	}
 	expectedPlaceholder := expectedDesktopPlaceholder(desktopContentType, desktopBody, desktopBodySynthesized)
@@ -1987,9 +1994,12 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 				strings.TrimSpace(existing.MimeType) != "" &&
 				SignalAttachmentPlaceholderForMIME(existing.MimeType) != SignalAttachmentPlaceholderForMIME(desktopContentType)
 			desktopBodySynthesized := initialState != nil && initialState.BodySynthesizedKnown && initialState.BodySynthesized
+			existingMedia := strings.TrimSpace(existing.MediaID)
+			eligibleAliasMedia := existingMedia == "" ||
+				(canonical == nil && (!hasDesktopPathMedia || strings.HasPrefix(existingMedia, "signalatt:")))
 			emptyRefForAttachment := hasDesktopAttachment &&
 				!mismatchedAttachmentType &&
-				(strings.TrimSpace(existing.MediaID) == "" || (!hasDesktopPathMedia && canonical == nil)) &&
+				eligibleAliasMedia &&
 				emptyRefBodyMatchesDesktop(
 					existing,
 					existingState,
@@ -1998,6 +2008,7 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 					desktopBodySynthesized,
 					desktopContentType,
 					canonical != nil,
+					hasDesktopPathMedia,
 				)
 			if canonical != nil {
 				if (!sameDesktopAttachment && !emptyRefForAttachment) || signalRowsHoldDifferentTranscripts(existing, canonical) {
@@ -2007,7 +2018,7 @@ func (s *Store) ReconcileSignalDesktopMessageWithOptions(
 				}
 			} else if !sameDesktopAttachment && !emptyRefForAttachment &&
 				(mismatchedAttachmentType ||
-					(hasDesktopAttachment && strings.TrimSpace(existing.MediaID) == "") ||
+					(hasDesktopAttachment && existingMedia == "") ||
 					(strings.TrimSpace(existing.Body) != "" && strings.TrimSpace(existing.Body) != strings.TrimSpace(msg.Body))) {
 				// Preserve the incompatible unverified legacy row at signal:local and
 				// promote this verified Desktop message onto a distinct verified ID.

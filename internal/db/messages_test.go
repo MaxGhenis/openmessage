@@ -3915,39 +3915,59 @@ func TestSignalRound10Regressions(t *testing.T) {
 
 	t.Run("emptyRefBodyMatchesDesktop constrains placeholders by type and old revisions by canonical", func(t *testing.T) {
 		unverifiedPhoto := &Message{Body: "[Photo]", Edited: false}
-		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "first caption", []string{""}, false, "image/jpeg", true) {
-			t.Fatal("expected pre-upgrade [Photo] without edit state to match Desktop photo edit history containing empty original body")
+		if !emptyRefBodyMatchesDesktop(unverifiedPhoto, nil, "first caption", []string{""}, false, "image/jpeg", true, false) {
+			t.Fatal("expected pre-upgrade [Photo] without edit state to match pathless Desktop photo edit history containing empty original body")
 		}
 		unverifiedAudio := &Message{Body: "[Audio]", Edited: false}
-		if emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "first caption", []string{""}, false, "image/jpeg", true) {
+		if emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "first caption", []string{""}, false, "image/jpeg", true, false) {
 			t.Fatal("expected [Audio] placeholder not to match Desktop image/jpeg attachment")
 		}
-		if !emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "voice caption", []string{""}, false, "audio/ogg", true) {
-			t.Fatal("expected [Audio] placeholder to match Desktop audio/ogg attachment")
+		if !emptyRefBodyMatchesDesktop(unverifiedAudio, nil, "voice caption", []string{""}, false, "audio/ogg", true, false) {
+			t.Fatal("expected [Audio] placeholder to match pathless Desktop audio/ogg attachment")
+		}
+		captionOnlyText := &Message{Body: "vacation", Edited: false}
+		if emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", nil, false, "image/jpeg", true, false) {
+			t.Fatal("expected caption-only text alias not to match pathless Desktop attachment when canonical row exists")
+		}
+		if !emptyRefBodyMatchesDesktop(captionOnlyText, nil, "vacation", nil, false, "image/jpeg", true, true) {
+			t.Fatal("expected caption-only alias to match Desktop attachment with path when canonical row exists")
 		}
 		editedAlias := &Message{Body: "photo caption", Edited: true}
-		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", nil, false, "image/jpeg", false) {
+		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", nil, false, "image/jpeg", false, true) {
 			t.Fatal("expected edited alias to be rejected when Desktop has no edit history")
 		}
-		if !emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true) {
-			t.Fatal("expected edited alias to match Desktop's current body when Desktop was edited")
+		if !emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, true) {
+			t.Fatal("expected edited alias to match Desktop's current body when Desktop has path and was edited")
+		}
+		if emptyRefBodyMatchesDesktop(editedAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, false) {
+			t.Fatal("expected edited caption alias not to fold into canonical row on pathless Desktop attachment")
+		}
+		editedPriorRevAlias := &Message{Body: "B", Edited: true}
+		if !emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", []string{"C", "A", "B"}, false, "image/jpeg", false, true) {
+			t.Fatal("expected edited alias matching Desktop history to update in place without canonical row")
+		}
+		if emptyRefBodyMatchesDesktop(editedPriorRevAlias, nil, "C", []string{"C", "A", "B"}, false, "image/jpeg", true, true) {
+			t.Fatal("expected edited alias matching only older Desktop revision to be kept when canonical row exists")
 		}
 		oldRevAlias := &Message{Body: "old", Edited: false}
-		if emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true) {
+		if emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", true, true) {
 			t.Fatal("expected alias matching only older Desktop revision to be kept when canonical row exists")
 		}
-		if !emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", false) {
+		if !emptyRefBodyMatchesDesktop(oldRevAlias, nil, "photo caption", []string{"old"}, false, "image/jpeg", false, true) {
 			t.Fatal("expected unedited alias matching Desktop history to update in place without canonical row")
 		}
 	})
 
-	t.Run("ReconcileSignalDesktopMessageWithOptions keeps different transcripts and supports pathless media", func(t *testing.T) {
+	t.Run("ReconcileSignalDesktopMessageWithOptions keeps different transcripts, supports pathless media, and folds edited photo alias without canonical", func(t *testing.T) {
 		store := newTestStore(t)
 		const conv = "signal:+15558880010"
 		const tsAudio = int64(1700000910000)
 		const tsPathless = int64(1700000920000)
+		const tsEditedPath = int64(1700000930000)
+		const tsEditedSignalAtt = int64(1700000940000)
+		const tsCaptionCollide = int64(1700000950000)
 		if err := store.UpsertConversation(&Conversation{
-			ConversationID: conv, Name: "Peer", LastMessageTS: tsPathless, SourcePlatform: "signal",
+			ConversationID: conv, Name: "Peer", LastMessageTS: tsCaptionCollide, SourcePlatform: "signal",
 		}); err != nil {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
@@ -4033,6 +4053,112 @@ func TestSignalRound10Regressions(t *testing.T) {
 		}
 		if updated, _ := store.GetMessageByID(photoLocalID); updated == nil || updated.Body != "first caption" || !updated.Edited {
 			t.Fatalf("pathless photo after first caption = %+v, want first caption edited=true", updated)
+		}
+
+		// Edited empty-ref alias (no canonical row) whose body B is in Desktop edit history folds cleanly when Desktop exports C.
+		editedNoRefID := signalLocalOutgoingMessageID(conv, tsEditedPath)
+		if err := store.UpsertMessage(&Message{
+			MessageID: editedNoRefID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "B", TimestampMS: tsEditedPath, Status: "sent", IsFromMe: true, Edited: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(editedNoRefID, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed editedNoRefID: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessageWithOptions(&Message{
+			MessageID: editedNoRefID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C", TimestampMS: tsEditedPath, Status: "sent", IsFromMe: true, Edited: true,
+			MediaID: "signallocal:photo-c", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(editedNoRefID, "signal:"),
+		}, SignalDesktopReconcileOptions{
+			MatchMediaID:       "signallocal:photo-c",
+			DesktopEditBodies:  []string{"C", "A", "B"},
+			HasSentAt:          true,
+			HasDesktopMedia:    true,
+			DesktopContentType: "image/jpeg",
+			InitialState:       &SignalSyncState{SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsEditedPath + 1000, BodySynthesizedKnown: true},
+		}, func(existing, canonical *Message, _, _, state *SignalSyncState, _ func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		}); err != nil {
+			t.Fatalf("reconcile edited empty-ref photo: %v", err)
+		}
+		if dup, _ := store.GetMessageByID(signalVerifiedOutgoingMessageID(conv, tsEditedPath)); dup != nil {
+			t.Fatalf("unexpected duplicate verified row for edited empty-ref photo: %+v", dup)
+		}
+		if updated, _ := store.GetMessageByID(editedNoRefID); updated == nil || updated.Body != "C" {
+			t.Fatalf("edited empty-ref photo = %+v, want C", updated)
+		}
+
+		// Edited signalatt: alias (no canonical row) whose body B is in Desktop edit history folds cleanly when Desktop exports path + C.
+		editedAttID := signalLocalOutgoingMessageID(conv, tsEditedSignalAtt)
+		if err := store.UpsertMessage(&Message{
+			MessageID: editedAttID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "B", TimestampMS: tsEditedSignalAtt, Status: "sent", IsFromMe: true, Edited: true,
+			MediaID: "signalatt:live-b", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(editedAttID, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed editedAttID: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessageWithOptions(&Message{
+			MessageID: editedAttID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "C", TimestampMS: tsEditedSignalAtt, Status: "sent", IsFromMe: true, Edited: true,
+			MediaID: "signallocal:photo-att-c", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(editedAttID, "signal:"),
+		}, SignalDesktopReconcileOptions{
+			MatchMediaID:       "signallocal:photo-att-c",
+			DesktopEditBodies:  []string{"C", "A", "B"},
+			HasSentAt:          true,
+			HasDesktopMedia:    true,
+			DesktopContentType: "image/jpeg",
+			InitialState:       &SignalSyncState{SentAtVerified: true, EditCount: 2, LiveEditedAtMS: tsEditedSignalAtt + 1000, BodySynthesizedKnown: true},
+		}, func(existing, canonical *Message, _, _, state *SignalSyncState, _ func(string) bool) (bool, string, *SignalSyncState) {
+			return true, "", state
+		}); err != nil {
+			t.Fatalf("reconcile edited signalatt photo: %v", err)
+		}
+		if dup, _ := store.GetMessageByID(signalVerifiedOutgoingMessageID(conv, tsEditedSignalAtt)); dup != nil {
+			t.Fatalf("unexpected duplicate verified row for edited signalatt photo: %+v", dup)
+		}
+		if updated, _ := store.GetMessageByID(editedAttID); updated == nil || updated.Body != "C" {
+			t.Fatalf("edited signalatt photo = %+v, want C", updated)
+		}
+
+		// Canonical row + pathless Desktop attachment matching only on caption text keeps the distinct local text row.
+		textLocalID := signalLocalOutgoingMessageID(conv, tsCaptionCollide)
+		photoCanonID := fmt.Sprintf("signal:%d", tsCaptionCollide)
+		if err := store.UpsertMessage(&Message{
+			MessageID: textLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "vacation", TimestampMS: tsCaptionCollide, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(textLocalID, "signal:"),
+		}); err != nil {
+			t.Fatalf("seed textLocalID: %v", err)
+		}
+		if err := store.UpsertMessage(&Message{
+			MessageID: photoCanonID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "vacation", TimestampMS: tsCaptionCollide, Status: "sent", IsFromMe: true,
+			MediaID: "v2blob:photo-vac", MimeType: "image/jpeg",
+			SourcePlatform: "signal", SourceID: fmt.Sprintf("%d", tsCaptionCollide),
+		}); err != nil {
+			t.Fatalf("seed photoCanonID: %v", err)
+		}
+		if _, _, err := store.ReconcileSignalDesktopMessageWithOptions(&Message{
+			MessageID: textLocalID, ConversationID: conv, SenderName: "Me", SenderNumber: "+15550001111",
+			Body: "vacation", TimestampMS: tsCaptionCollide, Status: "sent", IsFromMe: true,
+			SourcePlatform: "signal", SourceID: strings.TrimPrefix(textLocalID, "signal:"),
+		}, SignalDesktopReconcileOptions{
+			HasSentAt:          true,
+			HasDesktopMedia:    true,
+			DesktopContentType: "image/jpeg",
+			InitialState:       &SignalSyncState{SentAtVerified: true, BodySynthesized: false, BodySynthesizedKnown: true},
+		}, func(existing, canonical *Message, _, _, state *SignalSyncState, _ func(string) bool) (bool, string, *SignalSyncState) {
+			if existing != nil && canonical != nil && existing.MessageID != canonical.MessageID {
+				return true, existing.MessageID, state
+			}
+			return false, "", state
+		}); err != nil {
+			t.Fatalf("reconcile caption collision with pathless media: %v", err)
+		}
+		if keptText, _ := store.GetMessageByID(textLocalID); keptText == nil || keptText.Body != "vacation" {
+			t.Fatalf("distinct text row deleted on pathless caption match = %+v", keptText)
 		}
 	})
 }
