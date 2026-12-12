@@ -14075,6 +14075,11 @@ body::after {
         } = await partitionDeletedServerPlaceholders(convoId, threadToken, missingCandidates, isStaleRequest);
         if (boundaryCheckStale) return;
 
+        // TEMPORARY mutation (reverted before merge): stamp what this refresh saw before it can commit.
+        latestMsgs.forEach(m => {
+          const id = messageIDString(m);
+          if (id) unmarkRestoredTempPlaceholder(id, latestRequestSeq);
+        });
         const drafts = await fetchDrafts(convoId, threadToken, fetchGeneration, draftsOutcome);
         if (!canCommitThreadFetch(fetchGeneration)) {
           if (activeConvoId === convoId && activeThreadToken === threadToken && deletedBoundaryIDs.size > 0) {
