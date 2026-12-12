@@ -1048,23 +1048,24 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		}
 		origMax := signalSnapshotMaxBytes
 		origAvail := tempDirAvailableBytesFn
-		origInterval := snapshotFreeSpaceCheckInterval
 		t.Cleanup(func() {
 			signalSnapshotMaxBytes = origMax
 			tempDirAvailableBytesFn = origAvail
-			snapshotFreeSpaceCheckInterval = origInterval
 		})
 		signalSnapshotMaxBytes = 0
 		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "")
-		snapshotFreeSpaceCheckInterval = 192 << 10
 
 		var calls atomic.Int32
 		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
-			if calls.Add(1) == 1 {
+			switch calls.Add(1) {
+			case 1, 2:
+				// Preflight and first 128 KiB chunk see enough space.
 				return 4 << 20, true, nil
+			default:
+				// Simulate another writer consuming space below the 1 MiB reserve floor
+				// before the second 128 KiB chunk is written.
+				return 512 << 10, true, nil
 			}
-			// Simulate another writer consuming space below the 1 MiB reserve floor.
-			return 512 << 10, true, nil
 		}
 
 		snapTempRoot := t.TempDir()
@@ -1072,8 +1073,8 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "reserve") {
 			t.Fatalf("expected free-space reserve error mid-copy, got %v", err)
 		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("expected preflight + mid-copy space check (2 calls), got %d", got)
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("expected preflight + 2 per-write space checks (3 calls), got %d", got)
 		}
 		if count, err := countSignalSnapshotTempDirs(snapTempRoot); err != nil {
 			t.Fatal(err)
@@ -1090,11 +1091,9 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 		}
 		origMax := signalSnapshotMaxBytes
 		origAvail := tempDirAvailableBytesFn
-		origInterval := snapshotFreeSpaceCheckInterval
 		t.Cleanup(func() {
 			signalSnapshotMaxBytes = origMax
 			tempDirAvailableBytesFn = origAvail
-			snapshotFreeSpaceCheckInterval = origInterval
 		})
 		signalSnapshotMaxBytes = 0
 		t.Setenv("OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES", "1048576")
@@ -1110,20 +1109,21 @@ func TestSnapshotSQLiteFilesCopiesSidecarsWithoutSHM(t *testing.T) {
 			t.Fatalf("expected available temp space error with explicit cap, got %v", err)
 		}
 
-		// Live guard must still stop mid-copy when free space drops below reserve under the cap.
-		snapshotFreeSpaceCheckInterval = 192 << 10
+		// Live guard must still re-read before every write and stop mid-copy when free space drops below reserve under the cap.
 		var calls atomic.Int32
 		tempDirAvailableBytesFn = func(string) (uint64, bool, error) {
-			if calls.Add(1) == 1 {
+			switch calls.Add(1) {
+			case 1, 2:
 				return 4 << 20, true, nil
+			default:
+				return 512 << 10, true, nil
 			}
-			return 512 << 10, true, nil
 		}
 		if _, _, err := snapshotSQLiteFiles(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "reserve") {
 			t.Fatalf("expected mid-copy reserve error with explicit cap, got %v", err)
 		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("expected preflight + mid-copy space check (2 calls), got %d", got)
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("expected preflight + 2 per-write space checks (3 calls), got %d", got)
 		}
 	})
 
@@ -2758,6 +2758,7 @@ func TestSignalDesktopSkipUnchangedRerunsAfterProfileMoveWithMissingAttachment(t
 }
 
 func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
+	setTestCacheDir(t, t.TempDir())
 	supportDir := t.TempDir()
 	dbPath := filepath.Join(supportDir, "sql", "db.sqlite")
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
@@ -2975,6 +2976,117 @@ func TestImportFromDBContextCancelsDuringWriteLoops(t *testing.T) {
 		}
 		if convo.UnreadCount != 2 {
 			t.Fatalf("UnreadCount = %d, want preserved 2", convo.UnreadCount)
+		}
+	})
+
+	t.Run("retries failed conversation summary upsert on cancel flush and stops on first busy error", func(t *testing.T) {
+		origHelper := runSignalDesktopHelper
+		origUpsert := upsertImportedConversationFn
+		t.Cleanup(func() {
+			runSignalDesktopHelper = origHelper
+			upsertImportedConversationFn = origUpsert
+			signalDesktopWriteStepHook = nil
+		})
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{
+					{ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 3000},
+					{ID: "c2", Type: "private", ProfileFullName: "Bob", E164: "+15557654321", ActiveAt: 2000},
+					{ID: "c3", Type: "private", ProfileFullName: "Carol", E164: "+15559990000", ActiveAt: 4000},
+				},
+				Messages: []signalDesktopMessageRow{
+					{ID: "m1", ConversationID: "c1", Type: "incoming", Body: "a1", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567"},
+					{ID: "m2", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 1500, ReceivedAt: 1500, Source: "+15557654321"},
+					{ID: "m3", ConversationID: "c3", Type: "incoming", Body: "c1", SentAt: 2000, ReceivedAt: 2000, Source: "+15559990000"},
+					{ID: "m4", ConversationID: "c3", Type: "incoming", Body: "c2", SentAt: 4000, ReceivedAt: 4000, Source: "+15559990000"},
+				},
+			})
+		}
+
+		// 1. Failed summary upsert during main loop is not marked summarized, so cancel flush retries it.
+		storeRetry, err := db.New(filepath.Join(t.TempDir(), "retry.db"))
+		if err != nil {
+			t.Fatalf("db.New retry: %v", err)
+		}
+		defer storeRetry.Close()
+
+		var c1Upserts atomic.Int32
+		upsertImportedConversationFn = func(store *db.Store, c *db.Conversation) error {
+			if c.ConversationID == "signal:+15551234567" && c1Upserts.Add(1) == 1 {
+				return errors.New("transient upsert failure")
+			}
+			return store.UpsertImportedConversation(c)
+		}
+		ctxRetry, cancelRetry := context.WithCancel(context.Background())
+		msgSteps := 0
+		signalDesktopWriteStepHook = func(phase string) {
+			if phase == "message" {
+				msgSteps++
+				if msgSteps == 4 {
+					cancelRetry()
+				}
+			}
+		}
+		imp := &SignalDesktop{SupportDir: supportDir, MyName: "Me", MyAddress: "+15550001111", SinceMS: -1}
+		if _, err := imp.ImportFromDBContext(ctxRetry, storeRetry); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on retry subtest, got %v", err)
+		}
+		if got := c1Upserts.Load(); got != 2 {
+			t.Fatalf("c1 summary upsert calls = %d, want 2 (retried during cancel flush after initial failure)", got)
+		}
+		if c1, _ := storeRetry.GetConversation("signal:+15551234567"); c1 == nil || c1.LastMessageTS != 1000 {
+			t.Fatalf("expected c1 summary persisted by cancel flush, got %+v", c1)
+		}
+
+		// 2. Cancel flush stops after its first SQLite busy-timeout error instead of waiting per pending chat.
+		storeBusy, err := db.New(filepath.Join(t.TempDir(), "busy.db"))
+		if err != nil {
+			t.Fatalf("db.New busy: %v", err)
+		}
+		defer storeBusy.Close()
+
+		var flushCalls atomic.Int32
+		var cancelTriggered atomic.Bool
+		upsertImportedConversationFn = func(store *db.Store, c *db.Conversation) error {
+			if cancelTriggered.Load() {
+				flushCalls.Add(1)
+				return errors.New("database is locked (SQLITE_BUSY)")
+			}
+			return store.UpsertImportedConversation(c)
+		}
+		runSignalDesktopHelper = func(_ context.Context, _, _, _ string, _ ...string) ([]byte, error) {
+			return json.Marshal(signalDesktopExport{
+				SelfNumber: "+15550001111",
+				Conversations: []signalDesktopConversationRow{
+					{ID: "c1", Type: "private", ProfileFullName: "Alice", E164: "+15551234567", ActiveAt: 4000},
+					{ID: "c2", Type: "private", ProfileFullName: "Bob", E164: "+15557654321", ActiveAt: 5000},
+					{ID: "c3", Type: "private", ProfileFullName: "Carol", E164: "+15559990000", ActiveAt: 6000},
+				},
+				Messages: []signalDesktopMessageRow{
+					{ID: "m1", ConversationID: "c1", Type: "incoming", Body: "a1", SentAt: 1000, ReceivedAt: 1000, Source: "+15551234567"},
+					{ID: "m2", ConversationID: "c2", Type: "incoming", Body: "b1", SentAt: 2000, ReceivedAt: 2000, Source: "+15557654321"},
+					{ID: "m3", ConversationID: "c3", Type: "incoming", Body: "c1", SentAt: 3000, ReceivedAt: 3000, Source: "+15559990000"},
+					{ID: "m4", ConversationID: "c1", Type: "incoming", Body: "a2", SentAt: 4000, ReceivedAt: 4000, Source: "+15551234567"},
+				},
+			})
+		}
+		ctxBusy, cancelBusy := context.WithCancel(context.Background())
+		busySteps := 0
+		signalDesktopWriteStepHook = func(phase string) {
+			if phase == "message" {
+				busySteps++
+				if busySteps == 4 {
+					cancelTriggered.Store(true)
+					cancelBusy()
+				}
+			}
+		}
+		if _, err := imp.ImportFromDBContext(ctxBusy, storeBusy); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on busy subtest, got %v", err)
+		}
+		if got := flushCalls.Load(); got != 1 {
+			t.Fatalf("flush upsert calls after busy error = %d, want 1 (stop on first busy-timeout error)", got)
 		}
 	})
 }

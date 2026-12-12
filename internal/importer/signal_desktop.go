@@ -60,10 +60,12 @@ var (
 	writeSignalDesktopHelperFn  = writeSignalDesktopHelper
 	tempDirAvailableBytesFn        = tempDirAvailableBytes
 	signalDesktopExportDBStatFn    = os.Stat
-	signalDesktopWriteStepHook     func(phase string)
-	snapshotCopyTimeout            = signalDesktopSnapshotTimeout
-	snapshotFreeSpaceCheckInterval = uint64(4 << 20)
-	isOwnedLockFileFn              = isOwnedTempDir
+	signalDesktopWriteStepHook func(phase string)
+	upsertImportedConversationFn = func(store *db.Store, c *db.Conversation) error {
+		return store.UpsertImportedConversation(c)
+	}
+	snapshotCopyTimeout        = signalDesktopSnapshotTimeout
+	isOwnedLockFileFn          = isOwnedTempDir
 	openSignalImportLockFileFn     = openSignalImportLockFile
 	signalSnapshotWarnf            = log.Printf
 )
@@ -81,8 +83,8 @@ const (
 	signalAttachmentPrefix            = "signallocal:"
 )
 
-// ErrSignalImportLocked is returned when SkipIfLocked is set and another import
-// currently holds the per-store or shared temp-snapshot lock.
+// ErrSignalImportLocked is returned when SkipIfLocked or SkipIfFileLocked is set
+// and another import currently holds the checked import or temp-snapshot lock.
 var ErrSignalImportLocked = errors.New("Signal Desktop import lock held by another import")
 
 // signalDesktopImportLock serializes Signal Desktop imports across all callers
@@ -121,10 +123,16 @@ type SignalDesktop struct {
 	// profiles remain idle on disk.
 	RetryFailed bool
 	// SkipIfLocked returns ErrSignalImportLocked immediately instead of waiting
-	// when another import holds the per-store or shared temp-snapshot lock.
-	// Background daemon pollers set this so suspended CLI imports cannot stall
-	// other platform syncs or publishing; manual imports leave it false.
+	// when another import holds any in-process or cross-process import/snapshot lock.
+	// Background incremental daemon pollers set this so suspended CLI imports or a
+	// running full rescan cannot stall other platform syncs or publishing.
 	SkipIfLocked bool
+	// SkipIfFileLocked returns ErrSignalImportLocked immediately instead of waiting
+	// when another process holds the per-store or shared temp-snapshot file lock,
+	// while still waiting under ctx for in-process Signal imports to finish.
+	// Periodic full rescans set this so a concurrent 30s incremental poll does not
+	// skip the full rescan while a suspended external CLI import still cannot stall it.
+	SkipIfFileLocked bool
 
 	mu       sync.Mutex
 	lastSync *signalDesktopSyncState
@@ -304,7 +312,9 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.SkipIfLocked {
+	tryInProcessOnce := s.SkipIfLocked
+	tryFileOnce := s.SkipIfLocked || s.SkipIfFileLocked
+	if tryInProcessOnce {
 		select {
 		case signalDesktopImportLock <- struct{}{}:
 			defer func() { <-signalDesktopImportLock }()
@@ -319,7 +329,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 			return nil, ctx.Err()
 		}
 	}
-	fileLock, err := acquireSignalImportFileLockWithMode(ctx, store, s.SkipIfLocked)
+	fileLock, err := acquireSignalImportFileLockWithMode(ctx, store, tryFileOnce)
 	if err != nil {
 		return nil, err
 	}
@@ -407,20 +417,22 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 	writtenOrder := make([]string, 0, len(lastMsgIdxByConvo))
 	summarizedConvo := make(map[string]bool, len(lastMsgIdxByConvo))
 
-	upsertSummary := func(rawConvoID string, latestTS int64, includeActiveAt bool) {
+	upsertSummary := func(rawConvoID string, latestTS int64, includeActiveAt bool) error {
 		rawConvo := byConversation[rawConvoID]
 		conversationID, conversation, ok := s.openMessageConversation(rawConvo, latestTS, byServiceID, byE164, includeActiveAt)
 		if !ok {
-			return
+			return nil
 		}
 		existing, _ := store.GetConversation(conversationID)
+		if err := upsertImportedConversationFn(store, conversation); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
+			return err
+		}
 		if existing == nil {
 			result.ConversationsCreated++
 		}
-		if err := store.UpsertImportedConversation(conversation); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))
-		}
 		summarizedConvo[rawConvoID] = true
+		return nil
 	}
 
 	flushWrittenSummaries := func() {
@@ -428,7 +440,9 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 			if summarizedConvo[rawConvoID] {
 				continue
 			}
-			upsertSummary(rawConvoID, writtenLatestByConvo[rawConvoID], false)
+			if err := upsertSummary(rawConvoID, writtenLatestByConvo[rawConvoID], false); db.IsBusyError(err) {
+				break
+			}
 		}
 	}
 
@@ -506,7 +520,7 @@ func (s *SignalDesktop) ImportFromDBContext(ctx context.Context, store *db.Store
 				flushWrittenSummaries()
 				return nil, err
 			}
-			upsertSummary(rawConvoID, latestByConversation[rawConvoID], true)
+			_ = upsertSummary(rawConvoID, latestByConversation[rawConvoID], true)
 		}
 	}
 
@@ -769,7 +783,7 @@ func (s *SignalDesktop) exportDesktopArchiveWithMeta(ctx context.Context, suppor
 	// and delete source -wal/-shm files. Always export from an isolated snapshot copy
 	// using a dedicated snapshot deadline that starts after acquiring the snapshot lock
 	// so waiting on another process or copying large archives never starves the helper.
-	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithOptions(ctx, dbPath, snapshotCopyTimeout, s.SkipIfLocked)
+	snapDBPath, metas, cleanupDB, err := snapshotSQLiteFilesWithOptions(ctx, dbPath, snapshotCopyTimeout, s.SkipIfLocked, s.SkipIfLocked || s.SkipIfFileLocked)
 	if err != nil {
 		return nil, zeroCheck, err
 	}
@@ -1154,7 +1168,7 @@ func defaultSnapshotRetryDelay(attempt int) time.Duration {
 var (
 	snapshotRetryHook      func(attempt int)
 	snapshotRetryDelayFn   = defaultSnapshotRetryDelay
-	signalSnapshotMaxBytes int64 // 0 means check available temp free space unless OPENMESSAGES_SIGNAL_MAX_SNAPSHOT_BYTES is set.
+	signalSnapshotMaxBytes int64 // Optional test/default byte cap ceiling; temp free-space checks still apply and any cap acts as an upper bound.
 )
 
 func readSnapshotSamples(f *os.File, size int64) (head [100]byte, headLen int, tail [32]byte, tailLen int, err error) {
@@ -1386,41 +1400,24 @@ func resolveSnapshotCopyBudget(tmpRoot string, metas [len(sqliteSnapshotSuffixes
 }
 
 type snapshotSpaceGuard struct {
-	tmpRoot         string
-	reserve         uint64
-	lastAvail       uint64
-	bytesSinceCheck uint64
-	checkInterval   uint64
-	enabled         bool
+	tmpRoot string
+	reserve uint64
+	enabled bool
 }
 
 func newSnapshotSpaceGuard(tmpRoot string, budget snapshotSpaceBudget) *snapshotSpaceGuard {
 	if !budget.checkSpace {
 		return &snapshotSpaceGuard{}
 	}
-	interval := snapshotFreeSpaceCheckInterval
-	if halfReserve := budget.reserve / 2; halfReserve > 0 && halfReserve < interval {
-		interval = halfReserve
-	}
-	if interval == 0 {
-		interval = 1
-	}
 	return &snapshotSpaceGuard{
-		tmpRoot:       tmpRoot,
-		reserve:       budget.reserve,
-		lastAvail:     budget.avail,
-		checkInterval: interval,
-		enabled:       true,
+		tmpRoot: tmpRoot,
+		reserve: budget.reserve,
+		enabled: true,
 	}
 }
 
 func (g *snapshotSpaceGuard) beforeWrite(n int) error {
 	if g == nil || !g.enabled || n <= 0 {
-		return nil
-	}
-	pending := uint64(n)
-	g.bytesSinceCheck += pending
-	if g.bytesSinceCheck < g.checkInterval && g.lastAvail > g.reserve && g.bytesSinceCheck <= g.lastAvail-g.reserve {
 		return nil
 	}
 	avail, ok, err := tempDirAvailableBytesFn(g.tmpRoot)
@@ -1431,8 +1428,7 @@ func (g *snapshotSpaceGuard) beforeWrite(n int) error {
 		g.enabled = false
 		return nil
 	}
-	g.lastAvail = avail
-	g.bytesSinceCheck = pending
+	pending := uint64(n)
 	if avail <= g.reserve || pending > avail-g.reserve {
 		return fmt.Errorf("Signal Desktop database snapshot (%d bytes free) would drop temp space below %d-byte reserve", avail, g.reserve)
 	}
@@ -1449,15 +1445,15 @@ func snapshotSQLiteFilesWithMeta(ctx context.Context, dbPath string) (string, [l
 }
 
 func snapshotSQLiteFilesWithTimeout(ctx context.Context, dbPath string, copyTimeout time.Duration) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
-	return snapshotSQLiteFilesWithOptions(ctx, dbPath, copyTimeout, false)
+	return snapshotSQLiteFilesWithOptions(ctx, dbPath, copyTimeout, false, false)
 }
 
-func snapshotSQLiteFilesWithOptions(ctx context.Context, dbPath string, copyTimeout time.Duration, tryOnce bool) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
+func snapshotSQLiteFilesWithOptions(ctx context.Context, dbPath string, copyTimeout time.Duration, tryInProcessOnce, tryFileOnce bool) (string, [len(sqliteSnapshotSuffixes)]snapshotFileMeta, func(), error) {
 	var zeroMetas [len(sqliteSnapshotSuffixes)]snapshotFileMeta
 	if err := ctx.Err(); err != nil {
 		return "", zeroMetas, nil, err
 	}
-	if tryOnce {
+	if tryInProcessOnce {
 		select {
 		case signalSnapshotTempLock <- struct{}{}:
 			defer func() { <-signalSnapshotTempLock }()
@@ -1473,7 +1469,7 @@ func snapshotSQLiteFilesWithOptions(ctx context.Context, dbPath string, copyTime
 		}
 	}
 	tmpRoot := os.TempDir()
-	tempLock, err := acquireSignalTempSnapshotLockWithMode(ctx, tmpRoot, tryOnce)
+	tempLock, err := acquireSignalTempSnapshotLockWithMode(ctx, tmpRoot, tryFileOnce)
 	if err != nil {
 		return "", zeroMetas, nil, err
 	}

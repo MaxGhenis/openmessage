@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	_ "modernc.org/sqlite"
+	moderncsqlite "modernc.org/sqlite"
 )
 
 type Store struct {
@@ -1138,4 +1139,21 @@ func isRecoverableFTSError(err error) bool {
 		strings.Contains(msg, "vtable constructor failed") ||
 		strings.Contains(msg, "invalid fts5 file format") ||
 		strings.Contains(msg, "database disk image is malformed")
+}
+
+// IsBusyError reports whether err is a SQLite busy/locked error (such as
+// hitting PRAGMA busy_timeout against a concurrent writer).
+func IsBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr *moderncsqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED (including extended result codes).
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy")
 }

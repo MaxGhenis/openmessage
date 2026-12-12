@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 )
 
@@ -928,5 +930,46 @@ func TestUpsertImportedConversationPreservesNewerTimestampAndUnread(t *testing.T
 	}
 	if got.UnreadCount != 2 {
 		t.Fatalf("UnreadCount = %d, want preserved 2", got.UnreadCount)
+	}
+}
+
+func TestIsBusyError(t *testing.T) {
+	if IsBusyError(nil) {
+		t.Fatal("IsBusyError(nil) = true, want false")
+	}
+	if IsBusyError(errors.New("some unrelated error")) {
+		t.Fatal("IsBusyError(unrelated) = true, want false")
+	}
+	if !IsBusyError(fmt.Errorf("wrapped: %w", errors.New("database is locked (SQLITE_BUSY)"))) {
+		t.Fatal("IsBusyError(wrapped database is locked) = false, want true")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "busy.db")
+	store, err := New(dbPath)
+	if err != nil {
+		t.Fatalf("New(%s): %v", dbPath, err)
+	}
+	defer store.Close()
+	ext, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(0)")
+	if err != nil {
+		t.Fatalf("open ext sqlite: %v", err)
+	}
+	defer ext.Close()
+
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatalf("begin writer tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO conversations (conversation_id, name) VALUES ('c1', 'Alice')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("writer insert: %v", err)
+	}
+	_, busyErr := ext.Exec(`INSERT INTO conversations (conversation_id, name) VALUES ('c2', 'Bob')`)
+	_ = tx.Rollback()
+	if busyErr == nil {
+		t.Fatal("expected SQLITE_BUSY error from concurrent writer")
+	}
+	if !IsBusyError(busyErr) {
+		t.Fatalf("IsBusyError(%v) = false, want true", busyErr)
 	}
 }

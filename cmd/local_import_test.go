@@ -304,3 +304,59 @@ func TestLocalImportRunnerSkipsLockedSignalWithoutStallingOtherSyncs(t *testing.
 		t.Fatalf("expected no Signal warn/error logs when skipping locked Signal poll, got %q", logs.String())
 	}
 }
+
+func TestLocalImportRunnerRetriesLockedSignalFullAfterShortDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls int
+	callTimes := make(chan time.Time, 8)
+	runner := &localImportRunner{
+		ctx:           ctx,
+		policy:        app.ParseLocalImportPolicy(""),
+		logger:        zerolog.Nop(),
+		signalAccount: func() (string, bool) { return "+15550100100", true },
+		importSignalFull: func(context.Context, string) (*importer.ImportResult, error) {
+			calls++
+			callTimes <- time.Now()
+			switch calls {
+			case 1:
+				return nil, importer.ErrSignalImportLocked
+			case 2:
+				return &importer.ImportResult{}, nil
+			default:
+				cancel()
+				return &importer.ImportResult{}, nil
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runner.runSignalFullLoop(0, 250*time.Millisecond, 10*time.Millisecond)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runSignalFullLoop did not finish after ctx cancel")
+	}
+
+	close(callTimes)
+	var times []time.Time
+	for ts := range callTimes {
+		times = append(times, ts)
+	}
+	if len(times) != 3 {
+		t.Fatalf("full rescan calls = %d, want 3", len(times))
+	}
+	lockedGap := times[1].Sub(times[0])
+	unlockedGap := times[2].Sub(times[1])
+	if lockedGap >= 150*time.Millisecond {
+		t.Fatalf("locked retry gap = %v, want short retry delay (< 150ms) instead of full interval", lockedGap)
+	}
+	if unlockedGap < 200*time.Millisecond {
+		t.Fatalf("post-success interval gap = %v, want full interval (>= 200ms)", unlockedGap)
+	}
+}

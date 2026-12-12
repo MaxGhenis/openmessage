@@ -548,11 +548,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		SkipIfLocked:  true,
 	}
 	fullSignalImporter := &importer.SignalDesktop{
-		MyName:        strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
-		SinceMS:       -1, // explicit full scan, ignore incremental window
-		SkipUnchanged: true,
-		RetryFailed:   true,
-		SkipIfLocked:  true,
+		MyName:           strings.TrimSpace(os.Getenv("OPENMESSAGES_MY_NAME")),
+		SinceMS:          -1, // explicit full scan, ignore incremental window
+		SkipUnchanged:    true,
+		RetryFailed:      true,
+		SkipIfFileLocked: true,
 	}
 
 	// Sync WhatsApp, Signal Desktop, and iMessage periodically (every 30s,
@@ -666,25 +666,9 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		go func() {
 			defer localImportWG.Done()
 			// First full rescan 2 minutes after startup so a crash-restart
-			// cycle doesn't hammer the DB immediately, then every 30 minutes.
-			timer := time.NewTimer(2 * time.Minute)
-			select {
-			case <-localImportCtx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			localImports.safeSyncSignalFull()
-			ticker := time.NewTicker(30 * time.Minute)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-localImportCtx.Done():
-					return
-				case <-ticker.C:
-					localImports.safeSyncSignalFull()
-				}
-			}
+			// cycle doesn't hammer the DB immediately, then every 30 minutes
+			// (retrying after 2 minutes if a cross-process lock skipped a run).
+			localImports.runSignalFullLoop(signalFullInitialDelay, signalFullRescanInterval, signalFullLockedRetryDelay)
 		}()
 	}
 

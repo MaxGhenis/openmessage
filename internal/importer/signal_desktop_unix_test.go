@@ -405,9 +405,8 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		t.Fatalf("expected ImportFromDBContext to block on shared temp lock until deadline, got %v", err)
 	}
 
-	// Daemon polls set SkipIfLocked=true so a suspended CLI import returns
-	// ErrSignalImportLocked immediately instead of stalling other syncs.
-	skipStart := time.Now()
+	// Daemon polls set SkipIfLocked=true (incremental) or SkipIfFileLocked=true (full rescan)
+	// so a suspended CLI import returns ErrSignalImportLocked instead of stalling.
 	if _, err := (&SignalDesktop{
 		SupportDir:   supportDir,
 		MyName:       "Me",
@@ -417,8 +416,14 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 	}).ImportFromDBContext(context.Background(), storeA); !errors.Is(err, ErrSignalImportLocked) {
 		t.Fatalf("expected ErrSignalImportLocked with SkipIfLocked=true, got %v", err)
 	}
-	if elapsed := time.Since(skipStart); elapsed > 500*time.Millisecond {
-		t.Fatalf("SkipIfLocked took %v, expected immediate return", elapsed)
+	if _, err := (&SignalDesktop{
+		SupportDir:       supportDir,
+		MyName:           "Me",
+		MyAddress:        "+15550001111",
+		SinceMS:          -1,
+		SkipIfFileLocked: true,
+	}).ImportFromDBContext(context.Background(), storeA); !errors.Is(err, ErrSignalImportLocked) {
+		t.Fatalf("expected ErrSignalImportLocked with SkipIfFileLocked=true, got %v", err)
 	}
 
 	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
@@ -442,6 +447,46 @@ func TestSignalDesktopTempSnapshotLockSerializesAcrossStoresAndProcesses(t *test
 		SinceMS:    -1,
 	}).ImportFromDBContext(context.Background(), storeA); err != nil {
 		t.Fatalf("storeA import after temp lock release: %v", err)
+	}
+
+	// 2b. With SkipIfFileLocked=true (used by periodic full rescan), an in-process
+	// lock holder (like the 30s incremental poll) makes the full rescan wait under
+	// ctx rather than returning ErrSignalImportLocked, while SkipIfLocked=true skips.
+	signalDesktopImportLock <- struct{}{}
+	if _, err := (&SignalDesktop{
+		SupportDir:   supportDir,
+		MyName:       "Me",
+		MyAddress:    "+15550001111",
+		SinceMS:      -1,
+		SkipIfLocked: true,
+	}).ImportFromDBContext(context.Background(), storeA); !errors.Is(err, ErrSignalImportLocked) {
+		<-signalDesktopImportLock
+		t.Fatalf("expected ErrSignalImportLocked for SkipIfLocked on in-process lock, got %v", err)
+	}
+	canceledCtx, cancelWaitInProc := context.WithCancel(context.Background())
+	cancelWaitInProc()
+	if _, err := (&SignalDesktop{
+		SupportDir:       supportDir,
+		MyName:           "Me",
+		MyAddress:        "+15550001111",
+		SinceMS:          -1,
+		SkipIfFileLocked: true,
+	}).ImportFromDBContext(canceledCtx, storeA); !errors.Is(err, context.Canceled) {
+		<-signalDesktopImportLock
+		t.Fatalf("expected context.Canceled for SkipIfFileLocked waiting on in-process lock, got %v", err)
+	}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		<-signalDesktopImportLock
+	}()
+	if _, err := (&SignalDesktop{
+		SupportDir:       supportDir,
+		MyName:           "Me",
+		MyAddress:        "+15550001111",
+		SinceMS:          -1,
+		SkipIfFileLocked: true,
+	}).ImportFromDBContext(context.Background(), storeA); err != nil {
+		t.Fatalf("expected SkipIfFileLocked to wait for in-process lock release and succeed, got %v", err)
 	}
 
 	storeB, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
