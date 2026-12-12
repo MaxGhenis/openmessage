@@ -1941,7 +1941,32 @@ test('compose emoji picker fills available width and height without unnecessary 
   }
   await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
 
-  // Virtual keyboard shrinking viewport height without panning (offsetTop === 0) also shrinks popover cleanly.
+  // Virtual keyboard shrinking only visualViewport.height (layout viewport unchanged, offsetTop === 0) shrinks popover above keyboard.
+  try {
+    await page.evaluate(() => {
+      window.__realVVHeightDesc = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height');
+      Object.defineProperty(VisualViewport.prototype, 'height', { get: () => 420, configurable: true });
+      window.visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await expect.poll(async () => {
+      const m = await measureMetrics();
+      return m.panelHeight < beforePan.panelHeight && m.panelBottom <= 412 && m.panelTop >= m.headerBottom + 8;
+    }).toBe(true);
+    const vvHeightShrunk = await measureMetrics();
+    expectPickerBounds(vvHeightShrunk);
+    expect(vvHeightShrunk.panelBottom).toBeLessThanOrEqual(412);
+  } finally {
+    await page.evaluate(() => {
+      if (window.__realVVHeightDesc) {
+        Object.defineProperty(VisualViewport.prototype, 'height', window.__realVVHeightDesc);
+        delete window.__realVVHeightDesc;
+        window.visualViewport.dispatchEvent(new Event('resize'));
+      }
+    });
+  }
+  await expect.poll(async () => (await measureMetrics()).panelHeight).toBeGreaterThan(beforePan.panelHeight - 5);
+
+  // Virtual keyboard shrinking layout viewport height without panning (offsetTop === 0) also shrinks popover cleanly.
   await page.setViewportSize({ width: 420, height: 420 });
   await expect.poll(async () => {
     const m = await measureMetrics();
@@ -1983,12 +2008,18 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(narrowAfterWrap.panelHeight).toBeLessThan(narrowOpen.panelHeight);
   expectPickerBounds(narrowAfterWrap, { minHeight: 500 });
 
+  // Unmapped emoji in compose picker falls back to the emoji itself rather than 'emoji' or empty string.
+  const composeUnmapped = page.locator('#compose-emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(composeUnmapped).toHaveAttribute('title', '🇵🇾');
+  await expect(composeUnmapped).toHaveAttribute('aria-label', '🇵🇾');
+  await expect(composeUnmapped).toHaveAttribute('data-name', '🇵🇾');
+
   // Filtered search on narrow pane also avoids unnecessary scrollbars.
   await expectFilteredNoScrollbars();
   await page.keyboard.press('Escape');
   await expect(panel).not.toHaveClass(/show/);
 
-  // Message reaction full emoji picker (.emoji-full-panel) clips wide glyphs, scrolls vertically without horizontal scrollbars, adapts below 352px, and sends reactions.
+  // Message reaction full emoji picker (.emoji-full-panel) fits wide glyphs without clipping, exposes accessible names, scrolls vertically without horizontal scrollbars, adapts below 352px, and sends reactions.
   let reactedEmoji = null;
   await page.route('**/api/react', async (route) => {
     const body = JSON.parse(route.request().postData() || '{}');
@@ -2011,17 +2042,16 @@ test('compose emoji picker fills available width and height without unnecessary 
       const s = getComputedStyle(b);
       return s.overflowX === 'hidden' && s.overflowY === 'hidden';
     });
-    let hasNeighborOverlap = false;
-    for (const zwjBtn of zwjButtons) {
-      const next = zwjBtn.nextElementSibling;
-      if (next && next.tagName === 'BUTTON' && Math.abs(zwjBtn.offsetTop - next.offsetTop) < 4) {
-        if (next.offsetLeft < zwjBtn.offsetLeft + zwjBtn.offsetWidth) {
-          hasNeighborOverlap = true;
-        }
-      }
-    }
+    const overflowingButtons = buttons.filter(b => b.clientWidth > 0 && b.scrollWidth > b.clientWidth).map(b => b.dataset.emoji);
+    const unlabeledButtons = buttons.filter((b) => {
+      const title = b.getAttribute('title') || '';
+      const aria = b.getAttribute('aria-label') || '';
+      const name = b.dataset.name || '';
+      return !title || !aria || !name || title === 'emoji' || aria === 'emoji' || name === 'emoji';
+    }).map(b => b.dataset.emoji);
     return {
       panelWidth: panelRect.width,
+      panelHeight: panelRect.height,
       panelLeft: panelRect.left,
       panelRight: panelRect.right,
       viewportWidth: window.innerWidth,
@@ -2033,7 +2063,8 @@ test('compose emoji picker fills available width and height without unnecessary 
       gridScrollTop: grid.scrollTop,
       visibleButtons: buttons.length,
       zwjOverflowHidden,
-      hasNeighborOverlap,
+      overflowingButtons,
+      unlabeledButtons,
     };
   });
   const reactionUnfiltered = await reactionMetrics();
@@ -2041,7 +2072,12 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionUnfiltered.gridScrollHeight).toBeGreaterThan(reactionUnfiltered.gridClientHeight);
   expect(['auto', 'scroll']).toContain(reactionUnfiltered.gridOverflowY);
   expect(reactionUnfiltered.zwjOverflowHidden).toBe(true);
-  expect(reactionUnfiltered.hasNeighborOverlap).toBe(false);
+  expect(reactionUnfiltered.overflowingButtons).toEqual([]);
+  expect(reactionUnfiltered.unlabeledButtons).toEqual([]);
+  const reactionUnmapped = reactionPanel.locator('.emoji-grid button[data-emoji="🇵🇾"]');
+  await expect(reactionUnmapped).toHaveAttribute('title', '🇵🇾');
+  await expect(reactionUnmapped).toHaveAttribute('aria-label', '🇵🇾');
+  await expect(reactionUnmapped).toHaveAttribute('data-name', '🇵🇾');
 
   // Unfiltered reaction grid scrolls vertically without horizontal overflow.
   await reactionPanel.locator('.emoji-grid').evaluate((grid) => {
@@ -2051,21 +2087,26 @@ test('compose emoji picker fills available width and height without unnecessary 
   expect(reactionScrolled.gridScrollTop).toBeGreaterThan(0);
   expect(reactionScrolled.gridScrollWidth).toBeLessThanOrEqual(reactionScrolled.gridClientWidth);
 
-  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport.
+  // Below 352px viewport width, min(320px, calc(100vw - 32px)) shrinks the reaction panel to fit inside viewport while staying visible.
   await page.setViewportSize({ width: 310, height: 700 });
+  await expect(reactionPanel).toBeVisible();
   const reactionNarrow = await reactionMetrics();
+  expect(reactionNarrow.panelWidth).toBeGreaterThan(200);
+  expect(reactionNarrow.panelHeight).toBeGreaterThan(100);
   expect(reactionNarrow.panelWidth).toBeLessThanOrEqual(279);
   expect(reactionNarrow.panelLeft).toBeGreaterThanOrEqual(0);
   expect(reactionNarrow.panelRight).toBeLessThanOrEqual(310);
   expect(reactionNarrow.gridScrollWidth).toBeLessThanOrEqual(reactionNarrow.gridClientWidth);
+  expect(reactionNarrow.overflowingButtons).toEqual([]);
   await page.setViewportSize({ width: 420, height: 820 });
 
-  for (const query of ['party', 'heart']) {
+  for (const query of ['party', 'heart', '🇵🇾']) {
     await reactionPanel.locator('.emoji-search input').fill(query);
     const reactionFiltered = await reactionMetrics();
     expect(reactionFiltered.visibleButtons).toBeGreaterThan(0);
     expect(reactionFiltered.gridScrollWidth).toBeLessThanOrEqual(reactionFiltered.gridClientWidth);
-    if (query === 'party') {
+    expect(reactionFiltered.overflowingButtons).toEqual([]);
+    if (query === 'party' || query === '🇵🇾') {
       expect(reactionFiltered.gridScrollHeight).toBeLessThanOrEqual(reactionFiltered.gridClientHeight);
     }
   }
