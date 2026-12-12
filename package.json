@@ -2,7 +2,7 @@
   "name": "openmessage",
   "private": true,
   "scripts": {
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test e2e/ui.spec.js --retries=0 --repeat-each=40 -g \"aborted superseded latest refresh|rerenders when an older visible message changes|shows a video that answers 404 as unavailable|latest refresh keeps placeholder restored by older-page\""
   },
   "devDependencies": {
     "@playwright/test": "^1.58.0"

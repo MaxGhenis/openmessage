@@ -271,16 +271,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	e2eChanges := make(chan struct{}, 1)
-	// Every /_e2e route that writes a store must call signalE2EChange after the
-	// write. Otherwise the notifier finds the moved revision on its next
-	// five-second tick, and the app refetches the open thread at a random point
-	// in whichever test is running.
-	signalE2EChange := func() {
-		select {
-		case e2eChanges <- struct{}{}:
-		default:
-		}
-	}
 	var runWG sync.WaitGroup
 	runWG.Add(2)
 	go func() {
@@ -511,7 +501,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		events.PublishMessages(v2ConversationID)
 		events.PublishConversations()
-		signalE2EChange()
+		select {
+		case e2eChanges <- struct{}{}:
+		default:
+		}
 		writeJSON(w, map[string]any{
 			"message_id":      msg.MessageID,
 			"conversation_id": v2ConversationID,
@@ -550,7 +543,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return
 		}
 		events.PublishDrafts(v2ConversationIDForLegacy(store, req.ConversationID))
-		signalE2EChange()
 		writeJSON(w, map[string]any{
 			"draft_id": req.DraftID,
 			"success":  true,
@@ -631,7 +623,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		signalE2EChange()
 		writeJSON(w, map[string]any{"success": true, "image_hash": imageHash})
 	})
 
