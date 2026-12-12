@@ -19,7 +19,7 @@ Reading live messages takes six PRs and about 3,600 to 6,600 lines, not counting
 1. **Accept the [account risk](#account-risk)?** Answer this first, because a no skips most of the work. The usual bad outcome is a forced log-out or a security check. A disabled account is rarer but reported. Say yes only if you could live with losing the account, for days or for good. The first sign-in still waits for a separate go.
 2. **[License](#licensing) OpenMessage as AGPL-3.0-or-later?** Answer before publishing a release with Messenger in it. The suggestion is yes.
 
-If the answer on risk is no, build only the export importer: step 3, then step 7a. It never connects to Facebook. It brings in old messages up to the day of the export, and no new ones.
+If the answer on risk is no, build only the export importer: step 3, the part of step 2 that lets the ingest worker accept Messenger, then step 7a. It never connects to Facebook and doesn't need mautrix-meta. It brings in old messages up to the day of the export, and no new ones.
 
 ## How live messages work
 
@@ -116,13 +116,13 @@ Messenger would be a fourth `bridge.Adapter`, with one account whose `bridge_key
 | 5 | Read encrypted chats, link moved groups, fetch media, and repair gaps from the raw copy | 850–1,700 |
 | 6 | Pairing card, status, macOS alert, disconnect and backup | 400–800 |
 | | *First sign-in, on the owner's go: a few days, reading only, watched* | |
-| 7a | Import Facebook's two exports. Needs only step 3 | 900–1,500 with 7b |
+| 7a | Import Facebook's two exports, and open the ingest worker's import path to Messenger. Needs step 3 and step 2's ingest change, but no connection | 900–1,500 with 7b |
 | 7b | Page back through unencrypted chats | |
 | 8 | Send text, reactions and media | 900–1,650 |
 
 If 7a ships without a live connection, its chats, people and overlapping messages need merging when one arrives.
 
-No open issue or PR adds Messenger. Several open PRs change the same ingest file, so steps 2, 3 and 7 should start from whatever has merged by then. [#233][om233] and [#234][om234] would open the import path to WhatsApp and Signal. If either has merged, step 7a reuses it.
+No open issue or PR adds Messenger. Several open PRs change the same ingest file, so steps 2, 3 and 7 should start from whatever has merged by then. [#233][om233] and [#234][om234] would open the import path to WhatsApp and Signal. If either has merged, step 7a extends it to Messenger.
 
 ## Account risk
 
@@ -131,7 +131,7 @@ Facebook's terms [bar automated access without permission][fb-terms]. Every opti
 - **The usual outcome is a forced log-out or a security check.** mautrix [warns of blocks][mautrix-auth] that last until you pass a captcha, add a phone number or reset the password.
 - **Disabled accounts are rarer, but reported.** In mautrix-meta's [main lockout thread][meta44], open since March 2024, two people saw a "disabled" message, and one of them, on Facebook, reported no recovery. An Instagram user reported a ban. With [mautrix's older bridge][fb236], one account was suspended as permanent in 2023, then restored.
 - **I found no published rate for ordinary use.** One deployment appears to run [about 28,000 sessions][pr559] (*inferred*; Facebook and Instagram aren't split), so the code is in wide use.
-- **A lockout can spread.** A locked account may not work for [signing in to other sites][fb-errors]. Facebook also [deactivates a Page][fb-pages] when nobody with access has full control. After an account is disabled, the terms bar opening another without permission.
+- **A lockout can spread.** Other sites that use Facebook sign-in [get an error][fb-errors] for an account under a security check, until its owner logs in to Facebook and clears it. Facebook also [deactivates a Page][fb-pages] when nobody with access has full control. After Facebook disables an account for breaking its rules, the terms bar opening another without permission.
 - **Contacts may see a notice.** People with security alerts on [can see in the chat][fb-alerts] when a contact signs in on a new device. Whether this device triggers it is unknown.
 
 To lower the risk:
