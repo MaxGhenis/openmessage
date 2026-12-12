@@ -11387,7 +11387,7 @@ body::after {
           wait_for_reconnect: false,
           next_attempt_at: 0,
           last_error: message,
-          failed_without_send: true,
+          failed_without_send: Number(candidate.attempts || 0) === 0,
         });
       });
   }
@@ -12646,6 +12646,7 @@ body::after {
   let threadViewportResizeObserver = null;
   let threadIgnoreScrollSyncUntil = 0;
   let threadScrollIntentUntil = 0;
+  let threadUserScrollIntentSeq = 0;
   let threadPointerScrollActive = false;
   let threadProgrammaticScroll = null;
   let threadJumpAnchor = null;
@@ -12796,6 +12797,7 @@ body::after {
   }
 
   function armThreadUserScrollIntent(ms = 400) {
+    threadUserScrollIntentSeq += 1;
     threadFollowBottomPausedByJump = false;
     threadScrollIntentUntil = Math.max(threadScrollIntentUntil, performance.now() + ms);
   }
@@ -14683,6 +14685,7 @@ body::after {
     const previousAnchor = older ? captureThreadViewportAnchor() : null;
     const previousWindowStart = threadRenderWindowStart;
     const startJumpSeq = threadJumpSeq;
+    const startUserScrollIntentSeq = threadUserScrollIntentSeq;
     let olderJumpOccurred = false;
     let olderPostJumpAnchor = null;
     const startedWithActiveJumpAnchor = !older && hasActiveThreadJumpAnchor();
@@ -14945,8 +14948,12 @@ body::after {
       }
 
       const jumpOccurredSinceStart = startJumpSeq !== threadJumpSeq;
+      const userScrollIntentSinceStart = startUserScrollIntentSeq !== threadUserScrollIntentSeq;
       const allowBottomFollow = threadSearchMode !== 'centered' && !hasActiveThreadJumpAnchor();
-      const followFromExpiredAnchor = startedWithActiveJumpAnchor && threadShouldFollowBottom && !threadFollowBottomPausedByJump;
+      const followFromExpiredAnchor = startedWithActiveJumpAnchor
+        && !userScrollIntentSinceStart
+        && threadShouldFollowBottom
+        && !threadFollowBottomPausedByJump;
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll && !jumpOccurredSinceStart && allowBottomFollow)

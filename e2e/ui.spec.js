@@ -14309,6 +14309,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
   let routinePollTag = false;
   let pollHeld = false;
   let pollFulfilled = false;
+  let blockCompetingPolls = false;
   let releaseHeldPoll = () => {};
   let holdNextOlder = false;
   let olderHeld = false;
@@ -14335,7 +14336,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
           olderFulfilled = true;
           return { handled: true };
         }
-        if (pollHeld && !pollFulfilled) {
+        if (blockCompetingPolls) {
           await route.abort();
           return { handled: true };
         }
@@ -14347,6 +14348,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
             releaseHeldPoll = resolve;
           });
           pollHeld = true;
+          blockCompetingPolls = true;
           isHeldPoll = true;
         }
         const response = await route.fetch();
@@ -14430,6 +14432,7 @@ test('scrollToMessage centers reply clicks, near-bottom polls, render-window edg
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Held poll row update');
+    blockCompetingPolls = false;
     await page.waitForTimeout(250);
     const afterPoll = await measureMessageViewportAlignment(page, nearBottomID);
     expect(Math.abs(afterPoll.scrollTop - beforePoll.scrollTop)).toBeLessThanOrEqual(4);
@@ -15275,6 +15278,76 @@ test('guards paired SMS photo and text queued sends across IDB failures and conn
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
+    // 3d. Failed photo + pending paired caption with attempts: 1 and rejected IDB open removes the caption when an identical outgoing echo arrives after queue time.
+    const attemptedQueueTime = Date.now();
+    const attemptedPhotoID = `tmp_attempted_photo_${attemptedQueueTime}`;
+    const attemptedCaptionID = `tmp_attempted_caption_${attemptedQueueTime}`;
+    const attemptedCaptionText = `Already sent ${attemptedQueueTime}`;
+    injectOutgoingPhoneMessage = {
+      MessageID: `phone-sent-attempted-${attemptedQueueTime}`,
+      ConversationID: pagedConversationID,
+      SenderName: 'Me',
+      Body: attemptedCaptionText,
+      TimestampMS: attemptedQueueTime + 5000,
+      Status: 'OUTGOING_COMPLETE',
+      IsFromMe: true,
+      source_platform: 'sms',
+    };
+    await page.evaluate(({ convID, mediaID, captionID, caption, queueTS }) => {
+      sessionStorage.setItem('testRejectIDBOpen', '1');
+      localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([
+        {
+          id: mediaID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'media',
+          body: '',
+          file_name: 'failed-413-photo.png',
+          mime_type: 'image/png',
+          file_size: 64,
+          timestamp_ms: queueTS,
+          status: 'failed',
+          last_error: 'Attachment is too large.',
+        },
+        {
+          id: captionID,
+          conversation_id: convID,
+          platform: 'sms',
+          type: 'text',
+          body: caption,
+          paired_media_id: mediaID,
+          timestamp_ms: queueTS + 1,
+          status: 'pending',
+          attempts: 1,
+        },
+      ]));
+    }, {
+      convID: pagedConversationID,
+      mediaID: attemptedPhotoID,
+      captionID: attemptedCaptionID,
+      caption: attemptedCaptionText,
+      queueTS: attemptedQueueTime,
+    });
+    sendRequests = [];
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openConversation(page, 'Paged Thread');
+    await expect(page.locator(`#messages-area .msg[data-msg-id="phone-sent-attempted-${attemptedQueueTime}"]`)).toBeVisible();
+    await expect
+      .poll(() => page.evaluate((captionID) => {
+        const queue = JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]');
+        return queue.some(item => item.id === captionID);
+      }, attemptedCaptionID))
+      .toBe(false);
+    await expect(page.locator(`#messages-area .msg[data-msg-id="${attemptedCaptionID}"]`)).toHaveCount(0);
+    await page.waitForTimeout(300);
+    expect(sendRequests.some(req => req && (req.message === attemptedCaptionText || req.body === attemptedCaptionText))).toBe(false);
+    injectOutgoingPhoneMessage = null;
+    await page.evaluate(() => {
+      sessionStorage.removeItem('testRejectIDBOpen');
+      localStorage.removeItem('openmessage.pendingSends.v1');
+    });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+
     // 4. Connected non-centered SMS photo + text send must not flash a false reconnect notice while text waits behind its photo.
     await openConversation(page, 'Paged Thread');
     const onlineNonCenteredCaption = `Connected SMS photo text ${Date.now()}`;
@@ -15374,9 +15447,11 @@ test('reply jump landing at bottom keeps following new messages after anchor exp
 test('reply jump bottom-follow across poll spanning anchor expiry respects later-jump and user-scroll guards', async ({ page }) => {
   const pagedConversationID = await conversationIDNamed(page, 'Paged Thread');
   let incomingMessage = null;
+  let patchTallTrailingForAboveBottomAnchor = false;
   let holdNextPoll = false;
   let pollHeld = false;
   let pollFulfilled = false;
+  let blockCompetingPolls = false;
   let releaseHeldPoll = () => {};
 
   try {
@@ -15384,7 +15459,7 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
       page,
       pagedConversationID,
       async ({ route }) => {
-        if (pollHeld && !pollFulfilled) {
+        if (blockCompetingPolls) {
           await route.abort();
           return { handled: true };
         }
@@ -15396,6 +15471,7 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
             releaseHeldPoll = resolve;
           });
           pollHeld = true;
+          blockCompetingPolls = true;
           isHeldPoll = true;
         }
         const response = await route.fetch();
@@ -15408,7 +15484,9 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
             MediaID: '',
             MimeType: '',
             ReplyToID: targetID,
-            Body: 'Reply targeting message right near bottom',
+            Body: patchTallTrailingForAboveBottomAnchor
+              ? Array.from({ length: 12 }, (_, idx) => `Above-bottom anchor trailing line ${idx + 1}`).join('\n')
+              : 'Reply targeting message right near bottom',
           };
         }
         if (isHeldPoll) {
@@ -15424,18 +15502,26 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
       },
     );
 
-    const startHeldPollDuringBottomJump = async (tag) => {
+    const startHeldPollDuringReplyJump = async (tag, { aboveBottom = false } = {}) => {
       incomingMessage = null;
+      patchTallTrailingForAboveBottomAnchor = aboveBottom;
       pollHeld = false;
       pollFulfilled = false;
+      blockCompetingPolls = false;
       await openConversation(page, 'Paged Thread');
       await expect(page.locator('#messages-area .msg')).toHaveCount(100);
       const replyPreview = page.locator('#messages-area .msg-reply-preview').last();
       await expect(replyPreview).toBeVisible();
       await replyPreview.click();
-      await expect
-        .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
-        .toBeLessThanOrEqual(2);
+      if (aboveBottom) {
+        await expect
+          .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+          .toBeGreaterThan(72);
+      } else {
+        await expect
+          .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+          .toBeLessThanOrEqual(2);
+      }
 
       holdNextPoll = true;
       await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
@@ -15455,53 +15541,67 @@ test('reply jump bottom-follow across poll spanning anchor expiry respects later
     };
 
     // 1. Held incoming-message poll started while bottom-landing anchor is active and released after expiry keeps following bottom.
-    await startHeldPollDuringBottomJump('follow');
+    await startHeldPollDuringReplyJump('follow');
     await page.waitForTimeout(3100);
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry follow line 6');
+    incomingMessage = null;
+    blockCompetingPolls = false;
     await expectLastMessageVisible(page);
     await expectThreadNearBottom(page);
 
-    // 2. Later jump while the poll is in flight blocks bottom follow after expiry.
+    // 2. Later jump landing at bottom while the poll is in flight blocks follow via jumpOccurredSinceStart after the later anchor expires.
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollDuringBottomJump('later-jump');
-    const laterTarget = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 090' }).first();
-    const laterTargetID = await laterTarget.getAttribute('data-msg-id');
+    await startHeldPollDuringReplyJump('later-jump');
+    const laterTargetID = await page.locator('#messages-area .msg[data-msg-id]').nth(98).getAttribute('data-msg-id');
     expect(laterTargetID).toBeTruthy();
     await page.evaluate((id) => window.scrollToMessage(id), laterTargetID);
     await expect
-      .poll(async () => (await measureMessageViewportAlignment(page, laterTargetID)).centerOffsetPx ?? Infinity, { timeout: 5000 })
-      .toBeLessThanOrEqual(4);
+      .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
+      .toBeLessThanOrEqual(2);
     const beforeLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
     await page.waitForTimeout(3100);
     releaseHeldPoll();
     await expect.poll(() => pollFulfilled).toBe(true);
     await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry later-jump line 6');
+    incomingMessage = null;
+    blockCompetingPolls = false;
     await page.waitForTimeout(150);
     const afterLaterJump = await measureMessageViewportAlignment(page, laterTargetID);
     expect(Math.abs(afterLaterJump.scrollTop - beforeLaterJump.scrollTop)).toBeLessThanOrEqual(4);
+    expect(afterLaterJump.scrollHeight - afterLaterJump.scrollTop - afterLaterJump.clientHeight).toBeGreaterThan(72);
 
-    // 3. User scroll intent while the poll is in flight blocks bottom follow after expiry.
+    // 3. Held poll under an above-bottom anchor + wheel stopping within 72px of bottom keeps position when tall message arrives after 400ms intent window.
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await startHeldPollDuringBottomJump('user-scroll');
+    await startHeldPollDuringReplyJump('above-anchor-wheel', { aboveBottom: true });
+    const initialDistance = await page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+    expect(initialDistance).toBeGreaterThan(72);
+    const wheelDelta = Math.max(20, Math.round(initialDistance - 40));
     await page.locator('#messages-area').hover();
-    await page.mouse.wheel(0, -400);
+    await page.mouse.wheel(0, wheelDelta);
     await expect
       .poll(async () => page.locator('#messages-area').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight))
-      .toBeGreaterThan(120);
-    const beforeUserScrollTop = await page.locator('#messages-area').evaluate(el => el.scrollTop);
-    await page.waitForTimeout(3100);
-    releaseHeldPoll();
-    await expect.poll(() => pollFulfilled).toBe(true);
-    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry user-scroll line 6');
-    await page.waitForTimeout(150);
-    const afterUserScroll = await page.locator('#messages-area').evaluate(el => ({
+      .toBeLessThan(72);
+    const afterWheel = await page.locator('#messages-area').evaluate(el => ({
       scrollTop: el.scrollTop,
       distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
     }));
-    expect(Math.abs(afterUserScroll.scrollTop - beforeUserScrollTop)).toBeLessThanOrEqual(4);
-    expect(afterUserScroll.distanceFromBottom).toBeGreaterThan(120);
+    expect(afterWheel.distanceFromBottom).toBeGreaterThan(2);
+    expect(afterWheel.distanceFromBottom).toBeLessThan(72);
+    await page.waitForTimeout(500);
+    releaseHeldPoll();
+    await expect.poll(() => pollFulfilled).toBe(true);
+    await expect(page.locator('#messages-area')).toContainText('Tall spanning expiry above-anchor-wheel line 6');
+    incomingMessage = null;
+    blockCompetingPolls = false;
+    await page.waitForTimeout(150);
+    const afterAboveAnchorWheel = await page.locator('#messages-area').evaluate(el => ({
+      scrollTop: el.scrollTop,
+      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(Math.abs(afterAboveAnchorWheel.scrollTop - afterWheel.scrollTop)).toBeLessThanOrEqual(4);
+    expect(afterAboveAnchorWheel.distanceFromBottom).toBeGreaterThan(72);
   } finally {
     releaseHeldPoll();
     await page.unrouteAll({ behavior: 'ignoreErrors' });
