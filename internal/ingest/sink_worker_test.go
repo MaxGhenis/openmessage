@@ -277,9 +277,13 @@ func TestI01WorkerPassesMessageStatusToObserveTransportEcho(t *testing.T) {
 		"echo:remote-failed-echo",
 		[]byte("failed-echo-frame"),
 	))
-	i01WaitFor(t, "failed echo route", func() bool {
-		return len(recorder.snapshot()) == 1 &&
-			harness.counters.Snapshot(i01AccountID).EchoNoop == 1
+	i01WaitFor(t, "failed echo route and projection", func() bool {
+		snapshot := harness.counters.Snapshot(i01AccountID)
+		if len(recorder.snapshot()) != 1 || snapshot.EchoNoop != 1 || snapshot.Projected != 1 {
+			return false
+		}
+		_, err := i01GetMessage(harness.messages, remoteMessageID)
+		return err == nil
 	})
 
 	calls := recorder.snapshot()

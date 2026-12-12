@@ -219,6 +219,13 @@ const (
 	SignalEditWindow   = 24 * time.Hour
 )
 
+// IsUnknownSendStatus reports whether a message frame carries no concrete
+// send status (empty, "unknown", or "STATUS_UNKNOWN").
+func IsUnknownSendStatus(status string) bool {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	return s == "" || s == "UNKNOWN" || s == "STATUS_UNKNOWN"
+}
+
 // IsFailedSendStatus reports whether a message send status represents a
 // terminal failure or cancellation.
 func IsFailedSendStatus(status string) bool {

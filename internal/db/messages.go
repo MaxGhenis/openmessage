@@ -816,7 +816,7 @@ func computeProjectedOutgoingUnarchiveTx(tx *sql.Tx, m *Message, outboxID string
 	if m.TimestampMS < conv.LastMessageTS ||
 		beforeBaseline ||
 		lockedByFolderLock(conv, m.TimestampMS, m.TimestampUS) ||
-		(sendWallTS > 0 && lockedByFolderLock(conv, sendWallTS, 0)) ||
+		lockedByFolderLockWall(conv, sendWallTS) ||
 		(sendWallTS > 0 && conv.ArchivedWallTS > 0 && sendWallTS <= conv.ArchivedWallTS) {
 		return false, nil
 	}
@@ -833,6 +833,16 @@ func lockedByFolderLock(conv *Conversation, tsMS, tsUS int64) bool {
 	return effectiveTimestampUS(tsMS, tsUS) <= conv.FolderLockUS
 }
 
+func lockedByFolderLockWall(conv *Conversation, sendWallTS int64) bool {
+	if conv == nil || (!conv.KeepArchived && !conv.RestrictedFolder) || sendWallTS <= 0 {
+		return false
+	}
+	if conv.FolderLockWallTS > 0 {
+		return sendWallTS <= conv.FolderLockWallTS
+	}
+	return lockedByFolderLock(conv, sendWallTS, 0)
+}
+
 func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool) (bool, error) {
 	if m == nil {
 		return false, nil
@@ -845,7 +855,7 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 				SELECT 1 FROM conversations
 				WHERE conversation_id = ?
 				  AND restricted_folder = 0
-				  AND (tab = ? OR (tab IN (?, ?) AND (keep_archived != 0 OR folder_lock_us != 0)))
+				  AND (tab = ? OR (tab IN (?, ?) AND (keep_archived != 0 OR folder_lock_us != 0 OR folder_lock_wall_ts != 0)))
 			)`,
 			m.ConversationID, TabArchive, TabArchive, TabInbox,
 		).Scan(&folderChanged); err != nil {
@@ -859,9 +869,10 @@ func applyOutgoingConversationActivityTx(tx *sql.Tx, m *Message, unarchive bool)
 			     qualifying_activity_us = CASE WHEN qualifying_activity_us < ? THEN ? ELSE qualifying_activity_us END,
 			     tab = CASE WHEN tab = ? AND restricted_folder = 0 THEN ? ELSE tab END,
 			     keep_archived = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE keep_archived END,
-			     folder_lock_us = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_us END
+			     folder_lock_us = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_us END,
+			     folder_lock_wall_ts = CASE WHEN restricted_folder = 0 AND tab IN (?, ?) THEN 0 ELSE folder_lock_wall_ts END
 			 WHERE conversation_id = ?`,
-			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, m.ConversationID,
+			m.TimestampMS, m.TimestampMS, msgUS, msgUS, m.TimestampMS, m.TimestampMS, msgUS, msgUS, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, TabArchive, TabInbox, m.ConversationID,
 		)
 		return folderChanged && err == nil, err
 	}

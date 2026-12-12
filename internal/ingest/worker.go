@@ -2194,21 +2194,23 @@ func (w *Worker) messageProjection(
 			legacySendStatus = &status
 		}
 	}
+	preserveFailedSendStatus := direction == sqlite.MessageDirectionOutgoing && bridge.IsUnknownSendStatus(event.Status)
 
 	return sqlite.MessageProjection{
 		InboxID: inboxID,
 		Message: sqlite.Message{
-			MessageID:        v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID),
-			ConversationID:   conversation.ConversationID,
-			AccountID:        accountID,
-			RemoteMessageID:  remoteMessageID,
-			SenderIdentityID: senderIdentityID,
-			Direction:        direction,
-			Body:             event.Body,
-			ReplyToRemoteID:  replyToRemoteID,
-			LegacySendStatus: legacySendStatus,
-			State:            sqlite.MessageStateActive,
-			OccurredAtMS:     occurredAtMS,
+			MessageID:                v2keys.DeriveID("message", accountID, remoteConversationID+"\x1f"+remoteMessageID),
+			ConversationID:           conversation.ConversationID,
+			AccountID:                accountID,
+			RemoteMessageID:          remoteMessageID,
+			SenderIdentityID:         senderIdentityID,
+			Direction:                direction,
+			Body:                     event.Body,
+			ReplyToRemoteID:          replyToRemoteID,
+			LegacySendStatus:         legacySendStatus,
+			PreserveFailedSendStatus: preserveFailedSendStatus,
+			State:                    sqlite.MessageStateActive,
+			OccurredAtMS:             occurredAtMS,
 		},
 		Attachments: attachments,
 	}, nil, nil

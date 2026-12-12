@@ -1249,10 +1249,27 @@ func (h *googleEchoHarness) taggedImageEcho(t *testing.T, remoteID, tmpID string
 	}
 }
 
+func (h *googleEchoHarness) replayImageEchoWithoutStatus(t *testing.T, remoteID string, arrivedAt time.Time) {
+	t.Helper()
+	if arrivedAt.Before(h.clock.Now()) {
+		t.Fatalf("echo arrives at %v, before the clock's %v", arrivedAt, h.clock.Now())
+	}
+	h.clock.Set(arrivedAt)
+	message := untaggedImageEcho(remoteID, gmproto.MessageStatusType_STATUS_UNKNOWN, arrivedAt.Add(phoneClockOffset))
+	message.MessageStatus = nil
+	message.TmpID = ""
+	h.appendMessage(t, message)
+	h.waitDrained(t)
+	if errs := h.counters.Snapshot(googleEchoAccountID).EchoErrors; errs != 0 {
+		t.Fatalf("echo reconcile failed %d times", errs)
+	}
+}
+
 // A failed Google media echo (OUTGOING_FAILED_GENERIC) stored while a send is
-// dispatching must keep its failed status on the v2 row and never be paired by
-// deferred media pairing (PairStoredMediaEchoes), live uncorrelated matching,
-// or startup repair (RepairUncorrelatedEchoDuplicates).
+// dispatching must keep its failed status on the v2 row—even if replayed without
+// MessageStatus or TmpID—and never be paired by deferred media pairing
+// (PairStoredMediaEchoes), live uncorrelated matching, or startup repair
+// (RepairUncorrelatedEchoDuplicates).
 func TestGoogleFailedMediaEchoExcludedFromContentPairingAndRepair(t *testing.T) {
 	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
 	for _, tagged := range []bool{true, false} {
@@ -1270,6 +1287,8 @@ func TestGoogleFailedMediaEchoExcludedFromContentPairingAndRepair(t *testing.T) 
 				tmpID = h.transportRequestID(t, send.OutboxID)
 			}
 			h.taggedImageEcho(t, "98001-failed", tmpID, failedStatus, googleEchoNow.Add(1400*time.Millisecond))
+			// Replay without MessageStatus or TmpID before deferred pairing.
+			h.replayImageEchoWithoutStatus(t, "98001-failed", googleEchoNow.Add(1600*time.Millisecond))
 			if got := h.countV2Messages(t); got != 2 {
 				t.Fatalf("messages while dispatching = %d (%v), want send + stored failed echo", got, h.remoteIDs(t))
 			}
@@ -1312,8 +1331,9 @@ func TestGoogleFailedMediaEchoExcludedFromContentPairingAndRepair(t *testing.T) 
 }
 
 // When uncertain media send A is resent via SendAgain as B, and A's failed
-// echo arrives while B dispatches, PairStoredMediaEchoes must never bind B to
-// A's failed echo ID; B must wait for and bind to its own real echo.
+// echo arrives while B dispatches—even if followed by a statusless replay
+// without TmpID—PairStoredMediaEchoes must never bind B to A's failed echo ID;
+// B must wait for and bind to its own real echo.
 func TestGoogleFailedEchoNotBoundToSendAgainSuccessor(t *testing.T) {
 	const failedStatus = gmproto.MessageStatusType_OUTGOING_FAILED_GENERIC
 	for _, tagged := range []bool{true, false} {
@@ -1353,43 +1373,56 @@ func TestGoogleFailedEchoNotBoundToSendAgainSuccessor(t *testing.T) {
 				dispatchedB <- derr
 			}()
 			released := false
+			drained := false
 			t.Cleanup(func() {
 				if !released {
 					close(release)
+				}
+				if !drained {
 					<-dispatchedB
 				}
 			})
 			select {
 			case <-sent:
 			case derr := <-dispatchedB:
+				drained = true
 				t.Fatalf("DispatchDue(B) = %v before image went out", derr)
 			case <-time.After(5 * time.Second):
 				t.Fatal("B image was not sent")
 			}
 
-			// While B dispatches, A's failed echo arrives.
+			// While B dispatches, A's failed echo arrives, followed by a statusless replay.
 			tmpA := ""
 			if tagged {
 				tmpA = h.transportRequestID(t, sendA.OutboxID)
 			}
 			h.taggedImageEcho(t, "99001-failed-a", tmpA, failedStatus, googleEchoNow.Add(2200*time.Millisecond))
+			h.replayImageEchoWithoutStatus(t, "99001-failed-a", googleEchoNow.Add(2350*time.Millisecond))
 
 			// Finish B dispatch (runs PairStoredMediaEchoes for B).
 			h.clock.Set(googleEchoNow.Add(2500 * time.Millisecond))
 			released = true
 			close(release)
+			drained = true
 			if derr := <-dispatchedB; derr != nil {
 				t.Fatalf("DispatchDue(B): %v", derr)
 			}
 			h.sender.mediaSent, h.sender.releaseMedia = nil, nil
 
-			// B must NOT be bound to A's failed echo.
+			// B must NOT be bound to A's failed echo, and A's failed echo keeps its status.
 			reqB := h.transportRequestID(t, sendB.OutboxID)
 			if got := h.remoteIDs(t)[sendB.LocalMessageID]; got != reqB {
 				t.Fatalf("B local remote_message_id = %q, want %q (must not bind failed echo 99001-failed-a)", got, reqB)
 			}
 			if deliveryB := h.delivery(t, sendB.OutboxID); deliveryB.RemoteMessageID != reqB {
 				t.Fatalf("delivery B RemoteMessageID = %q, want %q", deliveryB.RemoteMessageID, reqB)
+			}
+			storedFailed, err := h.messages.GetMessageByRemote(context.Background(), googleEchoAccountID, googleEchoConversationID, "99001-failed-a")
+			if err != nil {
+				t.Fatalf("GetMessageByRemote(99001-failed-a): %v", err)
+			}
+			if storedFailed.LegacySendStatus == nil || *storedFailed.LegacySendStatus != "OUTGOING_FAILED_GENERIC" {
+				t.Fatalf("99001-failed-a LegacySendStatus = %v, want OUTGOING_FAILED_GENERIC", storedFailed.LegacySendStatus)
 			}
 
 			// Now B's real echo arrives; B pairs with it cleanly.

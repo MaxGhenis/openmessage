@@ -2572,36 +2572,55 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 		storeEcho      bool
 		resultRemoteID string
 		preClaimAlias  bool
+		snapWallTS     int64
+		sendWallTS     int64
 		projTS         int64
 	}{
 		{
 			name:           "stored_echo_locked_after_timeout_even_when_proj_ts_newer",
 			storeEcho:      true,
 			resultRemoteID: "canon-locked-after-send",
+			snapWallTS:     2100,
+			sendWallTS:     2500,
 			projTS:         5000,
 		},
 		{
 			name:           "projection_before_echo_same_ms_as_lock",
 			storeEcho:      false,
 			resultRemoteID: "canon-locked-before-echo",
+			snapWallTS:     2100,
+			sendWallTS:     2000,
 			projTS:         2000,
 		},
 		{
 			name:           "projection_before_echo_confirmation_after_lock",
 			storeEcho:      false,
 			resultRemoteID: "canon-locked-after-lock",
+			snapWallTS:     2100,
+			sendWallTS:     2000,
+			projTS:         5000,
+		},
+		{
+			name:           "phone_clock_behind_host_projection_before_echo",
+			storeEcho:      false,
+			resultRemoteID: "canon-locked-phone-behind",
+			snapWallTS:     2600,
+			sendWallTS:     2300,
 			projTS:         5000,
 		},
 		{
 			name:          "outOfOrder_stored_echo_locked",
 			storeEcho:     true,
 			preClaimAlias: true,
+			snapWallTS:    2100,
+			sendWallTS:    2500,
 			projTS:        5000,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t)
 			defer store.Close()
+			store.SetNow(func() time.Time { return time.UnixMilli(tc.snapWallTS) })
 
 			const convID = "conv-locked-after-send"
 			if err := store.UpsertConversation(&Conversation{
@@ -2669,7 +2688,7 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 				Status:         "OUTGOING_SENDING",
 				TimestampMS:    tc.projTS,
 				SourcePlatform: "sms",
-			}, reqID, tc.resultRemoteID, "outbox-locked-"+tc.name, 2000, true)
+			}, reqID, tc.resultRemoteID, "outbox-locked-"+tc.name, tc.sendWallTS, true)
 			if err != nil {
 				t.Fatalf("ProjectGoogleV2OutgoingMessageAt: %v", err)
 			}
@@ -2680,8 +2699,8 @@ func TestProjectGoogleV2OutgoingMessageAtRespectsNewerKeepArchivedLock(t *testin
 			if err != nil {
 				t.Fatalf("GetConversation: %v", err)
 			}
-			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 2_000_500 {
-				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=2000500", conv)
+			if conv.Tab != TabArchive || !conv.KeepArchived || conv.FolderLockUS != 2_000_500 || conv.FolderLockWallTS != tc.snapWallTS {
+				t.Fatalf("conversation = %+v, want TabArchive KeepArchived=true FolderLockUS=2000500 FolderLockWallTS=%d", conv, tc.snapWallTS)
 			}
 		})
 	}
