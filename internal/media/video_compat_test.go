@@ -1545,45 +1545,52 @@ func TestRound11CacheFreeSpaceHardening(t *testing.T) {
 		return chunkTestFree - used, nil
 	})
 
-	// Stream1 writes a 300 KiB prefix (256 KiB + 44 KiB chunks) and a 300 KiB rest.
-	// Before the first rest chunk writes, prefix bytes are already on disk (counted by statfs)
-	// and released from pendingFreeSpaceBytes, so a concurrent 600 KiB buffered write fits:
-	// avail (1160 KiB) >= margin (256 KiB) + pending (256 KiB) + buffered (600 KiB) = 1112 KiB.
-	enteredRest := make(chan struct{}, 1)
-	releaseRest := make(chan struct{})
-	var hookCalls atomic.Int32
-	t.Cleanup(func() { beforeFreeSpaceWriteHook = nil })
-	beforeFreeSpaceWriteHook = func(pending int64) {
-		if hookCalls.Add(1) == 2 {
-			enteredRest <- struct{}{}
-			<-releaseRest
+	// Stream1 writes a 512 KiB prefix (two 256 KiB chunks) and an 88 KiB rest (600 KiB total).
+	// Between prefix chunks (after the first 256 KiB chunk lands on disk and releases),
+	// pendingFreeSpaceBytes is 256 KiB (not 512 KiB), so a concurrent 600 KiB buffered write fits:
+	// avail (1204 KiB) >= margin (256 KiB) + pending (256 KiB) + buffered (600 KiB) = 1112 KiB
+	// (whereas double-counting the first 256 KiB chunk would need 1368 KiB > 1204 KiB and fail).
+	enteredPrefixGap := make(chan struct{}, 1)
+	releasePrefixGap := make(chan struct{})
+	var chunkHookOnce atomic.Bool
+	t.Cleanup(func() { afterFreeSpaceChunkWriteHook = nil })
+	afterFreeSpaceChunkWriteHook = func() {
+		if chunkHookOnce.CompareAndSwap(false, true) {
+			enteredPrefixGap <- struct{}{}
+			<-releasePrefixGap
 		}
 	}
-	prefix300 := bytes.Repeat([]byte("P"), 300<<10)
-	rest300 := bytes.Repeat([]byte("R"), 300<<10)
+	prefix512 := bytes.Repeat([]byte("P"), 512<<10)
+	rest88 := bytes.Repeat([]byte("R"), 88<<10)
 	buf600 := bytes.Repeat([]byte("B"), 600<<10)
 
 	var stream1Err error
 	var stream1Pin *PinnedMediaFile
-	var wg sync.WaitGroup
-	wg.Add(1)
+	stream1Done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _, stream1Pin, stream1Err = cc.StoreLegacyRawStreamPinned(context.Background(), prefix300, bytes.NewReader(rest300))
+		defer close(stream1Done)
+		_, _, stream1Pin, stream1Err = cc.StoreLegacyRawStreamPinned(context.Background(), prefix512, bytes.NewReader(rest88))
 	}()
-	<-enteredRest
+	select {
+	case <-enteredPrefixGap:
+	case <-stream1Done:
+		t.Fatalf("stream1 exited early before prefix chunk gap: (%v, %v)", stream1Pin, stream1Err)
+	case <-time.After(5 * time.Second):
+		close(releasePrefixGap)
+		t.Fatal("timed out waiting for prefix chunk gap")
+	}
 	cc.spaceMu.Lock()
-	pendingAtRest := cc.pendingFreeSpaceBytes
+	pendingAtGap := cc.pendingFreeSpaceBytes
 	cc.spaceMu.Unlock()
-	if pendingAtRest > freeSpaceWriteChunk {
-		close(releaseRest)
-		wg.Wait()
-		t.Fatalf("pendingFreeSpaceBytes after prefix landed = %d, want <= %d", pendingAtRest, freeSpaceWriteChunk)
+	if pendingAtGap != 256<<10 {
+		close(releasePrefixGap)
+		<-stream1Done
+		t.Fatalf("pendingFreeSpaceBytes between prefix chunks = %d, want %d", pendingAtGap, 256<<10)
 	}
 	bufPin, bufErr := cc.StoreLegacyRawPinned(HashBytesSHA256(buf600), buf600)
-	close(releaseRest)
-	wg.Wait()
-	beforeFreeSpaceWriteHook = nil
+	close(releasePrefixGap)
+	<-stream1Done
+	afterFreeSpaceChunkWriteHook = nil
 	if bufErr != nil || bufPin == nil {
 		t.Fatalf("concurrent StoreLegacyRawPinned(600KiB) = (%v, %v), want success without double-counting", bufPin, bufErr)
 	}
@@ -1718,9 +1725,9 @@ esac
 		t.Fatalf("ffmpeg failure = (%+v, %v), want ErrVideoTranscodeFailed", res, err)
 	}
 	rc.spaceMu.Lock()
-	if rc.pendingFreeSpaceBytes != 0 {
+	if rc.pendingFreeSpaceBytes != 0 || len(rc.inFlightOutputSpaces) != 0 {
 		rc.spaceMu.Unlock()
-		t.Fatalf("pendingFreeSpaceBytes after ffmpeg failure = %d, want 0", rc.pendingFreeSpaceBytes)
+		t.Fatalf("pending free-space after ffmpeg failure = (%d, outputs=%d), want (0, 0)", rc.pendingFreeSpaceBytes, len(rc.inFlightOutputSpaces))
 	}
 	rc.spaceMu.Unlock()
 	if entries, err := os.ReadDir(rcDir); err != nil || len(entries) != 0 {
@@ -1738,13 +1745,279 @@ esac
 	_ = res.File.Close()
 	rc.spaceMu.Lock()
 	pendingAfterSuccess := rc.pendingFreeSpaceBytes
+	outputsAfterSuccess := len(rc.inFlightOutputSpaces)
 	rc.spaceMu.Unlock()
-	if pendingAfterSuccess != 0 {
-		t.Fatalf("pendingFreeSpaceBytes after transcode publish = %d, want 0", pendingAfterSuccess)
+	if pendingAfterSuccess != 0 || outputsAfterSuccess != 0 {
+		t.Fatalf("pending free-space after transcode publish = (%d, outputs=%d), want (0, 0)", pendingAfterSuccess, outputsAfterSuccess)
 	}
 	rc.mu.RLock()
 	if rc.reservedStagingBytes != 0 {
 		t.Fatalf("reservedStagingBytes after transcode publish = %d, want 0", rc.reservedStagingBytes)
 	}
 	rc.mu.RUnlock()
+}
+
+type blockingChunkWriter struct {
+	onWrite func(n int64)
+}
+
+func (w *blockingChunkWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(int64(len(p)))
+	}
+	return len(p), nil
+}
+
+func TestRound12FreeSpaceOutputAndChunkLockHardening(t *testing.T) {
+	dirBytes := func(dir string) uint64 {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return 0
+		}
+		var total uint64
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+				total += uint64(info.Size())
+			}
+		}
+		return total
+	}
+
+	// 1. FFmpeg in-flight .compat-out reservation subtracts already-landed output
+	// bytes from pending reservation and releases immediately when FFmpeg exits.
+	binDir := t.TempDir()
+	ffmpegPath := filepath.Join(binDir, "ffmpeg")
+	ffprobePath := filepath.Join(binDir, "ffprobe")
+	wroteFlag := filepath.Join(binDir, "ffmpeg-wrote-60k")
+	releaseFlag := filepath.Join(binDir, "ffmpeg-release")
+	probedFlag := filepath.Join(binDir, "ffprobe-out-started")
+	probeReleaseFlag := filepath.Join(binDir, "ffprobe-out-release")
+	ffmpegScript := `#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+out=""
+for arg in "$@"; do out="$arg"; done
+dd if=/dev/zero bs=1024 count=60 2>/dev/null > "$out"
+touch "` + wroteFlag + `"
+while [ ! -f "` + releaseFlag + `" ]; do
+  sleep 0.01
+done
+printf '\000\000\000\030ftypisom\000\000\002\000isom\000\000\000\000' > "$out"
+exit 0
+`
+	ffprobeScript := `#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  *.compat-out-*)
+    touch "` + probedFlag + `"
+    while [ ! -f "` + probeReleaseFlag + `" ]; do
+      sleep 0.01
+    done
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+  *)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+esac
+`
+	if err := os.WriteFile(ffmpegPath, []byte(ffmpegScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ffprobePath, []byte(ffprobeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegPath)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", ffprobePath)
+
+	outDir := filepath.Join(t.TempDir(), "inflight-out")
+	oc := NewVideoCompatCache(outDir)
+	oc.SetMaxCacheBytesForTest(4 << 20)
+	oc.SetMaxInputBytesForTest(1 << 20)
+	oc.SetMaxOutputBytesForTest(128 << 10)
+
+	const (
+		outTestMargin = 256 << 10
+		outTestTotal  = 630 << 10
+	)
+	oc.SetFreeSpaceCheckForTest(outTestMargin, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= outTestTotal {
+			return 0, nil
+		}
+		return outTestTotal - used, nil
+	})
+
+	hevc100 := make([]byte, 100<<10)
+	copy(hevc100, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	hevc100Hash := HashBytesSHA256(hevc100)
+
+	var resolveRes VideoCompatResult
+	var resolveErr error
+	resolveDone := make(chan struct{})
+	go func() {
+		defer close(resolveDone)
+		resolveRes, resolveErr = oc.ResolveBytes(context.Background(), hevc100, hevc100Hash, "video/quicktime", VideoCompatH264)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(wroteFlag); err == nil {
+			break
+		}
+		select {
+		case <-resolveDone:
+			t.Fatalf("ResolveBytes exited before ffmpeg wrote 60 KiB: (%+v, %v)", resolveRes, resolveErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = os.WriteFile(releaseFlag, []byte("1"), 0o600)
+			_ = os.WriteFile(probeReleaseFlag, []byte("1"), 0o600)
+			<-resolveDone
+			t.Fatal("timed out waiting for ffmpeg to write 60 KiB")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// With 100 KiB input + 60 KiB .compat-out on disk, avail = 630 - 160 = 470 KiB.
+	// Remaining unlanded output reservation is 128 - 60 = 68 KiB.
+	// A 150 KiB write needs 256 + 68 + 150 = 474 KiB > 470 KiB -> fails.
+	raw150 := bytes.Repeat([]byte("A"), 150<<10)
+	if pin, err := oc.StoreLegacyRawPinned(HashBytesSHA256(raw150), raw150); !errors.Is(err, ErrInsufficientCacheSpace) || pin != nil {
+		_ = os.WriteFile(releaseFlag, []byte("1"), 0o600)
+		_ = os.WriteFile(probeReleaseFlag, []byte("1"), 0o600)
+		<-resolveDone
+		t.Fatalf("StoreLegacyRawPinned(150KiB) during 68KiB unlanded = (%v, %v), want ErrInsufficientCacheSpace", pin, err)
+	}
+	// A 130 KiB write needs 256 + 68 + 130 = 454 KiB <= 470 KiB -> succeeds
+	// (would fail if all 128 KiB were double-counted: 256 + 128 + 130 = 514 > 470).
+	raw130 := bytes.Repeat([]byte("B"), 130<<10)
+	pin130, err130 := oc.StoreLegacyRawPinned(HashBytesSHA256(raw130), raw130)
+	if err130 != nil || pin130 == nil {
+		_ = os.WriteFile(releaseFlag, []byte("1"), 0o600)
+		_ = os.WriteFile(probeReleaseFlag, []byte("1"), 0o600)
+		<-resolveDone
+		t.Fatalf("StoreLegacyRawPinned(130KiB) during 68KiB unlanded = (%v, %v), want success", pin130, err130)
+	}
+	_ = pin130.Close()
+
+	if err := os.WriteFile(releaseFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Wait until ffprobe validates .compat-out (immediately after ffmpeg exits).
+	probeDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(probedFlag); err == nil {
+			break
+		}
+		select {
+		case <-resolveDone:
+			t.Fatalf("ResolveBytes exited before post-ffmpeg validation: (%+v, %v)", resolveRes, resolveErr)
+		default:
+		}
+		if time.Now().After(probeDeadline) {
+			_ = os.WriteFile(probeReleaseFlag, []byte("1"), 0o600)
+			<-resolveDone
+			t.Fatal("timed out waiting for post-ffmpeg ffprobe validation")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	oc.spaceMu.Lock()
+	inFlightAfterFFmpeg := len(oc.inFlightOutputSpaces)
+	oc.spaceMu.Unlock()
+	if inFlightAfterFFmpeg != 0 {
+		_ = os.WriteFile(probeReleaseFlag, []byte("1"), 0o600)
+		<-resolveDone
+		t.Fatalf("inFlightOutputSpaces after ffmpeg exited = %d, want 0", inFlightAfterFFmpeg)
+	}
+	if err := os.WriteFile(probeReleaseFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-resolveDone
+	if resolveErr != nil || resolveRes.Passthrough || resolveRes.File == nil {
+		t.Fatalf("ResolveBytes = (%+v, %v), want transcoded file", resolveRes, resolveErr)
+	}
+	_ = resolveRes.File.Close()
+
+	// 2. Concurrent writeChunkedReleasingFreeSpace holds spaceMu.RLock across each
+	// chunk Write and its release so reserveCacheFreeMargin never double-counts a chunk.
+	lockDir := filepath.Join(t.TempDir(), "chunk-lock")
+	lc := NewVideoCompatCache(lockDir)
+	var writtenOnDisk atomic.Int64
+	const lockTotalAvail = 512<<10 + 128<<10
+	lc.SetFreeSpaceCheckForTest(256<<10, func(string) (uint64, error) {
+		used := writtenOnDisk.Load()
+		if used >= lockTotalAvail {
+			return 0, nil
+		}
+		return uint64(lockTotalAvail - used), nil
+	})
+	reserved1, ok := lc.reserveCacheFreeMargin(lockDir, 260<<10)
+	if !ok || reserved1 != 260<<10 {
+		t.Fatalf("initial reserveCacheFreeMargin = (%d, %v), want (260KiB, true)", reserved1, ok)
+	}
+	chunkLanded := make(chan struct{}, 1)
+	var firstChunkOnce atomic.Bool
+	writer := &blockingChunkWriter{
+		onWrite: func(n int64) {
+			writtenOnDisk.Add(n)
+			if firstChunkOnce.CompareAndSwap(false, true) {
+				chunkLanded <- struct{}{}
+				time.Sleep(30 * time.Millisecond)
+			}
+		},
+	}
+	var writeDoneErr error
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, writeDoneErr = lc.writeChunkedReleasingFreeSpace(writer, bytes.Repeat([]byte("C"), 260<<10), &reserved1)
+	}()
+	<-chunkLanded
+	// Remaining above 256 KiB margin is 640 - 256 = 384 KiB.
+	// After 260 KiB first writer completes chunk 1 (256 KiB), 124 KiB fits exactly (260 + 124 = 384 KiB).
+	reserved2, ok2 := lc.reserveCacheFreeMargin(lockDir, 124<<10)
+	<-writeDone
+	if writeDoneErr != nil {
+		t.Fatalf("writeChunkedReleasingFreeSpace err = %v", writeDoneErr)
+	}
+	if !ok2 || reserved2 != 124<<10 {
+		t.Fatalf("concurrent reserveCacheFreeMargin(124KiB) = (%d, %v), want (124KiB, true)", reserved2, ok2)
+	}
+	lc.releaseCacheFreeMargin(reserved2)
+
+	// 3. Low-disk resolveUncached checks free space before pruning warm H.264 variants.
+	pruneCacheDir := filepath.Join(t.TempDir(), "no-prune-low-disk")
+	pc := NewVideoCompatCache(pruneCacheDir)
+	pc.SetMaxCacheBytesForTest(700 << 10)
+	pc.SetMaxInputBytesForTest(600 << 10)
+	pc.SetMaxOutputBytesForTest(256 << 10)
+	warmRes, err := pc.ResolveBytes(context.Background(), hevc100, hevc100Hash, "video/quicktime", VideoCompatH264)
+	if err != nil || warmRes.Passthrough || warmRes.File == nil {
+		t.Fatalf("warm ResolveBytes = (%+v, %v)", warmRes, err)
+	}
+	warmPath := warmRes.FilePath
+	_ = warmRes.File.Close()
+	// Add a 300 KiB .orig entry (300 KiB + warmPath <= 700 - 300 = 400 KiB, so warmPath stays),
+	// then try a 500 KiB job (which would prune warmPath if reserveBudget ran before free-space check).
+	pad300 := bytes.Repeat([]byte("P"), 300<<10)
+	if err := pc.StoreLegacyRaw(HashBytesSHA256(pad300), pad300); err != nil {
+		t.Fatalf("StoreLegacyRaw(pad300) = %v", err)
+	}
+	if _, err := os.Stat(warmPath); err != nil {
+		t.Fatalf("expected warm variant %s after StoreLegacyRaw(pad300), stat err=%v", warmPath, err)
+	}
+	pc.SetFreeSpaceCheckForTest(256<<10, func(string) (uint64, error) {
+		return 100 << 10, nil // below margin
+	})
+	hevc500 := make([]byte, 500<<10)
+	copy(hevc500, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	if _, err := pc.ResolveBytes(context.Background(), hevc500, HashBytesSHA256(hevc500), "video/quicktime", VideoCompatH264); !errors.Is(err, ErrInsufficientCacheSpace) {
+		t.Fatalf("low-disk ResolveBytes = %v, want ErrInsufficientCacheSpace", err)
+	}
+	if _, err := os.Stat(warmPath); err != nil {
+		t.Fatalf("expected warm variant %s to survive low-disk failure without pruning, stat err=%v", warmPath, err)
+	}
 }

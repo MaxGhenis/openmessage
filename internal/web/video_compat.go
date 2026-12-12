@@ -73,10 +73,28 @@ func (w *writeDeadlineResponseWriter) Write(p []byte) (int, error) {
 	return written, nil
 }
 
+func compatPassthroughCacheControl(transientFallback bool) string {
+	if transientFallback {
+		return "no-store"
+	}
+	return "private, max-age=86400"
+}
+
 func writeCompatBufferedMediaResponse(
 	w http.ResponseWriter,
 	r *http.Request,
 	compatCache *media.VideoCompatCache,
+	data []byte,
+	filename, declaredMIME string,
+) {
+	writeCompatBufferedMediaResponseWithCacheControl(w, r, compatCache, "private, max-age=86400", data, filename, declaredMIME)
+}
+
+func writeCompatBufferedMediaResponseWithCacheControl(
+	w http.ResponseWriter,
+	r *http.Request,
+	compatCache *media.VideoCompatCache,
+	cacheControl string,
 	data []byte,
 	filename, declaredMIME string,
 ) {
@@ -94,7 +112,7 @@ func writeCompatBufferedMediaResponse(
 	}
 	dw, clearDeadline := wrapWriteDeadlineResponseWriter(w, mediaWriteIdleTimeout)
 	defer clearDeadline()
-	writeMediaResponse(dw, r, data, filename, declaredMIME)
+	writeMediaResponseWithCacheControl(dw, r, cacheControl, data, filename, declaredMIME)
 }
 
 type legacyMediaHTTPStatusError struct {
@@ -245,6 +263,7 @@ func serveV2DescriptorWithCompat(
 	descriptor media.Descriptor,
 ) error {
 	compatMode := videoCompatModeFromRequest(r)
+	cacheControl := "private, no-cache"
 	if compatMode != media.VideoCompatNone &&
 		compatCache != nil &&
 		descriptor.Disposition == media.DispositionInline &&
@@ -266,6 +285,9 @@ func serveV2DescriptorWithCompat(
 			writeCompatPinnedFile(w, r, "private, no-cache", descriptor.Filename, res)
 			return nil
 		}
+		if res.TransientFallback {
+			cacheControl = "no-store"
+		}
 	}
 
 	reader, err := openFn()
@@ -273,7 +295,7 @@ func serveV2DescriptorWithCompat(
 		return err
 	}
 	defer reader.Close()
-	writeDescriptorMediaResponse(w, r, reader, descriptor)
+	writeDescriptorMediaResponseWithCacheControl(w, r, cacheControl, reader, descriptor)
 	return nil
 }
 
@@ -290,6 +312,7 @@ func serveBlobWithCompat(
 		return blobs.Open(blob.BlobRef{Hash: blobHash})
 	}
 	compatMode := videoCompatModeFromRequest(r)
+	cacheControl := "private, max-age=86400"
 	if compatMode != media.VideoCompatNone &&
 		compatCache != nil &&
 		strings.HasPrefix(media.NormalizeMIME(declaredMIME), "video/") {
@@ -328,6 +351,9 @@ func serveBlobWithCompat(
 				writeCompatPinnedFile(w, r, "private, max-age=86400", filename, res)
 				return nil
 			}
+			if res.TransientFallback {
+				cacheControl = "no-store"
+			}
 		}
 	}
 	reader, err := openFn()
@@ -335,7 +361,7 @@ func serveBlobWithCompat(
 		return err
 	}
 	defer reader.Close()
-	return writeBlobMediaReaderResponse(w, r, reader, filename, declaredMIME, blobHash)
+	return writeBlobMediaReaderResponseWithCacheControl(w, r, cacheControl, reader, filename, declaredMIME, blobHash)
 }
 
 func serveV2BlobWithCompat(
@@ -621,8 +647,9 @@ func serveLegacyMediaWithCompat(
 	if resolved.RawData != nil {
 		rawData := resolved.RawData
 		resolved.RawData = nil
+		cacheControl := compatPassthroughCacheControl(resolved.TransientFallback)
 		releaseResolved()
-		writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", resolved.MIME)
+		writeCompatBufferedMediaResponseWithCacheControl(w, r, compatCache, cacheControl, rawData, "", resolved.MIME)
 		return
 	}
 	if !resolved.TransientFallback {
@@ -675,7 +702,7 @@ func serveLegacyMediaWithCompat(
 		if mimeType == "" && msg != nil {
 			mimeType = msg.MimeType
 		}
-		serveSeekableOversizeStream(w, r, fetched.data, fetched.oversizeStream, mimeType, release)
+		serveSeekableOversizeStreamWithCacheControl(w, r, compatPassthroughCacheControl(resolved.TransientFallback), fetched.data, fetched.oversizeStream, mimeType, release)
 		return
 	}
 	release()
@@ -685,7 +712,7 @@ func serveLegacyMediaWithCompat(
 	}
 	rawData := fetched.data
 	fetched.data = nil
-	writeCompatBufferedMediaResponse(w, r, compatCache, rawData, "", mimeType)
+	writeCompatBufferedMediaResponseWithCacheControl(w, r, compatCache, compatPassthroughCacheControl(resolved.TransientFallback), rawData, "", mimeType)
 }
 
 func serveLegacyOriginalUncapped(
@@ -795,6 +822,18 @@ func serveSeekableOversizeStream(
 	declaredMIME string,
 	onSpoolDone func(),
 ) {
+	serveSeekableOversizeStreamWithCacheControl(w, r, "private, max-age=86400", prefix, rest, declaredMIME, onSpoolDone)
+}
+
+func serveSeekableOversizeStreamWithCacheControl(
+	w http.ResponseWriter,
+	r *http.Request,
+	cacheControl string,
+	prefix []byte,
+	rest io.Reader,
+	declaredMIME string,
+	onSpoolDone func(),
+) {
 	var spoolOnce sync.Once
 	finishSpool := func() {
 		if c, ok := rest.(io.Closer); ok {
@@ -879,7 +918,7 @@ func serveSeekableOversizeStream(
 	}
 	contentType, disposition := media.ResolveServing(declaredMIME, sniff[:sniffN])
 	disposition, filename := resolveDownloadDisposition(r, contentType, disposition, "")
-	setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+	setMediaSecurityHeaders(w, cacheControl, contentType, disposition, filename)
 	dw, clearDeadline := wrapWriteDeadlineResponseWriter(w, mediaWriteIdleTimeout)
 	defer clearDeadline()
 	serveMediaReadSeeker(dw, r, tmp, totalSize)

@@ -1018,6 +1018,16 @@ func writeBlobMediaReaderResponse(
 	reader io.Reader,
 	filename, declaredMIME, blobHash string,
 ) error {
+	return writeBlobMediaReaderResponseWithCacheControl(w, r, "private, max-age=86400", reader, filename, declaredMIME, blobHash)
+}
+
+func writeBlobMediaReaderResponseWithCacheControl(
+	w http.ResponseWriter,
+	r *http.Request,
+	cacheControl string,
+	reader io.Reader,
+	filename, declaredMIME, blobHash string,
+) error {
 	if reader == nil {
 		return fmt.Errorf("media reader is nil")
 	}
@@ -1038,7 +1048,7 @@ func writeBlobMediaReaderResponse(
 		}
 		contentType, disposition := media.ResolveServing(declaredMIME, sniff[:n])
 		disposition, filename = resolveDownloadDisposition(r, contentType, disposition, filename)
-		setMediaSecurityHeaders(w, "private, max-age=86400", contentType, disposition, filename)
+		setMediaSecurityHeaders(w, cacheControl, contentType, disposition, filename)
 		setBlobValidators(w, blobHash)
 		serveMediaReadSeeker(w, r, rs, size)
 		return nil
@@ -1048,7 +1058,7 @@ func writeBlobMediaReaderResponse(
 		return err
 	}
 	setBlobValidators(w, blobHash)
-	writeMediaResponse(w, r, data, filename, declaredMIME)
+	writeMediaResponseWithCacheControl(w, r, cacheControl, data, filename, declaredMIME)
 	return nil
 }
 
@@ -1066,11 +1076,15 @@ func mirrorV2ReadCursor(
 }
 
 func writeDescriptorMediaResponse(w http.ResponseWriter, r *http.Request, reader io.Reader, descriptor media.Descriptor) {
+	writeDescriptorMediaResponseWithCacheControl(w, r, "private, no-cache", reader, descriptor)
+}
+
+func writeDescriptorMediaResponseWithCacheControl(w http.ResponseWriter, r *http.Request, cacheControl string, reader io.Reader, descriptor media.Descriptor) {
 	// The URL names a message's attachment, not particular bytes (an import
 	// with replace can change them), so caches revalidate against the blob
 	// hash instead of keeping a copy for a day.
 	disposition, filename := resolveDownloadDisposition(r, descriptor.MIME, descriptor.Disposition, descriptor.Filename)
-	setMediaSecurityHeaders(w, "private, no-cache", descriptor.MIME, disposition, filename)
+	setMediaSecurityHeaders(w, cacheControl, descriptor.MIME, disposition, filename)
 	etag := setBlobValidators(w, descriptor.Ref.Hash)
 	if reader == nil {
 		return

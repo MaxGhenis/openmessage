@@ -1332,6 +1332,9 @@ func TestRound8ReviewHardening(t *testing.T) {
 		t.Fatalf("transient fallback serve = status %d len=%d (corrupt=%v), want 200 fresh bytes",
 			recTF.Code, recTF.Body.Len(), bytes.Equal(recTF.Body.Bytes(), corruptBytes))
 	}
+	if gotCC := recTF.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("transient fallback Cache-Control = %q, want no-store", gotCC)
+	}
 	if _, hit := tfCache.LookupLegacyRef(tfRefKey, media.VideoCompatAuto); hit {
 		t.Fatalf("expected StoreLegacyRef skipped after transient fallback")
 	}
@@ -1405,6 +1408,61 @@ func TestRound9ColdQuicktimeConversionHeaders(t *testing.T) {
 	gotCD := recDL.Header().Get("Content-Disposition")
 	if !strings.Contains(gotCD, "attachment") || !strings.Contains(gotCD, `filename="video.mp4"`) {
 		t.Fatalf("cold quicktime download Content-Disposition = %q, want attachment with video.mp4", gotCD)
+	}
+}
+
+func TestRound12TransientFallbackCacheControlNoStore(t *testing.T) {
+	hevcMP4 := generateTestWebVideo(t,
+		"-f", "lavfi", "-i", "testsrc=size=96x64:rate=15:duration=0.3",
+		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+		"-f", "mp4",
+	)
+	hevcHash := media.HashBytesSHA256(hevcMP4)
+
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
+	cache := media.NewVideoCompatCache(filepath.Join(t.TempDir(), "tf-no-store"))
+
+	// 1. V2 descriptor auto-mode transient fallback sends Cache-Control: no-store.
+	desc := media.Descriptor{
+		Ref:         blob.BlobRef{Hash: hevcHash},
+		MIME:        "video/mp4",
+		Disposition: media.DispositionInline,
+		Filename:    "clip.mp4",
+		Size:        int64(len(hevcMP4)),
+	}
+	recDesc := httptest.NewRecorder()
+	reqDesc, _ := http.NewRequest(http.MethodGet, "/api/v1/media/clip?compat=auto", nil)
+	if err := serveV2DescriptorWithCompat(recDesc, reqDesc, cache, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hevcMP4)), nil
+	}, desc); err != nil {
+		t.Fatalf("serveV2DescriptorWithCompat: %v", err)
+	}
+	if recDesc.Code != http.StatusOK || !bytes.Equal(recDesc.Body.Bytes(), hevcMP4) {
+		t.Fatalf("v2 descriptor transient fallback = status %d len=%d", recDesc.Code, recDesc.Body.Len())
+	}
+	if gotCC := recDesc.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("v2 descriptor transient fallback Cache-Control = %q, want no-store", gotCC)
+	}
+
+	// 2. V2 blob auto-mode transient fallback sends Cache-Control: no-store.
+	blobStore, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := blobStore.Put(context.Background(), bytes.NewReader(hevcMP4), "video/mp4", int64(len(hevcMP4)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recBlob := httptest.NewRecorder()
+	reqBlob, _ := http.NewRequest(http.MethodGet, "/api/media/v2blob:"+ref.Hash+"?compat=auto", nil)
+	if err := serveBlobWithCompat(recBlob, reqBlob, cache, blobStore, ref.Hash, "clip.mp4", "video/mp4"); err != nil {
+		t.Fatalf("serveBlobWithCompat: %v", err)
+	}
+	if recBlob.Code != http.StatusOK || !bytes.Equal(recBlob.Body.Bytes(), hevcMP4) {
+		t.Fatalf("v2 blob transient fallback = status %d len=%d", recBlob.Code, recBlob.Body.Len())
+	}
+	if gotCC := recBlob.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("v2 blob transient fallback Cache-Control = %q, want no-store", gotCC)
 	}
 }
 
