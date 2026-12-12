@@ -8962,8 +8962,9 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
 
 // Bounds a wait on a hand-rolled route gate, so a gate that never opens fails
 // at its own step, with the gate state in the error, instead of surfacing only
-// as the 30 s test timeout.
-async function waitForRouteGate(gate, describeStall, timeoutMs = 10_000) {
+// as the 30 s test timeout. The default outlasts the app's own 15 s refresh
+// deadline (REFRESH_FETCH_TIMEOUT_MS), so a slow but healthy fetch cannot trip it.
+async function waitForRouteGate(gate, describeStall, timeoutMs = 20_000) {
   let timer;
   const stalled = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${describeStall()} (waited ${timeoutMs} ms)`)), timeoutMs);
@@ -8988,11 +8989,12 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   // The drafts hold is keyed to which latest page the app has been served, not
-  // to a request count. Any `messages` SSE event (the e2e notifier's 5 s
-  // fallback tick after beforeEach's /_e2e/drafts write is one) starts an extra
-  // latest refresh with its own /api/drafts fetch, so a count from the open is
-  // not a stable way to find Refresh 1. draftsFetchCount is kept for the error.
+  // to a request count. A `messages` event with no conversation ID, or a stream
+  // reconnect, can start another latest refresh of the open thread with its own
+  // /api/drafts fetch, so a count from the open is not a stable way to find
+  // Refresh 1. draftsFetchCount is kept for the error.
   let draftsFetchCount = 0;
+  let lastInitialPageAt = 0;
   let heldDraftsCount = 0;
   let refresh1PagesServed = 0;
   let refresh2PagesServed = 0;
@@ -9106,6 +9108,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker2, ...list.slice(0, 99)] };
       }
+      lastInitialPageAt = Date.now();
       return { response, payload, messages: list.slice(0, 100) };
     }, { passThroughBefore: false });
 
@@ -9121,6 +9124,10 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       older404Started,
       () => `older pagination never sent the /messages-around probe for ${olderDeletedID} (${gateState()})`,
     );
+    // A refresh asks for drafts right after its page arrives. Let any refresh that
+    // already has an initial page do that, so the next drafts fetch after a
+    // Refresh 1 page can only come from a refresh that saw olderDeletedID.
+    await expect.poll(() => Date.now() - lastInitialPageAt).toBeGreaterThan(500);
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
     phase = 'refresh1_seen_then_aborted';
@@ -9136,11 +9143,26 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
 
     // Release aborted Refresh 1 and the older 404 probe: olderDeletedID must be dropped, never kept.
+    // If the app ignores the 404, it renders olderDeletedID with the older page, and its next
+    // refresh probes the ID again and removes it. toHaveCount(0) would wait that out, so record
+    // whether the app ever renders it.
+    await page.locator('#messages-area').evaluate((area, id) => {
+      window.__olderDeletedRendered = false;
+      const check = () => {
+        if (area.querySelector(`.msg[data-msg-id="${id}"]`)) window.__olderDeletedRendered = true;
+      };
+      new MutationObserver(check).observe(area, { childList: true, subtree: true });
+      check();
+    }, olderDeletedID);
     releaseAbortedDrafts();
     releaseOlder404();
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
     await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
+    expect(
+      await page.evaluate(() => window.__olderDeletedRendered),
+      'the app rendered a placeholder the server had already answered 404 for',
+    ).toBe(false);
   } finally {
     if (releaseAbortedDrafts) releaseAbortedDrafts();
     if (releaseOlder404) releaseOlder404();
