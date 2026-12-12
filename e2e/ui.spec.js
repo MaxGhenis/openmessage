@@ -111,7 +111,22 @@ async function installFakeNotifications(page) {
   });
 }
 
+const e2eDebugLog = [];
+test.afterEach(async ({}, testInfo) => {
+  if (testInfo.status !== testInfo.expectedStatus) {
+    console.log(`E2EDBG FAILED ${testInfo.title}\n${e2eDebugLog.slice(-160).join('\n')}\nE2EDBG END`);
+  }
+});
+
 test.beforeEach(async ({ page, request }, testInfo) => {
+  e2eDebugLog.length = 0;
+  const note = text => e2eDebugLog.push(`E2EDBG ${Date.now()} ${text}`);
+  note(`test ${testInfo.title}`);
+  page.on('console', msg => { if (msg.text().startsWith('E2EDBG')) note(msg.text().slice(7, 400)); });
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname.startsWith('/api/')) note(`${req.method()} ${url.pathname.slice(-60)}${url.search.slice(0, 60)}`);
+  });
   test.fixme(
     primaryRegressionSpecs.has(testInfo.title),
     'PRIMARY REGRESSION: the v2-primary product does not currently preserve this user-facing contract',
@@ -8960,6 +8975,22 @@ test('keeps older-page 404 deletion when an unrelated latest refresh commits dur
   }
 });
 
+// Bounds a wait on a hand-rolled route gate, so a gate that never opens fails
+// at its own step, with the gate state in the error, instead of surfacing only
+// as the 30 s test timeout. The default outlasts the app's own 15 s refresh
+// deadline (REFRESH_FETCH_TIMEOUT_MS), so a slow but healthy fetch cannot trip it.
+async function waitForRouteGate(gate, describeStall, timeoutMs = 20_000) {
+  let timer;
+  const stalled = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${describeStall()} (waited ${timeoutMs} ms)`)), timeoutMs);
+  });
+  try {
+    await Promise.race([gate, stalled]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq or drop a subsequent 404', async ({ page, request }) => {
   const olderDeletedID = 'tmp_r5_aborted_seen_404';
   let holdOlder404 = true;
@@ -8972,7 +9003,16 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
+  // The drafts hold is keyed to which latest page the app has been served, not
+  // to a request count. A `messages` event with no conversation ID, or a stream
+  // reconnect, can start another latest refresh of the open thread with its own
+  // /api/drafts fetch, so a count from the open is not a stable way to find
+  // Refresh 1. draftsFetchCount is kept for the error.
   let draftsFetchCount = 0;
+  let lastInitialPageAt = 0;
+  let heldDraftsCount = 0;
+  let refresh1PagesServed = 0;
+  let refresh2PagesServed = 0;
   let markAbortedDraftsStarted;
   const abortedDraftsStarted = new Promise(resolve => {
     markAbortedDraftsStarted = resolve;
@@ -8983,6 +9023,8 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   let phase = 'initial';
+  const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, `
+    + `refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
 
   try {
     await useLegacyPrimaryMode(page);
@@ -8993,7 +9035,12 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       async route => {
         try {
           draftsFetchCount += 1;
-          if (phase === 'refresh1_seen_then_aborted' && draftsFetchCount === 2) {
+          // Hold every drafts fetch made after a Refresh 1 page (which still
+          // lists olderDeletedID) was served and before a Refresh 2 page was.
+          // Each comes from Refresh 1 or another refresh older than Refresh 2,
+          // so none may commit before Refresh 2 does.
+          if (refresh1PagesServed > 0 && refresh2PagesServed === 0) {
+            heldDraftsCount += 1;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
           }
@@ -9048,6 +9095,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
       if (phase === 'refresh1_seen_then_aborted') {
+        refresh1PagesServed += 1;
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,
@@ -9065,6 +9113,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         return { response, payload, messages: [marker1, staleSeen, ...list.slice(0, 98)] };
       }
       if (phase === 'refresh2_committed') {
+        refresh2PagesServed += 1;
         const marker2 = syntheticOutgoingMessage({
           id: 'e2e-r5-committed-refresh-marker',
           conversationID: pagedConversationID,
@@ -9074,6 +9123,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker2, ...list.slice(0, 99)] };
       }
+      lastInitialPageAt = Date.now();
       return { response, payload, messages: list.slice(0, 100) };
     }, { passThroughBefore: false });
 
@@ -9085,12 +9135,22 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       el.scrollTop = 0;
       el.dispatchEvent(new Event('scroll'));
     });
-    await older404Started;
+    await waitForRouteGate(
+      older404Started,
+      () => `older pagination never sent the /messages-around probe for ${olderDeletedID} (${gateState()})`,
+    );
+    // A refresh asks for drafts right after its page arrives. Let any refresh that
+    // already has an initial page do that, so the next drafts fetch after a
+    // Refresh 1 page can only come from a refresh that saw olderDeletedID.
+    await expect.poll(() => Date.now() - lastInitialPageAt).toBeGreaterThan(500);
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
     phase = 'refresh1_seen_then_aborted';
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
-    await abortedDraftsStarted;
+    await waitForRouteGate(
+      abortedDraftsStarted,
+      () => `Refresh 1 never reached /api/drafts after its latest page was served (${gateState()})`,
+    );
 
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
     phase = 'refresh2_committed';
@@ -9098,11 +9158,26 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
 
     // Release aborted Refresh 1 and the older 404 probe: olderDeletedID must be dropped, never kept.
+    // If the app ignores the 404, it renders olderDeletedID with the older page, and its next
+    // refresh probes the ID again and removes it. toHaveCount(0) would wait that out, so record
+    // whether the app ever renders it.
+    await page.locator('#messages-area').evaluate((area, id) => {
+      window.__olderDeletedRendered = false;
+      const check = () => {
+        if (area.querySelector(`.msg[data-msg-id="${id}"]`)) window.__olderDeletedRendered = true;
+      };
+      new MutationObserver(check).observe(area, { childList: true, subtree: true });
+      check();
+    }, olderDeletedID);
     releaseAbortedDrafts();
     releaseOlder404();
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
     await expect(page.locator(`#messages-area .msg[data-msg-id="${olderDeletedID}"]`)).toHaveCount(0);
     await expect(page.locator('#messages-area')).not.toContainText('Aborted refresh 1 marker');
+    expect(
+      await page.evaluate(() => window.__olderDeletedRendered),
+      'the app rendered a placeholder the server had already answered 404 for',
+    ).toBe(false);
   } finally {
     if (releaseAbortedDrafts) releaseAbortedDrafts();
     if (releaseOlder404) releaseOlder404();
