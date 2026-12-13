@@ -1264,7 +1264,7 @@ html, body {
 
 .scroll-to-bottom-btn {
   position: absolute;
-  right: 18px;
+  left: 50%;
   bottom: 14px;
   z-index: 25;
   width: 38px;
@@ -1281,6 +1281,7 @@ html, body {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transform: translateX(-50%);
   transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -1293,7 +1294,7 @@ html, body {
   background: var(--bg-elevated);
   border-color: var(--border-accent);
   color: var(--accent-strong);
-  transform: translateY(-1px);
+  transform: translateX(-50%) translateY(-1px);
 }
 
 .scroll-to-bottom-btn:focus-visible {
@@ -1302,7 +1303,7 @@ html, body {
 }
 
 .scroll-to-bottom-btn:active {
-  transform: translateY(0);
+  transform: translateX(-50%);
 }
 
 .scroll-to-bottom-btn svg {

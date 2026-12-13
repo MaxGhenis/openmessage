@@ -61,6 +61,9 @@ test('scroll-to-bottom button appears when scrolled up and jumps to end of chat'
   expect(btnBox).not.toBeNull();
   expect(btnBox.y + btnBox.height).toBeLessThanOrEqual(areaBox.y + areaBox.height);
   expect(btnBox.y).toBeGreaterThan(areaBox.y + areaBox.height - 90);
+  const areaCenterX = areaBox.x + areaBox.width / 2;
+  const btnCenterX = btnBox.x + btnBox.width / 2;
+  expect(Math.abs(btnCenterX - areaCenterX)).toBeLessThanOrEqual(2);
 
   // Clicking the button scrolls back to the end and hides the button.
   await scrollBtn.click();
