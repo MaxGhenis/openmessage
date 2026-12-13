@@ -135,7 +135,7 @@ func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditReques
 func (a e2eAdapter) SendText(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
 	result, err := a.Adapter.SendText(ctx, req)
 	var failure bridge.OpError
-	if errors.As(err, &failure) && failure.Fingerprint == "scripted_text_queue_empty" {
+	if errors.As(err, &failure) && failure.Fingerprint == "TEMPORARY: leave unscripted texts stuck" {
 		return a.acceptedText(), nil
 	}
 	return result, err
@@ -189,25 +189,7 @@ func (s *e2eReactionScript) next() *bridge.OpError {
 	return &failure
 }
 
-type e2eStatusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *e2eStatusWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
 func (s *e2eServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/_e2e/") {
-		sw := &e2eStatusWriter{ResponseWriter: w, status: 200}
-		s.handler.ServeHTTP(sw, r)
-		if sw.status >= 400 {
-			fmt.Fprintf(os.Stderr, "E2EDBG E2E-ROUTE-FAILED %d %s\n", sw.status, r.URL.Path)
-		}
-		return
-	}
 	s.handler.ServeHTTP(w, r)
 }
 
