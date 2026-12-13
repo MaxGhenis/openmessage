@@ -1281,16 +1281,23 @@ html, body {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transform: translateX(-50%);
-  transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(10px);
+  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s linear 0.18s, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.scroll-to-bottom-btn[hidden] {
-  display: none;
+.scroll-to-bottom-btn.is-visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
+  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.scroll-to-bottom-btn:hover,
-.scroll-to-bottom-btn:focus-visible {
+.scroll-to-bottom-btn.is-visible:hover,
+.scroll-to-bottom-btn.is-visible:focus-visible {
   background: var(--bg-elevated);
   border-color: var(--border-accent);
   color: var(--accent-strong);
@@ -1302,8 +1309,8 @@ html, body {
   outline-offset: 2px;
 }
 
-.scroll-to-bottom-btn:active {
-  transform: translateX(-50%);
+.scroll-to-bottom-btn.is-visible:active {
+  transform: translateX(-50%) translateY(0);
 }
 
 .scroll-to-bottom-btn svg {
@@ -6576,7 +6583,7 @@ body::after {
         id="scroll-to-bottom-btn"
         aria-label="Scroll to latest messages"
         title="Scroll to bottom"
-        hidden
+        aria-hidden="true"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="6 9 12 15 18 9"/>
@@ -12703,7 +12710,9 @@ body::after {
 
   function syncScrollToBottomButton() {
     if (!$scrollToBottomBtn) return;
-    $scrollToBottomBtn.hidden = !shouldShowScrollToBottomButton();
+    const visible = shouldShowScrollToBottomButton();
+    $scrollToBottomBtn.classList.toggle('is-visible', visible);
+    $scrollToBottomBtn.setAttribute('aria-hidden', visible ? 'false' : 'true');
   }
 
   async function jumpThreadToEnd() {
