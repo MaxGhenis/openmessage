@@ -76,6 +76,7 @@ const (
 	defaultMaxOutputBytes          = 128 << 20
 	defaultMinCacheFreeBytes       = 256 << 20
 	freeSpaceWriteChunk            = 256 << 10
+	maxFreeSpaceGrowthRetries      = 8
 	maxConcurrentVideoTranscodes   = 2
 	maxQueuedVideoJobs             = 8
 	maxConcurrentLegacyFetches     = 4
@@ -452,74 +453,218 @@ var (
 	afterFreeSpaceChunkWriteHook func()
 )
 
-func (c *VideoCompatCache) checkCacheFreeMarginLocked(dir string, pendingWrite int64) bool {
+type outputSpaceSnapshot struct {
+	path   string
+	size   int64
+	hadRem bool
+}
+
+func (c *VideoCompatCache) checkCacheFreeMarginWithNeedLocked(dir string, pendingWrite int64) (bool, uint64) {
+	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
+		return true, 0
+	}
+	for attempt := 0; attempt <= maxFreeSpaceGrowthRetries; attempt++ {
+		c.pendingMu.Lock()
+		pendingTotal := c.pendingFreeSpaceBytes
+		c.pendingMu.Unlock()
+
+		var snapshots []outputSpaceSnapshot
+		overflow := false
+		for _, entry := range c.inFlightOutputSpaces {
+			if entry == nil || entry.reserved <= 0 {
+				continue
+			}
+			rem := entry.reserved
+			var observedSize int64
+			if entry.path != "" {
+				if info, err := os.Stat(entry.path); err == nil {
+					if sz := info.Size(); sz > 0 {
+						observedSize = sz
+						rem -= sz
+					}
+					if rem < 0 {
+						rem = 0
+					}
+				}
+			}
+			if rem > 0 {
+				if pendingTotal > math.MaxInt64-rem {
+					overflow = true
+					break
+				}
+				pendingTotal += rem
+				if entry.path != "" {
+					snapshots = append(snapshots, outputSpaceSnapshot{
+						path:   entry.path,
+						size:   observedSize,
+						hadRem: true,
+					})
+				}
+			}
+		}
+		if overflow {
+			return false, math.MaxUint64
+		}
+		if pendingWrite > 0 {
+			if pendingTotal > math.MaxInt64-pendingWrite {
+				return false, math.MaxUint64
+			}
+			pendingTotal += pendingWrite
+		}
+		// Stat in-flight output files before checking available space so any bytes
+		// written between the two calls reduce avail conservatively. If the check
+		// fails because an output file grew in that gap, re-stat and retry.
+		avail, err := c.availableSpaceFn(dir)
+		if err != nil {
+			return true, 0
+		}
+		margin := uint64(c.minFreeBytes)
+		if pendingTotal > 0 {
+			need := uint64(pendingTotal)
+			if margin > math.MaxUint64-need {
+				return false, math.MaxUint64
+			}
+			margin += need
+		}
+		if avail >= margin {
+			return true, 0
+		}
+		if attempt < maxFreeSpaceGrowthRetries && len(snapshots) > 0 {
+			grew := false
+			for _, snap := range snapshots {
+				if !snap.hadRem {
+					continue
+				}
+				if info, err := os.Stat(snap.path); err == nil && info.Size() > snap.size {
+					grew = true
+					break
+				}
+			}
+			if grew {
+				continue
+			}
+		}
+		return false, margin - avail
+	}
+	return false, math.MaxUint64
+}
+
+func (c *VideoCompatCache) ensureCacheFreeMarginLocked(dir string, pendingWrite int64) bool {
 	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
 		return true
 	}
-	c.pendingMu.Lock()
-	pendingTotal := c.pendingFreeSpaceBytes
-	c.pendingMu.Unlock()
-	for _, entry := range c.inFlightOutputSpaces {
-		if entry == nil || entry.reserved <= 0 {
-			continue
-		}
-		rem := entry.reserved
-		if entry.path != "" {
-			if info, err := os.Stat(entry.path); err == nil {
-				if sz := info.Size(); sz > 0 {
-					rem -= sz
-				}
-				if rem < 0 {
-					rem = 0
-				}
-			}
-		}
-		if rem > 0 {
-			if pendingTotal > math.MaxInt64-rem {
-				return false
-			}
-			pendingTotal += rem
-		}
-	}
-	if pendingWrite > 0 {
-		if pendingTotal > math.MaxInt64-pendingWrite {
-			return false
-		}
-		pendingTotal += pendingWrite
-	}
-	// Stat in-flight output files before checking available space so any bytes
-	// written between the two calls reduce avail conservatively.
-	avail, err := c.availableSpaceFn(dir)
-	if err != nil {
+	ok, shortfall := c.checkCacheFreeMarginWithNeedLocked(dir, pendingWrite)
+	if ok {
 		return true
 	}
-	margin := uint64(c.minFreeBytes)
-	if pendingTotal > 0 {
-		need := uint64(pendingTotal)
-		if margin > math.MaxUint64-need {
+	if shortfall == math.MaxUint64 {
+		return false
+	}
+
+	// Reclaim stale crash-leftover temp files even if cleanOnce already ran
+	// before they reached staleTempAge and even when no cache entries exist.
+	c.pruneMu.Lock()
+	sweptBytes := sweepStaleTempFiles(dir, staleTempAge)
+	c.pruneMu.Unlock()
+	if sweptBytes > 0 {
+		ok, shortfall = c.checkCacheFreeMarginWithNeedLocked(dir, pendingWrite)
+		if ok {
+			return true
+		}
+		if shortfall == math.MaxUint64 {
 			return false
 		}
-		margin += need
 	}
-	return avail >= margin
+
+	// Evict idle unpinned entries oldest-first only when doing so can actually
+	// free enough space for this write; otherwise leave warm entries intact.
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	for shortfall > 0 {
+		files, _ := c.scanDiskUsage(dir)
+		if len(files) == 0 {
+			return false
+		}
+		c.mu.RLock()
+		var unpinned []cacheDiskFile
+		var reclaimable uint64
+		for _, f := range files {
+			if len(c.linkedPins[f.name]) == 0 && f.size > 0 {
+				unpinned = append(unpinned, f)
+				if uint64(f.size) > math.MaxUint64-reclaimable {
+					reclaimable = math.MaxUint64
+				} else {
+					reclaimable += uint64(f.size)
+				}
+			}
+		}
+		c.mu.RUnlock()
+		if len(unpinned) == 0 || reclaimable < shortfall {
+			return false
+		}
+		sort.SliceStable(unpinned, func(i, j int) bool {
+			return unpinned[i].modTime.Before(unpinned[j].modTime)
+		})
+		var freed uint64
+		remainingReclaimable := reclaimable
+		evictedAny := false
+		for _, f := range unpinned {
+			if freed >= shortfall {
+				break
+			}
+			if remainingReclaimable < math.MaxUint64 && freed+remainingReclaimable < shortfall {
+				break
+			}
+			removed, _ := c.removeCacheEntryWithPinCheck(dir, f.name, f.size, false)
+			if remainingReclaimable < math.MaxUint64 && f.size > 0 {
+				if uint64(f.size) >= remainingReclaimable {
+					remainingReclaimable = 0
+				} else {
+					remainingReclaimable -= uint64(f.size)
+				}
+			}
+			if removed {
+				evictedAny = true
+				if f.size > 0 {
+					freed += uint64(f.size)
+				}
+			}
+		}
+		if !evictedAny {
+			return false
+		}
+		ok, shortfall = c.checkCacheFreeMarginWithNeedLocked(dir, pendingWrite)
+		if ok {
+			return true
+		}
+		if shortfall == math.MaxUint64 {
+			return false
+		}
+	}
+	return true
 }
 
-func (c *VideoCompatCache) reserveCacheFreeMargin(dir string, pendingWrite int64) (int64, bool) {
+func (c *VideoCompatCache) reserveCacheFreeMarginWithCheck(dir string, pendingReserve, minCheck int64) (int64, bool) {
 	if c == nil || c.minFreeBytes <= 0 || c.availableSpaceFn == nil {
 		return 0, true
 	}
+	checkNeed := max(pendingReserve, minCheck)
 	c.spaceMu.Lock()
 	defer c.spaceMu.Unlock()
-	if !c.checkCacheFreeMarginLocked(dir, pendingWrite) {
+	if !c.ensureCacheFreeMarginLocked(dir, checkNeed) {
 		return 0, false
 	}
-	if pendingWrite > 0 {
+	if pendingReserve > 0 {
 		c.pendingMu.Lock()
-		c.pendingFreeSpaceBytes += pendingWrite
+		c.pendingFreeSpaceBytes += pendingReserve
 		c.pendingMu.Unlock()
-		return pendingWrite, true
+		return pendingReserve, true
 	}
 	return 0, true
+}
+
+func (c *VideoCompatCache) reserveCacheFreeMargin(dir string, pendingWrite int64) (int64, bool) {
+	return c.reserveCacheFreeMarginWithCheck(dir, pendingWrite, pendingWrite)
 }
 
 func (c *VideoCompatCache) reserveOutputCacheFreeMargin(dir string, pendingOutput int64) (uint64, int64, bool) {
@@ -528,7 +673,7 @@ func (c *VideoCompatCache) reserveOutputCacheFreeMargin(dir string, pendingOutpu
 	}
 	c.spaceMu.Lock()
 	defer c.spaceMu.Unlock()
-	if !c.checkCacheFreeMarginLocked(dir, pendingOutput) {
+	if !c.ensureCacheFreeMarginLocked(dir, pendingOutput) {
 		return 0, 0, false
 	}
 	if c.inFlightOutputSpaces == nil {
@@ -1480,11 +1625,12 @@ func (c *VideoCompatCache) ensureStartupCleaned(dir string) {
 	})
 }
 
-func sweepStaleTempFiles(cacheDir string, maxAge time.Duration) {
+func sweepStaleTempFiles(cacheDir string, maxAge time.Duration) int64 {
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return
+		return 0
 	}
+	var removedBytes int64
 	cutoff := time.Now().Add(-maxAge)
 	for _, entry := range entries {
 		name := entry.Name()
@@ -1496,9 +1642,12 @@ func sweepStaleTempFiles(cacheDir string, maxAge time.Duration) {
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(cacheDir, name))
+			if os.Remove(filepath.Join(cacheDir, name)) == nil && info.Size() > 0 {
+				removedBytes += info.Size()
+			}
 		}
 	}
+	return removedBytes
 }
 
 func openRegularNoSymlink(cacheDir, baseName string) (*os.File, os.FileInfo, error) {
@@ -2550,11 +2699,13 @@ func (c *VideoCompatCache) resolveUncached(
 		}
 	}()
 	initialSpaceNeed := int64(headN)
+	minCheckNeed := initialSpaceNeed
 	if sourceSizeHint > 0 {
 		initialSpaceNeed = inReserve
+		minCheckNeed = initialSpaceNeed + c.expectedOutputBudgetCap(cacheDir, inReserve)
 	}
-	if initialSpaceNeed > 0 {
-		reservedSpace, ok := c.reserveCacheFreeMargin(cacheDir, initialSpaceNeed)
+	if initialSpaceNeed > 0 || minCheckNeed > 0 {
+		reservedSpace, ok := c.reserveCacheFreeMarginWithCheck(cacheDir, initialSpaceNeed, minCheckNeed)
 		if !ok {
 			_ = rc.Close()
 			return compatFreeSpaceShortfall(mode)
@@ -2952,10 +3103,7 @@ func (c *VideoCompatCache) removeCacheEntry(cacheDir, fileName string) {
 	_ = c.removeCacheEntryLocked(cacheDir, fileName, info.Size())
 }
 
-func (c *VideoCompatCache) remainingBudgetForOutput(cacheDir string) int64 {
-	c.pruneMu.Lock()
-	defer c.pruneMu.Unlock()
-	c.pruneWithTargetLocked(cacheDir, "", c.maxBytes, c.maxEntries)
+func (c *VideoCompatCache) remainingBudgetLocked(cacheDir string, extraReserve int64) int64 {
 	files, _ := c.scanDiskUsage(cacheDir)
 	c.mu.RLock()
 	var pinnedLinkedBytes int64
@@ -2964,13 +3112,34 @@ func (c *VideoCompatCache) remainingBudgetForOutput(cacheDir string) int64 {
 			pinnedLinkedBytes += f.size
 		}
 	}
-	nonReclaimable := pinnedLinkedBytes + c.unlinkedPinnedBytes + c.reservedStagingBytes
+	nonReclaimable := pinnedLinkedBytes + c.unlinkedPinnedBytes + c.reservedStagingBytes + extraReserve
 	c.mu.RUnlock()
 	rem := c.maxBytes - nonReclaimable
 	if rem < 0 {
 		return 0
 	}
 	return rem
+}
+
+func (c *VideoCompatCache) expectedOutputBudgetCap(cacheDir string, inReserve int64) int64 {
+	outCap := c.maxOutputBytes
+	if outCap <= 0 {
+		return 0
+	}
+	c.pruneMu.Lock()
+	rem := c.remainingBudgetLocked(cacheDir, inReserve)
+	c.pruneMu.Unlock()
+	if rem < outCap {
+		return rem
+	}
+	return outCap
+}
+
+func (c *VideoCompatCache) remainingBudgetForOutput(cacheDir string) int64 {
+	c.pruneMu.Lock()
+	defer c.pruneMu.Unlock()
+	c.pruneWithTargetLocked(cacheDir, "", c.maxBytes, c.maxEntries)
+	return c.remainingBudgetLocked(cacheDir, 0)
 }
 
 func (c *VideoCompatCache) reserveBudget(cacheDir, keepBase string, bytesToReserve int64) bool {

@@ -1958,14 +1958,18 @@ esac
 	if !ok || reserved1 != 260<<10 {
 		t.Fatalf("initial reserveCacheFreeMargin = (%d, %v), want (260KiB, true)", reserved1, ok)
 	}
-	chunkLanded := make(chan struct{}, 1)
+	chunkLanded := make(chan struct{})
+	releaseChunk := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(releaseChunk) }) }
+	t.Cleanup(closeRelease)
 	var firstChunkOnce atomic.Bool
 	writer := &blockingChunkWriter{
 		onWrite: func(n int64) {
 			writtenOnDisk.Add(n)
 			if firstChunkOnce.CompareAndSwap(false, true) {
-				chunkLanded <- struct{}{}
-				time.Sleep(30 * time.Millisecond)
+				close(chunkLanded)
+				<-releaseChunk
 			}
 		},
 	}
@@ -1975,11 +1979,42 @@ esac
 		defer close(writeDone)
 		_, writeDoneErr = lc.writeChunkedReleasingFreeSpace(writer, bytes.Repeat([]byte("C"), 260<<10), &reserved1)
 	}()
-	<-chunkLanded
+	select {
+	case <-chunkLanded:
+	case <-writeDone:
+		t.Fatalf("writeChunkedReleasingFreeSpace exited before chunk 1 landed: err=%v", writeDoneErr)
+	case <-time.After(5 * time.Second):
+		closeRelease()
+		t.Fatal("timed out waiting for chunk 1 write")
+	}
 	// Remaining above 256 KiB margin is 640 - 256 = 384 KiB.
-	// After 260 KiB first writer completes chunk 1 (256 KiB), 124 KiB fits exactly (260 + 124 = 384 KiB).
-	reserved2, ok2 := lc.reserveCacheFreeMargin(lockDir, 124<<10)
-	<-writeDone
+	// While chunk 1 holds spaceMu.RLock(), reserveCacheFreeMargin must wait; once released,
+	// pendingFreeSpaceBytes has shrunk by 256 KiB so 124 KiB fits exactly (260 + 124 = 384 KiB).
+	var reserved2 int64
+	var ok2 bool
+	reserve2Done := make(chan struct{})
+	go func() {
+		defer close(reserve2Done)
+		reserved2, ok2 = lc.reserveCacheFreeMargin(lockDir, 124<<10)
+	}()
+	select {
+	case <-reserve2Done:
+		closeRelease()
+		<-writeDone
+		t.Fatalf("reserveCacheFreeMargin returned (%d, %v) while chunk writer held spaceMu.RLock", reserved2, ok2)
+	case <-time.After(20 * time.Millisecond):
+	}
+	closeRelease()
+	select {
+	case <-writeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for writeChunkedReleasingFreeSpace")
+	}
+	select {
+	case <-reserve2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for concurrent reserveCacheFreeMargin")
+	}
 	if writeDoneErr != nil {
 		t.Fatalf("writeChunkedReleasingFreeSpace err = %v", writeDoneErr)
 	}
@@ -2021,3 +2056,359 @@ esac
 		t.Fatalf("expected warm variant %s to survive low-disk failure without pruning, stat err=%v", warmPath, err)
 	}
 }
+
+func TestRound13FreeSpaceEvictionSweepAndGrowthRetry(t *testing.T) {
+	dirBytes := func(dir string) uint64 {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return 0
+		}
+		var total uint64
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+				total += uint64(info.Size())
+			}
+		}
+		return total
+	}
+
+	// 1. P2#1: Failed free-space checks evict idle unpinned entries oldest-first when
+	// the write fits without them, and evict nothing when even full eviction falls short.
+	// 1a. StoreLegacyRawPinned: 800 KiB volume, 256 KiB margin, three 150 KiB idle entries (350 KiB free).
+	evictDir := filepath.Join(t.TempDir(), "evict-idle")
+	ec := NewVideoCompatCache(evictDir)
+	ec.SetMaxCacheBytesForTest(2 << 20)
+	const evictTotal = 800 << 10
+	ec.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= evictTotal {
+			return 0, nil
+		}
+		return evictTotal - used, nil
+	})
+	seedEntry := func(tag byte, size int, age time.Duration) string {
+		payload := bytes.Repeat([]byte{tag}, size)
+		hash := HashBytesSHA256(payload)
+		if err := ec.StoreLegacyRaw(hash, payload); err != nil {
+			t.Fatalf("seed StoreLegacyRaw(%c): %v", tag, err)
+		}
+		base, _ := ec.origFileName(hash)
+		ts := time.Now().Add(-age)
+		if err := os.Chtimes(filepath.Join(evictDir, base), ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(evictDir, base)
+	}
+	oldestPath := seedEntry('1', 150<<10, 3*time.Hour)
+	middlePath := seedEntry('2', 150<<10, 2*time.Hour)
+	newestPath := seedEntry('3', 150<<10, 1*time.Hour)
+
+	// Unrecoverable write (600 KiB needs 256+600 = 856 KiB > 800 KiB) must evict nothing.
+	tooBig := bytes.Repeat([]byte("X"), 600<<10)
+	if pin, err := ec.StoreLegacyRawPinned(HashBytesSHA256(tooBig), tooBig); !errors.Is(err, ErrInsufficientCacheSpace) || pin != nil {
+		t.Fatalf("StoreLegacyRawPinned(tooBig) = (%v, %v), want ErrInsufficientCacheSpace", pin, err)
+	}
+	for _, p := range []string{oldestPath, middlePath, newestPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s to survive unrecoverable write, stat err=%v", p, err)
+		}
+	}
+
+	// Recoverable write (128 KiB needs 384 KiB; 350 KiB free < 384 KiB) evicts only oldestPath.
+	okBuf := bytes.Repeat([]byte("Y"), 128<<10)
+	okPin, err := ec.StoreLegacyRawPinned(HashBytesSHA256(okBuf), okBuf)
+	if err != nil || okPin == nil {
+		t.Fatalf("StoreLegacyRawPinned(128KiB) = (%v, %v), want success after evicting oldest", okPin, err)
+	}
+	_ = okPin.Close()
+	if _, err := os.Stat(oldestPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected oldest %s to be evicted, stat err=%v", oldestPath, err)
+	}
+	for _, p := range []string{middlePath, newestPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected newer %s to remain after 150KiB eviction covered 34KiB shortfall, stat err=%v", p, err)
+		}
+	}
+
+	// 1b. StoreLegacyRawStreamPinned covers both prefix and later chunk eviction.
+	// Volume now has middlePath (150) + newestPath (150) + okBuf (128) = 428 KiB used, 372 KiB free.
+	// Prefix of 200 KiB needs 256 + 200 = 456 KiB -> evicts middlePath (150 KiB) -> 522 KiB free.
+	// After 200 KiB prefix lands (322 KiB free), chunk 2 of 150 KiB needs 256 + 150 = 406 KiB ->
+	// evicts newestPath (150 KiB) -> 472 KiB free, completing the stream.
+	_, _, streamPin, err := ec.StoreLegacyRawStreamPinned(
+		context.Background(),
+		bytes.Repeat([]byte("P"), 200<<10),
+		bytes.NewReader(bytes.Repeat([]byte("R"), 150<<10)),
+	)
+	if err != nil || streamPin == nil {
+		t.Fatalf("StoreLegacyRawStreamPinned(200KiB+150KiB) = (%v, %v), want success", streamPin, err)
+	}
+	_ = streamPin.Close()
+	for _, p := range []string{middlePath, newestPath} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be evicted across stream prefix/chunk checks, stat err=%v", p, err)
+		}
+	}
+
+	// 1c. resolveUncached input and output checks evict idle unpinned entries when needed.
+	binDir := t.TempDir()
+	ffmpegPath := filepath.Join(binDir, "ffmpeg")
+	ffprobePath := filepath.Join(binDir, "ffprobe")
+	seedFlag := filepath.Join(binDir, "seed-idle-during-probe")
+	ffmpegScript := `#!/bin/sh
+if [ "$1" = "-v" ] && [ "$2" = "error" ] && [ "$3" = "-encoders" ]; then
+  echo " V..... libx264"
+  exit 0
+fi
+out=""
+for arg in "$@"; do out="$arg"; done
+printf '\000\000\000\030ftypisom\000\000\002\000isom\000\000\000\000' > "$out"
+exit 0
+`
+	if err := os.WriteFile(ffmpegPath, []byte(ffmpegScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ffprobeScript := `#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  *.compat-out-*)
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","level":41,"pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+  *)
+    touch "` + seedFlag + `"
+    echo '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","pix_fmt":"yuv420p","width":1280,"height":720,"avg_frame_rate":"24/1","r_frame_rate":"24/1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"isom"}}}'
+    ;;
+esac
+`
+	if err := os.WriteFile(ffprobePath, []byte(ffprobeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENMESSAGE_FFMPEG_PATH", ffmpegPath)
+	t.Setenv("OPENMESSAGE_FFPROBE_PATH", ffprobePath)
+
+	resDir := filepath.Join(t.TempDir(), "resolve-evict")
+	rc := NewVideoCompatCache(resDir)
+	rc.SetMaxCacheBytesForTest(2 << 20)
+	rc.SetMaxInputBytesForTest(1 << 20)
+	rc.SetMaxOutputBytesForTest(200 << 10)
+	const resTotal = 650 << 10
+	rc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= resTotal {
+			return 0, nil
+		}
+		return resTotal - used, nil
+	})
+	idle1 := bytes.Repeat([]byte("I"), 150<<10)
+	idle1Hash := HashBytesSHA256(idle1)
+	if err := rc.StoreLegacyRaw(idle1Hash, idle1); err != nil {
+		t.Fatal(err)
+	}
+	idle1Base, _ := rc.origFileName(idle1Hash)
+	oldTS := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(filepath.Join(resDir, idle1Base), oldTS, oldTS)
+
+	hevc150 := make([]byte, 150<<10)
+	copy(hevc150, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	// Available before input = 650 - 150 = 500 KiB. Known input (150) + outCap (200) needs 256+350 = 606 KiB ->
+	// input check evicts idle1 (150 KiB) so 650 >= 606 and transcode succeeds.
+	res1, err := rc.ResolveBytes(context.Background(), hevc150, HashBytesSHA256(hevc150), "video/quicktime", VideoCompatH264)
+	if err != nil || res1.Passthrough || res1.File == nil {
+		t.Fatalf("ResolveBytes with evictable idle entry = (%+v, %v), want transcoded file", res1, err)
+	}
+	_ = res1.File.Close()
+	if _, err := os.Stat(filepath.Join(resDir, idle1Base)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected idle1 %s evicted on resolveUncached input check, stat err=%v", idle1Base, err)
+	}
+
+	// Unknown-size ResolveReader (-1): input passes without evicting, then a concurrent idle entry
+	// takes space before output check; reserveOutputCacheFreeMargin evicts that idle entry and succeeds.
+	resOutDir := filepath.Join(t.TempDir(), "resolve-out-evict")
+	roc := NewVideoCompatCache(resOutDir)
+	roc.SetMaxCacheBytesForTest(2 << 20)
+	roc.SetMaxInputBytesForTest(1 << 20)
+	roc.SetMaxOutputBytesForTest(200 << 10)
+	const rocTotal = 650 << 10
+	roc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= rocTotal {
+			return 0, nil
+		}
+		return rocTotal - used, nil
+	})
+	var concurrentSeedBase string
+	var seededOnce atomic.Bool
+	openWithProbeIdle := func() (io.ReadCloser, error) {
+		return &hookedCloseReader{
+			r: bytes.NewReader(hevc150),
+			onEOF: func() {
+				if seededOnce.CompareAndSwap(false, true) {
+					extra := bytes.Repeat([]byte("E"), 120<<10)
+					eh := HashBytesSHA256(extra)
+					concurrentSeedBase, _ = roc.origFileName(eh)
+					_ = os.WriteFile(filepath.Join(resOutDir, concurrentSeedBase), extra, 0o600)
+				}
+			},
+		}, nil
+	}
+	// After 150 KiB input + 120 KiB idle entry = 270 KiB on disk, free = 380 KiB < 256 + 200 = 456 KiB.
+	// Output check evicts concurrentSeedBase (120 KiB) -> 500 KiB free >= 456 KiB -> succeeds.
+	res2, err := roc.ResolveReader(context.Background(), openWithProbeIdle, HashBytesSHA256(hevc150), "video/quicktime", -1, VideoCompatH264)
+	if err != nil || res2.Passthrough || res2.File == nil {
+		t.Fatalf("ResolveReader(-1) output eviction = (%+v, %v), want transcoded file", res2, err)
+	}
+	_ = res2.File.Close()
+	if concurrentSeedBase == "" {
+		t.Fatal("expected concurrent idle entry to be seeded before output check")
+	}
+	if _, err := os.Stat(filepath.Join(resOutDir, concurrentSeedBase)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected concurrent idle %s evicted by output free-space check, stat err=%v", concurrentSeedBase, err)
+	}
+
+	// 2. P2#2: Stale crash temp file is swept on failed free-space check even after cleanOnce
+	// has already run and even with 0 cache entries to evict.
+	sweepDir := filepath.Join(t.TempDir(), "crash-sweep")
+	swc := NewVideoCompatCache(sweepDir)
+	swc.SetMaxCacheBytesForTest(2 << 20)
+	const sweepTotal = 420 << 10
+	swc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= sweepTotal {
+			return 0, nil
+		}
+		return sweepTotal - used, nil
+	})
+	if err := os.MkdirAll(sweepDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	crashTmp := filepath.Join(sweepDir, ".compat-out-crash.tmp")
+	if err := os.WriteFile(crashTmp, bytes.Repeat([]byte("T"), 150<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// First request runs cleanOnce while crashTmp is < 10 minutes old (only 270 KiB free < 256+150).
+	data150 := bytes.Repeat([]byte("S"), 150<<10)
+	if pin, err := swc.StoreLegacyRawPinned(HashBytesSHA256(data150), data150); !errors.Is(err, ErrInsufficientCacheSpace) || pin != nil {
+		t.Fatalf("fresh temp StoreLegacyRawPinned(150KiB) = (%v, %v), want ErrInsufficientCacheSpace", pin, err)
+	}
+	// Age crashTmp past staleTempAge (simulating server staying up past 10 minutes).
+	staleTS := time.Now().Add(-staleTempAge - time.Minute)
+	if err := os.Chtimes(crashTmp, staleTS, staleTS); err != nil {
+		t.Fatal(err)
+	}
+	swPin, err := swc.StoreLegacyRawPinned(HashBytesSHA256(data150), data150)
+	if err != nil || swPin == nil {
+		t.Fatalf("post-stale StoreLegacyRawPinned(150KiB) = (%v, %v), want success after sweeping crash temp", swPin, err)
+	}
+	_ = swPin.Close()
+	if _, err := os.Stat(crashTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale crash temp %s to be swept, stat err=%v", crashTmp, err)
+	}
+
+	// 3. P2#3: Output growing between os.Stat and availableSpaceFn triggers re-stat retry.
+	growDir := filepath.Join(t.TempDir(), "grow-retry")
+	if err := os.MkdirAll(growDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gc := NewVideoCompatCache(growDir)
+	growOutPath := filepath.Join(growDir, ".compat-out-grow.tmp")
+	if err := os.WriteFile(growOutPath, bytes.Repeat([]byte("G"), 60<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gc.inFlightOutputSpaces = map[uint64]*inFlightOutputSpace{
+		1: {path: growOutPath, reserved: 128 << 10},
+	}
+	// Total free before FFmpeg output = 368 KiB (minus 60 KiB = 308 KiB; minus 80 KiB = 288 KiB).
+	// Margin 256 + unlanded (128-60=68) + new write (100) = 424? Set total = 512 KiB:
+	// On pass 1: os.Stat sees 60 KiB (rem=68), then FFmpeg appends 20 KiB before statfs ->
+	// avail = 512 - 80 = 432? Set total = 490 KiB:
+	// Pass 1: rem=68, FFmpeg writes 20 KiB -> avail = 490 - 80 = 410 < 256 + 68 + 100 (424) -> fails!
+	// Pass 2 (retry): os.Stat sees 80 KiB (rem=48), avail = 410 >= 256 + 48 + 100 (404) -> succeeds!
+	const growTotal = 490 << 10
+	var statCalls atomic.Int32
+	var appendedOnce atomic.Bool
+	gc.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		statCalls.Add(1)
+		if appendedOnce.CompareAndSwap(false, true) {
+			f, err := os.OpenFile(growOutPath, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return 0, err
+			}
+			_, wErr := f.Write(bytes.Repeat([]byte("W"), 20<<10))
+			_ = f.Close()
+			if wErr != nil {
+				return 0, wErr
+			}
+		}
+		used := dirBytes(dir)
+		if used >= growTotal {
+			return 0, nil
+		}
+		return growTotal - used, nil
+	})
+	gRes, ok := gc.reserveCacheFreeMargin(growDir, 100<<10)
+	if !ok || gRes != 100<<10 {
+		t.Fatalf("reserveCacheFreeMargin during concurrent output growth = (%d, %v), want (100KiB, true)", gRes, ok)
+	}
+	if statCalls.Load() != 2 {
+		t.Fatalf("expected 2 availableSpaceFn calls (initial + growth retry), got %d", statCalls.Load())
+	}
+	gc.releaseCacheFreeMargin(gRes)
+
+	// 4. P3#1: Known-size resolveUncached checks input + output cap before first prune,
+	// so an output shortfall never evicts a warm variant even when input alone fits.
+	p3Dir := filepath.Join(t.TempDir(), "preprune-check")
+	p3c := NewVideoCompatCache(p3Dir)
+	p3c.SetMaxCacheBytesForTest(700 << 10)
+	p3c.SetMaxInputBytesForTest(600 << 10)
+	p3c.SetMaxOutputBytesForTest(256 << 10)
+	warmHevc := make([]byte, 120<<10)
+	copy(warmHevc, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	warmRes, err := p3c.ResolveBytes(context.Background(), warmHevc, HashBytesSHA256(warmHevc), "video/quicktime", VideoCompatH264)
+	if err != nil || warmRes.Passthrough || warmRes.File == nil {
+		t.Fatalf("warm ResolveBytes = (%+v, %v)", warmRes, err)
+	}
+	warmVariantPath := warmRes.FilePath
+	_ = warmRes.File.Close()
+	idlePad := bytes.Repeat([]byte("K"), 200<<10)
+	if err := p3c.StoreLegacyRaw(HashBytesSHA256(idlePad), idlePad); err != nil {
+		t.Fatal(err)
+	}
+	p3c.maxEntries = 1
+	// Volume total = 560 KiB. Used = ~200 KiB (2 entries) -> free = 360 KiB.
+	// Next job is 100 KiB input + 256 KiB output cap = 356 KiB -> needs 256 + 356 = 612 KiB.
+	// Even evicting all ~200 KiB leaves only 560 KiB < 612 KiB, though input alone (256+100=356 <= 360)
+	// would pass and then reserveBudget (maxEntries=1) would prune warmVariantPath before failing output check.
+	// Must fail before any prune so warmVariantPath survives.
+	const p3Total = 560 << 10
+	p3c.SetFreeSpaceCheckForTest(256<<10, func(dir string) (uint64, error) {
+		used := dirBytes(dir)
+		if used >= p3Total {
+			return 0, nil
+		}
+		return p3Total - used, nil
+	})
+	hevc100 := make([]byte, 100<<10)
+	copy(hevc100, []byte("\x00\x00\x00\x18ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x00"))
+	if _, err := p3c.ResolveBytes(context.Background(), hevc100, HashBytesSHA256(hevc100), "video/quicktime", VideoCompatH264); !errors.Is(err, ErrInsufficientCacheSpace) {
+		t.Fatalf("ResolveBytes(100KiB) with output shortfall = %v, want ErrInsufficientCacheSpace", err)
+	}
+	if _, err := os.Stat(warmVariantPath); err != nil {
+		t.Fatalf("expected warm variant %s to survive known-size output shortfall without pruning, stat err=%v", warmVariantPath, err)
+	}
+}
+
+type hookedCloseReader struct {
+	r     io.Reader
+	onEOF func()
+}
+
+func (h *hookedCloseReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	if errors.Is(err, io.EOF) && h.onEOF != nil {
+		h.onEOF()
+	}
+	return n, err
+}
+
+func (h *hookedCloseReader) Close() error { return nil }

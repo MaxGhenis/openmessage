@@ -1412,11 +1412,7 @@ func TestRound9ColdQuicktimeConversionHeaders(t *testing.T) {
 }
 
 func TestRound12TransientFallbackCacheControlNoStore(t *testing.T) {
-	hevcMP4 := generateTestWebVideo(t,
-		"-f", "lavfi", "-i", "testsrc=size=96x64:rate=15:duration=0.3",
-		"-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
-		"-f", "mp4",
-	)
+	hevcMP4 := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom"), bytes.Repeat([]byte("M"), 64)...)
 	hevcHash := media.HashBytesSHA256(hevcMP4)
 
 	t.Setenv("OPENMESSAGE_FFMPEG_PATH", filepath.Join(t.TempDir(), "missing-ffmpeg"))
