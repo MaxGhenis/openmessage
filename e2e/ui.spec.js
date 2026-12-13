@@ -2177,6 +2177,31 @@ function readPendingSends(page) {
   return page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]'));
 }
 
+async function installStallPendingSendPut(page) {
+  await page.addInitScript(() => {
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, ...rest) {
+      const stores = Array.isArray(storeNames) ? storeNames : [storeNames];
+      if (window.__e2eStallPendingSendPut && mode === 'readwrite' && stores.includes('files')) {
+        return {
+          objectStore() {
+            return {
+              put() {
+                window.__e2eIDBWriteStarted = true;
+                return {};
+              },
+            };
+          },
+          oncomplete: null,
+          onabort: null,
+          onerror: null,
+        };
+      }
+      return origTx.call(this, storeNames, mode, ...rest);
+    };
+  });
+}
+
 test('holds later queued messages in the same conversation in FIFO order across retry backoff', async ({ page }) => {
   const stamp = Date.now();
   const firstMsg = `FIFO first ${stamp}`;
@@ -2210,6 +2235,9 @@ test('holds later queued messages in the same conversation in FIFO order across 
 
   await page.locator('#compose-input').fill(secondMsg);
   await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('Message queued behind an earlier message that is retrying.');
+  await expect(page.locator('#thread-feedback')).not.toContainText('reconnects');
 
   await page.waitForTimeout(600);
   expect(attemptedBodies).toEqual([firstMsg]);
@@ -2340,6 +2368,9 @@ test('recovers a reconnect-waiting queued message via backoff while status stays
 
   await page.locator('#compose-input').fill(secondMsg);
   await page.locator('#send-btn').click();
+
+  await expect(page.locator('#thread-feedback')).toContainText('Message queued behind an earlier message that is retrying.');
+  await expect(page.locator('#thread-feedback')).not.toContainText('reconnects');
 
   await page.waitForTimeout(600);
   expect(attemptedBodies).toEqual([firstMsg]);
@@ -2540,11 +2571,23 @@ test('keeps a fetch network-aborted queued send waiting until browser online rec
   await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
-test('clears stale networkIssueDetected offline banner when live status reports connected', async ({ page }) => {
+test('clears stale networkIssueDetected offline banner when live status reports connected without switching conversations', async ({ page }) => {
   const outbound = `Stale offline clear ${Date.now()}`;
   const deliveredBodies = [];
+  let statusOffline = false;
+  let offlineStatusChecks = 0;
 
-  await stubOnlineStatus(page);
+  await page.route('**/api/status', route => {
+    if (statusOffline) {
+      offlineStatusChecks += 1;
+      return route.abort('internetdisconnected');
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(ONLINE_E2E_STATUS),
+    });
+  });
   await page.route('**/api/new-conversation', route => route.abort('internetdisconnected'));
   await page.route('**/api/v1/outbox/messages', async route => {
     const payload = route.request().postDataJSON();
@@ -2553,8 +2596,9 @@ test('clears stale networkIssueDetected offline banner when live status reports 
   });
 
   await page.reload();
-  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
 
+  statusOffline = true;
   await page.locator('#new-msg-btn').click();
   await page.locator('#new-msg-phone').fill('+1 (415) 555-0198');
   await page.locator('#new-msg-go').click();
@@ -2563,19 +2607,342 @@ test('clears stale networkIssueDetected offline banner when live status reports 
   await expect(page.locator('#connection-banner')).toContainText('No internet connection.');
   await page.keyboard.press('Escape');
 
-  await openConversation(page, 'Sarah Chen');
   await page.locator('#compose-input').fill(outbound);
   await page.locator('#send-btn').click();
 
-  await page.waitForTimeout(300);
+  await expect.poll(() => offlineStatusChecks).toBeGreaterThanOrEqual(2);
   expect(deliveredBodies).toEqual([]);
   await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(1);
 
-  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), ONLINE_E2E_STATUS);
+  statusOffline = false;
 
   await expect(page.locator('#connection-banner')).toBeHidden();
   await expect.poll(() => deliveredBodies).toEqual([outbound]);
   await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('recovers from a failed GIF search fetch via status probe without blocking sends', async ({ page }) => {
+  const sarahMsg = `GIF offline recover ${Date.now()}`;
+  const deliveredBodies = [];
+  let statusChecksAfterFailure = 0;
+  let gifFetchFailed = false;
+  let statusFailsRemaining = 2;
+
+  await page.route('**/api/status', route => {
+    if (gifFetchFailed && statusFailsRemaining > 0) {
+      statusFailsRemaining -= 1;
+      statusChecksAfterFailure += 1;
+      return route.abort('internetdisconnected');
+    }
+    if (gifFetchFailed) {
+      statusChecksAfterFailure += 1;
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        v2_primary: false,
+        connected: true,
+        google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+        whatsapp: { connected: true, paired: true },
+        signal: { connected: true, paired: true },
+        backfill: { running: false },
+      }),
+    });
+  });
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => {
+    gifFetchFailed = true;
+    return route.abort('internetdisconnected');
+  });
+  await page.route('**/api/send', async route => {
+    const payload = route.request().postDataJSON();
+    deliveredBodies.push(payload.message);
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ message_id: `gif-recover-${deliveredBodies.length}`, status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#connection-banner')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await expect.poll(() => statusChecksAfterFailure).toBeGreaterThanOrEqual(3);
+  await expect(page.locator('#connection-banner')).toBeHidden();
+
+  await page.locator('#compose-input').fill(sarahMsg);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => deliveredBodies).toEqual([sarahMsg]);
+});
+
+test('keeps a captioned attachment bubble and caption across a reload mid-write', async ({ page }) => {
+  const caption = `Mid-write caption ${Date.now()}`;
+  await installStallPendingSendPut(page);
+
+  await stubOnlineStatus(page);
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+  await expect(page.locator('#chat-header-source')).toContainText('Signal');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'midwrite-signal.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill(caption);
+  await page.evaluate(() => {
+    window.__e2eIDBWriteStarted = false;
+    window.__e2eStallPendingSendPut = true;
+  });
+  await page.locator('#send-btn').click();
+  await page.waitForFunction(() => window.__e2eIDBWriteStarted === true);
+
+  await page.reload();
+  await openConversation(page, 'Taylor Price');
+
+  const failedBubble = page.locator('#messages-area .msg').filter({ hasText: caption }).last();
+  await expect(failedBubble).toBeVisible();
+  await expect(failedBubble.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+});
+
+test('keeps an SMS attachment bubble and draft text across a reload mid-write', async ({ page }) => {
+  const smsText = `Mid-write SMS text ${Date.now()}`;
+  let outboxTextRequests = 0;
+
+  await installStallPendingSendPut(page);
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', route => {
+    outboxTextRequests += 1;
+    return fulfillOutboxAccepted(route, 'e2e-sms-midwrite', outboxTextRequests);
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#file-input').setInputFiles({
+    name: 'midwrite-sms.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-input').fill(smsText);
+  await page.evaluate(() => {
+    window.__e2eIDBWriteStarted = false;
+    window.__e2eStallPendingSendPut = true;
+  });
+  await page.locator('#send-btn').click();
+  await page.waitForFunction(() => window.__e2eIDBWriteStarted === true);
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  const failedBubble = page.locator('#messages-area .msg').filter({ hasText: 'midwrite-sms.png' }).last();
+  await expect(failedBubble).toBeVisible();
+  await expect(failedBubble.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+  await expect(page.locator('#compose-input')).toHaveValue(smsText);
+  expect(outboxTextRequests).toBe(0);
+});
+
+test('recovers 504 backoff item and FIFO follower across disconnect and reconnect before deadline', async ({ page }) => {
+  const stamp = Date.now();
+  const firstMsg = `Backoff reconnect A ${stamp}`;
+  const secondMsg = `Backoff reconnect B ${stamp}`;
+  const attemptedBodies = [];
+  const deliveredBodies = [];
+  let firstAttempts = 0;
+
+  let statusPayload = ONLINE_E2E_STATUS;
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(statusPayload),
+  }));
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    attemptedBodies.push(payload.body);
+    if (payload.body === firstMsg && firstAttempts === 0) {
+      firstAttempts += 1;
+      return route.fulfill({
+        status: 504,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'upstream gateway busy' }),
+      });
+    }
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-504-reconn', deliveredBodies.length);
+  });
+
+  await page.clock.install();
+  await page.reload();
+  await page.waitForFunction(() => window.__openMessageTestHooks?.applyAppStatus);
+  await openConversation(page, 'Sarah Chen');
+
+  await page.locator('#compose-input').fill(firstMsg);
+  await page.locator('#send-btn').click();
+  await expect.poll(() => attemptedBodies).toEqual([firstMsg]);
+
+  await page.clock.runFor(200);
+  statusPayload = {
+    v2_primary: true,
+    connected: false,
+    google: { connected: false, paired: true, needs_pairing: false, needs_repair: false },
+    whatsapp: { connected: true, paired: true },
+    signal: { connected: true, paired: true },
+    backfill: { running: false },
+  };
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), statusPayload);
+
+  // Queuing B while disconnected calls scheduleQueuedSendFlush(0), clearing A's timer.
+  await page.locator('#compose-input').fill(secondMsg);
+  await page.locator('#send-btn').click();
+  await page.clock.runFor(100);
+  expect(attemptedBodies).toEqual([firstMsg]);
+
+  // Reconnect before A's 2s retry deadline: A's timer must be re-armed and preserve FIFO.
+  statusPayload = ONLINE_E2E_STATUS;
+  await page.evaluate(status => window.__openMessageTestHooks.applyAppStatus(status), statusPayload);
+  await page.clock.runFor(400);
+  expect(deliveredBodies).toEqual([]);
+
+  await page.clock.runFor(2000);
+  await page.clock.resume();
+  await expect.poll(() => deliveredBodies).toEqual([firstMsg, secondMsg]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('recovers queued backoff item on reload when first status arrives after 1s before deadline', async ({ page }) => {
+  const stamp = Date.now();
+  const firstMsg = `Slow status backoff ${stamp}`;
+  const deliveredBodies = [];
+  let holdInitialStatus = true;
+  let releaseInitialStatus;
+  const initialStatusGate = new Promise(resolve => {
+    releaseInitialStatus = resolve;
+  });
+  let statusRequests = 0;
+
+  await page.route('**/api/status', async route => {
+    statusRequests += 1;
+    if (holdInitialStatus && statusRequests === 1) {
+      await initialStatusGate;
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(ONLINE_E2E_STATUS),
+    });
+  });
+  await page.route('**/api/v1/outbox/messages', async route => {
+    const payload = route.request().postDataJSON();
+    deliveredBodies.push(payload.body);
+    return fulfillOutboxAccepted(route, 'e2e-slow-status', deliveredBodies.length);
+  });
+
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.clock.install();
+  await page.evaluate(({ body, now, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_slowstatus_${now}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      reply_to_id: '',
+      timestamp_ms: now - 5000,
+      status: 'pending',
+      wait_for_reconnect: false,
+      attempts: 2,
+      next_attempt_at: now + 6000,
+      last_error: 'Temporary failure; retrying in 4s.',
+    }]));
+  }, { body: firstMsg, now: Date.now(), conversationID: sarahConversationID });
+
+  await page.reload();
+  await expect.poll(() => statusRequests).toBeGreaterThanOrEqual(1);
+
+  // Fire the 1000ms init flush timer before /api/status resolves so state.v2Primary is still null.
+  await page.clock.runFor(1100);
+  expect(deliveredBodies).toEqual([]);
+
+  holdInitialStatus = false;
+  releaseInitialStatus();
+  await page.clock.runFor(500);
+  expect(deliveredBodies).toEqual([]);
+
+  await page.clock.runFor(5000);
+  await page.clock.resume();
+  await expect.poll(() => deliveredBodies).toEqual([firstMsg]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
+});
+
+test('keeps first failed identical message Retry button when a second identical message succeeds, even after reload', async ({ page }) => {
+  const stamp = Date.now();
+  const bodyText = `ok ${stamp}`;
+  let firstSendFailed = false;
+
+  await stubOnlineStatus(page);
+  await page.route('**/api/v1/outbox/messages', async route => {
+    if (!firstSendFailed) {
+      firstSendFailed = true;
+      return route.fulfill({
+        status: 502,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Google Messages is offline. Check your internet connection, then try again.' }),
+      });
+    }
+    return route.continue();
+  });
+
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.evaluate(({ body, now, conversationID }) => {
+    localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify([{
+      id: `tmp_dup_failed_${now}`,
+      conversation_id: conversationID,
+      platform: 'sms',
+      type: 'text',
+      body,
+      reply_to_id: '',
+      timestamp_ms: now - 5000,
+      status: 'pending',
+      wait_for_reconnect: false,
+      attempts: 6,
+      next_attempt_at: 0,
+      last_error: '',
+    }]));
+  }, { body: bodyText, now: Date.now(), conversationID: sarahConversationID });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  const failedBubble = page.locator('#messages-area .msg').filter({ hasText: bodyText }).first();
+  await expect(failedBubble.locator('.msg-status.status-failed')).toBeVisible();
+  await expect(failedBubble.locator('.msg-retry-send')).toBeVisible();
+
+  await page.locator('#compose-input').fill(bodyText);
+  await page.locator('#send-btn').click();
+
+  await expect.poll(() => readPendingSends(page).then(q => q.map(i => ({ body: i.body, status: i.status }))))
+    .toEqual([{ body: bodyText, status: 'failed' }]);
+  await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText })).toHaveCount(2);
+  await expect(page.locator('#messages-area .msg .msg-retry-send')).toHaveCount(1);
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  await expect(page.locator('#messages-area .msg').filter({ hasText: bodyText })).toHaveCount(2);
+  await expect(page.locator('#messages-area .msg .msg-retry-send')).toHaveCount(1);
 });
 
 test('shows retrying feedback when queuing media and text behind a retrying message in FIFO order', async ({ page }) => {
@@ -3440,6 +3807,109 @@ test('ignores duplicate composer submissions while media send is in flight', asy
   releaseSend();
   await expect(page.locator('#attach-preview')).not.toHaveClass(/active/);
   expect(sendMediaRequests).toBe(1);
+});
+
+test('submits a GIF with composer text in FIFO order and ignores GIF click while media send is in flight', async ({ page }) => {
+  const stamp = Date.now();
+  const smsText = `GIF companion text ${stamp}`;
+  const delivered = [];
+  let releaseGif;
+  const gifHeld = new Promise(resolve => {
+    releaseGif = resolve;
+  });
+  let gifRequests = 0;
+
+  await installStallPendingSendPut(page);
+
+  await page.route('**/api/status', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      v2_primary: false,
+      connected: true,
+      google: { connected: true, paired: true, needs_pairing: false, needs_repair: false },
+      whatsapp: { connected: true, paired: true },
+      signal: { connected: true, paired: true },
+      backfill: { running: false },
+    }),
+  }));
+  await page.route(/\/api\/gifs(?:\/trending)?\?/, route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      results: [{
+        title: 'Wave',
+        preview_url: 'data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=',
+        url: 'https://media.klipy.com/fake/wave.gif',
+        mime_type: 'image/gif',
+        width: 1,
+        height: 1,
+      }],
+    }),
+  }));
+  await page.route('**/api/send-gif', async route => {
+    gifRequests += 1;
+    await gifHeld;
+    delivered.push('gif');
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ message_id: `gif-${gifRequests}`, status: 'SUCCESS', success: true }),
+    });
+  });
+  await page.route('**/api/send', async route => {
+    const payload = route.request().postDataJSON();
+    delivered.push(`text:${payload.message}`);
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ message_id: `text-${delivered.length}`, status: 'SUCCESS', success: true }),
+    });
+  });
+
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+
+  // Attach a file, open the GIF picker, and start an attachment send paused mid-write:
+  // both clicking the GIF tile and typing/submitting in the composer must be blocked.
+  await page.locator('#file-input').setInputFiles({
+    name: 'inflight-guard.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z9wAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  });
+  await page.locator('#compose-gif-btn').click();
+  await expect(page.locator('#compose-gif-panel .gif-tile').first()).toBeVisible();
+  await page.evaluate(() => {
+    window.__e2eIDBWriteStarted = false;
+    window.__e2eStallPendingSendPut = true;
+  });
+  await page.locator('#compose-input').press('Enter');
+  await page.waitForFunction(() => window.__e2eIDBWriteStarted === true);
+  await page.locator('#compose-gif-panel .gif-tile').first().click();
+  await page.locator('#compose-input').fill('Blocked duplicate while sending');
+  await page.locator('#compose-input').press('Enter');
+  await page.waitForTimeout(150);
+  expect(gifRequests).toBe(0);
+  expect(delivered).toEqual([]);
+
+  // Reset queue after the interrupted mid-write test, then submit a GIF and companion text together.
+  await page.evaluate(() => localStorage.removeItem('openmessage.pendingSends.v1'));
+  await page.reload();
+  await openConversation(page, 'Sarah Chen');
+  await page.locator('#compose-input').fill(smsText);
+  await page.locator('#compose-gif-btn').click();
+  await page.locator('#compose-gif-panel .gif-tile').first().click();
+
+  await expect.poll(() => gifRequests).toBe(1);
+  await page.waitForTimeout(200);
+  expect(delivered).toEqual([]);
+
+  releaseGif();
+  await expect.poll(() => delivered).toEqual(['gif', `text:${smsText}`]);
+  await expect.poll(() => readPendingSends(page).then(q => q.length)).toBe(0);
 });
 
 test('sends a captioned Signal image as one message, not two', async ({ page }) => {

@@ -6651,6 +6651,9 @@ body::after {
   // each rebuilds the connection banner + header chrome and visibly flickers.
   // applyAppStatus skips the render pass when this signature is unchanged.
   let lastStatusRenderSig = null;
+  let connectivityProbeTimer = null;
+  let connectivityProbeInFlight = false;
+  let applyingLiveStatus = false;
   let whatsAppPollTimer = null;
   const knownMessageIDs = new Set();
   const knownMessageOrder = [];
@@ -6730,18 +6733,22 @@ body::after {
   let pendingFile = null; // { file: File, dataUrl: string }
   let composeSendInFlight = false;
   const PENDING_SENDS_STORAGE_KEY = 'openmessage.pendingSends.v1';
+  const ACCEPTED_SEND_IDS_STORAGE_KEY = 'openmessage.acceptedSendIDs.v1';
+  const ACCEPTED_SEND_IDS_LIMIT = 200;
   const PENDING_SENDS_DB_NAME = 'openmessage-pending-sends';
   const PENDING_SENDS_DB_STORE = 'files';
   const PENDING_SEND_MAX_ITEMS = 50;
   const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
   const PENDING_SEND_CAPACITY_MESSAGE = 'Too many queued messages. Wait for some to send before adding more.';
   let pendingSendQueue = [];
+  let acceptedSendIDs = new Set();
   let pendingSendFlushInProgress = false;
   let pendingSendFlushTimer = null;
   let pendingSendFlushTargetAt = 0;
   let pendingSendsDBPromise = null;
   let queuedSendPlatformReady = { sms: false, whatsapp: false, signal: false };
   const pendingSendFiles = new Map();
+  const pendingSendFileWrites = new Set();
   const pendingSendObjectURLs = new Map();
   const pendingSendPreviewHydrations = new Set();
   const settlingQueuedSends = new Map();
@@ -10916,15 +10923,52 @@ body::after {
     return browserOnline === false || networkIssueDetected;
   }
 
+  function stopConnectivityProbe() {
+    if (connectivityProbeTimer) {
+      clearTimeout(connectivityProbeTimer);
+      connectivityProbeTimer = null;
+    }
+  }
+
+  function scheduleConnectivityProbe(delayMs = 1000) {
+    if (!networkIssueDetected || connectivityProbeInFlight || connectivityProbeTimer) return;
+    connectivityProbeTimer = setTimeout(() => {
+      connectivityProbeTimer = null;
+      void probeConnectivityStatus();
+    }, Math.max(0, Number(delayMs || 0)));
+  }
+
+  async function probeConnectivityStatus() {
+    if (!networkIssueDetected || connectivityProbeInFlight) return;
+    connectivityProbeInFlight = true;
+    let statusSucceeded = false;
+    try {
+      statusSucceeded = await checkStatus();
+    } finally {
+      connectivityProbeInFlight = false;
+    }
+    if (!statusSucceeded && networkIssueDetected) {
+      scheduleConnectivityProbe(1000);
+    }
+  }
+
   function syncConnectivityState() {
+    if (browserIsOffline()) {
+      lastStatusRenderSig = null;
+    }
     updateQueuedSendPlatformReadiness();
     setConnectionState();
     autoResize();
   }
 
   function markConnectivityIssue() {
+    const shouldProbe = !applyingLiveStatus && !connectivityProbeInFlight && !connectivityProbeTimer;
     networkIssueDetected = true;
+    lastStatusRenderSig = null;
     syncConnectivityState();
+    if (shouldProbe) {
+      void probeConnectivityStatus();
+    }
   }
 
   function offlineFeedbackMessage(context = 'request') {
@@ -11241,7 +11285,41 @@ body::after {
     }
   }
 
+  function loadAcceptedSendIDs() {
+    try {
+      const raw = localStorage.getItem(ACCEPTED_SEND_IDS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      acceptedSendIDs = new Set(
+        Array.isArray(parsed)
+          ? parsed.map(id => String(id || '').trim()).filter(Boolean).slice(-ACCEPTED_SEND_IDS_LIMIT)
+          : [],
+      );
+    } catch (err) {
+      console.warn('Failed to load accepted send IDs:', err);
+      acceptedSendIDs = new Set();
+    }
+  }
+
+  function saveAcceptedSendIDs() {
+    try {
+      const ids = Array.from(acceptedSendIDs).slice(-ACCEPTED_SEND_IDS_LIMIT);
+      acceptedSendIDs = new Set(ids);
+      localStorage.setItem(ACCEPTED_SEND_IDS_STORAGE_KEY, JSON.stringify(ids));
+    } catch (err) {
+      console.warn('Failed to save accepted send IDs:', err);
+    }
+  }
+
+  function rememberAcceptedSendID(messageID) {
+    const id = String(messageID || '').trim();
+    if (!id) return;
+    acceptedSendIDs.delete(id);
+    acceptedSendIDs.add(id);
+    saveAcceptedSendIDs();
+  }
+
   function loadQueuedSends() {
+    loadAcceptedSendIDs();
     try {
       const raw = localStorage.getItem(PENDING_SENDS_STORAGE_KEY);
       const parsed = raw ? JSON.parse(raw) : [];
@@ -11437,7 +11515,11 @@ body::after {
   }
 
   function pruneQueuedSendsConfirmedByMessages(messages, conversationID) {
-    const confirmedMessages = (messages || []).filter(message => message && !message._pendingSend && message.IsFromMe);
+    const confirmedMessages = (messages || []).filter(message => {
+      if (!message || message._pendingSend || !message.IsFromMe) return false;
+      const messageID = String(message.MessageID || '').trim();
+      return !messageID || !acceptedSendIDs.has(messageID);
+    });
     if (!confirmedMessages.length) return;
     const removed = [];
     pendingSendQueue = pendingSendQueue.filter(item => {
@@ -11521,6 +11603,9 @@ body::after {
     pendingSendQueue = pendingSendQueue.filter(candidate => candidate.id !== id);
     saveQueuedSends();
     const resolvedID = String(acceptedMessageID || '').trim();
+    if (resolvedID) {
+      rememberAcceptedSendID(resolvedID);
+    }
     const isActiveItem = !!(item && activeConvoId === item.conversation_id);
     if (resolvedID && resolvedID !== id && isActiveItem) {
       acceptedTempMessageIDs.set(id, resolvedID);
@@ -11562,17 +11647,22 @@ body::after {
     if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
       throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
     }
-    if (file) {
-      await storePendingSendFile(normalized.id, file);
-      if (pendingSendQueue.length >= PENDING_SEND_MAX_ITEMS) {
-        await deletePendingSendFile(normalized.id);
-        throw new Error(PENDING_SEND_CAPACITY_MESSAGE);
-      }
-    }
     pendingSendQueue.push(normalized);
     saveQueuedSends();
+    let fileStorePromise = null;
+    if (file) {
+      pendingSendFileWrites.add(normalized.id);
+      fileStorePromise = storePendingSendFile(normalized.id, file);
+    }
     if (activeConvoId === normalized.conversation_id) {
       syncQueuedSendsForActiveConversation({stickToBottom: true});
+    }
+    if (fileStorePromise) {
+      try {
+        await fileStorePromise;
+      } finally {
+        pendingSendFileWrites.delete(normalized.id);
+      }
     }
     scheduleQueuedSendFlush(0);
     return normalized;
@@ -11609,6 +11699,7 @@ body::after {
     if (
       !item
       || item.status !== 'pending'
+      || pendingSendFileWrites.has(item.id)
       || !platformReadyForQueuedSend(item.platform)
       || Number(item.next_attempt_at || 0) > Date.now()
     ) {
@@ -11679,19 +11770,26 @@ body::after {
 
   function queuedSendWaitingFeedback(item) {
     if (!item) return '';
-    if (browserIsOffline() || !platformReadyForQueuedSend(item.platform) || item.wait_for_reconnect) {
+    const now = Date.now();
+    if (browserIsOffline() || !platformReadyForQueuedSend(item.platform)) {
       return queuedSendWaitingMessage(item);
     }
-    if (Number(item.next_attempt_at || 0) > Date.now()) {
+    if (Number(item.next_attempt_at || 0) > now) {
       return 'Message queued. Retrying automatically.';
+    }
+    if (item.wait_for_reconnect) {
+      return queuedSendWaitingMessage(item);
     }
     const blocker = queuedSendEarlierBlockingItem(item);
     if (blocker) {
-      if (blocker.wait_for_reconnect || !platformReadyForQueuedSend(blocker.platform)) {
+      if (!platformReadyForQueuedSend(blocker.platform)) {
         return queuedSendWaitingMessage(blocker);
       }
-      if (Number(blocker.next_attempt_at || 0) > Date.now()) {
+      if (Number(blocker.next_attempt_at || 0) > now) {
         return 'Message queued behind an earlier message that is retrying.';
+      }
+      if (blocker.wait_for_reconnect) {
+        return queuedSendWaitingMessage(blocker);
       }
     }
     return '';
@@ -14653,11 +14751,19 @@ body::after {
     const originalPendingFile = pendingFile;
     const originalReplyToMsg = replyToMsg;
     const initialScheduleSessionID = scheduleCustomSessionID;
+    const keepDraftDuringMediaWrite = !!(hasMedia && text && !sendsCaptionedMedia);
     const queuedItems = [];
     composeSendInFlight = true;
     clearThreadFeedback();
+    if (keepDraftDuringMediaWrite) {
+      rememberComposeText(sendConvoId, originalText);
+    } else {
+      forgetComposeText(sendConvoId);
+    }
     $composeInput.value = '';
-    forgetComposeText(sendConvoId);
+    if (activeConvoId === sendConvoId) {
+      composeSyncedText = '';
+    }
     if (hasMedia) {
       clearAttachment();
     }
@@ -14694,6 +14800,12 @@ body::after {
           status: 'pending',
         };
         queuedItems.push(await enqueueQueuedSend(textItem));
+        if (keepDraftDuringMediaWrite && currentComposeDraft(sendConvoId) === originalText) {
+          if (activeConvoId === sendConvoId && $composeInput.value === originalText && composeSyncedText === originalText) {
+            $composeInput.value = '';
+          }
+          forgetComposeText(sendConvoId);
+        }
       }
       if (activeConvoId === sendConvoId && scheduleCustomSessionID === initialScheduleSessionID) {
         hideScheduleCustom();
@@ -17041,53 +17153,55 @@ body::after {
   }
 
   function applyAppStatus(status = {}) {
-    appStatus = status || {};
-    googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
-    whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
-    signalStatus = normalizeSignalStatus(appStatus.signal || {});
-    backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
-    if (
-      networkIssueDetected
-      && browserReportsOnline()
-      && (appStatus.connected || googleStatus.connected || whatsAppStatus.connected || signalStatus.connected)
-    ) {
-      networkIssueDetected = false;
-    }
-    const readinessChanged = updateQueuedSendPlatformReadiness();
-    // Only re-render when something the always-on UI actually shows changed.
-    // The banner and empty state key off whether secondary platforms are
-    // PAIRED, not their live connected flag — so a Signal/WhatsApp bridge
-    // flapping connected↔disconnected (e.g. a signal-cli crash loop) must not
-    // churn the main UI. Live per-platform detail (connect progress, QR) only
-    // matters while the Platforms dialog is open, so it's folded in only then.
-    // Freshness timestamps are excluded entirely (they tick on every message).
-    const overlayOpen = !!($waOverlay && $waOverlay.classList.contains('show'));
-    const hasSecondaryPaired = whatsAppStatus.paired || whatsAppStatus.connected
-      || signalStatus.paired || signalStatus.connected;
-    const sig = JSON.stringify([
-      googleStatus, hasSecondaryPaired,
-      backfillStatus.running, allConversations.length,
-      browserIsOffline(), activeConvoId, overlayOpen,
-      overlayOpen ? [whatsAppStatus, signalStatus] : null,
-    ]);
-    if (sig === lastStatusRenderSig) {
-      if (readinessChanged || pendingSendQueue.some(queuedSendCanFlush)) {
-        scheduleQueuedSendFlush();
+    applyingLiveStatus = true;
+    try {
+      appStatus = status || {};
+      googleStatus = normalizeGoogleStatus(appStatus.google || { connected: !!appStatus.connected });
+      whatsAppStatus = normalizeWhatsAppStatus(appStatus.whatsapp || {});
+      signalStatus = normalizeSignalStatus(appStatus.signal || {});
+      backfillStatus = normalizeBackfillStatus(appStatus.backfill || {});
+      if (
+        networkIssueDetected
+        && browserReportsOnline()
+        && (appStatus.connected || googleStatus.connected || whatsAppStatus.connected || signalStatus.connected)
+      ) {
+        networkIssueDetected = false;
+        stopConnectivityProbe();
       }
-      return;
-    }
-    lastStatusRenderSig = sig;
-    setConnectionState();
-    renderWhatsAppButton();
-    renderEmptyState();
-    if ($waOverlay && $waOverlay.classList.contains('show')) {
-      renderWhatsAppOverlay();
-    }
-    if (activeConversation) {
-      refreshConversationChrome();
-    }
-    if (readinessChanged || pendingSendQueue.some(queuedSendCanFlush)) {
+      updateQueuedSendPlatformReadiness();
+      // Only re-render when something the always-on UI actually shows changed.
+      // The banner and empty state key off whether secondary platforms are
+      // PAIRED, not their live connected flag — so a Signal/WhatsApp bridge
+      // flapping connected↔disconnected (e.g. a signal-cli crash loop) must not
+      // churn the main UI. Live per-platform detail (connect progress, QR) only
+      // matters while the Platforms dialog is open, so it's folded in only then.
+      // Freshness timestamps are excluded entirely (they tick on every message).
+      const overlayOpen = !!($waOverlay && $waOverlay.classList.contains('show'));
+      const hasSecondaryPaired = whatsAppStatus.paired || whatsAppStatus.connected
+        || signalStatus.paired || signalStatus.connected;
+      const sig = JSON.stringify([
+        googleStatus, hasSecondaryPaired,
+        backfillStatus.running, allConversations.length,
+        browserIsOffline(), activeConvoId, overlayOpen,
+        overlayOpen ? [whatsAppStatus, signalStatus] : null,
+      ]);
+      if (sig === lastStatusRenderSig) {
+        scheduleQueuedSendFlush();
+        return;
+      }
+      lastStatusRenderSig = sig;
+      setConnectionState();
+      renderWhatsAppButton();
+      renderEmptyState();
+      if ($waOverlay && $waOverlay.classList.contains('show')) {
+        renderWhatsAppOverlay();
+      }
+      if (activeConversation) {
+        refreshConversationChrome();
+      }
       scheduleQueuedSendFlush();
+    } finally {
+      applyingLiveStatus = false;
     }
   }
 
@@ -17950,13 +18064,21 @@ body::after {
         if (v2PrimaryChanged) syncOutboxMode();
         refreshActiveThreadForStatusChange();
       }
+      return true;
     } catch {
       browserOnline = browserReportsOnline();
-      applyAppStatus({ connected: false });
+      applyAppStatus({
+        ...appStatus,
+        connected: false,
+        google: { ...googleStatus, connected: false },
+        whatsapp: { ...whatsAppStatus, connected: false },
+        signal: { ...signalStatus, connected: false },
+      });
       const activePlatform = sourcePlatformOf(activeConversation);
       if ((activePlatform === 'whatsapp' && wasWAConnected) || (activePlatform === 'signal' && wasSignalConnected)) {
         refreshActiveThreadForStatusChange();
       }
+      return false;
     }
   }
 
@@ -19068,6 +19190,7 @@ body::after {
 
   async function retryConnection() {
     networkIssueDetected = false;
+    stopConnectivityProbe();
     browserOnline = browserReportsOnline();
     syncConnectivityState();
     await checkStatus();
@@ -19236,6 +19359,7 @@ body::after {
   window.addEventListener('offline', () => {
     browserOnline = false;
     networkIssueDetected = false;
+    stopConnectivityProbe();
     syncConnectivityState();
     showThreadFeedback('Offline. New messages will queue until you are back online.');
   });
@@ -19243,6 +19367,7 @@ body::after {
   window.addEventListener('online', () => {
     browserOnline = true;
     networkIssueDetected = false;
+    stopConnectivityProbe();
     syncConnectivityState();
     checkStatus();
     loadConversations();
