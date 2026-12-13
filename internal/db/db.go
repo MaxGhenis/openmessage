@@ -797,13 +797,6 @@ func (s *Store) migrate() error {
 		summary_at INTEGER NOT NULL DEFAULT 0,
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`)
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS settings (
-		key TEXT PRIMARY KEY,
-		value TEXT NOT NULL DEFAULT '',
-		updated_at INTEGER NOT NULL DEFAULT 0
-	)`); err != nil {
-		return fmt.Errorf("create settings table: %w", err)
-	}
 
 	if err := s.enableFTS(); err != nil {
 		return err

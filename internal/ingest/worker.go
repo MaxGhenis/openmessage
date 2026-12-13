@@ -65,7 +65,7 @@ type WorkerConfig struct {
 	// OnIncomingProjected runs after a live (non-history, non-duplicate)
 	// incoming message is projected into sqlite so callers can clear stale
 	// typing state over SSE immediately even when v2 UnreadCount stays 0.
-	OnIncomingProjected func(conversationID, senderName, senderNumber string)
+	OnIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
 	// Decoders explicitly defines the codecs this worker can project.
 	Decoders []DecoderRegistration
 }
@@ -115,7 +115,7 @@ type Worker struct {
 	now                 func() time.Time
 	decoders            map[string]registeredDecoder
 	work                chan workItem
-	onIncomingProjected func(conversationID, senderName, senderNumber string)
+	onIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
 
 	runMu     sync.Mutex
 	runActive bool
@@ -799,6 +799,7 @@ func (w *Worker) applyEvents(
 						projection.Message.ConversationID,
 						strings.TrimSpace(event.Message.Sender.Name),
 						senderNum,
+						record.ReceivedAt,
 					)
 				}
 			} else {

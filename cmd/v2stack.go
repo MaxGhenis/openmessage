@@ -36,7 +36,7 @@ type v2StackDeps struct {
 	WhatsApp            *whatsappadapter.Adapter
 	Signal              *signaladapter.Adapter
 	OnEphemeral         func(bridge.EphemeralEvent)
-	OnIncomingProjected func(conversationID, senderName, senderNumber string)
+	OnIncomingProjected func(conversationID, senderName, senderNumber string, receivedAt time.Time)
 }
 
 type v2Stack struct {

@@ -437,7 +437,7 @@ func TestWorkerOnIncomingProjectedFiresOnlyForLiveIncomingMessages(t *testing.T)
 					Direction:            string(sqlite.MessageDirectionIncoming),
 					Sender:               bridge.IdentityRef{Raw: "+15551234567", Canonical: "+15551234567", Name: "Alice"},
 					Body:                 "hi",
-					OccurredAt:           i01TestTime,
+					OccurredAt:           i01TestTime.Add(-10 * time.Second),
 				},
 			}}, nil
 		case "live-outgoing":
@@ -496,22 +496,24 @@ func TestWorkerOnIncomingProjectedFiresOnlyForLiveIncomingMessages(t *testing.T)
 	}
 
 	type projectedCall struct {
-		convID string
-		name   string
-		num    string
+		convID     string
+		name       string
+		num        string
+		receivedAt time.Time
 	}
 	var mu sync.Mutex
 	var calls []projectedCall
+	projectionClock := i01TestTime.Add(5 * time.Minute)
 	worker, err := NewWorker(WorkerConfig{
 		Store:     store,
 		Messages:  messages,
 		Reactions: reactions,
 		Counters:  counters,
 		Logger:    zerolog.Nop(),
-		Now:       func() time.Time { return i01TestTime },
-		OnIncomingProjected: func(conversationID, senderName, senderNumber string) {
+		Now:       func() time.Time { return projectionClock },
+		OnIncomingProjected: func(conversationID, senderName, senderNumber string, receivedAt time.Time) {
 			mu.Lock()
-			calls = append(calls, projectedCall{conversationID, senderName, senderNumber})
+			calls = append(calls, projectedCall{conversationID, senderName, senderNumber, receivedAt})
 			mu.Unlock()
 		},
 		Decoders: []DecoderRegistration{
@@ -561,12 +563,12 @@ func TestWorkerOnIncomingProjectedFiresOnlyForLiveIncomingMessages(t *testing.T)
 		t.Fatalf("OnIncomingProjected calls = %+v, want exactly 2 calls (1 google + 1 wa)", gotCalls)
 	}
 	wantConvID := v2keys.DeriveID("conversation", i01AccountID, i01RemoteConversationID)
-	if gotCalls[0].convID != wantConvID || gotCalls[0].name != "Alice" || gotCalls[0].num != "+15551234567" {
-		t.Fatalf("first OnIncomingProjected call = %+v, want conv=%q name=Alice num=+15551234567", gotCalls[0], wantConvID)
+	if gotCalls[0].convID != wantConvID || gotCalls[0].name != "Alice" || gotCalls[0].num != "+15551234567" || !gotCalls[0].receivedAt.Equal(i01TestTime) {
+		t.Fatalf("first OnIncomingProjected call = %+v, want conv=%q name=Alice num=+15551234567 receivedAt=%v", gotCalls[0], wantConvID, i01TestTime)
 	}
 	wantWAConvID := v2keys.DeriveID("conversation", waAccountID, "whatsapp:15551234567@s.whatsapp.net")
-	if gotCalls[1].convID != wantWAConvID || gotCalls[1].name != "Alice" {
-		t.Fatalf("second OnIncomingProjected call = %+v, want conv=%q name=Alice", gotCalls[1], wantWAConvID)
+	if gotCalls[1].convID != wantWAConvID || gotCalls[1].name != "Alice" || !gotCalls[1].receivedAt.Equal(i01TestTime) {
+		t.Fatalf("second OnIncomingProjected call = %+v, want conv=%q name=Alice receivedAt=%v", gotCalls[1], wantWAConvID, i01TestTime)
 	}
 }
 

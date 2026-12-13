@@ -9,6 +9,7 @@ import (
 
 	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/web"
 )
 
 func TestPublishV2TypingEphemeralSuppressesSelfAndResolvesPeerName(t *testing.T) {
@@ -440,5 +441,36 @@ func TestAsyncV2TypingPublisherDropsExpiredPreservesTimestampsAndClosesCleanly(t
 	if events[0].convID != "v2-sig-1" || !events[0].typing ||
 		events[0].timestampMS != occurred.UnixMilli() || events[0].expiresAtMS != expires.UnixMilli() {
 		t.Fatalf("published event = %+v, want occurred=%d expires=%d", events[0], occurred.UnixMilli(), expires.UnixMilli())
+	}
+}
+
+func TestPublishV2IncomingTypingStopUsesFrameReceivedAtAndPreservesNewerStart(t *testing.T) {
+	broker := web.NewEventBroker()
+	id, ch := broker.Subscribe()
+	defer broker.Unsubscribe(id)
+
+	now := time.Now()
+	olderReceivedAt := now.Add(-500 * time.Millisecond)
+
+	// Contact starts typing a follow-up message after the earlier message frame arrived.
+	broker.PublishTypingState("v2-conv-1", "Alice", "+15551234567", true, "", now.UnixMilli(), now.Add(10*time.Second).UnixMilli())
+
+	// Projection of the earlier frame emits a stop stamped at ReceivedAt; it must not drop or overtake the newer start.
+	publishV2IncomingTypingStop(broker.PublishTypingState, "v2-conv-1", "Alice", "+15551234567", olderReceivedAt)
+
+	var got []web.StreamEvent
+	timer := time.NewTimer(30 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case evt := <-ch:
+			got = append(got, evt)
+		case <-timer.C:
+			goto done
+		}
+	}
+done:
+	if len(got) != 1 || got[0].Typing == nil || !*got[0].Typing {
+		t.Fatalf("events = %+v, want only the newer typing=true event (stale ReceivedAt stop dropped)", got)
 	}
 }

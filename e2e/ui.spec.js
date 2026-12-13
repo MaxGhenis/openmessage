@@ -12128,7 +12128,7 @@ test('shows typing on merged contact rows and cross-route header tabs', async ({
   await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
 });
 
-test('keeps typing indicator and sidebar toggles visible without overflow at narrow and desktop widths', async ({ page, request }) => {
+test('keeps typing indicator visible without overflow at narrow and desktop widths', async ({ page, request }) => {
   for (const viewport of [
     { width: 800, height: 720 },
     { width: 1280, height: 800 },
@@ -12136,7 +12136,6 @@ test('keeps typing indicator and sidebar toggles visible without overflow at nar
   ]) {
     await page.setViewportSize(viewport);
     await page.goto('/');
-    await expect(page.locator('#typing-indicators-btn')).toBeVisible();
 
     const headerOverflow = await page.locator('.sidebar-header').evaluate((el) => {
       const btn = document.getElementById('new-msg-btn');
@@ -12173,78 +12172,7 @@ test('keeps typing indicator and sidebar toggles visible without overflow at nar
   expect(headerStatusBox.x + headerStatusBox.width).toBeLessThanOrEqual(390);
 });
 
-test('sends outbound typing notifications while composing and honors opt-out setting', async ({ page, request }) => {
-  await request.post('/api/settings', { data: { send_typing_indicators: true } });
-  await request.delete('/_e2e/sent-typing');
-
-  try {
-    await openConversation(page, 'Sarah Chen');
-
-    await page.locator('#compose-input').fill('Hello');
-    await expect.poll(async () => {
-      const resp = await request.get('/_e2e/sent-typing');
-      return await resp.json();
-    }).toEqual(expect.arrayContaining([
-      expect.objectContaining({ conversation_id: 'conv1', typing: true }),
-    ]));
-
-    // Clearing the input stops typing immediately.
-    await page.locator('#compose-input').fill('');
-    await expect.poll(async () => {
-      const resp = await request.get('/_e2e/sent-typing');
-      const items = await resp.json();
-      return items.some(item => item.conversation_id === 'conv1' && item.typing === false);
-    }).toBe(true);
-
-    // Sending a message also clears active composing state.
-    await request.delete('/_e2e/sent-typing');
-    await page.locator('#compose-input').fill(`Outbound typing send ${Date.now()}`);
-    await page.locator('#send-btn').click();
-    await expect.poll(async () => {
-      const resp = await request.get('/_e2e/sent-typing');
-      const items = await resp.json();
-      return items.map(item => item.typing);
-    }).toEqual([true, false]);
-
-    // Closing the thread via Back/Escape also stops active composing state.
-    await request.delete('/_e2e/sent-typing');
-    await page.locator('#compose-input').fill('Typing before close');
-    await expect.poll(async () => {
-      const resp = await request.get('/_e2e/sent-typing');
-      return (await resp.json()).map(item => item.typing);
-    }).toEqual([true]);
-    await page.keyboard.press('Escape');
-    await page.keyboard.press('Escape');
-    await expect.poll(async () => {
-      const resp = await request.get('/_e2e/sent-typing');
-      return (await resp.json()).map(item => item.typing);
-    }).toEqual([true, false]);
-    await openConversation(page, 'Sarah Chen');
-
-    // Turn off via sidebar toggle and verify persistence + opt-out gating.
-    await request.delete('/_e2e/sent-typing');
-    await page.locator('#typing-indicators-btn').click();
-    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'false');
-
-    await page.locator('#compose-input').fill('Should stay private');
-    await page.waitForTimeout(250);
-    const afterOptOut = await (await request.get('/_e2e/sent-typing')).json();
-    expect(afterOptOut).toEqual([]);
-
-    await page.reload();
-    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'false');
-    await openPlatforms(page);
-    await expect(page.locator('#platforms-typing-toggle')).toHaveAttribute('aria-checked', 'false');
-    await page.locator('#platforms-typing-toggle').click();
-    await expect(page.locator('#platforms-typing-toggle')).toHaveAttribute('aria-checked', 'true');
-    await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
-  } finally {
-    await request.post('/api/settings', { data: { send_typing_indicators: true } });
-    await request.delete('/_e2e/sent-typing');
-  }
-});
-
-test('resolves group typing names from participant numbers, handles multi-typer clears, and rolls back failed settings toggle', async ({ page, request }) => {
+test('resolves group typing names from participant numbers and handles multi-typer clears', async ({ page, request }) => {
   const pageErrors = [];
   page.on('pageerror', err => pageErrors.push(err.message));
 
@@ -12362,18 +12290,6 @@ test('resolves group typing names from participant numbers, handles multi-typer 
     });
   }
   await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
-
-  // Failed POST /api/settings rolls back toggle state instead of drifting out of sync.
-  await page.route('**/api/settings', async (route) => {
-    if (route.request().method() === 'POST') {
-      await route.fulfill({ status: 500, body: 'settings save error' });
-      return;
-    }
-    await route.continue();
-  });
-  await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
-  await page.locator('#typing-indicators-btn').click();
-  await expect(page.locator('#typing-indicators-btn')).toHaveAttribute('aria-pressed', 'true');
   expect(pageErrors).toEqual([]);
 });
 
@@ -12431,6 +12347,74 @@ test('ignores expired and superseded delayed typing events over SSE', async ({ p
   });
   await expect(page.locator('#thread-typing-indicator')).toBeVisible();
   await expect(page.locator('#thread-typing-indicator')).toHaveCount(0, { timeout: 2500 });
+});
+
+test('keeps typing bubble started while an incoming message is loading', async ({ page, request }) => {
+  await openConversation(page, 'Sarah Chen');
+
+  let releaseMessagesFetch;
+  let notifyMessagesFetchStarted;
+  const messagesFetchStarted = new Promise(resolve => {
+    notifyMessagesFetchStarted = resolve;
+  });
+  let intercepted = false;
+
+  await page.route('**/api/conversations/*/messages*', async (route) => {
+    if (!intercepted) {
+      intercepted = true;
+      notifyMessagesFetchStarted();
+      await new Promise(resolve => {
+        releaseMessagesFetch = resolve;
+      });
+    }
+    await route.continue();
+  });
+
+  const now = Date.now();
+  const inbound = `Incoming before newer typing ${now}`;
+  await request.post('/_e2e/messages', {
+    data: {
+      body: inbound,
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      timestamp_ms: now - 500,
+    },
+  });
+
+  await messagesFetchStarted;
+
+  // Contact starts typing a follow-up message while the thread messages fetch is still in flight.
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: true,
+      timestamp: now + 500,
+      expires_at: now + 10_000,
+    },
+  });
+
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+
+  // Finishing the thread fetch for the older incoming message must not clear the newer typing bubble.
+  releaseMessagesFetch();
+  await expect(page.locator('#messages-area .msg').filter({ hasText: inbound })).toBeVisible();
+  await expect(page.locator('#thread-typing-indicator')).toBeVisible();
+  await expect(page.locator('#chat-header-status')).toHaveText('Typing...');
+
+  await request.post('/_e2e/typing', {
+    data: {
+      conversation_id: 'conv1',
+      sender_name: 'Sarah Chen',
+      sender_number: '+14155550105',
+      typing: false,
+      timestamp: now + 1000,
+    },
+  });
+  await expect(page.locator('#thread-typing-indicator')).toHaveCount(0);
 });
 
 test('edits previous outgoing message with ArrowUp on supported platforms and cancels with Escape', async ({ page, request }) => {

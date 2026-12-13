@@ -188,10 +188,6 @@ var sendPresence = func(cli *whatsmeow.Client, ctx context.Context, state watype
 	return cli.SendPresence(ctx, state)
 }
 
-var sendChatPresence = func(cli *whatsmeow.Client, ctx context.Context, jid watypes.JID, state watypes.ChatPresence, media watypes.ChatPresenceMedia) error {
-	return cli.SendChatPresence(ctx, jid, state, media)
-}
-
 var markReadMessages = func(cli *whatsmeow.Client, ctx context.Context, ids []watypes.MessageID, timestamp time.Time, chat, sender watypes.JID, receiptTypeExtra ...watypes.ReceiptType) error {
 	return cli.MarkRead(ctx, ids, timestamp, chat, sender, receiptTypeExtra...)
 }
@@ -339,7 +335,6 @@ type Callbacks struct {
 	OnMessagesChange      func(string)
 	OnConnectionError     func(error)
 	OnStatusChange        func()
-	OnAccountReset        func()
 	OnTypingChange        func(conversationID, senderName, senderNumber string, typing bool)
 	OnTypingState         func(conversationID, senderName, senderNumber string, typing bool, media string)
 }
@@ -1473,7 +1468,6 @@ func (b *Bridge) Unpair() error {
 	b.mu.Unlock()
 	waitGroupSyncTasks(rem)
 	b.emitStatusChange()
-	b.emitAccountReset()
 	if err != nil {
 		return fmt.Errorf("reset WhatsApp bridge: %w", err)
 	}
@@ -2878,16 +2872,12 @@ func (b *Bridge) applyEvent(raw any) bool {
 		b.handleDisconnected("")
 	case *waevents.LoggedOut:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
-		b.emitAccountReset()
 	case *waevents.StreamReplaced:
 		b.handleDisconnected("stream replaced")
 	case *waevents.ClientOutdated:
 		b.handleDisconnected("client outdated")
 	case *waevents.ConnectFailure:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
-		if evt != nil && evt.Reason.IsLoggedOut() {
-			b.emitAccountReset()
-		}
 	case *waevents.TemporaryBan:
 		b.handleDisconnected(evt.PermanentDisconnectDescription())
 	case *waevents.ManualLoginReconnect:
@@ -3021,7 +3011,6 @@ func (b *Bridge) handlePairSuccess(_ *waevents.PairSuccess) {
 	b.qr = QRSnapshot{}
 	b.mu.Unlock()
 	b.emitStatusChange()
-	b.emitAccountReset()
 }
 
 func (b *Bridge) handlePairError(err error) {
@@ -3452,47 +3441,6 @@ func (b *Bridge) handleChatPresence(evt *waevents.ChatPresence) {
 		return
 	}
 	b.callbacks.OnTypingChange(conversationID, senderName, senderNumber, typing)
-}
-
-type typingSkipError struct {
-	reason string
-}
-
-func (e typingSkipError) Error() string {
-	return fmt.Sprintf("whatsapp typing skipped (%s)", e.reason)
-}
-
-func (e typingSkipError) TypingSkipReason() string {
-	return e.reason
-}
-
-// SendTyping sends an outbound WhatsApp composing/paused chat presence update.
-// Reports a typed skip error if the WhatsApp session is not currently connected.
-func (b *Bridge) SendTyping(ctx context.Context, conversationID string, typing bool) error {
-	if b == nil {
-		return typingSkipError{reason: "not_connected"}
-	}
-	chatJID, err := parseConversationJID(conversationID)
-	if err != nil {
-		return err
-	}
-	cli := b.currentSendClient()
-	if cli == nil {
-		return typingSkipError{reason: "not_connected"}
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	state := watypes.ChatPresencePaused
-	if typing {
-		state = watypes.ChatPresenceComposing
-	}
-	return sendChatPresence(cli, callCtx, chatJID, state, watypes.ChatPresenceMediaText)
 }
 
 func (b *Bridge) handleJoinedGroup(evt *waevents.JoinedGroup) {
@@ -6655,12 +6603,6 @@ func (b *Bridge) clearUnavailableRepairRequestsForSource(sourceID string) {
 func (b *Bridge) emitStatusChange() {
 	if b.callbacks.OnStatusChange != nil {
 		b.callbacks.OnStatusChange()
-	}
-}
-
-func (b *Bridge) emitAccountReset() {
-	if b.callbacks.OnAccountReset != nil {
-		b.callbacks.OnAccountReset()
 	}
 }
 

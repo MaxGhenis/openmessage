@@ -354,13 +354,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		},
 		mime: "image/png",
 	})
-	type e2eSentTyping struct {
-		Platform       string `json:"platform"`
-		ConversationID string `json:"conversation_id"`
-		Typing         bool   `json:"typing"`
-	}
-	var sentTypingMu sync.Mutex
-	var sentTyping []e2eSentTyping
 
 	base := web.APIHandlerWithOptions(store, nil, logger, nil, web.APIOptions{
 		Auth:      controlAuth,
@@ -371,17 +364,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		},
 		Events:       events,
 		IdentityName: "Max Ghenis",
-		SendTyping: func(_ context.Context, platform, conversationID string, typing bool) error {
-			sentTypingMu.Lock()
-			sentTyping = append(sentTyping, e2eSentTyping{
-				Platform:       platform,
-				ConversationID: conversationID,
-				Typing:         typing,
-			})
-			sentTypingMu.Unlock()
-			return nil
-		},
-		IsConnected: func() bool { return true },
+		IsConnected:  func() bool { return true },
 		FetchLinkPreview: func(ctx context.Context, rawURL string) (*web.LinkPreview, error) {
 			switch rawURL {
 			case "https://example.com/story":
@@ -557,7 +540,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		}
 		events.PublishMessages(v2ConversationID)
 		if !req.IsFromMe {
-			events.PublishTypingWithMedia(v2ConversationID, req.SenderName, req.SenderNumber, false, "")
+			events.PublishTypingState(v2ConversationID, req.SenderName, req.SenderNumber, false, "", req.TimestampMS, 0)
 		}
 		events.PublishConversations()
 		signalE2EChange()
@@ -604,26 +587,6 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			"draft_id": req.DraftID,
 			"success":  true,
 		})
-	})
-
-	mux.HandleFunc("/_e2e/sent-typing", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			sentTypingMu.Lock()
-			out := append([]e2eSentTyping(nil), sentTyping...)
-			sentTypingMu.Unlock()
-			if out == nil {
-				out = []e2eSentTyping{}
-			}
-			writeJSON(w, out)
-		case http.MethodDelete:
-			sentTypingMu.Lock()
-			sentTyping = nil
-			sentTypingMu.Unlock()
-			writeJSON(w, map[string]bool{"ok": true})
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
 	})
 
 	mux.HandleFunc("/_e2e/typing", func(w http.ResponseWriter, r *http.Request) {

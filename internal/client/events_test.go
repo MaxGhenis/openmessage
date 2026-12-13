@@ -570,53 +570,6 @@ func TestHandleTyping_ResolvesParticipantName(t *testing.T) {
 	}
 }
 
-func TestHandleConversation_ReportsRCSAndSIMMeta(t *testing.T) {
-	store, err := db.New(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	wantSIM := &gmproto.SIMPayload{Two: 1, SIMNumber: 1}
-	var gotConv string
-	var gotRCS bool
-	var gotSIM *gmproto.SIMPayload
-
-	handler := &EventHandler{
-		Store:  store,
-		Logger: zerolog.Nop(),
-		OnGoogleConversationMeta: func(conversationID string, isRCS bool, sim *gmproto.SIMPayload) {
-			gotConv = conversationID
-			gotRCS = isRCS
-			gotSIM = sim
-		},
-	}
-
-	handler.Handle(&gmproto.Conversation{
-		ConversationID: "c-rcs",
-		Name:           "Alice",
-		Type:           gmproto.ConversationType_RCS,
-		SendMode:       gmproto.ConversationSendMode_SEND_MODE_AUTO,
-		Participants: []*gmproto.Participant{{
-			IsMe:       true,
-			SimPayload: wantSIM,
-		}},
-	})
-	if gotConv != "c-rcs" || !gotRCS || gotSIM != wantSIM {
-		t.Fatalf("OnGoogleConversationMeta(RCS) = (%q, %v, %v), want (c-rcs, true, %v)", gotConv, gotRCS, gotSIM, wantSIM)
-	}
-
-	handler.Handle(&gmproto.Conversation{
-		ConversationID: "c-sms",
-		Name:           "Bob",
-		Type:           gmproto.ConversationType_SMS,
-		SendMode:       gmproto.ConversationSendMode_SEND_MODE_AUTO,
-	})
-	if gotConv != "c-sms" || gotRCS {
-		t.Fatalf("OnGoogleConversationMeta(SMS) = (%q, %v), want (c-sms, false)", gotConv, gotRCS)
-	}
-}
-
 func TestHandleMessage_RemovesAliasedAndUntaggedTmpPlaceholdersSafely(t *testing.T) {
 	store, err := db.New(":memory:")
 	if err != nil {

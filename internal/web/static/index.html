@@ -5798,42 +5798,6 @@ body::after {
 .typing-audio-bars span:nth-child(3) { animation-delay: 0.3s; height: 8px; }
 .typing-audio-bars span:nth-child(4) { animation-delay: 0.45s; height: 13px; }
 
-.platforms-setting-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-}
-.platforms-switch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  width: 44px;
-  height: 26px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: rgba(148, 163, 184, 0.22);
-  cursor: pointer;
-  flex: 0 0 auto;
-  padding: 2px;
-  transition: background 0.16s ease, border-color 0.16s ease;
-}
-.platforms-switch.active {
-  background: var(--accent);
-  border-color: var(--accent-strong);
-}
-.platforms-switch-knob {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: #fff;
-  transition: transform 0.16s ease;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-}
-.platforms-switch.active .platforms-switch-knob {
-  transform: translateX(18px);
-}
-
 @keyframes typing-dot-bounce {
   0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
   30% { transform: translateY(-4px); opacity: 1; }
@@ -6481,9 +6445,6 @@ body::after {
             </div>
           </div>
         <div class="sidebar-actions">
-          <button class="new-msg-btn notif-btn active" id="typing-indicators-btn" type="button" title="Typing indicators enabled (click to turn off)" aria-label="Typing indicators enabled (click to turn off)" aria-pressed="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="12" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/></svg>
-          </button>
           <button class="new-msg-btn" id="contacts-btn" type="button" title="Contacts" aria-label="Contacts">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           </button>
@@ -6672,17 +6633,6 @@ body::after {
               </div>
               <div class="wa-helper" id="signal-history-note"></div>
               <div class="new-msg-error wa-error" id="signal-error"></div>
-            </div>
-            <div class="wa-section" id="platforms-privacy-section">
-              <div class="platforms-setting-row">
-                <div class="platform-card-copy">
-                  <div class="platform-card-title">Send typing indicators</div>
-                  <div class="platform-card-meta">Let contacts know while you are typing on RCS, WhatsApp, and Signal.</div>
-                </div>
-                <button type="button" class="platforms-switch active" id="platforms-typing-toggle" role="switch" aria-checked="true" aria-label="Send typing indicators">
-                  <span class="platforms-switch-knob"></span>
-                </button>
-              </div>
             </div>
           </div>
           <div class="platforms-support">
@@ -6901,8 +6851,6 @@ body::after {
   const KNOWN_MESSAGE_CACHE_LIMIT = 500;
   const NOTIFICATION_PREF_KEY = 'openmessage.notifications.enabled';
   const TYPING_IDLE_MS = 12000;
-  const OUTBOUND_TYPING_REFRESH_MS = 4000;
-  const OUTBOUND_TYPING_IDLE_MS = 5000;
   const URL_CONVERSATION_KEY = 'conversation';
   const URL_MATCH_REGEX = /(https?:\/\/(?:[a-z0-9]|\[[0-9a-f:.]+\])[^\s<>"]*|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?![a-z0-9_@-])(?::\d+)?(?:[/?#][^\s<>"]*)?)/ig;
   const NOTIFICATION_MODE_ALL = 'all';
@@ -6989,17 +6937,7 @@ body::after {
     v2Primary: null,
     whatsappGifSend: true,
     whatsappAnimatedWebP: false,
-    sendTypingIndicators: true,
-    canSendTyping: true,
     editCapabilities: { google: false, whatsapp: true, signal: true },
-  };
-  let $typingIndicatorsBtn = null;
-  let $platformsTypingToggle = null;
-  const outboundTypingState = {
-    convoId: '',
-    active: false,
-    lastSentAt: 0,
-    idleTimer: null,
   };
   const typingEntriesByConversation = new Map();
   const typingTimerByEntry = new Map();
@@ -7484,133 +7422,6 @@ body::after {
     }
   }
 
-  function isOutboundTypingEnabled() {
-    return state.canSendTyping !== false && state.sendTypingIndicators !== false;
-  }
-
-  function syncTypingIndicatorsToggleUI() {
-    const supported = state.canSendTyping !== false;
-    const enabled = supported && state.sendTypingIndicators !== false;
-    if (!$typingIndicatorsBtn) $typingIndicatorsBtn = document.getElementById('typing-indicators-btn');
-    if (!$platformsTypingToggle) $platformsTypingToggle = document.getElementById('platforms-typing-toggle');
-    if ($typingIndicatorsBtn) {
-      $typingIndicatorsBtn.style.display = supported ? '' : 'none';
-      $typingIndicatorsBtn.disabled = !supported;
-      $typingIndicatorsBtn.classList.toggle('active', enabled);
-      $typingIndicatorsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
-      const label = enabled
-        ? 'Typing indicators enabled (click to turn off)'
-        : 'Typing indicators disabled (click to turn on)';
-      $typingIndicatorsBtn.title = label;
-      $typingIndicatorsBtn.setAttribute('aria-label', label);
-    }
-    if ($platformsTypingToggle) {
-      $platformsTypingToggle.disabled = !supported;
-      $platformsTypingToggle.classList.toggle('active', enabled);
-      $platformsTypingToggle.setAttribute('aria-checked', enabled ? 'true' : 'false');
-    }
-  }
-
-  async function setSendTypingIndicatorsEnabled(nextEnabled) {
-    const prevEnabled = state.sendTypingIndicators;
-    const desired = !!nextEnabled;
-    if (!desired) {
-      stopOutboundTyping();
-    }
-    state.sendTypingIndicators = desired;
-    syncTypingIndicatorsToggleUI();
-    try {
-      const updated = await postJSON('/api/settings', { send_typing_indicators: desired });
-      if (updated && typeof updated.send_typing_indicators === 'boolean') {
-        state.sendTypingIndicators = updated.send_typing_indicators;
-      }
-    } catch (err) {
-      state.sendTypingIndicators = prevEnabled;
-      console.warn('Failed to update typing indicator setting:', err);
-    } finally {
-      syncTypingIndicatorsToggleUI();
-    }
-  }
-
-  function postOutboundTyping(conversationID, typing) {
-    if (!conversationID) return;
-    if (typing && !isOutboundTypingEnabled()) return;
-    fetch(API + '/api/typing', {
-      method: 'POST',
-      keepalive: true,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversation_id: conversationID, typing: !!typing }),
-    }).catch(() => {});
-  }
-
-  function stopOutboundTyping({ convoId = '' } = {}) {
-    if (outboundTypingState.idleTimer) {
-      clearTimeout(outboundTypingState.idleTimer);
-      outboundTypingState.idleTimer = null;
-    }
-    const targetId = convoId || outboundTypingState.convoId;
-    const wasActive = outboundTypingState.active && targetId && (!convoId || outboundTypingState.convoId === convoId);
-    if (!convoId || outboundTypingState.convoId === convoId) {
-      outboundTypingState.active = false;
-      outboundTypingState.convoId = '';
-      outboundTypingState.lastSentAt = 0;
-    }
-    if (wasActive && isOutboundTypingEnabled()) {
-      postOutboundTyping(targetId, false);
-    }
-  }
-
-  function handleComposeTypingActivity() {
-    if (!activeConvoId || !activeConversation) return;
-    if (typeof editingMsg !== 'undefined' && editingMsg) {
-      stopOutboundTyping({ convoId: activeConvoId });
-      return;
-    }
-    if (String(activeConversation.Tab || activeConversation.tab || '').toLowerCase() === TAB_ARCHIVE) {
-      stopOutboundTyping();
-      return;
-    }
-    if (!isOutboundTypingEnabled() || !conversationCanQueueOutbound(activeConversation)) {
-      stopOutboundTyping();
-      return;
-    }
-    const hasText = ($composeInput.value || '').trim().length > 0;
-    if (!hasText) {
-      stopOutboundTyping({ convoId: activeConvoId });
-      return;
-    }
-    if (outboundTypingState.convoId && outboundTypingState.convoId !== activeConvoId) {
-      stopOutboundTyping();
-    }
-    if (outboundTypingState.idleTimer) {
-      clearTimeout(outboundTypingState.idleTimer);
-    }
-    outboundTypingState.idleTimer = setTimeout(() => {
-      stopOutboundTyping({ convoId: activeConvoId });
-    }, OUTBOUND_TYPING_IDLE_MS);
-
-    const now = Date.now();
-    if (!outboundTypingState.active || outboundTypingState.convoId !== activeConvoId || (now - outboundTypingState.lastSentAt) >= OUTBOUND_TYPING_REFRESH_MS) {
-      outboundTypingState.convoId = activeConvoId;
-      outboundTypingState.active = true;
-      outboundTypingState.lastSentAt = now;
-      postOutboundTyping(activeConvoId, true);
-    }
-  }
-
-  function clearTypingForIncomingMessages(convoID, messages = []) {
-    if (!convoID || !messages || !messages.length) return;
-    if (!typingEntriesByConversation.has(convoID)) return;
-    const convo = conversationByID(convoID) || (activeConversation && activeConversation.ConversationID === convoID ? activeConversation : null);
-    for (const msg of messages) {
-      if (!msg || msg.IsFromMe || msg.is_from_me) continue;
-      if (convo && !convo.IsGroup) {
-        clearTypingState(convoID);
-        return;
-      }
-      clearTypingState(convoID, msg.SenderName || msg.sender_name || '', msg.SenderNumber || msg.sender_number || '');
-    }
-  }
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -13258,7 +13069,6 @@ body::after {
     if (isConversationSwitch) {
       const activeFullscreen = document.querySelector('.msg-image-fullscreen');
       if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
-      stopOutboundTyping({ convoId: previousConvoId });
       rememberEditedComposeText(previousConvoId);
     }
     activeConvoId = convo.ConversationID;
@@ -15171,13 +14981,7 @@ body::after {
         }
 
         const prevLatestIDs = new Set(lastLatestThreadMessages.map(messageIDString));
-        const newIncomingMessages = activeThreadHasCommitted
-          ? latestMsgs.filter(m => !prevLatestIDs.has(messageIDString(m)) && !(m.IsFromMe || m.is_from_me))
-          : [];
         const hasNewServerMessages = latestMsgs.some(m => !prevLatestIDs.has(messageIDString(m)));
-        if (newIncomingMessages.length) {
-          clearTypingForIncomingMessages(convoId, newIncomingMessages);
-        }
         const latestIDs = new Set(latestMsgs.map(messageIDString));
         const missingCandidates = pruneMissingLatestTempMessages(loadedMessages, latestMsgs).filter(m => {
           if (!isTemporaryOutgoingMessage(m)) return false;
@@ -15673,7 +15477,6 @@ body::after {
     const initialScheduleSessionID = scheduleCustomSessionID;
     const queuedItems = [];
     composeSendInFlight = true;
-    stopOutboundTyping({ convoId: sendConvoId });
     clearThreadFeedback();
     $composeInput.value = '';
     forgetComposeText(sendConvoId);
@@ -15922,7 +15725,6 @@ body::after {
       forgetComposeText(sendConvoId);
     }
     if (sameCompose) {
-      stopOutboundTyping({ convoId: sendConvoId });
       $composeInput.value = '';
       rememberComposeText(sendConvoId, '');
       if (scheduledFile) clearAttachment();
@@ -16247,7 +16049,6 @@ body::after {
   $composeInput.addEventListener('input', (e) => {
     if (!editingMsg) rememberActiveComposeText();
     autoResize();
-    handleComposeTypingActivity();
     if (composeEmojiPointerActive || insertingComposeEmoji) return;
     if (pendingHoverEmojiCloseTimer &&
         (e.inputType === 'insertFromComposition' || Date.now() <= hoverEmojiCommitInputGraceUntil)) {
@@ -16260,9 +16061,6 @@ body::after {
     if (!e.isComposing && e.inputType !== 'deleteCompositionText' && e.inputType !== 'insertCompositionText') {
       closeComposeEmojiPanel();
     }
-  });
-  $composeInput.addEventListener('blur', () => {
-    stopOutboundTyping({ convoId: activeConvoId });
   });
   async function startEditingLatestFromSearchTail() {
     if (!activeConvoId || !activeConversation || !conversationSupportsEdit(activeConversation)) {
@@ -17128,7 +16926,6 @@ body::after {
       const nextPos = start + emoji.length;
       if (!editingMsg) rememberActiveComposeText();
       autoResize();
-      handleComposeTypingActivity();
       $composeInput.focus();
       $composeInput.setSelectionRange(nextPos, nextPos);
     } finally {
@@ -17633,7 +17430,6 @@ body::after {
 	    clearThreadFeedback();
 	    gifSending = true;
 	    const initialScheduleSessionID = scheduleCustomSessionID;
-	    stopOutboundTyping({ convoId: sendConvoId });
 	    $composeInput.value = '';
 	    forgetComposeText(sendConvoId);
 	    clearReply();
@@ -19059,13 +18855,6 @@ body::after {
         whatsapp: whatsappCaps ? (whatsappCaps.edit_message !== false) : true,
         signal: signalCaps ? (signalCaps.edit_message !== false) : true,
       };
-      if (typeof status.send_typing_indicators === 'boolean') {
-        state.sendTypingIndicators = status.send_typing_indicators;
-      }
-      if (status.capabilities && status.capabilities.typing) {
-        state.canSendTyping = status.capabilities.typing.send !== false;
-      }
-      syncTypingIndicatorsToggleUI();
       const capabilitiesChanged = state.whatsappGifSend !== nextWhatsAppGifSend
         || state.whatsappAnimatedWebP !== nextWhatsAppAnimatedWebP
         || state.editCapabilities.google !== nextEditCaps.google
@@ -19651,7 +19440,6 @@ body::after {
       clearAttachment();
     }
     closeComposePopovers();
-    stopOutboundTyping({ convoId: activeConvoId });
     editingMsg = msg;
     $editPreviewText.textContent = String(msg.Body || '').substring(0, 80);
     $editIndicator.classList.add('show');
@@ -20747,7 +20535,6 @@ body::after {
     const activeFullscreen = document.querySelector('.msg-image-fullscreen');
     if (activeFullscreen) closeFullscreenOverlay(activeFullscreen, { restoreFocus: false });
     const previousConvoId = activeConvoId;
-    stopOutboundTyping({ convoId: previousConvoId });
     rememberEditedComposeText(previousConvoId);
     for (const [id, entry] of settlingQueuedSends.entries()) {
       if (!entry || !entry.item || entry.item.conversation_id === previousConvoId) {
@@ -21415,21 +21202,6 @@ body::after {
   // ─── Init ───
   registerServiceWorker();
   syncNotificationButton();
-  $typingIndicatorsBtn = document.getElementById('typing-indicators-btn');
-  $platformsTypingToggle = document.getElementById('platforms-typing-toggle');
-  if ($typingIndicatorsBtn) {
-    $typingIndicatorsBtn.addEventListener('click', () => {
-      setSendTypingIndicatorsEnabled(!isOutboundTypingEnabled());
-    });
-  }
-  if ($platformsTypingToggle) {
-    $platformsTypingToggle.addEventListener('click', () => {
-      setSendTypingIndicatorsEnabled(!isOutboundTypingEnabled());
-    });
-  }
-  window.addEventListener('pagehide', () => stopOutboundTyping());
-  window.addEventListener('beforeunload', () => stopOutboundTyping());
-  syncTypingIndicatorsToggleUI();
   refreshNativeNotificationState()
     .then(() => syncNotificationButton())
     .catch(err => console.error('Failed to initialize native notifications:', err));

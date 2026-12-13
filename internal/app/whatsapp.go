@@ -26,9 +26,6 @@ func (a *App) ensureWhatsApp() (*whatsapplive.Bridge, error) {
 				a.OnWhatsAppStatusChange()
 			}
 		},
-		OnAccountReset: func() {
-			a.emitPlatformReset("whatsapp")
-		},
 		OnTypingState: a.emitTypingState,
 	})
 	if err != nil {

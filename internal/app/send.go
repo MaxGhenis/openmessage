@@ -116,12 +116,10 @@ func GoogleSendRejectedMessage(status string, phoneResponding bool) string {
 
 func normalizeConversationPlatform(platform string) string {
 	switch strings.ToLower(strings.TrimSpace(platform)) {
-	case "", "sms", "google", "google_messages", "rcs":
+	case "", "sms":
 		return "sms"
-	case "whatsapp", "whatsmeow":
-		return "whatsapp"
-	case "signal", "signal_cli":
-		return "signal"
+	case "whatsapp", "signal":
+		return strings.ToLower(strings.TrimSpace(platform))
 	default:
 		return strings.ToLower(strings.TrimSpace(platform))
 	}

@@ -152,10 +152,6 @@ type App struct {
 	OnTypingState          func(conversationID, senderName, senderNumber string, typing bool, media string)
 	OnWhatsAppStatusChange func()
 	OnSignalStatusChange   func()
-	platformResetMu        sync.Mutex
-	platformResetHooks     []func(string)
-	googleClientVersion    atomic.Uint64
-	googleTyping           googleTypingCache
 
 	// gmClient is used by backfill methods. If nil, it's derived from Client.GM.
 	// Set this field directly in tests to inject a mock.
@@ -615,9 +611,8 @@ func (a *App) GetClient() *client.Client {
 
 func (a *App) setClient(cli *client.Client) {
 	a.clientMu.Lock()
+	defer a.clientMu.Unlock()
 	a.Client = cli
-	a.bumpGoogleTypingGenerationLocked()
-	a.clientMu.Unlock()
 }
 
 func (a *App) LoadAndConnect() error {
@@ -650,7 +645,6 @@ func (a *App) LoadAndConnect() error {
 			a.emitMessagesChange(conversationID)
 		},
 		OnTypingChange:           a.emitLegacyTypingChange,
-		OnGoogleConversationMeta: a.SetGoogleConversationMeta,
 		OnGoogleAvatarCandidates: a.QueueGoogleAvatarCandidates,
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
@@ -984,30 +978,6 @@ func (a *App) emitMessagesChange(conversationID string) {
 func (a *App) emitStatusChange(connected bool) {
 	if a.OnStatusChange != nil {
 		a.OnStatusChange(connected)
-	}
-}
-
-// AddPlatformResetHook registers a callback invoked when a live bridge unpairs,
-// logs out remotely, or pairs a new account.
-func (a *App) AddPlatformResetHook(fn func(string)) {
-	if a == nil || fn == nil {
-		return
-	}
-	a.platformResetMu.Lock()
-	a.platformResetHooks = append(a.platformResetHooks, fn)
-	a.platformResetMu.Unlock()
-}
-
-func (a *App) emitPlatformReset(platform string) {
-	if a == nil {
-		return
-	}
-	a.platformResetMu.Lock()
-	hooks := make([]func(string), len(a.platformResetHooks))
-	copy(hooks, a.platformResetHooks)
-	a.platformResetMu.Unlock()
-	for _, fn := range hooks {
-		fn(platform)
 	}
 }
 

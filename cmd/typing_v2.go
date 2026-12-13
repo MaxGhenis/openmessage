@@ -216,6 +216,23 @@ func publishV2TypingEphemeralWithClock(
 	publish(conv.ConversationID, senderName, senderNumber, typing.Typing, typing.Media, occurredAt.UnixMilli(), expiresAtMS)
 }
 
+func publishV2IncomingTypingStop(
+	publish typingStatePublisher,
+	conversationID string,
+	senderName string,
+	senderNumber string,
+	receivedAt time.Time,
+) {
+	if publish == nil || strings.TrimSpace(conversationID) == "" {
+		return
+	}
+	var timestampMS int64
+	if !receivedAt.IsZero() {
+		timestampMS = receivedAt.UnixMilli()
+	}
+	publish(conversationID, senderName, senderNumber, false, "", timestampMS, 0)
+}
+
 func v2TypingAccountPlatform(bridgeKey string) string {
 	switch strings.ToLower(strings.TrimSpace(bridgeKey)) {
 	case "signal", "signal_cli":

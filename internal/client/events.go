@@ -42,7 +42,6 @@ type EventHandler struct {
 	OnMessagesChange         func(string)
 	OnRealtimeGapRecovered   func(string)
 	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleConversationMeta func(conversationID string, isRCS bool, sim *gmproto.SIMPayload)
 	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
 	OnPhoneRespondingChange  func(bool)
 
@@ -321,10 +320,6 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")
 		return false
 	}
-	if h.OnGoogleConversationMeta != nil && strings.TrimSpace(dbConv.ConversationID) != "" {
-		_, sim := ExtractSIMAndParticipant(conv)
-		h.OnGoogleConversationMeta(dbConv.ConversationID, IsRCSConversation(conv), sim)
-	}
 	if h.OnGoogleAvatarCandidates != nil && len(avatarCandidates) > 0 {
 		h.OnGoogleAvatarCandidates(avatarCandidates)
 	}
@@ -387,45 +382,6 @@ func (h *EventHandler) typingParticipantInfo(conversationID, senderNumber string
 		return strings.TrimSpace(conv.Name), false
 	}
 	return "", false
-}
-
-// IsRCSConversation reports whether a Google Messages conversation currently
-// routes over RCS rather than falling back to SMS/MMS.
-func IsRCSConversation(conv *gmproto.Conversation) bool {
-	if conv == nil {
-		return false
-	}
-	return conv.GetType() == gmproto.ConversationType_RCS &&
-		conv.GetSendMode() == gmproto.ConversationSendMode_SEND_MODE_AUTO
-}
-
-// ExtractSIMAndParticipant finds the current user's participant ID and SIM
-// payload from a Google conversation, falling back to the conversation's SIM card.
-func ExtractSIMAndParticipant(conv *gmproto.Conversation) (participantID string, sim *gmproto.SIMPayload) {
-	if conv == nil {
-		return "", nil
-	}
-	for _, p := range conv.GetParticipants() {
-		if p.GetIsMe() {
-			if id := p.GetID(); id != nil {
-				participantID = id.GetNumber()
-			}
-			sim = p.GetSimPayload()
-			break
-		}
-	}
-	if sim == nil {
-		if sc := conv.GetSimCard(); sc != nil {
-			sim = sc.GetSIMData().GetSIMPayload()
-		}
-	}
-	return participantID, sim
-}
-
-// ExtractConversationSIM extracts the SIMPayload for a Google conversation.
-func ExtractConversationSIM(conv *gmproto.Conversation) *gmproto.SIMPayload {
-	_, sim := ExtractSIMAndParticipant(conv)
-	return sim
 }
 
 func messageNeedsPendingMediaRefresh(msg *gmproto.Message, dbMsg *db.Message) bool {

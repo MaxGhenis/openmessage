@@ -306,11 +306,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 					}
 					typingPublisher.Enqueue(event)
 				},
-				OnIncomingProjected: func(conversationID, senderName, senderNumber string) {
-					if !v2Primary || strings.TrimSpace(conversationID) == "" {
+				OnIncomingProjected: func(conversationID, senderName, senderNumber string, receivedAt time.Time) {
+					if !v2Primary {
 						return
 					}
-					events.PublishTypingWithMedia(conversationID, senderName, senderNumber, false, "")
+					publishV2IncomingTypingStop(events.PublishTypingState, conversationID, senderName, senderNumber, receivedAt)
 				},
 			})
 			if err != nil {
@@ -834,13 +834,6 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				SendSignalReaction:                  a.SendSignalReaction,
 				SendWhatsAppMedia:                   a.SendWhatsAppMedia,
 				SendWhatsAppMediaContext:            a.SendWhatsAppMediaContext,
-				SendTyping:                          a.SendTypingPlatform,
-				SendTypingTarget:                    a.SendTypingTarget,
-				ClearTypingTarget:                   a.ClearTypingTarget,
-				PendingTypingTargets:                a.PendingTypingTargets,
-				DeferPendingTypingClears:            a.DeferPendingTypingClears,
-				SignalTypingStartGeneration:         a.SignalTypingStartGeneration,
-				SubscribeTypingPlatformReset:        a.AddPlatformResetHook,
 				WhatsAppGIFTranscoderReady:          whatsapplive.HasGIFTranscoder,
 				WhatsAppAnimatedWebPTranscoderReady: whatsapplive.HasAnimatedWebPTranscoder,
 				WhatsAppAvatar:                      a.WhatsAppAvatar,
