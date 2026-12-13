@@ -2453,10 +2453,12 @@ test('retries an image whose first loads answer 503 until it loads', async ({ pa
     },
   });
 
+  // Wait for the last load by its address. The image counts as visible while any
+  // load is running, and the app waits 2 s and then 4 s before it loads again.
   const image = thread.message.locator('img');
-  await expect(image).toBeVisible({ timeout: 20_000 });
+  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/, { timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
-  await expect(image).toHaveAttribute('src', /[?&]retry=2(&|$)/);
+  await expect(image).toBeVisible();
   expect(thread.requests.map(request => request.method)).toEqual(['GET', 'HEAD', 'GET', 'HEAD', 'GET']);
 });
 
@@ -2714,9 +2716,9 @@ test('retries a video whose first loads answer 503 until it loads', async ({ pag
   });
 
   const video = thread.message.locator('video');
-  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/, { timeout: 20_000 });
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
-  await expect(video).toHaveAttribute('src', /[?&]retry=1(&|$)/);
+  await expect(video).toBeVisible();
   const headRequests = thread.requests.filter(request => request.method === 'HEAD');
   expect(headRequests).toHaveLength(1);
   expect(new URL(headRequests[0].url).searchParams.has('retry')).toBe(false);
