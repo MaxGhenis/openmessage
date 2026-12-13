@@ -2375,10 +2375,14 @@ async function refreshOpenThread(page) {
 // routeSarahThread answers every read of Sarah Chen's thread with handler. The
 // app opens a conversation by itself after a page load, and that can be Sarah's
 // or one a background refresh is reading, so the test leaves it first. Only
-// openConversation then loads the thread, and it loads it once.
+// openConversation then loads the thread, and it loads it once. The sidebar
+// already has the ID, so looking it up costs the test no read of its own.
 async function routeSarahThread(page, handler) {
   await openConversation(page, 'Marcus Johnson');
-  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  const sarahConversationID = await page.locator('#conversation-list .convo-name')
+    .getByText('Sarah Chen', { exact: true })
+    .first()
+    .evaluate(name => name.closest('.convo-item').dataset.id);
   await page.route(new RegExp(`/api/conversations/${sarahConversationID}/messages`), handler);
 }
 
@@ -4269,13 +4273,15 @@ test('marks an attachment this app has no copy of as unavailable instead of link
 // installControlledEventStream gives the page a healthy event stream that carries
 // only what the test emits, so the app refetches when the test says so and never
 // because the server published something. The app also refetches when the browser
-// comes back online, so the page never hears about that either. It takes effect on
-// the next page load.
+// comes back online, so the page never hears about that either. And it replaces a
+// stream it last heard from 45 s ago by the clock, so the page gets a clock that
+// never jumps. It takes effect on the next page load.
 async function installControlledEventStream(page) {
   await page.addInitScript(() => {
     for (const type of ['online', 'offline']) {
       window.addEventListener(type, event => event.stopImmediatePropagation());
     }
+    Date.now = () => Math.floor(performance.timeOrigin + performance.now());
     window.__mockSSEConnections = 0;
     window.__mockSSEOpened = false;
     class HealthyMockEventSource {
