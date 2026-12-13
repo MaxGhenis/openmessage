@@ -1964,8 +1964,13 @@ async function reactToLastReceivedMessage(page) {
   const message = page.locator(`#messages-area .msg[data-msg-id="${messageID}"]`);
   const answered = page.waitForResponse(response =>
     response.request().method() === 'POST' && /\/api\/react(\?|$)/.test(response.url()));
-  await message.hover();
-  await message.locator('.action-react').click();
+  // A row shows its buttons only under the pointer. The thread follows its newest
+  // message until the user scrolls, and Playwright's own scroll doesn't count, so
+  // a late render can move this row away after the hover. Then hover it again.
+  await expect(async () => {
+    await message.hover();
+    await message.locator('.action-react').click({ timeout: 1_000 });
+  }).toPass();
   const emoji = (await message.locator('.emoji-picker button').first().textContent()).trim();
   await message.locator('.emoji-picker button').first().click();
   return { message, emoji, response: await answered };
