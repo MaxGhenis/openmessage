@@ -189,7 +189,25 @@ func (s *e2eReactionScript) next() *bridge.OpError {
 	return &failure
 }
 
+type e2eStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *e2eStatusWriter) WriteHeader(status int) {
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
 func (s *e2eServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/_e2e/") {
+		sw := &e2eStatusWriter{ResponseWriter: w, status: 200}
+		s.handler.ServeHTTP(sw, r)
+		if sw.status >= 400 {
+			fmt.Fprintf(os.Stderr, "E2EDBG E2E-ROUTE-FAILED %d %s\n", sw.status, r.URL.Path)
+		}
+		return
+	}
 	s.handler.ServeHTTP(w, r)
 }
 
