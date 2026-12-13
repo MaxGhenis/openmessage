@@ -1163,9 +1163,18 @@ func seedSyntheticConversation(store *db.Store, convo *db.Conversation, msgs []*
 }
 
 func upsertSyntheticMessage(store *db.Store, conversationID, body string, timestampMS int64, isFromMe, mentionsMe bool, senderName, senderNumber, status string, id int64) (*db.Message, error) {
-	platform := "sms"
-	if conv, err := store.GetConversation(conversationID); err == nil && conv != nil && conv.SourcePlatform != "" {
-		platform = conv.SourcePlatform
+	// Refuse an unknown conversation before writing anything. The v2 import would
+	// fail on it later, after the legacy store had already gained a stray row.
+	conv, err := store.GetConversation(conversationID)
+	if err != nil {
+		return nil, fmt.Errorf("get synthetic conversation %q: %w", conversationID, err)
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("synthetic conversation %q not found", conversationID)
+	}
+	platform := conv.SourcePlatform
+	if platform == "" {
+		platform = "sms"
 	}
 	if strings.TrimSpace(status) == "" {
 		status = syntheticStatus(isFromMe)
@@ -1192,15 +1201,6 @@ func upsertSyntheticMessage(store *db.Store, conversationID, body string, timest
 		return nil, err
 	}
 
-	conv, err := store.GetConversation(conversationID)
-	if err != nil {
-		conv = &db.Conversation{
-			ConversationID: conversationID,
-			Name:           senderName,
-			Participants:   "[]",
-			SourcePlatform: platform,
-		}
-	}
 	conv.LastMessageTS = timestampMS
 	if !isFromMe {
 		conv.UnreadCount++

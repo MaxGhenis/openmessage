@@ -111,22 +111,7 @@ async function installFakeNotifications(page) {
   });
 }
 
-const e2eDebugLog = [];
-test.afterEach(async ({}, testInfo) => {
-  if (testInfo.status !== testInfo.expectedStatus) {
-    console.log(`E2EDBG FAILED ${testInfo.title}\n${e2eDebugLog.slice(-160).join('\n')}\nE2EDBG END`);
-  }
-});
-
 test.beforeEach(async ({ page, request }, testInfo) => {
-  e2eDebugLog.length = 0;
-  const note = text => e2eDebugLog.push(`E2EDBG ${Date.now()} ${text}`);
-  note(`test ${testInfo.title}`);
-  page.on('console', msg => { if (msg.text().startsWith('E2EDBG')) note(msg.text().slice(7, 400)); });
-  page.on('request', req => {
-    const url = new URL(req.url());
-    if (url.pathname.startsWith('/api/')) note(`${req.method()} ${url.pathname.slice(-60)}${url.search.slice(0, 60)}`);
-  });
   test.fixme(
     primaryRegressionSpecs.has(testInfo.title),
     'PRIMARY REGRESSION: the v2-primary product does not currently preserve this user-facing contract',
@@ -2377,14 +2362,24 @@ async function refreshOpenThread(page) {
   await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh());
 }
 
-// lateImageThread adds one incoming image message to every newest-page thread
-// read, with whatever media_version the test sets, so a test controls both
+// routeSarahThread answers every read of Sarah Chen's thread with handler. The
+// app opens a conversation by itself after a page load, and that can be Sarah's
+// or one a background refresh is reading, so the test leaves it first. Only
+// openConversation then loads the thread, and it loads it once.
+async function routeSarahThread(page, handler) {
+  await openConversation(page, 'Marcus Johnson');
+  const sarahConversationID = await conversationIDNamed(page, 'Sarah Chen');
+  await page.route(new RegExp(`/api/conversations/${sarahConversationID}/messages`), handler);
+}
+
+// lateImageThread adds one incoming image message to every newest-page read of
+// Sarah Chen's thread, with whatever media_version the test sets, so a test controls both
 // what the UI renders from and what /api/media answers for it. A text message
 // beside it carries state.neighbourBody, which a test changes to make the
 // thread render again without touching the image's own node.
 async function lateImageThread(page, state) {
   const timestampMS = Date.now();
-  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+  await routeSarahThread(page, async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -2513,8 +2508,9 @@ test('loads a failed image again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Image unavailable');
 
   state.version = 'fedcba987654';
+  await refreshOpenThread(page);
   const image = thread.message.locator('img');
-  await expect(image).toBeVisible({ timeout: 20_000 });
+  await expect(image).toBeVisible();
   await expect(image).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
@@ -2542,7 +2538,7 @@ function parseByteRange(rangeHeader, totalLength) {
 
 async function lateVideoThread(page, state) {
   const timestampMS = Date.now();
-  await page.route(/\/api\/conversations\/[^/]+\/messages/, async route => {
+  await routeSarahThread(page, async route => {
     const url = new URL(route.request().url());
     const response = await route.fetch();
     const messages = await response.json();
@@ -2756,8 +2752,9 @@ test('loads a failed video again when its media_version changes', async ({ page 
   await expect(thread.message.locator('.msg-media-loading.is-error')).toContainText('Video unavailable');
 
   state.version = 'fedcba987654';
+  await refreshOpenThread(page);
   const video = thread.message.locator('video');
-  await expect(video).toBeVisible({ timeout: 20_000 });
+  await expect(video).toBeVisible();
   await expect(video).toHaveAttribute('src', /[?&]v=fedcba987654(&|$)/);
   await expect(thread.message.locator('.msg-media-loading')).toHaveCount(0);
 });
@@ -3289,22 +3286,29 @@ test('renders read receipts for read messages', async ({ page, request }) => {
 
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
+  await expect(page.locator('#messages-area .msg')).toHaveCount(100);
 
-  const targetMessage = page.locator('#messages-area .msg').filter({ hasText: 'Paged message 150' }).first();
-  await expect(targetMessage).toContainText('Paged message 150');
-  await expect(targetMessage.locator('.reaction-pill')).toHaveCount(0);
-
-  const targetMessageID = await targetMessage.getAttribute('data-msg-id');
-  await page.evaluate((messageID) => {
-    if (!window.__openMessageTestHooks.updateLoadedMessage(messageID, {
+  // The reaction exists only in this page, and any refresh of the open thread
+  // replaces the loaded messages with the server's. Update, render and read the
+  // row in one page task, so no refresh can run in between. The target is the
+  // oldest rendered row: the former render signature read only the newest 25.
+  const { before, after } = await page.evaluate(() => {
+    const hooks = window.__openMessageTestHooks;
+    const oldestRow = () => document.querySelector('#messages-area .msg');
+    const pillText = () => oldestRow().querySelector('.reaction-pill')?.textContent ?? null;
+    const messageID = oldestRow().dataset.msgId;
+    const before = pillText();
+    if (!hooks.updateLoadedMessage(messageID, {
       Reactions: JSON.stringify([{ emoji: '🔥', count: 1 }]),
     })) {
       throw new Error(`${messageID} not found in loadedMessages`);
     }
-    window.__openMessageTestHooks.renderLoadedMessages();
-  }, targetMessageID);
+    hooks.renderLoadedMessages();
+    return { before, after: pillText() };
+  });
 
-  await expect(targetMessage.locator('.reaction-pill')).toContainText('🔥');
+  expect(before).toBeNull();
+  expect(after).toBe('🔥');
 });
 
 test('ignores stale avatar fetches when reusing an avatar node', async ({ page }) => {
@@ -8362,6 +8366,17 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
       status: 'sent',
     },
   });
+  // Earlier tests send to this thread too, and WhatsApp lets you edit a text for
+  // 15 minutes. Leave those out, so the expired text is the newest one of mine.
+  const threadReads = /\/api\/conversations\/[^/]+\/messages\?/;
+  await page.route(threadReads, async route => {
+    const response = await route.fetch();
+    const messages = await response.json();
+    await route.fulfill({
+      response,
+      json: messages.filter(m => !m.IsFromMe || Date.now() - m.TimestampMS > 15 * 60 * 1000),
+    });
+  });
   const waRow = page.locator('#conversation-list > .convo-item').filter({
     has: page.locator('.convo-name').getByText('Jordan Rivera', { exact: true }),
   }).filter({ hasText: 'WhatsApp' }).first();
@@ -8374,6 +8389,8 @@ test('supports ArrowUp edit on Signal and leaves unsupported platforms and expir
   await compose.press('ArrowUp');
   await expect(page.locator('#edit-indicator')).not.toHaveClass(/show/);
   await expect(compose).toHaveValue('');
+
+  await page.unroute(threadReads);
 
   // 3. Signal: recent outgoing message is editable via ArrowUp.
   const sigOrig = `Signal typo ${Date.now()}`;
@@ -8576,14 +8593,7 @@ test('prunes pre-upgrade bare V2 OUTGOING_SENDING placeholders when removed on l
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(1);
 
   phase = 'after_repair';
-  await request.post('/_e2e/messages', {
-    data: {
-      body: `Trigger SSE poll ${Date.now()}`,
-      conversation_id: sarahConversationID,
-      sender_name: 'Sarah Chen',
-      sender_number: '+14155551234',
-    },
-  });
+  await triggerConversationMessagesSSE(request, 'conv1', 'Sarah Chen', '+14155551234', Date.now());
 
   await expect(page.locator('#messages-area .msg[data-msg-id="canon-v2-e2e-replaced"]')).toHaveCount(1);
   await expect(page.locator(`#messages-area .msg[data-msg-id="${bareID}"]`)).toHaveCount(0);
@@ -9013,14 +9023,16 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
     releaseOlder404 = resolve;
   });
 
-  // The drafts hold is keyed to which latest page the app has been served, not
-  // to a request count. A `messages` event with no conversation ID, or a stream
-  // reconnect, can start another latest refresh of the open thread with its own
-  // /api/drafts fetch, so a count from the open is not a stable way to find
-  // Refresh 1. draftsFetchCount is kept for the error.
+  // The server can make the app refetch the open thread at any moment, as often
+  // as it likes, so this gate counts no requests from the open and waits for no
+  // quiet. A refresh asks for a latest page, then for drafts, then commits. Its
+  // page request is given the phase it arrives in. To change phase, the test
+  // parks new page requests and waits until every refresh that already has a
+  // phase has asked for drafts or can no longer do so. So whenever a drafts
+  // fetch arrives, `phase` is the phase of the page its refresh was served.
   let draftsFetchCount = 0;
-  let lastInitialPageAt = 0;
   let heldDraftsCount = 0;
+  let initialPagesServed = 0;
   let refresh1PagesServed = 0;
   let refresh2PagesServed = 0;
   let markAbortedDraftsStarted;
@@ -9033,8 +9045,23 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
   });
 
   let phase = 'initial';
+  let latestPagesParked = null;
+  const switchPhase = async (nextPhase, everyServedRefreshIsPastDrafts) => {
+    let unpark;
+    latestPagesParked = new Promise(resolve => {
+      unpark = resolve;
+    });
+    try {
+      await everyServedRefreshIsPastDrafts();
+      phase = nextPhase;
+    } finally {
+      latestPagesParked = null;
+      unpark();
+    }
+  };
+  const initialPageMarker = pageNumber => `Initial page ${pageNumber} marker`;
   const gateState = () => `phase=${phase}, drafts fetches=${draftsFetchCount}, held=${heldDraftsCount}, `
-    + `refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
+    + `initial pages=${initialPagesServed}, refresh 1 pages=${refresh1PagesServed}, refresh 2 pages=${refresh2PagesServed}`;
 
   try {
     await useLegacyPrimaryMode(page);
@@ -9045,11 +9072,10 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       async route => {
         try {
           draftsFetchCount += 1;
-          // Hold every drafts fetch made after a Refresh 1 page (which still
-          // lists olderDeletedID) was served and before a Refresh 2 page was.
-          // Each comes from Refresh 1 or another refresh older than Refresh 2,
-          // so none may commit before Refresh 2 does.
-          if (refresh1PagesServed > 0 && refresh2PagesServed === 0) {
+          // In this phase every drafts fetch comes from a refresh that was served
+          // a Refresh 1 page, which still lists olderDeletedID. Hold them all, so
+          // none commits before Refresh 2 does.
+          if (phase === 'refresh1_seen_then_aborted') {
             heldDraftsCount += 1;
             markAbortedDraftsStarted();
             await abortedDraftsReleased;
@@ -9098,14 +9124,21 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [olderPlaceholder, ...list.slice(0, 99)] };
       }
+      while (latestPagesParked) await latestPagesParked;
+      // Take the phase before the fetch, so refreshes get phases in the order
+      // they started and Refresh 2 is newer than every refresh held at drafts.
+      const pagePhase = phase;
+      if (pagePhase === 'initial') initialPagesServed += 1;
+      if (pagePhase === 'refresh1_seen_then_aborted') refresh1PagesServed += 1;
+      if (pagePhase === 'refresh2_committed') refresh2PagesServed += 1;
+      const initialPageNumber = initialPagesServed;
       const fetchURL = new URL(url.toString());
       fetchURL.searchParams.set('limit', '200');
       const response = await route.fetch({ url: fetchURL.toString() });
       const payload = await response.json();
       const list = (Array.isArray(payload) ? payload : (payload.messages || [])).filter(m => m.Body !== 'echo trigger');
       const topTS = Number(list[0]?.TimestampMS || Date.now()) + 500;
-      if (phase === 'refresh1_seen_then_aborted') {
-        refresh1PagesServed += 1;
+      if (pagePhase === 'refresh1_seen_then_aborted') {
         const staleSeen = syntheticOutgoingMessage({
           id: olderDeletedID,
           conversationID: pagedConversationID,
@@ -9122,8 +9155,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker1, staleSeen, ...list.slice(0, 98)] };
       }
-      if (phase === 'refresh2_committed') {
-        refresh2PagesServed += 1;
+      if (pagePhase === 'refresh2_committed') {
         const marker2 = syntheticOutgoingMessage({
           id: 'e2e-r5-committed-refresh-marker',
           conversationID: pagedConversationID,
@@ -9133,8 +9165,16 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
         });
         return { response, payload, messages: [marker2, ...list.slice(0, 99)] };
       }
-      lastInitialPageAt = Date.now();
-      return { response, payload, messages: list.slice(0, 100) };
+      // One row, whose body names the page, so the thread shows which initial
+      // page committed last.
+      const marker0 = syntheticOutgoingMessage({
+        id: 'e2e-r5-initial-page-marker',
+        conversationID: pagedConversationID,
+        timestampMS: topTS,
+        status: 'OUTGOING_DELIVERED',
+        body: initialPageMarker(initialPageNumber),
+      });
+      return { response, payload, messages: [marker0, ...list.slice(0, 99)] };
     }, { passThroughBefore: false });
 
     await openConversation(page, 'Paged Thread');
@@ -9149,21 +9189,29 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
       older404Started,
       () => `older pagination never sent the /messages-around probe for ${olderDeletedID} (${gateState()})`,
     );
-    // A refresh asks for drafts right after its page arrives. Let any refresh that
-    // already has an initial page do that, so the next drafts fetch after a
-    // Refresh 1 page can only come from a refresh that saw olderDeletedID.
-    await expect.poll(() => Date.now() - lastInitialPageAt).toBeGreaterThan(500);
+    // Once the newest initial page has committed, the app drops any older refresh
+    // that has not asked for drafts. New page requests are parked meanwhile, so
+    // the newest initial page is fixed and this ends however often the app refetches.
+    await switchPhase('refresh1_seen_then_aborted', () => expect(
+      page.locator('#messages-area'),
+      `the newest initial page never committed (${gateState()})`,
+    ).toContainText(initialPageMarker(initialPagesServed)));
 
     // Trigger Refresh 1 which briefly sees olderDeletedID, then stalls before commit at /api/drafts.
-    phase = 'refresh1_seen_then_aborted';
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 1000);
     await waitForRouteGate(
       abortedDraftsStarted,
       () => `Refresh 1 never reached /api/drafts after its latest page was served (${gateState()})`,
     );
 
+    // Nothing commits in this phase, so every refresh that was served a Refresh 1
+    // page does ask for drafts. Wait until all of them are held there.
+    await switchPhase('refresh2_committed', () => expect.poll(
+      () => refresh1PagesServed - heldDraftsCount,
+      { message: 'Refresh 1 pages whose refresh is not yet held at /api/drafts' },
+    ).toBe(0));
+
     // Supersede Refresh 1 with Refresh 2 (without olderDeletedID) which commits cleanly.
-    phase = 'refresh2_committed';
     await triggerConversationMessagesSSE(request, 'conv-paged', 'Pat Page', '+15550001111', Date.now() + 2000);
     await expect(page.locator('#messages-area')).toContainText('Committed refresh 2 marker');
 

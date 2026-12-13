@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"time"
 
@@ -128,9 +127,6 @@ func waitForPrimaryNotifierChange(
 
 	for {
 		chosen, _, _ := reflect.Select(cases)
-		if chosen != 1 {
-			fmt.Fprintf(os.Stderr, "E2EDBG %d notifier source=%d\n", time.Now().UnixMilli(), chosen-2)
-		}
 		switch chosen {
 		case 0:
 			return ctx.Err()
@@ -140,7 +136,6 @@ func waitForPrimaryNotifierChange(
 				return err
 			}
 			if primaryNotifierRevisionsMoved(current, published) {
-				fmt.Fprintf(os.Stderr, "E2EDBG %d notifier tick moved %v -> %v\n", time.Now().UnixMilli(), published, current)
 				return nil
 			}
 		default:
