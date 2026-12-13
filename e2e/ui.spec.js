@@ -3263,13 +3263,14 @@ test('keeps a confirmed reaction pill on an older message across polls past the 
 
   // Sweep well past the 10s grace window and trigger a latest-100 poll: olderID is
   // outside the latest 100 rows, so the confirmed pill must stay visible.
-  const pollResp = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages(\?|$)/.test(res.url()) && !res.url().includes('before='));
+  const beforePollSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
   await page.evaluate(() => {
     window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000);
     window.__openMessageTestHooks.scheduleThreadRefresh('', 0);
   });
-  expect((await pollResp).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforePollSeq);
   await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000));
   await expect(pill).toHaveCount(1);
   expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), olderID)).toBe(true);
@@ -3302,12 +3303,17 @@ test('preserves loaded older pages when reacting in a centered search view', asy
   const countWithOlder = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages);
 
   // React to the centered hit: older loaded pages must remain in loadedMessages.
+  const centeredID = await centeredMsg.getAttribute('data-msg-id');
+  const beforeCenteredSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
   const reactResp = page.waitForResponse(res => res.request().method() === 'POST' && /\/api\/react(\?|$)/.test(res.url()));
-  const aroundRefreshResp = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages-around(\?|$)/.test(res.url()));
   const emoji = await clickMessageReaction(centeredMsg, 0);
   expect((await reactResp).status()).toBe(200);
-  expect((await aroundRefreshResp).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforeCenteredSeq);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), centeredID))
+    .toBe(false);
   await expect(centeredMsg.locator('.reaction-pill').filter({ hasText: emoji })).toHaveCount(1);
   expect(await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages)).toBe(countWithOlder);
 });
@@ -3414,12 +3420,12 @@ test('restores a queued reaction when replacement is canceled, two quick replace
 
   ob2State = 'canceled';
   outboxRows = outboxRows.filter(r => r.outbox_id !== 'ob-q2');
-  const cancelPoll = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/v1\/outbox\/ob-q2(\?|$)/.test(res.url()));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  expect((await cancelPoll).status()).toBe(200);
   await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
   await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
+    .toMatchObject({ pendingEmoji: '👍', pendingOutboxId: 'ob-q1' });
 
   // 2) Hold ob-q1 missing-row lookup in-flight while two quick replacements fail ->
   // 👍 must still be restored AND ob-q1 must not freeze with stale checkingOutboxId.
@@ -3427,6 +3433,9 @@ test('restores a queued reaction when replacement is canceled, two quick replace
   outboxRows = [];
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect.poll(() => ob1LookupCount).toBe(1);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id).checkingOutboxId, messageID))
+    .toBe('ob-q1');
 
   // Fire two quick replacements that both fail (first one fails while second is queued).
   await page.evaluate(id => {
@@ -3436,15 +3445,25 @@ test('restores a queued reaction when replacement is canceled, two quick replace
   }, messageID);
 
   await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
+    .toMatchObject({ pendingEmoji: '👍', pendingOutboxId: 'ob-q1', checkingOutboxId: '' });
 
-  // Now let the stale held lookup finish, then confirm ob-q1 on the next poll:
-  // if checkingOutboxId was properly cleared, ob-q1 will look up again and settle.
+  // Now let the stale held lookup finish (still 'queued'), wait for its callback
+  // to reconcile in app state, then confirm ob-q1 on a fresh poll: if checkingOutboxId
+  // was properly cleared, ob-q1 will look up a second time and settle.
+  const beforeStaleReleaseSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
   releaseOb1Lookup();
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
+    .toBeGreaterThan(beforeStaleReleaseSeq);
+
   ob1State = 'confirmed';
-  const settleLookup = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/v1\/outbox\/ob-q1(\?|$)/.test(res.url()));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  expect((await settleLookup).status()).toBe(200);
+  await expect.poll(() => ob1LookupCount).toBe(2);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
+    .toBe(false);
   await expect(target.locator('.reaction-pill.pending')).toHaveCount(0);
 });
 
@@ -3497,11 +3516,11 @@ test('keeps a lost tap retry key until its matched queued outbox row settles', a
     });
   });
 
-  // 1) Lost tap reaches outbox; poll finds the queued row.
-  const matchedPoll = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/v1\/outbox(\?|$)/.test(res.url()));
+  // 1) Lost tap reaches outbox; poll attaches the queued outbox row to app state.
   await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
-  expect((await matchedPoll).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
+    .toMatchObject({ pendingOutboxId: 'ob-lost-tap', hasUnresolvedKey: true });
 
   // 2) Tapping again while ob-lost-tap is still queued must reuse the same idempotency_key.
   reactMode = 'queued-replay';
@@ -3509,12 +3528,12 @@ test('keeps a lost tap retry key until its matched queued outbox row settles', a
   expect(sentBodies).toHaveLength(2);
   expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
 
-  // 3) Once ob-lost-tap settles, a subsequent tap gets a fresh idempotency_key.
+  // 3) Once ob-lost-tap settles in app state, a subsequent tap gets a fresh idempotency_key.
   outboxRows = [];
-  const settledLookup = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/v1\/outbox\/ob-lost-tap(\?|$)/.test(res.url()));
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  expect((await settledLookup).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
+    .toMatchObject({ hasPending: false, hasUnresolvedKey: false });
 
   await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
   expect(sentBodies).toHaveLength(3);
@@ -3592,18 +3611,20 @@ test('does not expire a confirmed pill from a pre-confirmation poll before newer
 
   // Release the stale pre-confirmation poll first: it contains targetID without the reaction,
   // but because it started before confirmation it must NOT mark confirmedFetchSeen=true.
-  const stalePollResp = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages(\?|$)/.test(res.url()) && !res.url().includes('before='));
+  const beforeStaleSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
   releasePreConfirmPoll();
-  expect((await stalePollResp).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforeStaleSeq);
 
   // Now release the post-confirmation poll with targetID excluded from the newest 100 rows,
   // then sweep past the grace window: the confirmed pill must still remain.
   dropTargetFromLatest = true;
-  const postPollResp = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages(\?|$)/.test(res.url()) && !res.url().includes('before='));
+  const beforePostSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
   releasePostConfirmPoll();
-  expect((await postPollResp).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforePostSeq);
   await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 30000));
 
   expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), targetID)).toBe(true);
@@ -3648,16 +3669,481 @@ test('ignores stale centerThreadOnMessage error after a reaction refresh already
   await expect.poll(() => firstAroundHeld).toBe(1);
 
   // Trigger a reaction refresh while the first centerThreadOnMessage request is in flight.
-  const secondAroundDone = page.waitForResponse(res =>
-    res.request().method() === 'GET' && /\/api\/conversations\/[^/]+\/messages-around(\?|$)/.test(res.url()));
+  const beforeAroundSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
   await page.evaluate(id => window.sendReaction(id, '👍'), anchorID);
-  expect((await secondAroundDone).status()).toBe(200);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforeAroundSeq);
   await expect(messagesArea.locator('.msg').filter({ hasText: 'Paged message 120' })).toHaveCount(1);
 
   // Now reject the stale first centerThreadOnMessage request; it must NOT overwrite the rendered hit.
   releaseFirstAround();
   await expect(messagesArea.locator('.msg').filter({ hasText: 'Paged message 120' })).toHaveCount(1);
   await expect(messagesArea).not.toContainText("Couldn't load that search result.");
+});
+
+test('keeps a stored:false reaction pill past 10s on other-actor updates until shown or own reaction changes', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+
+  let serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
+  });
+  await page.route('**/api/react', async route => {
+    // Another participant reacted in between, so backend reports stored: false.
+    serverReactions = JSON.stringify([
+      { emoji: '👍', count: 1, actors: ['me'] },
+      { emoji: '😮', count: 1, actors: ['other-person'] },
+    ]);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, stored: false }),
+    });
+  });
+
+  // Load initial 👍 reaction onto the message.
+  const beforeInitSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforeInitSeq);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
+
+  // Send ❤️ -> handler returns stored: false; fetch shows 👍(me) + 😮(other).
+  // Even after sweeping past 10s, ❤️ must stay (not revert to 👍) because own reaction didn't change.
+  const beforeReactSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+  await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforeReactSeq);
+  await page.evaluate(() => window.__openMessageTestHooks.sweepExpiredConfirmedPendingReactions(Date.now() + 60000));
+  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '😮' })).toHaveCount(1);
+
+  // Once a fetch reflects another change to own reaction (e.g. 😂 on phone), drop ❤️ and show 😂.
+  serverReactions = JSON.stringify([
+    { emoji: '😂', count: 1, actors: ['me'] },
+    { emoji: '😮', count: 1, actors: ['other-person'] },
+  ]);
+  const beforePhoneSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforePhoneSeq);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '😂' })).toHaveCount(1);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
+  expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID)).toBe(false);
+});
+
+test('keeps chained stored:false pill when prior confirmed reaction had not yet fetched', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+
+  let serverReactions = '';
+  let holdFirstFetch = true;
+  let releaseFirstFetch = () => {};
+  let firstFetchSeen = false;
+  let step = 0;
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    if (holdFirstFetch) {
+      firstFetchSeen = true;
+      await new Promise(resolve => { releaseFirstFetch = resolve; });
+    }
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
+  });
+  await page.route('**/api/react', async route => {
+    step += 1;
+    if (step === 1) {
+      serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, stored: true }),
+      });
+      return;
+    }
+    serverReactions = JSON.stringify([
+      { emoji: '👍', count: 1, actors: ['me'] },
+      { emoji: '😮', count: 1, actors: ['other-person'] },
+    ]);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, stored: false }),
+    });
+  });
+
+  try {
+    // 1) Confirm 👍 (stored: true) while its refresh is held, so loadedMessages still shows ''.
+    void page.evaluate(id => window.sendReaction(id, '👍'), messageID);
+    await expect.poll(() => firstFetchSeen).toBe(true);
+    await expect
+      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
+      .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed', storedLocally: true });
+
+    // 2) Tap ❤️ before 👍 fetch arrives; ❤️ gets stored: false due to concurrent 😮.
+    holdFirstFetch = false;
+    await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
+    releaseFirstFetch();
+
+    // 3) Both fetches see [👍(me), 😮(other)]: ❤️ must stay (not revert to 👍).
+    const beforeCheckSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeCheckSeq);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(1);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '😮' })).toHaveCount(1);
+  } finally {
+    holdFirstFetch = false;
+    releaseFirstFetch();
+  }
+});
+
+test('skips a confirmed predecessor passed by a fetch when canceling a queued replacement', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+
+  let serverReactions = '';
+  let holdNextThreadFetch = false;
+  let releaseHeldThreadFetch = () => {};
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    if (holdNextThreadFetch) {
+      holdNextThreadFetch = false;
+      await new Promise(resolve => {
+        releaseHeldThreadFetch = resolve;
+      });
+    }
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
+  });
+
+  let reactStep = 0;
+  let outboxRows = [];
+  let obState = 'queued';
+  await page.route('**/api/react', async route => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    reactStep += 1;
+    if (reactStep === 1) {
+      holdNextThreadFetch = true;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, state: 'confirmed' }),
+      });
+      return;
+    }
+    outboxRows = [{
+      outbox_id: 'ob-replace-cancel',
+      conversation_id: conversationID,
+      kind: 'reaction',
+      idempotency_key: body.idempotency_key,
+      state: 'queued',
+      summary: body.emoji,
+      target_message_id: messageID,
+    }];
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-replace-cancel', state: 'queued' }),
+    });
+  });
+  await page.route('**/api/v1/outbox?*', async route => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(outboxRows) });
+  });
+  await page.route('**/api/v1/outbox/ob-replace-cancel', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ outbox_id: 'ob-replace-cancel', state: obState }),
+    });
+  });
+
+  // 1) Confirm 👍 (hold its refresh so 👍 stays in pendingReactions), then queue ❤️.
+  void page.evaluate(id => window.sendReaction(id, '👍'), messageID);
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
+    .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed' });
+
+  await page.evaluate(id => window.sendReaction(id, '❤️'), messageID);
+  await expect(target.locator('.reaction-pill.pending').filter({ hasText: '❤️' })).toHaveCount(1);
+
+  // 2) Phone picks 😂; a fresh fetch delivers 😂 (passing 👍).
+  serverReactions = JSON.stringify([{ emoji: '😂', count: 1, actors: ['me'] }]);
+  releaseHeldThreadFetch();
+  const beforePhoneFetchSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+  await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+  await expect
+    .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+    .toBeGreaterThan(beforePhoneFetchSeq);
+
+  // 3) Cancel ❤️ -> must NOT restore outdated 👍; UI shows 😂.
+  obState = 'canceled';
+  outboxRows = [];
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect
+    .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
+    .toBe(false);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '😂' })).toHaveCount(1);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(0);
+  await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
+});
+
+test('does not delete a switched-back confirmed pill from a stale poll started earlier', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+
+  let pollCall = 0;
+  let releasePollA = () => {};
+  let releasePollB = () => {};
+  let postConfirmReleased = false;
+  const postConfirmWaiters = [];
+  const releasePostConfirmPolls = () => {
+    postConfirmReleased = true;
+    while (postConfirmWaiters.length) {
+      postConfirmWaiters.shift()();
+    }
+  };
+  let pollASeen = false;
+  let pollBSeen = false;
+  let pollCSeen = false;
+  let currentServerEmoji = '👍';
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    pollCall += 1;
+    const seq = pollCall;
+    if (seq === 1) {
+      pollASeen = true;
+      await new Promise(resolve => { releasePollA = resolve; });
+    } else if (seq === 2) {
+      pollBSeen = true;
+      await new Promise(resolve => { releasePollB = resolve; });
+    } else {
+      pollCSeen = true;
+      if (!postConfirmReleased) {
+        await new Promise(resolve => { postConfirmWaiters.push(resolve); });
+      }
+    }
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    const emojiForPoll = seq === 1 ? '👍' : (seq === 2 ? '❤️' : currentServerEmoji);
+    const patched = rows.map(m => (
+      m.MessageID === messageID
+        ? { ...m, Reactions: JSON.stringify([{ emoji: emojiForPoll, count: 1, actors: ['me'] }]) }
+        : m
+    ));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
+  });
+  await page.route('**/api/react', async route => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    currentServerEmoji = body.emoji;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, state: 'confirmed' }),
+    });
+  });
+
+  try {
+    // Hold Poll A (👍) and Poll B (❤️) in flight while user switches back to 👍.
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect.poll(() => pollASeen).toBe(true);
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect.poll(() => pollBSeen).toBe(true);
+
+    await page.evaluate(id => { void window.sendReaction(id, '👍'); }, messageID);
+    await expect
+      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id), messageID))
+      .toMatchObject({ pendingEmoji: '👍', pendingStatus: 'confirmed' });
+    await expect.poll(() => pollCSeen).toBe(true);
+
+    // Release Poll A (has old 👍, started before confirmation): must NOT delete pending 👍.
+    const beforeASeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    releasePollA();
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeASeq);
+    expect(await page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID)).toBe(true);
+
+    // Release Poll B (has ❤️, started before confirmation): pill must still show 👍.
+    const beforeBSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    releasePollB();
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeBSeq);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '❤️' })).toHaveCount(0);
+
+    // Release Poll C (started after confirmation with 👍): pending entry clears cleanly.
+    const beforeCSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    releasePostConfirmPolls();
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeCSeq);
+    await expect
+      .poll(() => page.evaluate(id => window.__openMessageTestHooks.hasPendingReaction(id), messageID))
+      .toBe(false);
+    await expect(target.locator('.reaction-pill').filter({ hasText: '👍' })).toHaveCount(1);
+  } finally {
+    releasePollA();
+    releasePollB();
+    releasePostConfirmPolls();
+  }
+});
+
+test('keeps a lost tap retry key after another device reacts until outbox refresh shows no active row', async ({ page }) => {
+  await openConversation(page, 'Sarah Chen');
+  const target = page.locator('#messages-area .msg.received').last();
+  const messageID = await target.getAttribute('data-msg-id');
+  const conversationID = await page.evaluate(async () => {
+    const convos = await (await fetch('/api/conversations?limit=200')).json();
+    return convos.find(c => c.Name === 'Sarah Chen').ConversationID;
+  });
+
+  const sentBodies = [];
+  let reactMode = 'abort';
+  let serverReactions = '';
+  let outboxRows = [];
+  let holdOutbox = true;
+  const outboxWaiters = [];
+  let outboxCalls = 0;
+  const releaseOutbox = () => {
+    while (outboxWaiters.length) {
+      outboxWaiters.shift()();
+    }
+  };
+
+  await page.route(new RegExp(`/api/conversations/${conversationID}/messages\\?`), async route => {
+    const resp = await route.fetch();
+    const rows = await resp.json();
+    const patched = rows.map(m => (m.MessageID === messageID ? { ...m, Reactions: serverReactions } : m));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(patched) });
+  });
+  await page.route('**/api/react', async route => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    sentBodies.push(body);
+    if (reactMode === 'abort') {
+      await route.abort('failed');
+      return;
+    }
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, queued: true, outbox_id: 'ob-lost-other', state: 'queued' }),
+    });
+  });
+  await page.route('**/api/v1/outbox?*', async route => {
+    outboxCalls += 1;
+    if (holdOutbox) {
+      await new Promise(resolve => { outboxWaiters.push(resolve); });
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(outboxRows) });
+  });
+
+  try {
+    // 1) Lost tap for 👍 while outbox poll is held.
+    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
+    await expect(target.locator('.reaction-pill.pending').filter({ hasText: '👍' })).toHaveCount(1);
+    await expect.poll(() => outboxCalls).toBeGreaterThanOrEqual(1);
+
+    // 2) Another device taps 👍 before outbox poll completes: pill drops, key stays.
+    serverReactions = JSON.stringify([{ emoji: '👍', count: 1, actors: ['me'] }]);
+    const beforeOtherDeviceSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeOtherDeviceSeq);
+    await expect(target.locator('.reaction-pill.pending')).toHaveCount(0);
+    await expect
+      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍'), messageID))
+      .toMatchObject({ hasPending: false, hasUnresolvedKey: true, detachedWatcherCount: 1 });
+
+    // 3) Outbox refresh returns an active queued row matching k1 -> key stays, retap reuses k1.
+    outboxRows = [{
+      outbox_id: 'ob-lost-other',
+      conversation_id: conversationID,
+      kind: 'reaction',
+      idempotency_key: sentBodies[0].idempotency_key,
+      state: 'queued',
+      summary: '👍',
+      target_message_id: messageID,
+    }];
+    holdOutbox = false;
+    const beforeMatchSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
+    releaseOutbox();
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
+      .toBeGreaterThan(beforeMatchSeq);
+    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '👍').hasUnresolvedKey, messageID)).toBe(true);
+
+    reactMode = 'queued';
+    await page.evaluate(id => window.sendReaction(id, '👍'), messageID);
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[1].idempotency_key).toBe(sentBodies[0].idempotency_key);
+
+    // 4) Lost tap for 😮 that never reached outbox + another device's 😮: once outbox
+    // refresh shows no active row with it, key clears and next tap gets a fresh key.
+    reactMode = 'abort';
+    holdOutbox = true;
+    outboxRows = [];
+    await page.evaluate(id => window.sendReaction(id, '😮'), messageID);
+    serverReactions = JSON.stringify([{ emoji: '😮', count: 1, actors: ['me'] }]);
+    const beforeSecondOtherSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq);
+    await page.evaluate(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0));
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().fetchReconcileSeq))
+      .toBeGreaterThan(beforeSecondOtherSeq);
+    expect(await page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '😮').hasUnresolvedKey, messageID)).toBe(true);
+
+    holdOutbox = false;
+    const beforeEmptyOutboxSeq = await page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq);
+    releaseOutbox();
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect
+      .poll(() => page.evaluate(() => window.__openMessageTestHooks.reactionDebugState().outboxReconcileSeq))
+      .toBeGreaterThan(beforeEmptyOutboxSeq);
+    await expect
+      .poll(() => page.evaluate(id => window.__openMessageTestHooks.reactionDebugState(id, '😮').hasUnresolvedKey, messageID))
+      .toBe(false);
+
+    await page.evaluate(id => window.sendReaction(id, '😮'), messageID);
+    expect(sentBodies).toHaveLength(4);
+    expect(sentBodies[3].idempotency_key).not.toBe(sentBodies[2].idempotency_key);
+  } finally {
+    holdOutbox = false;
+    releaseOutbox();
+  }
 });
 
 test('keeps existing thread nodes mounted after sending', async ({ page }) => {
@@ -14615,8 +15101,19 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
     await expect(page.locator('#messages-area')).toContainText('Paged message 050');
     await expect(placeholderMsg).toHaveCount(1);
 
-    // Step 3: Commit the waiting latest refresh; placeholderID must remain visible.
+    // Step 3: Commit the waiting latest refresh; scroll preservation keeps the
+    // viewport scrolled up, placeholderID remains visible, and scrolling back
+    // down reveals the committed latest marker with placeholderID still intact.
+    const loadedBeforeCommit = await page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages);
     releaseDrafts();
+    await expect.poll(
+      async () => page.evaluate(() => window.__openMessageTestHooks.threadRenderStats().loadedMessages),
+    ).toBeGreaterThan(loadedBeforeCommit);
+    await expect(placeholderMsg).toHaveCount(1);
+    await page.locator('#messages-area').evaluate(el => {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event('scroll'));
+    });
     await expect(page.locator('#messages-area')).toContainText('Latest waiting on drafts marker');
     await expect(placeholderMsg).toHaveCount(1);
   } finally {

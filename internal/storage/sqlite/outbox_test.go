@@ -1906,6 +1906,15 @@ func TestOutboxListPendingReturnsTrayRowsDueOrderedWithSummarySources(t *testing
 	if len(reactionRows) != 1 || reactionRows[0].OutboxID != reaction.OutboxID {
 		t.Fatalf("ListPending(conversation) = %+v, want only %q", reactionRows, reaction.OutboxID)
 	}
+	foundReaction, err := repository.FindPendingRowByTransportRequestID(ctx, reaction.AccountID, reaction.TransportRequestID)
+	if err != nil {
+		t.Fatalf("FindPendingRowByTransportRequestID(reaction): %v", err)
+	}
+	if foundReaction.OutboxID != reaction.OutboxID ||
+		foundReaction.Emoji == nil || *foundReaction.Emoji != "👍" ||
+		foundReaction.TargetMessageID == nil || *foundReaction.TargetMessageID != "target-reaction" {
+		t.Fatalf("FindPendingRowByTransportRequestID(reaction) = %+v", foundReaction)
+	}
 
 	conversationRows, err := repository.ListPending(ctx, ListPendingParams{
 		AccountID:      "account-a",

@@ -24,6 +24,9 @@ type Store struct {
 	// afterReclaimBeginHook runs in ReclaimFreePages once its transaction has
 	// begun. Tests cancel the pass's context here.
 	afterReclaimBeginHook func(context.Context) error
+	// afterReactionReadHook runs in applyMessageReaction right after reading
+	// reactions and reactions_version inside the write transaction.
+	afterReactionReadHook func()
 	path                  string
 	// logger reports what the store recovers from without returning an error,
 	// such as a search index query that fails. The zero value logs nothing.
@@ -533,6 +536,35 @@ INSERT OR IGNORE INTO drafts VALUES('draft1','conv3','Count me in for Saturday! 
 	return tx.Commit()
 }
 
+func isDuplicateColumnError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column")
+}
+
+func (s *Store) tableHasColumn(table, wantColumn string) (bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == wantColumn {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 func (s *Store) migrate() error {
 	var hadAliasesTable bool
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outgoing_tmp_aliases')`).Scan(&hadAliasesTable); err != nil {
@@ -645,7 +677,7 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	// Migrate existing DBs: add columns if missing (ignore errors if they already exist)
+	// Migrate existing DBs: add columns if missing (ignore only duplicate-column errors)
 	for _, col := range []string{
 		"ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE messages ADD COLUMN media_id TEXT NOT NULL DEFAULT ''",
@@ -668,7 +700,16 @@ func (s *Store) migrate() error {
 		"ALTER TABLE conversations ADD COLUMN tab TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE conversations ADD COLUMN subject_state TEXT NOT NULL DEFAULT ''",
 	} {
-		s.db.Exec(col) // ignore "duplicate column" errors
+		if _, err := s.db.Exec(col); err != nil && !isDuplicateColumnError(err) {
+			return fmt.Errorf("migrate column (%s): %w", col, err)
+		}
+	}
+	hasReactionsVersion, err := s.tableHasColumn("messages", "reactions_version")
+	if err != nil {
+		return fmt.Errorf("verify messages.reactions_version column: %w", err)
+	}
+	if !hasReactionsVersion {
+		return fmt.Errorf("messages.reactions_version column missing after migration")
 	}
 	if hadAliasesTable {
 		for _, col := range []string{
@@ -679,7 +720,9 @@ func (s *Store) migrate() error {
 			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0",
 			"ALTER TABLE outgoing_tmp_aliases ADD COLUMN matched_at INTEGER NOT NULL DEFAULT 0",
 		} {
-			s.db.Exec(col) // ignore "duplicate column" errors
+			if _, err := s.db.Exec(col); err != nil && !isDuplicateColumnError(err) {
+				return fmt.Errorf("migrate alias column (%s): %w", col, err)
+			}
 		}
 	}
 	if _, err := s.db.Exec(`UPDATE messages SET source_platform = 'sms' WHERE IFNULL(source_platform, '') = ''`); err != nil {

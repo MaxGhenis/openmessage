@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -585,5 +587,54 @@ func TestGetMessagesNoFilters(t *testing.T) {
 	}
 	if len(msgs) != 3 {
 		t.Errorf("expected 3, got %d", len(msgs))
+	}
+}
+
+func TestMigrateFailsWhenWriteLockBlocksAlterColumn(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-locked.db")
+
+	legacyDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	if _, err := legacyDB.Exec(`
+		CREATE TABLE messages (
+			message_id TEXT PRIMARY KEY,
+			conversation_id TEXT NOT NULL DEFAULT '',
+			sender_name TEXT NOT NULL DEFAULT '',
+			sender_number TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			timestamp_ms INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT '',
+			is_from_me INTEGER NOT NULL DEFAULT 0
+		);
+	`); err != nil {
+		legacyDB.Close()
+		t.Fatalf("create legacy messages table: %v", err)
+	}
+	tx, err := legacyDB.Begin()
+	if err != nil {
+		legacyDB.Close()
+		t.Fatalf("begin writer tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO messages (message_id, body) VALUES ('seed', 'locked')`); err != nil {
+		_ = tx.Rollback()
+		legacyDB.Close()
+		t.Fatalf("insert seed row: %v", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+		_ = legacyDB.Close()
+	}()
+
+	migratingDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(1)")
+	if err != nil {
+		t.Fatalf("open migrating db: %v", err)
+	}
+	defer migratingDB.Close()
+
+	s := &Store{db: migratingDB}
+	if err := s.migrate(); err == nil {
+		t.Fatal("migrate() succeeded while another connection held write lock; expected error so reactions_version cannot be skipped")
 	}
 }

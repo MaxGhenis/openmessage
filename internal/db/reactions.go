@@ -154,19 +154,28 @@ func (s *Store) GetMessageReactionState(messageID string) (conversationID string
 // inside a write transaction. Returns changed=false if the message does not
 // exist or no reaction change was needed.
 func (s *Store) ApplyMessageReaction(messageID, actorID, emoji string, aliasActors ...string) (bool, error) {
-	return s.applyMessageReaction(messageID, actorID, emoji, nil, aliasActors...)
+	changed, _, err := s.applyMessageReaction(messageID, actorID, emoji, nil, aliasActors...)
+	return changed, err
 }
 
 // ApplyMessageReactionAtVersion atomically updates messages.reactions only when
 // the message's reactions_version still equals expectedVersion.
 func (s *Store) ApplyMessageReactionAtVersion(messageID string, expectedVersion int64, actorID, emoji string, aliasActors ...string) (bool, error) {
+	changed, _, err := s.applyMessageReaction(messageID, actorID, emoji, &expectedVersion, aliasActors...)
+	return changed, err
+}
+
+// ApplyMessageReactionAtVersionStatus behaves like ApplyMessageReactionAtVersion
+// and also reports versionMatched=true when the message still existed at
+// expectedVersion (so an idempotent no-op is distinguished from a CAS skip).
+func (s *Store) ApplyMessageReactionAtVersionStatus(messageID string, expectedVersion int64, actorID, emoji string, aliasActors ...string) (changed bool, versionMatched bool, err error) {
 	return s.applyMessageReaction(messageID, actorID, emoji, &expectedVersion, aliasActors...)
 }
 
-func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedVersion *int64, aliasActors ...string) (bool, error) {
+func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedVersion *int64, aliasActors ...string) (bool, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer tx.Rollback()
 
@@ -174,26 +183,29 @@ func (s *Store) applyMessageReaction(messageID, actorID, emoji string, expectedV
 	var version int64
 	if err := tx.QueryRow(`SELECT reactions, reactions_version FROM messages WHERE message_id = ?`, messageID).Scan(&existing, &version); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	if expectedVersion != nil && version != *expectedVersion {
-		return false, nil
+		return false, false, nil
+	}
+	if s.afterReactionReadHook != nil {
+		s.afterReactionReadHook()
 	}
 
 	next, changed, err := UpdateStoredReactions(existing, actorID, emoji, aliasActors...)
 	if err != nil || !changed {
-		return false, err
+		return false, err == nil, err
 	}
 
 	if _, err := tx.Exec(`UPDATE messages SET reactions = ?, reactions_version = reactions_version + 1 WHERE message_id = ?`, next, messageID); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, true, nil
 }
 
 func reactionHasActor(actors []string, actorID string) bool {

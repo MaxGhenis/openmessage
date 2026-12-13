@@ -1,8 +1,11 @@
 package db
 
 import (
+	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 )
 
 func TestUpdateStoredReactionsEdgeCases(t *testing.T) {
@@ -88,7 +91,7 @@ func TestApplyMessageReactionMissingAndNoOp(t *testing.T) {
 		t.Fatalf("ApplyMessageReaction(remove missing actor) = (%v, %v), want (false, nil)", changed, err)
 	}
 
-	// ApplyMessageReactionAtVersion skips when expectedVersion is stale (including ABA reverts) and applies when current.
+	// Unchanged UpsertMessage / UpdateMessageReactions must NOT bump reactions_version.
 	_, version0, found, err := store.GetMessageReactionState("msg-1")
 	if err != nil || !found {
 		t.Fatalf("GetMessageReactionState = (%v, %v, %v)", version0, found, err)
@@ -102,15 +105,50 @@ func TestApplyMessageReactionMissingAndNoOp(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := store.ApplyMessageReactionAtVersion("msg-1", version0, "actor-1", "❤️"); err != nil || changed {
-		t.Fatalf("ApplyMessageReactionAtVersion(stale after ABA upsert) = (%v, %v), want (false, nil)", changed, err)
+	_, versionUnchanged, found, err := store.GetMessageReactionState("msg-1")
+	if err != nil || !found || versionUnchanged != version0 {
+		t.Fatalf("GetMessageReactionState after unchanged upsert = (%d, %v, %v), want %d", versionUnchanged, found, err, version0)
+	}
+	if err := store.UpdateMessageReactions("msg-1", `[{"emoji":"👍","count":1,"actors":["actor-1"]}]`); err != nil {
+		t.Fatal(err)
+	}
+	_, versionUnchanged2, found, err := store.GetMessageReactionState("msg-1")
+	if err != nil || !found || versionUnchanged2 != version0 {
+		t.Fatalf("GetMessageReactionState after unchanged UpdateMessageReactions = (%d, %v, %v), want %d", versionUnchanged2, found, err, version0)
+	}
+	// Idempotent no-op at current version still reports versionMatched=true.
+	if changed, matched, err := store.ApplyMessageReactionAtVersionStatus("msg-1", version0, "actor-1", "👍"); err != nil || changed || !matched {
+		t.Fatalf("ApplyMessageReactionAtVersionStatus(noop current) = (%v, %v, %v), want (false, true, nil)", changed, matched, err)
+	}
+
+	// ApplyMessageReactionAtVersion skips when expectedVersion is stale (including real ABA reverts) and applies when current.
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "msg-1",
+		ConversationID: "conv-1",
+		Body:           "hello",
+		TimestampMS:    1000,
+		Reactions:      `[{"emoji":"❤️","count":1,"actors":["actor-1"]}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&Message{
+		MessageID:      "msg-1",
+		ConversationID: "conv-1",
+		Body:           "hello",
+		TimestampMS:    1000,
+		Reactions:      `[{"emoji":"👍","count":1,"actors":["actor-1"]}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, matched, err := store.ApplyMessageReactionAtVersionStatus("msg-1", version0, "actor-1", "❤️"); err != nil || changed || matched {
+		t.Fatalf("ApplyMessageReactionAtVersionStatus(stale after ABA upsert) = (%v, %v, %v), want (false, false, nil)", changed, matched, err)
 	}
 	_, version1, found, err := store.GetMessageReactionState("msg-1")
 	if err != nil || !found || version1 <= version0 {
-		t.Fatalf("GetMessageReactionState after upsert = (%d, %v, %v), want > %d", version1, found, err, version0)
+		t.Fatalf("GetMessageReactionState after ABA upsert = (%d, %v, %v), want > %d", version1, found, err, version0)
 	}
-	if changed, err := store.ApplyMessageReactionAtVersion("msg-1", version1, "actor-1", "❤️"); err != nil || !changed {
-		t.Fatalf("ApplyMessageReactionAtVersion(current) = (%v, %v), want (true, nil)", changed, err)
+	if changed, matched, err := store.ApplyMessageReactionAtVersionStatus("msg-1", version1, "actor-1", "❤️"); err != nil || !changed || !matched {
+		t.Fatalf("ApplyMessageReactionAtVersionStatus(current) = (%v, %v, %v), want (true, true, nil)", changed, matched, err)
 	}
 	_, version2, found, err := store.GetMessageReactionState("msg-1")
 	if err != nil || !found || version2 <= version1 {
@@ -129,5 +167,93 @@ func TestApplyMessageReactionMissingAndNoOp(t *testing.T) {
 	msg, err := store.GetMessageByID("msg-1")
 	if err != nil || msg == nil || msg.Reactions != `[{"emoji":"🔥","count":1,"actors":["actor-1"]}]` {
 		t.Fatalf("after ApplyMessageReactionAtVersion = (%+v, %v), want 🔥", msg, err)
+	}
+}
+
+func TestApplyMessageReactionSerializesConcurrentStores(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent-stores.db")
+	storeA, err := New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeA.Close() })
+
+	storeB, err := New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	if err := storeA.UpsertMessage(&Message{
+		MessageID:      "msg-concurrent",
+		ConversationID: "conv-concurrent",
+		Body:           "hello",
+		TimestampMS:    1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readEntered := make(chan struct{})
+	bStarted := make(chan struct{})
+	bDone := make(chan error, 1)
+	storeA.afterReactionReadHook = func() {
+		close(readEntered)
+		<-bStarted
+		// Give storeB a short window while storeA sits between read and write:
+		// BEGIN IMMEDIATE must block storeB until storeA commits.
+		select {
+		case err := <-bDone:
+			bDone <- fmt.Errorf("storeB finished before storeA wrote (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+
+	aDone := make(chan error, 1)
+	go func() {
+		changed, err := storeA.ApplyMessageReaction("msg-concurrent", "actor-a", "👍")
+		if err != nil {
+			aDone <- err
+			return
+		}
+		if !changed {
+			aDone <- fmt.Errorf("storeA ApplyMessageReaction changed=false")
+			return
+		}
+		aDone <- nil
+	}()
+
+	<-readEntered
+	go func() {
+		close(bStarted)
+		changed, err := storeB.ApplyMessageReaction("msg-concurrent", "actor-b", "👍")
+		if err != nil {
+			bDone <- err
+			return
+		}
+		if !changed {
+			bDone <- fmt.Errorf("storeB ApplyMessageReaction changed=false")
+			return
+		}
+		bDone <- nil
+	}()
+
+	if err := <-aDone; err != nil {
+		t.Fatalf("storeA: %v", err)
+	}
+	if err := <-bDone; err != nil {
+		t.Fatalf("storeB: %v", err)
+	}
+
+	msg, err := storeA.GetMessageByID("msg-concurrent")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
+	}
+	reactions, err := ParseStoredReactions(msg.Reactions)
+	if err != nil {
+		t.Fatalf("ParseStoredReactions: %v", err)
+	}
+	if len(reactions) != 1 || reactions[0].Emoji != "👍" || reactions[0].Count != 2 ||
+		len(reactions[0].Actors) != 2 || !slices.Contains(reactions[0].Actors, "actor-a") || !slices.Contains(reactions[0].Actors, "actor-b") {
+		t.Fatalf("concurrent store reactions = %+v, want count=2 with actor-a and actor-b", reactions)
 	}
 }

@@ -5048,6 +5048,13 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if staleRec.Code != http.StatusOK {
 		t.Fatalf("stale-write POST /api/react = %d (%s), want 200", staleRec.Code, staleRec.Body.String())
 	}
+	var staleBody map[string]any
+	if err := json.Unmarshal(staleRec.Body.Bytes(), &staleBody); err != nil {
+		t.Fatalf("unmarshal stale-write response: %v", err)
+	}
+	if staleBody["stored"] != false {
+		t.Fatalf("stale-write stored = %v, want false", staleBody["stored"])
+	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
 		t.Fatalf("GetMessageByID = (%+v, %v)", msg, err)
@@ -5058,7 +5065,7 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	}
 
 	// Even when pre-send and post-phone reactions text match (ABA revert back to ❤️),
-	// bumping reactions_version prevents overwriting ❤️ with 👍.
+	// bumping reactions_version prevents overwriting ❤️ with 👍 and reports stored: false.
 	mu.Lock()
 	onSendReaction = func() {
 		_ = ts.store.UpsertMessage(&db.Message{
@@ -5089,6 +5096,13 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	if abaRec.Code != http.StatusOK {
 		t.Fatalf("ABA POST /api/react = %d (%s), want 200", abaRec.Code, abaRec.Body.String())
 	}
+	var abaBody map[string]any
+	if err := json.Unmarshal(abaRec.Body.Bytes(), &abaBody); err != nil {
+		t.Fatalf("unmarshal ABA response: %v", err)
+	}
+	if abaBody["stored"] != false {
+		t.Fatalf("ABA stored = %v, want false", abaBody["stored"])
+	}
 	msg, err = ts.store.GetMessageByID("msg-gm-race")
 	if err != nil || msg == nil {
 		t.Fatalf("GetMessageByID after ABA = (%+v, %v)", msg, err)
@@ -5096,6 +5110,68 @@ func TestLegacyGoogleReactTrimsActionAndSkipsStaleLocalOverwrite(t *testing.T) {
 	reactions, err = db.ParseStoredReactions(msg.Reactions)
 	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "❤️" {
 		t.Fatalf("stored reactions after ABA phone revert = %+v (%v), want preserved ❤️", reactions, err)
+	}
+
+	// Unchanged Google echo during a reaction send must NOT bump reactions_version,
+	// so the new reaction still stores (stored: true).
+	mu.Lock()
+	onSendReaction = func() {
+		_ = ts.store.UpsertMessage(&db.Message{
+			MessageID:      "msg-gm-race",
+			ConversationID: "conv-gm-race",
+			SenderName:     "Alex",
+			Body:           "hi there",
+			TimestampMS:    1000,
+			Reactions:      `[{"emoji":"❤️","count":1,"actors":["224"]}]`,
+			SourcePlatform: "sms",
+		})
+	}
+	mu.Unlock()
+	echoReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"🔥","action":"add"}`))
+	echoReq.Header.Set("Content-Type", "application/json")
+	echoReq.RemoteAddr = "127.0.0.1:12345"
+	echoRec := httptest.NewRecorder()
+	handler.ServeHTTP(echoRec, echoReq)
+	if echoRec.Code != http.StatusOK {
+		t.Fatalf("unchanged-echo POST /api/react = %d (%s), want 200", echoRec.Code, echoRec.Body.String())
+	}
+	var echoBody map[string]any
+	if err := json.Unmarshal(echoRec.Body.Bytes(), &echoBody); err != nil {
+		t.Fatalf("unmarshal unchanged-echo response: %v", err)
+	}
+	if echoBody["stored"] != true {
+		t.Fatalf("unchanged-echo stored = %v, want true", echoBody["stored"])
+	}
+	msg, err = ts.store.GetMessageByID("msg-gm-race")
+	if err != nil || msg == nil {
+		t.Fatalf("GetMessageByID after unchanged echo = (%+v, %v)", msg, err)
+	}
+	reactions, err = db.ParseStoredReactions(msg.Reactions)
+	if err != nil || len(reactions) != 1 || reactions[0].Emoji != "🔥" {
+		t.Fatalf("stored reactions after unchanged echo = %+v (%v), want 🔥", reactions, err)
+	}
+
+	// When another participant reacts while a reaction is in flight, CAS skips local write
+	// and reports stored: false.
+	mu.Lock()
+	onSendReaction = func() {
+		_, _ = ts.store.ApplyMessageReaction("msg-gm-race", "434", "😮")
+	}
+	mu.Unlock()
+	otherReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7007/api/react", strings.NewReader(`{"conversation_id":"conv-gm-race","message_id":"msg-gm-race","emoji":"👍","action":"add"}`))
+	otherReq.Header.Set("Content-Type", "application/json")
+	otherReq.RemoteAddr = "127.0.0.1:12345"
+	otherRec := httptest.NewRecorder()
+	handler.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusOK {
+		t.Fatalf("concurrent-other POST /api/react = %d (%s), want 200", otherRec.Code, otherRec.Body.String())
+	}
+	var otherBody map[string]any
+	if err := json.Unmarshal(otherRec.Body.Bytes(), &otherBody); err != nil {
+		t.Fatalf("unmarshal concurrent-other response: %v", err)
+	}
+	if otherBody["stored"] != false {
+		t.Fatalf("concurrent-other stored = %v, want false", otherBody["stored"])
 	}
 
 	// 3. Two quick concurrent taps on the same message serialize per-message so

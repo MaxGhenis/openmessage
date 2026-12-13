@@ -2446,6 +2446,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
 			return
 		}
+		stored := false
 		if resp.GetSuccess() && store != nil && !preSendLookupFailed {
 			if convID == "" {
 				if msg, err := store.GetMessageByID(req.MessageID); err == nil && msg != nil {
@@ -2457,15 +2458,19 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			if strings.EqualFold(req.Action, "remove") {
 				storeEmoji = ""
 			}
-			changed, err := store.ApplyMessageReactionAtVersion(req.MessageID, preSendVersion, actorID, storeEmoji, aliases...)
+			changed, versionMatched, err := store.ApplyMessageReactionAtVersionStatus(req.MessageID, preSendVersion, actorID, storeEmoji, aliases...)
 			if err != nil {
 				logger.Warn().Err(err).Str("msg_id", req.MessageID).Msg("Failed to store Google reaction update")
-			} else if changed && convID != "" {
-				publishMessages(convID)
+			} else {
+				stored = versionMatched
+				if changed && convID != "" {
+					publishMessages(convID)
+				}
 			}
 		}
 		writeJSON(w, map[string]any{
 			"success": resp.GetSuccess(),
+			"stored":  stored,
 		})
 	})
 
