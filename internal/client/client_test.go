@@ -193,28 +193,71 @@ func TestAuthObservingRoundTripperTriggersOnceOnGoogleRPC401(t *testing.T) {
 	done := make(chan struct{})
 	var closeOnce sync.Once
 
-	base := &closeTrackingRoundTripper{
-		fn: func(req *http.Request) (*http.Response, error) {
-			status := http.StatusOK
-			switch {
-			case strings.Contains(req.URL.Path, "/AckMessages") ||
-				strings.HasPrefix(req.Header.Get("Authorization"), "SAPISIDHASH "):
-				status = http.StatusUnauthorized
-			case strings.Contains(req.URL.Path, "/avatar.jpg"):
-				status = http.StatusUnauthorized
-			case strings.Contains(req.URL.Path, "/500"):
-				status = http.StatusInternalServerError
-			}
-			return &http.Response{
-				StatusCode: status,
-				Status:     http.StatusText(status),
-				Header:     http.Header{"Content-Type": []string{"application/json+protobuf"}},
-				Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
-				Request:    req,
-			}, nil
-		},
+	newTestTransport := func() *closeTrackingRoundTripper {
+		return &closeTrackingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				switch {
+				case strings.Contains(req.URL.Path, "/AckMessages") ||
+					strings.HasPrefix(req.Header.Get("Authorization"), "SAPISIDHASH "):
+					status = http.StatusUnauthorized
+				case strings.Contains(req.URL.Path, "/avatar.jpg"):
+					status = http.StatusUnauthorized
+				case strings.Contains(req.URL.Path, "/500"):
+					status = http.StatusInternalServerError
+				}
+				return &http.Response{
+					StatusCode: status,
+					Status:     http.StatusText(status),
+					Header:     http.Header{"Content-Type": []string{"application/json+protobuf"}},
+					Body:       io.NopCloser(bytes.NewReader([]byte("[]"))),
+					Request:    req,
+				}, nil
+			},
+		}
 	}
 
+	// Non-RPC avatar 401 and 500 must not trigger auth expiry (kept isolated on
+	// their own client and drained via SetOnAuthExpired(nil) before counting).
+	t.Run("non-RPC 401 and 500 do not trigger", func(t *testing.T) {
+		var negCalled atomic.Int32
+		negBase := newTestTransport()
+		negCli, err := NewFromSessionWithOptions(&SessionData{AuthDataJSON: []byte(`{}`)}, zerolog.Nop(), ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return negBase
+			},
+			OnAuthExpired: func(error) {
+				negCalled.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions(negCli) error = %v", err)
+		}
+		if negCli.authObserver == nil {
+			t.Fatal("expected authObserver to be installed on session client")
+		}
+		negWrapped := &authObservingRoundTripper{base: negBase, observer: negCli.authObserver}
+
+		avatarReq, _ := http.NewRequest(http.MethodGet, "https://lh3.googleusercontent.com/avatar.jpg", nil)
+		if resp, err := negWrapped.RoundTrip(avatarReq); err != nil {
+			t.Fatalf("avatar RoundTrip() error = %v", err)
+		} else {
+			_ = resp.Body.Close()
+		}
+		err500Req, _ := http.NewRequest(http.MethodPost, "https://instantmessaging-pa.clients6.google.com/$rpc/google.internal.communications.instantmessaging.v1.Messaging/500", nil)
+		if resp, err := negWrapped.RoundTrip(err500Req); err != nil {
+			t.Fatalf("500 RoundTrip() error = %v", err)
+		} else {
+			_ = resp.Body.Close()
+		}
+		negCli.SetOnAuthExpired(nil)
+		if got := negCalled.Load(); got != 0 {
+			t.Fatalf("OnAuthExpired called %d times on non-auth 401/500, want 0", got)
+		}
+	})
+
+	// Real Google Messages RPC 401 (e.g., background AckMessages) triggers once, even across concurrent calls.
+	base := newTestTransport()
 	cli, err := NewFromSessionWithOptions(&SessionData{AuthDataJSON: []byte(`{}`)}, zerolog.Nop(), ClientOptions{
 		TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
 			return base
@@ -230,30 +273,12 @@ func TestAuthObservingRoundTripperTriggersOnceOnGoogleRPC401(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
 	}
-
-	// Non-RPC avatar 401 and 500 must not trigger auth expiry.
-	avatarReq, _ := http.NewRequest(http.MethodGet, "https://lh3.googleusercontent.com/avatar.jpg", nil)
 	rt := cli.authObserver
 	if rt == nil {
 		t.Fatal("expected authObserver to be installed on session client")
 	}
 	wrapped := &authObservingRoundTripper{base: base, observer: rt}
-	if resp, err := wrapped.RoundTrip(avatarReq); err != nil {
-		t.Fatalf("avatar RoundTrip() error = %v", err)
-	} else {
-		_ = resp.Body.Close()
-	}
-	err500Req, _ := http.NewRequest(http.MethodPost, "https://instantmessaging-pa.clients6.google.com/$rpc/google.internal.communications.instantmessaging.v1.Messaging/500", nil)
-	if resp, err := wrapped.RoundTrip(err500Req); err != nil {
-		t.Fatalf("500 RoundTrip() error = %v", err)
-	} else {
-		_ = resp.Body.Close()
-	}
-	if got := called.Load(); got != 0 {
-		t.Fatalf("OnAuthExpired called %d times on non-auth 401/500, want 0", got)
-	}
 
-	// Real Google Messages RPC 401 (e.g., background AckMessages) triggers once, even across concurrent calls.
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -275,18 +300,18 @@ func TestAuthObservingRoundTripperTriggersOnceOnGoogleRPC401(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for OnAuthExpired callback")
 	}
-	time.Sleep(10 * time.Millisecond)
+	cli.SetOnAuthExpired(nil)
 	if got := called.Load(); got != 1 {
 		t.Fatalf("OnAuthExpired called %d times across concurrent 401s, want 1", got)
 	}
 	gotErrMu.Lock()
 	errText := ""
 	if gotErr != nil {
-		errText = strings.ToLower(gotErr.Error())
+		errText = gotErr.Error()
 	}
 	gotErrMu.Unlock()
-	if !strings.Contains(errText, "http 401") {
-		t.Fatalf("OnAuthExpired err = %q, want substring 'http 401'", errText)
+	if !strings.Contains(strings.ToLower(errText), "http 401") || !strings.Contains(errText, "/AckMessages") {
+		t.Fatalf("OnAuthExpired err = %q, want substrings 'http 401' and '/AckMessages'", errText)
 	}
 
 	wrapped.CloseIdleConnections()

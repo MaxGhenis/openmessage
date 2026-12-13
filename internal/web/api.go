@@ -307,6 +307,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		}
 		return marked
 	}
+	markGoogleClientAuthExpired := func(cli *client.Client, err error) bool {
+		return markGoogleAuthExpired(app.WrapGoogleClientError(cli, err))
+	}
 	// Per-platform data-freshness, used to catch "zombie" bridges that report
 	// connected=true while no longer actually syncing (the connection flag
 	// lies; the data doesn't). /api/status is polled every few seconds, so
@@ -837,7 +840,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		media, err := cli.GM.UploadMedia(ctx, data, filename, mimeType)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if !markGoogleClientAuthExpired(cli, err) {
 				recordGoogleSendError(err)
 			}
 			releaseIdempotentSend(idempotencyKey)
@@ -847,7 +850,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 
 		conv, err := cli.GM.GetConversation(ctx, convID)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if !markGoogleClientAuthExpired(cli, err) {
 				recordGoogleSendError(err)
 			}
 			releaseIdempotentSend(idempotencyKey)
@@ -884,7 +887,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
-			authExpired := markGoogleAuthExpired(err)
+			authExpired := markGoogleClientAuthExpired(cli, err)
 			if !authExpired {
 				recordGoogleSendError(err)
 			}
@@ -1937,7 +1940,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// Fetch conversation to get SIM and participant info
 		conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if !markGoogleClientAuthExpired(cli, err) {
 				recordGoogleSendError(err)
 			}
 			releaseIdempotentSend(idempotencyKey)
@@ -1970,7 +1973,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
-			authExpired := markGoogleAuthExpired(err)
+			authExpired := markGoogleClientAuthExpired(cli, err)
 			if !authExpired {
 				recordGoogleSendError(err)
 			}
@@ -2327,7 +2330,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			rc.Close()
 		}
 		if err != nil {
-			markGoogleAuthExpired(err)
+			markGoogleClientAuthExpired(cli, err)
 			httpError(w, googleAPIErrorMessage("download media", err), 502)
 			return
 		}
@@ -2393,7 +2396,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if req.ConversationID != "" {
 			if conv, err := cli.GM.GetConversation(r.Context(), req.ConversationID); err == nil {
 				_, sim = app.ExtractSIMAndParticipant(conv)
-			} else if markGoogleAuthExpired(err) {
+			} else if markGoogleClientAuthExpired(cli, err) {
 				httpError(w, googleAPIErrorMessage("get conversation", err), 502)
 				return
 			}
@@ -2408,7 +2411,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		defer cancelSend()
 		resp, err := cli.GM.SendReaction(sendCtx, payload)
 		if err != nil {
-			markGoogleAuthExpired(err)
+			markGoogleClientAuthExpired(cli, err)
 			httpError(w, googleAPIErrorMessage("send reaction", err), 502)
 			return
 		}
@@ -2711,7 +2714,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		defer cancelLookup()
 		convResp, err := getOrCreateGoogleConversationWeb(lookupCtx, cli, rawRecipient)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if !markGoogleClientAuthExpired(cli, err) {
 				recordGoogleSendError(err)
 			}
 			httpError(w, googleAPIErrorMessage("failed to get/create conversation", err), 502)
@@ -3008,7 +3011,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		// returning 409 indefinitely.
 		conv, err := cli.GM.GetConversation(r.Context(), draft.ConversationID)
 		if err != nil {
-			if !markGoogleAuthExpired(err) {
+			if !markGoogleClientAuthExpired(cli, err) {
 				recordGoogleSendError(err)
 			}
 			httpError(w, googleAPIErrorMessage("get conversation", err), 502)
@@ -3055,7 +3058,7 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 				httpError(w, "failed to prepare message send: "+err.Error(), 500)
 				return
 			}
-			authExpired := markGoogleAuthExpired(err)
+			authExpired := markGoogleClientAuthExpired(cli, err)
 			if !authExpired {
 				recordGoogleSendError(err)
 			}

@@ -14,12 +14,14 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -4518,4 +4520,211 @@ func TestMediaDownloadQueryForcesAttachmentWithFilename(t *testing.T) {
 	if got := etagRec.Header().Get("Content-Disposition"); got != `attachment; filename="video.webm"` {
 		t.Errorf("304 Content-Disposition = %q", got)
 	}
+}
+
+func TestWebRPC401ScopesToCapturedClient(t *testing.T) {
+	authDataJSON, err := json.Marshal(libgm.NewAuthData())
+	if err != nil {
+		t.Fatalf("json.Marshal(NewAuthData): %v", err)
+	}
+
+	newStaleBlockingClient := func(t *testing.T) (*client.Client, <-chan struct{}, chan struct{}) {
+		t.Helper()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		cli, err := client.NewFromSessionWithOptions(
+			&client.SessionData{AuthDataJSON: authDataJSON},
+			zerolog.Nop(),
+			client.ClientOptions{
+				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+					return webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						once.Do(func() { close(started) })
+						<-release
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					})
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("NewFromSessionWithOptions(): %v", err)
+		}
+		return cli, started, release
+	}
+
+	t.Run("new-conversation stale lookup 401 does not expire current client", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		staleCli, started, release := newStaleBlockingClient(t)
+		currentCli := client.NewForPairing(zerolog.Nop())
+		a := &app.App{Store: store, Logger: zerolog.Nop()}
+		a.BeginGoogleGeneration(staleCli)
+		a.Connected.Store(true)
+
+		ts := httptest.NewServer(APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Client:                a.GetClient,
+			IsConnected:           func() bool { return a.Connected.Load() },
+			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
+		}))
+		defer ts.Close()
+
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.URL+"/api/new-conversation", "application/json", strings.NewReader(`{"recipient":"+15551234567"}`))
+			respCh <- resp
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for /api/new-conversation RPC")
+		}
+		a.BeginGoogleGeneration(currentCli)
+		a.Connected.Store(true)
+		close(release)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("POST /api/new-conversation error: %v", err)
+		}
+		resp := <-respCh
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+			t.Fatalf("stale /api/new-conversation 401 mutated current client: connected=%v status=%+v",
+				a.Connected.Load(), a.GoogleStatus())
+		}
+	})
+
+	t.Run("send-media stale upload 401 does not expire current client", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: "conv-1",
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatalf("UpsertConversation(): %v", err)
+		}
+
+		staleCli, started, release := newStaleBlockingClient(t)
+		currentCli := client.NewForPairing(zerolog.Nop())
+		a := &app.App{Store: store, Logger: zerolog.Nop()}
+		a.BeginGoogleGeneration(staleCli)
+		a.Connected.Store(true)
+
+		ts := httptest.NewServer(APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Client:                a.GetClient,
+			IsConnected:           func() bool { return a.Connected.Load() },
+			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
+		}))
+		defer ts.Close()
+
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("conversation_id", "conv-1")
+		part, err := mw.CreateFormFile("file", "pic.png")
+		if err != nil {
+			t.Fatalf("CreateFormFile(): %v", err)
+		}
+		_, _ = part.Write([]byte("pngdata"))
+		_ = mw.Close()
+
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.URL+"/api/send-media", mw.FormDataContentType(), &body)
+			respCh <- resp
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for /api/send-media upload RPC")
+		}
+		a.BeginGoogleGeneration(currentCli)
+		a.Connected.Store(true)
+		close(release)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("POST /api/send-media error: %v", err)
+		}
+		resp := <-respCh
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+			t.Fatalf("stale /api/send-media 401 mutated current client: connected=%v status=%+v",
+				a.Connected.Load(), a.GoogleStatus())
+		}
+	})
+
+	t.Run("backfill/phone stale 401 does not expire current client", func(t *testing.T) {
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatalf("db.New(): %v", err)
+		}
+		defer store.Close()
+
+		staleCli, started, release := newStaleBlockingClient(t)
+		currentCli := client.NewForPairing(zerolog.Nop())
+		a := &app.App{Store: store, Logger: zerolog.Nop()}
+		a.BeginGoogleGeneration(staleCli)
+		a.Connected.Store(true)
+
+		ts := httptest.NewServer(APIHandlerWithOptions(store, nil, zerolog.Nop(), nil, APIOptions{
+			Client:                a.GetClient,
+			IsConnected:           func() bool { return a.Connected.Load() },
+			MarkGoogleAuthExpired: a.HandleGoogleAuthExpiredError,
+			BackfillPhone:         a.BackfillConversationByPhone,
+		}))
+		defer ts.Close()
+
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := http.Post(ts.URL+"/api/backfill/phone", "application/json", strings.NewReader(`{"phone_number":"+15551234567"}`))
+			respCh <- resp
+			errCh <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for /api/backfill/phone RPC")
+		}
+		a.BeginGoogleGeneration(currentCli)
+		a.Connected.Store(true)
+		close(release)
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("POST /api/backfill/phone error: %v", err)
+		}
+		resp := <-respCh
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
+			t.Fatalf("stale /api/backfill/phone 401 mutated current client: connected=%v status=%+v",
+				a.Connected.Load(), a.GoogleStatus())
+		}
+	})
 }

@@ -870,6 +870,10 @@ func (r *run) classifyEvent(evt any) (bridge.OpError, bool) {
 }
 
 func (r *run) applyFailureStatus(failure bridge.OpError) {
+	// Consume readyOnce before publishing terminal auth/failure status so a
+	// readiness event admitted concurrently cannot run Ready() afterward (and
+	// any Ready() already running finishes before AuthExpired takes effect).
+	r.readyOnce.Do(func() {})
 	switch failure.Class {
 	case bridge.FailureCredentialsExpired:
 		r.generation.AuthExpired(failure.Cause)

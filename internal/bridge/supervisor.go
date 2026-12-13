@@ -912,6 +912,15 @@ func (l *supervisorLoop) beginProbe() {
 	l.publish()
 }
 
+func isClassifiedProbeFailure(failure OpError) bool {
+	switch failure.Class {
+	case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	if l.probeResults == nil || result.generation != l.snapshot.Generation {
 		return
@@ -925,9 +934,37 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 	l.probeTimedOut = false
 	l.clearTimer()
 
-	// A terminal run completion (e.g., an RPC 401 observer retiring the run
-	// while a liveness probe was in flight) wins over a generic probe error or
-	// timeout from the aborted probe.
+	// Classify the probe result before inspecting l.done so a classified probe
+	// failure (such as HTTP 401) is not overridden by a queued generic completion.
+	var probeFailure *OpError
+	if timedOut {
+		if result.err != nil {
+			failure := classifyFailure(result.err, "probe", "probe_failed")
+			if isClassifiedProbeFailure(failure) {
+				l.retireCurrent()
+				l.routeFailure(failure)
+				return
+			}
+		}
+		timeoutFailure := OpError{
+			Class:       FailureTransient,
+			Operation:   "probe",
+			Fingerprint: "probe_timeout",
+			Cause:       errors.New("liveness probe deadline exceeded"),
+		}
+		probeFailure = &timeoutFailure
+	} else if result.err != nil {
+		failure := classifyFailure(result.err, "probe", "probe_failed")
+		if isClassifiedProbeFailure(failure) {
+			l.retireCurrent()
+			l.routeFailure(failure)
+			return
+		}
+		probeFailure = &failure
+	}
+
+	// A queued terminal run completion wins over a generic probe interruption
+	// (or a concurrent probe success from a run that already exited).
 	if l.done != nil {
 		select {
 		case err, ok := <-l.done:
@@ -940,28 +977,26 @@ func (l *supervisorLoop) handleProbeResult(result probeResult) {
 		}
 	}
 
-	if timedOut {
-		if result.err != nil {
-			failure := classifyFailure(result.err, "probe", "probe_failed")
-			switch failure.Class {
-			case FailureCredentialsExpired, FailureUpgradeRequired, FailureMisconfigured, FailureReauthRequired, FailureUnpaired, FailureUnsupported:
-				l.retireCurrent()
-				l.routeFailure(failure)
-				return
+	if probeFailure != nil {
+		// Keep the completion channel across retireCurrent (which clears l.done
+		// before Stop returns) so a disconnect-induced probe interruption still
+		// picks up a credential/terminal failure that Stop finished flushing.
+		done := l.done
+		l.retireCurrent()
+		if done != nil {
+			select {
+			case err, ok := <-done:
+				if ok && err != nil {
+					doneFailure := classifyFailure(err, "run", "run_completed")
+					if isClassifiedProbeFailure(doneFailure) {
+						l.routeFailure(doneFailure)
+						return
+					}
+				}
+			default:
 			}
 		}
-		l.retireCurrent()
-		l.routeFailure(OpError{
-			Class:       FailureTransient,
-			Operation:   "probe",
-			Fingerprint: "probe_timeout",
-			Cause:       errors.New("liveness probe deadline exceeded"),
-		})
-		return
-	}
-	if result.err != nil {
-		l.retireCurrent()
-		l.routeFailure(classifyFailure(result.err, "probe", "probe_failed"))
+		l.routeFailure(*probeFailure)
 		return
 	}
 	if l.run == nil || l.snapshot.State != StateDegraded {

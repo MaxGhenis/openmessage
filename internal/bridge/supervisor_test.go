@@ -1503,6 +1503,129 @@ func TestSupervisorProbeInterruptedByTerminalDonePreservesCredentialsExpired(t *
 	}
 }
 
+func TestHandleProbeResultPrecedenceDirect(t *testing.T) {
+	newLoop := func(t *testing.T, run *supervisorTestRun) (*supervisorLoop, *supervisorControlledRepairer) {
+		t.Helper()
+		rootCtx, rootCancel := context.WithCancel(context.Background())
+		repairer := newSupervisorControlledRepairer()
+		s := &Supervisor{
+			accountID:     "acct-1",
+			platform:      PlatformGoogle,
+			policy:        supervisorTestPolicy(),
+			clock:         newSupervisorManualClock(supervisorTestEpoch),
+			random:        &supervisorScriptedRandom{values: []int64{int64(time.Second)}},
+			repairer:      repairer,
+			stopRequested: make(chan struct{}),
+			done:          make(chan struct{}),
+			rootCtx:       rootCtx,
+			rootCancel:    rootCancel,
+		}
+		t.Cleanup(func() {
+			rootCancel()
+			s.workers.Wait()
+		})
+		loop := &supervisorLoop{
+			supervisor: s,
+			snapshot: Snapshot{
+				AccountID:  "acct-1",
+				Platform:   PlatformGoogle,
+				Generation: 1,
+				State:      StateDegraded,
+			},
+			run:          run,
+			done:         run.Done(),
+			probeResults: make(chan probeResult, 1),
+		}
+		return loop, repairer
+	}
+
+	t.Run("queued credential completion beats generic probe interruption", func(t *testing.T) {
+		for _, timedOut := range []bool{false, true} {
+			run := newSupervisorTestRun()
+			run.Complete(OpError{
+				Class:       FailureCredentialsExpired,
+				Operation:   "operation",
+				Fingerprint: "google_auth_expired",
+				Cause:       errors.New("HTTP 401 Unauthorized"),
+			})
+			loop, repairer := newLoop(t, run)
+			loop.probeTimedOut = timedOut
+
+			loop.handleProbeResult(probeResult{
+				generation: 1,
+				err:        errors.New("Google generation ended during liveness probe"),
+			})
+
+			req := receiveSupervisorValue(t, repairer.started, "credential repair started")
+			if req.failure.Class != FailureCredentialsExpired {
+				t.Fatalf("timedOut=%v: repair failure class = %q, want %q", timedOut, req.failure.Class, FailureCredentialsExpired)
+			}
+			if loop.snapshot.State != StateRepairingCredentials {
+				t.Fatalf("timedOut=%v: state = %q, want %q", timedOut, loop.snapshot.State, StateRepairingCredentials)
+			}
+			repairer.responses <- nil
+		}
+	})
+
+	t.Run("classified probe 401 beats queued generic completion", func(t *testing.T) {
+		for _, timedOut := range []bool{false, true} {
+			run := newSupervisorTestRun()
+			run.Complete(nil)
+			loop, repairer := newLoop(t, run)
+			loop.probeTimedOut = timedOut
+
+			loop.handleProbeResult(probeResult{
+				generation: 1,
+				err: OpError{
+					Class:       FailureCredentialsExpired,
+					Operation:   "probe",
+					Fingerprint: "google_auth_expired",
+					Cause:       errors.New("HTTP 401 Unauthorized"),
+				},
+			})
+
+			req := receiveSupervisorValue(t, repairer.started, "credential repair started")
+			if req.failure.Class != FailureCredentialsExpired {
+				t.Fatalf("timedOut=%v: repair failure class = %q, want %q", timedOut, req.failure.Class, FailureCredentialsExpired)
+			}
+			if loop.snapshot.State != StateRepairingCredentials {
+				t.Fatalf("timedOut=%v: state = %q, want %q", timedOut, loop.snapshot.State, StateRepairingCredentials)
+			}
+			repairer.responses <- nil
+		}
+	})
+
+	t.Run("disconnect writing credential failure during Stop wins over generic probe interruption", func(t *testing.T) {
+		run := newSupervisorTestRun()
+		run.stop = func(context.Context) error {
+			// Simulate coordinate() finishing Disconnect() and writing the terminal 401
+			// into run.Done() before Stop() returns.
+			run.Complete(OpError{
+				Class:       FailureCredentialsExpired,
+				Operation:   "operation",
+				Fingerprint: "google_auth_expired",
+				Cause:       errors.New("HTTP 401 Unauthorized"),
+			})
+			return nil
+		}
+		loop, repairer := newLoop(t, run)
+
+		loop.handleProbeResult(probeResult{
+			generation: 1,
+			err:        errors.New("Google generation ended during liveness probe"),
+		})
+
+		req := receiveSupervisorValue(t, repairer.started, "credential repair started")
+		if req.failure.Class != FailureCredentialsExpired {
+			t.Fatalf("repair failure class = %q, want %q", req.failure.Class, FailureCredentialsExpired)
+		}
+		if loop.snapshot.State != StateRepairingCredentials {
+			t.Fatalf("state = %q, want %q", loop.snapshot.State, StateRepairingCredentials)
+		}
+		repairer.responses <- nil
+	})
+}
+
 var (
 	_ Clock              = (*supervisorManualClock)(nil)
 	_ Timer              = (*supervisorManualTimer)(nil)

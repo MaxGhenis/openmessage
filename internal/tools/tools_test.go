@@ -3,17 +3,24 @@ package tools
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"go.mau.fi/util/exhttp"
 
 	"github.com/maxghenis/openmessage/internal/app"
 	"github.com/maxghenis/openmessage/internal/client"
@@ -1615,24 +1622,53 @@ func TestSendGroupMessageInvalidJSON(t *testing.T) {
 	}
 }
 
+type toolsRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f toolsRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func TestToolsGoogleAuthExpiredIgnoresStaleClient(t *testing.T) {
 	a := testApp(t)
-	a.Connected.Store(true)
 	a.SessionPath = filepath.Join(t.TempDir(), "session.json")
 	if err := os.WriteFile(a.SessionPath, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	staleCli := client.NewForPairing(zerolog.Nop())
-	currentCli := client.NewForPairing(zerolog.Nop())
-	a.BeginGoogleGeneration(currentCli)
-	a.Connected.Store(true)
-
-	originalGetOrCreate := getOrCreateGoogleConversation
-	t.Cleanup(func() { getOrCreateGoogleConversation = originalGetOrCreate })
-	getOrCreateGoogleConversation = func(_ *app.App, _ string) (*gmproto.Conversation, error) {
-		return nil, app.WrapGoogleClientError(staleCli, errors.New("HTTP 401: invalid authentication credentials"))
+	authDataJSON, err := json.Marshal(libgm.NewAuthData())
+	if err != nil {
+		t.Fatalf("json.Marshal(NewAuthData): %v", err)
 	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var lookupRequests atomic.Int32
+	staleCli, err := client.NewFromSessionWithOptions(
+		&client.SessionData{AuthDataJSON: authDataJSON},
+		zerolog.Nop(),
+		client.ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return toolsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					lookupRequests.Add(1)
+					once.Do(func() { close(started) })
+					<-release
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Status:     "401 Unauthorized",
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				})
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions(staleCli): %v", err)
+	}
+	currentCli := client.NewForPairing(zerolog.Nop())
+	a.BeginGoogleGeneration(staleCli)
+	a.Connected.Store(true)
 
 	handler := sendMessageHandler(a)
 	req := mcp.CallToolRequest{}
@@ -1640,12 +1676,39 @@ func TestToolsGoogleAuthExpiredIgnoresStaleClient(t *testing.T) {
 		"phone_number": "+15551230000",
 		"message":      "hi sms",
 	}
-	result, err := handler(context.Background(), req)
-	if err != nil {
-		t.Fatalf("handler error: %v", err)
+	type handlerOut struct {
+		result *mcp.CallToolResult
+		err    error
 	}
-	if !result.IsError {
+	outCh := make(chan handlerOut, 1)
+	go func() {
+		res, err := handler(context.Background(), req)
+		outCh <- handlerOut{result: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for production getOrCreateGoogleConversation HTTP lookup")
+	}
+	a.BeginGoogleGeneration(currentCli)
+	a.Connected.Store(true)
+	close(release)
+
+	var out handlerOut
+	select {
+	case out = <-outCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sendMessageHandler")
+	}
+	if out.err != nil {
+		t.Fatalf("handler error: %v", out.err)
+	}
+	if !out.result.IsError {
 		t.Fatal("expected error result")
+	}
+	if lookupRequests.Load() == 0 {
+		t.Fatal("expected production getOrCreateGoogleConversation to execute HTTP lookup")
 	}
 	if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
 		t.Fatalf("stale-client tool 401 mutated active connection: connected=%v status=%+v",

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -168,9 +169,10 @@ func TestStaleGenerationAuthExpiredDoesNotAffectNewGeneration(t *testing.T) {
 }
 
 type blocking401OperationClient struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+	started     chan struct{}
+	release     chan struct{}
+	once        sync.Once
+	blockUpload bool
 }
 
 func (c *blocking401OperationClient) blockAndFail() error {
@@ -188,6 +190,9 @@ func (c *blocking401OperationClient) SendMessage(context.Context, *gmproto.SendM
 }
 
 func (c *blocking401OperationClient) UploadMedia(context.Context, []byte, string, string) (*gmproto.MediaContent, error) {
+	if c.blockUpload {
+		return nil, c.blockAndFail()
+	}
 	return &gmproto.MediaContent{MediaID: "media-1"}, nil
 }
 
@@ -290,6 +295,27 @@ func TestOldClientOperations401DoNotDropRepairedGeneration(t *testing.T) {
 			Filename:     "a.png",
 			MIME:         "image/png",
 			RequestID:    "req-media",
+		})
+		return err
+	})
+
+	runOldClientCase(t, "SendMediaUpload", func(h *repairHealHarness, oldCli *client.Client, op *blocking401OperationClient) error {
+		op.blockUpload = true
+		prev := mediaSendClientFor
+		mediaSendClientFor = func(cli *client.Client) mediaSendClient {
+			if cli == oldCli {
+				return op
+			}
+			return prev(cli)
+		}
+		defer func() { mediaSendClientFor = prev }()
+		_, err := h.adapter.SendMedia(context.Background(), bridge.MediaRequest{
+			Conversation: bridge.ConversationRef{RemoteID: "conv-1"},
+			Reader:       bytes.NewReader([]byte("img")),
+			Size:         3,
+			Filename:     "a.png",
+			MIME:         "image/png",
+			RequestID:    "req-media-upload",
 		})
 		return err
 	})
@@ -442,13 +468,137 @@ func TestStartRegistersAuthObserverBeforeConnectAndClearsOnError(t *testing.T) {
 		if captured == nil {
 			t.Fatal("expected client to be constructed")
 		}
-		// Observer must have been cleared on Connect error so post-Connect 401s do not fire.
+		// Observer must have been cleared on Connect error so post-Connect 401s do not
+		// fire the closed run's callback or mark o.triggered=true.
 		if err := captured.GM.SetActiveSession(context.Background()); err == nil {
 			t.Fatal("expected SetActiveSession() to fail with HTTP 401")
 		}
-		captured.SetOnAuthExpired(nil)
 		if host.GoogleStatus().AuthExpired {
 			t.Fatal("cleared auth observer still marked host auth_expired after Connect error")
+		}
+		// Register a counting callback and send another qualifying RPC 401. If Start
+		// failed to clear the observer on Connect error, the first 401 consumed the
+		// one-shot trigger and this callback will never run.
+		var callbackCount atomic.Int32
+		callbackDone := make(chan struct{})
+		var callbackOnce sync.Once
+		captured.SetOnAuthExpired(func(error) {
+			callbackCount.Add(1)
+			callbackOnce.Do(func() { close(callbackDone) })
+		})
+		if err := captured.GM.SetActiveSession(context.Background()); err == nil {
+			t.Fatal("expected second SetActiveSession() to fail with HTTP 401")
+		}
+		select {
+		case <-callbackDone:
+		case <-time.After(repairHealTimeout):
+			t.Fatal("new auth observer callback did not fire (stale Connect-error observer was still attached)")
+		}
+		captured.SetOnAuthExpired(nil)
+		if got := callbackCount.Load(); got != 1 {
+			t.Fatalf("callbackCount = %d, want 1", got)
+		}
+	})
+}
+
+func TestReadyEventCannotUndoAuthFailure(t *testing.T) {
+	t.Run("in-flight Ready finishes before AuthExpired", func(t *testing.T) {
+		host := newTestApp(t)
+		a := New("google-primary", host, func() bool { return true })
+		ft := &fakeTransport{}
+		a.newClient = func() (*client.Client, transportClient, error) {
+			return client.NewForPairing(zerolog.Nop()), ft, nil
+		}
+
+		readyStarted := make(chan struct{})
+		releaseReady := make(chan struct{})
+		var readyOnce sync.Once
+		host.OnStatusChange = func(connected bool) {
+			if connected {
+				readyOnce.Do(func() {
+					close(readyStarted)
+					<-releaseReady
+				})
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
+		defer cancel()
+		startedRun, err := a.Start(ctx, bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		defer func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), repairHealTimeout)
+			defer stopCancel()
+			_ = startedRun.Stop(stopCtx)
+		}()
+
+		go ft.emit(&events.ListenRecovered{})
+		select {
+		case <-readyStarted:
+		case <-time.After(repairHealTimeout):
+			t.Fatal("timed out waiting for Ready() to enter OnStatusChange")
+		}
+
+		reportDone := make(chan bool, 1)
+		go func() {
+			reportDone <- a.currentRun().reportError(errors.New("HTTP 401 Unauthorized"))
+		}()
+		select {
+		case <-reportDone:
+			t.Fatal("reportError() returned while in-flight Ready() was still publishing")
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(releaseReady)
+		select {
+		case reported := <-reportDone:
+			if !reported {
+				t.Fatal("expected reportError() to report 401")
+			}
+		case <-time.After(repairHealTimeout):
+			t.Fatal("timed out waiting for reportError()")
+		}
+
+		status := host.GoogleStatus()
+		if status.Connected || !status.AuthExpired {
+			t.Fatalf("status = %+v, want Connected=false AuthExpired=true after Ready+401 race", status)
+		}
+	})
+
+	t.Run("subsequent readiness event after AuthExpired is ignored", func(t *testing.T) {
+		host := newTestApp(t)
+		a := New("google-primary", host, func() bool { return true })
+		ft := &fakeTransport{}
+		a.newClient = func() (*client.Client, transportClient, error) {
+			return client.NewForPairing(zerolog.Nop()), ft, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), repairHealTimeout)
+		defer cancel()
+		startedRun, err := a.Start(ctx, bridge.StartRequest{AccountID: "google-primary", Generation: 1}, nil)
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		defer func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), repairHealTimeout)
+			defer stopCancel()
+			_ = startedRun.Stop(stopCtx)
+		}()
+
+		r := startedRun.(*run)
+		r.applyFailureStatus(bridge.OpError{
+			Class:       bridge.FailureCredentialsExpired,
+			Operation:   "operation",
+			Fingerprint: "google_auth_expired",
+			Cause:       errors.New("HTTP 401 Unauthorized"),
+		})
+		ft.emit(&events.ListenRecovered{})
+
+		status := host.GoogleStatus()
+		if status.Connected || !status.AuthExpired {
+			t.Fatalf("status = %+v, want Connected=false AuthExpired=true after late readiness event", status)
 		}
 	})
 }

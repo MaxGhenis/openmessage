@@ -726,7 +726,7 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 	a.recordGoogleLookupPull(catchUp.token, "targeted", convResp.GetConversation(), err)
 	if err != nil {
 		catchUp.handleAuthExpiredError(err)
-		return fmt.Errorf("get or create conversation: %w", err)
+		return fmt.Errorf("get or create conversation: %w", WrapGoogleClientError(catchUp.cli, err))
 	}
 
 	conv := convResp.GetConversation()
@@ -760,7 +760,7 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 	a.emitConversationsChange()
 	a.emitMessagesChange(conv.GetConversationID())
 
-	return fetchErr
+	return WrapGoogleClientError(catchUp.cli, fetchErr)
 }
 
 func (a *App) reconcileRecentConversations(reason string) {

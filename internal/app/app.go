@@ -130,6 +130,7 @@ func (p *BackfillProgress) snapshot() BackfillSnapshot {
 
 type App struct {
 	clientMu            sync.RWMutex
+	disconnectMu        sync.Mutex
 	Client              *client.Client
 	googleGeneration    *GoogleGeneration
 	Store               *db.Store
@@ -635,6 +636,9 @@ func (a *App) bindClientAuthObserver(cli *client.Client) {
 // auth-expiry callback on that client to finish, and disconnects its transport
 // so late callbacks cannot mutate post-teardown or next-client state.
 func (a *App) disconnectClient() {
+	a.disconnectMu.Lock()
+	defer a.disconnectMu.Unlock()
+
 	a.clientMu.Lock()
 	cli := a.Client
 	a.Client = nil
@@ -643,6 +647,23 @@ func (a *App) disconnectClient() {
 		cli.SetOnAuthExpired(nil)
 		cli.GM.Disconnect()
 	}
+}
+
+func (a *App) handleSessionInvalid(cli *client.Client) {
+	a.disconnectMu.Lock()
+	defer a.disconnectMu.Unlock()
+
+	a.Connected.Store(false)
+	if cli != nil {
+		cli.SetOnAuthExpired(nil)
+		a.clearClient(cli)
+	}
+	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
+		a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
+	}
+	a.setGoogleLastError("Google Messages session invalidated; pair again")
+	a.emitStatusChange(false)
+	a.Logger.Warn().Msg("Disconnected from Google Messages")
 }
 
 func (a *App) LoadAndConnect() error {
@@ -698,15 +719,7 @@ func (a *App) LoadAndConnect() error {
 			a.Logger.Warn().Msg("Google Messages connection lost; will attempt to reconnect")
 		},
 		OnSessionInvalid: func() {
-			a.Connected.Store(false)
-			cli.SetOnAuthExpired(nil)
-			a.clearClient(cli)
-			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
-				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
-			}
-			a.setGoogleLastError("Google Messages session invalidated; pair again")
-			a.emitStatusChange(false)
-			a.Logger.Warn().Msg("Disconnected from Google Messages")
+			a.handleSessionInvalid(cli)
 		},
 	}
 	// Wrap the handler so a panic on a malformed event can't kill libgm's
