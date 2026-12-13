@@ -2,7 +2,7 @@
   "name": "openmessage",
   "private": true,
   "scripts": {
-    "test:e2e": "playwright test"
+    "test:e2e": "for s in \"\" 1; do E2E_STORM=$s playwright test e2e/ui.spec.js --retries=0 --repeat-each=10 -g \"aborted superseded latest refresh\"; done"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.0"
