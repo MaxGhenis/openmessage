@@ -135,7 +135,7 @@ func (a e2eEditableAdapter) EditMessage(_ context.Context, req bridge.EditReques
 func (a e2eAdapter) SendText(ctx context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
 	result, err := a.Adapter.SendText(ctx, req)
 	var failure bridge.OpError
-	if errors.As(err, &failure) && failure.Fingerprint == "TEMPORARY: leave unscripted texts stuck" {
+	if errors.As(err, &failure) && failure.Fingerprint == "scripted_text_queue_empty" {
 		return a.acceptedText(), nil
 	}
 	return result, err

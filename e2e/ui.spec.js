@@ -111,22 +111,7 @@ async function installFakeNotifications(page) {
   });
 }
 
-const e2eDebugLog = [];
-test.afterEach(async ({}, testInfo) => {
-  if (testInfo.status !== testInfo.expectedStatus) {
-    console.log(`E2EDBG FAILED ${testInfo.title}\n${e2eDebugLog.slice(-160).join('\n')}\nE2EDBG END`);
-  }
-});
-
 test.beforeEach(async ({ page, request }, testInfo) => {
-  e2eDebugLog.length = 0;
-  const note = text => e2eDebugLog.push(`E2EDBG ${Date.now()} ${text}`);
-  note(`test ${testInfo.title}`);
-  page.on('console', msg => { if (msg.text().startsWith('E2EDBG')) note(msg.text().slice(7, 400)); });
-  page.on('request', req => {
-    const url = new URL(req.url());
-    if (url.pathname.startsWith('/api/')) note(`${req.method()} ${url.pathname.slice(-60)}${url.search.slice(0, 60)}`);
-  });
   test.fixme(
     primaryRegressionSpecs.has(testInfo.title),
     'PRIMARY REGRESSION: the v2-primary product does not currently preserve this user-facing contract',
@@ -3302,6 +3287,7 @@ test('renders read receipts for read messages', async ({ page, request }) => {
 test('rerenders when an older visible message changes outside the former tail window', async ({ page }) => {
   await openConversation(page, 'Paged Thread');
   await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
   // The reaction exists only in this page, and any refresh of the open thread
   // replaces the loaded messages with the server's. Update, render and read the
@@ -9194,6 +9180,7 @@ test('aborted superseded latest refresh does not poison lastSeenInServerFetchSeq
 
     await openConversation(page, 'Paged Thread');
     await expect(page.locator('#messages-area .msg')).toHaveCount(100);
+    if (process.env.E2E_STORM) await page.evaluate(() => { setInterval(() => window.__openMessageTestHooks.scheduleThreadRefresh('', 0), 30); });
 
     // Start older pagination so /messages-around 404 probe for olderDeletedID is in flight.
     await page.locator('#messages-area').evaluate(el => {
