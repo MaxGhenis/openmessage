@@ -58,6 +58,8 @@ type authObserver struct {
 	mu            sync.Mutex
 	onAuthExpired func(error)
 	triggered     bool
+	inFlight      int
+	idleCh        chan struct{}
 }
 
 func (o *authObserver) setOnAuthExpired(fn func(error)) {
@@ -66,7 +68,17 @@ func (o *authObserver) setOnAuthExpired(fn func(error)) {
 	}
 	o.mu.Lock()
 	o.onAuthExpired = fn
+	var waitCh chan struct{}
+	if fn == nil && o.inFlight > 0 {
+		if o.idleCh == nil {
+			o.idleCh = make(chan struct{})
+		}
+		waitCh = o.idleCh
+	}
 	o.mu.Unlock()
+	if waitCh != nil {
+		<-waitCh
+	}
 }
 
 func (o *authObserver) notify(err error) {
@@ -80,8 +92,20 @@ func (o *authObserver) notify(err error) {
 		return
 	}
 	o.triggered = true
+	o.inFlight++
 	o.mu.Unlock()
-	go fn(err)
+	go func() {
+		defer func() {
+			o.mu.Lock()
+			o.inFlight--
+			if o.inFlight == 0 && o.idleCh != nil {
+				close(o.idleCh)
+				o.idleCh = nil
+			}
+			o.mu.Unlock()
+		}()
+		fn(err)
+	}()
 }
 
 type authObservingRoundTripper struct {
@@ -90,7 +114,11 @@ type authObservingRoundTripper struct {
 }
 
 func (t *authObservingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
 	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized && isGoogleMessagesAuthRequest(req) {
 		t.observer.notify(fmt.Errorf("google messages %s: HTTP 401 Unauthorized", req.URL.Path))
 	}
@@ -114,8 +142,7 @@ func isGoogleMessagesAuthRequest(req *http.Request) bool {
 }
 
 func newGMClient(authData *libgm.AuthData, pushKeys *libgm.PushKeys, logger zerolog.Logger) *libgm.Client {
-	cli, _ := newGMClientWithSettings(authData, pushKeys, logger, httpSettings, nil)
-	return cli
+	return newGMClientWithSettings(authData, pushKeys, logger, httpSettings, nil)
 }
 
 func newGMClientWithSettings(
@@ -124,14 +151,15 @@ func newGMClientWithSettings(
 	logger zerolog.Logger,
 	settings exhttp.ClientSettings,
 	observer *authObserver,
-) (*libgm.Client, *authObserver) {
+) *libgm.Client {
 	if observer != nil {
 		baseOverride := settings.TransportOverride
 		settings.TransportOverride = func(cs exhttp.ClientSettings) http.RoundTripper {
 			var base http.RoundTripper
 			if baseOverride != nil {
 				base = baseOverride(cs)
-			} else {
+			}
+			if base == nil {
 				base = cs.Configure(&http.Transport{})
 			}
 			return &authObservingRoundTripper{base: base, observer: observer}
@@ -139,11 +167,13 @@ func newGMClientWithSettings(
 	}
 	cli := libgm.NewClient(authData, pushKeys, logger, settings)
 	cli.SetResponseHardTimeout(RequestTimeout)
-	return cli, observer
+	return cli
 }
 
 // SetOnAuthExpired registers (or clears, when nil) a callback invoked once
-// when any authenticated Google Messages HTTP RPC returns HTTP 401.
+// when any authenticated Google Messages HTTP RPC returns HTTP 401. Passing nil
+// waits for any in-flight callback invocation to return, so callers must not
+// invoke SetOnAuthExpired(nil) from inside the callback itself.
 func (c *Client) SetOnAuthExpired(fn func(error)) {
 	if c == nil || c.authObserver == nil {
 		return
@@ -176,7 +206,7 @@ func NewFromSessionWithOptions(sessionData *SessionData, logger zerolog.Logger, 
 	if opts.TransportOverride != nil {
 		settings.TransportOverride = opts.TransportOverride
 	}
-	cli, _ := newGMClientWithSettings(authData, pushKeys, logger, settings, observer)
+	cli := newGMClientWithSettings(authData, pushKeys, logger, settings, observer)
 	return &Client{GM: cli, Logger: logger, authObserver: observer}, nil
 }
 

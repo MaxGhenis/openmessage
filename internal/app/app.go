@@ -614,6 +614,40 @@ func (a *App) setClient(cli *client.Client) {
 	a.Client = cli
 }
 
+func (a *App) clearClient(cli *client.Client) {
+	a.clientMu.Lock()
+	if a.Client == cli {
+		a.Client = nil
+	}
+	a.clientMu.Unlock()
+}
+
+func (a *App) bindClientAuthObserver(cli *client.Client) {
+	if cli == nil {
+		return
+	}
+	cli.SetOnAuthExpired(func(err error) {
+		if a.GetClient() != cli {
+			return
+		}
+		a.HandleGoogleAuthExpiredError(err)
+	})
+}
+
+// disconnectClient clears the active Google client, waits for any in-flight
+// auth-expiry callback on that client to finish, and disconnects its transport
+// so late callbacks cannot mutate post-teardown or next-client state.
+func (a *App) disconnectClient() {
+	a.clientMu.Lock()
+	cli := a.Client
+	a.Client = nil
+	a.clientMu.Unlock()
+	if cli != nil {
+		cli.SetOnAuthExpired(nil)
+		cli.GM.Disconnect()
+	}
+}
+
 func (a *App) LoadAndConnect() error {
 	sessionData, err := client.LoadSession(a.SessionPath)
 	if err != nil {
@@ -626,6 +660,7 @@ func (a *App) LoadAndConnect() error {
 		a.setGoogleLastError(err.Error())
 		return fmt.Errorf("create client: %w", err)
 	}
+	a.disconnectClient()
 	a.setClient(cli)
 
 	a.EventHandler = &client.EventHandler{
@@ -667,7 +702,8 @@ func (a *App) LoadAndConnect() error {
 		},
 		OnSessionInvalid: func() {
 			a.Connected.Store(false)
-			a.setClient(nil)
+			a.clearClient(cli)
+			cli.SetOnAuthExpired(nil)
 			if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 				a.Logger.Warn().Err(err).Msg("Failed to remove invalidated Google Messages session")
 			}
@@ -712,12 +748,7 @@ func (a *App) LoadAndConnect() error {
 	// state (also covers the path right after re-pairing).
 	a.ClearGoogleRepairFlag()
 	a.googleAuthExpired.Store(false)
-	cli.SetOnAuthExpired(func(err error) {
-		if a.GetClient() != cli {
-			return
-		}
-		a.HandleGoogleAuthExpiredError(err)
-	})
+	a.bindClientAuthObserver(cli)
 	a.RecordGooglePhoneResponding(true)
 	a.Connected.Store(true)
 	a.setGoogleLastError("")
@@ -743,14 +774,11 @@ func isGoogleAuthInvalid(err error) bool {
 
 // Unpair deletes the session file so the app can re-pair.
 func (a *App) Unpair() error {
+	a.disconnectClient()
 	a.Connected.Store(false)
+	a.googleAuthExpired.Store(false)
 	a.setGoogleLastError("")
 	a.emitStatusChange(false)
-	if cli := a.GetClient(); cli != nil {
-		cli.SetOnAuthExpired(nil)
-		cli.GM.Disconnect()
-		a.setClient(nil)
-	}
 	if err := os.Remove(a.SessionPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove session: %w", err)
 	}
@@ -940,11 +968,7 @@ func (a *App) ReconnectGoogleMessages() error {
 		a.setGoogleLastError("")
 		return nil
 	}
-	if cli := a.GetClient(); cli != nil {
-		cli.SetOnAuthExpired(nil)
-		cli.GM.Disconnect()
-		a.setClient(nil)
-	}
+	a.disconnectClient()
 	return a.LoadAndConnect()
 }
 
@@ -1010,9 +1034,7 @@ func (a *App) GetBackfillProgress() BackfillSnapshot {
 func (a *App) Close() {
 	a.StopScheduler()
 	a.StopGoogleAvatarSync()
-	if cli := a.GetClient(); cli != nil {
-		cli.GM.Disconnect()
-	}
+	a.disconnectClient()
 	if signal := a.GetSignal(); signal != nil {
 		if err := signal.Close(); err != nil {
 			a.Logger.Warn().Err(err).Msg("Failed to close Signal bridge")

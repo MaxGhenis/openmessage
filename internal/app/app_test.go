@@ -566,61 +566,51 @@ type appTestRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f appTestRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func newTest401Client(t *testing.T) *client.Client {
+	t.Helper()
+	cli, err := client.NewFromSessionWithOptions(
+		&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+		zerolog.Nop(),
+		client.ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return appTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Status:     "401 Unauthorized",
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    req,
+					}, nil
+				})
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+	}
+	return cli
+}
+
 func TestAppSetOnAuthExpiredIgnoresStaleClient(t *testing.T) {
 	a := &App{Logger: zerolog.Nop()}
-	new401Client := func() *client.Client {
-		cli, err := client.NewFromSessionWithOptions(
-			&client.SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
-			zerolog.Nop(),
-			client.ClientOptions{
-				TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
-					return appTestRoundTripper(func(req *http.Request) (*http.Response, error) {
-						return &http.Response{
-							StatusCode: http.StatusUnauthorized,
-							Status:     "401 Unauthorized",
-							Header:     http.Header{},
-							Body:       io.NopCloser(strings.NewReader("")),
-							Request:    req,
-						}, nil
-					})
-				},
-			},
-		)
-		if err != nil {
-			t.Fatalf("NewFromSessionWithOptions() error = %v", err)
-		}
-		return cli
-	}
-	currentCli := new401Client()
-	staleCli := new401Client()
+	currentCli := newTest401Client(t)
+	staleCli := newTest401Client(t)
 	a.setClient(currentCli)
 	a.Connected.Store(true)
 
-	staleDone := make(chan struct{})
-	staleCli.SetOnAuthExpired(func(err error) {
-		defer close(staleDone)
-		if a.GetClient() != staleCli {
-			return
-		}
-		a.HandleGoogleAuthExpiredError(err)
-	})
-	currentDone := make(chan struct{})
-	currentCli.SetOnAuthExpired(func(err error) {
-		defer close(currentDone)
-		if a.GetClient() != currentCli {
-			return
-		}
-		a.HandleGoogleAuthExpiredError(err)
-	})
+	statusCh := make(chan bool, 2)
+	a.OnStatusChange = func(connected bool) {
+		statusCh <- connected
+	}
+
+	a.bindClientAuthObserver(staleCli)
+	a.bindClientAuthObserver(currentCli)
 
 	if err := staleCli.GM.SetActiveSession(context.Background()); err == nil {
 		t.Fatal("expected staleCli.GM.SetActiveSession() to fail with HTTP 401")
 	}
-	select {
-	case <-staleDone:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for staleCli auth callback")
-	}
+	// SetOnAuthExpired(nil) waits for any in-flight callback goroutine to finish.
+	staleCli.SetOnAuthExpired(nil)
 	if !a.Connected.Load() || a.GoogleStatus().AuthExpired {
 		t.Fatalf("stale client 401 must not disconnect active client; status = %+v", a.GoogleStatus())
 	}
@@ -629,11 +619,62 @@ func TestAppSetOnAuthExpiredIgnoresStaleClient(t *testing.T) {
 		t.Fatal("expected currentCli.GM.SetActiveSession() to fail with HTTP 401")
 	}
 	select {
-	case <-currentDone:
+	case connected := <-statusCh:
+		if connected {
+			t.Fatal("expected OnStatusChange(false) on current client 401")
+		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for currentCli auth callback")
 	}
 	if a.Connected.Load() || !a.GoogleStatus().AuthExpired {
 		t.Fatalf("current client 401 must mark Google disconnected + auth_expired; status = %+v", a.GoogleStatus())
+	}
+}
+
+func TestAppUnpairAndCloseWaitForInFlightAuthExpiredCallback(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 200; i++ {
+		a := &App{Logger: zerolog.Nop(), SessionPath: filepath.Join(dir, "session.json")}
+		cli := newTest401Client(t)
+		a.setClient(cli)
+		a.Connected.Store(true)
+		a.bindClientAuthObserver(cli)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = cli.GM.SetActiveSession(context.Background())
+		}()
+		if err := a.Unpair(); err != nil {
+			t.Fatalf("Unpair() error = %v", err)
+		}
+		<-done
+		st := a.GoogleStatus()
+		if st.AuthExpired || st.LastError != "" || st.ClientLoaded {
+			t.Fatalf("iter %d: post-Unpair status corrupted by late 401 callback: %+v", i, st)
+		}
+	}
+
+	// Verify Close() clears client/observer and does not emit status changes after returning.
+	a := &App{Logger: zerolog.Nop()}
+	cli := newTest401Client(t)
+	a.setClient(cli)
+	a.Connected.Store(true)
+	a.bindClientAuthObserver(cli)
+
+	var statusCalls int
+	a.OnStatusChange = func(bool) {
+		statusCalls++
+	}
+	a.Close()
+	if a.GetClient() != nil {
+		t.Fatal("expected Close() to clear App.Client")
+	}
+	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	cli.SetOnAuthExpired(nil)
+	if statusCalls != 0 || a.GoogleStatus().AuthExpired {
+		t.Fatalf("post-Close 401 triggered statusCalls=%d authExpired=%v, want 0/false", statusCalls, a.GoogleStatus().AuthExpired)
 	}
 }

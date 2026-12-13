@@ -133,7 +133,7 @@ func TestHTTP401TransportObserverParksWhenRepairUnavailable(t *testing.T) {
 		t.Fatalf("unexpected repair started when canRepair=false: %+v", unexpected)
 	default:
 	}
-	if got := len(h.transports); got != 1 {
+	if got := h.transportCount(); got != 1 {
 		t.Fatalf("generations started = %d, want 1 (no reconnect storm when repair unavailable)", got)
 	}
 	if status := h.host.GoogleStatus(); status.Connected || !status.NeedsRepair || !status.AuthExpired {
@@ -253,6 +253,12 @@ func (h *repairHealHarness) transport(index int) *fakeTransport {
 		return nil
 	}
 	return h.transports[index]
+}
+
+func (h *repairHealHarness) transportCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.transports)
 }
 
 // start brings generation 1 online the way libgm does: a long-poll event.

@@ -346,3 +346,140 @@ func TestLibgmRequest401NotifiesSessionAuthObserver(t *testing.T) {
 		t.Fatal("NewForPairing should not install an authObserver")
 	}
 }
+
+func TestSetOnAuthExpiredNilWaitsForInFlightCallback(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cli, err := NewFromSessionWithOptions(
+		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+		zerolog.Nop(),
+		ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return &closeTrackingRoundTripper{
+					fn: func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Status:     "401 Unauthorized",
+							Header:     http.Header{},
+							Body:       io.NopCloser(strings.NewReader("")),
+							Request:    req,
+						}, nil
+					},
+				}
+			},
+			OnAuthExpired: func(error) {
+				close(started)
+				<-release
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+	}
+
+	if err := cli.GM.SetActiveSession(context.Background()); err == nil {
+		t.Fatal("expected SetActiveSession() to fail with HTTP 401")
+	}
+	<-started
+
+	cleared := make(chan struct{})
+	go func() {
+		cli.SetOnAuthExpired(nil)
+		close(cleared)
+	}()
+
+	select {
+	case <-cleared:
+		t.Fatal("SetOnAuthExpired(nil) returned while callback was still running")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-cleared:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SetOnAuthExpired(nil) after callback finished")
+	}
+}
+
+func TestNewFromSessionWithOptionsNilTransportOverrideDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	notified := make(chan error, 1)
+	cli, err := NewFromSessionWithOptions(
+		&SessionData{AuthDataJSON: []byte(`{"browser":{"source_id":"b"},"mobile":{"source_id":"m"},"tachyon_token":"dG9r"}`)},
+		zerolog.Nop(),
+		ClientOptions{
+			TransportOverride: func(exhttp.ClientSettings) http.RoundTripper {
+				return nil
+			},
+			OnAuthExpired: func(err error) {
+				select {
+				case notified <- err:
+				default:
+				}
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewFromSessionWithOptions() error = %v", err)
+	}
+
+	// Exercise the real Transport built by newGMClientWithSettings when TransportOverride returns nil.
+	if _, err := cli.GM.DownloadAvatar(context.Background(), srv.URL+"/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages"); err == nil {
+		t.Fatal("expected HTTP 401 error from test server")
+	}
+
+	// Also verify SAPISIDHASH-authorized non-/$rpc/ requests trigger OnAuthExpired
+	// and CloseIdleConnections safely handles a nil base RoundTripper.
+	sapisidReq, err := http.NewRequest(http.MethodGet, srv.URL+"/config", nil)
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	sapisidReq.Header.Set("Authorization", "SAPISIDHASH 123_abc")
+	sapisidObserver := &authObserver{onAuthExpired: func(err error) {
+		select {
+		case notified <- err:
+		default:
+		}
+	}}
+	sapisidRT := &authObservingRoundTripper{observer: sapisidObserver}
+	sapisidResp, err := sapisidRT.RoundTrip(sapisidReq)
+	if err != nil {
+		t.Fatalf("SAPISIDHASH RoundTrip() error = %v", err)
+	}
+	_ = sapisidResp.Body.Close()
+	sapisidRT.CloseIdleConnections()
+
+	select {
+	case got := <-notified:
+		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
+			t.Fatalf("SAPISIDHASH OnAuthExpired err = %v, want HTTP 401", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for SAPISIDHASH OnAuthExpired notification")
+	}
+
+	// Also verify authObservingRoundTripper with a nil base RoundTripper falls back safely.
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/$rpc/google.internal.communications.instantmessaging.v1.Messaging/AckMessages", nil)
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	resp, err := (&authObservingRoundTripper{observer: cli.authObserver}).RoundTrip(req)
+	if err != nil {
+		t.Fatalf("authObservingRoundTripper(base=nil).RoundTrip() error = %v", err)
+	}
+	_ = resp.Body.Close()
+
+	select {
+	case got := <-notified:
+		if got == nil || !strings.Contains(strings.ToLower(got.Error()), "http 401") {
+			t.Fatalf("OnAuthExpired err = %v, want HTTP 401", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnAuthExpired notification")
+	}
+}
