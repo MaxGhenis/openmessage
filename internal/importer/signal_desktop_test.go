@@ -313,8 +313,12 @@ func TestSignalDesktopImportKeepsLiveRecencyAndUnread(t *testing.T) {
 		}
 	}
 
-	if _, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store); err != nil {
+	res, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if res.ConversationsUpdated != 2 {
+		t.Errorf("ConversationsUpdated = %d, want 2", res.ConversationsUpdated)
 	}
 	for id, want := range wantRecency {
 		got, err := store.GetConversation(id)
@@ -324,5 +328,14 @@ func TestSignalDesktopImportKeepsLiveRecencyAndUnread(t *testing.T) {
 		if got.Name != "New name" || got.LastMessageTS != want || got.UnreadCount != 2 {
 			t.Errorf("conversation = %+v, want the new name, recency %d and 2 unread", got, want)
 		}
+	}
+
+	// Second identical import must not report ConversationsUpdated.
+	res2, err := (&SignalDesktop{SupportDir: supportDir, SinceMS: -1}).ImportFromDB(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.ConversationsUpdated != 0 {
+		t.Errorf("second import ConversationsUpdated = %d, want 0", res2.ConversationsUpdated)
 	}
 }

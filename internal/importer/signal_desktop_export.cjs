@@ -218,7 +218,7 @@ function main() {
         COALESCE(c.serviceId, '') AS service_id,
         COALESCE(c.groupId, '') AS group_id,
         COALESCE(c.members, '') AS members,
-        COALESCE(c.active_at, 0) AS active_at
+        CASE WHEN typeof(c.active_at) IN ('integer','real') THEN CAST(c.active_at AS INTEGER) ELSE 0 END AS active_at
       FROM conversations c
       WHERE c.type IN ('private', 'group')
       ORDER BY c.active_at DESC, c.id ASC
@@ -257,7 +257,7 @@ function main() {
           ON first.messageId = ma.messageId
          AND first.first_rowid = ma.rowid
       ) a ON a.messageId = m.id
-      WHERE
+      WHERE (
         m.type IN ('incoming', 'outgoing')
         -- Some Signal Desktop message rows end up with non-standard type
         -- values ('text', 'story-reply', or empty) even though they carry a
@@ -279,20 +279,24 @@ function main() {
             OR EXISTS (SELECT 1 FROM message_attachments ma2 WHERE ma2.messageId = m.id)
           )
         )
+      )
     `;
+
+    const effectiveTS =
+      "(CASE WHEN typeof(m.sent_at) IN ('integer','real') AND m.sent_at > 0 THEN CAST(m.sent_at AS INTEGER) WHEN typeof(m.received_at) IN ('integer','real') THEN CAST(m.received_at AS INTEGER) ELSE 0 END)";
 
     const messages = sinceMS > 0
       ? db.prepare(
           messagesSQL +
             `
-              AND (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) >= ?
-              ORDER BY (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) ASC, m.id ASC
+              AND ${effectiveTS} >= ?
+              ORDER BY ${effectiveTS} ASC, m.id ASC
             `
         ).all([sinceMS])
       : db.prepare(
           messagesSQL +
             `
-              ORDER BY (CASE WHEN COALESCE(m.sent_at, 0) > 0 THEN m.sent_at ELSE m.received_at END) ASC, m.id ASC
+              ORDER BY ${effectiveTS} ASC, m.id ASC
             `
         ).all();
 

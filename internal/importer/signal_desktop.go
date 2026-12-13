@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -224,10 +225,26 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 		} else if err == nil {
 			// The chat may have newer live messages: keep its unread count
 			// and never move its recency back.
-			err = errors.Join(
-				store.UpdateConversationMetadata(conversationID, conversation.Name, conversation.IsGroup, conversation.Participants, conversation.SourcePlatform),
-				store.BumpConversationTimestamp(conversationID, conversation.LastMessageTS),
-			)
+			existing, gerr := store.GetConversation(conversationID)
+			if gerr != nil {
+				if !errors.Is(gerr, sql.ErrNoRows) {
+					err = gerr
+				}
+			} else if existing != nil {
+				if existing.Name != conversation.Name ||
+					existing.IsGroup != conversation.IsGroup ||
+					existing.Participants != conversation.Participants ||
+					existing.SourcePlatform != conversation.SourcePlatform {
+					if uerr := store.UpdateConversationMetadata(conversationID, conversation.Name, conversation.IsGroup, conversation.Participants, conversation.SourcePlatform); uerr != nil {
+						err = uerr
+					} else {
+						result.ConversationsUpdated++
+					}
+				}
+				if err == nil {
+					err = store.BumpConversationTimestamp(conversationID, conversation.LastMessageTS)
+				}
+			}
 		}
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("conversation %s: %v", rawConvoID, err))

@@ -118,6 +118,20 @@ func TestSignalDesktopLinuxFindsProfile(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("deduplicates symlinked XDG_CONFIG_HOME", func(t *testing.T) {
+		home := linuxSignalHome(t)
+		want := filepath.Join(home, ".config/Signal/sql/db.sqlite")
+		writeSignalTestFile(t, want, "stub", 0o600)
+		xdgLink := filepath.Join(home, "xdg-link")
+		if err := os.Symlink(filepath.Join(home, ".config"), xdgLink); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_CONFIG_HOME", xdgLink)
+		if got, err := run(t); err != nil || got != want {
+			t.Fatalf("import opened %q, %v; want %q", got, err, want)
+		}
+	})
 }
 
 func TestSignalDesktopLinuxAddonPath(t *testing.T) {
@@ -201,14 +215,47 @@ func TestSignalDesktopLinuxAddonPath(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, group, _ := fileOwner(info); group == 0 && loosen.mode == 0o770 {
-				t.Skip("the test folder belongs to root's group, which is trusted")
+			if _, group, _ := fileOwner(info); (group == 0 || isPrivateUserGroup(os.Getuid(), group)) && loosen.mode == 0o770 {
+				t.Skip("the test folder belongs to root or a single-user private group, which is trusted")
 			}
 			if got, err := signalDesktopAddonPath(); err == nil {
 				t.Fatalf("signalDesktopAddonPath() = %q, want a refusal", got)
 			}
 		})
 	}
+
+	t.Run("allows user-private-group 0775 folder under umask 0002", func(t *testing.T) {
+		home := linuxSignalHome(t)
+		dir := filepath.Join(home, "upg")
+		addon := filepath.Join(dir, "addon.node")
+		writeSignalTestFile(t, addon, "addon", 0o644)
+		if err := os.Chmod(dir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, group, _ := fileOwner(info); !isPrivateUserGroup(os.Getuid(), group) {
+			t.Skip("test directory does not belong to a single-user private group")
+		}
+		t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", addon)
+		if got, err := signalDesktopAddonPath(); err != nil || got != addon {
+			t.Fatalf("signalDesktopAddonPath() = %q, %v; want %q", got, err, addon)
+		}
+	})
+
+	t.Run("refuses a directory target", func(t *testing.T) {
+		home := linuxSignalHome(t)
+		dir := filepath.Join(home, "addon-dir")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENMESSAGES_SIGNAL_ADDON_PATH", dir)
+		if got, err := signalDesktopAddonPath(); err == nil {
+			t.Fatalf("signalDesktopAddonPath() = %q for a directory, want a refusal", got)
+		}
+	})
 }
 
 func TestSignalDesktopAddonRefusesAnotherUsersFile(t *testing.T) {
@@ -526,6 +573,20 @@ func TestSignalDesktopHelperReadsTheDatabaseInPlaceOnDarwin(t *testing.T) {
 	result, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: -1}).ImportFromDB(store)
 	if err != nil || result.MessagesImported == 0 {
 		t.Fatalf("ImportFromDB = %+v, %v, want messages read from the original file", result, err)
+	}
+
+	// Verify sinceMS > 0 filters out older incoming/outgoing rows (OR/AND precedence).
+	store2, err := db.New(filepath.Join(t.TempDir(), "filtered.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+	filtered, err := (&SignalDesktop{SupportDir: filepath.Dir(filepath.Dir(dbPath)), SinceMS: 2500}).ImportFromDB(store2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.MessagesImported != 1 {
+		t.Fatalf("filtered MessagesImported = %d, want 1 (only sent_at >= 2500)", filtered.MessagesImported)
 	}
 }
 

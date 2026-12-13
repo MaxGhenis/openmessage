@@ -12,8 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -47,10 +47,11 @@ func signalDesktopLinuxSupportDir() (string, error) {
 			roots = append(roots, filepath.Join(dir, pkg.config))
 		}
 	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) && !slices.Contains(roots, filepath.Clean(xdg)) {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
 		roots = append(roots, xdg)
 	}
 	var found []string
+	seen := make(map[string]bool)
 	var unreadable error
 	for _, root := range roots {
 		dirs, err := signalDesktopSubdirs(root, "Signal")
@@ -59,13 +60,20 @@ func signalDesktopLinuxSupportDir() (string, error) {
 		}
 		for _, dir := range dirs {
 			_, err := os.Stat(filepath.Join(dir, "sql", "db.sqlite"))
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
-			if err != nil {
+			if err != nil && unreadable == nil {
 				unreadable = err
 			}
-			found = append(found, dir)
+			resolved, resErr := filepath.EvalSymlinks(dir)
+			if resErr != nil {
+				resolved = filepath.Clean(dir)
+			}
+			if !seen[resolved] {
+				seen[resolved] = true
+				found = append(found, dir)
+			}
 		}
 	}
 	if unreadable != nil {
@@ -102,7 +110,8 @@ func signalDesktopLinuxAddonPath() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("OPENMESSAGES_SIGNAL_ADDON_PATH")); override != "" {
 		return trustedSignalAddon(override, os.Getuid())
 	}
-	return findSignalDesktopLinuxAddon("/", os.Getenv("HOME"), runtime.GOARCH)
+	home, _ := os.UserHomeDir()
+	return findSignalDesktopLinuxAddon("/", home, runtime.GOARCH)
 }
 
 func findSignalDesktopLinuxAddon(system, home, goarch string) (string, error) {
@@ -121,6 +130,8 @@ func findSignalDesktopLinuxAddon(system, home, goarch string) (string, error) {
 		filepath.Join(system, "snap/signal-desktop/current/usr/lib/signal-desktop/resources"),
 		filepath.Join(system, "var/lib/flatpak/app/org.signal.Signal/current/active/files/extra/Signal/resources"),
 		filepath.Join(system, "var/lib/flatpak/app/org.signal.Signal/current/active/files/Signal/resources"),
+		filepath.Join(system, "var/lib/flatpak/app/org.signal.SignalBeta/current/active/files/extra/Signal Beta/resources"),
+		filepath.Join(system, "var/lib/flatpak/app/org.signal.SignalBeta/current/active/files/Signal Beta/resources"),
 		filepath.Join(system, "usr/lib/signal-desktop"),
 		filepath.Join(system, "usr/share/signal-desktop"),
 	}
@@ -128,7 +139,9 @@ func findSignalDesktopLinuxAddon(system, home, goarch string) (string, error) {
 		roots = append(roots,
 			filepath.Join(home, ".local/share/Signal/resources"),
 			filepath.Join(home, ".local/share/flatpak/app/org.signal.Signal/current/active/files/extra/Signal/resources"),
-			filepath.Join(home, ".local/share/flatpak/app/org.signal.Signal/current/active/files/Signal/resources"))
+			filepath.Join(home, ".local/share/flatpak/app/org.signal.Signal/current/active/files/Signal/resources"),
+			filepath.Join(home, ".local/share/flatpak/app/org.signal.SignalBeta/current/active/files/extra/Signal Beta/resources"),
+			filepath.Join(home, ".local/share/flatpak/app/org.signal.SignalBeta/current/active/files/Signal Beta/resources"))
 	}
 	var refused error
 	for _, root := range roots {
@@ -163,8 +176,12 @@ func trustedSignalAddon(path string, uid int) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("Signal Desktop SQLCipher addon: %w", err)
 		}
+		if part == path && !info.Mode().IsRegular() {
+			return "", fmt.Errorf("Signal Desktop SQLCipher addon %s is not a regular file", path)
+		}
 		owner, group, ok := fileOwner(info)
-		writable := info.Mode().Perm()&0o002 != 0 || (info.Mode().Perm()&0o020 != 0 && group != 0)
+		groupWritable := info.Mode().Perm()&0o020 != 0 && group != 0 && !(owner == uid && isPrivateUserGroup(uid, group))
+		writable := info.Mode().Perm()&0o002 != 0 || groupWritable
 		sticky := info.Mode()&os.ModeSticky != 0 && part != path && part != filepath.Dir(path)
 		if !ok || (owner != 0 && owner != uid) || (writable && !sticky) {
 			return "", fmt.Errorf("won't load Signal Desktop's SQLCipher addon %s: other users can write to %s", path, part)
@@ -211,9 +228,11 @@ func signalDesktopLinuxSQLKey(rawConfig []byte) (string, error) {
 }
 
 func signalDesktopKeyringSQLKey(encryptedKey []byte, backend string) (string, error) {
+	// Electron kept every app's secret under "Chromium" before it used the app's name.
+	apps := []string{"Signal", "Signal Beta", "Chromium"}
 	var lookups [][]string
 	if !strings.HasPrefix(backend, "kwallet") {
-		for _, app := range []string{"Signal", "Signal Beta"} {
+		for _, app := range apps {
 			// A migration can leave an obsolete entry first. Request all
 			// records for this application and try each secret in turn.
 			lookups = append(lookups, []string{"secret-tool", "search", "--all", "--unlock", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app})
@@ -221,14 +240,16 @@ func signalDesktopKeyringSQLKey(encryptedKey []byte, backend string) (string, er
 	}
 	if backend != "gnome_libsecret" {
 		wallet := signalDesktopKWalletName()
-		// Electron kept every app's secret under "Chromium" before it used the app's name.
-		for _, app := range []string{"Signal", "Signal Beta", "Chromium"} {
+		for _, app := range apps {
 			lookups = append(lookups, []string{"kwallet-query", "--folder", app + " Keys", "--read-password", app + " Safe Storage", wallet})
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), signalDesktopKeyringTimeout)
 	defer cancel()
 	for _, lookup := range lookups {
+		if ctx.Err() != nil {
+			break
+		}
 		cmd := exec.CommandContext(ctx, lookup[0], lookup[1:]...)
 		if lookup[0] == "secret-tool" {
 			cmd.Env = append(os.Environ(), "LC_ALL=C")
@@ -246,7 +267,7 @@ func signalDesktopKeyringSQLKey(encryptedKey []byte, backend string) (string, er
 					continue
 				}
 			}
-			if len(secret) == 0 || ctx.Err() != nil {
+			if len(secret) == 0 {
 				continue
 			}
 			key, err := decryptSignalEncryptedKey(encryptedKey, secret, 1)
@@ -263,10 +284,26 @@ func signalDesktopKeyringSQLKey(encryptedKey []byte, backend string) (string, er
 func signalDesktopKWalletName() string {
 	config := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(config) {
-		config = filepath.Join(os.Getenv("HOME"), ".config")
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return "kdewallet"
+		}
+		config = filepath.Join(home, ".config")
 	}
 	raw, _ := os.ReadFile(filepath.Join(config, "kwalletrc"))
-	for _, line := range strings.Split(string(raw), "\n") {
+	inWallet := false
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inWallet = strings.TrimSpace(line[1:len(line)-1]) == "Wallet"
+			continue
+		}
+		if !inWallet {
+			continue
+		}
 		if key, name, ok := strings.Cut(line, "="); ok && strings.TrimSpace(key) == "Default Wallet" && strings.TrimSpace(name) != "" {
 			return strings.TrimSpace(name)
 		}
